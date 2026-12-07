@@ -9,7 +9,7 @@ import type {
 import { transport } from "../transport";
 import { AddProviderCard } from "./models/AddProviderCard";
 import { ProviderEditor } from "./models/ProviderEditor";
-import { catalogModels } from "./models/providerCatalog";
+import { catalogDefaultModel } from "./models/providerCatalog";
 
 /** The model settings pane: provider rows, one inline editor, add card. */
 export function ModelsSection({
@@ -56,10 +56,10 @@ export function ModelsSection({
       const saved = await transport.saveProvider(input);
       let next = saved;
       // A catalog route may be saved with no models of its own; the picker
-      // inherits the built-in catalog. Select its first model once so the
-      // rebuilt agent has a target without writing the inherited list back.
+      // inherits the built-in catalog. Select its first sendable model once so
+      // the rebuilt agent has a target without writing the inherited list back.
       if (!saved.activeModel && input.source !== "custom" && input.models.length === 0) {
-        const first = catalogModels(input.id)[0];
+        const first = catalogDefaultModel(input.id);
         if (first) {
           try {
             next = await transport.selectModel(input.id, first.id);

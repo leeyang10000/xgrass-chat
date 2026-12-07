@@ -58,6 +58,7 @@ async fn main() {
     let app = Router::new()
         .route("/api/chat", post(chat))
         .route("/api/abort", post(abort))
+        .route("/api/approval", post(answer_approval))
         .route("/api/history", get(history))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
@@ -132,6 +133,29 @@ async fn apply_appearance(
 async fn abort(State(state): State<AppState>) -> Json<Value> {
     state.service.abort();
     Json(json!({ "ok": true }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalAnswer {
+    request_id: String,
+    allowed: bool,
+}
+
+async fn answer_approval(
+    State(state): State<AppState>,
+    Json(answer): Json<ApprovalAnswer>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .answer_approval(&answer.request_id, answer.allowed)
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
 }
 
 async fn history(State(state): State<AppState>) -> Json<Value> {

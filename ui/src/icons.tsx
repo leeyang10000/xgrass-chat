@@ -1,13 +1,14 @@
 import {
+  Brain,
   Check,
   ChevronDown,
   Clock,
   Copy,
   FileText,
+  History,
   List,
   Pencil,
   Settings,
-  Sparkles,
   Terminal,
   TriangleAlert,
   Wrench,
@@ -21,6 +22,7 @@ export type IconName =
   | "edit"
   | "clock"
   | "think"
+  | "context"
   | "list"
   | "check"
   | "wrench"
@@ -34,7 +36,8 @@ const ICONS: Record<IconName, LucideIcon> = {
   read: FileText,
   edit: Pencil,
   clock: Clock,
-  think: Sparkles,
+  think: Brain,
+  context: History,
   list: List,
   check: Check,
   wrench: Wrench,

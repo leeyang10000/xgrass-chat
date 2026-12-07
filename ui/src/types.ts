@@ -85,6 +85,8 @@ export interface AttachmentInput {
 export interface AttachmentRef {
   name: string;
   path: string;
+  /** Object URL for a live image preview; absent in reloaded history. */
+  previewUrl?: string;
 }
 
 export interface ScheduleRecord {
@@ -117,6 +119,20 @@ export interface HistoryTool {
   details?: { schedule?: ScheduleRecord; schedules?: ScheduleRecord[] } | null;
 }
 
+/** Token usage persisted with an assistant message. */
+export interface HistoryUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** Per-turn usage and speed shown under a settled assistant reply. */
+export interface AssistantMetrics {
+  inputTokens: number;
+  outputTokens: number;
+  firstTokenMs?: number;
+  decodeMs?: number;
+}
+
 export type HistoryItem =
   | {
       role: "user";
@@ -133,6 +149,7 @@ export type HistoryItem =
       tools: HistoryTool[];
       stopReason: string;
       error?: string | null;
+      usage?: HistoryUsage | null;
     };
 
 export interface HistoryPayload {
@@ -161,7 +178,28 @@ export type ChatEvent =
       is_error: boolean;
       details?: Record<string, unknown> | null;
     }
-  | { type: "context"; input_tokens?: number; output_tokens?: number }
+  | {
+      type: "context";
+      input_tokens?: number;
+      output_tokens?: number;
+      first_token_ms?: number;
+      decode_ms?: number;
+    }
+  | {
+      type: "context-inject";
+      producer: string;
+      label: string;
+      form: string;
+      text: string;
+    }
+  | {
+      type: "approval-ask";
+      request_id: string;
+      tool_name: string;
+      permissions: string;
+      justification: string;
+      command?: string | null;
+    }
   | { type: "turn-start"; turn: number }
   | { type: "turn-end"; turn: number; duration_ms: number }
   | { type: "schedule-created"; schedule: ScheduleRecord }
@@ -187,7 +225,26 @@ export interface ThinkingStep {
   running: boolean;
 }
 
-export type Step = ToolStep | ThinkingStep;
+/** A real context injection (for example the 10-minute time context). */
+export interface InjectStep {
+  kind: "inject";
+  id: string;
+  producer: string;
+  label: string;
+  form: string;
+  text: string;
+}
+
+export type Step = ToolStep | ThinkingStep | InjectStep;
+
+/** One pending sandbox escalation shown as a composer overlay. */
+export interface ApprovalAsk {
+  requestId: string;
+  toolName: string;
+  permissions: string;
+  justification: string;
+  command?: string;
+}
 
 export interface UserEntry {
   kind: "user";
@@ -219,6 +276,7 @@ export interface AssistantEntry {
   error?: string;
   finalized: boolean;
   turnCount?: number;
+  metrics?: AssistantMetrics;
 }
 
 export type Entry = UserEntry | ReminderEntry | AssistantEntry;

@@ -10,7 +10,12 @@ import type {
   ProviderView,
 } from "../../types";
 import type { CatalogProvider } from "./providerCatalog";
-import { catalogModels, inheritsCatalogModels } from "./providerCatalog";
+import {
+  catalogCanResolveUrl,
+  catalogDefaultBaseUrl,
+  catalogModels,
+  inheritsCatalogModels,
+} from "./providerCatalog";
 
 export interface ProviderDraft {
   id: string;
@@ -48,7 +53,10 @@ export function draftFromCatalog(catalog: CatalogProvider): ProviderDraft {
   return {
     id: catalog.id,
     displayName: catalog.displayName,
-    baseUrl: catalog.baseUrl,
+    // A catalog route's URL comes from the directory: the provider default or
+    // the selected model's own endpoint. Leaving the field empty keeps the
+    // snapshot authoritative instead of freezing today's URL into storage.
+    baseUrl: "",
     apiKey: "",
     models: [],
     env: [...catalog.env],
@@ -85,13 +93,28 @@ export function validateProviderDraft(
   if (taken.includes(id)) return "该提供商 ID 已存在";
   if (!draft.displayName.trim()) return "显示名不能为空";
   const baseUrl = draft.baseUrl.trim();
-  // A custom route has no catalog default; a catalog entry may be configured
-  // entirely through its provider environment.
+  // A custom route has no catalog default. A catalog entry may resolve its
+  // endpoint from the provider default, an environment variable, or the model
+  // that will be sent, so an empty URL is valid there.
   if (!baseUrl && draft.source === "custom") return "自定义模型 API 需要填写 API 地址";
+  if (
+    !baseUrl &&
+    !draft.baseUrlEnv.some((name) => name.trim()) &&
+    !catalogCanResolveUrl(draft.id, draft.models)
+  ) {
+    return "请先在设置中填写 API 地址";
+  }
   if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
     return "API 地址需要以 http:// 或 https:// 开头";
   }
   return "";
+}
+
+/** Strip paste artifacts that would make `Authorization` unencodable. */
+function sanitizeApiKey(raw: string): string {
+  return raw
+    .replace(/[\s\uFEFF]+/g, "")
+    .replace(/^['"`]+|['"`]+$/g, "");
 }
 
 export function draftToInput(draft: ProviderDraft): ProviderInput {
@@ -99,7 +122,7 @@ export function draftToInput(draft: ProviderDraft): ProviderInput {
     id: draft.id.trim(),
     displayName: draft.displayName.trim() || draft.id.trim(),
     baseUrl: draft.baseUrl.trim(),
-    apiKey: draft.apiKey.trim() || undefined,
+    apiKey: sanitizeApiKey(draft.apiKey) || undefined,
     models: draft.models
       .filter((model) => model.id.trim())
       .map((model) => ({
@@ -387,6 +410,8 @@ export function ProviderForm({
 
   const customNeedsUrl =
     draft.source === "custom" && !draft.baseUrl.trim();
+  const defaultBaseUrl =
+    draft.source === "custom" ? "" : catalogDefaultBaseUrl(draft.id);
   const fetchDisabled = fetching || customNeedsUrl;
 
   return (
@@ -497,12 +522,24 @@ export function ProviderForm({
             placeholder={
               draft.source === "custom"
                 ? "https://gateway.example/v1"
-                : "由提供方配置地址"
+                : defaultBaseUrl || "由提供方配置地址"
             }
             autoComplete="off"
             spellCheck={false}
             onChange={(event) => update({ baseUrl: event.target.value })}
           />
+          {draft.source !== "custom" && defaultBaseUrl ? (
+            <span className="provider-field-hint">
+              留空使用目录默认地址：{defaultBaseUrl}
+            </span>
+          ) : null}
+          {draft.source !== "custom" &&
+          !defaultBaseUrl &&
+          catalogCanResolveUrl(draft.id, draft.models) ? (
+            <span className="provider-field-hint">
+              留空使用目录中各模型的地址
+            </span>
+          ) : null}
           {draft.baseUrlEnv.length > 0 ? (
             <span className="provider-field-hint">
               提供方地址配置：{draft.baseUrlEnv.join(", ")}

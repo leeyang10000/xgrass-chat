@@ -4,7 +4,9 @@ import { Maximize2, Minimize2, Minus, Settings, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import { historyToEntries } from "./history";
+import { addContextUsage } from "./metrics";
 import type {
+  ApprovalAsk,
   AssistantEntry,
   ChatEvent,
   Entry,
@@ -33,6 +35,20 @@ function liveAssistantIndex(entries: Entry[]): number {
   return -1;
 }
 
+function newAssistant(): AssistantEntry {
+  return {
+    kind: "assistant",
+    id: uid("assistant"),
+    steps: [],
+    cards: [],
+    text: "",
+    live: true,
+    startedAt: Date.now(),
+    finalized: false,
+    turnCount: 0,
+  };
+}
+
 function withLiveAssistant(
   entries: Entry[],
   mutate: (assistant: AssistantEntry) => AssistantEntry,
@@ -41,18 +57,7 @@ function withLiveAssistant(
   const index = liveAssistantIndex(entries);
   if (index === -1) {
     if (!create) return entries;
-    const created: AssistantEntry = {
-      kind: "assistant",
-      id: uid("assistant"),
-      steps: [],
-      cards: [],
-      text: "",
-      live: true,
-      startedAt: Date.now(),
-      finalized: false,
-      turnCount: 0,
-    };
-    return [...entries, mutate(created)];
+    return [...entries, mutate(newAssistant())];
   }
   const next = [...entries];
   next[index] = mutate(next[index] as AssistantEntry);
@@ -122,10 +127,19 @@ export default function App() {
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
   const [thinkingBusy, setThinkingBusy] = useState(false);
+  const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
+  const approval = approvalQueue[0] ?? null;
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  // Streaming text/thinking deltas land here and reach React at most once per
+  // animation frame. Every non-delta event flushes first so ordering (and the
+  // turn's final text) stays exact.
+  const pendingDeltaRef = useRef({ text: "", thinking: "" });
+  const frameRef = useRef<number | null>(null);
+  const abortedRef = useRef(false);
+  const answeredApprovalRef = useRef<string | null>(null);
 
   const loadComposerMeta = useCallback(async () => {
     try {
@@ -172,12 +186,85 @@ export default function App() {
     }
   }, [settingsOpen, loadComposerMeta]);
 
+  const flushDeltas = useCallback(() => {
+    if (frameRef.current !== null) {
+      window.cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+    const pending = pendingDeltaRef.current;
+    const text = pending.text;
+    const thinking = pending.thinking;
+    if (!text && !thinking) return;
+    pendingDeltaRef.current = { text: "", thinking: "" };
+    setEntries((previous) => {
+      let next = previous;
+      if (thinking) {
+        next = withLiveAssistant(next, (assistant) => {
+          const steps = [...assistant.steps];
+          let index = -1;
+          for (let i = steps.length - 1; i >= 0; i -= 1) {
+            const step = steps[i];
+            if (step.kind === "thinking" && step.running) {
+              index = i;
+              break;
+            }
+          }
+          if (index === -1) {
+            steps.push({
+              kind: "thinking",
+              id: uid("thinking"),
+              text: thinking,
+              running: true,
+            });
+          } else {
+            const step = steps[index];
+            if (step.kind === "thinking") {
+              steps[index] = { ...step, text: step.text + thinking };
+            }
+          }
+          return { ...assistant, steps };
+        });
+      }
+      if (text) {
+        next = withLiveAssistant(next, (assistant) => ({
+          ...assistant,
+          text: assistant.text + text,
+        }));
+      }
+      return next;
+    });
+  }, []);
+
+  const scheduleFlush = useCallback(() => {
+    if (frameRef.current !== null) return;
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null;
+      flushDeltas();
+    });
+  }, [flushDeltas]);
+
   const handleEvent = useCallback(
     (event: ChatEvent) => {
+      if (event.type === "text-delta") {
+        pendingDeltaRef.current.text += event.delta;
+        scheduleFlush();
+        return;
+      }
+      if (event.type === "thinking-delta") {
+        pendingDeltaRef.current.thinking += event.delta;
+        scheduleFlush();
+        return;
+      }
+      // Tool/error/settlement events are ordering-sensitive: everything the
+      // stream buffered belongs before them.
+      flushDeltas();
+
       switch (event.type) {
         case "turn-start":
           setRunning(true);
           setNow(Date.now());
+          setApprovalQueue([]);
+          abortedRef.current = false;
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
               const turnCount = (assistant.turnCount || 0) + 1;
@@ -202,36 +289,6 @@ export default function App() {
           );
           break;
 
-        case "thinking-delta":
-          setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => {
-              const steps = [...assistant.steps];
-              let index = -1;
-              for (let i = steps.length - 1; i >= 0; i -= 1) {
-                const step = steps[i];
-                if (step.kind === "thinking" && step.running) {
-                  index = i;
-                  break;
-                }
-              }
-              if (index === -1) {
-                steps.push({
-                  kind: "thinking",
-                  id: uid("thinking"),
-                  text: event.delta,
-                  running: true,
-                });
-              } else {
-                const step = steps[index];
-                if (step.kind === "thinking") {
-                  steps[index] = { ...step, text: step.text + event.delta };
-                }
-              }
-              return { ...assistant, steps };
-            }),
-          );
-          break;
-
         case "thinking-end":
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
@@ -252,13 +309,37 @@ export default function App() {
           );
           break;
 
-        case "text-delta":
+        case "context-inject":
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => ({
               ...assistant,
-              text: assistant.text + event.delta,
+              steps: [
+                {
+                  kind: "inject",
+                  id: uid("inject"),
+                  producer: event.producer,
+                  label: event.label,
+                  form: event.form,
+                  text: event.text,
+                },
+                ...assistant.steps,
+              ],
             })),
           );
+          break;
+
+        case "approval-ask":
+          answeredApprovalRef.current = null;
+          setApprovalQueue((queue) => [
+            ...queue,
+            {
+              requestId: event.request_id,
+              toolName: event.tool_name,
+              permissions: event.permissions,
+              justification: event.justification,
+              command: event.command ?? undefined,
+            },
+          ]);
           break;
 
         case "tool-start":
@@ -369,7 +450,6 @@ export default function App() {
                 ...assistant,
                 error: event.message,
               }),
-              false,
             ),
           );
           break;
@@ -382,7 +462,9 @@ export default function App() {
                 const produced =
                   assistant.text.trim().length > 0 ||
                   assistant.steps.some((step) => step.kind === "tool");
-                const aborted = Boolean(assistant.error && /abort/i.test(assistant.error));
+                const aborted =
+                  abortedRef.current ||
+                  Boolean(assistant.error && /abort/i.test(assistant.error));
                 return {
                   ...assistant,
                   live: false,
@@ -397,11 +479,30 @@ export default function App() {
           );
           setRunning(false);
           setFocusSignal((value) => value + 1);
+          setApprovalQueue([]);
+          break;
+
+        case "context":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => ({
+              ...assistant,
+              metrics: addContextUsage(assistant.metrics, event),
+            })),
+          );
           break;
 
         case "turn-end":
-        case "context":
           break;
+      }
+    },
+    [flushDeltas, scheduleFlush],
+  );
+
+  useEffect(
+    () => () => {
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
       }
     },
     [],
@@ -460,12 +561,21 @@ export default function App() {
       text,
       timestamp: Date.now(),
       attachments: picked.length
-        ? picked.map((file) => ({ name: file.name, path: "" }))
+        ? picked.map((file) => ({
+            name: file.name,
+            path: "",
+            previewUrl: file.type.startsWith("image/")
+              ? URL.createObjectURL(file)
+              : undefined,
+          }))
         : undefined,
       queued,
     };
     setEntries((previous) => {
-      if (!queued) return [...previous, entry];
+      if (!queued) {
+        // Paint the turn immediately so a send failure has a row to land on.
+        return [...previous, entry, newAssistant()];
+      }
       // A follow-up is admitted after the current turn settles. Close the
       // in-flight assistant entry so its later output can appear below the
       // queued message instead of growing above it.
@@ -497,29 +607,47 @@ export default function App() {
     }
     transport.send(text, picked).catch((error) => {
       setFiles((current) => (current.length ? current : picked));
+      const message = (error as Error).message || String(error);
       if (!queued) {
         setRunning(false);
-        setEntries((previous) =>
-          withLiveAssistant(
-            previous,
-            (assistant) => ({
-              ...assistant,
-              live: false,
-              finalized: true,
-              error: (error as Error).message || String(error),
-              stopReason: "error",
-            }),
-            false,
-          ),
-        );
       }
+      setEntries((previous) => {
+        const failed = (assistant: AssistantEntry): AssistantEntry => ({
+          ...assistant,
+          live: false,
+          finalized: true,
+          error: message,
+          stopReason: "error",
+        });
+        if (queued) {
+          // The failure belongs to the follow-up message, so put its error
+          // below that message instead of hijacking the in-flight turn.
+          return [...previous, failed(newAssistant())];
+        }
+        return withLiveAssistant(previous, failed);
+      });
     });
   };
 
   const stop = () => {
     if (!running) return;
+    abortedRef.current = true;
     void transport.abort();
   };
+
+  const answerApproval = useCallback(
+    (allowed: boolean) => {
+      const request = approval;
+      if (!request || answeredApprovalRef.current === request.requestId) return;
+      answeredApprovalRef.current = request.requestId;
+      setApprovalQueue((queue) => queue.filter((item) => item.requestId !== request.requestId));
+      setFocusSignal((value) => value + 1);
+      transport.answerApproval(request.requestId, allowed).catch(() => {
+        // The run may have been aborted; nothing else to announce.
+      });
+    },
+    [approval],
+  );
 
   const saveWorkdir = useCallback(async (next: string) => {
     const saved = await transport.applySettings({ workdir: next });
@@ -597,6 +725,13 @@ export default function App() {
     setFocusSignal((value) => value + 1);
   };
 
+  const latestUserId = [...entries]
+    .reverse()
+    .find((entry) => entry.kind === "user")?.id;
+  const latestAssistantId = [...entries]
+    .reverse()
+    .find((entry) => entry.kind === "assistant")?.id;
+
   return (
     <div className="app">
       <header className="topbar">
@@ -628,16 +763,26 @@ export default function App() {
           ) : null}
           {entries.map((entry) => {
             if (entry.kind === "user") {
-              return <UserRow key={entry.id} entry={entry} />;
+              return (
+                <UserRow
+                  key={entry.id}
+                  entry={entry}
+                  latest={entry.id === latestUserId}
+                />
+              );
             }
             if (entry.kind === "reminder") {
               return <ReminderRow key={entry.id} entry={entry} />;
             }
+            const live = entry.live && !entry.finalized;
             return (
               <AssistantView
                 key={entry.id}
                 entry={entry}
-                now={now}
+                latest={entry.id === latestAssistantId}
+                // Settled turns ignore the clock, so the memoized view and its
+                // Markdown skip the once-per-second timer re-render entirely.
+                now={live ? now : 0}
               />
             );
           })}
@@ -672,6 +817,8 @@ export default function App() {
         onThinkingChange={changeThinking}
         onPermissionChange={changePermission}
         focusSignal={focusSignal}
+        approval={approval}
+        onAnswerApproval={answerApproval}
       />
 
       <SettingsDialog

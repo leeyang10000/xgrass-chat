@@ -1,7 +1,7 @@
 //! The one conversation: agent construction, event translation, transcript
 //! persistence, and the RRULE scheduler.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -10,14 +10,18 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Utc;
+use futures::future::BoxFuture;
 use rpi_agent::events::AgentEvent;
-use rpi_agent::{async_stream_fn, Agent, AgentBuilder, AgentMessage, AgentTool};
+use rpi_agent::hooks::{default_convert_to_llm, AfterToolCall, BeforeToolCall};
+use rpi_agent::types::{AfterToolCallResult, BeforeToolCallResult};
+use rpi_agent::{async_stream_fn, Agent, AgentBuilder, AgentMessage, AgentTool, ConvertToLlm};
 use rpi_ai::model::{
     Model, OpenaiCompletionsCompat, OpenaiThinkingFormat, StreamingProtocolCompat,
 };
+use rpi_ai::provider::SimpleStreamOptions;
 use rpi_ai::providers::openai_completions::OpenAiCompletionsProvider;
 use rpi_ai::types::{
-    Api, Content, ImageContent, ImageContentType, ThinkingLevel, UserContent, UserMessage,
+    Api, Content, ImageContent, ImageContentType, Message, ThinkingLevel, UserContent, UserMessage,
 };
 use rpi_ai::Provider;
 use rpi_harness::skills::format_skills_for_system_prompt;
@@ -28,7 +32,7 @@ use rpi_tools::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 use xgrass_sandbox::Sandbox;
@@ -42,12 +46,13 @@ use crate::rrule;
 use crate::sandbox_env::SandboxedEnv;
 use crate::schedule::ScheduleStore;
 use crate::settings::{
-    env_value, Provider as SettingsProvider, ProviderInput, ProviderModel, Settings,
+    env_value, sanitize_api_key, Provider as SettingsProvider, ProviderInput, ProviderModel,
+    Settings,
 };
 use crate::store;
 use crate::tools::{
-    EventSender, McpCallTool, McpListTool, McpResourceTool, ScheduleCreateTool, ScheduleEditTool,
-    ScheduleListTool, ScheduleViewTool,
+    EscalatingTool, EventSender, McpCallTool, McpListTool, McpResourceTool, ScheduleCreateTool,
+    ScheduleEditTool, ScheduleListTool, ScheduleViewTool,
 };
 
 /// A file the user selected in the composer. Bytes travel as base64 so the
@@ -62,6 +67,10 @@ pub struct AttachmentInput {
 pub struct ChatService {
     inner: Arc<Inner>,
 }
+
+/// Pending `sandbox_permissions` escalations, keyed by request id. The hook
+/// waits on the receiver; `answer_approval` removes and wakes it.
+type ApprovalRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 
 /// Everything that is replaced when the user saves new settings.
 struct Runtime {
@@ -83,6 +92,7 @@ struct Inner {
     db: Db,
     events: broadcast::Sender<ChatEvent>,
     schedules: ScheduleStore,
+    approvals: ApprovalRegistry,
     busy: AtomicBool,
     started: AtomicBool,
     pump: Mutex<Option<CancellationToken>>,
@@ -137,8 +147,19 @@ impl ChatService {
 
         let schedules = ScheduleStore::load(&db).map_err(|e| format!("load schedules: {e}"))?;
         let messages = store::load_messages(&db);
-        let (events, _) = broadcast::channel::<ChatEvent>(1024);
-        let runtime = build_runtime(config, &schedules, events.clone(), messages).await?;
+        // Headroom for a webview that briefly stalls while it paints: the UI
+        // coalesces deltas per frame, so this buffer only has to absorb the
+        // bridge, not the render.
+        let (events, _) = broadcast::channel::<ChatEvent>(4096);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = build_runtime(
+            config,
+            &schedules,
+            events.clone(),
+            approvals.clone(),
+            messages,
+        )
+        .await?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -148,6 +169,7 @@ impl ChatService {
                 db,
                 events,
                 schedules,
+                approvals,
                 busy: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 pump: Mutex::new(None),
@@ -291,15 +313,9 @@ impl ChatService {
         if base_url.is_empty() {
             return Err("请先填写 API 地址，再获取。".into());
         }
-        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            return Err("API 地址需要以 http:// 或 https:// 开头".into());
-        }
+        validate_base_url(base_url)?;
 
-        let mut key = api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        let mut key = api_key.as_deref().and_then(sanitize_api_key);
         if key.is_none() {
             if let Some(id) = provider_id
                 .as_deref()
@@ -311,12 +327,15 @@ impl ChatService {
                     key = provider
                         .api_key
                         .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| env_value(&provider.env));
+                        .and_then(sanitize_api_key)
+                        .or_else(|| {
+                            env_value(&provider.env).and_then(|key| sanitize_api_key(&key))
+                        });
                 }
             }
+        }
+        if let Some(key) = key.as_deref() {
+            validate_api_key(key)?;
         }
 
         let url = format!("{}/models", base_url.trim_end_matches('/'));
@@ -395,26 +414,55 @@ impl ChatService {
         // No route is built in: DeepSeek is an ordinary catalog entry, so a
         // new or saved row is never flagged as protected.
         let builtin = false;
-        let existing_key = position.and_then(|index| settings.providers[index].api_key.clone());
+        let existing_key = position
+            .and_then(|index| settings.providers[index].api_key.as_deref())
+            .and_then(sanitize_api_key);
         let api_key = input
             .api_key
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+            .as_deref()
+            .and_then(sanitize_api_key)
             .or(existing_key);
+        if let Some(key) = api_key.as_deref() {
+            validate_api_key(key)?;
+        }
         let source = position
             .map(|index| settings.providers[index].source.clone())
             .filter(|source| source != "builtin")
             .unwrap_or_else(|| normalize_source(input.source.as_deref()).to_string());
+        let base_url_env = normalize_names(input.base_url_env);
         // A catalog route may be configured entirely through the provider's
-        // environment; a custom route has no default endpoint of its own.
-        if base_url.is_empty() && source == "custom" {
-            return Err("自定义模型 API 需要填写 API 地址".into());
-        }
-        if !base_url.is_empty()
-            && !base_url.starts_with("http://")
-            && !base_url.starts_with("https://")
-        {
-            return Err("API 地址需要以 http:// 或 https:// 开头".into());
+        // environment or the model's own catalog endpoint; a custom route has
+        // no default endpoint of its own. Without either source the request URL
+        // would stay relative and every send would fail with "builder error",
+        // so refuse to store the row.
+        if base_url.is_empty() {
+            if source == "custom" {
+                return Err("自定义模型 API 需要填写 API 地址".into());
+            }
+            let env_names = if base_url_env.is_empty() {
+                crate::provider_catalog::provider(&id)
+                    .map(|entry| entry.base_url_env.clone())
+                    .unwrap_or_default()
+            } else {
+                base_url_env.clone()
+            };
+            let mut model_ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+            let stored_model = (settings.active_provider.as_deref() == Some(id.as_str()))
+                .then(|| settings.active_model.clone())
+                .flatten()
+                .filter(|model| !model.trim().is_empty());
+            if let Some(model) = stored_model {
+                if !model_ids.contains(&model) {
+                    model_ids.push(model);
+                }
+            }
+            if env_value(&env_names).is_none()
+                && !crate::provider_catalog::can_resolve_url(&id, &model_ids)
+            {
+                return Err("请先在设置中填写 API 地址".into());
+            }
+        } else {
+            validate_base_url(base_url)?;
         }
         let provider = SettingsProvider {
             id: id.clone(),
@@ -425,7 +473,7 @@ impl ChatService {
             builtin,
             source,
             env: normalize_names(input.env),
-            base_url_env: normalize_names(input.base_url_env),
+            base_url_env,
             retry_mode: normalize_retry_mode(input.retry_mode.as_deref()),
         };
 
@@ -436,7 +484,9 @@ impl ChatService {
             .flatten()
             .filter(|model| !model.trim().is_empty());
         settings.active_provider = Some(id.clone());
-        settings.active_model = keep_model.or_else(|| models.first().map(|entry| entry.id.clone()));
+        settings.active_model = keep_model
+            .or_else(|| models.first().map(|entry| entry.id.clone()))
+            .or_else(|| crate::provider_catalog::default_model(&id).map(|entry| entry.id.clone()));
         match position {
             Some(index) => settings.providers[index] = provider,
             None => settings.providers.push(provider),
@@ -511,6 +561,7 @@ impl ChatService {
             config,
             &self.inner.schedules,
             self.inner.events.clone(),
+            self.inner.approvals.clone(),
             messages,
         )
         .await?;
@@ -564,6 +615,23 @@ impl ChatService {
 
     pub fn abort(&self) {
         self.agent().abort();
+    }
+
+    /// Resolve one pending sandbox escalation. The waiting tool call resumes
+    /// (allowed) or is blocked with a tool error (denied).
+    pub fn answer_approval(&self, request_id: &str, allowed: bool) -> Result<(), String> {
+        let sender = self
+            .inner
+            .approvals
+            .lock()
+            .expect("approvals lock")
+            .remove(request_id);
+        match sender {
+            Some(sender) => sender
+                .send(allowed)
+                .map_err(|_| "审批请求已失效".to_string()),
+            None => Err("审批请求不存在或已失效".to_string()),
+        }
     }
 
     fn agent(&self) -> Agent {
@@ -631,7 +699,7 @@ impl ChatService {
         tokio::spawn(async move {
             let mut turn: u64 = 0;
             let mut run_started = Instant::now();
-            let mut turn_started = Instant::now();
+            let mut timing = StreamTiming::new(Instant::now());
             loop {
                 tokio::select! {
                     biased;
@@ -643,10 +711,17 @@ impl ChatService {
                                 &events,
                                 &mut turn,
                                 &mut run_started,
-                                &mut turn_started,
+                                &mut timing,
                             );
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            // `recv` already advanced the cursor to the oldest
+                            // retained event, so the next iteration resumes the
+                            // backlog instead of skipping it. The skipped count
+                            // is genuinely lost deltas; surface it rather than
+                            // hiding the stall.
+                            warn!("agent event pump lagged {skipped} events; resuming at oldest retained");
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
                 }
@@ -900,6 +975,7 @@ async fn build_runtime(
     config: Config,
     schedules: &ScheduleStore,
     events: EventSender,
+    approvals: ApprovalRegistry,
     messages: Vec<AgentMessage>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -928,17 +1004,26 @@ async fn build_runtime(
     let model = build_model(&config);
     let provider = Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
         config.provider.clone(),
-        config.api_key.clone(),
+        config.api_key.as_deref().and_then(sanitize_api_key),
         reqwest::Client::new(),
         vec![model.clone()],
     ));
     let stream_fn = async_stream_fn(move |model, ctx, opts| {
         let provider = Arc::clone(&provider);
-        Box::pin(async move { provider.stream_simple(model, ctx, opts).await })
+        // rpi-ai 1.1.0 keeps `session_id` on the options but does not turn it
+        // into OpenCode's required routing header; pi-ai 1.8.0 does. Patch
+        // here so opencode-go (and a custom route pointed at opencode.ai)
+        // matches harness instead of 400 MissingSessionID.
+        let mut opts = opts.clone();
+        apply_opencode_session_header(model, &mut opts);
+        Box::pin(async move { provider.stream_simple(model, ctx, &opts).await })
     });
 
-    let tools = build_tools(&config, schedules, events, env, mcp.clone());
+    let tools = build_tools(&config, schedules, events.clone(), env.clone(), mcp.clone());
     let system_prompt = system_prompt(&config, &skills);
+    let convert = time_context_convert(events.clone());
+    let before_tool_call = approval_before_tool(approvals, events, env.clone());
+    let after_tool_call = approval_after_tool(env);
     let agent = AgentBuilder::new()
         .model(model)
         .thinking_level(config.thinking)
@@ -947,6 +1032,9 @@ async fn build_runtime(
         .messages(messages)
         .session_id("xgrass-single")
         .async_stream_fn(stream_fn)
+        .convert_to_llm(convert)
+        .before_tool_call(before_tool_call)
+        .after_tool_call(after_tool_call)
         .build()
         .map_err(|e| format!("build agent: {e}"))?;
 
@@ -960,7 +1048,10 @@ async fn build_runtime(
 
 /// Sending needs a route the user added; there is no built-in fallback
 /// endpoint. An empty provider list is a valid state, so report it clearly
-/// instead of silently talking to a default host.
+/// instead of silently talking to a default host. The URL and key are checked
+/// here because `rpi-ai` builds the request before any network call: an empty
+/// or relative URL and a non-header-safe key both surface only as
+/// `failed to encode request: builder error`.
 fn ensure_provider_configured(config: &Config) -> Result<(), String> {
     if config.provider.trim().is_empty() {
         return Err("请先在设置中添加模型提供商".into());
@@ -968,7 +1059,87 @@ fn ensure_provider_configured(config: &Config) -> Result<(), String> {
     if config.model.trim().is_empty() {
         return Err("请先在设置中选择模型".into());
     }
+    // This shell speaks one protocol. A catalog model that declares another
+    // (Anthropic, Gemini, Responses, Bedrock) would be sent with the wrong
+    // request shape, so stop before the opaque provider error.
+    if let Some(api) = crate::provider_catalog::model_api(&config.provider, &config.model) {
+        if api != "openai-completions" {
+            return Err(format!(
+                "当前版本只支持 OpenAI Chat Completions 协议；模型 {} 使用 {api}。",
+                config.model
+            ));
+        }
+    }
+    validate_base_url(&config.base_url)?;
+    let key = config
+        .api_key
+        .as_deref()
+        .and_then(sanitize_api_key)
+        .ok_or_else(|| "请先填写 API 密钥".to_string())?;
+    validate_api_key(&key)
+}
+
+/// Requirement: an absolute http(s) URL with a host. `reqwest` refuses
+/// relative URLs, which is what an empty `base_url` becomes in `rpi-ai`.
+fn validate_base_url(base_url: &str) -> Result<(), String> {
+    let base_url = base_url.trim();
+    if base_url.is_empty() {
+        return Err("请先在设置中填写 API 地址".into());
+    }
+    let parsed =
+        reqwest::Url::parse(base_url).map_err(|_| "API 地址不是有效的 http(s) 地址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("API 地址不是有效的 http(s) 地址".into());
+    }
     Ok(())
+}
+
+/// `rpi-ai` sends the key as `Bearer {key}`. Newlines, quotes, a BOM or
+/// non-ASCII characters make `HeaderValue` reject it, so catch them before the
+/// opaque builder error appears.
+fn validate_api_key(key: &str) -> Result<(), String> {
+    reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+        .map(|_| ())
+        .map_err(|_| "API 密钥包含无法作为请求头发送的字符".to_string())
+}
+
+/// Whether this request is aimed at OpenCode, matching pi-ai's `isOpenCode`.
+fn is_opencode_target(provider: &str, base_url: &str) -> bool {
+    let provider = provider.trim();
+    if provider.eq_ignore_ascii_case("opencode") || provider.eq_ignore_ascii_case("opencode-go") {
+        return true;
+    }
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.eq_ignore_ascii_case("opencode.ai"))
+        })
+        .unwrap_or(false)
+}
+
+/// Add `x-opencode-session` when pi-ai would: a session id is present, the
+/// target is OpenCode, and the caller has not already set the header.
+fn apply_opencode_session_header(model: &Model, opts: &mut SimpleStreamOptions) {
+    let session = opts
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(session) = session else {
+        return;
+    };
+    if !is_opencode_target(&model.provider, &model.base_url) {
+        return;
+    }
+    let headers = opts.headers.get_or_insert_with(BTreeMap::new);
+    if headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("x-opencode-session"))
+    {
+        return;
+    }
+    headers.insert("x-opencode-session".into(), session.to_string());
 }
 
 fn build_model(config: &Config) -> Model {
@@ -977,7 +1148,7 @@ fn build_model(config: &Config) -> Model {
         config.model.clone(),
         Api::OpenaiCompletions,
         config.provider.clone(),
-        config.base_url.clone(),
+        config.base_url.trim().to_string(),
     );
     model.reasoning = config.thinking != ThinkingLevel::Off;
     model.context_window = 128_000;
@@ -1007,13 +1178,13 @@ fn build_tools(
     let ctx = ExecutionToolContext::new(env_dyn, Some(mut_env));
 
     let mut tools: Vec<Arc<dyn AgentTool>> = vec![
-        create_read_tool(&ctx, None),
-        create_write_tool(&ctx),
-        create_edit_tool(&ctx),
-        create_bash_tool(&ctx, None),
+        EscalatingTool::wrap(create_read_tool(&ctx, None)),
+        EscalatingTool::wrap(create_write_tool(&ctx)),
+        EscalatingTool::wrap(create_edit_tool(&ctx)),
+        EscalatingTool::wrap(create_bash_tool(&ctx, None)),
     ];
     if cfg!(windows) {
-        tools.push(create_powershell_tool(&ctx));
+        tools.push(EscalatingTool::wrap(create_powershell_tool(&ctx)));
     }
     tools.push(ScheduleCreateTool::new(schedules.clone(), events.clone()));
     tools.push(ScheduleListTool::new(schedules.clone()));
@@ -1025,16 +1196,166 @@ fn build_tools(
     tools
 }
 
+/// How often the time context is (re)injected into the model conversation.
+const TIME_CONTEXT_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// A real context injection before each LLM request: when ten minutes have
+/// passed (or this is the first call), prepend a user `<system-reminder>` with
+/// the current time and tell the UI. The message only exists at the provider
+/// boundary, so it never shows up as a user bubble in the transcript.
+fn time_context_convert(events: EventSender) -> ConvertToLlm {
+    let last = Arc::new(Mutex::new(None::<Instant>));
+    Arc::new(move |messages: Vec<AgentMessage>| {
+        let events = events.clone();
+        let last = last.clone();
+        Box::pin(async move {
+            let mut converted: Vec<Message> = default_convert_to_llm(messages);
+            let due = {
+                let mut guard = last.lock().expect("time-context lock");
+                let due = guard
+                    .map(|at: Instant| at.elapsed() >= TIME_CONTEXT_INTERVAL)
+                    .unwrap_or(true);
+                if due {
+                    *guard = Some(Instant::now());
+                }
+                due
+            };
+            if due {
+                let local = chrono::Local::now();
+                let utc = Utc::now();
+                let zone = local.format("%Z");
+                let body = format!(
+                    "Time sampled while preparing: {}[{}]",
+                    local.to_rfc3339(),
+                    zone
+                );
+                let _ = events.send(ChatEvent::ContextInject {
+                    producer: "time-context".into(),
+                    label: "time-context".into(),
+                    form: "snapshot".into(),
+                    text: body.clone(),
+                });
+                let content = format!("<system-reminder>\n{body}\n</system-reminder>");
+                let reminder = Message::User(UserMessage::new(
+                    UserContent::Text(content),
+                    utc.timestamp_millis(),
+                ));
+                // Put the clock just before the newest user message, where the
+                // harness pre-step injection lands, instead of at the very top.
+                let index = converted
+                    .iter()
+                    .rposition(|message| matches!(message, Message::User(_)))
+                    .unwrap_or(converted.len());
+                converted.insert(index, reminder);
+            }
+            converted
+        }) as BoxFuture<'static, Vec<Message>>
+    })
+}
+
+/// Wait for the user's answer when a tool asks to leave the sandbox for one
+/// call. Approval is scoped to that tool call id.
+fn approval_before_tool(
+    approvals: ApprovalRegistry,
+    events: EventSender,
+    env: Arc<SandboxedEnv>,
+) -> BeforeToolCall {
+    Arc::new(move |ctx, signal| {
+        let approvals = approvals.clone();
+        let events = events.clone();
+        let env = env.clone();
+        let args = ctx.args.clone();
+        let tool_name = ctx.tool_call.name.clone();
+        let tool_call_id = ctx.tool_call.id.clone();
+        Box::pin(async move {
+            let object = args.as_object()?;
+            let permissions = object
+                .get("sandbox_permissions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?
+                .to_string();
+            let justification = object
+                .get("justification")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            let command = ["command", "script", "path", "file_path"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(Value::as_str))
+                .map(str::to_string);
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let (sender, receiver) = oneshot::channel();
+            approvals
+                .lock()
+                .expect("approvals lock")
+                .insert(request_id.clone(), sender);
+            let _ = events.send(ChatEvent::ApprovalAsk {
+                request_id: request_id.clone(),
+                tool_name: tool_name.clone(),
+                permissions: permissions.clone(),
+                justification: justification.clone(),
+                command,
+            });
+            let allowed = tokio::select! {
+                result = receiver => result.unwrap_or(false),
+                _ = signal.cancelled() => false,
+            };
+            approvals
+                .lock()
+                .expect("approvals lock")
+                .remove(&request_id);
+
+            let mut stripped = object.clone();
+            stripped.remove("sandbox_permissions");
+            stripped.remove("justification");
+            if allowed {
+                env.begin_escalation(&tool_call_id);
+                Some(BeforeToolCallResult {
+                    args: Some(Value::Object(stripped)),
+                    ..BeforeToolCallResult::default()
+                })
+            } else {
+                Some(BeforeToolCallResult {
+                    block: true,
+                    reason: Some(
+                        "用户拒绝了这次越权请求。请在不越权的前提下继续，或说明需要用户手动处理。"
+                            .to_string(),
+                    ),
+                    terminate: false,
+                    args: Some(Value::Object(stripped)),
+                })
+            }
+        }) as BoxFuture<'static, Option<BeforeToolCallResult>>
+    })
+}
+
+fn approval_after_tool(env: Arc<SandboxedEnv>) -> AfterToolCall {
+    Arc::new(move |ctx, _signal| {
+        let env = env.clone();
+        let tool_call_id = ctx.tool_call.id.clone();
+        Box::pin(async move {
+            env.end_escalation(&tool_call_id);
+            None::<AfterToolCallResult>
+        }) as BoxFuture<'static, Option<AfterToolCallResult>>
+    })
+}
+
 fn permission_policy(config: &Config) -> String {
+    let escalation = "If a tool call is denied by this policy, you may retry the same call once with the extra arguments \
+                      `sandbox_permissions: \"danger-full-access\"` and `justification: \"<one sentence>\"`. The user \
+                      is asked to approve that single call. Never add these arguments before a denial.";
     match config.permission {
-        xgrass_sandbox::SandboxMode::ReadOnly => "File policy: read-only. The OS sandbox denies every write, \
-             edit, delete and directory creation, and shell commands that write files. Reading is allowed. \
-             Do not attempt to bypass the sandbox."
-            .to_string(),
+        xgrass_sandbox::SandboxMode::ReadOnly => format!(
+            "File policy: read-only. The OS sandbox denies every write, edit, delete and directory creation, \
+             and shell commands that write files. Reading is allowed. Do not attempt to bypass the sandbox. \
+             {escalation}"
+        ),
         xgrass_sandbox::SandboxMode::WorkspaceWrite => format!(
             "File policy: workspace-write. File tools may write only under {} or the platform temp \
              directory; shell commands are confined to {} and a private temp directory. Reads are \
-             allowed. Do not attempt to bypass the sandbox.",
+             allowed. Do not attempt to bypass the sandbox. {escalation}",
             config.workdir.display(),
             config.workdir.display()
         ),
@@ -1045,10 +1366,8 @@ fn permission_policy(config: &Config) -> String {
 }
 
 fn system_prompt(config: &Config, skills: &[Skill]) -> String {
-    let now = Utc::now();
     let mut prompt = format!(
         "You are Xgrass, a single-conversation desktop assistant.\n\
-         Current time: {utc} UTC (local: {local}).\n\
          Workspace: {workdir}\n\
          You can read, write, edit files and run bash/powershell in the workspace.\n\
          {policy}\n\
@@ -1066,8 +1385,6 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
          - Use mcp_list to list configured servers or discover a server's tools.\n\
          - Use mcp_call with server/tool/arguments to invoke a discovered MCP tool.\n\
          - Use mcp_resource to list/read MCP resources.\n",
-        utc = now.format("%Y-%m-%d %H:%M:%S"),
-        local = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         workdir = config.workdir.display(),
         policy = permission_policy(config),
         boundaries = "Sandbox boundaries (same as DeepSeek Harness): reads and network are not isolated; \
@@ -1087,12 +1404,54 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
     prompt
 }
 
+/// Wall-clock marks for one assistant turn. The pump resets it on each
+/// `TurnStart`, records the first non-empty thinking/text delta, and turns the
+/// marks into TTFT/decode when the call's `Done` arrives.
+struct StreamTiming {
+    turn_started: Instant,
+    first_token: Option<Instant>,
+}
+
+impl StreamTiming {
+    fn new(now: Instant) -> Self {
+        Self {
+            turn_started: now,
+            first_token: None,
+        }
+    }
+
+    fn turn_start(&mut self, now: Instant) {
+        self.turn_started = now;
+        self.first_token = None;
+    }
+
+    fn delta(&mut self, now: Instant, delta: &str) {
+        if self.first_token.is_none() && !delta.trim().is_empty() {
+            self.first_token = Some(now);
+        }
+    }
+
+    /// `(first_token_ms, decode_ms)` for the LLM call that just finished, then
+    /// clear the mark so a repeated `Done` cannot count the same call twice.
+    fn done(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
+        let first = self.first_token.take();
+        let first_token_ms =
+            first.map(|at| at.saturating_duration_since(self.turn_started).as_millis() as u64);
+        let decode_ms = first.map(|at| now.saturating_duration_since(at).as_millis() as u64);
+        (first_token_ms, decode_ms)
+    }
+
+    fn turn_elapsed_ms(&self) -> u64 {
+        self.turn_started.elapsed().as_millis() as u64
+    }
+}
+
 fn handle_agent_event(
     event: AgentEvent,
     events: &broadcast::Sender<ChatEvent>,
     turn: &mut u64,
     run_started: &mut Instant,
-    turn_started: &mut Instant,
+    timing: &mut StreamTiming,
 ) {
     match event {
         AgentEvent::AgentStart => {
@@ -1100,7 +1459,7 @@ fn handle_agent_event(
         }
         AgentEvent::TurnStart => {
             *turn += 1;
-            *turn_started = Instant::now();
+            timing.turn_start(Instant::now());
             let _ = events.send(ChatEvent::TurnStart { turn: *turn });
         }
         AgentEvent::MessageUpdate {
@@ -1111,18 +1470,23 @@ fn handle_agent_event(
                 let _ = events.send(ChatEvent::ThinkingStart);
             }
             rpi_ai::AssistantMessageEvent::ThinkingDelta { delta, .. } => {
+                timing.delta(Instant::now(), &delta);
                 let _ = events.send(ChatEvent::ThinkingDelta { delta });
             }
             rpi_ai::AssistantMessageEvent::ThinkingEnd { .. } => {
                 let _ = events.send(ChatEvent::ThinkingEnd);
             }
             rpi_ai::AssistantMessageEvent::TextDelta { delta, .. } => {
+                timing.delta(Instant::now(), &delta);
                 let _ = events.send(ChatEvent::TextDelta { delta });
             }
             rpi_ai::AssistantMessageEvent::Done { message, .. } => {
+                let (first_token_ms, decode_ms) = timing.done(Instant::now());
                 let _ = events.send(ChatEvent::Context {
                     input_tokens: Some(message.usage.input.max(0) as u64),
                     output_tokens: Some(message.usage.output.max(0) as u64),
+                    first_token_ms,
+                    decode_ms,
                 });
             }
             rpi_ai::AssistantMessageEvent::Error { error, .. } => {
@@ -1191,7 +1555,7 @@ fn handle_agent_event(
             }
             let _ = events.send(ChatEvent::TurnEnd {
                 turn: *turn,
-                duration_ms: turn_started.elapsed().as_millis() as u64,
+                duration_ms: timing.turn_elapsed_ms(),
             });
         }
         AgentEvent::AgentEnd { .. } => {
@@ -1243,6 +1607,125 @@ mod tests {
             data_dir: dir.to_path_buf(),
             port: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn escalation_arguments_reach_the_shell_and_file_schemas() {
+        let dir = temp_dir();
+        let db = crate::db::Db::open(&dir.join("xgrass.db")).unwrap();
+        let store = ScheduleStore::load(&db).unwrap();
+        let cfg = config(&dir);
+        std::fs::create_dir_all(&cfg.workdir).unwrap();
+        let sandbox =
+            Sandbox::new(xgrass_sandbox::SandboxMode::WorkspaceWrite, &cfg.workdir).unwrap();
+        let env = Arc::new(SandboxedEnv::new(
+            Arc::new(OsExecutionEnv::with_cwd(cfg.workdir.clone())),
+            sandbox,
+        ));
+        let (tx, _rx) = broadcast::channel(8);
+        let tools = build_tools(&cfg, &store, tx, env, McpManager::new(cfg.workdir.clone()));
+        for name in ["bash", "read", "write", "edit"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.schema().name == name)
+                .unwrap_or_else(|| panic!("{name} tool is missing"));
+            assert!(
+                tool.schema().parameters.0["properties"]["sandbox_permissions"].is_object(),
+                "{name} schema lacks sandbox_permissions"
+            );
+            assert!(
+                tool.schema().parameters.0["properties"]["justification"].is_object(),
+                "{name} schema lacks justification"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn time_context_injects_once_before_the_last_user_message() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let convert = time_context_convert(tx);
+        let messages = vec![
+            AgentMessage::User(UserMessage::new(UserContent::Text("old".into()), 1)),
+            AgentMessage::User(UserMessage::new(UserContent::Text("new".into()), 2)),
+        ];
+        let converted = convert(messages.clone()).await;
+        assert_eq!(converted.len(), 3);
+        let reminder = match &converted[1] {
+            Message::User(user) => match &user.content {
+                UserContent::Text(text) => text.clone(),
+                UserContent::Blocks(_) => panic!("expected text reminder"),
+            },
+            other => panic!("expected a user reminder, got {other:?}"),
+        };
+        assert!(reminder.contains("<system-reminder>"));
+        assert!(reminder.contains("Time sampled while preparing:"));
+        assert!(matches!(converted[0], Message::User(_)));
+        match rx.try_recv() {
+            Ok(ChatEvent::ContextInject {
+                producer, label, form, ..
+            }) => {
+                assert_eq!(producer, "time-context");
+                assert_eq!(label, "time-context");
+                assert_eq!(form, "snapshot");
+            }
+            other => panic!("expected ContextInject, got {other:?}"),
+        }
+
+        // A second request within ten minutes neither injects nor announces.
+        let again = convert(messages).await;
+        assert_eq!(again.len(), 2);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn timing_measures_first_token_and_decode() {
+        let start = Instant::now();
+        let mut timing = StreamTiming::new(start);
+        timing.turn_start(start);
+        // Whitespace-only chunks are not the first token.
+        timing.delta(start + Duration::from_millis(100), "  \n");
+        timing.delta(start + Duration::from_millis(198), "你");
+        timing.delta(start + Duration::from_millis(250), "好");
+        // 2168 - 198 = 1970ms of decoding.
+        let done = start + Duration::from_millis(2168);
+        assert_eq!(timing.done(done), (Some(198), Some(1970)));
+    }
+
+    #[test]
+    fn each_llm_call_resets_timing_and_ignores_repeated_done() {
+        let start = Instant::now();
+        let mut timing = StreamTiming::new(start);
+        timing.turn_start(start);
+        timing.delta(start + Duration::from_millis(200), "a");
+        assert_eq!(
+            timing.done(start + Duration::from_millis(800)),
+            (Some(200), Some(600))
+        );
+        // A repeated Done must not count the same call twice.
+        assert_eq!(
+            timing.done(start + Duration::from_millis(900)),
+            (None, None)
+        );
+
+        // The next LLM call in the same round has its own TurnStart.
+        timing.turn_start(start + Duration::from_millis(2000));
+        timing.delta(start + Duration::from_millis(2250), "b");
+        assert_eq!(
+            timing.done(start + Duration::from_millis(2750)),
+            (Some(250), Some(500))
+        );
+    }
+
+    #[test]
+    fn calls_without_text_have_no_timing() {
+        let start = Instant::now();
+        let mut timing = StreamTiming::new(start);
+        timing.turn_start(start);
+        assert_eq!(
+            timing.done(start + Duration::from_millis(700)),
+            (None, None)
+        );
     }
 
     #[test]
@@ -1355,6 +1838,250 @@ mod tests {
         );
     }
 
+    #[test]
+    fn provider_route_validation_reports_clear_errors() {
+        let dir = temp_dir();
+        let mut cfg = config(&dir);
+        cfg.api_key = Some("sk-test".into());
+
+        cfg.base_url = String::new();
+        assert!(ensure_provider_configured(&cfg)
+            .unwrap_err()
+            .contains("请先在设置中填写 API 地址"));
+
+        cfg.base_url = "api.example.com/v1".into();
+        assert!(ensure_provider_configured(&cfg)
+            .unwrap_err()
+            .contains("不是有效的 http(s) 地址"));
+
+        cfg.base_url = "ftp://example.com".into();
+        assert!(ensure_provider_configured(&cfg)
+            .unwrap_err()
+            .contains("不是有效的 http(s) 地址"));
+
+        cfg.base_url = "https://example.invalid".into();
+        cfg.api_key = None;
+        assert!(ensure_provider_configured(&cfg)
+            .unwrap_err()
+            .contains("请先填写 API 密钥"));
+
+        cfg.api_key = Some("sk-密钥".into());
+        assert!(ensure_provider_configured(&cfg)
+            .unwrap_err()
+            .contains("无法作为请求头发送的字符"));
+
+        // Paste artifacts are sanitized instead of failing the send.
+        cfg.api_key = Some("  \"sk-test\"\n".into());
+        assert!(ensure_provider_configured(&cfg).is_ok());
+    }
+
+    #[test]
+    fn catalog_protocol_gate_rejects_non_completions_models() {
+        let dir = temp_dir();
+        let mut cfg = config(&dir);
+        cfg.provider = "opencode-go".into();
+        cfg.model = "deepseek-v4.1-flash".into();
+        cfg.base_url = "https://opencode.ai/inference/go/openai/v1".into();
+        cfg.api_key = Some("sk-test".into());
+        assert!(ensure_provider_configured(&cfg).is_ok());
+
+        cfg.model = "claude-haiku-5-5".into();
+        let error = ensure_provider_configured(&cfg).unwrap_err();
+        assert!(error.contains("只支持 OpenAI Chat Completions"));
+        assert!(error.contains("anthropic-messages"));
+    }
+
+    #[test]
+    fn opencode_go_sends_the_required_session_header() {
+        let mut model = Model::new(
+            "deepseek-v4.1-flash",
+            "DeepSeek V4.1 Flash",
+            Api::OpenaiCompletions,
+            "opencode-go",
+            "https://opencode.ai/inference/go/openai/v1",
+        );
+        let mut opts = SimpleStreamOptions {
+            session_id: Some("xgrass-single".into()),
+            ..SimpleStreamOptions::default()
+        };
+        apply_opencode_session_header(&model, &mut opts);
+        assert_eq!(
+            opts.headers
+                .as_ref()
+                .and_then(|headers| headers.get("x-opencode-session"))
+                .map(String::as_str),
+            Some("xgrass-single")
+        );
+
+        opts.headers = Some(BTreeMap::from([(
+            "X-OpenCode-Session".into(),
+            "already-set".into(),
+        )]));
+        apply_opencode_session_header(&model, &mut opts);
+        assert_eq!(
+            opts.headers
+                .as_ref()
+                .and_then(|headers| headers.get("X-OpenCode-Session"))
+                .map(String::as_str),
+            Some("already-set")
+        );
+
+        model.provider = "deepseek".into();
+        model.base_url = "https://api.deepseek.com".into();
+        opts.headers = None;
+        apply_opencode_session_header(&model, &mut opts);
+        assert!(opts.headers.is_none());
+
+        model.provider = "custom-go".into();
+        model.base_url = "https://opencode.ai/inference/go/openai/v1".into();
+        apply_opencode_session_header(&model, &mut opts);
+        assert_eq!(
+            opts.headers
+                .as_ref()
+                .and_then(|headers| headers.get("x-opencode-session"))
+                .map(String::as_str),
+            Some("xgrass-single")
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_go_blank_saved_url_resolves_the_selected_model_endpoint() {
+        let dir = temp_dir();
+        let mut cfg = config(&dir);
+        cfg.provider = String::new();
+        cfg.model = String::new();
+        cfg.base_url = String::new();
+        cfg.api_key = None;
+        let service = ChatService::new(cfg).await.unwrap();
+
+        service
+            .save_provider(ProviderInput {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: Some("catalog".into()),
+                env: vec![],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap();
+        service
+            .select_model("opencode-go", "deepseek-v4.1-flash")
+            .await
+            .unwrap();
+
+        let view = service.settings();
+        assert_eq!(view["model"], "deepseek-v4.1-flash");
+        assert_eq!(
+            view["baseUrl"],
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(view["hasApiKey"], true);
+        assert!(ensure_provider_configured(
+            &service.inner.runtime.read().expect("runtime lock").config
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deepseek_blank_saved_url_resolves_the_provider_default() {
+        let dir = temp_dir();
+        let mut cfg = config(&dir);
+        cfg.provider = String::new();
+        cfg.model = String::new();
+        cfg.base_url = String::new();
+        cfg.api_key = None;
+        let service = ChatService::new(cfg).await.unwrap();
+
+        service
+            .save_provider(ProviderInput {
+                id: "deepseek".into(),
+                display_name: "DeepSeek".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: Some("catalog".into()),
+                env: vec![],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap();
+
+        let view = service.settings();
+        assert_eq!(view["baseUrl"], "https://api.deepseek.com");
+        assert!(ensure_provider_configured(
+            &service.inner.runtime.read().expect("runtime lock").config
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_provider_rejects_unencodable_url_and_key() {
+        let dir = temp_dir();
+        let service = ChatService::new(config(&dir)).await.unwrap();
+
+        let relative = service
+            .save_provider(ProviderInput {
+                id: "gateway".into(),
+                display_name: "Gateway".into(),
+                base_url: "api.example.com/v1".into(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: Some("custom".into()),
+                env: vec![],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(relative.contains("不是有效的 http(s) 地址"));
+
+        let bad_key = service
+            .save_provider(ProviderInput {
+                id: "gateway".into(),
+                display_name: "Gateway".into(),
+                base_url: "https://api.example.com/v1".into(),
+                api_key: Some("sk-密钥".into()),
+                models: vec![],
+                source: Some("custom".into()),
+                env: vec![],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(bad_key.contains("无法作为请求头发送的字符"));
+
+        std::env::set_var(
+            "XGRASS_TEST_SAVE_PROVIDER_BASE_URL",
+            "https://env-route.example/v1",
+        );
+        let saved = service
+            .save_provider(ProviderInput {
+                id: "azure".into(),
+                display_name: "Azure".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: Some("catalog".into()),
+                env: vec![],
+                base_url_env: vec!["XGRASS_TEST_SAVE_PROVIDER_BASE_URL".into()],
+                retry_mode: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved["activeProvider"], "azure");
+        std::env::remove_var("XGRASS_TEST_SAVE_PROVIDER_BASE_URL");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn an_empty_provider_list_errors_and_deepseek_is_deletable() {
         let dir = temp_dir();
@@ -1367,6 +2094,44 @@ mod tests {
         // No built-in fallback: sending asks the user to add a provider.
         let error = service.send_user_text("你好").unwrap_err();
         assert!(error.contains("请先在设置中添加模型提供商"));
+
+        // A catalog route resolves its endpoint from the model catalog; a
+        // route whose catalog has neither endpoints nor an environment
+        // endpoint still cannot be saved.
+        let saved = service
+            .save_provider(ProviderInput {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: Some("catalog".into()),
+                env: vec![],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved["activeProvider"], "opencode-go");
+        // Leave the list empty again: the rest of the test starts from no
+        // provider and expects DeepSeek to be the only row it adds.
+        service.delete_provider("opencode-go").await.unwrap();
+
+        let blank = service
+            .save_provider(ProviderInput {
+                id: "azure".into(),
+                display_name: "Azure".into(),
+                base_url: String::new(),
+                api_key: None,
+                models: vec![],
+                source: Some("catalog".into()),
+                env: vec![],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(blank.contains("请先在设置中填写 API 地址"));
 
         // DeepSeek is now added like any other catalog route.
         let saved = service

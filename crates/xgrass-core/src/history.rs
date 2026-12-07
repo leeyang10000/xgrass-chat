@@ -28,6 +28,15 @@ struct AttachmentRef {
     path: String,
 }
 
+/// Token totals for one assistant message. Timing is live-only, so a reloaded
+/// transcript shows the usage numbers without first-token/decode figures.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageView {
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 enum TranscriptItem {
@@ -48,6 +57,8 @@ enum TranscriptItem {
         stop_reason: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<UsageView>,
     },
 }
 
@@ -96,6 +107,12 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
                     StopReason::Aborted => "aborted",
                 }
                 .to_string();
+                let input_tokens = assistant.usage.input.max(0) as u64;
+                let output_tokens = assistant.usage.output.max(0) as u64;
+                let usage = (input_tokens > 0 || output_tokens > 0).then_some(UsageView {
+                    input_tokens,
+                    output_tokens,
+                });
                 items.push(TranscriptItem::Assistant {
                     text,
                     thinking,
@@ -103,6 +120,7 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
                     tools,
                     stop_reason,
                     error: assistant.error_message.clone(),
+                    usage,
                 });
                 last_assistant = Some(items.len() - 1);
             }
@@ -219,5 +237,17 @@ mod tests {
         let (body, attachments) = split_attachments("只有文字");
         assert_eq!(body, "只有文字");
         assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn assistant_usage_uses_camel_case_and_skips_zero() {
+        let json = serde_json::to_value(&UsageView {
+            input_tokens: 16274,
+            output_tokens: 302,
+        })
+        .unwrap();
+        assert_eq!(json["inputTokens"], 16274);
+        assert_eq!(json["outputTokens"], 302);
+        assert!(json.get("input_tokens").is_none());
     }
 }

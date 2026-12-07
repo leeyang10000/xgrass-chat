@@ -104,6 +104,20 @@ impl Provider {
     }
 }
 
+/// Normalize a pasted API key. Dashboard copies often carry a BOM,
+/// surrounding quotes, stray whitespace or a trailing newline; those bytes are
+/// illegal in an `Authorization` header and `reqwest` only reports the opaque
+/// "builder error". Remaining non-ASCII characters are rejected when the key
+/// is used, not silently dropped.
+pub fn sanitize_api_key(raw: &str) -> Option<String> {
+    let filtered: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '\u{feff}')
+        .collect();
+    let key = filtered.trim_matches(|c: char| c == '"' || c == '\'' || c == '`');
+    (!key.is_empty()).then(|| key.to_string())
+}
+
 /// The first non-empty environment value among `names`.
 pub fn env_value(names: &[String]) -> Option<String> {
     names.iter().find_map(|name| {
@@ -295,24 +309,35 @@ impl Settings {
             .and_then(|id| self.provider(id));
         if let Some(provider) = active {
             config.provider = provider.id.clone();
-            config.base_url = if provider.base_url.trim().is_empty() {
-                config.base_url.clone()
-            } else {
-                provider.base_url.trim().to_string()
-            };
-            // A saved key wins; otherwise the provider's own environment
-            // variables supply it. A provider must not inherit another
-            // provider's credential.
-            config.api_key = nonempty(&provider.api_key).or_else(|| env_value(&provider.env));
-            if let Some(model) = self
+            // Resolve the model before the URL: harness picks the endpoint from
+            // the model's own catalog row when the provider has no overrides.
+            let model = self
                 .active_model
                 .as_deref()
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
-                .or_else(|| provider.models.first().map(|entry| entry.id.as_str()))
-            {
-                config.model = model.to_string();
+                .map(str::to_string)
+                .or_else(|| provider.models.first().map(|entry| entry.id.clone()))
+                .or_else(|| {
+                    crate::provider_catalog::default_model(&provider.id)
+                        .map(|entry| entry.id.clone())
+                });
+            if let Some(model) = &model {
+                config.model = model.clone();
             }
+            // Saved URL > provider environment > model catalog > provider
+            // default. The process-wide BASE_URL is only a last resort for a
+            // route the generated catalog does not describe.
+            config.base_url = resolve_base_url(provider, model.as_deref())
+                .unwrap_or_else(|| config.base_url.clone());
+            // A saved key wins; otherwise the provider's own environment
+            // variables supply it. A provider must not inherit another
+            // provider's credential. Pasting artifacts are stripped here so
+            // the request header stays encodable.
+            let env_names = provider_env_names(provider);
+            config.api_key = nonempty(&provider.api_key)
+                .and_then(|key| sanitize_api_key(&key))
+                .or_else(|| env_value(env_names).and_then(|key| sanitize_api_key(&key)));
         } else {
             if let Some(value) = nonempty(&self.provider) {
                 config.provider = value;
@@ -320,7 +345,7 @@ impl Settings {
             if let Some(value) = nonempty(&self.model) {
                 config.model = value;
             }
-            if let Some(value) = nonempty(&self.api_key) {
+            if let Some(value) = nonempty(&self.api_key).and_then(|key| sanitize_api_key(&key)) {
                 config.api_key = Some(value);
             }
             if let Some(value) = nonempty(&self.base_url) {
@@ -344,6 +369,48 @@ fn merge_field(target: &mut Option<String>, value: Option<String>) {
     if let Some(value) = nonempty(&value) {
         *target = Some(value);
     }
+}
+
+/// The API-key environment names for a stored route. Rows written before the
+/// catalog carried these lists fall back to the generated snapshot.
+fn provider_env_names(provider: &Provider) -> &[String] {
+    if provider.env.is_empty() {
+        crate::provider_catalog::provider(&provider.id)
+            .map(|entry| entry.env.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &provider.env
+    }
+}
+
+/// The endpoint-building environment names, with the same catalog fallback as
+/// [`provider_env_names`].
+fn provider_base_url_env_names(provider: &Provider) -> &[String] {
+    if provider.base_url_env.is_empty() {
+        crate::provider_catalog::provider(&provider.id)
+            .map(|entry| entry.base_url_env.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &provider.base_url_env
+    }
+}
+
+/// Resolve the request endpoint in harness order: saved override, environment,
+/// the model's catalog `baseUrl`, then the provider's `defaultBaseURL`.
+fn resolve_base_url(provider: &Provider, model: Option<&str>) -> Option<String> {
+    let saved = provider.base_url.trim();
+    if !saved.is_empty() {
+        return Some(saved.to_string());
+    }
+    if let Some(value) = env_value(provider_base_url_env_names(provider)) {
+        return Some(value);
+    }
+    if let Some(url) =
+        model.and_then(|model| crate::provider_catalog::model_base_url(&provider.id, model))
+    {
+        return Some(url.to_string());
+    }
+    crate::provider_catalog::provider_base_url(&provider.id).map(str::to_string)
 }
 
 fn nonempty(value: &Option<String>) -> Option<String> {
@@ -557,6 +624,157 @@ mod tests {
         });
         assert_eq!(settings.permission.as_deref(), Some("read-only"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_provider_base_url_uses_its_environment_endpoint() {
+        std::env::set_var(
+            "XGRASS_TEST_PROVIDER_BASE_URL",
+            "  https://env-route.example/v1  ",
+        );
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "env-route".into(),
+                display_name: "Env Route".into(),
+                base_url: String::new(),
+                api_key: Some("saved-key".into()),
+                models: vec![],
+                source: "catalog".into(),
+                base_url_env: vec!["XGRASS_TEST_PROVIDER_BASE_URL".into()],
+                ..Provider::default()
+            }],
+            active_provider: Some("env-route".into()),
+            active_model: Some("env-model".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        // The provider's own endpoint beats the process-wide BASE_URL.
+        assert_eq!(config.base_url, "https://env-route.example/v1");
+        std::env::remove_var("XGRASS_TEST_PROVIDER_BASE_URL");
+    }
+
+    #[test]
+    fn blank_catalog_url_resolves_the_model_endpoint() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("opencode-go".into()),
+            active_model: Some("deepseek-v4.1-flash".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(
+            config.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(config.model, "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn saved_provider_url_overrides_the_model_endpoint() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: "https://proxy.example/v1".into(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("opencode-go".into()),
+            active_model: Some("deepseek-v4.1-flash".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.base_url, "https://proxy.example/v1");
+    }
+
+    #[test]
+    fn provider_default_url_resolves_without_a_model_endpoint() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "deepseek".into(),
+                display_name: "DeepSeek".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("deepseek".into()),
+            active_model: Some("typed-outside-the-catalog".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.base_url, "https://api.deepseek.com");
+    }
+
+    #[test]
+    fn blank_model_falls_back_to_the_catalog_default() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("opencode-go".into()),
+            active_model: None,
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert!(config.base_url.starts_with("https://"));
+        assert!(!config.model.is_empty());
+    }
+
+    #[test]
+    fn provider_api_key_paste_artifacts_are_stripped() {
+        assert_eq!(
+            sanitize_api_key("\u{feff}\"sk-abc\n\"").as_deref(),
+            Some("sk-abc")
+        );
+        assert_eq!(sanitize_api_key("  sk-abc  ").as_deref(), Some("sk-abc"));
+        assert_eq!(sanitize_api_key(" \n\t "), None);
+
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "saved".into(),
+                display_name: "Saved".into(),
+                base_url: "https://saved.example".into(),
+                api_key: Some("\u{feff}\"sk-abc\n\"".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("saved".into()),
+            active_model: Some("saved-model".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.api_key.as_deref(), Some("sk-abc"));
     }
 
     #[test]

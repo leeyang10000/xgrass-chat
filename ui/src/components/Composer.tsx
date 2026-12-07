@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Maximize2, Mic, Minimize2, Square, X } from "lucide-react";
-import type { ProvidersPayload } from "../types";
+import type { ApprovalAsk, ProvidersPayload } from "../types";
 import { AddMenu } from "./composer/AddMenu";
 import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
@@ -74,6 +74,8 @@ export function Composer({
   onThinkingChange,
   onPermissionChange,
   focusSignal,
+  approval,
+  onAnswerApproval,
 }: {
   running: boolean;
   value: string;
@@ -94,8 +96,11 @@ export function Composer({
   onThinkingChange: (thinking: string) => Promise<boolean>;
   onPermissionChange: (permission: Permission) => Promise<boolean>;
   focusSignal: number;
+  approval?: ApprovalAsk | null;
+  onAnswerApproval: (allowed: boolean) => void;
 }) {
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const approvalCard = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const dictation = useRef<Dictation | null>(null);
@@ -127,6 +132,10 @@ export function Composer({
   useEffect(() => {
     if (focusSignal > 0) textarea.current?.focus({ preventScroll: true });
   }, [focusSignal]);
+
+  useEffect(() => {
+    if (approval) approvalCard.current?.focus({ preventScroll: true });
+  }, [approval?.requestId]);
 
   const canSend = Boolean(value.trim()) || files.length > 0;
 
@@ -284,7 +293,7 @@ export function Composer({
           )}
         </button>
 
-        {files.length > 0 ? (
+        {files.length > 0 && !approval ? (
           <div className="attachment-list" aria-label="待发送附件">
             {files.map((file) => (
               <span className="attachment-chip" key={`${file.name}-${file.size}`}>
@@ -305,41 +314,94 @@ export function Composer({
         ) : null}
 
         <div className="composer-row">
-          <label className="input-wrap">
-            <span className="sr-only">消息</span>
-            <textarea
-              ref={textarea}
-              id="input"
-              rows={1}
-              value={value}
-              placeholder="有什么可以帮忙的…"
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => changeValue(event.target.value)}
-              onPaste={(event) => {
-                const pasted = Array.from(event.clipboardData.items)
-                  .filter((item) => item.kind === "file")
-                  .map((item) => item.getAsFile())
-                  .filter((file): file is File => file !== null);
-                if (pasted.length > 0) {
-                  event.preventDefault();
-                  addFiles(pasted);
-                }
-              }}
-              onCompositionStart={() => {
-                composing.current = true;
-              }}
-              onCompositionEnd={() => {
-                composing.current = false;
-              }}
+          {approval ? (
+            <div
+              ref={approvalCard}
+              className="approval-card"
+              role="alertdialog"
+              aria-modal="true"
+              aria-label="等待审批"
+              tabIndex={0}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !composing.current) {
+                if (event.key === "Enter") {
+                  if (event.target !== approvalCard.current) return;
                   event.preventDefault();
-                  if (!running) submit();
+                  onAnswerApproval(true);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  onAnswerApproval(false);
                 }
               }}
-            />
-          </label>
+            >
+              <div className="approval-head">
+                <span className="approval-badge">等待审批</span>
+                <span className="approval-tool">{approval.toolName}</span>
+              </div>
+              <div className="approval-meta">
+                <span className="approval-permission">
+                  请求权限 <code>{approval.permissions}</code>
+                </span>
+                {approval.justification ? (
+                  <span className="approval-reason">{approval.justification}</span>
+                ) : null}
+              </div>
+              {approval.command ? (
+                <pre className="approval-command">{approval.command}</pre>
+              ) : null}
+              <div className="approval-actions">
+                <button
+                  type="button"
+                  className="approval-deny"
+                  onClick={() => onAnswerApproval(false)}
+                >
+                  拒绝
+                </button>
+                <button
+                  type="button"
+                  className="approval-allow"
+                  onClick={() => onAnswerApproval(true)}
+                >
+                  允许一次
+                </button>
+              </div>
+            </div>
+          ) : (
+            <label className="input-wrap">
+              <span className="sr-only">消息</span>
+              <textarea
+                ref={textarea}
+                id="input"
+                rows={1}
+                value={value}
+                placeholder="有什么可以帮忙的…"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => changeValue(event.target.value)}
+                onPaste={(event) => {
+                  const pasted = Array.from(event.clipboardData.items)
+                    .filter((item) => item.kind === "file")
+                    .map((item) => item.getAsFile())
+                    .filter((file): file is File => file !== null);
+                  if (pasted.length > 0) {
+                    event.preventDefault();
+                    addFiles(pasted);
+                  }
+                }}
+                onCompositionStart={() => {
+                  composing.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composing.current = false;
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey && !composing.current) {
+                    event.preventDefault();
+                    if (!running) submit();
+                  }
+                }}
+              />
+            </label>
+          )}
         </div>
 
         <div className="composer-toolbar">
@@ -366,7 +428,7 @@ export function Composer({
           <div className="toolbar-right">
             {modelPicker}
             {micButton}
-            {sendButton}
+            {approval ? null : sendButton}
           </div>
         </div>
       </div>

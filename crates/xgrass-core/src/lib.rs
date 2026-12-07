@@ -7,6 +7,7 @@ pub mod db;
 pub mod events;
 pub mod history;
 pub mod mcp;
+pub mod provider_catalog;
 pub mod rrule;
 pub mod sandbox_env;
 pub mod schedule;

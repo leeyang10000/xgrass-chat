@@ -10,6 +10,17 @@ import { joinText } from "./format";
 
 interface MergedAssistant extends Extract<HistoryItem, { role: "assistant" }> {}
 
+function mergeUsage(
+  first: MergedAssistant["usage"],
+  second: MergedAssistant["usage"],
+): MergedAssistant["usage"] {
+  if (!first && !second) return undefined;
+  return {
+    inputTokens: (first?.inputTokens ?? 0) + (second?.inputTokens ?? 0),
+    outputTokens: (first?.outputTokens ?? 0) + (second?.outputTokens ?? 0),
+  };
+}
+
 function groupItems(items: HistoryItem[]): HistoryItem[] {
   const grouped: HistoryItem[] = [];
   for (const item of items) {
@@ -29,6 +40,7 @@ function groupItems(items: HistoryItem[]): HistoryItem[] {
       tools: [...previous.tools, ...(item.tools || [])],
       stopReason: item.stopReason || previous.stopReason,
       error: item.error || previous.error,
+      usage: mergeUsage(previous.usage, item.usage),
     };
     grouped[grouped.length - 1] = merged;
   }
@@ -120,6 +132,15 @@ export function historyToEntries(payload: HistoryPayload): {
       }
     }
 
+    const usage = item.usage;
+    const metrics =
+      usage && (usage.inputTokens > 0 || usage.outputTokens > 0)
+        ? {
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+          }
+        : undefined;
+
     const assistant: AssistantEntry = {
       kind: "assistant",
       id: `history-assistant-${index++}`,
@@ -132,6 +153,7 @@ export function historyToEntries(payload: HistoryPayload): {
       stopReason: item.stopReason || "stop",
       error: item.error || undefined,
       finalized: true,
+      metrics,
     };
     entries.push(assistant);
   }

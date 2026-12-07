@@ -1606,14 +1606,14 @@ button {
 /* ---------------------------------------------------------------- empty */
 
 .empty {
-  min-height: min(52vh, 520px);
+  min-height: min(46vh, 460px);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 16px;
+  gap: 14px;
   text-align: center;
-  padding: 24px 8px 48px;
+  padding: 24px 8px 40px;
 }
 
 .empty-mark {
@@ -1642,16 +1642,16 @@ button {
 
 .empty-title {
   color: var(--text);
-  font-size: 25px;
+  font-size: 24px;
   line-height: 1.25;
-  font-weight: 640;
-  letter-spacing: -0.3px;
+  font-weight: 620;
+  letter-spacing: -0.2px;
 }
 
 .empty-sub {
   color: var(--tertiary);
-  font-size: 13.5px;
-  margin-top: -8px;
+  font-size: 13px;
+  margin-top: -6px;
 }
 
 .suggestions {
@@ -1660,7 +1660,7 @@ button {
   justify-content: center;
   gap: 8px;
   max-width: 600px;
-  margin-top: 8px;
+  margin-top: 6px;
 }
 
 .suggestion {
@@ -1688,8 +1688,8 @@ button {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 5px;
-  margin-top: 26px;
+  gap: 6px;
+  margin-top: 24px;
   min-width: 0;
 }
 
@@ -1697,8 +1697,8 @@ button {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 6px;
-  max-width: min(76%, 560px);
+  gap: 8px;
+  max-width: min(70%, 525px);
   min-width: 0;
 }
 
@@ -1720,50 +1720,91 @@ button {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
   max-width: 100%;
 }
 
-.user-attachment {
+.user-file {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 260px;
-  min-width: 0;
-  padding: 4px 10px;
+  gap: 10px;
+  width: min(240px, 100%);
+  min-height: 56px;
+  padding: 8px 12px;
   border: 0.5px solid var(--border);
-  border-radius: 999px;
+  border-radius: 14px;
   background: var(--surface);
-  color: var(--secondary);
-  font-size: 11.5px;
 }
 
-.user-attachment > span {
+.user-file-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  color: var(--tertiary);
+}
+
+.user-file-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.user-file-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 520;
+  line-height: 1.35;
 }
 
-.user-attachment svg {
-  flex: none;
+.user-file-meta {
   color: var(--tertiary);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.user-image {
+  display: block;
+  width: 132px;
+  height: 132px;
+  overflow: hidden;
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-soft);
+}
+
+.user-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .user-meta {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding-right: 5px;
-  min-height: 18px;
+  gap: 4px;
+  padding-right: 2px;
+  min-height: 28px;
   color: var(--tertiary);
-  font-size: 11px;
+  font-size: 12px;
   opacity: 0;
   transition: opacity 120ms ease;
 }
 
 .user-row:hover .user-meta,
-.user-row:focus-within .user-meta {
+.user-row:focus-within .user-meta,
+.user-meta.is-latest {
   opacity: 1;
+}
+
+.user-meta-time {
+  padding-right: 8px;
 }
 
 .user-queued {
@@ -1777,63 +1818,106 @@ button {
 /* ---------------------------------------------------------------- turns */
 
 .turn {
-  margin-top: 12px;
+  margin-top: 10px;
   min-width: 0;
 }
 
-.turn + .turn,
-.user-row + .turn {
-  margin-top: 10px;
+.turn + .turn {
+  margin-top: 12px;
 }
 
-.turn-summary {
+.user-row + .turn {
+  margin-top: 16px;
+}
+
+/* The settled Turn's fold: one 33px row with a hairline under it. The reply
+   below it stays visible when the process folds. */
+.turn-process {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  height: 33px;
+  padding: 0 0 8px;
+  border: 0;
+  border-bottom: 0.5px solid var(--border);
+  background: none;
   color: var(--tertiary);
-  font-size: 12.5px;
-  line-height: 24px;
-  min-height: 24px;
-  margin-top: 10px;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  transition: color 100ms ease;
   user-select: none;
 }
 
-.turn-summary .summary-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--green);
-  opacity: 0.85;
+.turn-process:hover {
+  color: var(--secondary);
 }
 
-.turn-summary[data-state="error"] .summary-dot {
-  background: var(--red);
+.turn-process[data-state="error"] {
+  color: var(--red);
 }
 
-.turn-summary[data-state="aborted"] .summary-dot {
-  background: var(--amber);
+.turn-process[data-state="aborted"] {
+  color: var(--amber);
+}
+
+.turn-process-label {
+  min-width: 0;
+  overflow: hidden;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-process-label .duration-number {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.turn-process .turn-process-chevron {
+  flex: none;
+  display: inline-flex;
+  margin-left: 4px;
+  color: inherit;
+  transition: transform 100ms ease;
+}
+
+.turn-process[data-open] .turn-process-chevron {
+  transform: rotate(180deg);
+}
+
+.process-section[hidden] {
+  display: none;
+}
+
+.process-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .process {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
 .process-group-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0;
   border: 0;
   background: none;
-  padding: 2px 0;
-  min-height: 26px;
   color: var(--tertiary);
-  font-size: 13px;
-  cursor: pointer;
+  font-size: 14px;
+  line-height: 24px;
   text-align: left;
-  border-radius: 7px;
+  cursor: pointer;
   transition: color 100ms ease;
   user-select: none;
 }
@@ -1842,40 +1926,144 @@ button {
   color: var(--secondary);
 }
 
-.process-group-head .group-count {
-  color: var(--caption);
-  font-size: 11.5px;
+.process-group-head[data-open] {
+  padding-bottom: 8px;
 }
 
-.process-group-head .group-label {
+.process-group-head[data-live],
+.process-group-head:disabled {
+  cursor: default;
+  opacity: 1;
   color: inherit;
 }
 
-.process-group-head .chevron {
-  transform: rotate(-90deg);
+.process-group-head[data-live] .group-label {
+  color: var(--deep-dive);
 }
 
-.process-group-head[aria-expanded="true"] .chevron {
-  transform: rotate(0deg);
+.process-group-head .group-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+
+/* The capped group body reproduces the harness 400px/50vh window with fades
+   at whichever edge can still scroll. */
+.process-group-body {
+  display: flex;
+  flex-direction: column;
+  max-height: min(400px, 50vh);
+  overflow-y: auto;
+  overscroll-behavior-y: auto;
+  scrollbar-gutter: stable;
+  padding-bottom: 2px;
 }
 
 .process-group-body[hidden] {
   display: none;
 }
 
-.process-group-body {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding-bottom: 2px;
+.process-group-body.fade-top {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
 }
 
+.process-group-body.fade-bottom {
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
+}
+
+.process-group-body.fade-top.fade-bottom {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent 100%
+  );
+}
+
+/* Shared disclosure leading: a 16px box whose activity glyph hands over to a
+   chevron on hover and while the row is open. */
+.disclosure-leading {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  color: inherit;
+}
+
+.disclosure-leading .leading-icon {
+  display: inline-flex;
+  opacity: 1;
+  transition: opacity 100ms ease;
+}
+
+.disclosure-leading svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.disclosure-leading .leading-chevron {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.disclosure-leading .leading-chevron .chevron {
+  display: inline-flex;
+}
+
+.disclosure-leading .leading-chevron svg {
+  transition: transform 120ms ease;
+}
+
+.process-row:hover .disclosure-leading .leading-icon,
+.process-group-head:hover .disclosure-leading .leading-icon,
+.process-row[data-open] .disclosure-leading .leading-icon,
+.process-group-head[data-open] .disclosure-leading .leading-icon {
+  opacity: 0;
+}
+
+.process-row:hover .disclosure-leading .leading-chevron,
+.process-group-head:hover .disclosure-leading .leading-chevron,
+.process-row[data-open] .disclosure-leading .leading-chevron,
+.process-group-head[data-open] .disclosure-leading .leading-chevron {
+  opacity: 1;
+}
+
+.process-row[data-open] .disclosure-leading .leading-chevron svg,
+.process-group-head[data-open] .disclosure-leading .leading-chevron svg {
+  transform: rotate(180deg);
+}
+
+/* Collapsed process header, matching the harness DisclosureRow: one fixed
+   24px line whose title and summary never wrap. */
 .process-row {
   display: flex;
-  align-items: flex-start;
-  gap: 6px;
+  align-items: center;
+  flex-wrap: nowrap;
   width: 100%;
-  min-height: 26px;
+  height: 24px;
+  min-height: 24px;
   padding: 0;
   border: 0;
   border-radius: 8px;
@@ -1887,72 +2075,31 @@ button {
   cursor: pointer;
   transition: color 100ms ease, background 100ms ease;
   min-width: 0;
+  overflow: hidden;
+  contain: size layout;
 }
 
 .process-row:hover {
   color: var(--secondary);
-  background: color-mix(in srgb, var(--hover) 70%, transparent);
-}
-
-.process-row .row-leading {
-  flex: none;
-  width: 18px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: inherit;
-}
-
-.process-row .row-leading svg,
-.process-row .row-leading .done-glyph svg {
-  width: 14px;
-  height: 14px;
-  display: block;
-}
-
-.process-row .row-leading .done-glyph {
-  display: inline-flex;
-  width: 14px;
-  height: 14px;
-  color: var(--tertiary);
-}
-
-.process-row[data-state="done"] .row-leading .done-glyph {
-  color: color-mix(in srgb, var(--tertiary) 78%, var(--green));
-}
-
-.process-row .row-leading .done-glyph.is-running {
-  color: var(--deep-dive);
-  animation: icon-pulse 1.5s ease-in-out infinite;
-}
-
-@keyframes icon-pulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.58;
-    transform: scale(0.92);
-  }
 }
 
 .process-row .row-title {
   flex: none;
-  color: inherit;
   max-width: 50%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: inherit;
 }
 
-.process-row .row-sep {
+/* The harness separator: a 2px dot rather than a middle dot glyph. */
+.process-row .row-dot {
   flex: none;
-  color: var(--caption);
-  opacity: 0.8;
-  padding: 0 1px;
+  width: 2px;
+  height: 2px;
+  margin: 0 8px;
+  border-radius: 1px;
+  background: var(--caption);
 }
 
 .process-row .row-summary {
@@ -1964,29 +2111,24 @@ button {
   color: var(--tertiary);
 }
 
-.process-row .row-suffix {
-  flex: none;
-  color: var(--caption);
-  font-size: 11.5px;
-  padding-left: 6px;
+.process-row .row-summary-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.process-row .chevron {
-  flex: none;
-  margin-top: 5px;
-  color: var(--caption);
-  opacity: 0;
-  transition: opacity 100ms ease, transform 120ms ease;
+/* The fade only hides the growing tail; the fixed row height and the row's
+   own overflow keep the preview on one line. */
+.process-row .row-summary[data-streaming] {
+  mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
 }
 
-.process-row[aria-expanded="true"] .chevron {
-  opacity: 1;
-  transform: rotate(180deg);
-}
-
-.process-row:hover .chevron,
-.process-row:focus-visible .chevron {
-  opacity: 1;
+.process-row .row-summary[data-streaming] .row-summary-text {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
 }
 
 .process-row[data-state="running"] .row-title {
@@ -1998,28 +2140,26 @@ button {
   color: var(--red);
 }
 
-.process-row[data-state="done"] .row-leading .done-glyph {
-  color: var(--green);
-}
-
-.process-row .running-glyph {
+/* 12–14px thin ring used by the live tail. */
+.running-glyph {
+  flex: none;
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  border: 1.4px solid color-mix(in srgb, var(--blue) 28%, transparent);
+  border: 1.4px solid color-mix(in srgb, var(--blue) 26%, transparent);
   border-top-color: var(--blue);
   animation: spin 760ms linear infinite;
 }
 
 .row-body {
-  margin: 0 0 5px 24px;
-  padding: 7px 10px;
+  margin: 0 0 0 22px;
+  padding: 8px 10px;
   border-radius: 10px;
   background: var(--code-bg);
   color: var(--secondary);
   font-size: 12px;
   line-height: 1.55;
-  max-height: 260px;
+  max-height: 300px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -2055,14 +2195,116 @@ button {
   margin-bottom: 0;
 }
 
+/* Terminal presentation for bash/pwsh: the command above the output, then the
+   exit state. */
+.tool-terminal {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -8px -10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #1c1e22;
+  color: #e6e8eb;
+}
+
+.tool-terminal .terminal-command {
+  margin: 0;
+  color: #c9ccd2;
+}
+
+.terminal-prompt {
+  color: #7aa2ff;
+  user-select: none;
+}
+
+.tool-terminal .terminal-output {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  color: inherit;
+}
+
+.terminal-status {
+  align-self: flex-start;
+  color: #8b9099;
+  font-size: 10.5px;
+}
+
+.terminal-status[data-state="error"] {
+  color: #ff9a9a;
+}
+
+.terminal-status[data-state="running"] {
+  color: #7aa2ff;
+}
+
+.tool-file {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-path {
+  overflow: hidden;
+  color: var(--tertiary);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-diff {
+  margin: 0;
+  white-space: pre;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.diff-line {
+  display: block;
+  min-height: 1lh;
+}
+
+.diff-add {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+
+.diff-del {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+
+.diff-hunk {
+  color: var(--blue);
+}
+
+.diff-meta {
+  color: var(--caption);
+}
+
+.inject-body pre {
+  font-family: var(--sans);
+  font-size: 12px;
+}
+
 .think-body {
-  white-space: pre-wrap;
+  margin-left: 22px;
+  white-space: normal;
   font-family: var(--sans);
   color: var(--secondary);
   font-size: 12.5px;
   line-height: 1.6;
   max-height: 300px;
   overflow: auto;
+}
+
+.think-body .think-copy {
+  margin: 6px 0 0;
+  color: var(--caption);
+}
+
+.think-body .markdown {
+  user-select: text;
 }
 
 .think-body p {
@@ -2081,7 +2323,7 @@ button {
   align-items: center;
   gap: 7px;
   min-height: 28px;
-  margin-top: 13px;
+  margin-top: 16px;
   color: var(--deep-dive);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
@@ -2095,20 +2337,6 @@ button {
   top: -4px;
   height: 0.5px;
   background: color-mix(in srgb, var(--border-strong) 82%, transparent);
-}
-
-.run-spark {
-  width: 14px;
-  height: 14px;
-  flex: none;
-  border-radius: 50%;
-  background:
-    radial-gradient(circle at 34% 30%, #ffffff 0 9%, transparent 32%),
-    linear-gradient(135deg, var(--blue) 0%, #75a4ff 60%, #a98bff 100%);
-  box-shadow:
-    0 0 0 3px color-mix(in srgb, var(--blue) 12%, transparent),
-    0 2px 7px color-mix(in srgb, var(--blue) 30%, transparent);
-  animation: spark-pulse 1.8s ease-in-out infinite;
 }
 
 .shimmer-text {
@@ -2133,6 +2361,23 @@ button {
   display: none;
 }
 
+.stopped-note {
+  margin-top: 8px;
+}
+
+.stopped-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--amber) 30%, transparent);
+  color: var(--amber);
+  font-size: 11px;
+  user-select: none;
+}
+
 /* -------------------------------------------------------------- markdown */
 
 .assistant-content {
@@ -2147,6 +2392,10 @@ button {
 
 .assistant-content:empty {
   display: none;
+}
+
+.turn > .assistant-content:first-child {
+  margin-top: 0;
 }
 
 .markdown > :first-child {
@@ -2221,20 +2470,80 @@ button {
   padding: 0.12em 0.35em;
 }
 
-.markdown pre {
+.md-code {
   margin: 0 0 12px;
-  padding: 12px 13px;
   border: 0.5px solid var(--border);
   border-radius: 11px;
   background: var(--code-bg);
-  overflow: auto;
+  overflow: hidden;
   max-width: 100%;
 }
 
-.markdown pre code {
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  border-bottom: 0.5px solid var(--border);
+  background: color-mix(in srgb, var(--bg-soft) 70%, transparent);
+  color: var(--tertiary);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.md-code-title {
+  font-weight: 600;
+}
+
+.md-code-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.md-code-action {
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 1px 7px;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.md-code-action:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.md-code-action[aria-pressed="true"] {
+  color: var(--blue);
+}
+
+.md-code-pre {
+  margin: 0;
+  padding: 12px 13px;
+  overflow: auto;
+  max-width: 100%;
+  background: none;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.md-code[data-wrap="false"] .md-code-pre {
+  white-space: pre;
+  word-break: normal;
+}
+
+.md-code-pre code {
+  display: block;
   border: 0;
   background: none;
   padding: 0;
+  font-family: var(--mono);
   font-size: 12.5px;
   line-height: 1.58;
 }
@@ -2278,14 +2587,93 @@ button {
   border-radius: 10px;
 }
 
+.markdown .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.markdown.compact {
+  max-width: 100%;
+  color: var(--secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.markdown.compact p,
+.markdown.compact ul,
+.markdown.compact ol,
+.markdown.compact blockquote {
+  margin: 4px 0;
+}
+
+.markdown.compact ul,
+.markdown.compact ol {
+  padding-left: 20px;
+}
+
+.markdown.compact li {
+  margin: 2px 0;
+}
+
+.markdown.compact li > p {
+  margin: 2px 0;
+}
+
+.markdown.compact h1,
+.markdown.compact h2,
+.markdown.compact h3,
+.markdown.compact h4 {
+  margin: 8px 0 4px;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.markdown.compact .md-code {
+  margin: 0 0 8px;
+  border-radius: 8px;
+}
+
+.markdown.compact .md-code-pre {
+  padding: 8px 10px;
+}
+
+.markdown.compact .md-code-pre code {
+  font-size: 11.5px;
+}
+
+.markdown.compact table {
+  margin: 4px 0;
+  font-size: 12px;
+}
+
+.markdown.compact hr {
+  margin: 10px 0;
+}
+
+.markdown.compact .katex {
+  font-size: 1em;
+}
+
+.markdown.compact .katex-display {
+  margin: 4px 0;
+}
+
+.markdown.compact p:has(.katex),
+.markdown.compact li:has(.katex) {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 1px;
+}
+
 /* --------------------------------------------------------------- actions */
 
 .message-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
-  min-height: 26px;
-  margin-top: 7px;
+  gap: 8px;
+  min-height: 28px;
+  margin-top: 16px;
   color: var(--tertiary);
   opacity: 0;
   transition: opacity 110ms ease;
@@ -2293,7 +2681,8 @@ button {
 
 .turn:hover .message-actions,
 .turn:focus-within .message-actions,
-.message-actions.pinned {
+.message-actions.pinned,
+.message-actions.is-latest {
   opacity: 1;
 }
 
@@ -2322,13 +2711,48 @@ button {
   height: 13px;
 }
 
+.action-icon {
+  width: 28px;
+  height: 28px;
+  padding: 6px;
+  border-radius: 8px;
+}
+
+.action-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
 .action-time {
   color: var(--caption);
-  font-size: 11px;
+  font-size: 12px;
   padding: 0 2px;
+  white-space: nowrap;
+}
+
+.metrics-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 1px;
+  padding: 0 2px;
+  color: var(--caption);
+  font-size: 11.5px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+.metrics-bar {
+  flex: none;
+  opacity: 0.55;
 }
 
 .turn-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
   margin-top: 9px;
   padding: 8px 11px;
   border-radius: 9px;
@@ -2337,6 +2761,15 @@ button {
   color: var(--red);
   font-size: 12.5px;
   line-height: 1.5;
+}
+
+.turn-error-title {
+  font-weight: 620;
+}
+
+.turn-error-message {
+  color: var(--secondary);
+  overflow-wrap: anywhere;
 }
 
 /* ---------------------------------------------------------- schedule card */
@@ -2539,6 +2972,131 @@ button {
 
 .composer-stacked .composer-row {
   display: block;
+}
+
+/* Composer approval overlay: replaces the input row while a tool waits. */
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 2px 4px;
+  outline: none;
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.approval-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--amber) 32%, transparent);
+  color: var(--amber);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.approval-tool {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.approval-permission {
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.approval-permission code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.approval-reason {
+  color: var(--tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.approval-command {
+  margin: 0;
+  max-height: 88px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 0.5px solid var(--border);
+  border-radius: 8px;
+  background: var(--code-bg);
+  color: var(--secondary);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.approval-deny,
+.approval-allow {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.approval-deny {
+  border: 0.5px solid var(--border-strong);
+  background: transparent;
+  color: var(--secondary);
+}
+
+.approval-deny:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.approval-allow {
+  border: 0;
+  background: var(--blue);
+  color: #ffffff;
+}
+
+.approval-allow:hover {
+  background: var(--blue-strong);
+}
+
+.approval-deny:focus-visible,
+.approval-allow:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 .attachment-list {
@@ -3221,7 +3779,7 @@ button {
 .back-bottom {
   position: fixed;
   left: 50%;
-  bottom: 174px;
+  bottom: 160px;
   transform: translateX(-50%);
   z-index: 2;
 }
@@ -3282,22 +3840,6 @@ button {
   }
 }
 
-@keyframes spark-pulse {
-  0%,
-  100% {
-    transform: scale(1);
-    box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--blue) 12%, transparent),
-      0 2px 7px color-mix(in srgb, var(--blue) 30%, transparent);
-  }
-  50% {
-    transform: scale(1.08);
-    box-shadow:
-      0 0 0 5px color-mix(in srgb, var(--blue) 8%, transparent),
-      0 3px 11px color-mix(in srgb, var(--blue) 34%, transparent);
-  }
-}
-
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -3343,7 +3885,6 @@ button {
 }
 
 .process-row,
-.turn-summary,
 .user-row,
 .schedule-card,
 .assistant-content {
@@ -3426,9 +3967,6 @@ button {
   .user-meta,
   .message-actions {
     opacity: 1;
-  }
-  .process-row .chevron {
-    opacity: 0.7;
   }
 }
 

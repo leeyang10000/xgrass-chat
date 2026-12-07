@@ -493,7 +493,6 @@ pub struct McpResourceTool {
     schema: Tool,
     mcp: McpManager,
 }
-
 impl McpResourceTool {
     pub fn new(mcp: McpManager) -> Arc<dyn AgentTool> {
         Arc::new(Self {
@@ -542,12 +541,99 @@ impl AgentTool for McpResourceTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Escalation-aware schema wrapper
+// ---------------------------------------------------------------------------
+
+/// Adds the two DSH escalation arguments to a sandboxed tool's schema. The
+/// `before_tool_call` hook strips them before execution; the model only sends
+/// them after the sandbox refused a call.
+pub struct EscalatingTool {
+    inner: Arc<dyn AgentTool>,
+    schema: Tool,
+}
+
+impl EscalatingTool {
+    pub fn wrap(inner: Arc<dyn AgentTool>) -> Arc<dyn AgentTool> {
+        let mut schema = inner.schema().clone();
+        if let Value::Object(root) = &mut schema.parameters.0 {
+            if let Some(Value::Object(properties)) =
+                root.get_mut("properties").filter(|value| value.is_object())
+            {
+                properties.insert(
+                    "sandbox_permissions".into(),
+                    json!({
+                        "type": "string",
+                        "description": "Only after the sandbox denied a call: `danger-full-access` \
+                                        asks the user to approve this single call outside the \
+                                        policy. Omit for normal calls."
+                    }),
+                );
+                properties.insert(
+                    "justification".into(),
+                    json!({
+                        "type": "string",
+                        "description": "One sentence explaining why this call needs to leave the \
+                                        current sandbox policy. Required with sandbox_permissions."
+                    }),
+                );
+            }
+        }
+        Arc::new(Self { inner, schema })
+    }
+}
+
+#[async_trait]
+impl AgentTool for EscalatingTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    fn execution_mode(&self) -> rpi_agent::types::ToolExecutionMode {
+        self.inner.execution_mode()
+    }
+
+    fn prepare_arguments(&self, args: Value) -> Result<Value, AgentError> {
+        self.inner.prepare_arguments(args)
+    }
+
+    async fn execute(
+        &self,
+        tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        self.inner
+            .execute(tool_call_id, params, signal, on_update)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("xgrass-tools-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn escalation_wrapper_adds_the_escalation_arguments_to_a_tool_schema() {
+        let dir = temp_dir();
+        let db = crate::db::Db::open(&dir.join("xgrass.db")).unwrap();
+        let store = ScheduleStore::load(&db).unwrap();
+        let tool = EscalatingTool::wrap(ScheduleListTool::new(store));
+        let schema = tool.schema();
+        assert!(schema.parameters.0["properties"]["sandbox_permissions"].is_object());
+        assert!(schema.parameters.0["properties"]["justification"].is_object());
+        // Delegation keeps the wrapped tool's identity.
+        assert_eq!(tool.label(), "schedule_list");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

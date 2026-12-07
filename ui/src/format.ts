@@ -152,8 +152,11 @@ export function toolPresentation(
       };
     default:
       return {
-        title: name,
-        summary: shortText(value.description || value.query || value.id || firstLine(resultText)),
+        title: running ? "正在调用工具" : "工具调用",
+        summary:
+          shortText(
+            value.description || value.query || value.id || firstLine(resultText),
+          ) || name,
       };
   }
 }

@@ -59,11 +59,12 @@ impl Config {
             .ok()
             .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok())
             .or_else(|| std::env::var("XGRASS_API_KEY").ok())
-            .filter(|v| !v.trim().is_empty());
+            .and_then(|value| crate::settings::sanitize_api_key(&value));
         let base_url = std::env::var("BASE_URL")
             .ok()
             .or_else(|| std::env::var("XGRASS_BASE_URL").ok())
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
             .unwrap_or_default();
         let model = std::env::var("MODEL")
             .ok()

@@ -1,0 +1,174 @@
+//! Generated provider/model directory shared with the UI.
+//!
+//! `provider_catalog.json` is produced by `ui/scripts/sync-provider-catalog.mjs`
+//! from deepseek-harness `PROVIDER_DATA` and the installed pi-ai catalog. The
+//! provider layer carries `env` / `baseURLEnv` / `defaultBaseURL`; every chat
+//! model carries its own `baseUrl` and wire `api`, which is what lets routes
+//! such as opencode-go send to a model-specific endpoint even though harness
+//! ships no provider-level URL for them.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+
+/// One provider row from the generated snapshot.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogProvider {
+    pub id: String,
+    pub display_name: String,
+    /// Harness `defaultBaseURL`; empty for routes that only resolve per model.
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub base_url_env: Vec<String>,
+    #[serde(default)]
+    pub models: HashMap<String, CatalogModel>,
+}
+
+/// One chat model from the generated snapshot.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModel {
+    pub id: String,
+    pub name: String,
+    /// The model's own endpoint; empty for routes configured entirely by env.
+    #[serde(default)]
+    pub base_url: String,
+    /// Wire protocol, such as `openai-completions` or `anthropic-messages`.
+    pub api: String,
+    #[serde(default)]
+    pub reasoning: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogFile {
+    providers: HashMap<String, CatalogProvider>,
+}
+
+static CATALOG: OnceLock<HashMap<String, CatalogProvider>> = OnceLock::new();
+
+fn catalog() -> &'static HashMap<String, CatalogProvider> {
+    CATALOG.get_or_init(|| {
+        serde_json::from_str::<CatalogFile>(include_str!("provider_catalog.json"))
+            .expect("generated provider catalog is valid JSON")
+            .providers
+    })
+}
+
+/// One provider row by route id.
+pub fn provider(id: &str) -> Option<&'static CatalogProvider> {
+    catalog().get(id.trim())
+}
+
+/// One model by provider and model id.
+pub fn model(provider_id: &str, model_id: &str) -> Option<&'static CatalogModel> {
+    provider(provider_id)?.models.get(model_id.trim())
+}
+
+/// The provider-level `defaultBaseURL`, when the catalog ships one.
+pub fn provider_base_url(id: &str) -> Option<&'static str> {
+    provider(id)
+        .map(|entry| entry.base_url.trim())
+        .filter(|url| !url.is_empty())
+}
+
+/// The model-level `baseUrl`, when the catalog ships one.
+pub fn model_base_url(provider_id: &str, model_id: &str) -> Option<&'static str> {
+    model(provider_id, model_id)
+        .map(|entry| entry.base_url.trim())
+        .filter(|url| !url.is_empty())
+}
+
+/// The model's wire protocol from the catalog.
+pub fn model_api(provider_id: &str, model_id: &str) -> Option<&'static str> {
+    model(provider_id, model_id).map(|entry| entry.api.as_str())
+}
+
+/// The model a freshly added catalog route should send.
+///
+/// The snapshot interleaves protocols, so the first HashMap value would often
+/// be a model this shell cannot send. Prefer Completions, then any chat row,
+/// both in id order so the choice matches the generated TypeScript catalog.
+pub fn default_model(provider_id: &str) -> Option<&'static CatalogModel> {
+    let entry = provider(provider_id)?;
+    entry
+        .models
+        .values()
+        .filter(|model| model.api == "openai-completions")
+        .min_by_key(|model| model.id.as_str())
+        .or_else(|| entry.models.values().min_by_key(|model| model.id.as_str()))
+}
+
+/// Whether the catalog can produce an absolute endpoint for this route
+/// without a user-typed URL.
+///
+/// A provider-level default is enough. Otherwise at least one of the models
+/// the route will serve must carry its own endpoint; an empty `model_ids`
+/// asks about the whole built-in catalog.
+pub fn can_resolve_url(provider_id: &str, model_ids: &[String]) -> bool {
+    let Some(entry) = provider(provider_id) else {
+        return false;
+    };
+    if !entry.base_url.trim().is_empty() {
+        return true;
+    }
+    if model_ids.is_empty() {
+        return entry
+            .models
+            .values()
+            .any(|model| !model.base_url.trim().is_empty());
+    }
+    model_ids
+        .iter()
+        .any(|model_id| model_base_url(provider_id, model_id).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_go_flash_has_a_model_endpoint() {
+        assert_eq!(
+            model_base_url("opencode-go", "deepseek-v4.1-flash"),
+            Some("https://opencode.ai/inference/go/openai/v1")
+        );
+        assert_eq!(
+            model_api("opencode-go", "deepseek-v4.1-flash"),
+            Some("openai-completions")
+        );
+        assert!(can_resolve_url(
+            "opencode-go",
+            &["deepseek-v4.1-flash".into()]
+        ));
+    }
+
+    #[test]
+    fn deepseek_ships_a_provider_default() {
+        assert_eq!(
+            provider_base_url("deepseek"),
+            Some("https://api.deepseek.com")
+        );
+        assert!(can_resolve_url("deepseek", &[]));
+        assert!(can_resolve_url(
+            "deepseek",
+            &["typed-outside-the-catalog".into()]
+        ));
+    }
+
+    #[test]
+    fn default_model_prefers_completions() {
+        let model = default_model("opencode-go").expect("catalog");
+        assert_eq!(model.api, "openai-completions");
+        assert!(!model.base_url.trim().is_empty());
+    }
+
+    #[test]
+    fn azure_cannot_resolve_without_env_or_url() {
+        assert!(!can_resolve_url("azure", &[]));
+    }
+}

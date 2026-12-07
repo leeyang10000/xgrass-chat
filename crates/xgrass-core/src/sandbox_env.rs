@@ -1,10 +1,10 @@
 //! The `ExecutionEnv` wrapper that enforces the DSH file policy on every
 //! mutation and runs confined shells through `xgrass-sandbox`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rpi_tools::env::{
@@ -26,6 +26,11 @@ pub struct SandboxedEnv {
     /// dirs). They stay writable under `read-only` so a native shell can be
     /// staged; the model has no tool that registers paths here.
     harness_temp: Mutex<HashSet<PathBuf>>,
+    /// Tool calls the user approved to run outside the confinement. The
+    /// `before_tool_call` hook registers the id; `after_tool_call` clears it,
+    /// so the bypass is scoped to one approved call. Entries also expire, so a
+    /// cancelled call can never leave the fence open.
+    escalations: Mutex<HashMap<String, Instant>>,
 }
 
 impl SandboxedEnv {
@@ -35,7 +40,29 @@ impl SandboxedEnv {
             sandbox,
             registry: MutationQueueRegistry::new(),
             harness_temp: Mutex::new(HashSet::new()),
+            escalations: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Let one approved tool call bypass the sandbox until it finishes.
+    pub fn begin_escalation(&self, tool_call_id: &str) {
+        self.escalations
+            .lock()
+            .expect("escalation lock")
+            .insert(tool_call_id.to_string(), Instant::now());
+    }
+
+    pub fn end_escalation(&self, tool_call_id: &str) {
+        self.escalations
+            .lock()
+            .expect("escalation lock")
+            .remove(tool_call_id);
+    }
+
+    fn is_escalated(&self) -> bool {
+        let mut active = self.escalations.lock().expect("escalation lock");
+        active.retain(|_, started| started.elapsed() < Duration::from_secs(60));
+        !active.is_empty()
     }
 
     pub fn sandbox(&self) -> &Sandbox {
@@ -54,7 +81,7 @@ impl SandboxedEnv {
 
     fn fence_path(&self, path: &Path) -> Result<(), FileError> {
         let key = xgrass_sandbox::canonical_key(path);
-        if self.is_harness_temp(&key) {
+        if self.is_harness_temp(&key) || self.is_escalated() {
             return Ok(());
         }
         self.sandbox.check_write(path).map_err(|message| {
@@ -315,7 +342,7 @@ impl Shell for SandboxedEnv {
         command: &str,
         options: ShellExecOptions<'a>,
     ) -> Result<ShellOutput, ExecutionError> {
-        if !self.sandbox.is_confined() {
+        if !self.sandbox.is_confined() || self.is_escalated() {
             return self.inner.exec(command, options).await;
         }
 
@@ -493,7 +520,10 @@ mod tests {
 
     fn env_for(dir: &Path, mode: xgrass_sandbox::SandboxMode) -> SandboxedEnv {
         let sandbox = Sandbox::new(mode, dir).unwrap();
-        SandboxedEnv::new(Arc::new(OsExecutionEnv::with_cwd(dir.to_path_buf())), sandbox)
+        SandboxedEnv::new(
+            Arc::new(OsExecutionEnv::with_cwd(dir.to_path_buf())),
+            sandbox,
+        )
     }
 
     #[tokio::test]
@@ -528,7 +558,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, FileErrorCode::PermissionDenied);
-        assert!(error.message.contains("file access denied under workspace-write mode"));
+        assert!(error
+            .message
+            .contains("file access denied under workspace-write mode"));
         assert!(!outside.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -548,7 +580,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, FileErrorCode::PermissionDenied);
-        assert!(error.message.contains("file access denied under read-only mode"));
+        assert!(error
+            .message
+            .contains("file access denied under read-only mode"));
         assert!(!target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -663,7 +697,10 @@ mod tests {
         let dir = temp_dir();
         let env = env_for(&dir, xgrass_sandbox::SandboxMode::ReadOnly);
 
-        let staged = env.create_temp_file("xgrass-ps-", ".ps1", None).await.unwrap();
+        let staged = env
+            .create_temp_file("xgrass-ps-", ".ps1", None)
+            .await
+            .unwrap();
         env.write_file(
             &staged.to_string_lossy(),
             FileContent::Text("Write-Output staged".into()),
@@ -733,7 +770,11 @@ mod tests {
         let Some(bash) = resolve_bash() else {
             return;
         };
-        if !bash.to_string_lossy().to_ascii_lowercase().contains("\\git\\") {
+        if !bash
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("\\git\\")
+        {
             return;
         }
         let dir = temp_dir();

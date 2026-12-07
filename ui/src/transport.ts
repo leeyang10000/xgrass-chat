@@ -83,6 +83,18 @@ export const transport = {
     await request("/api/abort", { method: "POST", body: "{}" });
   },
 
+  /** Resolve one pending sandbox escalation from the composer overlay. */
+  async answerApproval(requestId: string, allowed: boolean): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_answer_approval", { requestId, allowed });
+      return;
+    }
+    await request("/api/approval", {
+      method: "POST",
+      body: JSON.stringify({ requestId, allowed }),
+    });
+  },
+
   async history(): Promise<HistoryPayload> {
     if (isTauri) return invoke<HistoryPayload>("chat_history");
     return request<HistoryPayload>("/api/history");

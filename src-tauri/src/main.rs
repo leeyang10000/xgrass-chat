@@ -8,6 +8,7 @@ use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
+use tokio::sync::broadcast;
 use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, Settings};
 
 struct AppState {
@@ -28,6 +29,15 @@ async fn chat_send(
 #[tauri::command]
 fn chat_abort(state: State<'_, AppState>) {
     state.service.abort();
+}
+
+#[tauri::command]
+fn chat_answer_approval(
+    state: State<'_, AppState>,
+    request_id: String,
+    allowed: bool,
+) -> Result<(), String> {
+    state.service.answer_approval(&request_id, allowed)
 }
 
 #[tauri::command]
@@ -116,6 +126,101 @@ fn chat_appearance(
     state.service.save_appearance(theme, palette)
 }
 
+/// Style the borderless window so it blends with native chrome: four rounded
+/// corners, no system border, and the native drop shadow.
+#[cfg(windows)]
+fn style_window(window: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+
+    let Ok(hwnd) = window.hwnd() else { return };
+
+    unsafe {
+        // Windows 11 (build 22000+) rounds all four corners when asked. The
+        // attribute is unknown to Windows 10, which returns E_INVALIDARG and
+        // keeps its native square corners; ignoring the result covers both.
+        let corner_preference = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_preference as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&corner_preference) as u32,
+        );
+
+        // Also hide the thin DWM frame Windows draws around borderless
+        // windows. DWMWA_COLOR_NONE is another Windows 11-only attribute, so
+        // this is a no-op on older releases.
+        let border_color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_color as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of_val(&border_color) as u32,
+        );
+    }
+}
+
+/// Corner radii AppKit uses for a plain window on each macOS generation.
+#[cfg(target_os = "macos")]
+const MACOS_RADIUS_BIG_SUR: f64 = 10.0;
+#[cfg(target_os = "macos")]
+const MACOS_RADIUS_TAHOE: f64 = 16.0;
+#[cfg(target_os = "macos")]
+const MACOS_RADIUS_GOLDEN_GATE: f64 = 20.0;
+
+/// Match the corner radius each macOS release uses for its own windows:
+/// 10 pt on macOS 11 through 15, 16 pt on macOS 26 Tahoe (toolbar windows use
+/// 26 pt, but the app's plain content window matches 16 pt), and 20 pt from
+/// macOS 27 Golden Gate onward. Clipping the content view keeps the rounded
+/// shape crisp and anti-aliased over the desktop.
+#[cfg(target_os = "macos")]
+fn style_window(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSColor, NSWindow};
+    use objc2_foundation::NSProcessInfo;
+    use objc2_quartz_core::kCACornerCurveContinuous;
+
+    let major = NSProcessInfo::processInfo()
+        .operatingSystemVersion()
+        .majorVersion;
+    let radius = match major {
+        27.. => MACOS_RADIUS_GOLDEN_GATE,
+        26 => MACOS_RADIUS_TAHOE,
+        11..=25 => MACOS_RADIUS_BIG_SUR,
+        // Borderless windows were square before Big Sur.
+        _ => 0.0,
+    };
+    if radius <= 0.0 {
+        return;
+    }
+
+    let Ok(ptr) = window.ns_window() else { return };
+    // SAFETY: Tauri returns the live NSWindow owned by this webview and setup
+    // runs on the main thread, which NSWindow requires.
+    let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+
+    // Let the desktop show through the rounded corners while keeping the
+    // native window shadow.
+    ns_window.setOpaque(false);
+    ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+    ns_window.setHasShadow(true);
+
+    if let Some(view) = ns_window.contentView() {
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+        }
+    }
+
+    ns_window.invalidateShadow();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn style_window(_window: &tauri::WebviewWindow) {}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -181,14 +286,28 @@ fn main() {
             let handle = app.handle().clone();
             let mut receiver = service.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(event) = receiver.recv().await {
-                    let _ = handle.emit("chat-event", event);
+                loop {
+                    match receiver.recv().await {
+                        Ok(event) => {
+                            let _ = handle.emit("chat-event", event);
+                        }
+                        // A slow webview must not end the forwarder: keep
+                        // emitting from the oldest retained event so the run
+                        // still closes instead of freezing in "running".
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            eprintln!("chat-event forwarder lagged {skipped} events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
             app.manage(AppState {
                 service: Arc::new(service),
             });
+            if let Some(window) = app.get_webview_window("main") {
+                style_window(&window);
+            }
             setup_tray(app)?;
             Ok(())
         })
@@ -205,6 +324,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             chat_send,
             chat_abort,
+            chat_answer_approval,
             chat_history,
             chat_meta,
             chat_schedules,
