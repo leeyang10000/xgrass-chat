@@ -113,12 +113,10 @@ export function MessageActions({
   text,
   timestamp,
   failed,
-  toast,
 }: {
   text: string;
   timestamp?: number;
   failed?: boolean;
-  toast: (message: string) => void;
 }) {
   return (
     <div className="message-actions">
@@ -127,7 +125,7 @@ export function MessageActions({
         <button
           type="button"
           className="action-button"
-          onClick={() => void copyText(text, toast)}
+          onClick={() => void copyText(text)}
         >
           <Icon name="copy" size={13} />
           <span>复制</span>

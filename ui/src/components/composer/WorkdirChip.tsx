@@ -8,11 +8,14 @@ export function WorkdirChip({
   open,
   onOpenChange,
   onSave,
+  chip = true,
 }: {
   workdir: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSave: (workdir: string) => Promise<void>;
+  /** When false only the inline editor is rendered; the + menu anchors it. */
+  chip?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -56,56 +59,61 @@ export function WorkdirChip({
     }
   };
 
+  if (!chip && !open) return null;
+
+  const editor = open ? (
+    <form
+      className="composer-pop workdir-editor"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void commit();
+      }}
+    >
+      <input
+        ref={input}
+        value={draft}
+        placeholder="输入工作目录路径"
+        autoComplete="off"
+        spellCheck={false}
+        aria-label="工作目录"
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            close();
+          }
+        }}
+      />
+      {error ? <div className="workdir-error">{error}</div> : null}
+      <div className="workdir-editor-actions">
+        <span className="workdir-hint">Enter 保存 · Esc 取消</span>
+        <button
+          type="submit"
+          className="workdir-save"
+          disabled={saving || !draft.trim()}
+        >
+          {saving ? "保存中…" : "保存"}
+        </button>
+      </div>
+    </form>
+  ) : null;
+
   return (
     <div className="workdir-chip-wrap" ref={root}>
-      {open ? (
-        <form
-          className="composer-pop workdir-editor"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void commit();
-          }}
+      {editor}
+      {chip ? (
+        <button
+          type="button"
+          className={`workdir-chip${workdir ? "" : " workdir-chip-empty"}`}
+          title={workdir || "设置工作目录"}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => onOpenChange(!open)}
         >
-          <input
-            ref={input}
-            value={draft}
-            placeholder="输入工作目录路径"
-            autoComplete="off"
-            spellCheck={false}
-            aria-label="工作目录"
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                event.preventDefault();
-                close();
-              }
-            }}
-          />
-          {error ? <div className="workdir-error">{error}</div> : null}
-          <div className="workdir-editor-actions">
-            <span className="workdir-hint">Enter 保存 · Esc 取消</span>
-            <button
-              type="submit"
-              className="workdir-save"
-              disabled={saving || !draft.trim()}
-            >
-              {saving ? "保存中…" : "保存"}
-            </button>
-          </div>
-        </form>
+          <Folder size={13} strokeWidth={1.75} aria-hidden="true" />
+          <span className="workdir-label">{shortenWorkdir(workdir)}</span>
+        </button>
       ) : null}
-
-      <button
-        type="button"
-        className={`workdir-chip${workdir ? "" : " workdir-chip-empty"}`}
-        title={workdir || "设置工作目录"}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        onClick={() => onOpenChange(!open)}
-      >
-        <Folder size={13} strokeWidth={1.75} aria-hidden="true" />
-        <span className="workdir-label">{shortenWorkdir(workdir)}</span>
-      </button>
     </div>
   );
 }

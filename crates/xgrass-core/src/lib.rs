@@ -8,6 +8,7 @@ pub mod events;
 pub mod history;
 pub mod mcp;
 pub mod rrule;
+pub mod sandbox_env;
 pub mod schedule;
 pub mod settings;
 pub mod skills;

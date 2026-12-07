@@ -1,0 +1,267 @@
+//! OS-level file and process confinement for Xgrass.
+//!
+//! The sandbox mirrors the DeepSeek Harness enforcement split:
+//!
+//! - a **file fence** in trusted code rejects writes outside the allow-list
+//!   (`read-only` denies every mutation, `workspace-write` allows the workspace
+//!   and the session-private temp directory);
+//! - a **process confine** runs shell commands under the host kernel or a
+//!   restricted token so a command cannot write outside the same allow-list.
+//!
+//! `danger-full-access` bypasses both, exactly like DSH. A confined mode never
+//! silently falls back to an unrestricted execution: a missing runner is
+//! reported as `SANDBOX_UNAVAILABLE`.
+
+mod containment;
+mod error;
+mod exec;
+mod mode;
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(windows))]
+mod posix;
+
+pub use containment::{canonical_key, is_path_under};
+pub use error::{ExecError, ExecErrorKind};
+pub use exec::{CommandSpec, ExecOutput};
+pub use mode::SandboxMode;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The per-runtime confinement state. Cloning shares the same OS resources
+/// (token, standing ACL grants) so a model picker rebuild does not re-propagate
+/// the workspace ACEs.
+#[derive(Clone)]
+pub struct Sandbox {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    mode: SandboxMode,
+    workspace: PathBuf,
+    temp: Option<PathBuf>,
+    /// The file fence's platform-temp allowance (`workspace-write` only),
+    /// mirroring DSH `writableRoots`. The Windows process grant still covers
+    /// only the private temp directory.
+    temp_roots: Vec<PathBuf>,
+    #[cfg(windows)]
+    windows: Option<windows::WindowsSandbox>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Revoke the Windows temp ACE before removing its directory; the
+        // standing workspace ACE intentionally survives (it is the reuse
+        // cache shared by every runtime on the same workspace).
+        #[cfg(windows)]
+        {
+            drop(self.windows.take());
+        }
+        if let Some(temp) = self.temp.take() {
+            let _ = std::fs::remove_dir_all(temp);
+        }
+    }
+}
+
+impl Sandbox {
+    /// Prepare confinement for `workspace`. Read-only needs no writable temp;
+    /// workspace-write creates one private directory for this runtime.
+    pub fn new(mode: SandboxMode, workspace: &Path) -> Result<Self, String> {
+        let workspace = canonical_key(workspace);
+        let temp = match mode {
+            SandboxMode::WorkspaceWrite => {
+                let dir = std::env::temp_dir()
+                    .join(format!("xgrass-sandbox-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("create sandbox temp {}: {e}", dir.display()))?;
+                Some(dir)
+            }
+            _ => None,
+        };
+        let temp_roots = if mode == SandboxMode::WorkspaceWrite {
+            #[allow(unused_mut)]
+            let mut roots = vec![canonical_key(&std::env::temp_dir())];
+            #[cfg(unix)]
+            {
+                let tmp = canonical_key(Path::new("/tmp"));
+                if !roots.contains(&tmp) {
+                    roots.push(tmp);
+                }
+            }
+            roots
+        } else {
+            Vec::new()
+        };
+
+        #[cfg(windows)]
+        let windows = match mode {
+            SandboxMode::DangerFullAccess => None,
+            _ => Some(windows::WindowsSandbox::new(
+                mode,
+                &workspace,
+                temp.as_deref(),
+            )?),
+        };
+
+        Ok(Self {
+            inner: Arc::new(Inner {
+                mode,
+                workspace,
+                temp,
+                temp_roots,
+                #[cfg(windows)]
+                windows,
+            }),
+        })
+    }
+
+    pub fn mode(&self) -> SandboxMode {
+        self.inner.mode
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.inner.workspace
+    }
+
+    pub fn temp_dir(&self) -> Option<&Path> {
+        self.inner.temp.as_deref()
+    }
+
+    pub fn is_confined(&self) -> bool {
+        self.inner.mode != SandboxMode::DangerFullAccess
+    }
+
+    /// The file fence. Returns the refusal message DSH uses so the model sees
+    /// the same shape: `cannot write "<path>": file access denied under <mode> mode`.
+    pub fn check_write(&self, path: &Path) -> Result<(), String> {
+        match self.inner.mode {
+            SandboxMode::DangerFullAccess => Ok(()),
+            SandboxMode::ReadOnly => Err(denied(path, self.inner.mode)),
+            SandboxMode::WorkspaceWrite => {
+                let target = canonical_key(path);
+                if is_path_under(&target, &self.inner.workspace)
+                    || self
+                        .inner
+                        .temp
+                        .as_deref()
+                        .is_some_and(|temp| is_path_under(&target, temp))
+                    || self
+                        .inner
+                        .temp_roots
+                        .iter()
+                        .any(|root| is_path_under(&target, root))
+                {
+                    Ok(())
+                } else {
+                    Err(denied(path, self.inner.mode))
+                }
+            }
+        }
+    }
+
+    /// Run one command under the current mode. `danger-full-access` is handled
+    /// by the caller (the inner environment's own spawn is used verbatim).
+    pub async fn exec<OnOut, OnErr>(
+        &self,
+        spec: CommandSpec,
+        timeout: Option<std::time::Duration>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        on_stdout: &mut OnOut,
+        on_stderr: &mut OnErr,
+    ) -> Result<ExecOutput, ExecError>
+    where
+        OnOut: FnMut(&str) + Send,
+        OnErr: FnMut(&str) + Send,
+    {
+        match self.inner.mode {
+            SandboxMode::DangerFullAccess => {
+                Err(ExecError::unavailable(
+                    "danger-full-access is executed by the inner environment",
+                ))
+            }
+            mode => {
+                #[cfg(windows)]
+                {
+                    let sandbox = self
+                        .inner
+                        .windows
+                        .as_ref()
+                        .ok_or_else(|| ExecError::unavailable("Windows sandbox was not initialized"))?;
+                    windows::exec(
+                        sandbox, mode, spec, timeout, cancel, on_stdout, on_stderr,
+                    )
+                    .await
+                }
+                #[cfg(not(windows))]
+                {
+                    posix::exec(
+                        mode,
+                        &self.inner.workspace,
+                        self.inner.temp.as_deref(),
+                        spec,
+                        timeout,
+                        cancel,
+                        on_stdout,
+                        on_stderr,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+}
+
+fn denied(path: &Path, mode: SandboxMode) -> String {
+    format!(
+        "cannot write \"{}\": file access denied under {} mode",
+        path.display(),
+        mode.as_str()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xgrass-sandbox-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_only_denies_every_write() {
+        let dir = temp_workspace();
+        let sandbox = Sandbox::new(SandboxMode::ReadOnly, &dir).unwrap();
+        let inside = dir.join("note.txt");
+        let outside = std::env::temp_dir().join("xgrass-outside.txt");
+        assert!(sandbox.check_write(&inside).is_err());
+        assert!(sandbox.check_write(&outside).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_write_allows_the_workspace_and_private_temp() {
+        let dir = temp_workspace();
+        let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &dir).unwrap();
+        assert!(sandbox.check_write(&dir.join("nested/new.txt")).is_ok());
+        assert!(sandbox.check_write(&sandbox.temp_dir().unwrap().join("x")).is_ok());
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(format!("xgrass-not-writable-{}", uuid::Uuid::new_v4()));
+        assert!(sandbox.check_write(&outside).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_access_never_denies() {
+        let dir = temp_workspace();
+        let sandbox = Sandbox::new(SandboxMode::DangerFullAccess, &dir).unwrap();
+        assert!(sandbox.check_write(Path::new("C:/anywhere")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

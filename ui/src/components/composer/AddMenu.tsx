@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { File, Folder, Plus } from "lucide-react";
 import { useDismiss } from "./useDismiss";
 
@@ -6,9 +6,11 @@ import { useDismiss } from "./useDismiss";
 export function AddMenu({
   onAddFiles,
   onEditWorkdir,
+  extra,
 }: {
   onAddFiles: () => void;
   onEditWorkdir?: () => void;
+  extra?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -59,6 +61,7 @@ export function AddMenu({
           ) : null}
         </div>
       ) : null}
+      {extra}
     </div>
   );
 }

@@ -1,7 +1,6 @@
-export async function copyText(text: string, toast: (message: string) => void): Promise<void> {
+export async function copyText(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
-    toast("已复制");
     return;
   } catch {
     // Fallthrough to the selection-based copy for webviews without
@@ -15,9 +14,8 @@ export async function copyText(text: string, toast: (message: string) => void): 
   area.select();
   try {
     document.execCommand("copy");
-    toast("已复制");
   } catch {
-    toast("复制失败");
+    // Copy is best-effort; nothing else announces the outcome.
   }
   area.remove();
 }

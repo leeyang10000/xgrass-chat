@@ -159,6 +159,7 @@ mod tests {
             base_url: String::new(),
             model: "test".into(),
             thinking: ThinkingLevel::Off,
+            permission: xgrass_sandbox::SandboxMode::default(),
             workdir: dir.clone(),
             data_dir: dir.join("data"),
             port: 0,

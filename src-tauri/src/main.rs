@@ -124,16 +124,6 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-fn toggle_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
-        } else {
-            show_main_window(app);
-        }
-    }
-}
-
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示 Xgrass", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -157,7 +147,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                toggle_main_window(tray.app_handle());
+                show_main_window(tray.app_handle());
             }
         })
         .build(app)?;
@@ -203,8 +193,8 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // The window keeps running in the tray. Use the tray menu to quit,
-            // or left-click the tray icon to show/hide it again.
+            // Closing the window hides it in the tray. Left-click the tray
+            // icon (or the menu item) to show it again; use the tray menu to quit.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();

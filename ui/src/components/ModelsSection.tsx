@@ -15,13 +15,11 @@ import { catalogModels } from "./models/providerCatalog";
 export function ModelsSection({
   payload,
   settings,
-  toast,
   onProvidersChange,
   onSettingsSaved,
 }: {
   payload: ProvidersPayload;
   settings: SettingsView;
-  toast: (message: string) => void;
   onProvidersChange: (payload: ProvidersPayload) => void;
   onSettingsSaved: (settings: SettingsView) => void;
 }) {
@@ -74,7 +72,6 @@ export function ModelsSection({
       onProvidersChange(next);
       setEditingId(null);
       setAdding(false);
-      toast("提供商已保存");
     } catch (saveError) {
       handleError(saveError);
     } finally {
@@ -91,7 +88,6 @@ export function ModelsSection({
       onProvidersChange(next);
       setDeleteId(null);
       if (editingId === id) setEditingId(null);
-      toast("提供商已删除");
     } catch (deleteError) {
       handleError(deleteError);
     } finally {
@@ -110,7 +106,6 @@ export function ModelsSection({
       const saved = await transport.applySettings(input);
       onSettingsSaved(saved);
       setWorkdir(saved.workdir);
-      toast("设置已保存");
     } catch (saveError) {
       handleError(saveError);
     } finally {
@@ -178,22 +173,20 @@ export function ModelsSection({
                     >
                       编辑
                     </button>
-                    {provider.builtin ? null : (
-                      <button
-                        type="button"
-                        className="provider-action provider-action-danger"
-                        disabled={busy !== null}
-                        onClick={() => {
-                          setError("");
-                          setEditingId(null);
-                          setDeleteId(
-                            deleteId === provider.id ? null : provider.id,
-                          );
-                        }}
-                      >
-                        删除
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="provider-action provider-action-danger"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setError("");
+                        setEditingId(null);
+                        setDeleteId(
+                          deleteId === provider.id ? null : provider.id,
+                        );
+                      }}
+                    >
+                      删除
+                    </button>
                   </div>
                 )}
               </div>

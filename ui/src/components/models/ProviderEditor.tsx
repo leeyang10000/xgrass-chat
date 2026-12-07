@@ -23,7 +23,6 @@ export interface ProviderDraft {
   /** `""` keeps the default policy (transient errors only). */
   retryMode: string;
   source: ProviderSource;
-  builtin: boolean;
 }
 
 export function draftFromView(provider: ProviderView): ProviderDraft {
@@ -37,7 +36,6 @@ export function draftFromView(provider: ProviderView): ProviderDraft {
     baseUrlEnv: [...(provider.baseUrlEnv ?? [])],
     retryMode: provider.retryMode ?? "",
     source: provider.source,
-    builtin: provider.builtin,
   };
 }
 
@@ -57,7 +55,6 @@ export function draftFromCatalog(catalog: CatalogProvider): ProviderDraft {
     baseUrlEnv: [...catalog.baseUrlEnv],
     retryMode: "",
     source: "catalog",
-    builtin: false,
   };
 }
 
@@ -72,7 +69,6 @@ export function emptyCustomDraft(): ProviderDraft {
     baseUrlEnv: [],
     retryMode: "",
     source: "custom",
-    builtin: false,
   };
 }
 
@@ -86,8 +82,8 @@ export function validateProviderDraft(
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id)) {
     return "提供商 ID 只能是小写字母开头的 kebab-case";
   }
-  if (!draft.builtin && taken.includes(id)) return "该提供商 ID 已存在";
-  if (!(draft.displayName.trim() || draft.builtin)) return "显示名不能为空";
+  if (taken.includes(id)) return "该提供商 ID 已存在";
+  if (!draft.displayName.trim()) return "显示名不能为空";
   const baseUrl = draft.baseUrl.trim();
   // A custom route has no catalog default; a catalog entry may be configured
   // entirely through its provider environment.

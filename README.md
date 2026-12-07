@@ -42,11 +42,11 @@ npm run tauri dev
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `API_KEY` | — | 首次启动时写入内置 DeepSeek 提供商的密钥（也接受 `DEEPSEEK_API_KEY` / `XGRASS_API_KEY`） |
-| `BASE_URL` | `https://api.deepseek.com` | 首次启动时内置 DeepSeek 的 OpenAI Completions 兼容地址 |
-| `MODEL` | `deepseek-chat` | 首次启动时内置 DeepSeek 的模型名 |
+| `API_KEY` | — | 环境提供商的通用密钥（也接受 `DEEPSEEK_API_KEY` / `XGRASS_API_KEY`） |
+| `BASE_URL` | — | 环境提供商的 OpenAI Completions 兼容地址 |
+| `MODEL` | — | 环境提供商的模型名 |
 | `THINKING` | `off` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
-| `XGRASS_PROVIDER` | `deepseek` | 请求里的 provider 名 |
+| `XGRASS_PROVIDER` | — | 请求里的 provider 名 |
 | `XGRASS_WORKDIR` | `~/.xgrass-chat/agents/main/workspace` | read/write/edit/bash 的工作区 |
 | `XGRASS_HOME` | `~/.xgrass-chat` | 数据根目录；未设置时用系统 home |
 | `XGRASS_DATA_DIR` | `$XGRASS_HOME` | `xgrass.db` 与 `agents/main/` 所在目录 |
@@ -62,7 +62,7 @@ npm run tauri dev
   agents/main/uploads/       # 附件副本
 ```
 
-设置弹窗（顶栏齿轮）分「外观」「模型」两栏。外观保存亮/暗/跟随主题与六套配色；模型页是提供商列表：内置 DeepSeek 不可删，另有 OpenAI Completions 兼容的第三方目录和自定义 API，行内可编辑 API Key / Base URL / 模型列表并删除；保存提供商或切换模型会立即重建 provider / model / tools / system prompt。工作目录可在模型页底部设置，也可点输入框工具栏左侧的目录 chip 快速修改；模型与推理等级改在输入框发送按钮左侧的两级菜单里选择。API Key 按提供商保存在 `xgrass.db`，读接口只返回 `hasApiKey`。旧版的单组模型/API Key/Base URL 会在首次启动时迁移为内置 DeepSeek 提供商；没有旧设置时使用 `https://api.deepseek.com` + `deepseek-chat`。
+设置弹窗（顶栏齿轮）分「外观」「模型」两栏。外观保存亮/暗/跟随主题与六套配色；模型页是提供商列表：从目录添加的提供商（包括 DeepSeek）都可编辑、可删除，另有自定义 OpenAI Completions 兼容 API；保存提供商或切换模型会立即重建 provider / model / tools / system prompt。工作目录可在模型页底部设置，也可点输入框工具栏左侧的目录 chip 快速修改；模型与推理等级改在输入框发送按钮左侧的两级菜单里选择。API Key 按提供商保存在 `xgrass.db`，读接口只返回 `hasApiKey`。没有提供商时发送会提示先在设置中添加；旧版数据库里的内置 DeepSeek 行会在启动时降为可删除的目录条目，已有密钥、地址和模型保持不变。
 
 ## 输入与附件
 

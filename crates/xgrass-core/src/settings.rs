@@ -10,13 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{normalize_or_create_dir, parse_thinking, Config};
 use crate::db::Db;
+use xgrass_sandbox::SandboxMode;
 
-/// The provider row every database starts with. It cannot be removed and is
-/// also the migration target for the old single-provider settings.
+/// The id older builds used for the built-in DeepSeek row. New databases start
+/// with no providers; existing rows are demoted to a plain catalog entry.
 pub const BUILTIN_PROVIDER_ID: &str = "deepseek";
-pub const BUILTIN_PROVIDER_NAME: &str = "DeepSeek";
-pub const BUILTIN_BASE_URL: &str = "https://api.deepseek.com";
-pub const BUILTIN_MODEL: &str = "deepseek-chat";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -34,9 +32,10 @@ pub struct Provider {
     /// Stored in SQLite only. Views reduce this to `hasApiKey`.
     pub api_key: Option<String>,
     pub models: Vec<ProviderModel>,
-    /// The built-in DeepSeek row; it cannot be deleted.
+    /// Legacy marker from builds that shipped a built-in row. Migration clears
+    /// it; new rows are always `false` and nothing is protected from deletion.
     pub builtin: bool,
-    /// `builtin`, `catalog` or `custom`.
+    /// `catalog` or `custom` (`builtin` only survives in unmigrated rows).
     pub source: String,
     /// Environment variables that can supply the API key, in lookup order.
     pub env: Vec<String>,
@@ -133,6 +132,8 @@ pub struct Settings {
     pub active_model: Option<String>,
     pub workdir: Option<String>,
     pub thinking: Option<String>,
+    /// `read-only` / `workspace-write` / `danger-full-access`.
+    pub permission: Option<String>,
     /// Appearance preference: `light`, `dark` or `system`.
     pub theme: Option<String>,
     /// Palette id (`neutral`, `warm`, `forest`, `ocean`, `dusk`, `graphite`).
@@ -158,6 +159,13 @@ impl Settings {
         merge_field(&mut self.base_url, patch.base_url);
         merge_field(&mut self.workdir, patch.workdir);
         merge_field(&mut self.thinking, patch.thinking);
+        merge_field(
+            &mut self.permission,
+            patch.permission.and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| SandboxMode::parse(trimmed).as_str().to_string())
+            }),
+        );
         merge_field(&mut self.theme, patch.theme);
         merge_field(&mut self.palette, patch.palette);
     }
@@ -185,101 +193,85 @@ impl Settings {
         Some((provider, model))
     }
 
-    /// Turn legacy `model` / `api_key` / `base_url` rows into the built-in
-    /// DeepSeek provider and repair a missing active selection. Returns whether
-    /// anything changed so the caller can persist the migration.
-    pub fn migrate_providers(&mut self, config: &Config) -> bool {
+    /// Demote the old built-in DeepSeek row to a catalog entry and repair a
+    /// missing active selection. An empty provider list is valid: the user
+    /// adds routes from the catalog, and sending fails until one exists.
+    /// Returns whether anything changed so the caller can persist it.
+    pub fn migrate_providers(&mut self) -> bool {
         let mut changed = false;
 
-        if self.providers.is_empty() {
-            let model = nonempty(&self.model)
-                .or_else(|| Some(config.model.trim().to_string()).filter(|value| !value.is_empty()))
-                .unwrap_or_else(|| BUILTIN_MODEL.to_string());
-            let base_url = nonempty(&self.base_url)
-                .or_else(|| {
-                    Some(config.base_url.trim().to_string()).filter(|value| !value.is_empty())
-                })
-                .unwrap_or_else(|| BUILTIN_BASE_URL.to_string());
-            let api_key = nonempty(&self.api_key).or_else(|| config.api_key.clone());
-            self.providers.push(Provider {
-                id: BUILTIN_PROVIDER_ID.to_string(),
-                display_name: BUILTIN_PROVIDER_NAME.to_string(),
-                base_url,
-                api_key,
-                models: vec![ProviderModel {
-                    id: model.clone(),
-                    name: model,
-                }],
-                builtin: true,
-                source: "builtin".to_string(),
-                env: vec![
-                    "DEEPSEEK_API_KEY".to_string(),
-                    "XGRASS_API_KEY".to_string(),
-                    "API_KEY".to_string(),
-                ],
-                base_url_env: vec!["BASE_URL".to_string(), "XGRASS_BASE_URL".to_string()],
-                retry_mode: None,
-            });
-            self.active_provider = Some(BUILTIN_PROVIDER_ID.to_string());
-            self.active_model = self.providers[0]
-                .models
-                .first()
-                .map(|entry| entry.id.clone());
-            changed = true;
-        }
-
-        // Older built-in rows predate the environment fallback fields.
+        // Older built-in rows cannot be deleted and predate the environment
+        // fallback fields. Demote them in place so the saved key, endpoint and
+        // models survive; the user can then delete the row like any other.
         if let Some(provider) = self
             .providers
             .iter_mut()
             .find(|provider| provider.id == BUILTIN_PROVIDER_ID)
         {
-            if provider.env.is_empty() {
-                provider.env = vec![
-                    "DEEPSEEK_API_KEY".to_string(),
-                    "XGRASS_API_KEY".to_string(),
-                    "API_KEY".to_string(),
-                ];
-                changed = true;
-            }
-            if provider.base_url_env.is_empty() {
-                provider.base_url_env = vec!["BASE_URL".to_string(), "XGRASS_BASE_URL".to_string()];
-                changed = true;
-            }
-        }
-
-        let active_exists = self
-            .active_provider
-            .as_deref()
-            .is_some_and(|id| self.provider(id).is_some());
-        if !active_exists {
-            if let Some(first) = self.providers.first() {
-                self.active_provider = Some(first.id.clone());
+            if provider.builtin || provider.source == "builtin" {
+                provider.builtin = false;
+                provider.source = "catalog".to_string();
+                if provider.env.is_empty() {
+                    provider.env = vec![
+                        "DEEPSEEK_API_KEY".to_string(),
+                        "XGRASS_API_KEY".to_string(),
+                        "API_KEY".to_string(),
+                    ];
+                }
+                if provider.base_url_env.is_empty() {
+                    provider.base_url_env =
+                        vec!["BASE_URL".to_string(), "XGRASS_BASE_URL".to_string()];
+                }
                 changed = true;
             }
         }
 
-        // A model id outside the provider's list is intentional (the picker
-        // lists the catalog, but a typed id is sendable), so only a missing
-        // selection is repaired.
-        let model_exists = self
-            .active_model
-            .as_deref()
-            .is_some_and(|model| !model.trim().is_empty());
-        if !model_exists {
-            if let Some(model) = self
+        if self.providers.is_empty() {
+            // No provider is a valid state, so clear any selection left over
+            // from a row the user removed.
+            if self.active_provider.is_some() {
+                self.active_provider = None;
+                changed = true;
+            }
+            if self.active_model.is_some() {
+                self.active_model = None;
+                changed = true;
+            }
+        } else {
+            let active_exists = self
                 .active_provider
                 .as_deref()
-                .and_then(|id| self.provider(id))
-                .and_then(|provider| provider.models.first())
-                .map(|entry| entry.id.clone())
-            {
-                self.active_model = Some(model);
-                changed = true;
+                .is_some_and(|id| self.provider(id).is_some());
+            if !active_exists {
+                if let Some(first) = self.providers.first() {
+                    self.active_provider = Some(first.id.clone());
+                    changed = true;
+                }
+            }
+
+            // A model id outside the provider's list is intentional (the
+            // picker lists the catalog, but a typed id is sendable), so only a
+            // missing selection is repaired.
+            let model_exists = self
+                .active_model
+                .as_deref()
+                .is_some_and(|model| !model.trim().is_empty());
+            if !model_exists {
+                if let Some(model) = self
+                    .active_provider
+                    .as_deref()
+                    .and_then(|id| self.provider(id))
+                    .and_then(|provider| provider.models.first())
+                    .map(|entry| entry.id.clone())
+                {
+                    self.active_model = Some(model);
+                    changed = true;
+                }
             }
         }
 
-        // The old fields are now duplicated inside the built-in provider.
+        // The old fields are now dead; a legacy single-provider row would have
+        // been migrated into `providers` by an earlier build.
         for slot in [
             &mut self.provider,
             &mut self.model,
@@ -341,6 +333,9 @@ impl Settings {
         if let Some(value) = nonempty(&self.thinking) {
             config.thinking = parse_thinking(&value);
         }
+        if let Some(value) = nonempty(&self.permission) {
+            config.permission = SandboxMode::parse(&value);
+        }
         Ok(())
     }
 }
@@ -377,6 +372,7 @@ mod tests {
             base_url: "https://env.example".into(),
             model: "env-model".into(),
             thinking: ThinkingLevel::Off,
+            permission: SandboxMode::default(),
             workdir: dir.to_path_buf(),
             data_dir: dir.join("data"),
             port: 0,
@@ -390,19 +386,19 @@ mod tests {
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
         let settings = Settings {
             providers: vec![Provider {
-                id: BUILTIN_PROVIDER_ID.into(),
-                display_name: BUILTIN_PROVIDER_NAME.into(),
+                id: "saved".into(),
+                display_name: "Saved".into(),
                 base_url: "https://saved.example".into(),
                 api_key: Some("saved-key".into()),
                 models: vec![ProviderModel {
                     id: "saved-model".into(),
                     name: "Saved Model".into(),
                 }],
-                builtin: true,
-                source: "builtin".into(),
+                builtin: false,
+                source: "catalog".into(),
                 ..Provider::default()
             }],
-            active_provider: Some(BUILTIN_PROVIDER_ID.into()),
+            active_provider: Some("saved".into()),
             active_model: Some("saved-model".into()),
             thinking: Some("high".into()),
             theme: Some("dark".into()),
@@ -413,7 +409,7 @@ mod tests {
 
         let mut config = base_config(&dir);
         Settings::load(&db).unwrap().apply_to(&mut config).unwrap();
-        assert_eq!(config.provider, "deepseek");
+        assert_eq!(config.provider, "saved");
         assert_eq!(config.model, "saved-model");
         assert_eq!(config.base_url, "https://saved.example");
         assert_eq!(config.api_key.as_deref(), Some("saved-key"));
@@ -428,40 +424,66 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_become_the_builtin_provider() {
-        let dir = temp_dir();
-        let config = base_config(&dir);
+    fn empty_provider_list_is_legal_and_not_repopulated() {
+        let mut settings = Settings::default();
+        assert!(!settings.migrate_providers());
+        assert!(settings.providers.is_empty());
+        assert!(settings.active_provider.is_none());
+        assert!(settings.active_model.is_none());
+
+        // A removed row may leave a stale selection behind; migration clears it
+        // instead of inventing a provider.
         let mut settings = Settings {
             model: Some("legacy-model".into()),
             api_key: Some("legacy-key".into()),
             base_url: Some("https://legacy.example".into()),
+            active_provider: Some(BUILTIN_PROVIDER_ID.into()),
+            active_model: Some("legacy-model".into()),
             ..Settings::default()
         };
-        assert!(settings.migrate_providers(&config));
-        assert_eq!(settings.providers.len(), 1);
-        let provider = &settings.providers[0];
-        assert_eq!(provider.id, BUILTIN_PROVIDER_ID);
-        assert!(provider.builtin);
-        assert_eq!(provider.base_url, "https://legacy.example");
-        assert_eq!(provider.models[0].id, "legacy-model");
-        assert_eq!(settings.active_model.as_deref(), Some("legacy-model"));
+        assert!(settings.migrate_providers());
+        assert!(settings.providers.is_empty());
+        assert!(settings.active_provider.is_none());
+        assert!(settings.active_model.is_none());
         assert!(settings.model.is_none());
         assert!(settings.api_key.is_none());
-
-        // A second run is stable.
-        assert!(!settings.migrate_providers(&config));
+        assert!(settings.base_url.is_none());
     }
 
     #[test]
-    fn legacy_defaults_fall_back_to_the_builtin_values() {
-        let dir = temp_dir();
-        let config = base_config(&dir);
-        let mut settings = Settings::default();
-        assert!(settings.migrate_providers(&config));
+    fn legacy_builtin_deepseek_is_demoted_to_catalog() {
+        let mut settings = Settings {
+            providers: vec![Provider {
+                id: BUILTIN_PROVIDER_ID.into(),
+                display_name: "DeepSeek".into(),
+                base_url: "https://legacy.example".into(),
+                api_key: Some("legacy-key".into()),
+                models: vec![ProviderModel {
+                    id: "legacy-model".into(),
+                    name: "Legacy Model".into(),
+                }],
+                builtin: true,
+                source: "builtin".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some(BUILTIN_PROVIDER_ID.into()),
+            active_model: Some("legacy-model".into()),
+            ..Settings::default()
+        };
+        assert!(settings.migrate_providers());
         let provider = &settings.providers[0];
-        assert_eq!(provider.base_url, "https://env.example");
-        assert_eq!(provider.models[0].id, "env-model");
-        assert_eq!(settings.active_model.as_deref(), Some("env-model"));
+        assert_eq!(provider.id, BUILTIN_PROVIDER_ID);
+        assert!(!provider.builtin);
+        assert_eq!(provider.source, "catalog");
+        // The stored route survives; only the built-in protection is removed.
+        assert_eq!(provider.base_url, "https://legacy.example");
+        assert_eq!(provider.api_key.as_deref(), Some("legacy-key"));
+        assert_eq!(provider.models[0].id, "legacy-model");
+        assert_eq!(settings.active_provider.as_deref(), Some("deepseek"));
+        assert_eq!(settings.active_model.as_deref(), Some("legacy-model"));
+
+        // A second run is stable.
+        assert!(!settings.migrate_providers());
     }
 
     #[test]
@@ -505,6 +527,36 @@ mod tests {
         assert!(env_value(&["XGRASS_TEST_ENV_ABSENT".into()]).is_none());
         std::env::remove_var("XGRASS_TEST_ENV_PRESENT");
         std::env::remove_var("XGRASS_TEST_ENV_BLANK");
+    }
+
+    #[test]
+    fn permission_defaults_to_workspace_write_and_normalizes_patches() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = base_config(&dir);
+        assert_eq!(config.permission, SandboxMode::WorkspaceWrite);
+
+        let mut settings = Settings::default();
+        settings.merge(Settings {
+            permission: Some("bogus".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.permission.as_deref(), Some("workspace-write"));
+
+        settings.merge(Settings {
+            permission: Some("read-only".into()),
+            ..Settings::default()
+        });
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.permission, SandboxMode::ReadOnly);
+
+        // A blank patch keeps the stored mode (like every other string patch).
+        settings.merge(Settings {
+            permission: Some("  ".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.permission.as_deref(), Some("read-only"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

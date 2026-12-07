@@ -137,6 +137,7 @@ impl Db {
                 "base_url" => settings.base_url = Some(value),
                 "workdir" => settings.workdir = Some(value),
                 "thinking" => settings.thinking = Some(value),
+                "permission" => settings.permission = Some(value),
                 "theme" => settings.theme = Some(value),
                 "palette" => settings.palette = Some(value),
                 "activeProvider" => settings.active_provider = Some(value),
@@ -155,6 +156,7 @@ impl Db {
         let mut fields: Vec<(&'static str, String)> = Vec::new();
         push_field(&mut fields, "workdir", &settings.workdir);
         push_field(&mut fields, "thinking", &settings.thinking);
+        push_field(&mut fields, "permission", &settings.permission);
         push_field(&mut fields, "theme", &settings.theme);
         push_field(&mut fields, "palette", &settings.palette);
         push_field(&mut fields, "activeProvider", &settings.active_provider);
@@ -368,8 +370,8 @@ mod tests {
                     id: "deepseek-chat".into(),
                     name: "DeepSeek Chat".into(),
                 }],
-                builtin: true,
-                source: "builtin".into(),
+                builtin: false,
+                source: "catalog".into(),
                 ..Provider::default()
             }],
             active_provider: Some("deepseek".into()),

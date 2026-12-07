@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
+use xgrass_sandbox::Sandbox;
 
 use crate::config::Config;
 use crate::db::Db;
@@ -38,10 +39,10 @@ use crate::events::ChatEvent;
 use crate::history;
 use crate::mcp::McpManager;
 use crate::rrule;
+use crate::sandbox_env::SandboxedEnv;
 use crate::schedule::ScheduleStore;
 use crate::settings::{
     env_value, Provider as SettingsProvider, ProviderInput, ProviderModel, Settings,
-    BUILTIN_PROVIDER_ID,
 };
 use crate::store;
 use crate::tools::{
@@ -72,6 +73,10 @@ struct Runtime {
 
 struct Inner {
     runtime: RwLock<Runtime>,
+    /// The process environment, kept so every rebuild starts from it. A saved
+    /// provider overrides it; deleting one falls back here instead of keeping
+    /// the route that was just removed.
+    environment: Config,
     /// Persisted file contents, kept so a partial save can preserve the API
     /// key the user did not retype.
     settings: RwLock<Settings>,
@@ -109,11 +114,11 @@ impl ChatService {
                 Settings::default()
             }
         };
-        // The environment config is also the migration source: the first run
-        // of a provider-aware build turns the old single model/key/url into
-        // the built-in DeepSeek row.
+        // A legacy build may have persisted a protected built-in DeepSeek row,
+        // which migration demotes to a deletable catalog entry. An empty
+        // provider list stays empty until the user adds a route.
         let environment = config.clone();
-        if settings.migrate_providers(&environment) {
+        if settings.migrate_providers() {
             if let Err(error) = Settings::save(&db, &settings) {
                 warn!("settings: persist provider migration: {error}");
             }
@@ -126,7 +131,7 @@ impl ChatService {
             config = environment.clone();
             if let Err(error) = settings.apply_to(&mut config) {
                 warn!("settings: {error}; using environment values");
-                config = environment;
+                config = environment.clone();
             }
         }
 
@@ -138,6 +143,7 @@ impl ChatService {
         Ok(Self {
             inner: Arc::new(Inner {
                 runtime: RwLock::new(runtime),
+                environment,
                 settings: RwLock::new(settings),
                 db,
                 events,
@@ -178,6 +184,7 @@ impl ChatService {
             "model": runtime.config.model,
             "workdir": runtime.config.workdir,
             "thinking": runtime.config.thinking_name(),
+            "permission": runtime.config.permission.as_str(),
             "schedules": self.inner.schedules.list().len(),
             "skills": runtime
                 .skills
@@ -202,6 +209,7 @@ impl ChatService {
             "baseUrl": runtime.config.base_url,
             "workdir": runtime.config.workdir,
             "thinking": runtime.config.thinking_name(),
+            "permission": runtime.config.permission.as_str(),
             "theme": stored.theme,
             "palette": stored.palette,
             "hasApiKey": runtime
@@ -384,22 +392,19 @@ impl ChatService {
 
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         let position = settings.providers.iter().position(|row| row.id == id);
-        let builtin = position
-            .map(|index| settings.providers[index].builtin)
-            .unwrap_or(id == BUILTIN_PROVIDER_ID);
+        // No route is built in: DeepSeek is an ordinary catalog entry, so a
+        // new or saved row is never flagged as protected.
+        let builtin = false;
         let existing_key = position.and_then(|index| settings.providers[index].api_key.clone());
         let api_key = input
             .api_key
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .or(existing_key);
-        let source = if builtin {
-            "builtin".to_string()
-        } else {
-            position
-                .map(|index| settings.providers[index].source.clone())
-                .unwrap_or_else(|| normalize_source(input.source.as_deref()).to_string())
-        };
+        let source = position
+            .map(|index| settings.providers[index].source.clone())
+            .filter(|source| source != "builtin")
+            .unwrap_or_else(|| normalize_source(input.source.as_deref()).to_string());
         // A catalog route may be configured entirely through the provider's
         // environment; a custom route has no default endpoint of its own.
         if base_url.is_empty() && source == "custom" {
@@ -441,8 +446,9 @@ impl ChatService {
         Ok(self.providers())
     }
 
-    /// Remove a user-added provider. The built-in DeepSeek row is protected;
-    /// removing the active provider falls back to the first remaining row.
+    /// Remove a provider. Every row is deletable, including a migrated
+    /// DeepSeek entry; removing the active provider falls back to the first
+    /// remaining row, and removing the last one clears the selection.
     pub async fn delete_provider(&self, id: &str) -> Result<Value, String> {
         let id = id.trim();
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
@@ -451,9 +457,6 @@ impl ChatService {
             .iter()
             .position(|row| row.id == id)
             .ok_or_else(|| format!("提供商 {id} 不存在"))?;
-        if settings.providers[position].builtin || id == BUILTIN_PROVIDER_ID {
-            return Err("内置提供商不能删除".into());
-        }
         settings.providers.remove(position);
         if settings.active_provider.as_deref() == Some(id) {
             let next = settings.providers.first().map(|provider| {
@@ -493,10 +496,7 @@ impl ChatService {
     /// Stop the current agent, build a new runtime from `settings`, then
     /// persist and install both. A failed build leaves the old runtime alone.
     async fn rebuild_with(&self, settings: Settings) -> Result<(), String> {
-        let mut config = {
-            let runtime = self.inner.runtime.read().expect("runtime lock");
-            runtime.config.clone()
-        };
+        let mut config = self.inner.environment.clone();
         settings.apply_to(&mut config)?;
 
         // A run in flight holds the old agent; stop it and wait for it to
@@ -555,6 +555,7 @@ impl ChatService {
         }
         let content = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
+            ensure_provider_configured(&runtime.config)?;
             build_user_content(&runtime.config, &text, &attachments)?
         };
         let message = UserMessage::new(content, Utc::now().timestamp_millis());
@@ -575,6 +576,10 @@ impl ChatService {
     }
 
     fn deliver(&self, message: AgentMessage) -> Result<(), String> {
+        {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            ensure_provider_configured(&runtime.config)?;
+        }
         let agent = self.agent();
         if self.inner.busy.swap(true, Ordering::SeqCst) {
             // A run is active: queue as a follow-up. The loop drains it before
@@ -897,7 +902,16 @@ async fn build_runtime(
     events: EventSender,
     messages: Vec<AgentMessage>,
 ) -> Result<Runtime, String> {
-    let env = Arc::new(OsExecutionEnv::with_cwd(config.workdir.clone()));
+    let permission = config.permission;
+    let workdir = config.workdir.clone();
+    let sandbox = tokio::task::spawn_blocking(move || Sandbox::new(permission, &workdir))
+        .await
+        .map_err(|error| format!("prepare sandbox task: {error}"))?
+        .map_err(|error| format!("prepare sandbox: {error}"))?;
+    let env = Arc::new(SandboxedEnv::new(
+        Arc::new(OsExecutionEnv::with_cwd(config.workdir.clone())),
+        sandbox,
+    ));
     let env_dyn: Arc<dyn ExecutionEnv> = env.clone();
     let skill_result = crate::skills::load(&config, &env_dyn).await;
     for diagnostic in &skill_result.diagnostics {
@@ -944,6 +958,19 @@ async fn build_runtime(
     })
 }
 
+/// Sending needs a route the user added; there is no built-in fallback
+/// endpoint. An empty provider list is a valid state, so report it clearly
+/// instead of silently talking to a default host.
+fn ensure_provider_configured(config: &Config) -> Result<(), String> {
+    if config.provider.trim().is_empty() {
+        return Err("请先在设置中添加模型提供商".into());
+    }
+    if config.model.trim().is_empty() {
+        return Err("请先在设置中选择模型".into());
+    }
+    Ok(())
+}
+
 fn build_model(config: &Config) -> Model {
     let mut model = Model::new(
         config.model.clone(),
@@ -972,7 +999,7 @@ fn build_tools(
     _config: &Config,
     schedules: &ScheduleStore,
     events: EventSender,
-    env: Arc<OsExecutionEnv>,
+    env: Arc<SandboxedEnv>,
     mcp: McpManager,
 ) -> Vec<Arc<dyn AgentTool>> {
     let env_dyn: Arc<dyn ExecutionEnv> = env.clone();
@@ -998,13 +1025,34 @@ fn build_tools(
     tools
 }
 
+fn permission_policy(config: &Config) -> String {
+    match config.permission {
+        xgrass_sandbox::SandboxMode::ReadOnly => "File policy: read-only. The OS sandbox denies every write, \
+             edit, delete and directory creation, and shell commands that write files. Reading is allowed. \
+             Do not attempt to bypass the sandbox."
+            .to_string(),
+        xgrass_sandbox::SandboxMode::WorkspaceWrite => format!(
+            "File policy: workspace-write. File tools may write only under {} or the platform temp \
+             directory; shell commands are confined to {} and a private temp directory. Reads are \
+             allowed. Do not attempt to bypass the sandbox.",
+            config.workdir.display(),
+            config.workdir.display()
+        ),
+        xgrass_sandbox::SandboxMode::DangerFullAccess => "File policy: danger-full-access. No sandbox is \
+             active; you have full filesystem access."
+            .to_string(),
+    }
+}
+
 fn system_prompt(config: &Config, skills: &[Skill]) -> String {
     let now = Utc::now();
     let mut prompt = format!(
         "You are Xgrass, a single-conversation desktop assistant.\n\
          Current time: {utc} UTC (local: {local}).\n\
          Workspace: {workdir}\n\
-         You can read, write, edit files and run bash/powershell in the workspace.\n\n\
+         You can read, write, edit files and run bash/powershell in the workspace.\n\
+         {policy}\n\
+         {boundaries}\n\n\
          Automation tasks:\n\
          - Use schedule_create when the user asks for a reminder or recurring task.\n\
          - The rrule argument is exactly two lines: DTSTART followed by RRULE.\n\
@@ -1021,6 +1069,14 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
         utc = now.format("%Y-%m-%d %H:%M:%S"),
         local = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         workdir = config.workdir.display(),
+        policy = permission_policy(config),
+        boundaries = "Sandbox boundaries (same as DeepSeek Harness): reads and network are not isolated; \
+                      NTFS hard links are file aliases; on Windows the workspace carries a Low integrity label, \
+                      so other Low-integrity processes can also write it. MCP tool calls are not confined. \
+                      On Windows, the bash tool uses a compatibility token under workspace-write because MSYS2 \
+                      cannot start under the strict write-restricted token; the Low label and capability grants \
+                      still apply. Under read-only, Git Bash cannot start at all — use PowerShell. PowerShell and \
+                      the file tools always use the strict token/fence.",
     );
 
     let listing = format_skills_for_system_prompt(skills);
@@ -1182,6 +1238,7 @@ mod tests {
             base_url: "https://example.invalid".into(),
             model: "test-model".into(),
             thinking: ThinkingLevel::Off,
+            permission: xgrass_sandbox::SandboxMode::default(),
             workdir: dir.join("agents/main/workspace"),
             data_dir: dir.to_path_buf(),
             port: 0,
@@ -1277,8 +1334,14 @@ mod tests {
 
     #[test]
     fn retry_mode_and_env_names_normalize() {
-        assert_eq!(normalize_retry_mode(Some("always")).as_deref(), Some("always"));
-        assert_eq!(normalize_retry_mode(Some("normal")).as_deref(), Some("normal"));
+        assert_eq!(
+            normalize_retry_mode(Some("always")).as_deref(),
+            Some("always")
+        );
+        assert_eq!(
+            normalize_retry_mode(Some("normal")).as_deref(),
+            Some("normal")
+        );
         assert_eq!(normalize_retry_mode(Some("")).as_deref(), None);
         assert_eq!(normalize_retry_mode(Some("other")), None);
         assert_eq!(
@@ -1290,5 +1353,52 @@ mod tests {
             ]),
             vec!["AWS_REGION".to_string(), "AWS_DEFAULT_REGION".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_provider_list_errors_and_deepseek_is_deletable() {
+        let dir = temp_dir();
+        let mut cfg = config(&dir);
+        cfg.provider = String::new();
+        cfg.model = String::new();
+        cfg.base_url = String::new();
+        let service = ChatService::new(cfg).await.unwrap();
+
+        // No built-in fallback: sending asks the user to add a provider.
+        let error = service.send_user_text("你好").unwrap_err();
+        assert!(error.contains("请先在设置中添加模型提供商"));
+
+        // DeepSeek is now added like any other catalog route.
+        let saved = service
+            .save_provider(ProviderInput {
+                id: "deepseek".into(),
+                display_name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com".into(),
+                api_key: Some("sk-test".into()),
+                models: vec![ProviderModel {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                }],
+                source: Some("catalog".into()),
+                env: vec!["DEEPSEEK_API_KEY".into()],
+                base_url_env: vec![],
+                retry_mode: None,
+            })
+            .await
+            .unwrap();
+        let provider = &saved["providers"][0];
+        assert_eq!(provider["id"], "deepseek");
+        assert_eq!(provider["source"], "catalog");
+        assert_eq!(provider["builtin"], false);
+        assert_eq!(saved["activeProvider"], "deepseek");
+
+        // It can be removed; deleting the last row clears the selection.
+        let deleted = service.delete_provider("deepseek").await.unwrap();
+        assert!(deleted["providers"].as_array().unwrap().is_empty());
+        assert!(deleted["activeProvider"].is_null());
+        assert!(deleted["activeModel"].is_null());
+        assert!(service.send_user_text("你好").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

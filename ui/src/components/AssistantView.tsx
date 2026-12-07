@@ -13,11 +13,9 @@ import {
 export function AssistantView({
   entry,
   now,
-  toast,
 }: {
   entry: AssistantEntry;
   now: number;
-  toast: (message: string) => void;
 }) {
   const [processOpen, setProcessOpen] = useState(true);
   const live = entry.live && !entry.finalized;
@@ -83,7 +81,6 @@ export function AssistantView({
         <MessageActions
           text={entry.text}
           timestamp={entry.startedAt}
-          toast={toast}
         />
       ) : null}
     </section>

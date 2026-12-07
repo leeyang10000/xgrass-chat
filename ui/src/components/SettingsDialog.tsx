@@ -30,11 +30,9 @@ type SettingsSection = "appearance" | "model";
 export function SettingsDialog({
   open,
   onOpenChange,
-  toast,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  toast: (message: string) => void;
 }) {
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [loading, setLoading] = useState(false);
@@ -139,7 +137,6 @@ export function SettingsDialog({
               <ModelsSection
                 payload={providers}
                 settings={view}
-                toast={toast}
                 onProvidersChange={setProviders}
                 onSettingsSaved={setView}
               />

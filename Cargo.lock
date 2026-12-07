@@ -6187,7 +6187,20 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "xgrass-sandbox",
  "yaml_serde",
+]
+
+[[package]]
+name = "xgrass-sandbox"
+version = "0.1.0"
+dependencies = [
+ "rpi-tools",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

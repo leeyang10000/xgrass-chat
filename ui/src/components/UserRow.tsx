@@ -7,10 +7,8 @@ import { ScheduleCard } from "./ScheduleCard";
 
 export function UserRow({
   entry,
-  toast,
 }: {
   entry: UserEntry;
-  toast: (message: string) => void;
 }) {
   const attachments = entry.attachments || [];
   return (
@@ -38,7 +36,7 @@ export function UserRow({
             <button
               type="button"
               className="action-button"
-              onClick={() => void copyText(entry.text, toast)}
+              onClick={() => void copyText(entry.text)}
             >
               <Icon name="copy" size={13} />
               <span>复制</span>

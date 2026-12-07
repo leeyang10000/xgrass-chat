@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use rpi_ai::types::ThinkingLevel;
+use xgrass_sandbox::SandboxMode;
 
 /// Folder name used when `XGRASS_HOME` is not set.
 pub const HOME_DIR_NAME: &str = ".xgrass-chat";
@@ -26,6 +27,9 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub thinking: ThinkingLevel,
+    /// DSH file/shell policy: `read-only`, `workspace-write` or
+    /// `danger-full-access`. Defaults to workspace-write.
+    pub permission: SandboxMode,
     pub workdir: PathBuf,
     /// SQLite database + agent state. Defaults to `~/.xgrass-chat`.
     pub data_dir: PathBuf,
@@ -45,10 +49,12 @@ impl Config {
             None => home,
         };
 
+        // No route is implied: only an explicit environment variable fills
+        // these. Saved providers normally supply them at startup.
         let provider = std::env::var("XGRASS_PROVIDER")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "deepseek".to_string());
+            .unwrap_or_default();
         let api_key = std::env::var("API_KEY")
             .ok()
             .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok())
@@ -58,17 +64,22 @@ impl Config {
             .ok()
             .or_else(|| std::env::var("XGRASS_BASE_URL").ok())
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "https://api.deepseek.com".to_string());
+            .unwrap_or_default();
         let model = std::env::var("MODEL")
             .ok()
             .or_else(|| std::env::var("XGRASS_MODEL").ok())
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "deepseek-chat".to_string());
+            .unwrap_or_default();
         let thinking = std::env::var("THINKING")
             .ok()
             .or_else(|| std::env::var("XGRASS_THINKING").ok())
             .map(|v| parse_thinking(&v))
             .unwrap_or(ThinkingLevel::Off);
+        let permission = std::env::var("PERMISSION")
+            .ok()
+            .or_else(|| std::env::var("XGRASS_PERMISSION").ok())
+            .map(|v| SandboxMode::parse(&v))
+            .unwrap_or_default();
         let port = std::env::var("PORT")
             .ok()
             .or_else(|| std::env::var("XGRASS_PORT").ok())
@@ -81,6 +92,7 @@ impl Config {
             base_url,
             model,
             thinking,
+            permission,
             workdir,
             data_dir,
             port,

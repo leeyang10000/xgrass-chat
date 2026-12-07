@@ -3,6 +3,7 @@ import { ArrowUp, Maximize2, Mic, Minimize2, Square, X } from "lucide-react";
 import type { ProvidersPayload } from "../types";
 import { AddMenu } from "./composer/AddMenu";
 import { ModelPicker } from "./composer/ModelPicker";
+import { PermissionChip, type Permission } from "./composer/PermissionChip";
 import { WorkdirChip } from "./composer/WorkdirChip";
 
 type DictationResult = {
@@ -44,22 +45,6 @@ function dictationConstructor(): DictationConstructor | null {
   return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
 }
 
-function dictationErrorText(error: string | undefined): string {
-  switch (error) {
-    case "not-allowed":
-    case "service-not-allowed":
-      return "没有麦克风权限，请在系统设置中允许后重试。";
-    case "audio-capture":
-      return "没有检测到麦克风。";
-    case "network":
-      return "语音识别服务不可用，请检查网络。";
-    case "no-speech":
-      return "";
-    default:
-      return `语音输入失败${error ? `：${error}` : ""}`;
-  }
-}
-
 /** Join dictated text to what is already written, spacing Latin words only. */
 function appendDictation(base: string, text: string): string {
   if (!base) return text;
@@ -78,6 +63,8 @@ export function Composer({
   modelBusy,
   thinking,
   thinkingBusy,
+  permission,
+  permissionBusy,
   onChange,
   onFilesChange,
   onSend,
@@ -85,7 +72,7 @@ export function Composer({
   onWorkdirSave,
   onSelectModel,
   onThinkingChange,
-  onToast,
+  onPermissionChange,
   focusSignal,
 }: {
   running: boolean;
@@ -96,6 +83,8 @@ export function Composer({
   modelBusy: boolean;
   thinking: string;
   thinkingBusy: boolean;
+  permission: Permission;
+  permissionBusy: boolean;
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
   onSend: () => void;
@@ -103,7 +92,7 @@ export function Composer({
   onWorkdirSave: (workdir: string) => Promise<void>;
   onSelectModel: (provider: string, model: string) => Promise<boolean>;
   onThinkingChange: (thinking: string) => Promise<boolean>;
-  onToast: (message: string) => void;
+  onPermissionChange: (permission: Permission) => Promise<boolean>;
   focusSignal: number;
 }) {
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -162,10 +151,8 @@ export function Composer({
 
     recorder.onstart = () => setListening(true);
     recorder.onend = () => setListening(false);
-    recorder.onerror = (event) => {
+    recorder.onerror = () => {
       setListening(false);
-      const message = dictationErrorText(event.error);
-      if (message) onToast(message);
     };
     recorder.onresult = (event) => {
       let interim = "";
@@ -188,13 +175,10 @@ export function Composer({
       // start() throws when a previous session is still shutting down.
       setListening(false);
     }
-  }, [onChange, onToast, value]);
+  }, [onChange, value]);
 
   const toggleDictation = () => {
-    if (!micSupported) {
-      onToast("当前环境不支持语音输入。");
-      return;
-    }
+    if (!micSupported) return;
     if (listening) stopDictation();
     else startDictation();
   };
@@ -360,12 +344,23 @@ export function Composer({
 
         <div className="composer-toolbar">
           <div className="toolbar-left">
-            <AddMenu onAddFiles={pickFiles} />
-            <WorkdirChip
-              workdir={workdir}
-              open={workdirOpen}
-              onOpenChange={setWorkdirOpen}
-              onSave={onWorkdirSave}
+            <AddMenu
+              onAddFiles={pickFiles}
+              onEditWorkdir={() => setWorkdirOpen(true)}
+              extra={
+                <WorkdirChip
+                  workdir={workdir}
+                  open={workdirOpen}
+                  onOpenChange={setWorkdirOpen}
+                  onSave={onWorkdirSave}
+                  chip={false}
+                />
+              }
+            />
+            <PermissionChip
+              value={permission}
+              busy={permissionBusy}
+              onChange={onPermissionChange}
             />
           </div>
           <div className="toolbar-right">

@@ -10,11 +10,11 @@ import type {
   Entry,
   ProvidersPayload,
   ScheduleRecord,
-  ToastState,
   UserEntry,
 } from "./types";
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
+import type { Permission } from "./components/composer/PermissionChip";
 import { ReminderRow, UserRow } from "./components/UserRow";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Icon } from "./icons";
@@ -98,6 +98,12 @@ const dragRegion = transport.isTauri
   ? ({ "data-tauri-drag-region": true } as const)
   : {};
 
+function normalizePermission(value: string | undefined): Permission {
+  return value === "read-only" || value === "danger-full-access"
+    ? value
+    : "workspace-write";
+}
+
 export default function App() {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
@@ -106,30 +112,20 @@ export default function App() {
   const [running, setRunning] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const [toast, setToast] = useState<ToastState | null>(null);
   const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [workdir, setWorkdir] = useState("");
   const [thinking, setThinking] = useState("off");
+  const [permission, setPermission] = useState<Permission>("workspace-write");
+  const [permissionBusy, setPermissionBusy] = useState(false);
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
   const [thinkingBusy, setThinkingBusy] = useState(false);
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
-  const toastTimer = useRef<number | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
-
-  const showToast = useCallback((message: string, duration = 3200) => {
-    if (!message) return;
-    setToast({ id: Date.now(), message });
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => {
-      setToast(null);
-      toastTimer.current = null;
-    }, duration);
-  }, []);
 
   const loadComposerMeta = useCallback(async () => {
     try {
@@ -139,6 +135,7 @@ export default function App() {
       ]);
       setWorkdir(settings.workdir);
       setThinking(settings.thinking);
+      setPermission(normalizePermission(settings.permission));
       // A catalog route may store no models of its own. If nothing is
       // selected yet, pick the first inherited id so the composer can send.
       const active = loaded.providers.find(
@@ -365,8 +362,6 @@ export default function App() {
           break;
 
         case "error":
-          // The message already renders inside the assistant turn; a toast
-          // would repeat the same text over the transcript.
           setEntries((previous) =>
             withLiveAssistant(
               previous,
@@ -422,20 +417,15 @@ export default function App() {
         setEntries(converted.entries);
         setSchedules(converted.schedules);
         setLoaded(true);
-        const unsubscribe = await transport.subscribe(handleEvent, (status) => {
-          if (status === "reconnecting") {
-            showToast("连接中断，正在重新连接…", 2400);
-          }
-        });
+        const unsubscribe = await transport.subscribe(handleEvent);
         if (cancelled) {
           unsubscribe();
           return;
         }
         unsubscribeRef.current = unsubscribe;
-      } catch (error) {
+      } catch {
         if (cancelled) return;
         setLoaded(true);
-        showToast(`初始化失败：${(error as Error).message || error}`, 5000);
       }
     };
     void boot();
@@ -444,7 +434,7 @@ export default function App() {
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
     };
-  }, [handleEvent, showToast]);
+  }, [handleEvent]);
 
   useEffect(() => {
     if (!running) return;
@@ -506,7 +496,6 @@ export default function App() {
       setNow(Date.now());
     }
     transport.send(text, picked).catch((error) => {
-      showToast(`发送失败：${(error as Error).message || error}`, 4200);
       setFiles((current) => (current.length ? current : picked));
       if (!queued) {
         setRunning(false);
@@ -529,20 +518,13 @@ export default function App() {
 
   const stop = () => {
     if (!running) return;
-    showToast("正在停止…", 1400);
-    transport.abort().catch((error) => {
-      showToast(`停止失败：${(error as Error).message || error}`, 3000);
-    });
+    void transport.abort();
   };
 
-  const saveWorkdir = useCallback(
-    async (next: string) => {
-      const saved = await transport.applySettings({ workdir: next });
-      setWorkdir(saved.workdir);
-      showToast("工作目录已更新");
-    },
-    [showToast],
-  );
+  const saveWorkdir = useCallback(async (next: string) => {
+    const saved = await transport.applySettings({ workdir: next });
+    setWorkdir(saved.workdir);
+  }, []);
 
   const selectModel = useCallback(
     async (provider: string, model: string) => {
@@ -552,14 +534,13 @@ export default function App() {
         const next = await transport.selectModel(provider, model);
         setProviders(next);
         return true;
-      } catch (error) {
-        showToast(`切换模型失败：${(error as Error).message || error}`, 4200);
+      } catch {
         return false;
       } finally {
         setModelBusy(false);
       }
     },
-    [modelBusy, showToast],
+    [modelBusy],
   );
 
   const changeThinking = useCallback(
@@ -570,14 +551,30 @@ export default function App() {
         const saved = await transport.applySettings({ thinking: level });
         setThinking(saved.thinking);
         return true;
-      } catch (error) {
-        showToast(`更新推理等级失败：${(error as Error).message || error}`, 4200);
+      } catch {
         return false;
       } finally {
         setThinkingBusy(false);
       }
     },
-    [thinkingBusy, showToast],
+    [thinkingBusy],
+  );
+
+  const changePermission = useCallback(
+    async (next: Permission) => {
+      if (permissionBusy) return false;
+      setPermissionBusy(true);
+      try {
+        const saved = await transport.applySettings({ permission: next });
+        setPermission(normalizePermission(saved.permission));
+        return true;
+      } catch {
+        return false;
+      } finally {
+        setPermissionBusy(false);
+      }
+    },
+    [permissionBusy],
   );
 
   const handleScroll = () => {
@@ -631,7 +628,7 @@ export default function App() {
           ) : null}
           {entries.map((entry) => {
             if (entry.kind === "user") {
-              return <UserRow key={entry.id} entry={entry} toast={showToast} />;
+              return <UserRow key={entry.id} entry={entry} />;
             }
             if (entry.kind === "reminder") {
               return <ReminderRow key={entry.id} entry={entry} />;
@@ -641,7 +638,6 @@ export default function App() {
                 key={entry.id}
                 entry={entry}
                 now={now}
-                toast={showToast}
               />
             );
           })}
@@ -665,6 +661,8 @@ export default function App() {
         modelBusy={modelBusy}
         thinking={thinking}
         thinkingBusy={thinkingBusy}
+        permission={permission}
+        permissionBusy={permissionBusy}
         onChange={setDraft}
         onFilesChange={setFiles}
         onSend={submit}
@@ -672,21 +670,14 @@ export default function App() {
         onWorkdirSave={saveWorkdir}
         onSelectModel={selectModel}
         onThinkingChange={changeThinking}
-        onToast={showToast}
+        onPermissionChange={changePermission}
         focusSignal={focusSignal}
       />
 
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
-        toast={showToast}
       />
-
-      {toast ? (
-        <div key={toast.id} className="toast show" role="status" aria-live="polite">
-          {toast.message}
-        </div>
-      ) : null}
     </div>
   );
 }

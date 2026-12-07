@@ -3,6 +3,7 @@ export interface Meta {
   model: string;
   workdir: string;
   thinking: string;
+  permission: string;
   schedules: number;
   skills?: Array<{ name: string; description: string }>;
   mcp?: {
@@ -17,6 +18,7 @@ export interface SettingsView {
   baseUrl: string;
   workdir: string;
   thinking: string;
+  permission: string;
   theme?: string | null;
   palette?: string | null;
   hasApiKey: boolean;
@@ -25,6 +27,7 @@ export interface SettingsView {
 export interface SettingsInput {
   workdir?: string;
   thinking?: string;
+  permission?: string;
 }
 
 export type ProviderSource = "builtin" | "catalog" | "custom";
@@ -40,7 +43,6 @@ export interface ProviderView {
   displayName: string;
   baseUrl: string;
   models: ProviderModel[];
-  builtin: boolean;
   source: ProviderSource;
   hasApiKey: boolean;
   env: string[];
@@ -220,8 +222,3 @@ export interface AssistantEntry {
 }
 
 export type Entry = UserEntry | ReminderEntry | AssistantEntry;
-
-export interface ToastState {
-  id: number;
-  message: string;
-}
