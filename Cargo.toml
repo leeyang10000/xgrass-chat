@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/xgrass-core", "crates/xgrass-web", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+
+[workspace.dependencies]
+xgrass-core = { path = "crates/xgrass-core" }
+rpi-agent = "=1.1.0"
+rpi-ai = { version = "=1.1.0", features = ["providers"] }
+rpi-tools = "=1.1.0"
+rpi-harness = "=1.1.0"
+rpi-mcp-core = "=0.1.5"
+yaml_serde = "=0.10.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "process", "sync", "io-util"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tracing = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+rrule = "0.14"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+dirs = "7"
+base64 = "0.22"

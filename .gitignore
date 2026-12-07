@@ -1,0 +1,9 @@
+/target
+/node_modules
+/ui/node_modules
+/ui/dist
+*.tsbuildinfo
+/.tmp
+/.xgrass
+/src-tauri/target
+/src-tauri/gen

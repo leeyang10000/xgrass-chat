@@ -1,0 +1,184 @@
+import type { IconName } from "./icons";
+
+export function toDate(value: number | string | null | undefined): Date {
+  if (typeof value === "number") return new Date(value);
+  const text = String(value || "");
+  const numeric = Number(text);
+  if (text.trim() !== "" && Number.isFinite(numeric)) return new Date(numeric);
+  const parsed = Date.parse(text);
+  return new Date(Number.isFinite(parsed) ? parsed : Date.now());
+}
+
+export function formatTime(value: number | string | null | undefined): string {
+  const date = toDate(value);
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toTimeString().slice(0, 5);
+  }
+}
+
+export function formatDateTime(value: number | string | null | undefined): string {
+  const date = toDate(value);
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toLocaleString();
+  }
+}
+
+export function formatDuration(milliseconds: number): string {
+  const seconds = Math.max(1, Math.round(milliseconds / 1000));
+  if (seconds < 60) return `${seconds}秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest ? `${minutes}分${rest}秒` : `${minutes}分`;
+}
+
+export function shortText(value: unknown, limit = 110): string {
+  const text = String(value ?? "")
+    .replace(/\r?\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "";
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+export function firstLine(value: unknown): string {
+  for (const line of String(value ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+export function summaryLine(value: unknown): string {
+  return shortText(firstLine(String(value ?? "").replace(/\*\*/g, "")));
+}
+
+export function stripAnsi(value: string): string {
+  return value.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+export function clipText(value: unknown, limit: number): string {
+  const text = stripAnsi(String(value ?? ""));
+  if (text.length <= limit) return text;
+  return `…${text.slice(text.length - limit)}`;
+}
+
+export function joinText(first: string, second: string): string {
+  const left = String(first || "").trim();
+  const right = String(second || "").trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left}\n\n${right}`;
+}
+
+interface Presentation {
+  title: string;
+  summary: string;
+}
+
+export function toolPresentation(
+  name: string,
+  args: Record<string, unknown> | undefined,
+  running: boolean,
+  resultText: string,
+): Presentation {
+  const value = args || {};
+  const path = value.path || value.file_path || value.filePath || value.target;
+  switch (name) {
+    case "bash":
+    case "powershell":
+    case "pwsh": {
+      const description = value.description || firstLine(value.command || value.script);
+      return {
+        title: running ? "正在运行命令" : "运行命令",
+        summary: shortText(description),
+      };
+    }
+    case "read":
+      return { title: running ? "正在读取文件" : "读取文件", summary: shortText(path) };
+    case "write":
+      return { title: running ? "正在写入文件" : "写入文件", summary: shortText(path) };
+    case "edit":
+      return { title: running ? "正在修改文件" : "修改文件", summary: shortText(path) };
+    case "schedule_create":
+      return {
+        title: running ? "正在创建自动化任务" : "创建自动化任务",
+        summary: shortText(value.title || firstLine(resultText)),
+      };
+    case "schedule_list":
+      return {
+        title: running ? "正在查看自动化任务" : "查看自动化任务",
+        summary: running ? "…" : shortText(firstLine(resultText) || "0 个自动化任务"),
+      };
+    case "schedule_view":
+      return {
+        title: running ? "正在查看自动化任务" : "查看自动化任务",
+        summary: shortText(value.id || firstLine(resultText)),
+      };
+    case "schedule_edit":
+      return {
+        title: running ? "正在修改自动化任务" : "修改自动化任务",
+        summary: shortText(value.title || value.id || firstLine(resultText)),
+      };
+    case "mcp_list":
+      return {
+        title: running ? "正在查看 MCP 工具" : "查看 MCP 工具",
+        summary: shortText(value.server || value.url || "已配置的 MCP 服务"),
+      };
+    case "mcp_call": {
+      const target = [value.server, value.tool].filter(Boolean).join(" / ");
+      return {
+        title: running ? "正在调用 MCP 工具" : "调用 MCP 工具",
+        summary: shortText(target || value.tool || firstLine(resultText)),
+      };
+    }
+    case "mcp_resource":
+      return {
+        title: running ? "正在读取 MCP 资源" : "读取 MCP 资源",
+        summary: shortText(value.uri || value.server || value.action || firstLine(resultText)),
+      };
+    default:
+      return {
+        title: name,
+        summary: shortText(value.description || value.query || value.id || firstLine(resultText)),
+      };
+  }
+}
+
+export function iconForTool(name: string): IconName {
+  switch (name) {
+    case "bash":
+    case "powershell":
+    case "pwsh":
+      return "terminal";
+    case "read":
+      return "read";
+    case "write":
+    case "edit":
+      return "edit";
+    case "schedule_create":
+    case "schedule_edit":
+      return "clock";
+    case "schedule_list":
+    case "schedule_view":
+    case "mcp_list":
+      return "list";
+    case "mcp_resource":
+      return "read";
+    default:
+      return "wrench";
+  }
+}

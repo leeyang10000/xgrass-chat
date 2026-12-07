@@ -1,0 +1,780 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Maximize2, Minimize2, Minus, Settings, X } from "lucide-react";
+import { transport } from "./transport";
+import { resolveProviderModels } from "./components/models/providerCatalog";
+import { historyToEntries } from "./history";
+import type {
+  AssistantEntry,
+  ChatEvent,
+  Entry,
+  ProvidersPayload,
+  ScheduleRecord,
+  ToastState,
+  UserEntry,
+} from "./types";
+import { AssistantView } from "./components/AssistantView";
+import { Composer } from "./components/Composer";
+import { ReminderRow, UserRow } from "./components/UserRow";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { Icon } from "./icons";
+
+let count = 0;
+function uid(prefix: string): string {
+  count += 1;
+  return `${prefix}-${Date.now().toString(36)}-${count}`;
+}
+
+function liveAssistantIndex(entries: Entry[]): number {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry.kind === "assistant" && entry.live && !entry.finalized) return index;
+  }
+  return -1;
+}
+
+function withLiveAssistant(
+  entries: Entry[],
+  mutate: (assistant: AssistantEntry) => AssistantEntry,
+  create = true,
+): Entry[] {
+  const index = liveAssistantIndex(entries);
+  if (index === -1) {
+    if (!create) return entries;
+    const created: AssistantEntry = {
+      kind: "assistant",
+      id: uid("assistant"),
+      steps: [],
+      cards: [],
+      text: "",
+      live: true,
+      startedAt: Date.now(),
+      finalized: false,
+      turnCount: 0,
+    };
+    return [...entries, mutate(created)];
+  }
+  const next = [...entries];
+  next[index] = mutate(next[index] as AssistantEntry);
+  return next;
+}
+
+function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
+  const index = assistant.cards.findIndex((value) => value.id === schedule.id);
+  if (index === -1) return { ...assistant, cards: [...assistant.cards, schedule] };
+  const cards = [...assistant.cards];
+  cards[index] = schedule;
+  return { ...assistant, cards };
+}
+
+function scheduleFromDetails(
+  details: Record<string, unknown> | null | undefined,
+  toolName: string,
+): ScheduleRecord | null {
+  if (toolName !== "schedule_create" && toolName !== "schedule_edit") return null;
+  if (!details) return null;
+  const schedule = details.schedule as ScheduleRecord | undefined;
+  if (schedule) return schedule;
+  const schedules = details.schedules as ScheduleRecord[] | undefined;
+  if (schedules && schedules.length === 1) return schedules[0];
+  return null;
+}
+
+function mergeSchedule(list: ScheduleRecord[], schedule: ScheduleRecord): ScheduleRecord[] {
+  const index = list.findIndex((value) => value.id === schedule.id);
+  if (index === -1) return [...list, schedule];
+  const next = [...list];
+  next[index] = schedule;
+  return next;
+}
+
+const SUGGESTIONS = [
+  "创建一个每天 9 点的喝水提醒",
+  "看看当前工作区里有什么",
+  "帮我写一个 README",
+];
+
+const dragRegion = transport.isTauri
+  ? ({ "data-tauri-drag-region": true } as const)
+  : {};
+
+export default function App() {
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [draft, setDraft] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [running, setRunning] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [showBack, setShowBack] = useState(false);
+  const [focusSignal, setFocusSignal] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [workdir, setWorkdir] = useState("");
+  const [thinking, setThinking] = useState("off");
+  const [providers, setProviders] = useState<ProvidersPayload | null>(null);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [thinkingBusy, setThinkingBusy] = useState(false);
+
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(true);
+  const toastTimer = useRef<number | null>(null);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
+
+  const showToast = useCallback((message: string, duration = 3200) => {
+    if (!message) return;
+    setToast({ id: Date.now(), message });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimer.current = null;
+    }, duration);
+  }, []);
+
+  const loadComposerMeta = useCallback(async () => {
+    try {
+      const [settings, loaded] = await Promise.all([
+        transport.getSettings(),
+        transport.providers(),
+      ]);
+      setWorkdir(settings.workdir);
+      setThinking(settings.thinking);
+      // A catalog route may store no models of its own. If nothing is
+      // selected yet, pick the first inherited id so the composer can send.
+      const active = loaded.providers.find(
+        (provider) => provider.id === loaded.activeProvider,
+      );
+      const first = active ? resolveProviderModels(active)[0] : undefined;
+      if (active && !loaded.activeModel && first) {
+        try {
+          setProviders(await transport.selectModel(active.id, first.id));
+          return;
+        } catch {
+          // The inherited list still shows; the user can pick a model.
+        }
+      }
+      setProviders(loaded);
+    } catch {
+      // The transcript's own boot error already reports a broken backend.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadComposerMeta();
+  }, [loadComposerMeta]);
+
+  const settingsWasOpen = useRef(false);
+  useEffect(() => {
+    if (settingsOpen) {
+      settingsWasOpen.current = true;
+      return;
+    }
+    if (settingsWasOpen.current) {
+      settingsWasOpen.current = false;
+      void loadComposerMeta();
+    }
+  }, [settingsOpen, loadComposerMeta]);
+
+  const handleEvent = useCallback(
+    (event: ChatEvent) => {
+      switch (event.type) {
+        case "turn-start":
+          setRunning(true);
+          setNow(Date.now());
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => {
+              const turnCount = (assistant.turnCount || 0) + 1;
+              const text =
+                turnCount > 1 && assistant.text.trim()
+                  ? `${assistant.text}\n\n`
+                  : assistant.text;
+              return { ...assistant, turnCount, text };
+            }),
+          );
+          break;
+
+        case "thinking-start":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => ({
+              ...assistant,
+              steps: [
+                ...assistant.steps,
+                { kind: "thinking", id: uid("thinking"), text: "", running: true },
+              ],
+            })),
+          );
+          break;
+
+        case "thinking-delta":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => {
+              const steps = [...assistant.steps];
+              let index = -1;
+              for (let i = steps.length - 1; i >= 0; i -= 1) {
+                const step = steps[i];
+                if (step.kind === "thinking" && step.running) {
+                  index = i;
+                  break;
+                }
+              }
+              if (index === -1) {
+                steps.push({
+                  kind: "thinking",
+                  id: uid("thinking"),
+                  text: event.delta,
+                  running: true,
+                });
+              } else {
+                const step = steps[index];
+                if (step.kind === "thinking") {
+                  steps[index] = { ...step, text: step.text + event.delta };
+                }
+              }
+              return { ...assistant, steps };
+            }),
+          );
+          break;
+
+        case "thinking-end":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => {
+              const steps = [...assistant.steps];
+              for (let i = steps.length - 1; i >= 0; i -= 1) {
+                const step = steps[i];
+                if (step.kind === "thinking" && step.running) {
+                  if (!step.text.trim()) {
+                    steps.splice(i, 1);
+                  } else {
+                    steps[i] = { ...step, running: false };
+                  }
+                  break;
+                }
+              }
+              return { ...assistant, steps };
+            }),
+          );
+          break;
+
+        case "text-delta":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => ({
+              ...assistant,
+              text: assistant.text + event.delta,
+            })),
+          );
+          break;
+
+        case "tool-start":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => {
+              if (assistant.steps.some((step) => step.kind === "tool" && step.id === event.tool_call_id)) {
+                return assistant;
+              }
+              return {
+                ...assistant,
+                steps: [
+                  ...assistant.steps,
+                  {
+                    kind: "tool",
+                    id: event.tool_call_id,
+                    name: event.tool_name,
+                    args: event.args || {},
+                    content: "",
+                    isError: false,
+                    running: true,
+                    details: null,
+                  },
+                ],
+              };
+            }),
+          );
+          break;
+
+        case "tool-update":
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => ({
+              ...assistant,
+              steps: assistant.steps.map((step) =>
+                step.kind === "tool" && step.id === event.tool_call_id
+                  ? { ...step, content: event.text || step.content, args: event.args || step.args }
+                  : step,
+              ),
+            })),
+          );
+          break;
+
+        case "tool-end": {
+          const schedule = scheduleFromDetails(event.details, event.tool_name);
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => {
+              const steps = assistant.steps.map((step) =>
+                step.kind === "tool" && step.id === event.tool_call_id
+                  ? {
+                      ...step,
+                      content: event.content || step.content,
+                      isError: Boolean(event.is_error),
+                      running: false,
+                      details: event.details || step.details,
+                    }
+                  : step,
+              );
+              const next = { ...assistant, steps };
+              return schedule ? addCard(next, schedule) : next;
+            }),
+          );
+          break;
+        }
+
+        case "schedule-created":
+          setSchedules((previous) => mergeSchedule(previous, event.schedule));
+          setEntries((previous) =>
+            withLiveAssistant(previous, (assistant) => addCard(assistant, event.schedule), false),
+          );
+          break;
+
+        case "schedule-trigger":
+          setSchedules((previous) => mergeSchedule(previous, event.schedule));
+          setEntries((previous) => {
+            const closed = withLiveAssistant(
+              previous,
+              (assistant) => {
+                if (!assistant.text.trim() && assistant.steps.length === 0) {
+                  return assistant;
+                }
+                return {
+                  ...assistant,
+                  live: false,
+                  finalized: true,
+                  durationMs: Math.max(1, Date.now() - assistant.startedAt),
+                  stopReason: assistant.error ? "error" : "stop",
+                };
+              },
+              false,
+            );
+            return [
+              ...closed,
+              {
+                kind: "reminder",
+                id: uid("reminder"),
+                schedule: event.schedule,
+                occurrenceAt: event.occurrence_at,
+                prompt: event.schedule.prompt,
+              },
+            ];
+          });
+          break;
+
+        case "error":
+          // The message already renders inside the assistant turn; a toast
+          // would repeat the same text over the transcript.
+          setEntries((previous) =>
+            withLiveAssistant(
+              previous,
+              (assistant) => ({
+                ...assistant,
+                error: event.message,
+              }),
+              false,
+            ),
+          );
+          break;
+
+        case "done":
+          setEntries((previous) =>
+            withLiveAssistant(
+              previous,
+              (assistant) => {
+                const produced =
+                  assistant.text.trim().length > 0 ||
+                  assistant.steps.some((step) => step.kind === "tool");
+                const aborted = Boolean(assistant.error && /abort/i.test(assistant.error));
+                return {
+                  ...assistant,
+                  live: false,
+                  finalized: true,
+                  durationMs:
+                    event.duration_ms ?? Math.max(1, Date.now() - assistant.startedAt),
+                  stopReason: aborted ? "aborted" : produced || !assistant.error ? "stop" : "error",
+                };
+              },
+              false,
+            ),
+          );
+          setRunning(false);
+          setFocusSignal((value) => value + 1);
+          break;
+
+        case "turn-end":
+        case "context":
+          break;
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const boot = async () => {
+      try {
+        const history = await transport.history();
+        if (cancelled) return;
+        const converted = historyToEntries(history);
+        setEntries(converted.entries);
+        setSchedules(converted.schedules);
+        setLoaded(true);
+        const unsubscribe = await transport.subscribe(handleEvent, (status) => {
+          if (status === "reconnecting") {
+            showToast("连接中断，正在重新连接…", 2400);
+          }
+        });
+        if (cancelled) {
+          unsubscribe();
+          return;
+        }
+        unsubscribeRef.current = unsubscribe;
+      } catch (error) {
+        if (cancelled) return;
+        setLoaded(true);
+        showToast(`初始化失败：${(error as Error).message || error}`, 5000);
+      }
+    };
+    void boot();
+    return () => {
+      cancelled = true;
+      unsubscribeRef.current?.();
+      unsubscribeRef.current = null;
+    };
+  }, [handleEvent, showToast]);
+
+  useEffect(() => {
+    if (!running) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  useEffect(() => {
+    if (!followRef.current) return;
+    const node = transcriptRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [entries]);
+
+  const submit = () => {
+    const text = draft.trim();
+    const picked = files;
+    if (!text && picked.length === 0) return;
+    const queued = running;
+    const entry: UserEntry = {
+      kind: "user",
+      id: uid("user"),
+      text,
+      timestamp: Date.now(),
+      attachments: picked.length
+        ? picked.map((file) => ({ name: file.name, path: "" }))
+        : undefined,
+      queued,
+    };
+    setEntries((previous) => {
+      if (!queued) return [...previous, entry];
+      // A follow-up is admitted after the current turn settles. Close the
+      // in-flight assistant entry so its later output can appear below the
+      // queued message instead of growing above it.
+      const closed = withLiveAssistant(
+        previous,
+        (assistant) => {
+          if (!assistant.text.trim() && assistant.steps.length === 0) {
+            return assistant;
+          }
+          return {
+            ...assistant,
+            live: false,
+            finalized: true,
+            durationMs: Math.max(1, Date.now() - assistant.startedAt),
+            stopReason: assistant.error ? "error" : "stop",
+          };
+        },
+        false,
+      );
+      return [...closed, entry];
+    });
+    setDraft("");
+    setFiles([]);
+    followRef.current = true;
+    setShowBack(false);
+    if (!queued) {
+      setRunning(true);
+      setNow(Date.now());
+    }
+    transport.send(text, picked).catch((error) => {
+      showToast(`发送失败：${(error as Error).message || error}`, 4200);
+      setFiles((current) => (current.length ? current : picked));
+      if (!queued) {
+        setRunning(false);
+        setEntries((previous) =>
+          withLiveAssistant(
+            previous,
+            (assistant) => ({
+              ...assistant,
+              live: false,
+              finalized: true,
+              error: (error as Error).message || String(error),
+              stopReason: "error",
+            }),
+            false,
+          ),
+        );
+      }
+    });
+  };
+
+  const stop = () => {
+    if (!running) return;
+    showToast("正在停止…", 1400);
+    transport.abort().catch((error) => {
+      showToast(`停止失败：${(error as Error).message || error}`, 3000);
+    });
+  };
+
+  const saveWorkdir = useCallback(
+    async (next: string) => {
+      const saved = await transport.applySettings({ workdir: next });
+      setWorkdir(saved.workdir);
+      showToast("工作目录已更新");
+    },
+    [showToast],
+  );
+
+  const selectModel = useCallback(
+    async (provider: string, model: string) => {
+      if (modelBusy) return false;
+      setModelBusy(true);
+      try {
+        const next = await transport.selectModel(provider, model);
+        setProviders(next);
+        return true;
+      } catch (error) {
+        showToast(`切换模型失败：${(error as Error).message || error}`, 4200);
+        return false;
+      } finally {
+        setModelBusy(false);
+      }
+    },
+    [modelBusy, showToast],
+  );
+
+  const changeThinking = useCallback(
+    async (level: string) => {
+      if (thinkingBusy) return false;
+      setThinkingBusy(true);
+      try {
+        const saved = await transport.applySettings({ thinking: level });
+        setThinking(saved.thinking);
+        return true;
+      } catch (error) {
+        showToast(`更新推理等级失败：${(error as Error).message || error}`, 4200);
+        return false;
+      } finally {
+        setThinkingBusy(false);
+      }
+    },
+    [thinkingBusy, showToast],
+  );
+
+  const handleScroll = () => {
+    const node = transcriptRef.current;
+    if (!node) return;
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+    followRef.current = distance < 140;
+    setShowBack(!followRef.current);
+  };
+
+  const backToBottom = () => {
+    const node = transcriptRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+    followRef.current = true;
+    setShowBack(false);
+  };
+
+  const pickSuggestion = (text: string) => {
+    setDraft(text);
+    setFocusSignal((value) => value + 1);
+  };
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand topbar-drag" {...dragRegion}>
+          <span className="brand-mark" aria-hidden="true" {...dragRegion} />
+          <span className="brand-name" {...dragRegion}>Xgrass</span>
+        </div>
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className="settings-trigger"
+            aria-label="设置"
+            title="设置"
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen}
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          {transport.isTauri ? <WindowControls /> : null}
+        </div>
+      </header>
+
+      <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
+        <div id="messages" className="column">
+          {!loaded ? <div className="loading">正在载入对话…</div> : null}
+          {loaded && entries.length === 0 ? (
+            <EmptyState onPick={pickSuggestion} />
+          ) : null}
+          {entries.map((entry) => {
+            if (entry.kind === "user") {
+              return <UserRow key={entry.id} entry={entry} toast={showToast} />;
+            }
+            if (entry.kind === "reminder") {
+              return <ReminderRow key={entry.id} entry={entry} />;
+            }
+            return (
+              <AssistantView
+                key={entry.id}
+                entry={entry}
+                now={now}
+                toast={showToast}
+              />
+            );
+          })}
+        </div>
+      </main>
+
+      {showBack ? (
+        <div className="back-bottom">
+          <button type="button" aria-label="回到底部" onClick={backToBottom}>
+            <Icon name="chevron" size={16} />
+          </button>
+        </div>
+      ) : null}
+
+      <Composer
+        running={running}
+        value={draft}
+        files={files}
+        workdir={workdir}
+        providers={providers}
+        modelBusy={modelBusy}
+        thinking={thinking}
+        thinkingBusy={thinkingBusy}
+        onChange={setDraft}
+        onFilesChange={setFiles}
+        onSend={submit}
+        onStop={stop}
+        onWorkdirSave={saveWorkdir}
+        onSelectModel={selectModel}
+        onThinkingChange={changeThinking}
+        onToast={showToast}
+        focusSignal={focusSignal}
+      />
+
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        toast={showToast}
+      />
+
+      {toast ? (
+        <div key={toast.id} className="toast show" role="status" aria-live="polite">
+          {toast.message}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    const win = getCurrentWindow();
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    const sync = () => {
+      win
+        .isMaximized()
+        .then((value) => {
+          if (!disposed) setMaximized(value);
+        })
+        .catch(() => {});
+    };
+
+    sync();
+    win
+      .onResized(sync)
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const win = getCurrentWindow();
+
+  return (
+    <div className="window-controls">
+      <button
+        type="button"
+        className="window-btn"
+        aria-label="最小化"
+        title="最小化"
+        onClick={() => void win.minimize()}
+      >
+        <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className="window-btn"
+        aria-label={maximized ? "还原" : "最大化"}
+        title={maximized ? "还原" : "最大化"}
+        onClick={() => void win.toggleMaximize()}
+      >
+        {maximized ? (
+          <Minimize2 size={13} strokeWidth={1.75} aria-hidden="true" />
+        ) : (
+          <Maximize2 size={13} strokeWidth={1.75} aria-hidden="true" />
+        )}
+      </button>
+      <button
+        type="button"
+        className="window-btn window-btn-close"
+        aria-label="关闭"
+        title="关闭"
+        onClick={() => void win.close()}
+      >
+        <X size={15} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+function EmptyState({ onPick }: { onPick: (text: string) => void }) {
+  return (
+    <section className="empty">
+      <div className="empty-mark" aria-hidden="true" />
+      <div className="empty-title">有什么可以帮你？</div>
+      <div className="empty-sub">写消息、看文件、跑命令，或者创建一个提醒。</div>
+      <div className="suggestions">
+        {SUGGESTIONS.map((text) => (
+          <button key={text} type="button" className="suggestion" onClick={() => onPick(text)}>
+            {text}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
