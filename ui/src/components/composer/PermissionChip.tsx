@@ -50,7 +50,10 @@ export function PermissionChip({
   };
 
   return (
-    <div className="workdir-chip-wrap permission-chip-wrap" ref={root}>
+    <div
+      className={`workdir-chip-wrap permission-chip-wrap${open ? " composer-pop-open" : ""}`}
+      ref={root}
+    >
       {open ? (
         <div
           className="composer-pop add-menu permission-menu"
@@ -68,6 +71,12 @@ export function PermissionChip({
                 aria-checked={active}
                 className="composer-menu-item"
                 disabled={disabled}
+                onMouseDown={(event) => {
+                  // Keep the button mounted until its click fires; the
+                  // document-level dismiss listener runs on mousedown.
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
                 onClick={() => void pick(option.value)}
               >
                 <OptionIcon size={14} strokeWidth={1.75} aria-hidden="true" />

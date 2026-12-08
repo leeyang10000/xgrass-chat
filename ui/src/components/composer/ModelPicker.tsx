@@ -235,7 +235,7 @@ export function ModelPicker({
   };
 
   return (
-    <div className="model-picker-wrap" ref={root}>
+    <div className={`model-picker-wrap${open ? " composer-pop-open" : ""}`} ref={root}>
       <button
         type="button"
         className="model-picker-trigger"
@@ -270,6 +270,10 @@ export function ModelPicker({
                 type="button"
                 role="menuitem"
                 className="model-picker-cell"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                }}
                 onClick={() => openPane("model")}
               >
                 <span className="model-picker-cell-label">{t("model.model")}</span>
@@ -281,6 +285,10 @@ export function ModelPicker({
                   type="button"
                   role="menuitem"
                   className="model-picker-cell"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }}
                   onClick={() => openPane("effort")}
                 >
                   <span className="model-picker-cell-label">{t("model.effort")}</span>
@@ -335,6 +343,10 @@ export function ModelPicker({
                             aria-selected={active}
                             className={`model-option${active ? " model-option-active" : ""}`}
                             disabled={busy || Boolean(selecting)}
+                            onMouseDown={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                            }}
                             onClick={() => void pick(provider.id, model.id)}
                           >
                             <span className="model-option-name">{modelLabel(model)}</span>
@@ -383,6 +395,10 @@ export function ModelPicker({
                       aria-selected={active}
                       className={`model-option${active ? " model-option-active" : ""}`}
                       disabled={thinkingBusy || Boolean(savingEffort)}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                      }}
                       onClick={() => void pickEffort(option.id)}
                     >
                       <span className="model-option-name">{option.name}</span>

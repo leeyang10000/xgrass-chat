@@ -3957,17 +3957,22 @@ button {
   right: 8px;
   z-index: 2;
   opacity: 0;
+  /* Invisible but still on top: it must not swallow clicks meant for the
+     toolbar chips underneath. */
+  pointer-events: none;
 }
 
 .composer-stacked:hover .composer-expand,
 .composer-expand:focus-visible,
 .composer-expanded .composer-expand {
   opacity: 1;
+  pointer-events: auto;
 }
 
 @media (hover: none) {
   .composer-expand {
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -4038,6 +4043,13 @@ button {
   display: flex;
   justify-content: flex-end;
   min-width: 0;
+}
+
+/* An open composer menu must sit above the expand button (z-index 2) and the
+   rest of the composer's stacking contexts, or its click never lands. */
+.composer-pop-open {
+  position: relative;
+  z-index: 40;
 }
 
 .workdir-chip,

@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
+use tracing::warn;
 use xgrass_sandbox::SandboxMode;
 
 /// Reasoning effort vocabulary shared with the harness and the UI.
@@ -179,15 +180,119 @@ impl Config {
         default_workdir_for(&self.data_dir)
     }
 
+    /// If `data_dir` cannot host SQLite sidecars (Windows os error 5 on
+    /// `~\.xgrass-chat` and `%TEMP%` is common here), move to a directory
+    /// this process can write and copy `xgrass.db` so settings survive.
+    pub fn adopt_writable_data_dir(&mut self) -> Result<(), String> {
+        let preferred = self.data_dir.clone();
+        let chosen = first_writable_data_dir(&preferred)?;
+        if chosen != preferred {
+            copy_sqlite_files(&preferred, &chosen);
+            warn!(
+                from = %preferred.display(),
+                to = %chosen.display(),
+                "data directory is not writable; using fallback"
+            );
+            self.data_dir = chosen;
+        }
+        redirect_process_temp(&self.data_dir);
+        Ok(())
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.workdir)?;
-        std::fs::create_dir_all(self.uploads_dir())
+        std::fs::create_dir_all(self.uploads_dir())?;
+        // Best-effort: the first turn's Session::create also mkdirs this tree.
+        // Creating it at startup means a Windows ACL/Defender hiccup is not
+        // the first write of a send.
+        let _ = std::fs::create_dir_all(self.data_dir.join("sessions"));
+        Ok(())
     }
 
     pub fn thinking_name(&self) -> &'static str {
         thinking_name(self.thinking)
     }
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".xgrass-write-{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn first_writable_data_dir(preferred: &Path) -> Result<PathBuf, String> {
+    let mut tried = vec![preferred.to_path_buf()];
+    if dir_is_writable(preferred) {
+        return Ok(preferred.to_path_buf());
+    }
+    let mut candidates = Vec::new();
+    if let Some(local) = dirs::data_local_dir() {
+        candidates.push(local.join("xgrass-chat"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("xgrass-data"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".xgrass-chat-data"));
+    }
+    for dir in candidates {
+        if tried.iter().any(|seen| seen == &dir) {
+            continue;
+        }
+        tried.push(dir.clone());
+        if dir_is_writable(&dir) {
+            return Ok(dir);
+        }
+    }
+    Err(format!(
+        "cannot write application data (os error 5). Tried: {}",
+        tried
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn copy_sqlite_files(from: &Path, to: &Path) {
+    let dest_db = to.join("xgrass.db");
+    if dest_db.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(to);
+    for name in ["xgrass.db", "xgrass.db-wal", "xgrass.db-shm"] {
+        let src = from.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        if let Err(error) = std::fs::copy(&src, to.join(name)) {
+            warn!(from = %src.display(), "could not copy sqlite file: {error}");
+        }
+    }
+}
+
+fn redirect_process_temp(data_dir: &Path) {
+    if dir_is_writable(&std::env::temp_dir()) {
+        return;
+    }
+    let tmp = data_dir.join("tmp");
+    if !dir_is_writable(&tmp) {
+        return;
+    }
+    std::env::set_var("TMP", &tmp);
+    std::env::set_var("TEMP", &tmp);
+    std::env::set_var("TMPDIR", &tmp);
 }
 
 /// `XGRASS_HOME`, else `~/.xgrass-chat`.
@@ -305,6 +410,18 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         assert_eq!(default_workdir_for(&data_dir), workspace);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn a_writable_data_dir_is_kept() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/config-tests")
+            .join(format!("writable-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config_for(dir.join("workspace"), dir.clone());
+        config.adopt_writable_data_dir().unwrap();
+        assert_eq!(config.data_dir, dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

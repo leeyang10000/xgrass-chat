@@ -378,7 +378,7 @@ export type ChatEvent =
       first_token_ms?: number;
       decode_ms?: number;
     }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; log_path?: string };
 
 /** One child tool invocation shown under a subagent's delegation card. */
 export interface SubagentToolEvent {

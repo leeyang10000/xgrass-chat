@@ -722,7 +722,9 @@ export default function App() {
               previous,
               (assistant) => ({
                 ...assistant,
-                error: event.message,
+                error: event.log_path
+                  ? `${event.message}\n${event.log_path}`
+                  : event.message,
               }),
             ),
           );

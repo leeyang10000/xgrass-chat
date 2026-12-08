@@ -16,7 +16,11 @@ export function useDismiss(
 
     const handlePointer = (event: MouseEvent) => {
       const node = container.current;
-      if (node && !node.contains(event.target as Node)) onClose();
+      if (!node) return;
+      // Use the composed path so shadow-boundary retargeting cannot make an
+      // inside click look external.
+      const path = event.composedPath();
+      if (!path.includes(node)) onClose();
     };
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") (onEscape ?? onClose)();

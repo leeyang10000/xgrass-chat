@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::warn;
@@ -47,10 +48,16 @@ impl Db {
         }
         let conn =
             Connection::open(path).map_err(|e| format!("open database {}: {e}", path.display()))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .map_err(|e| format!("configure database: {e}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("configure database {}: {e}", path.display()))?;
+        // Scratch files must not go through `%TEMP%`: this profile denies
+        // CreateFile there (os error 5), and SQLite reports that as
+        // "unable to open database file".
+        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")
+            .map_err(|e| format!("configure database {}: {e}", path.display()))?;
+        configure_journal(&conn, path)?;
         conn.execute_batch(SCHEMA)
-            .map_err(|e| format!("create database schema: {e}"))?;
+            .map_err(|e| format!("create database schema {}: {e}", path.display()))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -290,6 +297,33 @@ impl Db {
         )
         .map_err(|e| format!("write meta {key}: {e}"))?;
         Ok(())
+    }
+}
+
+/// Prefer WAL so the scheduler and a turn can write together. Creating the
+/// `-wal`/`-shm` sidecars is what fails on this Windows profile (and any
+/// folder the process cannot create files in); fall back rather than crash
+/// the whole app at setup.
+fn configure_journal(conn: &Connection, path: &Path) -> Result<(), String> {
+    match conn.execute_batch("PRAGMA journal_mode=WAL;") {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            warn!(
+                path = %path.display(),
+                "WAL journal unavailable ({error}); trying DELETE"
+            );
+            match conn.execute_batch("PRAGMA journal_mode=DELETE;") {
+                Ok(()) => Ok(()),
+                Err(delete_error) => {
+                    warn!(
+                        path = %path.display(),
+                        "DELETE journal unavailable ({delete_error}); using MEMORY"
+                    );
+                    conn.execute_batch("PRAGMA journal_mode=MEMORY;")
+                        .map_err(|e| format!("configure database {}: {e}", path.display()))
+                }
+            }
+        }
     }
 }
 

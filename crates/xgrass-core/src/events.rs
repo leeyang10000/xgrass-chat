@@ -201,6 +201,10 @@ pub enum ChatEvent {
     },
     Error {
         message: String,
+        /// Session log path when the failure came from session storage, so the
+        /// user can find the artifact instead of guessing.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        log_path: Option<String>,
     },
 }
 

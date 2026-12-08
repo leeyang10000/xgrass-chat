@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 
 use crate::schedule::ScheduleRecord;
 use xgrass_harness::llm::{ContentBlock, Message};
-use xgrass_harness::session::Session;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,12 +75,16 @@ enum TranscriptItem {
     },
 }
 
-pub fn build(session: &Session, schedules: &[ScheduleRecord]) -> Value {
+pub fn build(
+    events: &[xgrass_harness::session::SessionEvent],
+    surface: &[u64],
+    schedules: &[ScheduleRecord],
+) -> Value {
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut last_assistant: Option<usize> = None;
     let mut timings: std::collections::BTreeMap<(u64, u64), Value> =
         std::collections::BTreeMap::new();
-    for event in session.events() {
+    for event in events {
         if event.kind == "xgrass/timing" {
             if let (Some(turn), Some(step)) = (
                 event.data.get("turn").and_then(Value::as_u64),
@@ -92,8 +95,8 @@ pub fn build(session: &Session, schedules: &[ScheduleRecord]) -> Value {
         }
     }
 
-    for seq in session.surface() {
-        let Some(event) = session.events().get(*seq as usize) else {
+    for seq in surface {
+        let Some(event) = events.get(*seq as usize) else {
             continue;
         };
         match event.kind.as_str() {

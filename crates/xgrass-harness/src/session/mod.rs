@@ -6,10 +6,11 @@
 //! `session.lock` lease beside the log. Each append is one checksummed zstd
 //! frame, so a torn final frame never hides the records before it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -364,6 +365,12 @@ pub struct Session {
     surface: Vec<u64>,
     next_seq: u64,
     lease: File,
+    /// Drops the in-process write claim. OS `unlock` still happens on `lease`.
+    _claim: InProcessLease,
+    /// The writer's log handle. Kept open for the session's lifetime so every
+    /// append writes the same handle instead of reopening the file each time
+    /// (Windows Defender can briefly deny access to a file being reopened).
+    log: File,
 }
 
 impl Session {
@@ -373,20 +380,8 @@ impl Session {
         header: SessionHeader,
     ) -> Result<Self, SessionError> {
         let dir = session_dir(&config.root, header.cwd.as_deref(), &header.id);
-        std::fs::create_dir_all(&dir)?;
-        let lease_path = dir.join(LEASE_FILENAME);
-        let lease = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lease_path)?;
-        match lease.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(SessionError::AlreadyOwned(header.id.clone()));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(SessionError::Io(error)),
-        }
+        std::fs::create_dir_all(&dir).map_err(|error| io_at(&dir, error))?;
+        let (lease, claim) = acquire_lease(&dir.join(LEASE_FILENAME), &header.id)?;
         let path = log_path(&config, header.cwd.as_deref(), &header.id);
         if path.exists() {
             return Err(SessionError::Format(format!(
@@ -394,15 +389,18 @@ impl Session {
                 path.display()
             )));
         }
-        let mut file = OpenOptions::new()
+        let mut log = OpenOptions::new()
             .create_new(true)
-            .write(true)
-            .open(&path)?;
+            .append(true)
+            .open(&path)
+            .map_err(|error| io_at(&path, error))?;
         let header_line = serde_json::to_vec(&header.to_physical())
             .map_err(|error| SessionError::Format(error.to_string()))?;
         let frame = encode_frame(&header_line, config.compression)?;
-        file.write_all(&frame)?;
-        file.sync_all()?;
+        log.write_all(&frame).map_err(|error| io_at(&path, error))?;
+        if let Err(error) = sync_log(&mut log, &path) {
+            return Err(io_at(&path, error));
+        }
         Ok(Self {
             header: header.clone(),
             config,
@@ -412,6 +410,8 @@ impl Session {
             surface: Vec::new(),
             next_seq: 0,
             lease,
+            _claim: claim,
+            log,
         })
     }
 
@@ -426,18 +426,7 @@ impl Session {
         if !path.exists() {
             return Err(SessionError::NotFound(id.to_string()));
         }
-        let lease = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(dir.join(LEASE_FILENAME))?;
-        match lease.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(SessionError::AlreadyOwned(id.to_string()));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(SessionError::Io(error)),
-        }
+        let (lease, claim) = acquire_lease(&dir.join(LEASE_FILENAME), id)?;
         let (header, events) = read_log(&path)?;
         if header.id != id {
             return Err(SessionError::Format(format!(
@@ -445,6 +434,10 @@ impl Session {
                 header.id
             )));
         }
+        let log = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|error| io_at(&path, error))?;
         let mut session = Self {
             header,
             config,
@@ -454,6 +447,8 @@ impl Session {
             surface: Vec::new(),
             next_seq: 0,
             lease,
+            _claim: claim,
+            log,
         };
         for event in events {
             session.push_loaded(event)?;
@@ -628,56 +623,168 @@ impl Session {
     }
 
     fn apply_surface(&mut self, seq: u64, op: &SurfaceOp) -> Result<(), SessionError> {
-        match op {
-            SurfaceOp::Append => self.surface.push(seq),
-            SurfaceOp::Replace {
-                start_seq,
-                end_seq,
-            } => {
-                let Some(start) = self.surface.iter().position(|value| value == start_seq) else {
-                    return Err(SessionError::Format(format!(
-                        "surface replace start {start_seq} is not a surface node"
-                    )));
-                };
-                let Some(end) = self
-                    .surface
-                    .iter()
-                    .position(|value| value == end_seq)
-                else {
-                    return Err(SessionError::Format(format!(
-                        "surface replace end {end_seq} is not a surface node"
-                    )));
-                };
-                if start > end {
-                    return Err(SessionError::Format(
-                        "surface replace range is inverted".into(),
-                    ));
-                }
-                self.surface.splice(start..=end, [seq]);
-            }
-        }
-        Ok(())
+        apply_surface_to(&mut self.surface, seq, op)
     }
 
     fn persist_line(&mut self, line: &[u8]) -> Result<(), SessionError> {
         let frame = encode_frame(line, self.config.compression)?;
-        let mut file = OpenOptions::new().append(true).open(&self.path)?;
-        let original_len = file.metadata()?.len();
-        if let Err(error) = file.write_all(&frame) {
-            let _ = file.set_len(original_len);
-            return Err(SessionError::Io(error));
+        let original_len = self
+            .log
+            .metadata()
+            .map_err(|error| io_at(&self.path, error))?
+            .len();
+        if let Err(error) = self.log.write_all(&frame) {
+            let _ = self.log.set_len(original_len);
+            return Err(io_at(&self.path, error));
         }
-        if let Err(error) = file.sync_all() {
-            let _ = file.set_len(original_len);
-            return Err(SessionError::Io(error));
+        if let Err(error) = sync_log(&mut self.log, &self.path) {
+            let _ = self.log.set_len(original_len);
+            return Err(io_at(&self.path, error));
         }
         Ok(())
     }
 }
 
+/// Sync the log and settle for a plain flush when Windows denies
+/// `FlushFileBuffers` (Defender / Controlled Folder Access can do this on an
+/// otherwise healthy handle). The frame is already written either way.
+fn sync_log(log: &mut File, path: &Path) -> std::io::Result<()> {
+    match log.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = log.flush();
+            tracing::warn!(
+                path = %path.display(),
+                "session log sync denied; keeping the written frame: {error}"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Attach the artifact path to an IO error so the UI can show where it failed.
+fn io_at(path: &Path, error: std::io::Error) -> SessionError {
+    SessionError::Io(std::io::Error::new(
+        error.kind(),
+        format!("{}: {error}", path.display()),
+    ))
+}
+
+fn held_leases() -> &'static Mutex<BTreeSet<PathBuf>> {
+    static HELD: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn lease_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn claim_in_process_lease(path: &Path, id: &str) -> Result<(), SessionError> {
+    let key = lease_key(path);
+    let mut held = held_leases().lock().expect("session lease set");
+    if !held.insert(key) {
+        return Err(SessionError::AlreadyOwned(id.to_string()));
+    }
+    Ok(())
+}
+
+fn release_in_process_lease(path: &Path) {
+    let key = lease_key(path);
+    held_leases()
+        .lock()
+        .expect("session lease set")
+        .remove(&key);
+}
+
+/// Take the session's write lease. A fresh `session.lock` is 0 bytes on
+/// Windows, and `LockFileEx` reports an empty file as `ERROR_ACCESS_DENIED`
+/// (5) instead of `ERROR_LOCK_VIOLATION`; write a stamp first so the lock
+/// request sees a real file. When Windows still denies `LockFileEx`, keep the
+/// write handle and an in-process claim instead of failing the turn.
+fn acquire_lease(lease_path: &Path, id: &str) -> Result<(File, InProcessLease), SessionError> {
+    let mut lease = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lease_path)
+        .map_err(|error| io_at(lease_path, error))?;
+    if lease.metadata()?.len() == 0 {
+        let stamp = format!("pid={} acquired={}\n", std::process::id(), now_ms());
+        if let Err(error) = lease.write_all(stamp.as_bytes()) {
+            if error.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(io_at(lease_path, error));
+            }
+        }
+        let _ = lease.flush();
+    }
+    claim_in_process_lease(lease_path, id)?;
+    let claim = InProcessLease {
+        path: lease_path.to_path_buf(),
+    };
+    match lease.try_lock() {
+        Ok(()) => Ok((lease, claim)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(SessionError::AlreadyOwned(id.to_string())),
+        Err(std::fs::TryLockError::Error(error))
+            if error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            // LockFileEx ACCESS_DENIED is not lock contention on Windows; the
+            // in-process set still prevents a second writer in this process.
+            tracing::warn!(
+                path = %lease_path.display(),
+                "session lock LockFileEx denied; keeping the write handle: {error}"
+            );
+            Ok((lease, claim))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(io_at(lease_path, error)),
+    }
+}
+
+fn apply_surface_to(
+    surface: &mut Vec<u64>,
+    seq: u64,
+    op: &SurfaceOp,
+) -> Result<(), SessionError> {
+    match op {
+        SurfaceOp::Append => surface.push(seq),
+        SurfaceOp::Replace {
+            start_seq,
+            end_seq,
+        } => {
+            let Some(start) = surface.iter().position(|value| value == start_seq) else {
+                return Err(SessionError::Format(format!(
+                    "surface replace start {start_seq} is not a surface node"
+                )));
+            };
+            let Some(end) = surface.iter().position(|value| value == end_seq) else {
+                return Err(SessionError::Format(format!(
+                    "surface replace end {end_seq} is not a surface node"
+                )));
+            };
+            if start > end {
+                return Err(SessionError::Format(
+                    "surface replace range is inverted".into(),
+                ));
+            }
+            surface.splice(start..=end, [seq]);
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.lease.unlock();
+    }
+}
+
+struct InProcessLease {
+    path: PathBuf,
+}
+
+impl Drop for InProcessLease {
+    fn drop(&mut self) {
+        release_in_process_lease(&self.path);
     }
 }
 
@@ -693,6 +800,20 @@ pub fn read_session_events(
         return Err(SessionError::NotFound(id.to_string()));
     }
     read_log(&path)
+}
+
+/// Rebuild the ordered surface from already-read events. Read-only: no lease
+/// is taken, so history replay can run while a turn holds the writer.
+pub fn replay_surface(events: &[SessionEvent]) -> Result<Vec<u64>, SessionError> {
+    let mut surface = Vec::new();
+    for event in events {
+        let Some(op) = event.surface_op.as_ref() else {
+            continue;
+        };
+        let op = decode_surface_op(op)?;
+        apply_surface_to(&mut surface, event.seq, &op)?;
+    }
+    Ok(surface)
 }
 
 fn project_cwd_from_key(key: &str) -> Option<String> {
@@ -962,8 +1083,37 @@ mod tests {
     use super::*;
     use crate::llm::{ContentBlock, Message};
 
+    fn writable_temp_root() -> PathBuf {
+        let mut roots = vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("session-tests"),
+        ];
+        roots.push(std::env::temp_dir());
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local).join("xgrass-chat").join("test-tmp"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            roots.push(PathBuf::from(home).join(".xgrass-chat").join("test-tmp"));
+        }
+        let mut errors = Vec::new();
+        for root in roots {
+            let probe = root.join(format!("xgrass-session-probe-{}", std::process::id()));
+            match std::fs::create_dir_all(&probe).and_then(|_| {
+                std::fs::write(probe.join("ok"), b"ok")?;
+                std::fs::remove_dir_all(&probe)
+            }) {
+                Ok(()) => return root,
+                Err(error) => errors.push(format!("{}: {error}", root.display())),
+            }
+        }
+        panic!("no writable directory for session tests: {}", errors.join("; "));
+    }
+
     fn temp_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = writable_temp_root().join(format!(
             "xgrass-harness-session-{name}-{}-{}",
             std::process::id(),
             now_ms()
@@ -1086,6 +1236,52 @@ mod tests {
         assert_eq!(entry.input_tokens, 10);
         assert_eq!(entry.cache_read_tokens, 20);
         assert_eq!(entry.calls, 1);
+    }
+
+    #[test]
+    fn a_zero_byte_lease_file_can_still_be_acquired() {
+        let root = temp_root("empty-lease");
+        let dir = session_dir(&root, None, "sess-empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LEASE_FILENAME), b"").unwrap();
+        let config = SessionStoreConfig::new(&root);
+        let session =
+            Session::create(config, SessionHeader::new("sess-empty", None)).unwrap();
+        assert!(session.path().exists());
+        drop(session);
+    }
+
+    #[test]
+    fn a_second_writer_cannot_take_the_lease() {
+        let root = temp_root("lease");
+        let config = SessionStoreConfig::new(&root);
+        let session =
+            Session::create(config.clone(), SessionHeader::new("sess-lease", None)).unwrap();
+        match Session::open(config, None, "sess-lease") {
+            Err(SessionError::AlreadyOwned(id)) => assert_eq!(id, "sess-lease"),
+            Ok(_) => panic!("second writer opened the session"),
+            Err(error) => panic!("expected AlreadyOwned, got {error}"),
+        }
+        drop(session);
+        Session::open(SessionStoreConfig::new(&root), None, "sess-lease").unwrap();
+    }
+
+    #[test]
+    fn readers_replay_without_taking_the_write_lease() {
+        let root = temp_root("readers");
+        let config = SessionStoreConfig::new(&root);
+        let mut session =
+            Session::create(config.clone(), SessionHeader::new("sess-read", None)).unwrap();
+        session
+            .append_surface(
+                "user/message",
+                serde_json::to_value(Message::user("hi")).unwrap(),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+        let (_header, events) = read_session_events(&config, None, "sess-read").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(replay_surface(&events).unwrap(), session.surface());
     }
 
     #[test]

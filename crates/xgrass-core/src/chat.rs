@@ -30,7 +30,9 @@ use xgrass_harness::pty::{
     register_terminal_tools, register_user_terminal_tools, PtyManager, PtySession, TerminalEvent,
     TerminalEventSink, UserTerminalPanel,
 };
-use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig};
+use xgrass_harness::session::{
+    log_path, read_session_events, replay_surface, Session, SessionHeader, SessionStoreConfig,
+};
 use xgrass_harness::skills::{
     format_skill_invocation, format_skills_for_system_prompt, skill_slash_names, SkillCatalog,
     SkillTool,
@@ -138,6 +140,7 @@ impl Clone for ChatService {
 
 impl ChatService {
     pub async fn new(mut config: Config) -> Result<Self, String> {
+        config.adopt_writable_data_dir()?;
         config
             .ensure_dirs()
             .map_err(|e| format!("create data dir: {e}"))?;
@@ -711,11 +714,20 @@ impl ChatService {
         let Some(id) = self.inner.session_id.lock().expect("session id lock").clone() else {
             return json!({ "messages": [], "schedules": self.inner.schedules.list() });
         };
+        let schedules = self.inner.schedules.list();
         let runtime = self.inner.runtime.read().expect("runtime lock");
-        match self.open_session(&runtime.config, &id) {
-            Ok(session) => crate::history::build(&session, &self.inner.schedules.list()),
-            Err(_) => json!({ "messages": [], "schedules": self.inner.schedules.list() }),
-        }
+        let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
+        let cwd = runtime.config.workdir.to_string_lossy().into_owned();
+        // Read-only replay: history must not compete with the turn's write
+        // lease on Windows.
+        let (events, surface) = match read_session_events(&store, Some(&cwd), &id) {
+            Ok((_header, events)) => match replay_surface(&events) {
+                Ok(surface) => (events, surface),
+                Err(_) => return json!({ "messages": [], "schedules": schedules }),
+            },
+            Err(_) => return json!({ "messages": [], "schedules": schedules }),
+        };
+        crate::history::build(&events, &surface, &schedules)
     }
 
     pub fn attachment_path(&self, raw: &str) -> Result<PathBuf, String> {
@@ -1133,7 +1145,14 @@ impl ChatService {
         let session = match self.open_session(&runtime.config, &session_id) {
             Ok(session) => session,
             Err(error) => {
-                self.emit(ChatEvent::Error { message: error });
+                let store =
+                    SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
+                let cwd = runtime.config.workdir.to_string_lossy();
+                let path = log_path(&store, Some(&cwd), &session_id);
+                self.emit(ChatEvent::Error {
+                    message: error,
+                    log_path: Some(path.display().to_string()),
+                });
                 self.emit_done(None, None);
                 return;
             }
@@ -1168,8 +1187,12 @@ impl ChatService {
         }
         let result = agent.run().await;
         if let Err(error) = result {
+            let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
+            let cwd = runtime.config.workdir.to_string_lossy();
+            let path = log_path(&store, Some(&cwd), &session_id);
             self.emit(ChatEvent::Error {
                 message: error.to_string(),
+                log_path: Some(path.display().to_string()),
             });
         }
         let totals = state.usage.lock().expect("usage lock").clone();
@@ -1257,7 +1280,10 @@ impl ChatService {
             if self.is_busy() {
                 self.queue_inject(message);
             } else if let Err(error) = self.deliver(message, SendMode::NextTurn) {
-                self.emit(ChatEvent::Error { message: error });
+                self.emit(ChatEvent::Error {
+                    message: error,
+                    log_path: None,
+                });
             }
             return;
         }
@@ -1267,7 +1293,10 @@ impl ChatService {
             if spent < budget {
                 self.inner.spent_wakes.fetch_add(1, Ordering::SeqCst);
                 if let Err(error) = self.deliver(message, SendMode::NextTurn) {
-                    self.emit(ChatEvent::Error { message: error });
+                    self.emit(ChatEvent::Error {
+                        message: error,
+                        log_path: None,
+                    });
                 }
                 return;
             }
@@ -1317,7 +1346,10 @@ impl ChatService {
                     );
                     let message = Message::user(text);
                     if let Err(error) = service.deliver(message, SendMode::NextTurn) {
-                        service.emit(ChatEvent::Error { message: error });
+                        service.emit(ChatEvent::Error {
+                            message: error,
+                            log_path: None,
+                        });
                     }
                 }
             }
@@ -1603,7 +1635,10 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
             let _ = events.send(ChatEvent::Mode { active, pending });
         }
         AgentEvent::Error { message } => {
-            let _ = events.send(ChatEvent::Error { message });
+            let _ = events.send(ChatEvent::Error {
+                message,
+                log_path: None,
+            });
         }
         AgentEvent::StepStart { .. } | AgentEvent::StepEnd { .. } => {}
     }
@@ -1665,6 +1700,7 @@ async fn build_runtime(
         McpEvent::Failed { server, message } => {
             let _ = events_sink.send(ChatEvent::Error {
                 message: format!("MCP {server}: {message}"),
+                log_path: None,
             });
         }
     });
@@ -2237,11 +2273,10 @@ fn restore_plan_active(config: &Config, session_id: &Arc<Mutex<Option<String>>>)
     };
     let store = SessionStoreConfig::new(config.data_dir.join("sessions"));
     let cwd = config.workdir.to_string_lossy().into_owned();
-    let Ok(session) = Session::open(store, Some(&cwd), &id) else {
+    let Ok((_header, events)) = read_session_events(&store, Some(&cwd), &id) else {
         return false;
     };
-    session
-        .events()
+    events
         .iter()
         .rev()
         .find(|event| event.kind == "plan/mode")

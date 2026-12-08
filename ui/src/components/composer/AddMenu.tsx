@@ -20,7 +20,7 @@ export function AddMenu({
   useDismiss(open, root, close);
 
   return (
-    <div className="add-menu-wrap" ref={root}>
+    <div className={`add-menu-wrap${open ? " composer-pop-open" : ""}`} ref={root}>
       <button
         type="button"
         className="composer-icon-button"
@@ -39,6 +39,10 @@ export function AddMenu({
             type="button"
             role="menuitem"
             className="composer-menu-item"
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
             onClick={() => {
               close();
               onAddFiles();
@@ -52,6 +56,10 @@ export function AddMenu({
               type="button"
               role="menuitem"
               className="composer-menu-item"
+              onMouseDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
               onClick={() => {
                 close();
                 onEditWorkdir();

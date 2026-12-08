@@ -43,7 +43,7 @@ export function ModePicker({
   };
 
   return (
-    <div className="mode-picker-wrap" ref={root}>
+    <div className={`mode-picker-wrap${open ? " composer-pop-open" : ""}`} ref={root}>
       <button
         type="button"
         className="mode-picker-trigger"
@@ -75,6 +75,10 @@ export function ModePicker({
             role="menuitemradio"
             aria-checked={!mode.active}
             className={`mode-menu-item${!mode.active ? " mode-menu-item-active" : ""}`}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
             onClick={() => choose(false)}
           >
             <InfinityIcon size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -89,6 +93,10 @@ export function ModePicker({
             role="menuitemradio"
             aria-checked={mode.active}
             className={`mode-menu-item${mode.active ? " mode-menu-item-active" : ""}`}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
             onClick={() => choose(true)}
           >
             <ListTodo size={14} strokeWidth={1.75} aria-hidden="true" />
