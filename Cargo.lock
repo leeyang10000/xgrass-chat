@@ -6184,6 +6184,7 @@ dependencies = [
  "chrono-tz",
  "dirs 7.0.0",
  "futures",
+ "iana-time-zone",
  "reqwest 0.12.28",
  "rpi-agent",
  "rpi-ai",

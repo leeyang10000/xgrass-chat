@@ -24,6 +24,7 @@ tracing.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+iana-time-zone.workspace = true
 rrule.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

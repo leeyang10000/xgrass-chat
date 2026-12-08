@@ -83,8 +83,9 @@ impl AskUserQuestionTool {
                 "ask_user_question",
                 "Ask the user to choose between options or type a short answer. \
                  This blocks the run until the composer submits the answers. \
-                 Use it when a decision or missing detail is genuinely the user's to make; \
-                 do not use it for facts you can look up. A skipped question returns an empty `selected` list.",
+                 Use it for a decision or a detail only the user can supply; \
+                 do not ask for facts you can find in the workspace. \
+                 A skipped question returns an empty `selected` list.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -240,6 +241,7 @@ impl ScheduleCreateTool {
             schema: schedule_schema(
                 "schedule_create",
                 "Create an automation task (a reminder) in THIS conversation. \
+                 Call it only when the user explicitly asks for a reminder or a recurring task. \
                  `rrule` must be exactly two lines: a DTSTART line followed by a RRULE line. \
                  Use `DTSTART:YYYYMMDDTHHMMSSZ` for UTC or `DTSTART;TZID=Asia/Shanghai:YYYYMMDDTHHMMSS` for local time. \
                  A one-time reminder is `RRULE:FREQ=DAILY;COUNT=1`. Repeat rules may use MINUTELY/HOURLY/DAILY/WEEKLY/MONTHLY/YEARLY, \
@@ -470,7 +472,8 @@ impl ScheduleEditTool {
         Arc::new(Self {
             schema: schedule_schema(
                 "schedule_edit",
-                "Update an automation task by id. Only supplied fields change; a new `rrule` is revalidated and the next occurrence is recomputed.",
+                "Update an automation task by id. Call it only when the user explicitly asks to change a task. \
+                 Only supplied fields change; a new `rrule` is revalidated and the next occurrence is recomputed.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -552,9 +555,9 @@ impl McpListTool {
         Arc::new(Self {
             schema: schedule_schema(
                 "mcp_list",
-                "List configured MCP servers, or discover the tools exposed by one server/URL. \
+                "Discover MCP servers and the tools they expose. \
                  Configuration is read from XGRASS_MCP_CONFIG / RPI_MCP_CONFIG, .rpi/mcp.json in the workspace, \
-                 or ~/.rpi/agent/mcp.json. Use this before mcp_call unless the user already named a tool.",
+                 or ~/.rpi/agent/mcp.json. Call this before mcp_call unless the user already named a tool.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -606,8 +609,8 @@ impl McpCallTool {
         Arc::new(Self {
             schema: schedule_schema(
                 "mcp_call",
-                "Call one tool exposed by an MCP server. Discover it with mcp_list first. \
-                 `arguments` is the JSON object the MCP tool expects.",
+                "Call one tool exposed by an MCP server. Discover it with mcp_list first unless the user \
+                 already named it. `arguments` is the JSON object the MCP tool expects.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -661,7 +664,8 @@ impl McpResourceTool {
         Arc::new(Self {
             schema: schedule_schema(
                 "mcp_resource",
-                "List, read, subscribe or unsubscribe an MCP resource. Use action=list first, then action=read with a uri.",
+                "List, read, subscribe or unsubscribe an MCP resource. Start with action=list, then use \
+                 action=read with a uri.",
                 json!({
                     "type": "object",
                     "properties": {
