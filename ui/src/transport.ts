@@ -53,6 +53,15 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function base64ToBytes(data: string): Uint8Array {
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
 /** Read picked files into the JSON-safe payload both shells accept. */
 export async function toAttachmentInputs(files: File[]): Promise<AttachmentInput[]> {
   return Promise.all(
@@ -115,6 +124,28 @@ export const transport = {
     if (!path) return "";
     if (isTauri) return convertFileSrc(path);
     return `/api/attachment?path=${encodeURIComponent(path)}`;
+  },
+
+  /**
+   * Read an attachment's bytes for PDF/Office parsing. The asset protocol
+   * normally serves the file directly; a desktop install whose asset scope
+   * cannot see the workspace falls back to the path-checked IPC command.
+   */
+  async attachmentBytes(path: string): Promise<ArrayBuffer> {
+    const src = this.attachmentSrc(path);
+    let failure: unknown = null;
+    try {
+      const response = await fetch(src);
+      if (response.ok) return response.arrayBuffer();
+      failure = new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      failure = error;
+    }
+    if (isTauri) {
+      const data = await invoke<string>("chat_preview_bytes", { path });
+      return base64ToBytes(data).buffer as ArrayBuffer;
+    }
+    throw failure instanceof Error ? failure : new Error(String(failure));
   },
 
   async abort(): Promise<void> {

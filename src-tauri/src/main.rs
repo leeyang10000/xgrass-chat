@@ -62,6 +62,24 @@ fn chat_read_file(path: String) -> Result<Value, String> {
     Ok(serde_json::json!({ "name": name, "data": data }))
 }
 
+/// Read one attachment for the preview overlay when the asset protocol cannot
+/// serve it. The same `attachment_path` check as the web shell rejects paths
+/// outside uploads and the workspace.
+#[tauri::command]
+fn chat_preview_bytes(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let path = state.service.attachment_path(&path)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Attachment is not a file".to_string());
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err("Attachment is larger than 64 MB".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 #[tauri::command]
 fn chat_steer(
     state: State<'_, AppState>,
@@ -215,12 +233,34 @@ fn chat_settings(state: State<'_, AppState>) -> Value {
     state.service.settings()
 }
 
+/// Let `convertFileSrc` read previews from the active workspace and its
+/// uploads. Without this the asset protocol only allows `$HOME`, so a `D:\`
+/// workspace returns 403 in the webview.
+fn allow_asset_root(app: &tauri::AppHandle, workdir: &str) {
+    let scope = app.asset_protocol_scope();
+    let root = std::path::Path::new(workdir);
+    if let Err(error) = scope.allow_directory(root, true) {
+        eprintln!("asset scope for {}: {error}", root.display());
+    }
+    let uploads = root
+        .join(xgrass_core::config::XGRASS_DIR_NAME)
+        .join("uploads");
+    if let Err(error) = scope.allow_directory(&uploads, true) {
+        eprintln!("asset scope for {}: {error}", uploads.display());
+    }
+}
+
 #[tauri::command]
 async fn chat_apply_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
 ) -> Result<Value, String> {
-    state.service.apply_settings(settings).await
+    let view = state.service.apply_settings(settings).await?;
+    if let Some(workdir) = view.get("workdir").and_then(Value::as_str) {
+        allow_asset_root(&app, workdir);
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -536,6 +576,12 @@ fn main() {
                 }
             });
 
+            // Previews use convertFileSrc(path), including workspaces outside
+            // `$HOME`; allow the startup workspace and its uploads now, and
+            // extend the scope whenever settings switch workspaces.
+            if let Some(workdir) = service.settings().get("workdir").and_then(Value::as_str) {
+                allow_asset_root(app.handle(), workdir);
+            }
             app.manage(AppState {
                 service: Arc::new(service),
             });
@@ -562,6 +608,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             chat_send,
             chat_read_file,
+            chat_preview_bytes,
             chat_steer,
             chat_abort,
             chat_answer_approval,

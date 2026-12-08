@@ -6,6 +6,7 @@ import { Icon } from "../icons";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
+import { FilePreview, formatBytes } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
 import { ScheduleCard } from "./ScheduleCard";
 
@@ -37,9 +38,11 @@ function AttachmentIcon({ name }: { name: string }) {
 function AttachmentTile({
   attachment,
   onPreview,
+  onPreviewFile,
 }: {
   attachment: AttachmentRef;
   onPreview: (src: string, alt: string) => void;
+  onPreviewFile: (src: string) => void;
 }) {
   const { t } = useLocale();
   const [failed, setFailed] = useState(false);
@@ -60,7 +63,13 @@ function AttachmentTile({
     );
   }
   return (
-    <span className="user-file" title={attachment.path || attachment.name}>
+    <button
+      type="button"
+      className="user-file"
+      title={attachment.path || attachment.name}
+      aria-label={t("attachment.previewName", { name: attachment.name })}
+      onClick={() => onPreviewFile(src)}
+    >
       <span className="user-file-icon">
         <AttachmentIcon name={attachment.name} />
       </span>
@@ -68,9 +77,10 @@ function AttachmentTile({
         <span className="user-file-name">{attachment.name}</span>
         <span className="user-file-meta">
           {extension ? extension.toUpperCase() : t("common.file")}
+          {attachment.size ? ` · ${formatBytes(attachment.size)}` : ""}
         </span>
       </span>
-    </span>
+    </button>
   );
 }
 
@@ -84,6 +94,10 @@ export function UserRow({
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(entry.text);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const [filePreview, setFilePreview] = useState<{
+    attachment: AttachmentRef;
+    src: string;
+  } | null>(null);
   const attachments = entry.attachments || [];
   return (
     <>
@@ -96,6 +110,7 @@ export function UserRow({
                 key={`${attachment.name}-${index}`}
                 attachment={attachment}
                 onPreview={(src, alt) => setLightbox({ src, alt })}
+                onPreviewFile={(src) => setFilePreview({ attachment, src })}
               />
             ))}
           </div>
@@ -122,6 +137,15 @@ export function UserRow({
         src={lightbox.src}
         alt={lightbox.alt}
         onClose={() => setLightbox(null)}
+      />
+    ) : null}
+    {filePreview ? (
+      <FilePreview
+        name={filePreview.attachment.name}
+        size={filePreview.attachment.size}
+        src={filePreview.src}
+        path={filePreview.attachment.path}
+        onClose={() => setFilePreview(null)}
       />
     ) : null}
     </>

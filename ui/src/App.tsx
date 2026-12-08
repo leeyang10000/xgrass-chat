@@ -103,15 +103,18 @@ function mergeSchedule(list: ScheduleRecord[], schedule: ScheduleRecord): Schedu
   return next;
 }
 
-/** Build the transcript attachment list, including live image previews. */
+/**
+ * Build the transcript attachment list. Every live file keeps an object URL so
+ * its chip can open the same preview before the upload has a server path;
+ * reloaded history resolves the persisted path instead.
+ */
 function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
   if (picked.length === 0) return undefined;
   return picked.map((file) => ({
     name: file.name,
     path: "",
-    previewUrl: file.type.startsWith("image/")
-      ? URL.createObjectURL(file)
-      : undefined,
+    size: file.size,
+    previewUrl: URL.createObjectURL(file),
   }));
 }
 

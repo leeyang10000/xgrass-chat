@@ -26,6 +26,8 @@ struct ToolItem {
 struct AttachmentRef {
     name: String,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -338,31 +340,40 @@ fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
                 text.push_str(value);
             }
             ContentBlock::Image { attachment, .. } => {
-                let path = attachment
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| attachment.id.clone());
-                let name = std::path::Path::new(&path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| attachment.id.clone());
-                attachments.push(AttachmentRef { name, path });
+                attachments.push(attachment_ref(attachment));
             }
             ContentBlock::File { attachment } => {
-                let path = attachment
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| attachment.id.clone());
-                let name = std::path::Path::new(&path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| attachment.id.clone());
-                attachments.push(AttachmentRef { name, path });
+                attachments.push(attachment_ref(attachment));
             }
             _ => {}
         }
     }
     (text, attachments)
+}
+
+fn attachment_ref(attachment: &xgrass_harness::llm::AttachmentRef) -> AttachmentRef {
+    let path = attachment
+        .path
+        .clone()
+        .unwrap_or_else(|| attachment.id.clone());
+    let name = attachment
+        .extra
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| attachment.id.clone())
+        });
+    AttachmentRef {
+        name,
+        path,
+        size: attachment.bytes,
+    }
 }
 
 /// Read the body of the first `<tag>…</tag>` pair.

@@ -200,7 +200,9 @@ export interface WorkspaceEntriesPayload {
 export interface AttachmentRef {
   name: string;
   path: string;
-  /** Object URL for a live image preview; absent in reloaded history. */
+  /** On-disk byte count, when the stored block carries it. */
+  size?: number;
+  /** Object URL for a live preview; absent in reloaded history. */
   previewUrl?: string;
 }
 

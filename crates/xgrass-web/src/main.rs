@@ -1,12 +1,13 @@
 //! Browser shell: static `ui/` plus the small JSON/SSE surface.
 
 use std::convert::Infallible;
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -14,7 +15,9 @@ use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::io::ReaderStream;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
 use xgrass_core::{
@@ -320,12 +323,14 @@ struct AttachmentQuery {
     path: String,
 }
 
-/// Read one attachment file for an `<img>` preview. Only images inside the
-/// agent's uploads or workspace folders are exposed; everything else is a 404
-/// so the URL cannot be used to probe the filesystem.
+/// Read one attachment file for a preview. Only paths inside the agent's
+/// uploads or workspace folders are exposed; everything else is a 404 so the
+/// URL cannot be used to probe the filesystem. Audio and video requests may
+/// carry a single byte range so the native players can seek.
 async fn attachment(
     State(state): State<AppState>,
     Query(query): Query<AttachmentQuery>,
+    headers: HeaderMap,
 ) -> Response {
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -339,14 +344,14 @@ async fn attachment(
     let Ok(path) = state.service.attachment_path(&query.path) else {
         return not_found();
     };
-    let Some(mime) = image_mime(&path) else {
+    let Some(mime) = attachment_mime(&path) else {
         return (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(json!({ "error": "attachment is not a previewable image" })),
+            Json(json!({ "error": "attachment type cannot be previewed" })),
         )
             .into_response();
     };
-    match tokio::fs::metadata(&path).await {
+    let metadata = match tokio::fs::metadata(&path).await {
         Ok(metadata) if metadata.len() > MAX_BYTES => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -355,15 +360,71 @@ async fn attachment(
                 .into_response();
         }
         Ok(metadata) if !metadata.is_file() => return not_found(),
-        Ok(_) => {}
+        Ok(metadata) => metadata,
         Err(_) => return not_found(),
-    }
-    let Ok(bytes) = tokio::fs::read(&path).await else {
-        return not_found();
     };
-    let mut response = Response::new(Body::from(bytes));
+    let total = metadata.len();
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| parse_range(value, total));
+    let (status, start, end) = match range {
+        None => (StatusCode::OK, 0, total.saturating_sub(1)),
+        Some(Some((start, end))) => (StatusCode::PARTIAL_CONTENT, start, end),
+        Some(None) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{total}"))
+                    .unwrap_or(HeaderValue::from_static("bytes */*")),
+            );
+            return response;
+        }
+    };
+    let length = if total == 0 { 0 } else { end - start + 1 };
+    let body = if total == 0 {
+        Body::empty()
+    } else {
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(_) => return not_found(),
+        };
+        if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+            return not_found();
+        }
+        Body::from_stream(ReaderStream::new(file.take(length)))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string()).unwrap_or(HeaderValue::from_static("0")),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if status == StatusCode::PARTIAL_CONTENT {
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+                .unwrap_or(HeaderValue::from_static("bytes */*")),
+        );
+    }
+    let disposition = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            format!(
+                "inline; filename=\"{}\"",
+                name.replace(|c: char| matches!(c, '"' | '\\' | '\r' | '\n'), "_")
+            )
+        })
+        .filter(|value| value.is_ascii())
+        .unwrap_or_else(|| "inline".to_string());
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -375,10 +436,45 @@ async fn attachment(
     response
 }
 
-/// Content type for the image extensions the transcript renders as thumbs.
-fn image_mime(path: &std::path::Path) -> Option<&'static str> {
+/// Parse one `bytes=start-end`, `bytes=start-`, or `bytes=-suffix` range.
+/// Returns `None` when the range is syntactically invalid or unsatisfiable.
+fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start, end) = first.split_once('-')?;
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end.is_empty() {
+        total - 1
+    } else {
+        end.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Content type for every attachment kind the preview overlay supports.
+fn attachment_mime(path: &std::path::Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match extension.as_str() {
+        // Images
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -387,6 +483,42 @@ fn image_mime(path: &std::path::Path) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         "avif" => "image/avif",
         "ico" => "image/x-icon",
+        // Audio
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "opus" | "weba" => "audio/ogg",
+        "mid" | "midi" => "audio/midi",
+        // Video
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "3gp" => "video/3gpp",
+        // Documents
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        // Text and code
+        "json" | "jsonc" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv; charset=utf-8",
+        "md" | "markdown" | "txt" | "text" | "toml" | "yaml" | "yml" | "log" | "ini" | "conf"
+        | "cfg" | "env" | "html" | "htm" | "css" | "scss" | "less" | "js" | "jsx" | "ts"
+        | "tsx" | "mjs" | "cjs" | "vue" | "svelte" | "py" | "rs" | "go" | "java" | "kt" | "kts"
+        | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "sh" | "bash"
+        | "zsh" | "ps1" | "bat" | "sql" | "r" | "lua" | "pl" | "pm" | "dart" | "scala" | "clj"
+        | "ex" | "exs" | "hs" | "fs" | "vb" | "graphql" | "gql" | "proto" | "hcl" | "tf"
+        | "nix" | "gradle" | "mk" | "tsv" => "text/plain; charset=utf-8",
         _ => return None,
     })
 }
@@ -711,4 +843,34 @@ fn ui_dir() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("ui/dist")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_support_closed_open_and_suffix_forms() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=990-2000", 1000), Some((990, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("bytes=9-1", 1000), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+    }
+
+    #[test]
+    fn preview_types_map_to_mime() {
+        assert_eq!(
+            attachment_mime(std::path::Path::new("a.mp3")),
+            Some("audio/mpeg")
+        );
+        assert_eq!(
+            attachment_mime(std::path::Path::new("a.pdf")),
+            Some("application/pdf")
+        );
+        assert!(attachment_mime(std::path::Path::new("a.docx")).is_some());
+        assert!(attachment_mime(std::path::Path::new("a.exe")).is_none());
+    }
 }

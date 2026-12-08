@@ -2626,19 +2626,42 @@ fn build_user_message(
             std::fs::write(&path, &bytes)
                 .map_err(|e| format!("write attachment {}: {e}", path.display()))?;
             listing.push_str(&format!("\n- {name} -> {}", path.display()));
+            // Persist the original display name next to the upload path: the
+            // path carries a short UUID prefix, and history should still show
+            // the file the user picked.
+            let mut extra = BTreeMap::new();
+            extra.insert("name".to_string(), Value::String(name.clone()));
+            let stored_path = path.to_string_lossy().into_owned();
             if let Some(mime) = image_mime(&name) {
                 blocks.push(ContentBlock::Image {
                     attachment: AttachmentRef {
                         id: uuid::Uuid::new_v4().to_string(),
                         media_type: Some(mime.to_string()),
                         bytes: Some(bytes.len() as u64),
-                        path: Some(path.to_string_lossy().into_owned()),
+                        path: Some(stored_path),
                         width: None,
                         height: None,
                         data: Some(data.to_string()),
-                        extra: BTreeMap::new(),
+                        extra,
                     },
                     offloaded: None,
+                });
+            } else {
+                // Non-image attachments stay model-visible as a path in the
+                // `[attachments]` listing only, but history needs the durable
+                // File block to rebuild the chip after a reload.
+                let media_type = attachment_mime(&name).unwrap_or("application/octet-stream");
+                blocks.push(ContentBlock::File {
+                    attachment: AttachmentRef {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        media_type: Some(media_type.to_string()),
+                        bytes: Some(bytes.len() as u64),
+                        path: Some(stored_path),
+                        width: None,
+                        height: None,
+                        data: None,
+                        extra,
+                    },
                 });
             }
         }
@@ -2792,6 +2815,54 @@ fn image_mime(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Media type persisted with a non-image [`ContentBlock::File`].
+fn attachment_mime(name: &str) -> Option<&'static str> {
+    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "opus" | "weba" => "audio/ogg",
+        "mid" | "midi" => "audio/midi",
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "3gp" => "video/3gpp",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "json" | "jsonc" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "md" | "markdown" | "txt" | "text" | "toml" | "yaml" | "yml" | "log" | "ini" | "conf"
+        | "cfg" | "env" | "html" | "htm" | "css" | "scss" | "less" | "js" | "jsx" | "ts"
+        | "tsx" | "mjs" | "cjs" | "vue" | "svelte" | "py" | "rs" | "go" | "java" | "kt" | "kts"
+        | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "sh" | "bash"
+        | "zsh" | "ps1" | "bat" | "sql" | "r" | "lua" | "pl" | "pm" | "dart" | "scala" | "clj"
+        | "ex" | "exs" | "hs" | "fs" | "vb" | "graphql" | "gql" | "proto" | "hcl" | "tf"
+        | "nix" | "gradle" | "mk" | "tsv" => "text/plain",
+        _ => return None,
+    })
+}
+
 pub(crate) fn sync_workspace(previous: &Path, next: &Path) -> Result<(), String> {
     if !previous.exists() {
         return Ok(());
@@ -2901,6 +2972,46 @@ mod tests {
         assert!(text.contains("<file path=\"src/main.rs\">"));
         assert!(text.contains("fn main()"));
         assert!(text.contains("readme.md"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn non_image_attachments_persist_as_file_blocks() {
+        let root = test_root("file-attachment");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let data = BASE64.encode(b"%PDF-1.4\n");
+        let message = build_user_message(
+            &config,
+            "看看这个",
+            &[AttachmentInput {
+                name: "report.pdf".into(),
+                data,
+            }],
+            &[],
+        )
+        .unwrap();
+
+        let file = message
+            .content()
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::File { attachment } => Some(attachment),
+                _ => None,
+            })
+            .expect("pdf should persist as a File block");
+        assert_eq!(file.media_type.as_deref(), Some("application/pdf"));
+        assert_eq!(file.bytes, Some(9));
+        assert_eq!(
+            file.extra.get("name").and_then(Value::as_str),
+            Some("report.pdf")
+        );
+        assert!(Path::new(file.path.as_deref().unwrap()).is_file());
+        assert!(message.content()[0]
+            .as_text()
+            .unwrap()
+            .contains("[attachments]"));
 
         let _ = std::fs::remove_dir_all(root);
     }
