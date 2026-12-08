@@ -2376,9 +2376,9 @@ button {
   white-space: nowrap;
 }
 
-.running-status .process-counts {
-  max-width: calc(100% - 23px);
-  margin-left: 23px;
+.process-group-head .process-counts {
+  flex: 0 1 auto;
+  margin-left: 8px;
 }
 
 .turn-process .process-counts {

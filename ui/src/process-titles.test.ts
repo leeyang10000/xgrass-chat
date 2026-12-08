@@ -4,6 +4,7 @@ import {
   groupActivity,
   groupTitle,
   liveGroupTitle,
+  liveHeadTitle,
   processCounts,
   processKind,
 } from "./process-titles.ts";
@@ -68,6 +69,22 @@ test("live titles follow the running tool, else the next step", () => {
     "已访问网页，正在思考下一步",
   );
   assert.equal(groupTitle([tool("web_fetch")], t), "已访问网页");
+});
+
+test("live head names the running tool or the next step, never the finished work", () => {
+  assert.equal(liveHeadTitle([thinking(), tool("bash", true)], t), "正在运行命令");
+  // A finished tool does not repeat its completed title in the group head.
+  assert.equal(liveHeadTitle([thinking(), tool("bash")], t), "正在思考下一步");
+  assert.equal(liveHeadTitle([thinking()], t), "正在分析请求");
+  assert.equal(liveHeadTitle([inject()], t), "正在分析请求");
+  assert.equal(
+    liveHeadTitle([tool("ask_user_question", true)], t),
+    "等待你的操作",
+  );
+  assert.equal(
+    liveHeadTitle([thinking(), tool("web_fetch")], en),
+    "Thinking about the next step",
+  );
 });
 
 test("harness web and search kinds map to their own titles", () => {

@@ -41,6 +41,7 @@ export const zh = {
   "process.listSeparator": "，",
   "process.more": "{title}等",
   "process.live.next": "{title}，正在思考下一步",
+  "process.live.nextStep": "正在思考下一步",
 
   "process.row.thinking": "思考",
   "process.row.inject": "上下文注入",

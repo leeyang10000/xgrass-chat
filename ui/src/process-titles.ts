@@ -191,6 +191,22 @@ export function liveGroupTitle(steps: Step[], t: Translator): string {
   return t("process.live.next", { title: groupTitle(work, t) });
 }
 
+/**
+ * The live group-head title: the running tool's short verb, otherwise the next
+ * step. Before any non-context work it still reads as analysis; a pending
+ * question keeps saying 等待你的操作 via `runningKind`.
+ */
+export function liveHeadTitle(steps: Step[], t: Translator): string {
+  const running = runningKind(steps);
+  if (running !== undefined) return t(LIVE[running]);
+  const work = steps.filter((step) => {
+    const kind = processKind(step);
+    return kind !== "thinking" && kind !== "context";
+  });
+  if (work.length === 0) return t(LIVE.thinking);
+  return t("process.live.nextStep");
+}
+
 /** The icon-relevant activity for a live or settled header. */
 export function groupActivity(steps: Step[], live: boolean): ProcessKind {
   if (live) return runningKind(steps) ?? "thinking";

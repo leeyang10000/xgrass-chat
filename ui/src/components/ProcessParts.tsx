@@ -23,6 +23,7 @@ import {
   groupActivity,
   groupTitle,
   liveGroupTitle,
+  liveHeadTitle,
   processCounts,
   runningKind,
   type ProcessKind,
@@ -358,7 +359,8 @@ export function ProcessGroupHeader({
 }) {
   const { t } = useLocale();
   const activity = groupActivity(steps, live);
-  const label = live ? liveGroupTitle(steps, t) : groupTitle(steps, t);
+  const label = live ? liveHeadTitle(steps, t) : groupTitle(steps, t);
+  const counts = processCounts(steps, t);
   const shimmer = live && runningKind(steps) === undefined;
   return (
     <button
@@ -374,6 +376,7 @@ export function ProcessGroupHeader({
       <span className="group-label">
         {shimmer ? <TextShimmer active>{label}</TextShimmer> : label}
       </span>
+      {counts ? <span className="process-counts">{counts}</span> : null}
     </button>
   );
 }
@@ -418,7 +421,6 @@ export function RunningStatus({
 }) {
   const { t } = useLocale();
   const seconds = Math.max(1, Math.round((now - startedAt) / 1000));
-  const counts = processCounts(steps, t);
   const title = liveGroupTitle(steps, t);
   return (
     <div className="running-status">
@@ -431,7 +433,6 @@ export function RunningStatus({
           </TextShimmer>
         </span>
       </div>
-      {counts ? <div className="process-counts">{counts}</div> : null}
     </div>
   );
 }

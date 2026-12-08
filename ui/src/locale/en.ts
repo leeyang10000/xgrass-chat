@@ -40,6 +40,7 @@ export const en: Record<LocaleKey, string> = {
   "process.listSeparator": ", ",
   "process.more": "{title}, etc.",
   "process.live.next": "{title}, thinking about the next step",
+  "process.live.nextStep": "Thinking about the next step",
 
   "process.row.thinking": "Thinking",
   "process.row.inject": "Context injection",
