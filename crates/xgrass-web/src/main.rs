@@ -17,7 +17,9 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
-use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, QuestionAnswer, Settings};
+use xgrass_core::{
+    AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
+};
 
 #[derive(Clone)]
 struct AppState {
@@ -70,6 +72,12 @@ async fn main() {
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/select", post(select_model))
         .route("/api/providers/{id}", delete(delete_provider))
+        .route("/api/mcp", post(save_mcp))
+        .route("/api/mcp/toggle", post(toggle_mcp))
+        .route("/api/mcp/{name}", delete(delete_mcp))
+        .route("/api/skills", post(create_skill))
+        .route("/api/skills/toggle", post(toggle_skill))
+        .route("/api/skills/open-dir", post(open_skills_dir))
         .route("/api/env-status", post(env_status))
         .route("/api/models/list", post(list_remote_models))
         .route("/api/appearance", post(apply_appearance))
@@ -402,6 +410,85 @@ async fn select_model(
         .select_model(&request.provider, &request.model)
         .await
     {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn save_mcp(
+    State(state): State<AppState>,
+    Json(server): Json<McpServerInput>,
+) -> impl IntoResponse {
+    match state.service.save_mcp(server).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ToggleMcpRequest {
+    name: String,
+    enabled: bool,
+}
+
+async fn toggle_mcp(
+    State(state): State<AppState>,
+    Json(request): Json<ToggleMcpRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .toggle_mcp(&request.name, request.enabled)
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn delete_mcp(State(state): State<AppState>, Path(name): Path<String>) -> impl IntoResponse {
+    match state.service.delete_mcp(&name).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSkillRequest {
+    name: String,
+}
+
+async fn create_skill(
+    State(state): State<AppState>,
+    Json(request): Json<CreateSkillRequest>,
+) -> impl IntoResponse {
+    match state.service.create_skill(&request.name).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ToggleSkillRequest {
+    name: String,
+    disabled: bool,
+}
+
+async fn toggle_skill(
+    State(state): State<AppState>,
+    Json(request): Json<ToggleSkillRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .toggle_skill(&request.name, request.disabled)
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn open_skills_dir(State(state): State<AppState>) -> impl IntoResponse {
+    match state.service.open_skills_dir() {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

@@ -5,7 +5,9 @@ import type {
   ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
+  SkillInfo,
 } from "../types";
+import { filterSkills, slashQuery } from "../skills";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
@@ -116,6 +118,7 @@ export function Composer({
   permission,
   permissionBusy,
   busySend,
+  skills,
   onChange,
   onFilesChange,
   onQueueEdit,
@@ -146,6 +149,7 @@ export function Composer({
   permission: Permission;
   permissionBusy: boolean;
   busySend: "queue" | "now";
+  skills: SkillInfo[];
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
   onQueueEdit: (id: string, text: string) => void;
@@ -182,6 +186,8 @@ export function Composer({
   const [micSupported, setMicSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [dragDepth, setDragDepth] = useState(0);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashClosed, setSlashClosed] = useState(false);
 
   useEffect(() => {
     setMicSupported(Boolean(dictationConstructor()));
@@ -321,6 +327,26 @@ export function Composer({
   const blocked = Boolean(approval) || Boolean(question);
   const dragging = dragDepth > 0;
   blockedRef.current = blocked;
+
+  const query = slashClosed || blocked ? null : slashQuery(value);
+  const slashCandidates = query === null ? [] : filterSkills(skills, query);
+  const slashOpen = query !== null;
+  const activeSlash = Math.min(slashIndex, Math.max(0, slashCandidates.length - 1));
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    setSlashClosed(false);
+  }, [value]);
+
+  const chooseSkill = (skill: SkillInfo) => {
+    onChange(`/${skill.name} `);
+    setSlashClosed(false);
+    setSlashIndex(0);
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
 
   const stopDictation = useCallback(() => {
     dictation.current?.stop();
@@ -502,6 +528,45 @@ export function Composer({
           )}
         </button>
 
+        {slashOpen ? (
+          <div
+            className="slash-menu"
+            role="listbox"
+            aria-label={t("composer.skillMenu")}
+          >
+            <div className="slash-menu-head">{t("composer.skills")}</div>
+            {slashCandidates.length === 0 ? (
+              <div className="slash-empty">
+                {skills.length === 0
+                  ? t("composer.skillEmpty")
+                  : t("composer.skillNoMatch")}
+              </div>
+            ) : (
+              slashCandidates.map((skill, index) => (
+                <button
+                  key={skill.name}
+                  type="button"
+                  role="option"
+                  aria-selected={index === activeSlash}
+                  className={`slash-item${index === activeSlash ? " slash-item-active" : ""}`}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => chooseSkill(skill)}
+                >
+                  <span className="slash-name">/{skill.name}</span>
+                  <span className="slash-desc">
+                    {skill.description}
+                    {skill.disableModelInvocation ? (
+                      <span className="slash-badge">
+                        {t("composer.skillUserOnly")}
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        ) : null}
+
         {files.length > 0 && !blocked ? (
           <Attachments files={files} onRemove={removeFile} />
         ) : null}
@@ -593,6 +658,40 @@ export function Composer({
                   composing.current = false;
                 }}
                 onKeyDown={(event) => {
+                  if (slashOpen && slashCandidates.length > 0) {
+                    if (event.key === "ArrowDown") {
+                      event.preventDefault();
+                      setSlashIndex((index) => (index + 1) % slashCandidates.length);
+                      return;
+                    }
+                    if (event.key === "ArrowUp") {
+                      event.preventDefault();
+                      setSlashIndex(
+                        (index) =>
+                          (index - 1 + slashCandidates.length) %
+                          slashCandidates.length,
+                      );
+                      return;
+                    }
+                  }
+                  if (slashOpen && event.key === "Escape") {
+                    event.preventDefault();
+                    setSlashClosed(true);
+                    return;
+                  }
+                  if (
+                    slashOpen &&
+                    event.key === "Enter" &&
+                    !event.shiftKey &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !composing.current &&
+                    slashCandidates.length > 0
+                  ) {
+                    event.preventDefault();
+                    chooseSkill(slashCandidates[activeSlash]);
+                    return;
+                  }
                   if (event.key === "Enter" && !event.shiftKey && !composing.current) {
                     event.preventDefault();
                     submit(event.metaKey || event.ctrlKey);

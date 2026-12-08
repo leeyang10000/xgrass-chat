@@ -6,6 +6,7 @@ import type {
   ChatEvent,
   EnvStatus,
   HistoryPayload,
+  McpServerInput,
   Meta,
   ProviderInput,
   ProviderModel,
@@ -200,6 +201,53 @@ export const transport = {
     return request<ProvidersPayload>("/api/providers/select", {
       method: "POST",
       body: JSON.stringify({ provider, model }),
+    });
+  },
+
+  async saveMcp(server: McpServerInput): Promise<Meta> {
+    if (isTauri) return invoke<Meta>("chat_save_mcp", { server });
+    return request<Meta>("/api/mcp", {
+      method: "POST",
+      body: JSON.stringify(server),
+    });
+  },
+
+  async toggleMcp(name: string, enabled: boolean): Promise<Meta> {
+    if (isTauri) return invoke<Meta>("chat_toggle_mcp", { name, enabled });
+    return request<Meta>("/api/mcp/toggle", {
+      method: "POST",
+      body: JSON.stringify({ name, enabled }),
+    });
+  },
+
+  async deleteMcp(name: string): Promise<Meta> {
+    if (isTauri) return invoke<Meta>("chat_delete_mcp", { name });
+    return request<Meta>(`/api/mcp/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async createSkill(name: string): Promise<Meta> {
+    if (isTauri) return invoke<Meta>("chat_create_skill", { name });
+    return request<Meta>("/api/skills", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  async toggleSkill(name: string, disabled: boolean): Promise<Meta> {
+    if (isTauri) return invoke<Meta>("chat_toggle_skill", { name, disabled });
+    return request<Meta>("/api/skills/toggle", {
+      method: "POST",
+      body: JSON.stringify({ name, disabled }),
+    });
+  },
+
+  async openSkillsDir(): Promise<{ path: string }> {
+    if (isTauri) return invoke<{ path: string }>("chat_open_skills_dir");
+    return request<{ path: string }>("/api/skills/open-dir", {
+      method: "POST",
+      body: "{}",
     });
   },
 

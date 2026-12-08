@@ -21,5 +21,6 @@ pub use agent::{AttachmentInput, ChatService};
 pub use config::Config;
 pub use db::Db;
 pub use events::{ChatEvent, QuestionAnswer, QuestionOption, QuestionSpec};
+pub use mcp::{McpKeyValueInput, McpServerInput};
 pub use schedule::{ScheduleRecord, ScheduleStore};
 pub use settings::{Provider, ProviderInput, ProviderModel, ProviderView, Settings};

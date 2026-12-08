@@ -8,13 +8,15 @@ use chrono::Utc;
 use rpi_agent::types::{AgentToolResult, TextContentOrImage, ToolResultPartial};
 use rpi_agent::{AgentError, AgentTool};
 use rpi_ai::types::{Schema, Tool};
+use rpi_harness::skills::format_skill_invocation;
+use rpi_harness::types::Skill;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{ChatEvent, QuestionAnswer, QuestionSpec};
-use crate::mcp::McpManager;
+use crate::mcp::{McpManager, McpToolSpec};
 use crate::schedule::{ScheduleRecord, ScheduleStore, ONLY_TARGET};
 
 pub type EventSender = broadcast::Sender<ChatEvent>;
@@ -542,101 +544,51 @@ impl AgentTool for ScheduleEditTool {
 }
 
 // ---------------------------------------------------------------------------
-// MCP tools
+// skill
 // ---------------------------------------------------------------------------
 
-pub struct McpListTool {
-    schema: Tool,
-    mcp: McpManager,
+#[derive(Debug, Deserialize)]
+struct SkillInput {
+    name: String,
 }
 
-impl McpListTool {
-    pub fn new(mcp: McpManager) -> Arc<dyn AgentTool> {
+/// Load one skill's full `SKILL.md` body on demand. The catalog reminder lists
+/// names/descriptions; this tool supplies the instructions only when the task
+/// actually matches one, instead of dumping every skill into the system prompt.
+pub struct SkillTool {
+    schema: Tool,
+    skills: Vec<Skill>,
+}
+
+impl SkillTool {
+    pub fn new(skills: Vec<Skill>) -> Arc<dyn AgentTool> {
         Arc::new(Self {
             schema: schedule_schema(
-                "mcp_list",
-                "Discover MCP servers and the tools they expose. \
-                 Configuration is read from XGRASS_MCP_CONFIG / RPI_MCP_CONFIG, .rpi/mcp.json in the workspace, \
-                 or ~/.rpi/agent/mcp.json. Call this before mcp_call unless the user already named a tool.",
+                "skill",
+                "Load the full instructions of one available skill by name. Call this first when \
+                 a task matches a skill in the <available_skills> reminder; do not use `read` to \
+                 guess a SKILL.md path. Skills marked user-only reject model invocation.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "server": { "type": "string", "description": "Configured MCP server name" },
-                        "url": { "type": "string", "description": "Streamable HTTP MCP endpoint" },
-                        "configPath": { "type": "string", "description": "Explicit mcp.json path" },
-                        "action": { "type": "string", "enum": ["list", "close"], "description": "list (default) or close a connection" }
-                    }
-                }),
-            ),
-            mcp,
-        })
-    }
-}
-
-#[async_trait]
-impl AgentTool for McpListTool {
-    fn schema(&self) -> &Tool {
-        &self.schema
-    }
-
-    fn label(&self) -> &str {
-        "mcp_list"
-    }
-
-    async fn execute(
-        &self,
-        _tool_call_id: &str,
-        params: Value,
-        _signal: CancellationToken,
-        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
-    ) -> Result<AgentToolResult, AgentError> {
-        let value = self
-            .mcp
-            .list(params)
-            .await
-            .map_err(AgentError::Validation)?;
-        Ok(text_result(mcp_text(&value), json!({ "mcp": value })))
-    }
-}
-
-pub struct McpCallTool {
-    schema: Tool,
-    mcp: McpManager,
-}
-
-impl McpCallTool {
-    pub fn new(mcp: McpManager) -> Arc<dyn AgentTool> {
-        Arc::new(Self {
-            schema: schedule_schema(
-                "mcp_call",
-                "Call one tool exposed by an MCP server. Discover it with mcp_list first unless the user \
-                 already named it. `arguments` is the JSON object the MCP tool expects.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "server": { "type": "string", "description": "Configured MCP server name" },
-                        "url": { "type": "string", "description": "Streamable HTTP MCP endpoint" },
-                        "configPath": { "type": "string", "description": "Explicit mcp.json path" },
-                        "tool": { "type": "string", "description": "MCP tool name" },
-                        "arguments": { "type": "object", "description": "Tool arguments" },
-                        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 300 }
+                        "name": { "type": "string", "description": "Skill name from <available_skills>" }
                     },
-                    "required": ["tool"]
+                    "required": ["name"]
                 }),
             ),
-            mcp,
+            skills,
         })
     }
 }
 
 #[async_trait]
-impl AgentTool for McpCallTool {
+impl AgentTool for SkillTool {
     fn schema(&self) -> &Tool {
         &self.schema
     }
 
     fn label(&self) -> &str {
-        "mcp_call"
+        "skill"
     }
 
     async fn execute(
@@ -646,9 +598,108 @@ impl AgentTool for McpCallTool {
         _signal: CancellationToken,
         _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        let input: SkillInput = serde_json::from_value(params)
+            .map_err(|e| AgentError::Validation(format!("skill input invalid: {e}")))?;
+        let name = input.name.trim();
+        let skill = self
+            .skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .ok_or_else(|| {
+                let available = self
+                    .skills
+                    .iter()
+                    .filter(|skill| !skill.disable_model_invocation.unwrap_or(false))
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                AgentError::Validation(format!(
+                    "skill {name:?} does not exist; available skills: {available}"
+                ))
+            })?;
+        if skill.disable_model_invocation.unwrap_or(false) {
+            return Err(AgentError::Validation(format!(
+                "skill {name:?} is user-invoked only (disable-model-invocation)"
+            )));
+        }
+        let invocation = format_skill_invocation(skill, None);
+        Ok(text_result(
+            invocation,
+            json!({
+                "skill": {
+                    "name": skill.name,
+                    "path": skill.file_path,
+                }
+            }),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP direct tools
+// ---------------------------------------------------------------------------
+
+/// One MCP tool registered under its own name. Arguments go straight to the
+/// server; `mcp_resource` remains the separate resource surface.
+pub struct McpTool {
+    schema: Tool,
+    mcp: McpManager,
+    server: String,
+    tool: String,
+}
+
+impl McpTool {
+    pub fn new(mcp: McpManager, spec: &McpToolSpec) -> Arc<dyn AgentTool> {
+        let mut description = if spec.description.trim().is_empty() {
+            format!("MCP tool {}/{}", spec.server, spec.raw_name)
+        } else {
+            spec.description.clone()
+        };
+        description.push_str(&format!(
+            "\n\nMCP server: {}. This call runs outside the workspace sandbox.",
+            spec.server
+        ));
+        Arc::new(Self {
+            schema: Tool {
+                name: spec.name.clone(),
+                description,
+                parameters: Schema::new(spec.input_schema.clone()),
+                constrained_sampling: None,
+            },
+            mcp,
+            server: spec.server.clone(),
+            tool: spec.raw_name.clone(),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentTool for McpTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        &self.schema.name
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        if signal.is_cancelled() {
+            return Err(AgentError::Abort);
+        }
         let value = self
             .mcp
-            .call(params)
+            .call(json!({
+                "server": self.server,
+                "tool": self.tool,
+                "arguments": params,
+            }))
             .await
             .map_err(AgentError::Validation)?;
         Ok(text_result(mcp_text(&value), json!({ "mcp": value })))
@@ -968,5 +1019,65 @@ mod tests {
             .await;
         assert!(result.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn skill(name: &str, disabled: bool) -> Skill {
+        Skill {
+            name: name.into(),
+            description: format!("{name} description"),
+            content: format!("{name} body"),
+            file_path: format!("/tmp/{name}/SKILL.md"),
+            disable_model_invocation: disabled.then_some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_tool_returns_the_invocation_by_name() {
+        let tool = SkillTool::new(vec![skill("review", false)]);
+        let result = tool
+            .execute(
+                "call-skill",
+                json!({ "name": " review " }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let text = match &result.content[0] {
+            TextContentOrImage::Text(text) => &text.text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(text.contains("<skill name=\"review\""));
+        assert!(text.contains("review body"));
+        assert_eq!(result.details["skill"]["name"], "review");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_rejects_disabled_and_unknown_names() {
+        let tool = SkillTool::new(vec![skill("user-only", true), skill("review", false)]);
+        let disabled = tool
+            .execute(
+                "call-disabled",
+                json!({ "name": "user-only" }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{disabled:?}").contains("user-invoked only"));
+
+        let unknown = tool
+            .execute(
+                "call-unknown",
+                json!({ "name": "missing" }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{unknown:?}");
+        assert!(text.contains("does not exist"));
+        assert!(text.contains("review"));
+        assert!(!text.contains("user-only"));
     }
 }

@@ -1,3 +1,54 @@
+export interface SkillInfo {
+  name: string;
+  description: string;
+  path?: string;
+  disableModelInvocation?: boolean;
+}
+
+/** One env/header pair as the settings list sees it (secrets stay hidden). */
+export interface McpKeyValueInfo {
+  key: string;
+  value?: string;
+  hasValue?: boolean;
+}
+
+export interface McpServerInfo {
+  name: string;
+  transport: string;
+  enabled: boolean;
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  env?: McpKeyValueInfo[];
+  url?: string | null;
+  headers?: McpKeyValueInfo[];
+  error?: string | null;
+}
+
+export interface McpPayload {
+  configPath?: string | null;
+  error?: string | null;
+  servers?: McpServerInfo[];
+  tools?: string[];
+}
+
+export interface McpKeyValueInput {
+  key: string;
+  value?: string;
+}
+
+export interface McpServerInput {
+  name: string;
+  transport: "stdio" | "http";
+  enabled?: boolean;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: McpKeyValueInput[];
+  url?: string;
+  headers?: McpKeyValueInput[];
+}
+
 export interface Meta {
   provider: string;
   model: string;
@@ -5,11 +56,8 @@ export interface Meta {
   thinking: string;
   permission: string;
   schedules: number;
-  skills?: Array<{ name: string; description: string }>;
-  mcp?: {
-    configPath?: string | null;
-    servers?: Array<{ name: string; transport: string; enabled: boolean }>;
-  };
+  skills?: SkillInfo[];
+  mcp?: McpPayload;
 }
 
 export interface SettingsView {

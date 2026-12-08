@@ -112,6 +112,8 @@ test("processKind maps inject and shell tools", () => {
   assert.equal(processKind(inject()), "context");
   assert.equal(processKind(tool("pwsh")), "commands");
   assert.equal(processKind(tool("mcp_call")), "tools");
+  assert.equal(processKind(tool("mcp__fake__echo")), "tools");
+  assert.equal(processKind(tool("skill")), "tools");
 });
 
 test("settled activity is the ranked first kind", () => {

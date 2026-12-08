@@ -195,7 +195,27 @@ export function toolPresentation(
         title: toolTitle(running, "tool.mcpResource", t),
         summary: shortText(value.uri || value.server || value.action || firstLine(resultText)),
       };
-    default:
+    case "skill":
+      return {
+        title: t(running ? "tool.skill.running" : "tool.skill", {
+          name: String(value.name || ""),
+        }),
+        summary: shortText(firstLine(resultText) || value.name),
+      };
+    default: {
+      if (name.startsWith("mcp__")) {
+        const raw = name.slice("mcp__".length);
+        const split = raw.indexOf("__");
+        const server = split === -1 ? raw : raw.slice(0, split);
+        const tool = split === -1 ? "" : raw.slice(split + 2);
+        const target = [server, tool].filter(Boolean).join("/");
+        return {
+          title: t(running ? "tool.mcpDirect.running" : "tool.mcpDirect", {
+            target,
+          }),
+          summary: shortText(firstLine(resultText)),
+        };
+      }
       return {
         title: toolTitle(running, "tool.default", t),
         summary:
@@ -203,6 +223,7 @@ export function toolPresentation(
             value.description || value.query || value.id || firstLine(resultText),
           ) || name,
       };
+    }
   }
 }
 
@@ -234,6 +255,8 @@ export function iconForTool(name: string): IconName {
       return "list";
     case "mcp_resource":
       return "read";
+    case "skill":
+      return "list";
     default:
       return "wrench";
   }

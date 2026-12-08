@@ -14,6 +14,7 @@ import type {
   QuestionAnswer,
   QuestionAsk,
   ScheduleRecord,
+  SkillInfo,
   UserEntry,
 } from "./types";
 import { AssistantView } from "./components/AssistantView";
@@ -157,6 +158,7 @@ export default function App() {
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [modelBusy, setModelBusy] = useState(false);
   const [thinkingBusy, setThinkingBusy] = useState(false);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
@@ -197,14 +199,16 @@ export default function App() {
 
   const loadComposerMeta = useCallback(async () => {
     try {
-      const [settings, loaded] = await Promise.all([
+      const [settings, loaded, meta] = await Promise.all([
         transport.getSettings(),
         transport.providers(),
+        transport.meta(),
       ]);
       setWorkdir(settings.workdir);
       setThinking(settings.thinking);
       setPermission(normalizePermission(settings.permission));
       setBusySend(normalizeBusySend(settings.busySend));
+      setSkills(meta.skills ?? []);
       if (settings.fontSize !== undefined && settings.fontSize !== null) {
         saveChatFontSize(settings.fontSize);
       }
@@ -1080,6 +1084,7 @@ export default function App() {
         permission={permission}
         permissionBusy={permissionBusy}
         busySend={busySend}
+        skills={skills}
         onChange={setDraft}
         onFilesChange={setFiles}
         onQueueEdit={editQueued}
@@ -1101,7 +1106,10 @@ export default function App() {
 
       <SettingsDialog
         open={settingsOpen}
-        onOpenChange={setSettingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) void loadComposerMeta();
+        }}
       />
     </div>
   );

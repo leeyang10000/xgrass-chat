@@ -12,6 +12,10 @@ test("new interface keys reach both dictionaries", () => {
     "Provider ID cannot be empty",
   );
   assert.notEqual(translate("zh", "settings.nav.about"), "settings.nav.about");
+  assert.equal(translate("zh", "agent.skills"), "技能");
+  assert.equal(translate("en", "agent.mcp"), "MCP servers");
+  assert.equal(translate("en", "composer.skillUserOnly"), "User only");
+  assert.equal(translate("zh", "tool.skill", { name: "review" }), "加载技能 review");
 });
 
 test("unknown locales fall back to Chinese", () => {

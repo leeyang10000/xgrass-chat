@@ -26,7 +26,7 @@ use rpi_ai::types::{
     Api, Content, ImageContent, ImageContentType, Message, ThinkingLevel, UserContent, UserMessage,
 };
 use rpi_ai::Provider;
-use rpi_harness::skills::format_skills_for_system_prompt;
+use rpi_harness::skills::{format_skill_invocation, format_skills_for_system_prompt};
 use rpi_harness::types::Skill;
 use rpi_tools::{
     create_bash_tool, create_edit_tool, create_powershell_tool, create_read_tool,
@@ -43,7 +43,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::events::{ChatEvent, QuestionAnswer};
 use crate::history;
-use crate::mcp::McpManager;
+use crate::mcp::{McpManager, McpServerInput, McpToolSpec};
 use crate::rrule;
 use crate::sandbox_env::SandboxedEnv;
 use crate::schedule::ScheduleStore;
@@ -53,8 +53,8 @@ use crate::settings::{
 };
 use crate::store;
 use crate::tools::{
-    AskUserQuestionTool, EscalatingTool, EventSender, McpCallTool, McpListTool, McpResourceTool,
-    QuestionRegistry, ScheduleCreateTool, ScheduleEditTool, ScheduleListTool, ScheduleViewTool,
+    AskUserQuestionTool, EscalatingTool, EventSender, McpResourceTool, McpTool, QuestionRegistry,
+    ScheduleCreateTool, ScheduleEditTool, ScheduleListTool, ScheduleViewTool, SkillTool,
 };
 
 /// A file the user selected in the composer. Bytes travel as base64 so the
@@ -170,6 +170,7 @@ impl ChatService {
             approvals.clone(),
             questions.clone(),
             messages,
+            None,
         )
         .await?;
 
@@ -227,6 +228,8 @@ impl ChatService {
                 .map(|skill| json!({
                     "name": skill.name,
                     "description": skill.description,
+                    "path": skill.file_path,
+                    "disableModelInvocation": skill.disable_model_invocation.unwrap_or(false),
                 }))
                 .collect::<Vec<_>>(),
             "mcp": runtime.mcp.meta(),
@@ -304,8 +307,99 @@ impl ChatService {
         let mut probe = self.inner.environment.clone();
         settings.apply_to(&mut probe)?;
         sync_workspace(&previous, &probe.workdir)?;
-        self.rebuild_with(settings).await?;
+        self.rebuild_with(settings, None).await?;
         Ok(self.settings())
+    }
+
+    /// Rebuild the runtime from the current saved settings. `mcp` reuses the
+    /// previous manager for edits that cannot change MCP configuration, which
+    /// also keeps its cached connections and discovery status.
+    async fn reload(&self, mcp: Option<McpManager>) -> Result<(), String> {
+        let settings = self.inner.settings.read().expect("settings lock").clone();
+        self.rebuild_with(settings, mcp).await
+    }
+
+    /// Create or update one MCP server, then rebuild so its tools register on
+    /// the next turn.
+    pub async fn save_mcp(&self, input: McpServerInput) -> Result<Value, String> {
+        let mcp = self.inner.runtime.read().expect("runtime lock").mcp.clone();
+        mcp.save_server(input)?;
+        self.reload(None).await?;
+        Ok(self.meta())
+    }
+
+    pub async fn toggle_mcp(&self, name: &str, enabled: bool) -> Result<Value, String> {
+        let mcp = self.inner.runtime.read().expect("runtime lock").mcp.clone();
+        mcp.toggle_server(name, enabled)?;
+        self.reload(None).await?;
+        Ok(self.meta())
+    }
+
+    pub async fn delete_mcp(&self, name: &str) -> Result<Value, String> {
+        let mcp = self.inner.runtime.read().expect("runtime lock").mcp.clone();
+        mcp.delete_server(name)?;
+        self.reload(None).await?;
+        Ok(self.meta())
+    }
+
+    /// Write a minimal `SKILL.md` template under the workspace skills folder.
+    pub async fn create_skill(&self, name: &str) -> Result<Value, String> {
+        let (config, mcp) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (runtime.config.clone(), runtime.mcp.clone())
+        };
+        crate::skills::create(&config, name)?;
+        self.reload(Some(mcp)).await?;
+        Ok(self.meta())
+    }
+
+    /// Show or hide one skill from the model by editing its frontmatter.
+    pub async fn toggle_skill(&self, name: &str, disabled: bool) -> Result<Value, String> {
+        let (path, mcp) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let path = runtime
+                .skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .map(|skill| PathBuf::from(&skill.file_path))
+                .ok_or_else(|| format!("技能 {name} 不存在"))?;
+            (path, runtime.mcp.clone())
+        };
+        crate::skills::set_disable_model_invocation(&path, disabled)?;
+        self.reload(Some(mcp)).await?;
+        Ok(self.meta())
+    }
+
+    /// Make sure the workspace skill directory exists and open it in the OS
+    /// file manager.
+    pub fn open_skills_dir(&self) -> Result<Value, String> {
+        let config = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .config
+            .clone();
+        let dir = crate::skills::workspace_dir(&config);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("创建 {} 失败：{error}", dir.display()))?;
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("explorer.exe");
+            command.arg(&dir);
+            command
+        } else if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("open");
+            command.arg(&dir);
+            command
+        } else {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(&dir);
+            command
+        };
+        command
+            .spawn()
+            .map_err(|error| format!("打开 {} 失败：{error}", dir.display()))?;
+        Ok(json!({ "path": dir }))
     }
 
     /// Provider rows without their keys, plus the active selection.
@@ -527,7 +621,7 @@ impl ChatService {
             None => settings.providers.push(provider),
         }
 
-        self.rebuild_with(settings).await?;
+        self.rebuild_with(settings, None).await?;
         Ok(self.providers())
     }
 
@@ -554,7 +648,7 @@ impl ChatService {
             settings.active_model = next.and_then(|(_, model)| model);
         }
 
-        self.rebuild_with(settings).await?;
+        self.rebuild_with(settings, None).await?;
         Ok(self.providers())
     }
 
@@ -574,13 +668,17 @@ impl ChatService {
         settings.active_provider = Some(provider.to_string());
         settings.active_model = Some(model.to_string());
 
-        self.rebuild_with(settings).await?;
+        self.rebuild_with(settings, None).await?;
         Ok(self.providers())
     }
 
     /// Stop the current agent, build a new runtime from `settings`, then
     /// persist and install both. A failed build leaves the old runtime alone.
-    async fn rebuild_with(&self, settings: Settings) -> Result<(), String> {
+    async fn rebuild_with(
+        &self,
+        settings: Settings,
+        mcp: Option<McpManager>,
+    ) -> Result<(), String> {
         let mut config = self.inner.environment.clone();
         settings.apply_to(&mut config)?;
 
@@ -599,6 +697,7 @@ impl ChatService {
             self.inner.approvals.clone(),
             self.inner.questions.clone(),
             messages,
+            mcp,
         )
         .await?;
 
@@ -702,8 +801,23 @@ impl ChatService {
             build_user_content(&runtime.config, &text, &attachments)?
         };
         let message = UserMessage::new(content, Utc::now().timestamp_millis());
-        self.agent().steer(AgentMessage::User(message));
+        self.agent()
+            .steer(self.expand_skill_invocation(AgentMessage::User(message)));
         Ok(())
+    }
+
+    /// Expand a manual `/name args` command into the skill invocation block.
+    /// Unknown names pass through unchanged, so ordinary messages and paths are
+    /// never rewritten.
+    fn expand_skill_invocation(&self, message: AgentMessage) -> AgentMessage {
+        let skills = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .skills
+            .clone();
+        expand_slash_skill(&skills, message)
     }
 
     pub fn abort(&self) {
@@ -771,6 +885,7 @@ impl ChatService {
     }
 
     fn deliver(&self, message: AgentMessage) -> Result<(), String> {
+        let message = self.expand_skill_invocation(message);
         {
             let runtime = self.inner.runtime.read().expect("runtime lock");
             ensure_provider_configured(&runtime.config)?;
@@ -997,6 +1112,38 @@ impl ChatService {
     }
 }
 
+/// Parse a leading `/name args` command. The name ends at the first
+/// whitespace; argument interior spacing is preserved after trimming the ends.
+fn parse_slash_command(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((name, rest[end..].trim()))
+}
+
+/// Replace a `/name args` user message with the matching skill invocation.
+/// Unknown names are returned unchanged.
+fn expand_slash_skill(skills: &[Skill], message: AgentMessage) -> AgentMessage {
+    let (text, timestamp) = match &message {
+        AgentMessage::User(user) => match &user.content {
+            UserContent::Text(text) => (text.clone(), user.timestamp),
+            UserContent::Blocks(_) => return message,
+        },
+        _ => return message,
+    };
+    let Some((name, args)) = parse_slash_command(&text) else {
+        return message;
+    };
+    let Some(skill) = skills.iter().find(|skill| skill.name == name) else {
+        return message;
+    };
+    let expanded = format_skill_invocation(skill, Some(args));
+    AgentMessage::User(UserMessage::new(UserContent::Text(expanded), timestamp))
+}
+
 /// Resolve `raw` to an existing file below `uploads` or `workspace`. Both the
 /// candidate and the roots are canonicalized, so `..`, symlinks and
 /// differently-cased Windows paths cannot escape the two allowed directories.
@@ -1211,6 +1358,7 @@ async fn build_runtime(
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     messages: Vec<AgentMessage>,
+    mcp: Option<McpManager>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
     let workdir = config.workdir.clone();
@@ -1233,7 +1381,17 @@ async fn build_runtime(
         );
     }
     let skills = skill_result.skills;
-    let mcp = McpManager::new(config.workdir.clone());
+    let (mcp, mcp_tools) = match mcp {
+        Some(mcp) => {
+            let tools = mcp.tool_specs();
+            (mcp, tools)
+        }
+        None => {
+            let mcp = McpManager::new(config.workdir.clone());
+            let tools = mcp.discover().await;
+            (mcp, tools)
+        }
+    };
 
     let model = build_model(&config);
     let provider = Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
@@ -1271,9 +1429,12 @@ async fn build_runtime(
         env.clone(),
         mcp.clone(),
         questions,
+        &skills,
+        &mcp_tools,
     );
-    let system_prompt = system_prompt(&config, &skills);
-    let convert = time_context_convert(events.clone());
+    let system_prompt = system_prompt(&config);
+    let catalog = skill_catalog(&skills);
+    let convert = time_context_convert_with_catalog(events.clone(), catalog);
     let before_tool_call = approval_before_tool(approvals, events, env.clone());
     let after_tool_call = approval_after_tool(env);
     let agent = AgentBuilder::new()
@@ -1478,6 +1639,8 @@ fn build_tools(
     env: Arc<SandboxedEnv>,
     mcp: McpManager,
     questions: QuestionRegistry,
+    skills: &[Skill],
+    mcp_tools: &[McpToolSpec],
 ) -> Vec<Arc<dyn AgentTool>> {
     let env_dyn: Arc<dyn ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn MutatingEnv> = env;
@@ -1497,8 +1660,15 @@ fn build_tools(
     tools.push(ScheduleViewTool::new(schedules.clone()));
     tools.push(ScheduleEditTool::new(schedules.clone(), events.clone()));
     tools.push(AskUserQuestionTool::new(events, questions));
-    tools.push(McpListTool::new(mcp.clone()));
-    tools.push(McpCallTool::new(mcp.clone()));
+    if skills
+        .iter()
+        .any(|skill| !skill.disable_model_invocation.unwrap_or(false))
+    {
+        tools.push(SkillTool::new(skills.to_vec()));
+    }
+    for spec in mcp_tools {
+        tools.push(McpTool::new(mcp.clone(), spec));
+    }
     tools.push(McpResourceTool::new(mcp));
     if crate::web::enabled(config) {
         for tool in [
@@ -1746,14 +1916,17 @@ fn time_reminder_message(injection: &TimeInjection) -> Message {
 /// time and tells the UI; calls inside the window replay the exact same bytes
 /// at the same position in the message list. The reminder only exists at the
 /// provider boundary, so it never shows up as a user bubble in the transcript.
-fn time_context_convert(events: EventSender) -> ConvertToLlm {
-    time_context_convert_with_interval(events, TIME_CONTEXT_INTERVAL)
+/// The skill catalog is a second, frozen reminder prepended to every request.
+fn time_context_convert_with_catalog(events: EventSender, catalog: Option<String>) -> ConvertToLlm {
+    time_context_convert_full(
+        events,
+        TIME_CONTEXT_INTERVAL,
+        || (Instant::now(), Utc::now()),
+        catalog,
+    )
 }
 
-fn time_context_convert_with_interval(events: EventSender, interval: Duration) -> ConvertToLlm {
-    time_context_convert_with_clock(events, interval, || (Instant::now(), Utc::now()))
-}
-
+#[cfg(test)]
 fn time_context_convert_with_clock<F>(
     events: EventSender,
     interval: Duration,
@@ -1762,12 +1935,26 @@ fn time_context_convert_with_clock<F>(
 where
     F: Fn() -> (Instant, DateTime<Utc>) + Send + Sync + 'static,
 {
+    time_context_convert_full(events, interval, clock, None)
+}
+
+fn time_context_convert_full<F>(
+    events: EventSender,
+    interval: Duration,
+    clock: F,
+    catalog: Option<String>,
+) -> ConvertToLlm
+where
+    F: Fn() -> (Instant, DateTime<Utc>) + Send + Sync + 'static,
+{
     let state = Arc::new(Mutex::new(TimeContext::new(interval)));
     let clock = Arc::new(clock);
+    let catalog_at = Utc::now().timestamp_millis();
     Arc::new(move |messages: Vec<AgentMessage>| {
         let events = events.clone();
         let state = state.clone();
         let clock = clock.clone();
+        let catalog = catalog.clone();
         Box::pin(async move {
             let (now, wall) = clock();
             let (body, refreshed, injections) = {
@@ -1783,9 +1970,29 @@ where
                     text: body,
                 });
             }
-            convert_with_time_context(messages, &injections)
+            let mut converted = convert_with_time_context(messages, &injections);
+            if let Some(catalog) = &catalog {
+                converted.insert(
+                    0,
+                    Message::User(UserMessage::new(
+                        UserContent::Text(catalog.clone()),
+                        catalog_at,
+                    )),
+                );
+            }
+            converted
         }) as BoxFuture<'static, Vec<Message>>
     })
+}
+
+/// The `<available_skills>` listing wrapped in a user system-reminder. The
+/// listing excludes skills that opted out of model invocation.
+fn skill_catalog(skills: &[Skill]) -> Option<String> {
+    let listing = format_skills_for_system_prompt(skills);
+    if listing.trim().is_empty() {
+        return None;
+    }
+    Some(format!("<system-reminder>\n{listing}\n</system-reminder>"))
 }
 
 /// Wait for the user's answer when a tool asks to leave the sandbox for one
@@ -1898,7 +2105,7 @@ fn permission_policy(config: &Config) -> String {
     }
 }
 
-fn system_prompt(config: &Config, skills: &[Skill]) -> String {
+fn system_prompt(config: &Config) -> String {
     let mut prompt = format!(
         "You are Xgrass, a desktop assistant for one conversation.\n\
          Workspace: {workdir}\n\
@@ -1933,15 +2140,11 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
          this conversation.\n\
          - Use `ask_user_question` for a decision or a detail only the user can supply. Do not ask for facts \
          you can find in the workspace.\n\
-         - Discover MCP servers and tools with `mcp_list` before `mcp_call`. MCP calls run outside the \
-         workspace sandbox.\n",
+         - When a task matches a skill listed in the `<available_skills>` reminder, call `skill` with its \
+         name first. Do not use `read` to guess a SKILL.md path.\n\
+         - MCP tools are named `mcp__server__tool`. They run outside the workspace sandbox.\n",
     );
 
-    let listing = format_skills_for_system_prompt(skills);
-    if !listing.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(&listing);
-    }
     prompt
 }
 
@@ -2612,6 +2815,8 @@ mod tests {
             env,
             McpManager::new(cfg.workdir.clone()),
             Arc::new(Mutex::new(HashMap::new())),
+            &[],
+            &[],
         );
         assert!(tools
             .iter()
@@ -2686,6 +2891,8 @@ mod tests {
             env.clone(),
             McpManager::new(cfg.workdir.clone()),
             Arc::new(Mutex::new(HashMap::new())),
+            &[],
+            &[],
         );
         assert!(!tools.iter().any(|tool| tool.schema().name == "web_search"));
         assert!(!tools.iter().any(|tool| tool.schema().name == "web_fetch"));
@@ -2699,6 +2906,8 @@ mod tests {
             env,
             McpManager::new(on.workdir.clone()),
             Arc::new(Mutex::new(HashMap::new())),
+            &[],
+            &[],
         );
         assert!(tools.iter().any(|tool| tool.schema().name == "web_search"));
         assert!(tools.iter().any(|tool| tool.schema().name == "web_fetch"));
@@ -2854,6 +3063,39 @@ mod tests {
         assert_eq!(refreshed.len(), fourth.len() + 1);
     }
 
+    #[tokio::test]
+    async fn catalog_reminder_stays_a_stable_prefix_of_the_time_prompt() {
+        use chrono::TimeZone;
+
+        let (tx, _rx) = broadcast::channel(8);
+        let start = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 12, 8, 6, 3, 21).unwrap();
+        let convert = time_context_convert_full(
+            tx,
+            TIME_CONTEXT_INTERVAL,
+            move || (start, wall),
+            skill_catalog(&[test_skill("review", false)]),
+        );
+        let user = |text: &str, at| {
+            AgentMessage::User(UserMessage::new(UserContent::Text(text.into()), at))
+        };
+        let assistant = |at| {
+            AgentMessage::Assistant(Box::new(rpi_ai::types::AssistantMessage::empty(
+                Api::OpenaiCompletions,
+                "test",
+                "test-model",
+                at,
+            )))
+        };
+
+        let first = convert(vec![user("u1", 1)]).await;
+        assert!(
+            matches!(&first[0], Message::User(user) if matches!(&user.content, UserContent::Text(text) if text.contains("<available_skills>")))
+        );
+        let second = convert(vec![user("u1", 1), assistant(2)]).await;
+        assert_eq!(&second[..first.len()], &first[..]);
+    }
+
     #[test]
     fn time_context_refreshes_only_after_the_interval() {
         use chrono::TimeZone;
@@ -2932,25 +3174,181 @@ mod tests {
         assert_eq!(turn_and_step(&[]), (1, 1));
     }
 
+    fn test_skill(name: &str, disabled: bool) -> Skill {
+        Skill {
+            name: name.into(),
+            description: format!("{name} description"),
+            content: format!("{name} body"),
+            file_path: format!("/tmp/{name}/SKILL.md"),
+            disable_model_invocation: disabled.then_some(true),
+        }
+    }
+
+    fn user_text(message: &AgentMessage) -> &str {
+        match message {
+            AgentMessage::User(user) => match &user.content {
+                UserContent::Text(text) => text,
+                other => panic!("expected text content, got {other:?}"),
+            },
+            other => panic!("expected a user message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slash_commands_expand_known_skills_and_leave_unknown_text_alone() {
+        let skills = vec![test_skill("review", false)];
+        let expanded = expand_slash_skill(
+            &skills,
+            AgentMessage::User(UserMessage::new(
+                UserContent::Text("/review the diff".into()),
+                7,
+            )),
+        );
+        let text = user_text(&expanded);
+        assert!(text.contains("<skill name=\"review\""));
+        assert!(text.contains("review body"));
+        assert!(text.contains("the diff"));
+
+        // Unknown names, plain text and non-skill slash paths pass through.
+        for original in ["/missing now", "/usr/bin/env", "hello", "/review"] {
+            let message =
+                AgentMessage::User(UserMessage::new(UserContent::Text(original.into()), 1));
+            let kept = expand_slash_skill(&skills, message);
+            if original == "/review" {
+                assert!(user_text(&kept).contains("review body"));
+            } else {
+                assert_eq!(user_text(&kept), original);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_slash_command_splits_name_and_arguments() {
+        assert_eq!(parse_slash_command("/review a b"), Some(("review", "a b")));
+        assert_eq!(parse_slash_command("/review"), Some(("review", "")));
+        assert_eq!(parse_slash_command("/review   "), Some(("review", "")));
+        assert_eq!(parse_slash_command("/"), None);
+        assert_eq!(parse_slash_command("/usr/bin"), None);
+        assert_eq!(parse_slash_command("hello"), None);
+    }
+
+    #[tokio::test]
+    async fn catalog_reminder_leads_the_converted_prompt_once() {
+        use chrono::TimeZone;
+
+        let (tx, _rx) = broadcast::channel(8);
+        let start = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 12, 8, 6, 3, 21).unwrap();
+        let convert = time_context_convert_full(
+            tx,
+            TIME_CONTEXT_INTERVAL,
+            move || (start, wall),
+            skill_catalog(&[test_skill("review", false), test_skill("hidden", true)]),
+        );
+        let messages = vec![AgentMessage::User(UserMessage::new(
+            UserContent::Text("hi".into()),
+            1,
+        ))];
+        let converted = convert(messages.clone()).await;
+        assert_eq!(converted.len(), 3);
+        match &converted[0] {
+            Message::User(user) => match &user.content {
+                UserContent::Text(text) => {
+                    assert!(text.starts_with(
+                        "<system-reminder>\nThe following skills provide specialized"
+                    ));
+                    assert!(text.contains("<name>review</name>"));
+                    assert!(!text.contains("hidden"));
+                    assert!(text.ends_with("</available_skills>\n</system-reminder>"));
+                }
+                other => panic!("expected catalog text, got {other:?}"),
+            },
+            other => panic!("expected the catalog reminder first, got {other:?}"),
+        }
+        // The same bytes are replayed on the next call, and the time reminder
+        // keeps its boundary after the user message.
+        let again = convert(messages).await;
+        assert_eq!(again.len(), 3);
+        assert_eq!(again[0], converted[0]);
+        assert!(matches!(again[1], Message::User(_)));
+        assert!(matches!(again[2], Message::User(_)));
+    }
+
+    #[test]
+    fn catalog_is_absent_when_every_skill_is_hidden() {
+        assert!(skill_catalog(&[]).is_none());
+        assert!(skill_catalog(&[test_skill("hidden", true)]).is_none());
+        assert!(skill_catalog(&[test_skill("review", false)]).is_some());
+    }
+
+    #[test]
+    fn build_tools_registers_direct_mcp_tools_instead_of_mcp_list_call() {
+        let dir = temp_dir();
+        let db = crate::db::Db::open(&dir.join("xgrass.db")).unwrap();
+        let store = ScheduleStore::load(&db).unwrap();
+        let cfg = config(&dir);
+        std::fs::create_dir_all(&cfg.workdir).unwrap();
+        let sandbox =
+            Sandbox::new(xgrass_sandbox::SandboxMode::WorkspaceWrite, &cfg.workdir).unwrap();
+        let env = Arc::new(SandboxedEnv::new(
+            Arc::new(OsExecutionEnv::with_cwd(cfg.workdir.clone())),
+            sandbox,
+        ));
+        let (tx, _rx) = broadcast::channel(8);
+        let specs = vec![McpToolSpec {
+            server: "fake".into(),
+            raw_name: "echo".into(),
+            name: "mcp__fake__echo".into(),
+            description: "Echo text".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } }
+            }),
+        }];
+        let tools = build_tools(
+            &cfg,
+            &store,
+            tx,
+            env,
+            McpManager::new(cfg.workdir.clone()),
+            Arc::new(Mutex::new(HashMap::new())),
+            &[test_skill("review", false), test_skill("hidden", true)],
+            &specs,
+        );
+        let names = tools
+            .iter()
+            .map(|tool| tool.schema().name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"skill"));
+        assert!(names.contains(&"mcp__fake__echo"));
+        assert!(names.contains(&"mcp_resource"));
+        assert!(!names.contains(&"mcp_list"));
+        assert!(!names.contains(&"mcp_call"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn system_prompt_keeps_cross_tool_habits_and_drops_schema_details() {
         let dir = temp_dir();
         let mut cfg = config(&dir);
-        let prompt = system_prompt(&cfg, &[]);
+        let prompt = system_prompt(&cfg);
         assert!(prompt.contains("You are Xgrass"));
         assert!(!prompt.contains("DeepSeek Harness"));
         assert!(prompt.contains("Use `read` to inspect a file"));
         assert!(prompt.contains("exit code in every bash and powershell result"));
         assert!(prompt.contains("`[SCHEDULE REMINDER]`"));
         assert!(prompt.contains("`ask_user_question`"));
-        assert!(prompt.contains("`mcp_list`"));
+        assert!(prompt.contains("call `skill` with its name first"));
+        assert!(prompt.contains("`mcp__server__tool`"));
+        assert!(!prompt.contains("`mcp_list`"));
+        assert!(!prompt.contains("`mcp_call`"));
         // RRULE and mcp.json stay in the tool schemas, not in the system prompt.
         assert!(!prompt.contains("RRULE"));
         assert!(!prompt.contains("mcp.json"));
         // Web guidance follows the tools.
         assert!(!prompt.contains("`web_search`"));
         cfg.web_search_provider = "duckduckgo".into();
-        let prompt = system_prompt(&cfg, &[]);
+        let prompt = system_prompt(&cfg);
         assert!(prompt.contains("`web_search`"));
         assert!(prompt.contains("`web_fetch`"));
     }

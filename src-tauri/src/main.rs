@@ -10,7 +10,9 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::broadcast;
-use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, QuestionAnswer, Settings};
+use xgrass_core::{
+    AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
+};
 
 struct AppState {
     service: Arc<ChatService>,
@@ -168,6 +170,47 @@ async fn chat_select_model(
     model: String,
 ) -> Result<Value, String> {
     state.service.select_model(&provider, &model).await
+}
+
+#[tauri::command]
+async fn chat_save_mcp(
+    state: State<'_, AppState>,
+    server: McpServerInput,
+) -> Result<Value, String> {
+    state.service.save_mcp(server).await
+}
+
+#[tauri::command]
+async fn chat_toggle_mcp(
+    state: State<'_, AppState>,
+    name: String,
+    enabled: bool,
+) -> Result<Value, String> {
+    state.service.toggle_mcp(&name, enabled).await
+}
+
+#[tauri::command]
+async fn chat_delete_mcp(state: State<'_, AppState>, name: String) -> Result<Value, String> {
+    state.service.delete_mcp(&name).await
+}
+
+#[tauri::command]
+async fn chat_create_skill(state: State<'_, AppState>, name: String) -> Result<Value, String> {
+    state.service.create_skill(&name).await
+}
+
+#[tauri::command]
+async fn chat_toggle_skill(
+    state: State<'_, AppState>,
+    name: String,
+    disabled: bool,
+) -> Result<Value, String> {
+    state.service.toggle_skill(&name, disabled).await
+}
+
+#[tauri::command]
+fn chat_open_skills_dir(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.open_skills_dir()
 }
 
 #[tauri::command]
@@ -398,6 +441,12 @@ fn main() {
             chat_save_provider,
             chat_delete_provider,
             chat_select_model,
+            chat_save_mcp,
+            chat_toggle_mcp,
+            chat_delete_mcp,
+            chat_create_skill,
+            chat_toggle_skill,
+            chat_open_skills_dir,
             chat_appearance
         ])
         .run(tauri::generate_context!())

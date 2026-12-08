@@ -6,7 +6,7 @@
 //! Windows editors commonly prepend.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rpi_harness::skills::{load_skills_with_source_observer, LoadSkillsResult};
@@ -140,6 +140,98 @@ fn home_dir() -> Option<PathBuf> {
         })
 }
 
+/// The project skill directory the settings page manages.
+pub fn workspace_dir(config: &Config) -> PathBuf {
+    config.workdir.join(".rpi/skills")
+}
+
+/// Validate a kebab-case skill name: lowercase letters and digits separated by
+/// single hyphens. It doubles as the directory name under `.rpi/skills`.
+pub fn validate_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Err("技能名不能为空".into());
+    }
+    let mut previous_hyphen = false;
+    let mut first = true;
+    for ch in name.chars() {
+        match ch {
+            'a'..='z' | '0'..='9' => previous_hyphen = false,
+            '-' if !first && !previous_hyphen => previous_hyphen = true,
+            _ => return Err("技能名只能是小写字母、数字和单个连字符".into()),
+        }
+        first = false;
+    }
+    if previous_hyphen {
+        return Err("技能名不能以连字符结尾".into());
+    }
+    Ok(name)
+}
+
+/// Write a minimal `SKILL.md` template and return its path.
+pub fn create(config: &Config, raw_name: &str) -> Result<PathBuf, String> {
+    let name = validate_name(raw_name)?;
+    let dir = workspace_dir(config).join(&name);
+    let path = dir.join("SKILL.md");
+    if path.exists() {
+        return Err(format!("技能 {name} 已存在"));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("创建 {} 失败：{error}", dir.display()))?;
+    let template = format!(
+        "---\nname: {name}\ndescription: TODO: 说明什么时候使用这个技能。\n---\n\n# {name}\n\n在这里写下技能步骤。引用文件时使用相对本目录的路径。\n"
+    );
+    std::fs::write(&path, template)
+        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+    Ok(path)
+}
+
+/// Set `disable-model-invocation` in a skill's frontmatter, preserving the
+/// BOM and the rest of the file. The line ending style of the source is kept.
+pub fn set_disable_model_invocation(path: &Path, disabled: bool) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
+    let (bom, text) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw.as_str()),
+    };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if lines.first().map(|line| line.trim()) != Some("---") {
+        return Err("SKILL.md 缺少 frontmatter".into());
+    }
+    let Some(close) = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| line.trim() == "---")
+        .map(|(index, _)| index)
+    else {
+        return Err("SKILL.md 的 frontmatter 没有结束标记".into());
+    };
+    let key = lines
+        .iter()
+        .enumerate()
+        .take(close)
+        .skip(1)
+        .find(|(_, line)| {
+            let line = line.trim_start();
+            line.starts_with("disable-model-invocation:")
+                || line.starts_with("disableModelInvocation:")
+        })
+        .map(|(index, _)| index);
+    match key {
+        Some(index) => lines[index] = format!("disable-model-invocation: {disabled}"),
+        None => lines.insert(close, format!("disable-model-invocation: {disabled}")),
+    }
+    let mut output = lines.join(newline);
+    output.push_str(newline);
+    if bom {
+        output.insert(0, '\u{feff}');
+    }
+    std::fs::write(path, output).map_err(|error| format!("写入 {} 失败：{error}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +311,48 @@ mod tests {
             .diagnostics
             .iter()
             .all(|diagnostic| !diagnostic.path.ends_with("windows-note/SKILL.md")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_creation_writes_a_loadable_skill() {
+        let dir = temp_dir();
+        let config = config_for(&dir);
+        let path = create(&config, " Release-Notes ").unwrap();
+        assert!(path.ends_with(".rpi/skills/release-notes/SKILL.md"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("name: release-notes"));
+        assert!(text.contains("description:"));
+        assert!(create(&config, "release-notes").is_err());
+        assert!(create(&config, "Bad Name").is_err());
+        assert!(create(&config, "trailing-").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggling_disable_model_invocation_preserves_bom_and_body() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"---\nname: note\ndescription: Note\r\n---\r\nbody\r\n");
+        std::fs::write(&path, bytes).unwrap();
+
+        set_disable_model_invocation(&path, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with('\u{feff}'));
+        assert!(text.contains("disable-model-invocation: true"));
+        assert!(text.contains("body"));
+        assert!(text.contains("\r\n"));
+
+        set_disable_model_invocation(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.matches("disable-model-invocation:").count(),
+            1,
+            "the key is replaced, not duplicated"
+        );
+        assert!(text.contains("disable-model-invocation: false"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
