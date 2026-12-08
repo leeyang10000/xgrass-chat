@@ -298,8 +298,14 @@ export default function App() {
       options: { entry?: UserEntry; now?: boolean; keepDraft?: boolean } = {},
     ) => {
       const entry: UserEntry = options.entry ?? userEntry(text, picked);
-      // Paint the turn immediately so a send failure has a row to land on.
-      setEntries((previous) => [...previous, entry, newAssistant()]);
+      // Paint the turn immediately so a send failure has a row to land on. An
+      // immediate send already painted the user row while aborting; reuse it by
+      // id instead of appending a duplicate bubble.
+      setEntries((previous) =>
+        previous.some((item) => item.id === entry.id)
+          ? [...previous, newAssistant()]
+          : [...previous, entry, newAssistant()],
+      );
       if (!options.entry && !options.keepDraft) {
         setDraft("");
         setFiles([]);
