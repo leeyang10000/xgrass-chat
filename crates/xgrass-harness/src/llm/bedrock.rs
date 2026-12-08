@@ -184,7 +184,104 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> Value {
         inference.insert("stopSequences".into(), json!(options.stop));
     }
     body.insert("inferenceConfig".into(), Value::Object(inference));
+    if profile.supports_reasoning {
+        if let Some(effort) = options.reasoning_effort.as_deref() {
+            if !matches!(effort, "" | "off" | "none") {
+                if let Some(fields) = reasoning_fields(&profile.id, effort) {
+                    body.insert("additionalModelRequestFields".into(), fields);
+                }
+            }
+        }
+    }
     Value::Object(body)
+}
+
+/// Converse reasoning fields, mirroring pi-ai's `bedrock-converse-stream`.
+///
+/// Anthropic Claude takes thinking controls, OpenAI GPT takes a nested effort,
+/// gpt-oss takes a flat one, and the remaining reasoning families take a flat
+/// `reasoning_effort` too. Nova and Grok declare no effort field pi-ai knows, so
+/// they send nothing rather than a guess.
+fn reasoning_fields(model_id: &str, effort: &str) -> Option<Value> {
+    let id = model_id.to_ascii_lowercase();
+    let candidates = [
+        id.clone(),
+        id.replace(&[' ', '_', '.', ':'][..], "-"),
+    ];
+    let has = |needle: &str| candidates.iter().any(|candidate| candidate.contains(needle));
+    if has("gpt-oss") {
+        return Some(json!({ "reasoning_effort": gpt_oss_effort(effort) }));
+    }
+    if has("gpt-") {
+        return Some(json!({ "reasoning": { "effort": gpt_effort(effort) } }));
+    }
+    if has("claude") || has("anthropic.") {
+        if adaptive_thinking(&has) {
+            let native_xhigh = has("opus-4-7")
+                || has("opus-4-8")
+                || has("opus-5")
+                || has("sonnet-5")
+                || has("haiku-5")
+                || has("fable-5");
+            let mapped = if effort == "xhigh" && native_xhigh {
+                "xhigh"
+            } else {
+                match effort {
+                    "minimal" | "low" => "low",
+                    "medium" => "medium",
+                    _ => "high",
+                }
+            };
+            return Some(json!({
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": mapped },
+            }));
+        }
+        let budget = match effort {
+            "minimal" => 1024,
+            "low" => 2048,
+            "medium" => 8192,
+            _ => 16384,
+        };
+        return Some(json!({
+            "thinking": { "type": "enabled", "budget_tokens": budget },
+        }));
+    }
+    if has("nova") || has("grok") {
+        // No effort field documented for Converse on these families.
+        return None;
+    }
+    Some(json!({ "reasoning_effort": effort }))
+}
+
+fn adaptive_thinking(has: &impl Fn(&str) -> bool) -> bool {
+    has("opus-4-6")
+        || has("opus-4-7")
+        || has("opus-4-8")
+        || has("opus-5")
+        || has("sonnet-4-6")
+        || has("sonnet-5")
+        || has("haiku-5")
+        || has("fable-5")
+}
+
+fn gpt_effort(effort: &str) -> &str {
+    match effort {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "high",
+    }
+}
+
+fn gpt_oss_effort(effort: &str) -> &str {
+    match effort {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        _ => "high",
+    }
 }
 
 fn push_message(messages: &mut Vec<Value>, role: &str, content: Vec<Value>) {
@@ -690,5 +787,38 @@ mod tests {
             parse_event_type(&headers).as_deref(),
             Some("contentBlockDelta")
         );
+    }
+
+    #[test]
+    fn reasoning_fields_follow_the_model_family() {
+        // Anthropic Claude 4.6+ adapts instead of budgeting.
+        assert_eq!(
+            reasoning_fields("anthropic.claude-opus-4-6-v1", "high").unwrap(),
+            json!({
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": "high" },
+            })
+        );
+        // Older Claude budgets its thinking.
+        assert_eq!(
+            reasoning_fields("anthropic.claude-sonnet-4-5", "medium").unwrap(),
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 8192 } })
+        );
+        // GPT takes a nested effort; gpt-oss takes a flat one.
+        assert_eq!(
+            reasoning_fields("openai.gpt-5.6-luna", "max").unwrap(),
+            json!({ "reasoning": { "effort": "max" } })
+        );
+        assert_eq!(
+            reasoning_fields("openai.gpt-oss-120b", "max").unwrap(),
+            json!({ "reasoning_effort": "high" })
+        );
+        // Other families take a flat effort; Nova and Grok send nothing.
+        assert_eq!(
+            reasoning_fields("moonshotai.kimi-k3", "high").unwrap(),
+            json!({ "reasoning_effort": "high" })
+        );
+        assert!(reasoning_fields("amazon.nova-2-lite-v1:0", "high").is_none());
+        assert!(reasoning_fields("xai.grok-4.6", "high").is_none());
     }
 }

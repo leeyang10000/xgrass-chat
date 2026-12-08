@@ -196,7 +196,7 @@ export function Composer({
   onStop: () => void;
   onWorkdirSave: (workdir: string) => Promise<void>;
   onSelectModel: (provider: string, model: string) => Promise<boolean>;
-  onThinkingChange: (thinking: string) => Promise<boolean>;
+  onThinkingChange: (thinking: string | null) => Promise<boolean>;
   onPermissionChange: (permission: Permission) => Promise<boolean>;
   focusSignal: number;
   approval?: ApprovalAsk | null;

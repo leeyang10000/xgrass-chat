@@ -21,6 +21,11 @@ pub const BUILTIN_PROVIDER_ID: &str = "deepseek";
 pub struct ProviderModel {
     pub id: String,
     pub name: String,
+    /// Per-model reasoning levels. Absent inherits the catalog (a hand-declared
+    /// model then does not reason); `false` disables reasoning; a dict lists
+    /// the picker levels and the wire spelling each sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<crate::reasoning::ModelReasoningEfforts>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -146,6 +151,10 @@ pub struct Settings {
     pub active_model: Option<String>,
     pub workdir: Option<String>,
     pub thinking: Option<String>,
+    /// Input-only flag: clear the saved effort so the model's default applies.
+    /// Never persisted.
+    #[serde(default)]
+    pub clear_thinking: bool,
     /// `read-only` / `workspace-write` / `danger-full-access`.
     pub permission: Option<String>,
     /// Appearance preference: `light`, `dark` or `system`.
@@ -456,12 +465,26 @@ impl Settings {
             if let Some(value) = nonempty(&self.base_url) {
                 config.base_url = value;
             }
+            config.reasoning_efforts = None;
+        }
+        // The exact row's override travels with the request so the resolver
+        // never has to read the settings again.
+        if let Some(provider) = active {
+            config.reasoning_efforts = provider
+                .models
+                .iter()
+                .find(|entry| entry.id == config.model)
+                .and_then(|entry| entry.reasoning_efforts.clone());
         }
         if let Some(value) = nonempty(&self.workdir) {
             config.workdir = normalize_or_create_dir(Path::new(&value))?;
         }
+        config.thinking_explicit = false;
         if let Some(value) = nonempty(&self.thinking) {
-            config.thinking = parse_thinking(&value);
+            if let Some(level) = parse_thinking(&value) {
+                config.thinking = level;
+                config.thinking_explicit = true;
+            }
         }
         if let Some(value) = nonempty(&self.permission) {
             config.permission = SandboxMode::parse(&value);
@@ -552,6 +575,8 @@ mod tests {
             base_url: "https://env.example".into(),
             model: "env-model".into(),
             thinking: ThinkingLevel::Off,
+            thinking_explicit: false,
+            reasoning_efforts: None,
             permission: SandboxMode::default(),
             workdir: dir.to_path_buf(),
             data_dir: dir.join("data"),
@@ -563,8 +588,38 @@ mod tests {
     }
 
     #[test]
-    fn saved_provider_overrides_the_environment() {
-        let dir = temp_dir();
+    fn provider_model_reasoning_efforts_round_trip() {
+        let model = ProviderModel {
+            id: "m".into(),
+            name: "M".into(),
+            reasoning_efforts: Some(crate::reasoning::ModelReasoningEfforts::Levels(
+                std::collections::BTreeMap::from([
+                    ("off".to_string(), None),
+                    ("high".to_string(), Some("ultra".to_string())),
+                ]),
+            )),
+        };
+        let json = serde_json::to_value(&model).unwrap();
+        assert_eq!(json["reasoningEfforts"]["high"], "ultra");
+        assert!(json["reasoningEfforts"]["off"].is_null());
+        let back: ProviderModel = serde_json::from_value(json).unwrap();
+        assert_eq!(back, model);
+
+        let disabled: ProviderModel =
+            serde_json::from_value(json!({ "id": "m", "name": "M", "reasoningEfforts": false }))
+                .unwrap();
+        assert_eq!(
+            disabled.reasoning_efforts,
+            Some(crate::reasoning::ModelReasoningEfforts::Disabled(false))
+        );
+
+        let absent: ProviderModel =
+            serde_json::from_value(json!({ "id": "m", "name": "M" })).unwrap();
+        assert!(absent.reasoning_efforts.is_none());
+    }
+
+    #[test]
+    fn saved_provider_overrides_the_environment() {        let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
         let settings = Settings {
@@ -576,6 +631,7 @@ mod tests {
                 models: vec![ProviderModel {
                     id: "saved-model".into(),
                     name: "Saved Model".into(),
+                    reasoning_efforts: None,
                 }],
                 builtin: false,
                 source: "catalog".into(),
@@ -644,6 +700,7 @@ mod tests {
                 models: vec![ProviderModel {
                     id: "legacy-model".into(),
                     name: "Legacy Model".into(),
+                    reasoning_efforts: None,
                 }],
                 builtin: true,
                 source: "builtin".into(),

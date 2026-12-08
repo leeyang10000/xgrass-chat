@@ -16,9 +16,21 @@ import type { CatalogProvider } from "./providerCatalog";
 import {
   catalogCanResolveUrl,
   catalogDefaultBaseUrl,
+  catalogModel,
   catalogModels,
   inheritsCatalogModels,
 } from "./providerCatalog";
+import {
+  INITIAL_REASONING_LEVELS,
+  THINKING_LEVELS,
+  acceptedValue,
+  defaultValue,
+  levelsOnlyApi,
+  outsideLevels,
+  readEntries,
+  validateReasoningEfforts,
+  type ReasoningEntries,
+} from "./reasoningEfforts";
 
 export interface ProviderDraft {
   id: string;
@@ -113,6 +125,15 @@ export function validateProviderDraft(
   if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
     return t("provider.validation.urlScheme");
   }
+  for (const model of draft.models) {
+    if (!model.id.trim()) continue;
+    const message = validateReasoningEfforts(
+      model,
+      modelApi(draft.id, model.id),
+      t,
+    );
+    if (message) return message;
+  }
   return "";
 }
 
@@ -134,12 +155,20 @@ export function draftToInput(draft: ProviderDraft): ProviderInput {
       .map((model) => ({
         id: model.id.trim(),
         name: model.name.trim() || model.id.trim(),
+        ...(model.reasoningEfforts === undefined
+          ? {}
+          : { reasoningEfforts: model.reasoningEfforts }),
       })),
     source: draft.source,
     env: draft.env,
     baseUrlEnv: draft.baseUrlEnv,
     retryMode: draft.retryMode || null,
   };
+}
+
+/** The protocol of one model row, defaulting to the custom route's. */
+function modelApi(providerId: string, modelId: string): string {
+  return catalogModel(providerId, modelId.trim())?.api ?? "openai-completions";
 }
 
 const RETRY_MODES: Array<{ value: string; labelKey: string }> = [
@@ -196,6 +225,244 @@ function ProviderFold({
     </section>
   );
 }
+
+/**
+ * Edit one model's `reasoningEfforts`: a switch, then one row per level pairing
+ * the picker id with the wire value sent for it. Off may leave its value empty.
+ */
+function ModelReasoningField({
+  model,
+  position,
+  levelsOnly,
+  disabled,
+  onChange,
+}: {
+  model: ProviderModel;
+  /** One-based row position for accessible names. */
+  position: number;
+  levelsOnly: boolean;
+  disabled: boolean;
+  onChange: (model: ProviderModel) => void;
+}) {
+  const { t } = useLocale();
+  const entries = readEntries(model.reasoningEfforts);
+  const [typing, setTyping] = useState<{ level: string; text: string } | undefined>(
+    undefined,
+  );
+  const label = `${t("provider.reasoning")} ${String(position)}`;
+  const used = entries?.map(([level]) => level) ?? [];
+
+  const write = (next: ReasoningEntries | undefined) => {
+    if (next === undefined) {
+      const copy = { ...model };
+      delete copy.reasoningEfforts;
+      onChange(copy);
+      return;
+    }
+    onChange({ ...model, reasoningEfforts: Object.fromEntries(next) });
+  };
+
+  const replaceAt = (
+    current: ReasoningEntries,
+    index: number,
+    entry: [string, string | null],
+  ): ReasoningEntries =>
+    current.map((existing, at) => (at === index ? entry : existing));
+
+  const changeLevel = (
+    current: ReasoningEntries,
+    index: number,
+    from: string,
+    wire: unknown,
+    to: string,
+  ) => {
+    // A custom spelling carries between two thinking levels; crossing to or
+    // from Off resets, and a levels-only protocol sends each level by name.
+    const carried =
+      !levelsOnly &&
+      typeof wire === "string" &&
+      wire.length > 0 &&
+      wire !== from &&
+      from !== "off" &&
+      to !== "off";
+    write(replaceAt(current, index, [to, carried ? (wire as string) : defaultValue(to)]));
+  };
+
+  const addLevel = (current: ReasoningEntries) => {
+    const highest = Math.max(
+      -1,
+      ...used.map((level) => THINKING_LEVELS.indexOf(level as (typeof THINKING_LEVELS)[number])),
+    );
+    const level =
+      THINKING_LEVELS.find(
+        (candidate, index) => index > highest && !used.includes(candidate),
+      ) ?? THINKING_LEVELS.find((candidate) => !used.includes(candidate));
+    if (level === undefined) return;
+    write([...current, [level, defaultValue(level)]]);
+  };
+
+  const editValue = (
+    current: ReasoningEntries,
+    index: number,
+    level: string,
+    text: string,
+  ) => {
+    setTyping({ level, text });
+    const trimmed = text.trim();
+    write(
+      replaceAt(current, index, [
+        level,
+        trimmed.length === 0 ? defaultValue(level) : trimmed,
+      ]),
+    );
+  };
+
+  const leaveValue = (
+    current: ReasoningEntries,
+    index: number,
+    level: string,
+    wire: unknown,
+  ) => {
+    setTyping(undefined);
+    // Leaving a field whose stored value the backend refuses repairs it.
+    if (!acceptedValue(level, wire)) {
+      write(replaceAt(current, index, [level, defaultValue(level)]));
+    }
+  };
+
+  const choicesFor = (level: string): readonly string[] => [
+    ...(THINKING_LEVELS.includes(level as (typeof THINKING_LEVELS)[number]) ? [] : [level]),
+    ...THINKING_LEVELS.filter(
+      (choice) => choice === level || !used.includes(choice),
+    ),
+  ];
+  const initialEntries = INITIAL_REASONING_LEVELS.filter((level) =>
+    THINKING_LEVELS.includes(level as (typeof THINKING_LEVELS)[number]),
+  ).map((level) => [level, defaultValue(level)] as [string, string | null]);
+
+  const refused =
+    entries?.some(([level, wire]) => !acceptedValue(level, wire)) === true;
+  const missingLevel =
+    entries !== undefined && !used.some((level) => level !== "off");
+  const outside =
+    levelsOnly &&
+    entries?.some(([level, wire]) => outsideLevels(level, wire)) === true;
+
+  return (
+    <div className="model-reasoning" role="group" aria-label={label}>
+      <div className="model-reasoning-head">
+        <span className="model-reasoning-label">
+          {t("provider.reasoning")}
+          <button
+            type="button"
+            className="provider-help"
+            aria-label={t("provider.reasoningHelp")}
+            title={t("provider.reasoningHelpText")}
+          >
+            ?
+          </button>
+        </span>
+        <label className="model-reasoning-switch">
+          <input
+            type="checkbox"
+            checked={entries !== undefined}
+            aria-label={label}
+            disabled={disabled}
+            onChange={(event) => {
+              write(event.target.checked ? initialEntries : undefined);
+            }}
+          />
+        </label>
+      </div>
+      {entries === undefined ? null : (
+        <>
+          {entries.length > 0 ? (
+            <div className="model-reasoning-row model-reasoning-header" aria-hidden="true">
+              <span>{t("provider.reasoningLevel")}</span>
+              <span>{t("provider.reasoningValue")}</span>
+              <span />
+            </div>
+          ) : null}
+          {entries.map(([level, wire], index) => (
+            <div className="model-reasoning-row" key={index}>
+              <select
+                value={level}
+                aria-label={`${t("provider.reasoningLevel")} ${String(index + 1)}`}
+                disabled={disabled}
+                onChange={(event) => {
+                  changeLevel(entries, index, level, wire, event.target.value);
+                }}
+              >
+                {choicesFor(level).map((choice) => (
+                  <option key={choice} value={choice}>
+                    {choice}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={
+                  typing?.level === level
+                    ? typing.text
+                    : typeof wire === "string"
+                      ? wire
+                      : ""
+                }
+                placeholder={
+                  level === "off"
+                    ? t("provider.reasoningOffPlaceholder")
+                    : level
+                }
+                aria-label={`${level} ${t("provider.reasoningValue")}`}
+                aria-invalid={!acceptedValue(level, wire)}
+                disabled={disabled || level === "off" || levelsOnly}
+                onChange={(event) => {
+                  editValue(entries, index, level, event.target.value);
+                }}
+                onBlur={() => {
+                  leaveValue(entries, index, level, wire);
+                }}
+              />
+              <button
+                type="button"
+                className="model-remove"
+                aria-label={`${t("provider.reasoningRemove")} ${level}`}
+                title={t("provider.reasoningRemove")}
+                disabled={disabled}
+                onClick={() => {
+                  write(entries.filter((_entry, at) => at !== index));
+                }}
+              >
+                <X size={13} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+          {outside ? (
+            <p className="provider-fetch-error">{t("provider.reasoningLevelsOnly")}</p>
+          ) : refused ? (
+            <p className="provider-fetch-error">{t("provider.reasoningValueRequired")}</p>
+          ) : missingLevel ? (
+            <p className="provider-fetch-error">{t("provider.reasoningNeedsLevel")}</p>
+          ) : null}
+          <button
+            type="button"
+            className="model-add"
+            disabled={
+              disabled ||
+              THINKING_LEVELS.every((level) => used.includes(level))
+            }
+            onClick={() => {
+              addLevel(entries);
+            }}
+          >
+            {t("provider.reasoningAdd")}
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
 
 /**
  * The shared API key / advanced settings / model catalog fields.
@@ -400,12 +667,21 @@ export function ProviderForm({
     const existingNames = new Map(
       configured.map((model) => [model.id.trim(), model.name.trim()]),
     );
+    const existing = new Map(
+      configured.map((model) => [model.id.trim(), model]),
+    );
     const added = candidates
       .filter((model) => picked.has(model.id))
-      .map((model) => ({
-        id: model.id,
-        name: existingNames.get(model.id) || model.name.trim() || model.id,
-      }));
+      .map((model) => {
+        const prior = existing.get(model.id);
+        return {
+          id: model.id,
+          name: existingNames.get(model.id) || model.name.trim() || model.id,
+          ...(prior?.reasoningEfforts === undefined
+            ? {}
+            : { reasoningEfforts: prior.reasoningEfforts }),
+        };
+      });
     return [...kept, ...added];
   }, [candidates, picked, shownModels, inherited]);
 
@@ -610,39 +886,51 @@ export function ProviderForm({
 
             {!inherited && shownModels.length > 0 ? (
               <div className="model-list">
-                {shownModels.map((model, index) => (
-                  <div className="model-row" key={index}>
-                    <input
-                      value={model.id}
-                      placeholder={t("provider.modelId")}
-                      aria-label={t("provider.modelId")}
-                      autoComplete="off"
-                      spellCheck={false}
-                      onChange={(event) =>
-                        updateModel(index, { id: event.target.value })
-                      }
-                    />
-                    <input
-                      value={model.name}
-                      placeholder={t("provider.modelName")}
-                      aria-label={t("provider.modelNameAria")}
-                      autoComplete="off"
-                      spellCheck={false}
-                      onChange={(event) =>
-                        updateModel(index, { name: event.target.value })
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="model-remove"
-                      aria-label={t("provider.removeModel")}
-                      title={t("provider.removeModel")}
-                      onClick={() => removeModel(index)}
-                    >
-                      <X size={13} strokeWidth={1.9} aria-hidden="true" />
-                    </button>
-                  </div>
-                ))}
+                {shownModels.map((model, index) => {
+                  const api = modelApi(draft.id, model.id);
+                  return (
+                    <div className="model-entry" key={index}>
+                      <div className="model-row">
+                        <input
+                          value={model.id}
+                          placeholder={t("provider.modelId")}
+                          aria-label={t("provider.modelId")}
+                          autoComplete="off"
+                          spellCheck={false}
+                          onChange={(event) =>
+                            updateModel(index, { id: event.target.value })
+                          }
+                        />
+                        <input
+                          value={model.name}
+                          placeholder={t("provider.modelName")}
+                          aria-label={t("provider.modelNameAria")}
+                          autoComplete="off"
+                          spellCheck={false}
+                          onChange={(event) =>
+                            updateModel(index, { name: event.target.value })
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="model-remove"
+                          aria-label={t("provider.removeModel")}
+                          title={t("provider.removeModel")}
+                          onClick={() => removeModel(index)}
+                        >
+                          <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                        </button>
+                      </div>
+                      <ModelReasoningField
+                        model={model}
+                        position={index + 1}
+                        levelsOnly={levelsOnlyApi(api)}
+                        disabled={false}
+                        onChange={(next) => updateModel(index, next)}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             ) : inherited ? null : (
               <div className="provider-models-empty">{t("provider.modelsEmpty")}</div>

@@ -322,6 +322,7 @@ mod tests {
                 models: vec![crate::settings::ProviderModel {
                     id: "deepseek-chat".into(),
                     name: "DeepSeek Chat".into(),
+                    reasoning_efforts: None,
                 }],
                 builtin: false,
                 source: "catalog".into(),

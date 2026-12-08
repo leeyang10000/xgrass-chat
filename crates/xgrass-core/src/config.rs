@@ -61,6 +61,11 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub thinking: ThinkingLevel,
+    /// Whether `thinking` was chosen explicitly. `false` means the model's
+    /// implied default applies, and no effort is sent when it has none.
+    pub thinking_explicit: bool,
+    /// The active model's stored `reasoningEfforts` override, when any.
+    pub reasoning_efforts: Option<crate::reasoning::ModelReasoningEfforts>,
     /// DSH file/shell policy: `read-only`, `workspace-write` or
     /// `danger-full-access`. Defaults to workspace-write.
     pub permission: SandboxMode,
@@ -112,11 +117,14 @@ impl Config {
             .or_else(|| std::env::var("XGRASS_MODEL").ok())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_default();
-        let thinking = std::env::var("THINKING")
+        let thinking = match std::env::var("THINKING")
             .ok()
             .or_else(|| std::env::var("XGRASS_THINKING").ok())
-            .map(|v| parse_thinking(&v))
-            .unwrap_or(ThinkingLevel::Off);
+            .and_then(|v| parse_thinking(&v))
+        {
+            Some(level) => (level, true),
+            None => (ThinkingLevel::Off, false),
+        };
         let permission = std::env::var("PERMISSION")
             .ok()
             .or_else(|| std::env::var("XGRASS_PERMISSION").ok())
@@ -133,7 +141,9 @@ impl Config {
             api_key,
             base_url,
             model,
-            thinking,
+            thinking: thinking.0,
+            thinking_explicit: thinking.1,
+            reasoning_efforts: None,
             permission,
             workdir,
             data_dir,
@@ -232,16 +242,18 @@ fn absolute_path(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn parse_thinking(value: &str) -> ThinkingLevel {
+pub(crate) fn parse_thinking(value: &str) -> Option<ThinkingLevel> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "" | "off" | "none" | "false" | "0" => ThinkingLevel::Off,
-        "minimal" | "min" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" | "med" | "default" | "true" | "1" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" | "x-high" => ThinkingLevel::Xhigh,
-        "max" => ThinkingLevel::Max,
-        _ => ThinkingLevel::Medium,
+        "" | "off" | "none" | "false" | "0" => Some(ThinkingLevel::Off),
+        "minimal" | "min" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" | "med" | "default" | "true" | "1" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "x-high" => Some(ThinkingLevel::Xhigh),
+        "max" => Some(ThinkingLevel::Max),
+        // Unknown spellings are not a level: the deficit shows as the model's
+        // own default, never as a silent Medium.
+        _ => None,
     }
 }
 
@@ -261,6 +273,8 @@ mod tests {
             base_url: String::new(),
             model: "test".into(),
             thinking: ThinkingLevel::Off,
+            thinking_explicit: false,
+            reasoning_efforts: None,
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir,
             data_dir,

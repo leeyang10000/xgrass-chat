@@ -44,10 +44,11 @@ use xgrass_harness::tools::sandbox_gate::{SandboxApproval, SandboxEscalationGate
 use xgrass_harness::tools::{builtin_pipeline, BuiltinToolOptions};
 use xgrass_sandbox::Sandbox;
 
-use crate::config::{Config, ThinkingLevel};
+use crate::config::Config;
 use crate::db::Db;
 use crate::events::{ChatEvent, QuestionAnswer, QuestionSpec};
 use crate::mcp::{McpManager as McpUi, McpServerInput};
+use crate::reasoning;
 use crate::sandbox_host::SandboxedEnv;
 use crate::schedule::ScheduleStore;
 use crate::settings::{env_value, sanitize_api_key, Provider, ProviderInput, ProviderModel, Settings};
@@ -94,6 +95,8 @@ struct Runtime {
     system_prompt: String,
     route: ProviderRoute,
     profile: ModelProfile,
+    /// The active model's resolved effort menu and wire spelling.
+    reasoning: reasoning::ResolvedReasoning,
     cancel: Mutex<CancellationToken>,
 }
 
@@ -242,7 +245,8 @@ impl ChatService {
             "provider": runtime.config.provider,
             "model": runtime.config.model,
             "workdir": runtime.config.workdir,
-            "thinking": runtime.config.thinking_name(),
+            "thinking": runtime.reasoning.selected.clone().unwrap_or_default(),
+            "reasoning": &runtime.reasoning,
             "permission": runtime.config.permission.as_str(),
             "schedules": self.inner.schedules.list().len(),
             "skills": runtime.skills.skills.iter().map(|skill| json!({
@@ -264,7 +268,8 @@ impl ChatService {
             "model": runtime.config.model,
             "baseUrl": runtime.config.base_url,
             "workdir": runtime.config.workdir,
-            "thinking": runtime.config.thinking_name(),
+            "thinking": runtime.reasoning.selected.clone().unwrap_or_default(),
+            "reasoning": &runtime.reasoning,
             "permission": runtime.config.permission.as_str(),
             "theme": stored.theme,
             "palette": stored.palette,
@@ -302,7 +307,17 @@ impl ChatService {
 
     pub async fn apply_settings(&self, patch: Settings) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
+        let checking_thinking = patch
+            .thinking
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        if patch.clear_thinking {
+            settings.thinking = None;
+        }
         settings.merge(patch);
+        if checking_thinking {
+            validate_thinking(&settings)?;
+        }
         let previous = self
             .inner
             .runtime
@@ -385,11 +400,14 @@ impl ChatService {
     }
 
     pub fn providers(&self) -> Value {
+        let runtime = self.inner.runtime.read().expect("runtime lock");
         let settings = self.inner.settings.read().expect("settings lock");
         json!({
             "providers": settings.provider_views(),
             "activeProvider": settings.active_provider,
             "activeModel": settings.active_model,
+            "thinking": runtime.reasoning.selected.clone().unwrap_or_default(),
+            "reasoning": &runtime.reasoning,
         })
     }
 
@@ -488,7 +506,11 @@ impl ChatService {
                 _ => None,
             })
             .filter(|(id, _)| !id.is_empty() && seen.insert(id.clone()))
-            .map(|(id, name)| ProviderModel { id, name })
+            .map(|(id, name)| ProviderModel {
+                id,
+                name,
+                reasoning_efforts: None,
+            })
             .collect();
         Ok(json!({ "models": models }))
     }
@@ -501,6 +523,11 @@ impl ChatService {
         }
         let base_url = input.base_url.trim();
         let models = normalize_models(input.models);
+        for model in &models {
+            let api =
+                crate::provider_catalog::model_api(&id, &model.id).unwrap_or("openai-completions");
+            reasoning::validate_override(&id, &model.id, api, model.reasoning_efforts.as_ref())?;
+        }
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         let position = settings.providers.iter().position(|row| row.id == id);
         let existing_key = position
@@ -572,6 +599,7 @@ impl ChatService {
             Some(index) => settings.providers[index] = provider,
             None => settings.providers.push(provider),
         }
+        clear_incompatible_thinking(&mut settings);
         self.rebuild_with(settings).await?;
         Ok(self.providers())
     }
@@ -594,6 +622,7 @@ impl ChatService {
             });
             settings.active_provider = next.as_ref().map(|(provider, _)| provider.clone());
             settings.active_model = next.and_then(|(_, model)| model);
+            clear_incompatible_thinking(&mut settings);
         }
         self.rebuild_with(settings).await?;
         Ok(self.providers())
@@ -609,8 +638,15 @@ impl ChatService {
         settings
             .provider(provider)
             .ok_or_else(|| format!("提供商 {provider} 不存在"))?;
+        let changed = settings.active_provider.as_deref() != Some(provider)
+            || settings.active_model.as_deref() != Some(model);
         settings.active_provider = Some(provider.to_string());
         settings.active_model = Some(model.to_string());
+        // A level chosen for one model does not travel to another: the new
+        // model starts at its own default instead.
+        if changed {
+            settings.thinking = None;
+        }
         self.rebuild_with(settings).await?;
         Ok(self.providers())
     }
@@ -1086,6 +1122,7 @@ impl ChatService {
                 host: runtime.host.clone(),
                 route: runtime.route.clone(),
                 profile: runtime.profile.clone(),
+                reasoning: runtime.reasoning.clone(),
                 system_prompt: runtime.system_prompt.clone(),
                 plan: runtime.plan.clone(),
                 cancel,
@@ -1122,10 +1159,7 @@ impl ChatService {
             runtime.system_prompt.clone(),
             sink,
         );
-        agent.set_reasoning_effort(
-            (runtime.config.thinking != ThinkingLevel::Off)
-                .then(|| runtime.config.thinking_name().to_string()),
-        );
+        agent.set_reasoning_effort(runtime.reasoning.wire.clone());
         agent.set_cancel_token(runtime.cancel.clone());
         agent.set_external_inbox(self.inner.external.clone());
         agent.set_plan_mode(runtime.plan.clone());
@@ -1296,6 +1330,7 @@ struct Snapshot {
     host: Arc<SandboxedEnv>,
     route: ProviderRoute,
     profile: ModelProfile,
+    reasoning: reasoning::ResolvedReasoning,
     system_prompt: String,
     plan: Arc<PlanMode>,
     cancel: CancellationToken,
@@ -1654,7 +1689,8 @@ async fn build_runtime(
     });
 
     let route = route_for(&config)?;
-    let profile = profile_for(&config);
+    let resolved_reasoning = resolve_config_reasoning(&config);
+    let profile = profile_for(&config, &resolved_reasoning);
     let mut system_prompt = system_prompt(&config);
     let catalog = format_skills_for_system_prompt(&skills.skills);
     if !catalog.is_empty() {
@@ -1711,6 +1747,7 @@ async fn build_runtime(
         system_prompt,
         route,
         profile,
+        reasoning: resolved_reasoning,
         cancel: Mutex::new(CancellationToken::new()),
     })
 }
@@ -1740,7 +1777,7 @@ fn route_for(config: &Config) -> Result<ProviderRoute, String> {
     })
 }
 
-fn profile_for(config: &Config) -> ModelProfile {
+fn profile_for(config: &Config, reasoning: &reasoning::ResolvedReasoning) -> ModelProfile {
     let api = crate::provider_catalog::model_api(&config.provider, &config.model)
         .unwrap_or("openai-completions");
     ModelProfile {
@@ -1748,7 +1785,90 @@ fn profile_for(config: &Config) -> ModelProfile {
         context_window: Some(128_000),
         max_tokens: Some(8_192),
         supports_images: model_supports_images(&config.provider, &config.model, api),
-        supports_reasoning: config.thinking != ThinkingLevel::Off,
+        supports_reasoning: reasoning.has_reasoning(),
+    }
+}
+
+/// Resolve the active model's effort menu, falling back to the model default
+/// when a stored choice cannot be served. The settings API refuses such a
+/// choice, so this only guards an environment value or an older database.
+fn resolve_config_reasoning(config: &Config) -> reasoning::ResolvedReasoning {
+    let requested = config.thinking_explicit.then_some(config.thinking);
+    match reasoning::resolve(
+        &config.provider,
+        &config.model,
+        config.reasoning_efforts.as_ref(),
+        requested,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            warn!("reasoning effort: {error}; using the model default");
+            reasoning::resolve(
+                &config.provider,
+                &config.model,
+                config.reasoning_efforts.as_ref(),
+                None,
+            )
+            .unwrap_or_default()
+        }
+    }
+}
+
+/// The effort override the active row declares for its selected model.
+fn active_override(settings: &Settings) -> (String, String, Option<reasoning::ModelReasoningEfforts>) {
+    match settings.active_model() {
+        Some((provider, model)) => {
+            let overrides = provider
+                .models
+                .iter()
+                .find(|entry| entry.id == model)
+                .and_then(|entry| entry.reasoning_efforts.clone());
+            (provider.id.clone(), model.to_string(), overrides)
+        }
+        None => (String::new(), String::new(), None),
+    }
+}
+
+/// Refuse a stored effort the active model does not offer. `select_model` and
+/// `save_provider` clear such a choice; this stops the API from storing one.
+fn validate_thinking(settings: &Settings) -> Result<(), String> {
+    let Some(value) = settings
+        .thinking
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let level = crate::config::parse_thinking(value)
+        .ok_or_else(|| format!("未知的思考等级 \"{value}\""))?;
+    let (provider, model, overrides) = active_override(settings);
+    if provider.is_empty() || model.is_empty() {
+        return Ok(());
+    }
+    reasoning::resolve(&provider, &model, overrides.as_ref(), Some(level))?;
+    Ok(())
+}
+
+/// Drop an explicit effort the newly selected model cannot serve, so a level
+/// chosen for one model never travels to another.
+fn clear_incompatible_thinking(settings: &mut Settings) {
+    let requested = settings
+        .thinking
+        .as_deref()
+        .and_then(crate::config::parse_thinking);
+    let (provider, model, overrides) = active_override(settings);
+    if provider.is_empty() || model.is_empty() {
+        return;
+    }
+    let keep = match requested {
+        None => true,
+        Some(level) => reasoning::resolve(&provider, &model, overrides.as_ref(), Some(level))
+            .map(|resolved| resolved.has_reasoning())
+            .unwrap_or(false),
+    };
+    if !keep {
+        settings.thinking = None;
     }
 }
 
@@ -2349,7 +2469,11 @@ fn normalize_models(models: Vec<ProviderModel>) -> Vec<ProviderModel> {
             }
             let name = model.name.trim();
             let name = if name.is_empty() { id.clone() } else { name.to_string() };
-            Some(ProviderModel { id, name })
+            Some(ProviderModel {
+                id,
+                name,
+                reasoning_efforts: model.reasoning_efforts,
+            })
         })
         .filter(|model| seen.insert(model.id.clone()))
         .collect()
@@ -2639,6 +2763,7 @@ fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ThinkingLevel;
     use xgrass_sandbox::SandboxMode;
 
     fn test_config(workdir: PathBuf) -> Config {
@@ -2648,6 +2773,8 @@ mod tests {
             base_url: String::new(),
             model: "test".into(),
             thinking: ThinkingLevel::Off,
+            thinking_explicit: false,
+            reasoning_efforts: None,
             permission: SandboxMode::WorkspaceWrite,
             workdir,
             data_dir: std::env::temp_dir(),

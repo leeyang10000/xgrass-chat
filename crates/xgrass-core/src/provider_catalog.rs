@@ -29,6 +29,30 @@ pub struct CatalogProvider {
     pub models: HashMap<String, CatalogModel>,
 }
 
+/// One selectable reasoning level from the generated snapshot.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogReasoningEffort {
+    /// Picker id (`off|minimal|low|medium|high|xhigh|max`).
+    pub id: String,
+    /// Display label.
+    pub name: String,
+    /// Protocol spelling; absent means the id itself, and a `null` map entry
+    /// declares the protocol's own off state (no value sent).
+    #[serde(default)]
+    pub wire: Option<String>,
+}
+
+/// One model's selectable reasoning levels.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogReasoning {
+    pub efforts: Vec<CatalogReasoningEffort>,
+    /// The level a request naming none runs at; `off` when the model has it.
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
 /// One chat model from the generated snapshot.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,8 +64,9 @@ pub struct CatalogModel {
     pub base_url: String,
     /// Wire protocol, such as `openai-completions` or `anthropic-messages`.
     pub api: String,
+    /// Absent means the model offers no reasoning effort.
     #[serde(default)]
-    pub reasoning: bool,
+    pub reasoning: Option<CatalogReasoning>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,5 +195,21 @@ mod tests {
     #[test]
     fn azure_cannot_resolve_without_env_or_url() {
         assert!(!can_resolve_url("azure", &[]));
+    }
+
+    #[test]
+    fn catalog_carries_reasoning_efforts() {
+        let entry = model("anthropic", "claude-fable-5").expect("catalog");
+        let reasoning = entry.reasoning.as_ref().expect("reasoning");
+        assert!(reasoning.efforts.iter().any(|effort| effort.id == "xhigh"));
+        assert!(reasoning.efforts.iter().any(|effort| effort.id == "max"));
+        assert!(reasoning
+            .efforts
+            .iter()
+            .all(|effort| effort.id != "off"));
+        assert!(reasoning.default_effort.is_none());
+
+        let entry = model("amazon-bedrock", "amazon.nova-lite-v1:0").expect("catalog");
+        assert!(entry.reasoning.is_none());
     }
 }

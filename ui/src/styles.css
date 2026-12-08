@@ -1084,6 +1084,98 @@ button {
   box-shadow: var(--focus-ring);
 }
 
+.model-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.model-reasoning {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px 7px;
+  border: 0.5px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+}
+
+.model-reasoning-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.model-reasoning-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.model-reasoning-switch {
+  display: inline-flex;
+  cursor: pointer;
+}
+
+.model-reasoning-switch input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.model-reasoning-switch input:disabled {
+  cursor: default;
+}
+
+.model-reasoning-row {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) 26px;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-reasoning-header {
+  color: var(--tertiary);
+  font-size: 10px;
+}
+
+.model-reasoning-row select,
+.model-reasoning-row input {
+  min-width: 0;
+  height: 27px;
+  padding: 0 7px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.model-reasoning-row select:focus,
+.model-reasoning-row input:focus {
+  border-color: color-mix(in srgb, var(--blue) 48%, var(--border-strong));
+  box-shadow: var(--focus-ring);
+}
+
+.model-reasoning-row input[aria-invalid="true"] {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border-strong));
+}
+
+.model-reasoning-row input:disabled,
+.model-reasoning-row select:disabled {
+  color: var(--caption);
+  opacity: 0.75;
+}
+
+.model-reasoning .model-add {
+  align-self: flex-start;
+}
+
 .model-remove {
   flex: none;
   display: grid;

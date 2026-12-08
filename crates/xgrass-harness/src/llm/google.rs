@@ -209,7 +209,7 @@ fn build_body(options: &GenerateOptions, _profile: &ModelProfile) -> Value {
         generation.insert("maxOutputTokens".into(), json!(max_tokens));
     }
     if let Some(effort) = options.reasoning_effort.as_deref() {
-        if !matches!(effort, "" | "off") {
+        if !matches!(effort, "" | "off" | "none") {
             generation.insert(
                 "thinkingConfig".into(),
                 json!({ "thinkingBudget": effort_budget(effort) }),

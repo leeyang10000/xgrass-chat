@@ -12,8 +12,12 @@ import { useDismiss } from "./useDismiss";
 
 type Pane = "root" | "model" | "effort";
 
-/** The effort levels offered here; `parse_thinking` accepts every one. */
-const EFFORT_LEVELS = ["off", "low", "high", "max"] as const;
+/** Brands that hide the conventional `off` level unless it is the default. */
+const OFF_HIDDEN_PROVIDERS = new Set([
+  "deepseek",
+  "deepseek-official",
+  "deepseek-account",
+]);
 
 const EFFORT_LABELS: Record<string, string> = {
   off: "Off",
@@ -98,7 +102,8 @@ export function ModelPicker({
   busy: boolean;
   thinkingBusy: boolean;
   onSelect: (provider: string, model: string) => Promise<boolean>;
-  onThinking: (thinking: string) => Promise<boolean>;
+  /** `null` clears the explicit level so the model's default applies. */
+  onThinking: (thinking: string | null) => Promise<boolean>;
 }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
@@ -118,7 +123,37 @@ export function ModelPicker({
   const currentLabel = activeModel
     ? modelLabel(activeEntry ?? { id: activeModel, name: "" })
     : t("model.select");
-  const effortLabel = EFFORT_LABELS[thinking] ?? thinking;
+  // Effort exists only when the resolved model declares reasoning levels. The
+  // backend resolves catalog ⊕ stored `reasoningEfforts`, so the UI never has
+  // to guess from a generated boolean.
+  const reasoning =
+    providers?.reasoning && providers.reasoning.efforts.length > 0
+      ? providers.reasoning
+      : null;
+  const hidesOff =
+    OFF_HIDDEN_PROVIDERS.has(activeProvider) &&
+    reasoning?.defaultEffort !== "off";
+  const effortOptions = useMemo(() => {
+    if (!reasoning) return [];
+    const offered = hidesOff
+      ? reasoning.efforts.filter(
+          (effort) => effort.id !== "off" || effort.id === reasoning.defaultEffort,
+        )
+      : reasoning.efforts;
+    return [
+      ...(reasoning.defaultEffort === undefined
+        ? [{ id: "", name: t("model.effortDefault") }]
+        : []),
+      ...offered.map((effort) => ({ id: effort.id, name: effort.name })),
+    ];
+  }, [reasoning, hidesOff, t]);
+  const currentEffort = reasoning
+    ? effortOptions.find((option) => option.id === thinking)
+    : undefined;
+  const effortLabel = reasoning
+    ? currentEffort?.name ??
+      (thinking ? EFFORT_LABELS[thinking] ?? thinking : t("model.effortDefault"))
+    : undefined;
 
   const groups = useMemo(
     () =>
@@ -185,31 +220,31 @@ export function ModelPicker({
 
   const pickEffort = async (level: string) => {
     if (thinkingBusy || savingEffort) return;
-    if (level === thinking) {
+    const next = level === "" ? null : level;
+    const current = thinking === "" ? null : thinking;
+    if (next === current) {
       close();
       return;
     }
-    setSavingEffort(level);
+    setSavingEffort(level === "" ? "__default" : level);
     try {
-      if (await onThinking(level)) close();
+      if (await onThinking(next)) close();
     } finally {
       setSavingEffort("");
     }
   };
-
-  const effortOptions = useMemo(() => {
-    const values: string[] = [...EFFORT_LEVELS];
-    if (thinking && !values.includes(thinking)) values.push(thinking);
-    return values;
-  }, [thinking]);
 
   return (
     <div className="model-picker-wrap" ref={root}>
       <button
         type="button"
         className="model-picker-trigger"
-        title={`${currentLabel} ${effortLabel}`}
-        aria-label={t("model.current", { model: currentLabel, effort: effortLabel })}
+        title={effortLabel ? `${currentLabel} · ${effortLabel}` : currentLabel}
+        aria-label={
+          effortLabel
+            ? t("model.current", { model: currentLabel, effort: effortLabel })
+            : t("model.currentModel", { model: currentLabel })
+        }
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => {
@@ -218,7 +253,7 @@ export function ModelPicker({
         }}
       >
         <span className="model-picker-label">{currentLabel}</span>
-        <span className="model-picker-effort">{effortLabel}</span>
+        {effortLabel ? <span className="model-picker-effort">{effortLabel}</span> : null}
         <ChevronDown size={12} strokeWidth={1.75} aria-hidden="true" />
       </button>
 
@@ -241,16 +276,18 @@ export function ModelPicker({
                 <span className="model-picker-cell-value">{currentLabel}</span>
                 <ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="model-picker-cell"
-                onClick={() => openPane("effort")}
-              >
-                <span className="model-picker-cell-label">{t("model.effort")}</span>
-                <span className="model-picker-cell-value">{effortLabel}</span>
-                <ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />
-              </button>
+              {reasoning ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="model-picker-cell"
+                  onClick={() => openPane("effort")}
+                >
+                  <span className="model-picker-cell-label">{t("model.effort")}</span>
+                  <span className="model-picker-cell-value">{effortLabel}</span>
+                  <ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              ) : null}
             </>
           ) : null}
 
@@ -335,21 +372,21 @@ export function ModelPicker({
                 <span className="model-picker-pane-title">{t("model.effort")}</span>
               </div>
               <div className="model-picker-list" role="listbox" aria-label={t("model.effort")}>
-                {effortOptions.map((level) => {
-                  const active = level === thinking;
-                  const label = EFFORT_LABELS[level] ?? level;
+                {effortOptions.map((option) => {
+                  const active = option.id === thinking;
+                  const saving = savingEffort === (option.id === "" ? "__default" : option.id);
                   return (
                     <button
-                      key={level}
+                      key={option.id === "" ? "default" : option.id}
                       type="button"
                       role="option"
                       aria-selected={active}
                       className={`model-option${active ? " model-option-active" : ""}`}
                       disabled={thinkingBusy || Boolean(savingEffort)}
-                      onClick={() => void pickEffort(level)}
+                      onClick={() => void pickEffort(option.id)}
                     >
-                      <span className="model-option-name">{label}</span>
-                      {savingEffort === level ? (
+                      <span className="model-option-name">{option.name}</span>
+                      {saving ? (
                         <span className="model-option-busy">{t("common.saving")}</span>
                       ) : active ? (
                         <Check size={13} strokeWidth={2} aria-hidden="true" />

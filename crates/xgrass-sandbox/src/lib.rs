@@ -67,19 +67,48 @@ impl Drop for Inner {
     }
 }
 
+/// Create the private temp directory. Some locked-down Windows profiles deny
+/// writes to the platform temp even for the current user; fall back to
+/// per-user and then workspace-local locations before failing.
+fn create_private_temp(workspace: &Path) -> Result<PathBuf, String> {
+    let name = format!("xgrass-sandbox-{}", uuid::Uuid::new_v4());
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = std::env::var_os("XGRASS_SANDBOX_TEMP") {
+        let path = PathBuf::from(raw);
+        if !path.as_os_str().is_empty() {
+            roots.push(path);
+        }
+    }
+    roots.push(std::env::temp_dir());
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("xgrass-chat").join("tmp"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        roots.push(PathBuf::from(home).join(".xgrass-chat").join("tmp"));
+    }
+    roots.push(workspace.join(".xgrass-chat").join("tmp"));
+    create_temp_in(&roots, &name)
+}
+
+fn create_temp_in(roots: &[PathBuf], name: &str) -> Result<PathBuf, String> {
+    let mut errors = Vec::new();
+    for root in roots {
+        let dir = root.join(name);
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) => errors.push(format!("{}: {error}", dir.display())),
+        }
+    }
+    Err(format!("create sandbox temp failed: {}", errors.join("; ")))
+}
+
 impl Sandbox {
     /// Prepare confinement for `workspace`. Read-only needs no writable temp;
     /// workspace-write creates one private directory for this runtime.
     pub fn new(mode: SandboxMode, workspace: &Path) -> Result<Self, String> {
         let workspace = canonical_key(workspace);
         let temp = match mode {
-            SandboxMode::WorkspaceWrite => {
-                let dir = std::env::temp_dir()
-                    .join(format!("xgrass-sandbox-{}", uuid::Uuid::new_v4()));
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| format!("create sandbox temp {}: {e}", dir.display()))?;
-                Some(dir)
-            }
+            SandboxMode::WorkspaceWrite => Some(create_private_temp(&workspace)?),
             _ => None,
         };
         let temp_roots = if mode == SandboxMode::WorkspaceWrite {
@@ -263,6 +292,19 @@ mod tests {
         let dir = temp_workspace();
         let sandbox = Sandbox::new(SandboxMode::DangerFullAccess, &dir).unwrap();
         assert!(sandbox.check_write(Path::new("C:/anywhere")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_temp_falls_back_when_a_root_is_unusable() {
+        let dir = temp_workspace();
+        let blocked = dir.join("not-a-directory");
+        std::fs::write(&blocked, "x").unwrap();
+        let fallback = dir.join("fallback");
+        let created =
+            create_temp_in(&[blocked, fallback.clone()], "xgrass-sandbox-test").unwrap();
+        assert!(created.starts_with(&fallback));
+        assert!(created.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

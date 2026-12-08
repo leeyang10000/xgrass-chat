@@ -159,6 +159,8 @@ mod tests {
             base_url: String::new(),
             model: "test".into(),
             thinking: crate::config::ThinkingLevel::Off,
+            thinking_explicit: false,
+            reasoning_efforts: None,
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir: dir.clone(),
             data_dir: dir.join("data"),

@@ -194,10 +194,20 @@ impl SubagentBackend for ChatSubagentBackend {
             self.system_prompt.clone(),
             sink,
         );
-        agent.set_reasoning_effort(
-            (self.env.config.thinking != crate::config::ThinkingLevel::Off)
-                .then(|| self.env.config.thinking_name().to_string()),
-        );
+        let requested = self
+            .env
+            .config
+            .thinking_explicit
+            .then_some(self.env.config.thinking);
+        let effort = crate::reasoning::resolve(
+            &self.env.config.provider,
+            &self.env.config.model,
+            self.env.config.reasoning_efforts.as_ref(),
+            requested,
+        )
+        .ok()
+        .and_then(|resolved| resolved.wire);
+        agent.set_reasoning_effort(effort);
         let cancel = CancellationToken::new();
         agent.set_cancel_token(cancel.clone());
 

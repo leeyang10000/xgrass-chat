@@ -111,7 +111,7 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> Value {
 
     let requested = options.max_tokens.or(profile.max_tokens).unwrap_or(8192);
     let effort = options.reasoning_effort.as_deref().unwrap_or("off");
-    let thinking_enabled = profile.supports_reasoning && !matches!(effort, "" | "off");
+    let thinking_enabled = profile.supports_reasoning && !matches!(effort, "" | "off" | "none");
     let budget = reasoning_budget(effort);
     let max_tokens = if thinking_enabled {
         requested.max(budget + 1024)

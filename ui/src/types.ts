@@ -59,6 +59,8 @@ export interface Meta {
   model: string;
   workdir: string;
   thinking: string;
+  /** The active model's resolved effort menu; empty when it offers none. */
+  reasoning?: ModelReasoning | null;
   permission: string;
   schedules: number;
   skills?: SkillInfo[];
@@ -72,6 +74,8 @@ export interface SettingsView {
   baseUrl: string;
   workdir: string;
   thinking: string;
+  /** The active model's resolved effort menu; empty when it offers none. */
+  reasoning?: ModelReasoning | null;
   permission: string;
   theme?: string | null;
   palette?: string | null;
@@ -87,6 +91,8 @@ export interface SettingsView {
 export interface SettingsInput {
   workdir?: string;
   thinking?: string;
+  /** Clear the saved effort so the model's default applies. */
+  thinkingClear?: boolean;
   permission?: string;
   webSearchProvider?: string;
   webSearchMode?: string;
@@ -96,9 +102,31 @@ export interface SettingsInput {
 
 export type ProviderSource = "builtin" | "catalog" | "custom";
 
+/**
+ * A model's reasoning-level declaration: absent inherits the catalog, `false`
+ * turns reasoning off, and a dict lists the picker ids with the string each
+ * sends. `off` may be `null`, which sends nothing.
+ */
+export type ReasoningEfforts = Record<string, string | null> | false;
+
 export interface ProviderModel {
   id: string;
   name: string;
+  reasoningEfforts?: ReasoningEfforts;
+}
+
+/** One resolved picker level. */
+export interface ReasoningEffortView {
+  id: string;
+  name: string;
+  /** Wire spelling; absent means the id. */
+  wire?: string;
+}
+
+/** The active model's resolved effort menu. */
+export interface ModelReasoning {
+  efforts: ReasoningEffortView[];
+  defaultEffort?: string;
 }
 
 /** A stored provider as the UI sees it: the API key is only a boolean. */
@@ -132,6 +160,10 @@ export interface ProvidersPayload {
   providers: ProviderView[];
   activeProvider?: string | null;
   activeModel?: string | null;
+  /** The effective effort id, or empty when the model applies its own default. */
+  thinking?: string;
+  /** The active model's resolved effort menu; empty when it offers none. */
+  reasoning?: ModelReasoning | null;
 }
 
 export interface AppearanceInput {

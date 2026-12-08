@@ -242,6 +242,7 @@ fn map_effort(effort: &str) -> &str {
         "low" => "low",
         "medium" => "medium",
         "high" | "xhigh" | "x-high" | "max" => "high",
+        "none" => "none",
         _ => "medium",
     }
 }

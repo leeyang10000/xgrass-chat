@@ -255,7 +255,9 @@ export default function App() {
       const first = active ? resolveProviderModels(active)[0] : undefined;
       if (active && !loaded.activeModel && first) {
         try {
-          setProviders(await transport.selectModel(active.id, first.id));
+          const selected = await transport.selectModel(active.id, first.id);
+          setProviders(selected);
+          if (selected.thinking !== undefined) setThinking(selected.thinking);
           return;
         } catch {
           // The inherited list still shows; the user can pick a model.
@@ -1108,6 +1110,7 @@ export default function App() {
       try {
         const next = await transport.selectModel(provider, model);
         setProviders(next);
+        if (next.thinking !== undefined) setThinking(next.thinking);
         return true;
       } catch {
         return false;
@@ -1119,11 +1122,13 @@ export default function App() {
   );
 
   const changeThinking = useCallback(
-    async (level: string) => {
+    async (level: string | null) => {
       if (thinkingBusy) return false;
       setThinkingBusy(true);
       try {
-        const saved = await transport.applySettings({ thinking: level });
+        const saved = await transport.applySettings(
+          level === null ? { thinkingClear: true } : { thinking: level },
+        );
         setThinking(saved.thinking);
         return true;
       } catch {
