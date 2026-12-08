@@ -1,12 +1,17 @@
 //! Process configuration, read once from the environment.
 //!
-//! Everything lives under `~/.xgrass-chat` (or `XGRASS_HOME`):
+//! Application data lives under `~/.xgrass-chat` (or `XGRASS_HOME`), while
+//! workdir-local files live under `<workdir>/.xgrass-chat`:
 //!
 //! ```text
 //! ~/.xgrass-chat/
 //!   xgrass.db
-//!   agents/main/workspace/   # tool cwd
-//!   agents/main/uploads/     # attachment copies
+//!   workspace/                    # default tool cwd
+//!
+//! <workdir>/.xgrass-chat/
+//!   skills/                       # SKILL.md files
+//!   mcp.json
+//!   uploads/                      # attachment copies
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -16,6 +21,9 @@ use xgrass_sandbox::SandboxMode;
 
 /// Folder name used when `XGRASS_HOME` is not set.
 pub const HOME_DIR_NAME: &str = ".xgrass-chat";
+/// Hidden folder inside the current workspace holding skills, MCP config and
+/// attachment copies.
+pub const XGRASS_DIR_NAME: &str = ".xgrass-chat";
 /// The single conversation always belongs to the `main` agent.
 pub const AGENT_NAME: &str = "main";
 
@@ -45,14 +53,15 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let home = xgrass_home()?;
-        let workdir = match env_path("XGRASS_WORKDIR") {
-            Some(path) => normalize_or_create_dir(&path)?,
-            None => home.join("agents").join(AGENT_NAME).join("workspace"),
-        };
 
         let data_dir = match env_path("XGRASS_DATA_DIR") {
             Some(dir) => dir,
             None => home,
+        };
+
+        let workdir = match env_path("XGRASS_WORKDIR") {
+            Some(path) => normalize_or_create_dir(&path)?,
+            None => default_workdir_for(&data_dir),
         };
 
         // No route is implied: only an explicit environment variable fills
@@ -120,18 +129,18 @@ impl Config {
 
     /// Attachment copies sent with a user message.
     pub fn uploads_dir(&self) -> PathBuf {
-        self.data_dir
-            .join("agents")
-            .join(AGENT_NAME)
-            .join("uploads")
+        self.xgrass_dir().join("uploads")
+    }
+
+    /// The hidden folder inside the current workspace. Skills, `mcp.json` and
+    /// uploads all live here.
+    pub fn xgrass_dir(&self) -> PathBuf {
+        self.workdir.join(XGRASS_DIR_NAME)
     }
 
     /// The default workspace used when settings do not override it.
     pub fn default_workdir(&self) -> PathBuf {
-        self.data_dir
-            .join("agents")
-            .join(AGENT_NAME)
-            .join("workspace")
+        default_workdir_for(&self.data_dir)
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
@@ -153,6 +162,21 @@ pub fn xgrass_home() -> Result<PathBuf, String> {
     dirs::home_dir()
         .map(|home| home.join(HOME_DIR_NAME))
         .ok_or_else(|| "cannot determine the home directory; set XGRASS_HOME".to_string())
+}
+
+/// `data_dir/workspace`, unless only the legacy `agents/main/workspace` tree
+/// exists. In that case keep using it so existing sessions keep their files.
+fn default_workdir_for(data_dir: &Path) -> PathBuf {
+    let workspace = data_dir.join("workspace");
+    let legacy = data_dir
+        .join("agents")
+        .join(AGENT_NAME)
+        .join("workspace");
+    if !workspace.exists() && legacy.exists() {
+        legacy
+    } else {
+        workspace
+    }
 }
 
 pub fn thinking_name(level: ThinkingLevel) -> &'static str {
@@ -200,5 +224,64 @@ pub(crate) fn parse_thinking(value: &str) -> ThinkingLevel {
         "xhigh" | "x-high" => ThinkingLevel::Xhigh,
         "max" => ThinkingLevel::Max,
         _ => ThinkingLevel::Medium,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("xgrass-config-{}", Uuid::new_v4()))
+    }
+
+    fn config_for(workdir: PathBuf, data_dir: PathBuf) -> Config {
+        Config {
+            provider: "test".into(),
+            api_key: None,
+            base_url: String::new(),
+            model: "test".into(),
+            thinking: ThinkingLevel::Off,
+            permission: xgrass_sandbox::SandboxMode::default(),
+            workdir,
+            data_dir,
+            port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: "balanced".into(),
+            web_search_api_key: None,
+        }
+    }
+
+    #[test]
+    fn a_clean_data_dir_uses_the_branded_workspace() {
+        let data_dir = temp_dir();
+        assert_eq!(
+            default_workdir_for(&data_dir),
+            data_dir.join("workspace")
+        );
+    }
+
+    #[test]
+    fn an_existing_legacy_workspace_is_kept() {
+        let data_dir = temp_dir();
+        let legacy = data_dir.join("agents/main/workspace");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(default_workdir_for(&data_dir), legacy);
+        // Once the new workspace exists it wins.
+        let workspace = data_dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        assert_eq!(default_workdir_for(&data_dir), workspace);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn workdir_local_files_live_under_the_hidden_folder() {
+        let dir = temp_dir();
+        let config = config_for(dir.clone(), dir.join("data"));
+        assert_eq!(config.xgrass_dir(), dir.join(".xgrass-chat"));
+        assert_eq!(config.uploads_dir(), dir.join(".xgrass-chat/uploads"));
+        assert!(config.default_workdir().ends_with("workspace"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

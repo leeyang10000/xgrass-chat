@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  BookOpen,
   Bot,
-  Folder,
   Info,
   Monitor,
   Moon,
   Palette as PaletteIcon,
+  Plug,
+  SlidersHorizontal,
   Sun,
   X,
 } from "lucide-react";
@@ -25,7 +27,9 @@ import type { ThemePreference, ThemeTransitionOrigin } from "../lib/theme";
 import { transport } from "../transport";
 import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
-import { AgentSection } from "./AgentSection";
+import { GeneralSection } from "./GeneralSection";
+import { SkillsSection } from "./SkillsSection";
+import { McpSection } from "./McpSection";
 
 const THEME_OPTIONS: Array<{
   id: ThemePreference;
@@ -37,7 +41,13 @@ const THEME_OPTIONS: Array<{
   { id: "system", key: "appearance.theme.system", icon: Monitor },
 ];
 
-type SettingsSection = "appearance" | "model" | "agent" | "about";
+type SettingsSection =
+  | "appearance"
+  | "model"
+  | "general"
+  | "skills"
+  | "mcp"
+  | "about";
 
 export function SettingsDialog({
   open,
@@ -142,11 +152,29 @@ export function SettingsDialog({
             <button
               type="button"
               className="dialog-nav-item"
-              aria-current={section === "agent" ? "page" : undefined}
-              onClick={() => setSection("agent")}
+              aria-current={section === "general" ? "page" : undefined}
+              onClick={() => setSection("general")}
             >
-              <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.agent")}</span>
+              <SlidersHorizontal size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.general")}</span>
+            </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
+              aria-current={section === "skills" ? "page" : undefined}
+              onClick={() => setSection("skills")}
+            >
+              <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.skills")}</span>
+            </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
+              aria-current={section === "mcp" ? "page" : undefined}
+              onClick={() => setSection("mcp")}
+            >
+              <Plug size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.mcp")}</span>
             </button>
             <button
               type="button"
@@ -164,22 +192,22 @@ export function SettingsDialog({
               <AppearancePane />
             ) : section === "about" ? (
               <AboutPane />
+            ) : section === "skills" ? (
+              <SkillsSection />
+            ) : section === "mcp" ? (
+              <McpSection />
             ) : loading ? (
               <div className="settings-loading">{t("settings.loading")}</div>
-            ) : view && (section === "agent" || providers) ? (
-              section === "agent" ? (
-                <AgentSection settings={view} onSaved={setView} />
-              ) : providers ? (
+            ) : view && providers ? (
+              section === "general" ? (
+                <GeneralSection settings={view} onSaved={setView} />
+              ) : (
                 <ModelsSection
                   payload={providers}
                   settings={view}
                   onProvidersChange={setProviders}
                   onSettingsSaved={setView}
                 />
-              ) : (
-                <div className="settings-error">
-                  {error || t("settings.error")}
-                </div>
               )
             ) : (
               <div className="settings-error">

@@ -3,8 +3,9 @@
 //! Every enabled server's tools are registered directly as `mcp__server__tool`
 //! agent tools at rebuild time, so the model calls them like any other tool.
 //! `mcp_resource` stays separate because resources are not tools. Configuration
-//! follows the rpi convention: `XGRASS_MCP_CONFIG` (or `RPI_MCP_CONFIG`), then
-//! `<workdir>/.rpi/mcp.json`, then the global `~/.rpi/agent/mcp.json`.
+//! is `XGRASS_MCP_CONFIG`, then `<workdir>/.xgrass-chat/mcp.json`, then the
+//! legacy `.rpi/mcp.json`, `.mcp.json`, `~/.rpi/agent/mcp.json` and
+//! `~/.xgrass/mcp.json` files.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -109,10 +110,10 @@ impl McpManager {
     }
 
     /// The file a settings edit writes to: the existing discovery-chain file,
-    /// otherwise `<workdir>/.rpi/mcp.json`.
+    /// otherwise `<workdir>/.xgrass-chat/mcp.json`.
     fn write_path(&self) -> PathBuf {
         self.config_path()
-            .unwrap_or_else(|| self.inner.workdir.join(".rpi").join("mcp.json"))
+            .unwrap_or_else(|| project_config_path(&self.inner.workdir))
     }
 
     /// Settings view. Secret-looking env/header values are never echoed; the
@@ -437,7 +438,7 @@ impl McpManager {
         if params.get("configPath").is_none() && params.get("url").is_none() {
             let path = self.config_path().ok_or_else(|| {
                 format!(
-                    "MCP config not found; create {}/.rpi/mcp.json or set XGRASS_MCP_CONFIG",
+                    "MCP config not found; create {}/.xgrass-chat/mcp.json or set XGRASS_MCP_CONFIG",
                     self.inner.workdir.display()
                 )
             })?;
@@ -619,21 +620,29 @@ fn normalized_config_path(path: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+fn project_config_path(workdir: &Path) -> PathBuf {
+    workdir.join(crate::config::XGRASS_DIR_NAME).join("mcp.json")
+}
+
 fn resolve_config_path(workdir: &Path) -> Option<PathBuf> {
-    for key in ["XGRASS_MCP_CONFIG", "RPI_MCP_CONFIG"] {
-        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            let path = PathBuf::from(value);
-            return Some(if path.is_absolute() {
-                path
-            } else {
-                workdir.join(path)
-            });
-        }
+    if let Some(value) = std::env::var_os("XGRASS_MCP_CONFIG").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            workdir.join(path)
+        });
     }
 
-    let project = workdir.join(".rpi/mcp.json");
+    let project = project_config_path(workdir);
     if project.is_file() {
         return Some(project);
+    }
+    // Legacy layouts remain read-only fallbacks. Writes go back to the file
+    // that was discovered, so an existing `.rpi/mcp.json` is never duplicated.
+    let legacy = workdir.join(".rpi/mcp.json");
+    if legacy.is_file() {
+        return Some(legacy);
     }
     let project_root = workdir.join(".mcp.json");
     if project_root.is_file() {
@@ -735,7 +744,7 @@ mod tests {
                 headers: vec![],
             })
             .unwrap();
-        let path = dir.join(".rpi/mcp.json");
+        let path = dir.join(".xgrass-chat/mcp.json");
         assert!(path.is_file());
         let meta = manager.meta();
         assert_eq!(meta["servers"][0]["name"], "docs");
@@ -775,6 +784,36 @@ mod tests {
         assert_eq!(manager.meta()["servers"][0]["enabled"], true);
         manager.delete_server("docs").unwrap();
         assert!(manager.meta()["servers"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_a_server_updates_an_existing_legacy_config_in_place() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.join(".rpi")).unwrap();
+        let legacy = dir.join(".rpi/mcp.json");
+        std::fs::write(
+            &legacy,
+            r#"{"mcpServers":{"docs":{"command":"node","args":["old.js"]}}}"#,
+        )
+        .unwrap();
+        let manager = McpManager::new(dir.clone());
+        manager
+            .save_server(McpServerInput {
+                name: "docs".into(),
+                transport: "stdio".into(),
+                enabled: Some(true),
+                command: "node".into(),
+                args: vec!["new.js".into()],
+                cwd: None,
+                env: vec![],
+                url: String::new(),
+                headers: vec![],
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(&legacy).unwrap();
+        assert!(text.contains("new.js"));
+        assert!(!dir.join(".xgrass-chat/mcp.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

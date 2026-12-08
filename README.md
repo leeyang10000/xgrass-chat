@@ -47,9 +47,9 @@ npm run tauri dev
 | `MODEL` | — | 环境提供商的模型名 |
 | `THINKING` | `off` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `XGRASS_PROVIDER` | — | 请求里的 provider 名 |
-| `XGRASS_WORKDIR` | `~/.xgrass-chat/agents/main/workspace` | read/write/edit/bash 的工作区 |
+| `XGRASS_WORKDIR` | `~/.xgrass-chat/workspace` | read/write/edit/bash 的工作区 |
 | `XGRASS_HOME` | `~/.xgrass-chat` | 数据根目录；未设置时用系统 home |
-| `XGRASS_DATA_DIR` | `$XGRASS_HOME` | `xgrass.db` 与 `agents/main/` 所在目录 |
+| `XGRASS_DATA_DIR` | `$XGRASS_HOME` | `xgrass.db` 与默认 `workspace/` 所在目录 |
 | `PORT` | `3000` | 浏览器壳监听端口（仅 Axum） |
 | `XGRASS_UI_DIR` | `ui/dist` | Axum 静态文件目录覆盖 |
 
@@ -58,15 +58,19 @@ npm run tauri dev
 ```text
 ~/.xgrass-chat/
   xgrass.db
-  agents/main/workspace/     # 工具 cwd
-  agents/main/uploads/       # 附件副本
+  workspace/                 # 默认工具 cwd
+
+<workdir>/.xgrass-chat/
+  skills/                    # SKILL.md
+  mcp.json
+  uploads/                   # 附件副本
 ```
 
 设置弹窗（顶栏齿轮）分「外观」「模型」两栏。外观保存亮/暗/跟随主题与六套配色；模型页是提供商列表：从目录添加的提供商（包括 DeepSeek）都可编辑、可删除，另有自定义 OpenAI Completions 兼容 API；保存提供商或切换模型会立即重建 provider / model / tools / system prompt。工作目录可在模型页底部设置，也可点输入框工具栏左侧的目录 chip 快速修改；模型与推理等级改在输入框发送按钮左侧的两级菜单里选择。API Key 按提供商保存在 `xgrass.db`，读接口只返回 `hasApiKey`。没有提供商时发送会提示先在设置中添加；旧版数据库里的内置 DeepSeek 行会在启动时降为可删除的目录条目，已有密钥、地址和模型保持不变。
 
 ## 输入与附件
 
-输入胶囊左下角的 `+` 可一次选择多个文件，选中后可逐个移除。发送时文件复制到 `agents/main/uploads/<id>-<name>`，用户气泡显示文件名；模型收到 `[attachments]` 列表中的工作区路径，图片还会以图片块直接发给模型。附件随用户消息存入 transcript，重启后仍显示在气泡上。
+输入胶囊左下角的 `+` 可一次选择多个文件，选中后可逐个移除。发送时文件复制到 `<workdir>/.xgrass-chat/uploads/<id>-<name>`，用户气泡显示文件名；模型收到 `[attachments]` 列表中的工作区路径，图片还会以图片块直接发给模型。附件随用户消息存入 transcript，重启后仍显示在气泡上。
 
 ## 前端结构
 
@@ -84,18 +88,19 @@ npm run tauri dev
 使用 rpi-harness 的标准 `SKILL.md` 格式（YAML frontmatter + Markdown 正文）。启动时按项目优先顺序加载：
 
 1. `XGRASS_SKILLS_DIR`（可用 `;` 分隔多个目录）
-2. `<workdir>/.rpi/skills`
-3. `<workdir>/.agents/skills`
-4. `<workdir>/.claude/skills`
-5. `~/.rpi/agent/skills`
-6. `~/.agents/skills`
-7. `~/.claude/skills`
+2. `<workdir>/.xgrass-chat/skills`
+3. `<workdir>/.rpi/skills`（旧路径，只读回退）
+4. `<workdir>/.agents/skills`（旧路径，只读回退）
+5. `<workdir>/.claude/skills`（旧路径，只读回退）
+6. `~/.rpi/agent/skills`
+7. `~/.agents/skills`
+8. `~/.claude/skills`
 
 同名 skill 项目目录优先。加载后的列表会以 `<available_skills>` 写入 system prompt，模型会按需用 `read` 读取完整的 `SKILL.md`。
 
 ```text
 workspace/
-  .rpi/skills/review/SKILL.md
+  .xgrass-chat/skills/review/SKILL.md
 ```
 
 添加或修改 skill 后重启应用生效。
@@ -111,13 +116,13 @@ MCP 使用 `rpi-mcp-core` 的持久 stdio / Streamable HTTP 连接。模型可�
 配置查找顺序：
 
 1. `XGRASS_MCP_CONFIG`
-2. `RPI_MCP_CONFIG`
-3. `<workdir>/.rpi/mcp.json`
+2. `<workdir>/.xgrass-chat/mcp.json`
+3. `<workdir>/.rpi/mcp.json`（旧路径，只读回退）
 4. `<workdir>/.mcp.json`
 5. `~/.rpi/agent/mcp.json`
 6. `~/.xgrass/mcp.json`
 
-示例 `.rpi/mcp.json`：
+示例 `.xgrass-chat/mcp.json`：
 
 ```json
 {
@@ -168,7 +173,7 @@ RRULE:FREQ=DAILY;COUNT=1
 - `settings`：提供商列表（含各自的 API Key）、当前提供商/模型、工作目录、Thinking、theme 与 palette。
 - `meta`：迁移标记。
 
-旧版本的 `transcript.json` / `schedules.json` / `settings.json` 会在表为空时导入一次，随后由 `meta` 标记保证不再重复导入。上传的文件保留在 `agents/main/uploads/`。
+旧版本的 `transcript.json` / `schedules.json` / `settings.json` 会在表为空时导入一次，随后由 `meta` 标记保证不再重复导入。上传的文件保留在 `<workdir>/.xgrass-chat/uploads/`。
 
 ## 常用命令
 

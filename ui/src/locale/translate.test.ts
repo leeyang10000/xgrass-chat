@@ -4,6 +4,12 @@ import { normalizeLocale, translate } from "./translate.ts";
 
 test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.nav.about"), "About");
+  assert.equal(translate("en", "settings.nav.general"), "General");
+  assert.equal(translate("en", "settings.nav.skills"), "Skills");
+  assert.equal(translate("en", "settings.nav.mcp"), "MCP");
+  assert.equal(translate("zh", "settings.nav.general"), "通用");
+  assert.equal(translate("zh", "settings.nav.skills"), "技能");
+  assert.equal(translate("zh", "settings.nav.mcp"), "MCP");
   assert.equal(translate("en", "composer.placeholder"), "How can I help?");
   assert.equal(translate("en", "user.queued"), "Queued");
   assert.equal(translate("en", "queue.title", { count: 2 }), "2 queued messages");

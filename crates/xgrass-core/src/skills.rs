@@ -16,7 +16,8 @@ use serde_json::Value;
 
 use crate::config::Config;
 
-/// Project-first directory order, matching the rpi CLI convention.
+/// Project-first directory order: the branded `.xgrass-chat/skills` comes
+/// first, then the legacy rpi/agents/claude layouts stay readable.
 pub fn dirs(config: &Config) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(value) = std::env::var_os("XGRASS_SKILLS_DIR") {
@@ -30,6 +31,9 @@ pub fn dirs(config: &Config) -> Vec<PathBuf> {
             }
         }
     }
+    dirs.push(config.xgrass_dir().join("skills"));
+    // Legacy layouts are read-only fallbacks; new skills are only written to
+    // `.xgrass-chat/skills`.
     dirs.push(config.workdir.join(".rpi/skills"));
     dirs.push(config.workdir.join(".agents/skills"));
     dirs.push(config.workdir.join(".claude/skills"));
@@ -142,11 +146,11 @@ fn home_dir() -> Option<PathBuf> {
 
 /// The project skill directory the settings page manages.
 pub fn workspace_dir(config: &Config) -> PathBuf {
-    config.workdir.join(".rpi/skills")
+    config.xgrass_dir().join("skills")
 }
 
 /// Validate a kebab-case skill name: lowercase letters and digits separated by
-/// single hyphens. It doubles as the directory name under `.rpi/skills`.
+/// single hyphens. It doubles as the directory name under `.xgrass-chat/skills`.
 pub fn validate_name(raw: &str) -> Result<String, String> {
     let name = raw.trim().to_ascii_lowercase();
     if name.is_empty() {
@@ -264,6 +268,7 @@ mod tests {
     #[tokio::test]
     async fn loads_skill_md_and_formats_the_listing() {
         let dir = temp_dir();
+        // The legacy `.rpi/skills` directory is still readable.
         let skill_dir = dir.join(".rpi/skills/review");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
@@ -290,7 +295,7 @@ mod tests {
     #[tokio::test]
     async fn recovers_a_utf8_bom_skill() {
         let dir = temp_dir();
-        let skill_dir = dir.join(".rpi/skills/windows-note");
+        let skill_dir = dir.join(".xgrass-chat/skills/windows-note");
         std::fs::create_dir_all(&skill_dir).unwrap();
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(
@@ -319,7 +324,7 @@ mod tests {
         let dir = temp_dir();
         let config = config_for(&dir);
         let path = create(&config, " Release-Notes ").unwrap();
-        assert!(path.ends_with(".rpi/skills/release-notes/SKILL.md"));
+        assert!(path.ends_with(".xgrass-chat/skills/release-notes/SKILL.md"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("name: release-notes"));
         assert!(text.contains("description:"));

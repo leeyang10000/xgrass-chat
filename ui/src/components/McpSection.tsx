@@ -7,8 +7,6 @@ import type {
   McpServerInfo,
   McpServerInput,
   Meta,
-  SettingsView,
-  SkillInfo,
 } from "../types";
 
 type McpDraft = {
@@ -81,40 +79,14 @@ function blankDraft(): McpDraft {
   };
 }
 
-/** Agent settings pane: workspace, busy sends, skills and MCP servers. */
-export function AgentSection({
-  settings,
-  onSaved,
-}: {
-  settings: SettingsView;
-  onSaved: (settings: SettingsView) => void;
-}) {
+/** MCP settings pane: list, add, edit, toggle and delete servers. */
+export function McpSection() {
   const { t } = useLocale();
-  const [workdir, setWorkdir] = useState(settings.workdir);
-  const [busySend, setBusySend] = useState<"queue" | "now">(
-    settings.busySend === "now" ? "now" : "queue",
-  );
-  const [saving, setSaving] = useState(false);
-  const [busySaving, setBusySaving] = useState(false);
-  const [workdirError, setWorkdirError] = useState("");
-  const [busyError, setBusyError] = useState("");
-
   const [meta, setMeta] = useState<Meta | null>(null);
   const [metaError, setMetaError] = useState("");
-  const [skillName, setSkillName] = useState("");
-  const [skillBusy, setSkillBusy] = useState(false);
-  const [skillError, setSkillError] = useState("");
   const [draft, setDraft] = useState<McpDraft | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpError, setMcpError] = useState("");
-
-  useEffect(() => {
-    setWorkdir(settings.workdir);
-  }, [settings.workdir]);
-
-  useEffect(() => {
-    setBusySend(settings.busySend === "now" ? "now" : "queue");
-  }, [settings.busySend]);
 
   const refresh = useCallback(async () => {
     try {
@@ -128,79 +100,10 @@ export function AgentSection({
 
   useEffect(() => {
     void refresh();
-  }, [refresh, settings.workdir]);
+  }, [refresh]);
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
-
-  const saveBusySend = async (next: "queue" | "now") => {
-    if (busySaving || next === busySend) return;
-    const previous = busySend;
-    setBusySend(next);
-    setBusySaving(true);
-    setBusyError("");
-    try {
-      const saved = await transport.saveAppearance({ busySend: next });
-      // Only take the busy field back so an unsaved workdir draft is not reset.
-      onSaved({ ...settings, busySend: saved.busySend ?? next });
-    } catch (saveError) {
-      setBusySend(previous);
-      setBusyError(errorText(saveError));
-    } finally {
-      setBusySaving(false);
-    }
-  };
-
-  const save = async () => {
-    if (saving) return;
-    setSaving(true);
-    setWorkdirError("");
-    try {
-      const saved = await transport.applySettings({ workdir: workdir.trim() });
-      onSaved(saved);
-      setWorkdir(saved.workdir);
-    } catch (saveError) {
-      setWorkdirError(errorText(saveError));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const createSkill = async () => {
-    if (skillBusy || !skillName.trim()) return;
-    setSkillBusy(true);
-    setSkillError("");
-    try {
-      const next = await transport.createSkill(skillName.trim());
-      setMeta(next);
-      setSkillName("");
-    } catch (createError) {
-      setSkillError(errorText(createError));
-    } finally {
-      setSkillBusy(false);
-    }
-  };
-
-  const toggleSkill = async (skill: SkillInfo) => {
-    setSkillBusy(true);
-    setSkillError("");
-    try {
-      setMeta(await transport.toggleSkill(skill.name, !skill.disableModelInvocation));
-    } catch (toggleError) {
-      setSkillError(errorText(toggleError));
-    } finally {
-      setSkillBusy(false);
-    }
-  };
-
-  const openSkillsDir = async () => {
-    setSkillError("");
-    try {
-      await transport.openSkillsDir();
-    } catch (openError) {
-      setSkillError(errorText(openError));
-    }
-  };
 
   const toggleMcp = async (server: McpServerInfo) => {
     setMcpBusy(true);
@@ -272,7 +175,6 @@ export function AgentSection({
     }
   };
 
-  const skills = meta?.skills ?? [];
   const servers = meta?.mcp?.servers ?? [];
   const tools = meta?.mcp?.tools ?? [];
   const mcpConfigPath = meta?.mcp?.configPath;
@@ -280,132 +182,9 @@ export function AgentSection({
   return (
     <div className="settings-form">
       <section className="settings-section">
-        <h3 className="settings-section-title">{t("agent.workspace")}</h3>
-        <label className="settings-field">
-          <span>{t("agent.workdir")}</span>
-          <input
-            value={workdir}
-            placeholder={t("agent.workdirPlaceholder")}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setWorkdir(event.target.value)}
-          />
-        </label>
-        <p className="settings-hint">{t("agent.workdirHint")}</p>
-        {workdirError ? (
-          <div className="settings-error">{workdirError}</div>
-        ) : null}
-        <div className="settings-actions">
-          <button
-            type="button"
-            className="settings-save"
-            disabled={saving}
-            onClick={() => void save()}
-          >
-            {saving ? t("agent.saving") : t("agent.save")}
-          </button>
-        </div>
-      </section>
-
-      <section className="settings-section">
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <h3 className="settings-row-title">{t("agent.busySend")}</h3>
-            <p className="settings-hint">{t("agent.busySendHint")}</p>
-          </div>
-          <select
-            className="settings-select"
-            aria-label={t("agent.busySend")}
-            value={busySend}
-            disabled={busySaving}
-            onChange={(event) =>
-              void saveBusySend(event.target.value === "now" ? "now" : "queue")
-            }
-          >
-            <option value="queue">{t("agent.busySend.queue")}</option>
-            <option value="now">{t("agent.busySend.now")}</option>
-          </select>
-        </div>
-        {busyError ? <div className="settings-error">{busyError}</div> : null}
-      </section>
-
-      <section className="settings-section">
-        <h3 className="settings-section-title">{t("agent.skills")}</h3>
-        <p className="settings-hint">{t("agent.skillsHint")}</p>
-        {metaError ? <div className="settings-error">{metaError}</div> : null}
-        {skills.length === 0 ? (
-          <p className="settings-hint">{t("agent.skillsEmpty")}</p>
-        ) : (
-          <div className="settings-list">
-            {skills.map((skill) => {
-              const hidden = Boolean(skill.disableModelInvocation);
-              return (
-                <div className="settings-list-item" key={skill.name}>
-                  <div className="settings-list-main">
-                    <span className="settings-item-name">{skill.name}</span>
-                    <span className="settings-item-desc">{skill.description}</span>
-                    {skill.path ? (
-                      <span className="settings-item-path" title={skill.path}>
-                        {t("agent.skillPath")}: {skill.path}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="settings-list-actions">
-                    <span
-                      className={`settings-tag${hidden ? " settings-tag-muted" : ""}`}
-                    >
-                      {hidden ? t("agent.skillHidden") : t("agent.skillVisible")}
-                    </span>
-                    <button
-                      type="button"
-                      className="settings-mini"
-                      disabled={skillBusy}
-                      onClick={() => void toggleSkill(skill)}
-                    >
-                      {hidden ? t("agent.skillShow") : t("agent.skillHide")}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-        {skillError ? <div className="settings-error">{skillError}</div> : null}
-        <div className="settings-inline">
-          <input
-            value={skillName}
-            placeholder={t("agent.skillNewPlaceholder")}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setSkillName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void createSkill();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="settings-save"
-            disabled={skillBusy || !skillName.trim()}
-            onClick={() => void createSkill()}
-          >
-            {skillBusy ? t("agent.skillCreating") : t("agent.skillCreate")}
-          </button>
-          <button
-            type="button"
-            className="settings-cancel"
-            onClick={() => void openSkillsDir()}
-          >
-            {t("agent.skillOpenDir")}
-          </button>
-        </div>
-      </section>
-
-      <section className="settings-section">
         <h3 className="settings-section-title">{t("agent.mcp")}</h3>
         <p className="settings-hint">{t("agent.mcpHint")}</p>
+        {metaError ? <div className="settings-error">{metaError}</div> : null}
         {meta?.mcp?.error ? (
           <div className="settings-error">{meta.mcp.error}</div>
         ) : null}

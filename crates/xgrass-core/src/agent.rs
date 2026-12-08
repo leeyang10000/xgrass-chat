@@ -761,7 +761,7 @@ impl ChatService {
     }
 
     /// Send a user turn with optional files. Each file is copied into
-    /// `agents/main/uploads/`; the model receives the workspace path (and image
+    /// `.xgrass-chat/uploads/`; the model receives the workspace path (and image
     /// bytes as content blocks).
     pub fn send_user_message(
         &self,
