@@ -5,6 +5,7 @@ import {
   CircleHelp,
   Clock,
   Copy,
+  Database,
   FileText,
   History,
   List,
@@ -30,7 +31,8 @@ export type IconName =
   | "copy"
   | "alert"
   | "settings"
-  | "help";
+  | "help"
+  | "database";
 
 const ICONS: Record<IconName, LucideIcon> = {
   chevron: ChevronDown,
@@ -47,6 +49,7 @@ const ICONS: Record<IconName, LucideIcon> = {
   alert: TriangleAlert,
   settings: Settings,
   help: CircleHelp,
+  database: Database,
 };
 
 export function Icon({

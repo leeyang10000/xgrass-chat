@@ -697,6 +697,13 @@ impl ChatService {
 
         let db = self.inner.db.clone();
         let service = self.clone();
+        let (provider, model) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.provider.clone(),
+                runtime.config.model.clone(),
+            )
+        };
         tokio::spawn(async move {
             let run = agent.prompt_message(message).await;
             let messages = agent.state().messages;
@@ -713,7 +720,12 @@ impl ChatService {
                 service.emit(ChatEvent::Done {
                     duration_ms: None,
                     input_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    total_tokens: None,
                     output_tokens: None,
+                    provider: Some(provider),
+                    model: Some(model),
                     first_token_ms: None,
                     decode_ms: None,
                 });
@@ -730,6 +742,13 @@ impl ChatService {
     fn start_event_pump(&self) {
         let mut rx = self.agent().subscribe();
         let events = self.inner.events.clone();
+        let (provider, model) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.provider.clone(),
+                runtime.config.model.clone(),
+            )
+        };
         let token = CancellationToken::new();
         let previous = self
             .inner
@@ -757,6 +776,8 @@ impl ChatService {
                                 &mut turn,
                                 &mut run_started,
                                 &mut timing,
+                                &provider,
+                                &model,
                             );
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1462,15 +1483,55 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
     prompt
 }
 
+/// One LLM call's disjoint token buckets, copied from `rpi-ai`'s `Usage`.
+/// `input` is already the uncached remainder; never subtract the cache
+/// buckets from it again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CallUsage {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    total: u64,
+}
+
+impl CallUsage {
+    fn from_usage(usage: &rpi_ai::types::Usage) -> Self {
+        let input = usage.input.max(0) as u64;
+        let cache_read = usage.cache_read.max(0) as u64;
+        let cache_write = usage.cache_write.max(0) as u64;
+        let output = usage.output.max(0) as u64;
+        // rpi-ai already sums the buckets; only recompute when a provider
+        // omitted the total.
+        let total = if usage.total_tokens > 0 {
+            usage.total_tokens as u64
+        } else {
+            input + cache_read + cache_write + output
+        };
+        Self {
+            input,
+            cache_read,
+            cache_write,
+            output,
+            total,
+        }
+    }
+}
+
 /// Wall-clock marks for one assistant turn. The pump resets it on each
-/// `TurnStart`, records the first non-empty thinking/text delta, and turns the
-/// marks into TTFT/decode when the call's `Done` arrives. Token totals span
-/// the whole agent run so `ChatEvent::Done` can still carry usage if a
-/// per-call `Context` note is dropped.
+/// `TurnStart`, records the first non-empty thinking/text/tool-call delta and
+/// keeps moving `last_token` on every delta. `done` turns those marks into
+/// TTFT/decode without waiting for the usage trailer. Token totals span the
+/// whole agent run so `ChatEvent::Done` can still carry usage if a per-call
+/// `Context` note is dropped.
 struct StreamTiming {
     turn_started: Instant,
     first_token: Option<Instant>,
+    last_token: Option<Instant>,
     input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    total_tokens: u64,
     output_tokens: u64,
     first_token_ms: Option<u64>,
     decode_ms: u64,
@@ -1481,7 +1542,11 @@ impl StreamTiming {
         Self {
             turn_started: now,
             first_token: None,
+            last_token: None,
             input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 0,
             output_tokens: 0,
             first_token_ms: None,
             decode_ms: 0,
@@ -1495,17 +1560,20 @@ impl StreamTiming {
     fn turn_start(&mut self, now: Instant) {
         self.turn_started = now;
         self.first_token = None;
+        self.last_token = None;
     }
 
     fn fold_usage(
         &mut self,
-        input_tokens: u64,
-        output_tokens: u64,
+        usage: CallUsage,
         first_token_ms: Option<u64>,
         decode_ms: Option<u64>,
     ) {
-        self.input_tokens += input_tokens;
-        self.output_tokens += output_tokens;
+        self.input_tokens += usage.input;
+        self.cache_read_tokens += usage.cache_read;
+        self.cache_write_tokens += usage.cache_write;
+        self.total_tokens += usage.total;
+        self.output_tokens += usage.output;
         if self.first_token_ms.is_none() {
             self.first_token_ms = first_token_ms;
         }
@@ -1514,24 +1582,49 @@ impl StreamTiming {
         }
     }
 
+    /// Any non-empty delta counts, including whitespace and tool-call JSON.
+    /// ai-mate uses the same rule, so a model that starts with a newline
+    /// still records its first token.
     fn delta(&mut self, now: Instant, delta: &str) {
-        if self.first_token.is_none() && !delta.trim().is_empty() {
+        if delta.is_empty() {
+            return;
+        }
+        if self.first_token.is_none() {
             self.first_token = Some(now);
         }
+        self.last_token = Some(now);
     }
 
     /// `(first_token_ms, decode_ms)` for the LLM call that just finished, then
-    /// clear the mark so a repeated `Done` cannot count the same call twice.
-    fn done(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
+    /// clear the marks so a repeated `Done` cannot count the same call twice.
+    /// Decode stops at the last delta, not at `Done`: the usage trailer can
+    /// arrive noticeably later and would inflate the rate.
+    fn done(&mut self) -> (Option<u64>, Option<u64>) {
         let first = self.first_token.take();
+        let last = self.last_token.take();
         let first_token_ms =
             first.map(|at| at.saturating_duration_since(self.turn_started).as_millis() as u64);
-        let decode_ms = first.map(|at| now.saturating_duration_since(at).as_millis() as u64);
+        let decode_ms = match (first, last) {
+            (Some(first), Some(last)) => {
+                Some(last.saturating_duration_since(first).as_millis() as u64)
+            }
+            _ => None,
+        };
         (first_token_ms, decode_ms)
     }
 
     fn turn_elapsed_ms(&self) -> u64 {
         self.turn_started.elapsed().as_millis() as u64
+    }
+
+    fn run_tokens(&self) -> CallUsage {
+        CallUsage {
+            input: self.input_tokens,
+            cache_read: self.cache_read_tokens,
+            cache_write: self.cache_write_tokens,
+            output: self.output_tokens,
+            total: self.total_tokens,
+        }
     }
 }
 
@@ -1541,6 +1634,8 @@ fn handle_agent_event(
     turn: &mut u64,
     run_started: &mut Instant,
     timing: &mut StreamTiming,
+    provider: &str,
+    model: &str,
 ) {
     match event {
         AgentEvent::AgentStart => {
@@ -1570,14 +1665,21 @@ fn handle_agent_event(
                 timing.delta(Instant::now(), &delta);
                 let _ = events.send(ChatEvent::TextDelta { delta });
             }
+            rpi_ai::AssistantMessageEvent::ToolCallDelta { delta, .. } => {
+                timing.delta(Instant::now(), &delta);
+            }
             rpi_ai::AssistantMessageEvent::Done { message, .. } => {
-                let (first_token_ms, decode_ms) = timing.done(Instant::now());
-                let input_tokens = message.usage.input.max(0) as u64;
-                let output_tokens = message.usage.output.max(0) as u64;
-                timing.fold_usage(input_tokens, output_tokens, first_token_ms, decode_ms);
+                let (first_token_ms, decode_ms) = timing.done();
+                let usage = CallUsage::from_usage(&message.usage);
+                timing.fold_usage(usage, first_token_ms, decode_ms);
                 let _ = events.send(ChatEvent::Context {
-                    input_tokens: Some(input_tokens),
-                    output_tokens: Some(output_tokens),
+                    input_tokens: Some(usage.input),
+                    cache_read_tokens: Some(usage.cache_read),
+                    cache_write_tokens: Some(usage.cache_write),
+                    total_tokens: Some(usage.total),
+                    output_tokens: Some(usage.output),
+                    provider: Some(provider.to_string()),
+                    model: Some(model.to_string()),
                     first_token_ms,
                     decode_ms,
                 });
@@ -1652,11 +1754,21 @@ fn handle_agent_event(
             });
         }
         AgentEvent::AgentEnd { .. } => {
-            let has_tokens = timing.input_tokens > 0 || timing.output_tokens > 0;
+            let usage = timing.run_tokens();
+            let has_tokens = usage.input > 0
+                || usage.cache_read > 0
+                || usage.cache_write > 0
+                || usage.total > 0
+                || usage.output > 0;
             let _ = events.send(ChatEvent::Done {
                 duration_ms: Some(run_started.elapsed().as_millis() as u64),
-                input_tokens: has_tokens.then_some(timing.input_tokens),
-                output_tokens: has_tokens.then_some(timing.output_tokens),
+                input_tokens: has_tokens.then_some(usage.input),
+                cache_read_tokens: has_tokens.then_some(usage.cache_read),
+                cache_write_tokens: has_tokens.then_some(usage.cache_write),
+                total_tokens: has_tokens.then_some(usage.total),
+                output_tokens: has_tokens.then_some(usage.output),
+                provider: Some(provider.to_string()),
+                model: Some(model.to_string()),
                 first_token_ms: timing.first_token_ms,
                 decode_ms: (timing.decode_ms > 0).then_some(timing.decode_ms),
             });
@@ -1771,7 +1883,10 @@ mod tests {
         assert!(matches!(converted[0], Message::User(_)));
         match rx.try_recv() {
             Ok(ChatEvent::ContextInject {
-                producer, label, form, ..
+                producer,
+                label,
+                form,
+                ..
             }) => {
                 assert_eq!(producer, "time-context");
                 assert_eq!(label, "time-context");
@@ -1787,22 +1902,32 @@ mod tests {
     }
 
     #[test]
-    fn timing_measures_first_token_and_decode() {
+    fn timing_measures_first_token_and_last_delta_decode() {
         let start = Instant::now();
         let mut timing = StreamTiming::new(start);
         timing.turn_start(start);
-        // Whitespace-only chunks are not the first token.
+        // Whitespace counts too: ai-mate only checks for a non-empty delta.
         timing.delta(start + Duration::from_millis(100), "  \n");
         timing.delta(start + Duration::from_millis(198), "你");
         timing.delta(start + Duration::from_millis(250), "好");
-        // 2168 - 198 = 1970ms of decoding.
-        let done = start + Duration::from_millis(2168);
-        assert_eq!(timing.done(done), (Some(198), Some(1970)));
-        timing.fold_usage(16_274, 302, Some(198), Some(1970));
+        // Decode stops at the last delta, not at some later Done/usage trailer.
+        assert_eq!(timing.done(), (Some(100), Some(150)));
+        timing.fold_usage(
+            CallUsage {
+                input: 16_274,
+                cache_read: 0,
+                cache_write: 0,
+                output: 302,
+                total: 16_576,
+            },
+            Some(100),
+            Some(150),
+        );
         assert_eq!(timing.input_tokens, 16_274);
         assert_eq!(timing.output_tokens, 302);
-        assert_eq!(timing.first_token_ms, Some(198));
-        assert_eq!(timing.decode_ms, 1970);
+        assert_eq!(timing.total_tokens, 16_576);
+        assert_eq!(timing.first_token_ms, Some(100));
+        assert_eq!(timing.decode_ms, 150);
     }
 
     #[test]
@@ -1811,29 +1936,107 @@ mod tests {
         let mut timing = StreamTiming::new(start);
         timing.turn_start(start);
         timing.delta(start + Duration::from_millis(200), "a");
-        assert_eq!(
-            timing.done(start + Duration::from_millis(800)),
-            (Some(200), Some(600))
-        );
+        timing.delta(start + Duration::from_millis(800), "b");
+        assert_eq!(timing.done(), (Some(200), Some(600)));
         // A repeated Done must not count the same call twice.
-        assert_eq!(
-            timing.done(start + Duration::from_millis(900)),
-            (None, None)
-        );
+        assert_eq!(timing.done(), (None, None));
 
-        timing.fold_usage(10, 2, Some(200), Some(600));
+        timing.fold_usage(
+            CallUsage {
+                input: 10,
+                cache_read: 0,
+                cache_write: 0,
+                output: 2,
+                total: 12,
+            },
+            Some(200),
+            Some(600),
+        );
         // The next LLM call in the same round has its own TurnStart.
         timing.turn_start(start + Duration::from_millis(2000));
         timing.delta(start + Duration::from_millis(2250), "b");
-        assert_eq!(
-            timing.done(start + Duration::from_millis(2750)),
-            (Some(250), Some(500))
+        timing.delta(start + Duration::from_millis(2750), "c");
+        assert_eq!(timing.done(), (Some(250), Some(500)));
+        timing.fold_usage(
+            CallUsage {
+                input: 20,
+                cache_read: 0,
+                cache_write: 0,
+                output: 3,
+                total: 23,
+            },
+            Some(250),
+            Some(500),
         );
-        timing.fold_usage(20, 3, Some(250), Some(500));
         assert_eq!(timing.input_tokens, 30);
         assert_eq!(timing.output_tokens, 5);
+        assert_eq!(timing.total_tokens, 35);
         assert_eq!(timing.first_token_ms, Some(200));
         assert_eq!(timing.decode_ms, 1100);
+    }
+
+    #[test]
+    fn usage_buckets_fold_without_double_subtracting() {
+        let start = Instant::now();
+        let mut timing = StreamTiming::new(start);
+        // rpi-ai already split prompt=100 into uncached=50, read=40, write=10.
+        let first = rpi_ai::types::Usage {
+            input: 50,
+            output: 20,
+            cache_read: 40,
+            cache_write: 10,
+            cache_write_1h: None,
+            reasoning: None,
+            total_tokens: 120,
+            cost: Default::default(),
+        };
+        let first = CallUsage::from_usage(&first);
+        assert_eq!(
+            first,
+            CallUsage {
+                input: 50,
+                cache_read: 40,
+                cache_write: 10,
+                output: 20,
+                total: 120,
+            }
+        );
+        timing.fold_usage(first, Some(90), Some(400));
+
+        let second = rpi_ai::types::Usage {
+            input: 5,
+            output: 8,
+            cache_read: 6,
+            cache_write: 7,
+            cache_write_1h: None,
+            reasoning: None,
+            total_tokens: 0,
+            cost: Default::default(),
+        };
+        // A provider that omits the total still bills every bucket.
+        let second = CallUsage::from_usage(&second);
+        assert_eq!(second.total, 26);
+        timing.turn_start(start + Duration::from_secs(2));
+        timing.fold_usage(second, Some(70), Some(200));
+
+        let usage = timing.run_tokens();
+        assert_eq!(usage.input, 55);
+        assert_eq!(usage.cache_read, 46);
+        assert_eq!(usage.cache_write, 17);
+        assert_eq!(usage.output, 28);
+        assert_eq!(usage.total, 146);
+        assert_eq!(timing.first_token_ms, Some(90));
+        assert_eq!(timing.decode_ms, 600);
+    }
+
+    #[test]
+    fn a_tool_call_starts_the_timing_window() {
+        let start = Instant::now();
+        let mut timing = StreamTiming::new(start);
+        timing.turn_start(start);
+        timing.delta(start + Duration::from_millis(120), "{\"path\":");
+        timing.delta(start + Duration::from_millis(320), "\"a\"}");
+        assert_eq!(timing.done(), (Some(120), Some(200)));
     }
 
     #[test]
@@ -1841,10 +2044,7 @@ mod tests {
         let start = Instant::now();
         let mut timing = StreamTiming::new(start);
         timing.turn_start(start);
-        assert_eq!(
-            timing.done(start + Duration::from_millis(700)),
-            (None, None)
-        );
+        assert_eq!(timing.done(), (None, None));
     }
 
     #[test]

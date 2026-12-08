@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { addContextUsage, hasMetrics, metricParts } from "./metrics.ts";
+import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
   applyContextUsage,
   applyDoneUsage,
@@ -33,11 +33,14 @@ test("usage that lands after done still reaches the settled turn", () => {
   assert.deepEqual(assistant.metrics, {
     inputTokens: 16274,
     outputTokens: 302,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 16576,
     firstTokenMs: 198,
     decodeMs: 1970,
   });
   assert.equal(hasMetrics(assistant.metrics), true);
-  assert.ok(metricParts(assistant.metrics!).includes("首 token 198 ms"));
+  assert.equal(assistant.metrics?.firstTokenMs, 198);
 });
 
 test("a late note never opens a new turn", () => {
@@ -63,7 +66,6 @@ test("a late context still fills a settled turn that has no metrics", () => {
     applyContextUsage(assistant, usage),
   );
   assert.equal(hasMetrics(assistantAt(next, 0).metrics), true);
-  assert.ok(metricParts(assistantAt(next, 0).metrics!).length > 0);
 });
 
 test("a settled row with metrics ignores a duplicate context note", () => {
@@ -95,6 +97,9 @@ test("a live turn still accumulates a second context note", () => {
   assert.deepEqual(next.metrics, {
     inputTokens: 300,
     outputTokens: 50,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 350,
     firstTokenMs: 150,
     decodeMs: 1000,
   });

@@ -30,10 +30,17 @@ struct AttachmentRef {
 
 /// Token totals for one assistant message. Timing is live-only, so a reloaded
 /// transcript shows the usage numbers without first-token/decode figures.
+/// `input_tokens` is the uncached bucket; the cache buckets and billed total
+/// are copied verbatim from `assistant.usage` (never re-subtracted).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageView {
     input_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_tokens: Option<u64>,
+    total_tokens: u64,
     output_tokens: u64,
 }
 
@@ -108,9 +115,24 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
                 }
                 .to_string();
                 let input_tokens = assistant.usage.input.max(0) as u64;
+                let cache_read_tokens = assistant.usage.cache_read.max(0) as u64;
+                let cache_write_tokens = assistant.usage.cache_write.max(0) as u64;
                 let output_tokens = assistant.usage.output.max(0) as u64;
-                let usage = (input_tokens > 0 || output_tokens > 0).then_some(UsageView {
+                let total_tokens = if assistant.usage.total_tokens > 0 {
+                    assistant.usage.total_tokens as u64
+                } else {
+                    input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
+                };
+                let has_usage = input_tokens > 0
+                    || cache_read_tokens > 0
+                    || cache_write_tokens > 0
+                    || output_tokens > 0
+                    || total_tokens > 0;
+                let usage = has_usage.then_some(UsageView {
                     input_tokens,
+                    cache_read_tokens: (cache_read_tokens > 0).then_some(cache_read_tokens),
+                    cache_write_tokens: (cache_write_tokens > 0).then_some(cache_write_tokens),
+                    total_tokens,
                     output_tokens,
                 });
                 items.push(TranscriptItem::Assistant {
@@ -240,14 +262,35 @@ mod tests {
     }
 
     #[test]
-    fn assistant_usage_uses_camel_case_and_skips_zero() {
+    fn assistant_usage_uses_camel_case_and_keeps_cache_buckets() {
         let json = serde_json::to_value(&UsageView {
-            input_tokens: 16274,
+            input_tokens: 16_274,
+            cache_read_tokens: Some(1_200),
+            cache_write_tokens: Some(30),
+            total_tokens: 17_806,
             output_tokens: 302,
         })
         .unwrap();
         assert_eq!(json["inputTokens"], 16274);
+        assert_eq!(json["cacheReadTokens"], 1200);
+        assert_eq!(json["cacheWriteTokens"], 30);
+        assert_eq!(json["totalTokens"], 17806);
         assert_eq!(json["outputTokens"], 302);
         assert!(json.get("input_tokens").is_none());
+    }
+
+    #[test]
+    fn zero_cache_buckets_are_omitted() {
+        let json = serde_json::to_value(&UsageView {
+            input_tokens: 10,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: 12,
+            output_tokens: 2,
+        })
+        .unwrap();
+        assert!(json.get("cacheReadTokens").is_none());
+        assert!(json.get("cacheWriteTokens").is_none());
+        assert_eq!(json["totalTokens"], 12);
     }
 }

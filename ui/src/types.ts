@@ -121,14 +121,26 @@ export interface HistoryTool {
 
 /** Token usage persisted with an assistant message. */
 export interface HistoryUsage {
+  /** Uncached prompt tokens (already excludes both cache buckets). */
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number;
 }
 
 /** Per-turn usage and speed shown under a settled assistant reply. */
 export interface AssistantMetrics {
+  /** Uncached prompt tokens (already excludes both cache buckets). */
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** Billed total: uncached input + cache read + cache write + output. */
+  totalTokens?: number;
+  /** Route that produced this turn, when it is known. */
+  provider?: string;
+  model?: string;
   firstTokenMs?: number;
   decodeMs?: number;
 }
@@ -181,7 +193,12 @@ export type ChatEvent =
   | {
       type: "context";
       input_tokens?: number;
+      cache_read_tokens?: number;
+      cache_write_tokens?: number;
+      total_tokens?: number;
       output_tokens?: number;
+      provider?: string;
+      model?: string;
       first_token_ms?: number;
       decode_ms?: number;
     }
@@ -213,7 +230,12 @@ export type ChatEvent =
       type: "done";
       duration_ms?: number;
       input_tokens?: number;
+      cache_read_tokens?: number;
+      cache_write_tokens?: number;
+      total_tokens?: number;
       output_tokens?: number;
+      provider?: string;
+      model?: string;
       first_token_ms?: number;
       decode_ms?: number;
     }

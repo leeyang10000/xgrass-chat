@@ -18,6 +18,9 @@ function mergeUsage(
   return {
     inputTokens: (first?.inputTokens ?? 0) + (second?.inputTokens ?? 0),
     outputTokens: (first?.outputTokens ?? 0) + (second?.outputTokens ?? 0),
+    cacheReadTokens: (first?.cacheReadTokens ?? 0) + (second?.cacheReadTokens ?? 0),
+    cacheWriteTokens: (first?.cacheWriteTokens ?? 0) + (second?.cacheWriteTokens ?? 0),
+    totalTokens: (first?.totalTokens ?? 0) + (second?.totalTokens ?? 0),
   };
 }
 
@@ -133,13 +136,22 @@ export function historyToEntries(payload: HistoryPayload): {
     }
 
     const usage = item.usage;
-    const metrics =
-      usage && (usage.inputTokens > 0 || usage.outputTokens > 0)
-        ? {
-            inputTokens: usage.inputTokens,
-            outputTokens: usage.outputTokens,
-          }
-        : undefined;
+    const hasUsage =
+      usage &&
+      (usage.inputTokens > 0 ||
+        usage.outputTokens > 0 ||
+        (usage.cacheReadTokens ?? 0) > 0 ||
+        (usage.cacheWriteTokens ?? 0) > 0 ||
+        (usage.totalTokens ?? 0) > 0);
+    const metrics = hasUsage
+      ? {
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          cacheReadTokens: usage.cacheReadTokens,
+          cacheWriteTokens: usage.cacheWriteTokens,
+          totalTokens: usage.totalTokens,
+        }
+      : undefined;
 
     const assistant: AssistantEntry = {
       kind: "assistant",

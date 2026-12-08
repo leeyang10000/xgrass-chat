@@ -15,7 +15,8 @@ import {
 import { firstLine, latestCompletedParagraphFirstLine } from "../reasoning";
 import { Icon, type IconName } from "../icons";
 import { copyText } from "../clipboard";
-import { hasMetrics, metricParts } from "../metrics";
+import { metricsTotalTokens } from "../metrics";
+import { TurnUsagePanel } from "./TurnUsagePanel";
 import {
   groupActivity,
   groupTitle,
@@ -415,46 +416,23 @@ export function MessageActions({
   metrics?: AssistantMetrics;
   latest?: boolean;
 }) {
-  const [metricsOpen, setMetricsOpen] = useState(false);
-  const parts = metrics ? metricParts(metrics) : [];
-  const showMetrics = hasMetrics(metrics);
+  const showUsage = Boolean(metrics && metricsTotalTokens(metrics) > 0);
   return (
-    <>
-      <div
-        className={`message-actions ${metricsOpen ? "pinned" : ""} ${latest ? "is-latest" : ""}`}
-      >
-        {text.trim() ? (
-          <button
-            type="button"
-            className="action-button action-icon"
-            aria-label="复制"
-            title="复制"
-            onClick={() => void copyText(text)}
-          >
-            <Icon name="copy" size={16} />
-          </button>
-        ) : null}
-        {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
-        {showMetrics ? (
-          <button
-            type="button"
-            className="action-button"
-            aria-expanded={metricsOpen}
-            onClick={() => setMetricsOpen((value) => !value)}
-          >
-            <span>{metricsOpen ? "收起指标" : "查看指标"}</span>
-          </button>
-        ) : null}
-      </div>
-      {showMetrics && metricsOpen ? (
-        <div className="metrics-row">
-          <span className="metrics-bar" aria-hidden="true">
-            |
-          </span>
-          {parts.join(" · ")}
-        </div>
+    <div className={`message-actions ${latest ? "is-latest" : ""}`}>
+      {text.trim() ? (
+        <button
+          type="button"
+          className="action-button action-icon"
+          aria-label="复制"
+          title="复制"
+          onClick={() => void copyText(text)}
+        >
+          <Icon name="copy" size={16} />
+        </button>
       ) : null}
-    </>
+      {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
+      {showUsage && metrics ? <TurnUsagePanel metrics={metrics} /> : null}
+    </div>
   );
 }
 

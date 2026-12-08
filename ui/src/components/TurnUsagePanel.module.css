@@ -1,0 +1,158 @@
+/* Per-turn usage chip + its portaled popover. Sits in the message action row,
+   so the chip reuses the row's tertiary color and compact 24px height. */
+
+.root {
+  display: inline-flex;
+  min-width: 0;
+}
+
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.trigger svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.trigger[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--secondary);
+}
+
+@media (hover: hover) {
+  .trigger:hover {
+    background: var(--hover);
+    color: var(--secondary);
+  }
+}
+
+/* A narrow column keeps the data glyph and drops the words; the panel still
+   says everything. */
+@media (max-width: 480px) {
+  .trigger {
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 6px;
+  }
+
+  .trigger .label {
+    display: none;
+  }
+}
+
+.label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.panel {
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: min(260px, calc(100vw - 24px));
+  max-width: min(340px, calc(100vw - 24px));
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--composer-shadow);
+  color: var(--secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  cursor: default;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  animation: usage-pop-in 110ms ease both;
+}
+
+@keyframes usage-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.titleLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.titleLabel svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--tertiary);
+}
+
+.titleValue {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rule {
+  margin-bottom: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.details {
+  display: grid;
+  grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+  color: var(--tertiary);
+}
+
+.details dt,
+.details dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.details dd {
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.details .route {
+  overflow-wrap: anywhere;
+}

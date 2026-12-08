@@ -67,14 +67,27 @@ pub enum ChatEvent {
     },
     /// Optional context/usage note; accepted by the UI but not required.
     ///
-    /// `first_token_ms` measures this LLM call's TurnStart up to its first
-    /// non-empty thinking/text delta; `decode_ms` measures that first token
-    /// to this call's Done. Both are absent when the call produced no text.
+    /// Token buckets mirror `rpi-ai`'s `Usage`: `input_tokens` is already the
+    /// uncached remainder, so consumers must not subtract the cache buckets
+    /// again. `first_token_ms` measures this LLM call's TurnStart up to its
+    /// first non-empty thinking/text/tool-call delta; `decode_ms` measures
+    /// that first token to the last delta (not to `Done`, which can wait on
+    /// the usage trailer). Both are absent when the call produced no text.
     Context {
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         first_token_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,11 +140,23 @@ pub enum ChatEvent {
         duration_ms: Option<u64>,
         /// Run totals copied from the per-call `Context` notes. The UI uses
         /// these only when those notes were dropped (for example a lagged
-        /// subscriber), so a settled turn can still show 「查看指标」.
+        /// subscriber), so a settled turn can still show its usage chip.
+        /// `input_tokens` is the uncached bucket; the cache buckets and the
+        /// billed total travel separately.
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         first_token_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]

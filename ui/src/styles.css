@@ -2408,7 +2408,6 @@ button {
 
 .turn:hover .message-actions,
 .turn:focus-within .message-actions,
-.message-actions.pinned,
 .message-actions.is-latest {
   opacity: 1;
 }
@@ -2455,24 +2454,6 @@ button {
   font-size: 12px;
   padding: 0 2px;
   white-space: nowrap;
-}
-
-.metrics-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-top: 1px;
-  padding: 0 2px;
-  color: var(--caption);
-  font-size: 11.5px;
-  line-height: 1.6;
-  font-variant-numeric: tabular-nums;
-  user-select: text;
-}
-
-.metrics-bar {
-  flex: none;
-  opacity: 0.55;
 }
 
 .turn-error {
