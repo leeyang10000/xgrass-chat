@@ -158,19 +158,21 @@ export const AssistantView = memo(function AssistantView({
       setGroupOpen((current) => ({ ...current, [block.id]: !open }));
     return (
       <Fragment key={block.id}>
-        <div className="process-section" hidden={!live && !processOpen}>
-          {showHeader ? (
-            <ProcessGroupHeader
-              steps={block.steps}
-              live={live && index === lastProcessIndex}
-              open={open}
-              onToggle={toggle}
-            />
-          ) : null}
-          <ProcessBody open={open} follow={live && open}>
-            <StepRows steps={block.steps} />
-          </ProcessBody>
-        </div>
+        {live || processOpen ? (
+          <div className="process-section">
+            {showHeader ? (
+              <ProcessGroupHeader
+                steps={block.steps}
+                live={live && index === lastProcessIndex}
+                open={open}
+                onToggle={toggle}
+              />
+            ) : null}
+            <ProcessBody open={open} follow={live && open}>
+              <StepRows steps={block.steps} />
+            </ProcessBody>
+          </div>
+        ) : null}
         {index === lastProcessIndex ? cards : null}
       </Fragment>
     );

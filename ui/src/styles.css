@@ -1905,6 +1905,10 @@ button {
   min-width: 0;
 }
 
+.process[hidden] {
+  display: none;
+}
+
 .process-group-head {
   display: flex;
   align-items: center;
