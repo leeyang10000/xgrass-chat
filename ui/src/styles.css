@@ -2064,21 +2064,28 @@ button {
 }
 
 .process-row:hover .disclosure-leading .leading-icon,
-.process-group-head:hover .disclosure-leading .leading-icon,
-.process-row[data-open] .disclosure-leading .leading-icon,
-.process-group-head[data-open] .disclosure-leading .leading-icon {
+.process-row[data-open] .disclosure-leading .leading-icon {
   opacity: 0;
 }
 
 .process-row:hover .disclosure-leading .leading-chevron,
-.process-group-head:hover .disclosure-leading .leading-chevron,
-.process-row[data-open] .disclosure-leading .leading-chevron,
-.process-group-head[data-open] .disclosure-leading .leading-chevron {
+.process-row[data-open] .disclosure-leading .leading-chevron {
   opacity: 1;
 }
 
-.process-row[data-open] .disclosure-leading .leading-chevron svg,
-.process-group-head[data-open] .disclosure-leading .leading-chevron svg {
+.process-row[data-open] .disclosure-leading .leading-chevron svg {
+  transform: rotate(180deg);
+}
+
+.process-group-head .process-group-chevron {
+  flex: none;
+  display: inline-flex;
+  margin-left: 8px;
+  color: inherit;
+  transition: transform 100ms ease;
+}
+
+.process-group-head[data-open] .process-group-chevron {
   transform: rotate(180deg);
 }
 

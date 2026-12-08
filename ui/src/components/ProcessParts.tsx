@@ -14,7 +14,7 @@ import {
   toolPresentation,
 } from "../format";
 import { firstLine, lastLine } from "../reasoning";
-import { Icon, type IconName } from "../icons";
+import { Chevron, Icon, type IconName } from "../icons";
 import { copyText } from "../clipboard";
 import { useLocale } from "../lib/locale";
 import type { Translator } from "../locale/translate";
@@ -418,7 +418,7 @@ export function ProcessGroupHeader({
       disabled={!onToggle}
       onClick={onToggle}
     >
-      <DisclosureLeading icon={PROCESS_ICON[activity]} expandable={Boolean(onToggle)} />
+      <DisclosureLeading icon={PROCESS_ICON[activity]} />
       <span className="group-label">
         {shimmer ? <TextShimmer active>{label}</TextShimmer> : label}
       </span>
@@ -432,7 +432,10 @@ export function ProcessGroupHeader({
         >
           {previewText}
         </span>
-      ) : null}
+      ) : (
+        <span className={css.groupPreviewSpacer} aria-hidden="true" />
+      )}
+      {onToggle ? <Chevron className="process-group-chevron" /> : null}
     </button>
   );
 }
@@ -441,29 +444,14 @@ export function ProcessGroupHeader({
  * The 16px leading box shared by the group head: the activity glyph at rest,
  * replaced by a chevron on hover and while expanded.
  */
-function DisclosureLeading({
-  icon,
-  expandable = true,
-}: {
-  icon: IconName;
-  expandable?: boolean;
-}) {
+function DisclosureLeading({ icon }: { icon: IconName }) {
   return (
     <span className="disclosure-leading" aria-hidden="true">
       <span className="leading-icon">
         <Icon name={icon} />
       </span>
-      {expandable ? (
-        <span className="leading-chevron">
-          <ChevronIcon />
-        </span>
-      ) : null}
     </span>
   );
-}
-
-function ChevronIcon() {
-  return <Icon name="chevron" size={12} />;
 }
 
 export function RunningStatus({

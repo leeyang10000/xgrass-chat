@@ -98,6 +98,11 @@
   white-space: nowrap;
 }
 
+.groupPreviewSpacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .groupPreview[data-overflow] {
   mask-image: linear-gradient(to right, transparent 0, black 48px);
   -webkit-mask-image: linear-gradient(to right, transparent 0, black 48px);
