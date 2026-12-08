@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Folder } from "lucide-react";
+import { useLocale } from "../../lib/locale";
+import type { Translator } from "../../locale/translate";
 import { useDismiss } from "./useDismiss";
 
 /** The folder chip under the composer; clicking it opens a tiny inline path editor. */
@@ -17,6 +19,7 @@ export function WorkdirChip({
   /** When false only the inline editor is rendered; the + menu anchors it. */
   chip?: boolean;
 }) {
+  const { t } = useLocale();
   const root = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState(workdir);
@@ -72,10 +75,10 @@ export function WorkdirChip({
       <input
         ref={input}
         value={draft}
-        placeholder="输入工作目录路径"
+        placeholder={t("workdir.placeholder")}
         autoComplete="off"
         spellCheck={false}
-        aria-label="工作目录"
+        aria-label={t("workdir.label")}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
@@ -86,13 +89,13 @@ export function WorkdirChip({
       />
       {error ? <div className="workdir-error">{error}</div> : null}
       <div className="workdir-editor-actions">
-        <span className="workdir-hint">Enter 保存 · Esc 取消</span>
+        <span className="workdir-hint">{t("workdir.hint")}</span>
         <button
           type="submit"
           className="workdir-save"
           disabled={saving || !draft.trim()}
         >
-          {saving ? "保存中…" : "保存"}
+          {saving ? t("common.saving") : t("common.save")}
         </button>
       </div>
     </form>
@@ -105,13 +108,13 @@ export function WorkdirChip({
         <button
           type="button"
           className={`workdir-chip${workdir ? "" : " workdir-chip-empty"}`}
-          title={workdir || "设置工作目录"}
+          title={workdir || t("workdir.set")}
           aria-haspopup="dialog"
           aria-expanded={open}
           onClick={() => onOpenChange(!open)}
         >
           <Folder size={13} strokeWidth={1.75} aria-hidden="true" />
-          <span className="workdir-label">{shortenWorkdir(workdir)}</span>
+          <span className="workdir-label">{shortenWorkdir(workdir, t)}</span>
         </button>
       ) : null}
     </div>
@@ -121,8 +124,8 @@ export function WorkdirChip({
 const SEPARATOR = /[\\/]/;
 
 /** Keep the last two segments of a long path, like `D:\…\agents\workspace`. */
-function shortenWorkdir(path: string): string {
-  if (!path) return "设置工作目录";
+function shortenWorkdir(path: string, t: Translator): string {
+  if (!path) return t("workdir.set");
   const normalized = path.replace(/[\\/]+$/, "");
   if (normalized.length <= 30) return normalized;
   const separator = path.includes("\\") ? "\\" : "/";

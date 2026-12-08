@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
 import { File, Folder, Plus } from "lucide-react";
+import { useLocale } from "../../lib/locale";
 import { useDismiss } from "./useDismiss";
 
 /** The composer's round + button and its little menu. */
@@ -12,6 +13,7 @@ export function AddMenu({
   onEditWorkdir?: () => void;
   extra?: ReactNode;
 }) {
+  const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
@@ -22,8 +24,8 @@ export function AddMenu({
       <button
         type="button"
         className="composer-icon-button"
-        aria-label="添加"
-        title="添加"
+        aria-label={t("composer.add")}
+        title={t("composer.add")}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
@@ -32,7 +34,7 @@ export function AddMenu({
       </button>
 
       {open ? (
-        <div className="composer-pop add-menu" role="menu" aria-label="添加">
+        <div className="composer-pop add-menu" role="menu" aria-label={t("composer.add")}>
           <button
             type="button"
             role="menuitem"
@@ -43,7 +45,7 @@ export function AddMenu({
             }}
           >
             <File size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>添加文件</span>
+            <span>{t("composer.addFiles")}</span>
           </button>
           {onEditWorkdir ? (
             <button
@@ -56,7 +58,7 @@ export function AddMenu({
               }}
             >
               <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>工作目录</span>
+              <span>{t("workdir.label")}</span>
             </button>
           ) : null}
         </div>

@@ -160,12 +160,14 @@ export const MarkdownText = memo(function MarkdownText({
   labels,
   variant = "body",
   omitHtml = false,
+  onImageClick,
 }: {
   text: string;
   streaming?: boolean;
   labels: MarkdownLabels;
   variant?: "body" | "compact";
   omitHtml?: boolean;
+  onImageClick?: (src: string, alt: string) => void;
 }) {
   const streamRef = useRef<StreamingRenderer | null>(null);
   const streamLabelsRef = useRef<MarkdownLabels>(labels);
@@ -190,6 +192,13 @@ export const MarkdownText = memo(function MarkdownText({
       data-markdown-variant={variant === "compact" ? variant : undefined}
       onCopy={(event) => {
         copyKatexAsTex(event.nativeEvent, event.currentTarget);
+      }}
+      onClick={(event) => {
+        if (!onImageClick) return;
+        const target = event.target;
+        if (!(target instanceof HTMLImageElement)) return;
+        event.preventDefault();
+        onImageClick(target.currentSrc || target.src, target.alt);
       }}
     >
       {children}

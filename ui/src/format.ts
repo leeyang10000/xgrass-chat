@@ -95,11 +95,17 @@ interface Presentation {
   summary: string;
 }
 
+/** Pick the live or settled title key for one tool. */
+function toolTitle(running: boolean, key: string, t: Translator): string {
+  return t(running ? `${key}.running` : key);
+}
+
 export function toolPresentation(
   name: string,
   args: Record<string, unknown> | undefined,
   running: boolean,
   resultText: string,
+  t: Translator,
 ): Presentation {
   const value = args || {};
   const path = value.path || value.file_path || value.filePath || value.target;
@@ -109,34 +115,34 @@ export function toolPresentation(
     case "pwsh": {
       const description = value.description || firstLine(value.command || value.script);
       return {
-        title: running ? "正在运行命令" : "运行命令",
+        title: toolTitle(running, "tool.command", t),
         summary: shortText(description),
       };
     }
     case "read":
-      return { title: running ? "正在读取文件" : "读取文件", summary: shortText(path) };
+      return { title: toolTitle(running, "tool.read", t), summary: shortText(path) };
     case "read_image":
-      return { title: running ? "正在读取图片" : "读取图片", summary: shortText(path) };
+      return { title: toolTitle(running, "tool.readImage", t), summary: shortText(path) };
     case "grep":
     case "glob":
       return {
-        title: running ? "正在搜索代码" : "搜索代码",
+        title: toolTitle(running, "tool.search", t),
         summary: shortText(value.pattern || value.query || path),
       };
     case "web_fetch":
       return {
-        title: running ? "正在访问网页" : "已访问网页",
+        title: toolTitle(running, "tool.webFetch", t),
         summary: shortText(value.url || value.uri || firstLine(resultText)),
       };
     case "web_search":
       return {
-        title: running ? "正在搜索网页" : "已搜索网页",
+        title: toolTitle(running, "tool.webSearch", t),
         summary: shortText(value.query || firstLine(resultText)),
       };
     case "write":
-      return { title: running ? "正在写入文件" : "写入文件", summary: shortText(path) };
+      return { title: toolTitle(running, "tool.write", t), summary: shortText(path) };
     case "edit":
-      return { title: running ? "正在修改文件" : "修改文件", summary: shortText(path) };
+      return { title: toolTitle(running, "tool.edit", t), summary: shortText(path) };
     case "ask_user_question": {
       const questions = Array.isArray(value.questions) ? value.questions : [];
       const first = questions[0] as
@@ -148,48 +154,50 @@ export function toolPresentation(
           : typeof first?.header === "string"
             ? first.header
             : firstLine(resultText);
-      return { title: "提问", summary: shortText(summary) };
+      return { title: t("tool.question"), summary: shortText(summary) };
     }
     case "schedule_create":
       return {
-        title: running ? "正在创建自动化任务" : "创建自动化任务",
+        title: toolTitle(running, "tool.scheduleCreate", t),
         summary: shortText(value.title || firstLine(resultText)),
       };
     case "schedule_list":
       return {
-        title: running ? "正在查看自动化任务" : "查看自动化任务",
-        summary: running ? "…" : shortText(firstLine(resultText) || "0 个自动化任务"),
+        title: toolTitle(running, "tool.scheduleList", t),
+        summary: running
+          ? "…"
+          : shortText(firstLine(resultText) || t("tool.scheduleEmpty")),
       };
     case "schedule_view":
       return {
-        title: running ? "正在查看自动化任务" : "查看自动化任务",
+        title: toolTitle(running, "tool.scheduleList", t),
         summary: shortText(value.id || firstLine(resultText)),
       };
     case "schedule_edit":
       return {
-        title: running ? "正在修改自动化任务" : "修改自动化任务",
+        title: toolTitle(running, "tool.scheduleEdit", t),
         summary: shortText(value.title || value.id || firstLine(resultText)),
       };
     case "mcp_list":
       return {
-        title: running ? "正在查看 MCP 工具" : "查看 MCP 工具",
-        summary: shortText(value.server || value.url || "已配置的 MCP 服务"),
+        title: toolTitle(running, "tool.mcpList", t),
+        summary: shortText(value.server || value.url || t("tool.mcpConfigured")),
       };
     case "mcp_call": {
       const target = [value.server, value.tool].filter(Boolean).join(" / ");
       return {
-        title: running ? "正在调用 MCP 工具" : "调用 MCP 工具",
+        title: toolTitle(running, "tool.mcpCall", t),
         summary: shortText(target || value.tool || firstLine(resultText)),
       };
     }
     case "mcp_resource":
       return {
-        title: running ? "正在读取 MCP 资源" : "读取 MCP 资源",
+        title: toolTitle(running, "tool.mcpResource", t),
         summary: shortText(value.uri || value.server || value.action || firstLine(resultText)),
       };
     default:
       return {
-        title: running ? "正在调用工具" : "工具调用",
+        title: toolTitle(running, "tool.default", t),
         summary:
           shortText(
             value.description || value.query || value.id || firstLine(resultText),

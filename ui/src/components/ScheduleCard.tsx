@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ScheduleRecord } from "../types";
 import { formatDateTime } from "../format";
 import { Icon } from "../icons";
+import { useLocale } from "../lib/locale";
 
 export function ScheduleCard({
   schedule,
@@ -12,11 +13,12 @@ export function ScheduleCard({
   tone?: "created" | "reminder";
   occurrenceAt?: number | string;
 }) {
+  const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const frequency =
     tone === "reminder" && occurrenceAt
-      ? `触发于 ${formatDateTime(occurrenceAt)}`
-      : schedule.frequency || "自定义";
+      ? t("schedule.triggeredAt", { time: formatDateTime(occurrenceAt) })
+      : schedule.frequency || t("schedule.custom");
 
   return (
     <div className="schedule-card" data-tone={tone}>
@@ -25,8 +27,12 @@ export function ScheduleCard({
           <Icon name="clock" size={18} />
         </span>
         <div className="schedule-body">
-          {tone === "reminder" ? <span className="reminder-badge">提醒 · 已触发</span> : null}
-          <div className="schedule-title">{schedule.title || "自动化任务"}</div>
+          {tone === "reminder" ? (
+            <span className="reminder-badge">{t("schedule.reminderBadge")}</span>
+          ) : null}
+          <div className="schedule-title">
+            {schedule.title || t("schedule.titleFallback")}
+          </div>
           <div className="schedule-frequency">{frequency}</div>
         </div>
         <button
@@ -34,26 +40,26 @@ export function ScheduleCard({
           className="open-button"
           onClick={() => setOpen((value) => !value)}
         >
-          {open ? "收起" : "打开"}
+          {open ? t("schedule.close") : t("schedule.open")}
         </button>
       </div>
 
       <dl className="schedule-detail" hidden={!open}>
-        <dt>下次</dt>
-        <dd>{schedule.nextAt ? formatDateTime(schedule.nextAt) : "无"}</dd>
-        <dt>规则</dt>
+        <dt>{t("schedule.detailNext")}</dt>
+        <dd>{schedule.nextAt ? formatDateTime(schedule.nextAt) : t("schedule.none")}</dd>
+        <dt>{t("schedule.detailRule")}</dt>
         <dd>
           <pre>{schedule.rrule || ""}</pre>
         </dd>
         {schedule.prompt ? (
           <>
-            <dt>任务</dt>
+            <dt>{t("schedule.detailPrompt")}</dt>
             <dd>{schedule.prompt}</dd>
           </>
         ) : null}
         {schedule.timeZone ? (
           <>
-            <dt>时区</dt>
+            <dt>{t("schedule.detailTimezone")}</dt>
             <dd>{schedule.timeZone}</dd>
           </>
         ) : null}

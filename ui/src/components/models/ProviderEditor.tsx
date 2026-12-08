@@ -2,6 +2,9 @@ import { useEffect, useId, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { ChevronRight, Eye, EyeOff, X } from "lucide-react";
 import { transport } from "../../transport";
+import { useLocale } from "../../lib/locale";
+import { translate } from "../../locale/translate";
+import type { Translator } from "../../locale/translate";
 import type {
   EnvStatus,
   ProviderInput,
@@ -80,32 +83,35 @@ export function emptyCustomDraft(): ProviderDraft {
   };
 }
 
+const defaultTranslator: Translator = (key, vars) => translate("zh", key, vars);
+
 /** Mirrors the backend: an empty model list is valid. */
 export function validateProviderDraft(
   draft: ProviderDraft,
   taken: string[] = [],
+  t: Translator = defaultTranslator,
 ): string {
   const id = draft.id.trim();
-  if (!id) return "提供商 ID 不能为空";
+  if (!id) return t("provider.validation.idRequired");
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id)) {
-    return "提供商 ID 只能是小写字母开头的 kebab-case";
+    return t("provider.validation.idFormat");
   }
-  if (taken.includes(id)) return "该提供商 ID 已存在";
-  if (!draft.displayName.trim()) return "显示名不能为空";
+  if (taken.includes(id)) return t("provider.validation.idTaken");
+  if (!draft.displayName.trim()) return t("provider.validation.nameRequired");
   const baseUrl = draft.baseUrl.trim();
   // A custom route has no catalog default. A catalog entry may resolve its
   // endpoint from the provider default, an environment variable, or the model
   // that will be sent, so an empty URL is valid there.
-  if (!baseUrl && draft.source === "custom") return "自定义模型 API 需要填写 API 地址";
+  if (!baseUrl && draft.source === "custom") return t("provider.validation.urlRequired");
   if (
     !baseUrl &&
     !draft.baseUrlEnv.some((name) => name.trim()) &&
     !catalogCanResolveUrl(draft.id, draft.models)
   ) {
-    return "请先在设置中填写 API 地址";
+    return t("provider.validation.urlMissing");
   }
   if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
-    return "API 地址需要以 http:// 或 https:// 开头";
+    return t("provider.validation.urlScheme");
   }
   return "";
 }
@@ -136,10 +142,10 @@ export function draftToInput(draft: ProviderDraft): ProviderInput {
   };
 }
 
-const RETRY_MODES: Array<{ value: string; label: string }> = [
-  { value: "", label: "默认（仅临时错误）" },
-  { value: "normal", label: "仅临时错误" },
-  { value: "always", label: "所有错误" },
+const RETRY_MODES: Array<{ value: string; labelKey: string }> = [
+  { value: "", labelKey: "provider.retry.default" },
+  { value: "normal", labelKey: "provider.retry.normal" },
+  { value: "always", labelKey: "provider.retry.always" },
 ];
 
 function errorText(error: unknown): string {
@@ -213,6 +219,7 @@ export function ProviderForm({
   /** The add card's catalog mode hides the catalog: empty means inherit. */
   showModels?: boolean;
 }) {
+  const { t } = useLocale();
   const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState("");
@@ -292,7 +299,7 @@ export function ProviderForm({
   const openCandidates = (found: ProviderModel[]) => {
     const unique = [...new Map(found.map((model) => [model.id, model])).values()];
     if (unique.length === 0) {
-      setFetchError("该提供商没有列出任何模型，请手动添加。");
+      setFetchError(t("provider.noModelsListed"));
       return;
     }
     // An inherited catalog is not a configured list: DSH checks every
@@ -315,12 +322,12 @@ export function ProviderForm({
     if (!baseUrl) {
       // A catalog route answers from its installed catalog without network I/O.
       if (draft.source === "custom") {
-        setFetchError("请先填写 API 地址，再获取。");
+        setFetchError(t("provider.fetchBeforeUrl"));
         return;
       }
       const local = catalogModels(draft.id);
       if (local.length === 0) {
-        setFetchError("内置目录没有为这个提供商提供模型，请手动添加。");
+        setFetchError(t("provider.catalogNoModels"));
         return;
       }
       setFetchError("");
@@ -429,21 +436,21 @@ export function ProviderForm({
             />
           </label>
           <label className="settings-field">
-            <span>显示名称</span>
+            <span>{t("provider.displayName")}</span>
             <input
               value={draft.displayName}
-              placeholder="我的模型提供商"
+              placeholder={t("provider.displayNamePlaceholder")}
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => update({ displayName: event.target.value })}
             />
           </label>
           <label className="settings-field">
-            <span>API 协议</span>
+            <span>{t("provider.protocol")}</span>
             <select
               value="openai-completions"
               disabled
-              title="当前版本只支持 OpenAI Completions"
+              title={t("provider.protocolTitle")}
             >
               <option value="openai-completions">OpenAI Chat Completions</option>
             </select>
@@ -453,15 +460,15 @@ export function ProviderForm({
 
       <div className="settings-field">
         <span className="provider-field-label">
-          API 密钥
+          {t("provider.apiKey")}
           <button
             type="button"
             className="provider-help"
-            aria-label="认证说明"
+            aria-label={t("provider.authHelp")}
             title={
               draft.env.length > 0
-                ? `优先使用已保存的凭据。环境后备按以下顺序：${draft.env.join(" / ")}。`
-                : "优先使用已保存的凭据；该提供商没有环境变量后备。"
+                ? t("provider.authHintEnv", { names: draft.env.join(" / ") })
+                : t("provider.authHintNoEnv")
             }
           >
             ?
@@ -473,10 +480,10 @@ export function ProviderForm({
             value={draft.apiKey}
             placeholder={
               hasSavedKey
-                ? "已保存（留空保持不变）"
+                ? t("provider.keySaved")
                 : keyHint
-                  ? `留空使用环境认证（${keyHint}）`
-                  : "输入 API 密钥"
+                  ? t("provider.keyUseEnv", { name: keyHint })
+                  : t("provider.keyPlaceholder")
             }
             autoComplete="off"
             spellCheck={false}
@@ -486,9 +493,9 @@ export function ProviderForm({
             <button
               type="button"
               className="provider-key-toggle"
-              aria-label={keyRevealed ? "隐藏 API 密钥" : "显示 API 密钥"}
+              aria-label={keyRevealed ? t("provider.hideKey") : t("provider.showKey")}
               aria-pressed={keyRevealed}
-              title={keyRevealed ? "隐藏 API 密钥" : "显示 API 密钥"}
+              title={keyRevealed ? t("provider.hideKey") : t("provider.showKey")}
               onClick={() => setKeyRevealed((value) => !value)}
             >
               {keyRevealed ? (
@@ -501,28 +508,28 @@ export function ProviderForm({
         </div>
         {draft.apiKey.trim() || hasSavedKey ? null : draft.env.length === 0 ? null : detected ? (
           <p className="provider-env provider-env-ok">
-            已检测到环境变量（{detected}）
+            {t("provider.envDetected", { name: detected })}
           </p>
         ) : missing ? (
           <p className="provider-env provider-env-missing">
-            未检测到环境变量。请填写 API 密钥，或设置环境变量 {keyHint}。
+            {t("provider.envMissing", { name: keyHint })}
           </p>
         ) : null}
       </div>
 
       <ProviderFold
-        title="自定义设置"
+        title={t("provider.custom")}
         open={customOpen}
         onToggle={setCustomOpen}
       >
         <label className="settings-field">
-          <span>API 地址</span>
+          <span>{t("provider.baseUrl")}</span>
           <input
             value={draft.baseUrl}
             placeholder={
               draft.source === "custom"
                 ? "https://gateway.example/v1"
-                : defaultBaseUrl || "由提供方配置地址"
+                : defaultBaseUrl || t("provider.baseUrlPlaceholder")
             }
             autoComplete="off"
             spellCheck={false}
@@ -530,38 +537,34 @@ export function ProviderForm({
           />
           {draft.source !== "custom" && defaultBaseUrl ? (
             <span className="provider-field-hint">
-              留空使用目录默认地址：{defaultBaseUrl}
+              {t("provider.baseUrlDefault", { url: defaultBaseUrl })}
             </span>
           ) : null}
           {draft.source !== "custom" &&
           !defaultBaseUrl &&
           catalogCanResolveUrl(draft.id, draft.models) ? (
-            <span className="provider-field-hint">
-              留空使用目录中各模型的地址
-            </span>
+            <span className="provider-field-hint">{t("provider.baseUrlPerModel")}</span>
           ) : null}
           {draft.baseUrlEnv.length > 0 ? (
             <span className="provider-field-hint">
-              提供方地址配置：{draft.baseUrlEnv.join(", ")}
+              {t("provider.baseUrlEnv", { names: draft.baseUrlEnv.join(", ") })}
             </span>
           ) : null}
         </label>
         <label className="settings-field">
-          <span>重试策略</span>
+          <span>{t("provider.retry")}</span>
           <select
             value={draft.retryMode}
             onChange={(event) => update({ retryMode: event.target.value })}
           >
             {RETRY_MODES.map((mode) => (
               <option key={mode.value} value={mode.value}>
-                {mode.label}
+                {t(mode.labelKey)}
               </option>
             ))}
           </select>
           {draft.retryMode === "always" ? (
-            <span className="provider-field-hint">
-              失败的请求会持续重试，直到成功或本轮被停止。
-            </span>
+            <span className="provider-field-hint">{t("provider.retryAlwaysHint")}</span>
           ) : null}
         </label>
       </ProviderFold>
@@ -569,7 +572,7 @@ export function ProviderForm({
       {showModels ? (
         <div className="provider-models">
           <ProviderFold
-            title="模型目录"
+            title={t("provider.models")}
             open={modelsOpen}
             onToggle={setModelsOpen}
             actions={
@@ -579,31 +582,29 @@ export function ProviderForm({
                 disabled={fetchDisabled}
                 title={
                   customNeedsUrl
-                    ? "请先填写 API 地址，再获取。"
+                    ? t("provider.fetchBeforeUrl")
                     : draft.baseUrl.trim()
                       ? undefined
-                      : "使用内置目录的模型列表。"
+                      : t("provider.fetchUseCatalog")
                 }
                 onClick={() => void fetchModels()}
               >
-                {fetching ? "正在询问提供商…" : "获取可用模型"}
+                {fetching ? t("provider.fetching") : t("provider.fetch")}
               </button>
             }
             notice={
               fetchError ? (
                 <p className="provider-fetch-error">{fetchError}</p>
               ) : customNeedsUrl ? (
-                <p className="provider-field-hint">
-                  请先填写 API 地址，再获取。
-                </p>
+                <p className="provider-field-hint">{t("provider.fetchBeforeUrl")}</p>
               ) : null
             }
           >
             {inherited ? (
               <p className="provider-models-note">
                 {shownModels.length > 0
-                  ? "正在使用内置目录的全部模型；挑选或添加模型后，只提供列表中的模型。"
-                  : "内置目录没有为这个提供商提供模型；获取或手动添加后，选择器才会列出模型。"}
+                  ? t("provider.inheritAll")
+                  : t("provider.inheritEmpty")}
               </p>
             ) : null}
 
@@ -613,8 +614,8 @@ export function ProviderForm({
                   <div className="model-row" key={index}>
                     <input
                       value={model.id}
-                      placeholder="模型 ID"
-                      aria-label="模型 ID"
+                      placeholder={t("provider.modelId")}
+                      aria-label={t("provider.modelId")}
                       autoComplete="off"
                       spellCheck={false}
                       onChange={(event) =>
@@ -623,8 +624,8 @@ export function ProviderForm({
                     />
                     <input
                       value={model.name}
-                      placeholder="显示名（可选）"
-                      aria-label="模型显示名"
+                      placeholder={t("provider.modelName")}
+                      aria-label={t("provider.modelNameAria")}
                       autoComplete="off"
                       spellCheck={false}
                       onChange={(event) =>
@@ -634,8 +635,8 @@ export function ProviderForm({
                     <button
                       type="button"
                       className="model-remove"
-                      aria-label="移除模型"
-                      title="移除模型"
+                      aria-label={t("provider.removeModel")}
+                      title={t("provider.removeModel")}
                       onClick={() => removeModel(index)}
                     >
                       <X size={13} strokeWidth={1.9} aria-hidden="true" />
@@ -644,9 +645,7 @@ export function ProviderForm({
                 ))}
               </div>
             ) : inherited ? null : (
-              <div className="provider-models-empty">
-                还没有模型；添加或获取后，选择器会列出它们。
-              </div>
+              <div className="provider-models-empty">{t("provider.modelsEmpty")}</div>
             )}
 
             <button
@@ -663,36 +662,34 @@ export function ProviderForm({
                 })
               }
             >
-              + 添加模型
+              {t("provider.addModel")}
             </button>
 
             {candidates ? (
               <div
                 className="provider-fetch-pop"
                 role="dialog"
-                aria-label="选择模型"
+                aria-label={t("provider.chooseModels")}
               >
                 <div className="provider-fetch-head">
-                  <span>选择模型</span>
+                  <span>{t("provider.chooseModels")}</span>
                   <button
                     type="button"
                     className="provider-fetch-close"
-                    aria-label="关闭"
-                    title="关闭"
+                    aria-label={t("common.close")}
+                    title={t("common.close")}
                     onClick={closeCandidates}
                   >
                     <X size={13} strokeWidth={1.9} aria-hidden="true" />
                   </button>
                 </div>
-                <p className="provider-fetch-desc">
-                  以下是可用模型，勾选的模型即为模型列表。
-                </p>
+                <p className="provider-fetch-desc">{t("provider.fetchDesc")}</p>
                 <div className="provider-fetch-toolbar">
                   <input
                     type="search"
                     value={query}
-                    placeholder="搜索模型"
-                    aria-label="搜索模型"
+                    placeholder={t("provider.searchModel")}
+                    aria-label={t("provider.searchModel")}
                     onChange={(event) => setQuery(event.target.value)}
                   />
                   <button
@@ -701,11 +698,11 @@ export function ProviderForm({
                     disabled={listed.length === 0}
                     onClick={toggleListed}
                   >
-                    {allListedPicked ? "取消全选" : "全选"}
+                    {allListedPicked ? t("provider.deselectAll") : t("provider.selectAll")}
                   </button>
                 </div>
                 {listed.length === 0 ? (
-                  <p className="provider-fetch-empty">没有匹配的模型。</p>
+                  <p className="provider-fetch-empty">{t("provider.noMatch")}</p>
                 ) : (
                   <ul className="provider-fetch-list">
                     {listed.map((model) => (
@@ -728,7 +725,7 @@ export function ProviderForm({
                     className="settings-cancel"
                     onClick={closeCandidates}
                   >
-                    取消
+                    {t("common.cancel")}
                   </button>
                   <button
                     type="button"
@@ -736,12 +733,12 @@ export function ProviderForm({
                     disabled={!adoptedModels || adoptedModels.length === 0}
                     title={
                       adoptedModels && adoptedModels.length === 0
-                        ? "至少保留一个模型。"
+                        ? t("provider.keepOne")
                         : undefined
                     }
                     onClick={adoptCandidates}
                   >
-                    更新列表
+                    {t("provider.updateList")}
                   </button>
                 </div>
               </div>
@@ -767,13 +764,14 @@ export function ProviderEditor({
   onCancel: () => void;
   onSave: (input: ProviderInput) => Promise<void> | void;
 }) {
+  const { t } = useLocale();
   const [draft, setDraft] = useState<ProviderDraft>(() =>
     draftFromView(provider),
   );
   const [localError, setLocalError] = useState("");
 
   const submit = () => {
-    const message = validateProviderDraft(draft);
+    const message = validateProviderDraft(draft, [], t);
     if (message) {
       setLocalError(message);
       return;
@@ -785,7 +783,9 @@ export function ProviderEditor({
   return (
     <div className="provider-editor">
       <div className="provider-editor-head">
-        <span className="provider-editor-title">编辑 {provider.displayName}</span>
+        <span className="provider-editor-title">
+          {t("provider.editTitle", { name: provider.displayName })}
+        </span>
         <span className="provider-editor-route">{provider.id}</span>
       </div>
       <ProviderForm
@@ -799,7 +799,7 @@ export function ProviderEditor({
       ) : null}
       <div className="settings-actions">
         <button type="button" className="settings-cancel" onClick={onCancel}>
-          取消
+          {t("common.cancel")}
         </button>
         <button
           type="button"
@@ -807,7 +807,7 @@ export function ProviderEditor({
           disabled={busy}
           onClick={submit}
         >
-          {busy ? "保存中…" : "保存"}
+          {busy ? t("common.saving") : t("common.save")}
         </button>
       </div>
     </div>

@@ -6,6 +6,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import type { ProviderModel, ProvidersPayload } from "../../types";
+import { useLocale } from "../../lib/locale";
 import { resolveProviderModels } from "../models/providerCatalog";
 import { useDismiss } from "./useDismiss";
 
@@ -99,6 +100,7 @@ export function ModelPicker({
   onSelect: (provider: string, model: string) => Promise<boolean>;
   onThinking: (thinking: string) => Promise<boolean>;
 }) {
+  const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const [pane, setPane] = useState<Pane>("root");
   const [query, setQuery] = useState("");
@@ -115,7 +117,7 @@ export function ModelPicker({
     : undefined;
   const currentLabel = activeModel
     ? modelLabel(activeEntry ?? { id: activeModel, name: "" })
-    : "选择模型";
+    : t("model.select");
   const effortLabel = EFFORT_LABELS[thinking] ?? thinking;
 
   const groups = useMemo(
@@ -207,7 +209,7 @@ export function ModelPicker({
         type="button"
         className="model-picker-trigger"
         title={`${currentLabel} ${effortLabel}`}
-        aria-label={`当前模型：${currentLabel}，推理等级：${effortLabel}`}
+        aria-label={t("model.current", { model: currentLabel, effort: effortLabel })}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => {
@@ -224,7 +226,7 @@ export function ModelPicker({
         <div
           className="composer-pop model-picker"
           role="menu"
-          aria-label="模型与推理等级"
+          aria-label={t("model.menu")}
           data-pane={pane}
         >
           {pane === "root" ? (
@@ -235,7 +237,7 @@ export function ModelPicker({
                 className="model-picker-cell"
                 onClick={() => openPane("model")}
               >
-                <span className="model-picker-cell-label">模型</span>
+                <span className="model-picker-cell-label">{t("model.model")}</span>
                 <span className="model-picker-cell-value">{currentLabel}</span>
                 <ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />
               </button>
@@ -245,7 +247,7 @@ export function ModelPicker({
                 className="model-picker-cell"
                 onClick={() => openPane("effort")}
               >
-                <span className="model-picker-cell-label">推理等级</span>
+                <span className="model-picker-cell-label">{t("model.effort")}</span>
                 <span className="model-picker-cell-value">{effortLabel}</span>
                 <ChevronRight size={13} strokeWidth={1.75} aria-hidden="true" />
               </button>
@@ -258,13 +260,13 @@ export function ModelPicker({
                 <button
                   type="button"
                   className="model-picker-back"
-                  aria-label="返回"
-                  title="返回"
+                  aria-label={t("common.back")}
+                  title={t("common.back")}
                   onClick={backToRoot}
                 >
                   <ChevronLeft size={13} strokeWidth={1.75} aria-hidden="true" />
                 </button>
-                <span className="model-picker-pane-title">模型</span>
+                <span className="model-picker-pane-title">{t("model.model")}</span>
               </div>
               {showSearch ? (
                 <input
@@ -272,15 +274,15 @@ export function ModelPicker({
                   className="model-picker-search"
                   type="text"
                   role="searchbox"
-                  aria-label="搜索模型"
-                  placeholder="搜索模型…"
+                  aria-label={t("model.search")}
+                  placeholder={t("model.searchPlaceholder")}
                   autoComplete="off"
                   spellCheck={false}
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
                 />
               ) : null}
-              <div className="model-picker-list" role="listbox" aria-label="选择模型">
+              <div className="model-picker-list" role="listbox" aria-label={t("model.list")}>
                 {filteredGroups.length > 0 ? (
                   filteredGroups.map(({ provider, models }) => (
                     <div className="model-group" key={provider.id}>
@@ -300,7 +302,7 @@ export function ModelPicker({
                           >
                             <span className="model-option-name">{modelLabel(model)}</span>
                             {selecting === model.id ? (
-                              <span className="model-option-busy">切换中…</span>
+                              <span className="model-option-busy">{t("model.switching")}</span>
                             ) : active ? (
                               <Check size={13} strokeWidth={2} aria-hidden="true" />
                             ) : null}
@@ -311,9 +313,7 @@ export function ModelPicker({
                   ))
                 ) : (
                   <div className="model-group-empty">
-                    {totalModels === 0
-                      ? "还没有可用的模型"
-                      : "没有匹配的模型"}
+                    {totalModels === 0 ? t("model.empty") : t("model.noMatch")}
                   </div>
                 )}
               </div>
@@ -326,15 +326,15 @@ export function ModelPicker({
                 <button
                   type="button"
                   className="model-picker-back"
-                  aria-label="返回"
-                  title="返回"
+                  aria-label={t("common.back")}
+                  title={t("common.back")}
                   onClick={backToRoot}
                 >
                   <ChevronLeft size={13} strokeWidth={1.75} aria-hidden="true" />
                 </button>
-                <span className="model-picker-pane-title">推理等级</span>
+                <span className="model-picker-pane-title">{t("model.effort")}</span>
               </div>
-              <div className="model-picker-list" role="listbox" aria-label="推理等级">
+              <div className="model-picker-list" role="listbox" aria-label={t("model.effort")}>
                 {effortOptions.map((level) => {
                   const active = level === thinking;
                   const label = EFFORT_LABELS[level] ?? level;
@@ -350,7 +350,7 @@ export function ModelPicker({
                     >
                       <span className="model-option-name">{label}</span>
                       {savingEffort === level ? (
-                        <span className="model-option-busy">保存中…</span>
+                        <span className="model-option-busy">{t("common.saving")}</span>
                       ) : active ? (
                         <Check size={13} strokeWidth={2} aria-hidden="true" />
                       ) : null}

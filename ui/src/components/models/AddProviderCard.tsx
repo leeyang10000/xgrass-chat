@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ProviderInput } from "../../types";
+import { useLocale } from "../../lib/locale";
 import { PROVIDER_CATALOG } from "./providerCatalog";
 import {
   draftFromCatalog,
@@ -26,6 +27,7 @@ export function AddProviderCard({
   onCancel: () => void;
   onSave: (input: ProviderInput) => Promise<void> | void;
 }) {
+  const { t } = useLocale();
   const available = PROVIDER_CATALOG.filter(
     (catalog) => !taken.includes(catalog.id),
   );
@@ -53,7 +55,7 @@ export function AddProviderCard({
   };
 
   const submit = () => {
-    const message = validateProviderDraft(draft, taken);
+    const message = validateProviderDraft(draft, taken, t);
     if (message) {
       setLocalError(message);
       return;
@@ -64,16 +66,20 @@ export function AddProviderCard({
 
   return (
     <div className="models-add-card">
-      <div className="models-add-modes" role="group" aria-label="添加方式">
+      <div
+        className="models-add-modes"
+        role="group"
+        aria-label={t("models.addMethod")}
+      >
         <button
           type="button"
           className="models-add-mode"
           aria-pressed={mode === "catalog"}
           disabled={available.length === 0}
-          title={available.length === 0 ? "目录中的提供商都已添加" : undefined}
+          title={available.length === 0 ? t("models.catalogAllAdded") : undefined}
           onClick={() => setMode("catalog")}
         >
-          第三方模型提供商
+          {t("models.addCatalog")}
         </button>
         <button
           type="button"
@@ -81,20 +87,17 @@ export function AddProviderCard({
           aria-pressed={mode === "custom"}
           onClick={() => setMode("custom")}
         >
-          自定义模型 API
+          {t("models.addCustom")}
         </button>
       </div>
 
       {mode === "catalog" ? (
         <>
-          <p className="models-add-hint">
-            从内置目录中选择 OpenAI、Anthropic、Kimi 等提供商，填入其 API 密钥即可使用。
-            保存后会自动使用该提供商的内置模型列表。
-          </p>
+          <p className="models-add-hint">{t("models.catalogHint")}</p>
           {available.length > 0 ? (
             <>
               <label className="settings-field">
-                <span>提供商</span>
+                <span>{t("models.provider")}</span>
                 <select
                   value={selectedId}
                   onChange={(event) => pickCatalog(event.target.value)}
@@ -115,17 +118,12 @@ export function AddProviderCard({
               />
             </>
           ) : (
-            <div className="models-add-empty">
-              目录中的提供商都已添加，可以改用自定义模型 API。
-            </div>
+            <div className="models-add-empty">{t("models.catalogEmpty")}</div>
           )}
         </>
       ) : (
         <>
-          <p className="models-add-hint">
-            连接中转站、自部署服务或其他兼容 OpenAI / Anthropic / Gemini
-            协议的接口，需填写 API 地址、协议和模型。
-          </p>
+          <p className="models-add-hint">{t("models.customHint")}</p>
           <ProviderForm
             draft={customDraft}
             onChange={setCustomDraft}
@@ -140,7 +138,7 @@ export function AddProviderCard({
       ) : null}
       <div className="settings-actions">
         <button type="button" className="settings-cancel" onClick={onCancel}>
-          取消
+          {t("common.cancel")}
         </button>
         <button
           type="button"
@@ -148,7 +146,7 @@ export function AddProviderCard({
           disabled={busy || (mode === "catalog" && available.length === 0)}
           onClick={submit}
         >
-          {busy ? "保存中…" : "保存"}
+          {busy ? t("common.saving") : t("common.save")}
         </button>
       </div>
     </div>

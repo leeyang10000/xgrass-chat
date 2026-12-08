@@ -6,6 +6,7 @@ import type {
   SettingsView,
 } from "../types";
 import { transport } from "../transport";
+import { useLocale } from "../lib/locale";
 import { AddProviderCard } from "./models/AddProviderCard";
 import { ProviderEditor } from "./models/ProviderEditor";
 import { SearchSection } from "./models/SearchSection";
@@ -23,6 +24,7 @@ export function ModelsSection({
   onProvidersChange: (payload: ProvidersPayload) => void;
   onSettingsSaved: (settings: SettingsView) => void;
 }) {
+  const { t } = useLocale();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
@@ -92,8 +94,8 @@ export function ModelsSection({
   return (
     <div className="models-section">
       <header className="models-head">
-        <h2 className="models-title">模型</h2>
-        <p className="models-intro">填入各提供商的 API 密钥即可使用其模型。</p>
+        <h2 className="models-title">{t("models.title")}</h2>
+        <p className="models-intro">{t("models.intro")}</p>
       </header>
 
       {error && !editingId && !adding ? (
@@ -114,14 +116,14 @@ export function ModelsSection({
                 <div className="provider-identity">
                   <span className="provider-name">{provider.displayName}</span>
                   {provider.source === "custom" ? (
-                    <span className="provider-tag">自定义</span>
+                    <span className="provider-tag">{t("models.custom")}</span>
                   ) : null}
                   {provider.hasApiKey ? (
                     <span
                       className="provider-key-dot"
                       role="img"
-                      aria-label="已配置 API 密钥"
-                      title="已配置 API 密钥"
+                      aria-label={t("models.keyConfigured")}
+                      title={t("models.keyConfigured")}
                     />
                   ) : (
                     <span className="provider-missing">
@@ -129,10 +131,12 @@ export function ModelsSection({
                         className="provider-key-dot provider-key-dot-missing"
                         aria-hidden="true"
                       />
-                      未配置 API 密钥
+                      {t("models.keyMissing")}
                     </span>
                   )}
-                  {active ? <span className="provider-active">使用中</span> : null}
+                  {active ? (
+                    <span className="provider-active">{t("models.inUse")}</span>
+                  ) : null}
                 </div>
                 {editing ? null : (
                   <div className="provider-actions">
@@ -147,7 +151,7 @@ export function ModelsSection({
                         setEditingId(provider.id);
                       }}
                     >
-                      编辑
+                      {t("models.edit")}
                     </button>
                     <button
                       type="button"
@@ -161,7 +165,7 @@ export function ModelsSection({
                         );
                       }}
                     >
-                      删除
+                      {t("models.delete")}
                     </button>
                   </div>
                 )}
@@ -169,7 +173,7 @@ export function ModelsSection({
 
               {confirmingDelete ? (
                 <div className="provider-delete-confirm">
-                  <span>删除「{provider.displayName}」及其保存的密钥？</span>
+                  <span>{t("models.deletePrompt", { name: provider.displayName })}</span>
                   <div className="provider-delete-actions">
                     <button
                       type="button"
@@ -177,7 +181,7 @@ export function ModelsSection({
                       disabled={busy !== null}
                       onClick={() => setDeleteId(null)}
                     >
-                      取消
+                      {t("common.cancel")}
                     </button>
                     <button
                       type="button"
@@ -185,7 +189,7 @@ export function ModelsSection({
                       disabled={busy !== null}
                       onClick={() => void removeProvider(provider.id)}
                     >
-                      {busy === provider.id ? "删除中…" : "确认删除"}
+                      {busy === provider.id ? t("models.deleting") : t("models.confirmDelete")}
                     </button>
                   </div>
                 </div>
@@ -231,7 +235,7 @@ export function ModelsSection({
           }}
         >
           <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
-          添加模型提供商
+          {t("models.add")}
         </button>
       )}
 

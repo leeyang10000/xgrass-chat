@@ -318,6 +318,7 @@
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-base);
   object-fit: contain;
+  cursor: zoom-in;
 }
 
 /* Inline file mention: the same link language this sheet gives anchors (and

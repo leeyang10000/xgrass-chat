@@ -7,6 +7,7 @@ import {
   type QuestionDraft,
 } from "../../question";
 import type { QuestionAnswer, QuestionAsk, QuestionSpec } from "../../types";
+import { useLocale } from "../../lib/locale";
 
 function optionsOf(question: QuestionSpec) {
   return question.options ?? [];
@@ -26,6 +27,7 @@ export function QuestionCard({
   onAnswer: (answers: QuestionAnswer[]) => void;
   onCancel: () => void;
 }) {
+  const { t } = useLocale();
   const card = useRef<HTMLDivElement>(null);
   const answerInput = useRef<HTMLInputElement>(null);
   const [index, setIndex] = useState(0);
@@ -51,7 +53,7 @@ export function QuestionCard({
   const last = index >= questions.length - 1;
   const hasAnswer = draft.selected.length > 0 || draft.custom.trim() !== "";
   const options = optionsOf(current);
-  const eyebrow = current.header?.trim() || "提问";
+  const eyebrow = current.header?.trim() || t("question.eyebrow");
 
   const update = (next: QuestionDraft) => {
     setDrafts((previous) => ({ ...previous, [current.id]: next }));
@@ -97,7 +99,7 @@ export function QuestionCard({
       data-minimized={minimized || undefined}
       role="dialog"
       aria-modal="true"
-      aria-label="等待你的回答"
+      aria-label={t("question.waiting")}
       tabIndex={0}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
@@ -118,8 +120,8 @@ export function QuestionCard({
         <button
           type="button"
           className="question-minimize"
-          aria-label={minimized ? "展开问题卡片" : "收起问题卡片"}
-          title={minimized ? "展开" : "收起"}
+          aria-label={minimized ? t("question.expand") : t("question.collapse")}
+          title={minimized ? t("question.expandShort") : t("question.collapseShort")}
           aria-expanded={!minimized}
           onClick={() => setMinimized((value) => !value)}
         >
@@ -133,8 +135,8 @@ export function QuestionCard({
         <button
           type="button"
           className="question-close"
-          aria-label="关闭提问"
-          title="关闭"
+          aria-label={t("question.close")}
+          title={t("common.close")}
           onClick={onCancel}
         >
           <X size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -146,7 +148,7 @@ export function QuestionCard({
           <div className="question-body">
             <div className="question-text">{current.question}</div>
             {options.length > 0 ? (
-              <div className="question-options" role="group" aria-label="选项">
+              <div className="question-options" role="group" aria-label={t("question.options")}>
                 {options.map((option, optionIndex) => {
                   const selected = draft.selected.includes(option.label);
                   const parsed = parseRecommendedLabel(option.label);
@@ -164,7 +166,7 @@ export function QuestionCard({
                         <span className="question-option-label">
                           {parsed.label}
                           {parsed.recommended ? (
-                            <span className="question-option-recommended">推荐</span>
+                            <span className="question-option-recommended">{t("question.recommended")}</span>
                           ) : null}
                         </span>
                         {option.description ? (
@@ -186,7 +188,7 @@ export function QuestionCard({
               className="question-input"
               type="text"
               value={draft.custom}
-              placeholder="输入你的答案"
+              placeholder={t("question.answerPlaceholder")}
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => update({ ...draft, custom: event.target.value })}
@@ -205,7 +207,7 @@ export function QuestionCard({
                 <button
                   type="button"
                   className="question-page"
-                  aria-label="上一题"
+                  aria-label={t("question.prev")}
                   disabled={index === 0}
                   onClick={() => setIndex((value) => Math.max(0, value - 1))}
                 >
@@ -217,7 +219,7 @@ export function QuestionCard({
                 <button
                   type="button"
                   className="question-page"
-                  aria-label="下一题"
+                  aria-label={t("question.next")}
                   disabled={last}
                   onClick={() => setIndex((value) => value + 1)}
                 >
@@ -227,7 +229,7 @@ export function QuestionCard({
             ) : null}
             <span className="question-actions-end">
               <button type="button" className="question-skip" onClick={skip}>
-                跳过
+                {t("question.skip")}
               </button>
               <button
                 type="button"
@@ -235,7 +237,7 @@ export function QuestionCard({
                 disabled={!last && !hasAnswer}
                 onClick={submit}
               >
-                {last ? "提交" : "下一题"}
+                {last ? t("question.submit") : t("question.next")}
               </button>
             </span>
           </div>

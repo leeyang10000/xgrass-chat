@@ -2,6 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { normalizeLocale, translate } from "./translate.ts";
 
+test("new interface keys reach both dictionaries", () => {
+  assert.equal(translate("en", "settings.nav.about"), "About");
+  assert.equal(translate("en", "composer.placeholder"), "How can I help?");
+  assert.equal(translate("en", "user.queued"), "Queued");
+  assert.equal(translate("en", "queue.title", { count: 2 }), "2 queued messages");
+  assert.equal(
+    translate("en", "provider.validation.idRequired"),
+    "Provider ID cannot be empty",
+  );
+  assert.notEqual(translate("zh", "settings.nav.about"), "settings.nav.about");
+});
+
 test("unknown locales fall back to Chinese", () => {
   assert.equal(normalizeLocale("en"), "en");
   assert.equal(normalizeLocale("zh"), "zh");

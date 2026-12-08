@@ -1,8 +1,11 @@
+import { useState } from "react";
 import { FileCode2, FileImage, FileText } from "lucide-react";
 import type { ReminderEntry, UserEntry } from "../types";
 import { formatTime } from "../format";
 import { Icon } from "../icons";
 import { copyText } from "../clipboard";
+import { useLocale } from "../lib/locale";
+import { ImageLightbox } from "./ImageLightbox";
 import { ScheduleCard } from "./ScheduleCard";
 
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"]);
@@ -32,8 +35,11 @@ export function UserRow({
   entry: UserEntry;
   latest?: boolean;
 }) {
+  const { t } = useLocale();
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const attachments = entry.attachments || [];
   return (
+    <>
     <div className="user-row">
       <div className="user-stack">
         {attachments.length > 0 ? (
@@ -42,9 +48,17 @@ export function UserRow({
               const key = `${attachment.name}-${index}`;
               if (attachment.previewUrl) {
                 return (
-                  <span className="user-image" key={key} title={attachment.name}>
+                  <button
+                    type="button"
+                    className="user-image"
+                    key={key}
+                    title={attachment.name}
+                    onClick={() =>
+                      setLightbox({ src: attachment.previewUrl ?? "", alt: attachment.name })
+                    }
+                  >
                     <img src={attachment.previewUrl} alt={attachment.name} />
-                  </span>
+                  </button>
                 );
               }
               const extension = extensionOf(attachment.name);
@@ -60,7 +74,7 @@ export function UserRow({
                   <span className="user-file-body">
                     <span className="user-file-name">{attachment.name}</span>
                     <span className="user-file-meta">
-                      {extension ? extension.toUpperCase() : "文件"}
+                      {extension ? extension.toUpperCase() : t("common.file")}
                     </span>
                   </span>
                 </span>
@@ -71,13 +85,12 @@ export function UserRow({
         {entry.text.trim() ? <div className="user-bubble">{entry.text}</div> : null}
         <div className={`user-meta ${latest ? "is-latest" : ""}`}>
           <span className="user-meta-time">{formatTime(entry.timestamp)}</span>
-          {entry.queued ? <span className="user-queued">已排队</span> : null}
           {entry.text.trim() ? (
             <button
               type="button"
               className="action-button action-icon"
-              aria-label="复制"
-              title="复制"
+              aria-label={t("common.copy")}
+              title={t("common.copy")}
               onClick={() => void copyText(entry.text)}
             >
               <Icon name="copy" size={16} />
@@ -86,6 +99,15 @@ export function UserRow({
         </div>
       </div>
     </div>
+    {lightbox ? (
+      <ImageLightbox
+        src={lightbox.src}
+        alt={lightbox.alt}
+        caption={lightbox.alt}
+        onClose={() => setLightbox(null)}
+      />
+    ) : null}
+    </>
   );
 }
 

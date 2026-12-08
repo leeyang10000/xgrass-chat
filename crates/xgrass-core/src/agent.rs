@@ -672,6 +672,30 @@ impl ChatService {
         self.deliver(rpi_agent::AgentMessage::User(message))
     }
 
+    /// Interject one user message into the active run. The agent injects it
+    /// before its next model call instead of waiting for the run to stop.
+    pub fn steer_user_message(
+        &self,
+        text: impl Into<String>,
+        attachments: Vec<AttachmentInput>,
+    ) -> Result<(), String> {
+        let text = text.into();
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("message is empty".into());
+        }
+        if !self.is_busy() {
+            return Err("no active run to steer".into());
+        }
+        let content = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            ensure_provider_configured(&runtime.config)?;
+            build_user_content(&runtime.config, &text, &attachments)?
+        };
+        let message = UserMessage::new(content, Utc::now().timestamp_millis());
+        self.agent().steer(AgentMessage::User(message));
+        Ok(())
+    }
+
     pub fn abort(&self) {
         self.agent().abort();
     }

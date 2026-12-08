@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Bot,
   Folder,
+  Info,
   Monitor,
   Moon,
   Palette as PaletteIcon,
   Sun,
   X,
 } from "lucide-react";
+import { getName, getVersion } from "@tauri-apps/api/app";
 import {
   CHAT_FONT_SIZES,
   detectChatFontSize,
@@ -35,7 +37,7 @@ const THEME_OPTIONS: Array<{
   { id: "system", key: "appearance.theme.system", icon: Monitor },
 ];
 
-type SettingsSection = "appearance" | "model" | "agent";
+type SettingsSection = "appearance" | "model" | "agent" | "about";
 
 export function SettingsDialog({
   open,
@@ -146,11 +148,22 @@ export function SettingsDialog({
               <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
               <span>{t("settings.nav.agent")}</span>
             </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
+              aria-current={section === "about" ? "page" : undefined}
+              onClick={() => setSection("about")}
+            >
+              <Info size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.about")}</span>
+            </button>
           </nav>
 
           <div className="dialog-panel">
             {section === "appearance" ? (
               <AppearancePane />
+            ) : section === "about" ? (
+              <AboutPane />
             ) : loading ? (
               <div className="settings-loading">{t("settings.loading")}</div>
             ) : view && (section === "agent" || providers) ? (
@@ -176,6 +189,45 @@ export function SettingsDialog({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** App identity from the shell, with the browser preview's own defaults. */
+function AboutPane() {
+  const { t } = useLocale();
+  const [name, setName] = useState("Xgrass Chat");
+  const [version, setVersion] = useState("0.1.0");
+
+  useEffect(() => {
+    if (!transport.isTauri) return;
+    let disposed = false;
+    void Promise.all([getName(), getVersion()])
+      .then(([appName, appVersion]) => {
+        if (disposed) return;
+        if (appName) setName(appName);
+        if (appVersion) setVersion(appVersion);
+      })
+      .catch(() => {
+        // Keep the product defaults when the shell cannot answer.
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  return (
+    <div className="settings-form about-pane">
+      <div className="about-head">
+        <span className="about-mark" aria-hidden="true" />
+        <div className="about-heading">
+          <h2 className="about-name">{name}</h2>
+          <span className="about-version">
+            {t("about.version")} {version}
+          </span>
+        </div>
+      </div>
+      <p className="about-description">{t("about.description")}</p>
     </div>
   );
 }

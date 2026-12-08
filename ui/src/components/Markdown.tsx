@@ -1,16 +1,7 @@
-import { memo } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { MarkdownText, type MarkdownLabels } from "../markdown/MarkdownText";
-
-const LABELS: MarkdownLabels = {
-  code: {
-    codeLabel: "代码块",
-    copyLabel: "复制",
-    copiedLabel: "已复制",
-    wrapLabel: "自动换行",
-    unwrapLabel: "取消换行",
-  },
-  footnotes: "脚注",
-};
+import { useLocale } from "../lib/locale";
+import { ImageLightbox } from "./ImageLightbox";
 
 /**
  * Assistant Markdown over the Harness incremental mdast pipeline: GFM while
@@ -26,12 +17,42 @@ export const Markdown = memo(function Markdown({
   variant?: "default" | "compact";
   streaming?: boolean;
 }) {
+  const { t } = useLocale();
+  const [preview, setPreview] = useState<{ src: string; alt: string } | null>(null);
+  const openImage = useCallback((src: string, alt: string) => {
+    setPreview({ src, alt });
+  }, []);
+  // The streaming renderer keys off label identity; a fresh object every token
+  // would reset its frozen prefix, so rebuild only when the locale changes.
+  const labels = useMemo<MarkdownLabels>(
+    () => ({
+      code: {
+        codeLabel: t("markdown.code"),
+        copyLabel: t("markdown.copy"),
+        copiedLabel: t("markdown.copied"),
+        wrapLabel: t("markdown.wrap"),
+        unwrapLabel: t("markdown.unwrap"),
+      },
+      footnotes: t("markdown.footnotes"),
+    }),
+    [t],
+  );
   return (
-    <MarkdownText
-      text={text}
-      labels={LABELS}
-      streaming={streaming}
-      variant={variant === "compact" ? "compact" : "body"}
-    />
+    <>
+      <MarkdownText
+        text={text}
+        labels={labels}
+        streaming={streaming}
+        variant={variant === "compact" ? "compact" : "body"}
+        onImageClick={openImage}
+      />
+      {preview ? (
+        <ImageLightbox
+          src={preview.src}
+          alt={preview.alt}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
+    </>
   );
 });

@@ -7,6 +7,7 @@ import { historyToEntries } from "./history";
 import type {
   ApprovalAsk,
   AssistantEntry,
+  AttachmentRef,
   ChatEvent,
   Entry,
   ProvidersPayload,
@@ -19,7 +20,9 @@ import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
 import type { Permission } from "./components/composer/PermissionChip";
 import { saveChatFontSize } from "./lib/chatFont";
+import { useLocale } from "./lib/locale";
 import { ReminderRow, UserRow } from "./components/UserRow";
+import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Icon } from "./icons";
 import {
@@ -30,6 +33,7 @@ import {
   assistantSteps,
   assistantText,
   finishThinking,
+  liveAssistantIndex,
   newAssistant,
   pushInject,
   startThinking,
@@ -70,10 +74,38 @@ function mergeSchedule(list: ScheduleRecord[], schedule: ScheduleRecord): Schedu
   return next;
 }
 
-const SUGGESTIONS = [
-  "创建一个每天 9 点的喝水提醒",
-  "看看当前工作区里有什么",
-  "帮我写一个 README",
+/** Build the transcript attachment list, including live image previews. */
+function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
+  if (picked.length === 0) return undefined;
+  return picked.map((file) => ({
+    name: file.name,
+    path: "",
+    previewUrl: file.type.startsWith("image/")
+      ? URL.createObjectURL(file)
+      : undefined,
+  }));
+}
+
+/** Paint one outgoing user row; queued messages use their original id/time. */
+function userEntry(
+  text: string,
+  picked: File[],
+  options: { id?: string; timestamp?: number; queued?: boolean } = {},
+): UserEntry {
+  return {
+    kind: "user",
+    id: options.id ?? uid("user"),
+    text,
+    timestamp: options.timestamp ?? Date.now(),
+    attachments: attachmentRefs(picked),
+    queued: options.queued,
+  };
+}
+
+const SUGGESTION_KEYS = [
+  "suggestion.reminder",
+  "suggestion.workspace",
+  "suggestion.readme",
 ];
 
 const dragRegion = transport.isTauri
@@ -107,10 +139,12 @@ function closeLiveTurn(assistant: AssistantEntry): AssistantEntry {
 }
 
 export default function App() {
+  const { t } = useLocale();
   const [entries, setEntries] = useState<Entry[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
+  const [queue, setQueue] = useState<QueuedMessage[]>([]);
   const [running, setRunning] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -135,6 +169,13 @@ export default function App() {
   const followRef = useRef(true);
   const followFrameRef = useRef<number | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  // Queue writes happen from transport callbacks too, so the ref is the
+  // synchronous source of truth and state only drives rendering.
+  const queueRef = useRef<QueuedMessage[]>([]);
+  const commitQueue = useCallback((next: QueuedMessage[]) => {
+    queueRef.current = next;
+    setQueue(next);
+  }, []);
   // Streaming text/thinking deltas land here and reach React at most once per
   // animation frame. Every non-delta event flushes first so ordering (and the
   // turn's final text) stays exact. Consecutive deltas of the same kind merge,
@@ -247,82 +288,138 @@ export default function App() {
   }, [flushDeltas]);
 
   /**
-   * Paint one outgoing user message and hand it to the backend. A queued
-   * follow-up closes the live turn first; an immediate run opens a fresh
-   * assistant row after the user entry.
+   * Paint one outgoing user message and hand it to the backend. An immediate
+   * run opens a fresh assistant row after the user entry.
    */
   const launch = useCallback(
     (
       text: string,
       picked: File[],
-      options: { queued: boolean; entry?: UserEntry; now?: boolean },
+      options: { entry?: UserEntry; now?: boolean; keepDraft?: boolean } = {},
     ) => {
-      const queued = options.queued;
-      const entry: UserEntry =
-        options.entry ?? {
-          kind: "user",
-          id: uid("user"),
-          text,
-          timestamp: Date.now(),
-          attachments: picked.length
-            ? picked.map((file) => ({
-                name: file.name,
-                path: "",
-                previewUrl: file.type.startsWith("image/")
-                  ? URL.createObjectURL(file)
-                  : undefined,
-              }))
-            : undefined,
-          queued,
-        };
-      setEntries((previous) => {
-        if (queued) {
-          // A follow-up is admitted after the current turn settles. Close the
-          // in-flight assistant entry so its later output can appear below the
-          // queued message instead of growing above it.
-          const closed = withLiveAssistant(previous, closeLiveTurn, false);
-          return [...closed, entry];
-        }
-        // Paint the turn immediately so a send failure has a row to land on.
-        return [...previous, entry, newAssistant()];
-      });
-      if (!options.entry) {
+      const entry: UserEntry = options.entry ?? userEntry(text, picked);
+      // Paint the turn immediately so a send failure has a row to land on.
+      setEntries((previous) => [...previous, entry, newAssistant()]);
+      if (!options.entry && !options.keepDraft) {
         setDraft("");
         setFiles([]);
         followRef.current = true;
         setShowBack(false);
         scheduleTranscriptFollow();
       }
-      if (!queued) {
-        abortedRef.current = false;
-        setRunning(true);
-        setNow(Date.now());
-      }
+      abortedRef.current = false;
+      setRunning(true);
+      setNow(Date.now());
       transport.send(text, picked, options.now).catch((error) => {
-        setFiles((current) => (current.length ? current : picked));
-        const message = (error as Error).message || String(error);
-        if (!queued) {
-          setRunning(false);
+        if (!options.keepDraft) {
+          setFiles((current) => (current.length ? current : picked));
         }
-        setEntries((previous) => {
-          const failed = (assistant: AssistantEntry): AssistantEntry => ({
+        const message = (error as Error).message || String(error);
+        setRunning(false);
+        setEntries((previous) =>
+          withLiveAssistant(previous, (assistant) => ({
             ...assistant,
             live: false,
             finalized: true,
             error: message,
             stopReason: "error",
-          });
-          if (queued) {
-            // The failure belongs to the follow-up message, so put its error
-            // below that message instead of hijacking the in-flight turn.
-            return [...previous, failed(newAssistant())];
-          }
-          return withLiveAssistant(previous, failed);
-        });
+          })),
+        );
       });
     },
     [scheduleTranscriptFollow],
   );
+
+  /**
+   * Interrupt the live run and start a fresh turn with one message. The row is
+   * painted immediately; the send is held until the aborted run reports `done`
+   * so the backend never treats it as a queued follow-up.
+   */
+  const beginImmediate = useCallback(
+    (text: string, picked: File[], entry: UserEntry) => {
+      // Commit every delta already received before the new row is inserted, so
+      // the interrupted reply keeps everything it has shown instead of losing
+      // the last buffered frame to the abort.
+      flushDeltas();
+      setEntries((previous) => [...previous, entry]);
+      pendingImmediateRef.current = { text, files: picked, entry };
+      abortedRef.current = true;
+      setApprovalQueue([]);
+      setQuestionQueue([]);
+      void transport.abort().catch(() => {
+        // The run may already be idle; fall back to sending immediately so the
+        // message is not stranded.
+        const pending = pendingImmediateRef.current;
+        if (!pending) return;
+        pendingImmediateRef.current = null;
+        setEntries((previous) => withLiveAssistant(previous, closeLiveTurn, false));
+        launch(pending.text, pending.files, {
+          entry: pending.entry,
+          now: true,
+        });
+      });
+    },
+    [flushDeltas, launch],
+  );
+
+  /** Send the next queued message as its own turn once the live run settles. */
+  const flushQueued = useCallback(() => {
+    const [next, ...rest] = queueRef.current;
+    if (!next) return;
+    commitQueue(rest);
+    launch(next.text, next.files, {
+      entry: userEntry(next.text, next.files, {
+        id: next.id,
+        timestamp: next.createdAt,
+      }),
+      keepDraft: true,
+      // `done` can arrive just before the backend clears `busy`; the now path
+      // waits for that clear so the follow-up cannot sit in a dead queue.
+      now: true,
+    });
+  }, [commitQueue, launch]);
+
+  /**
+   * Interject every queued message into the live run. The rows move into the
+   * transcript under the current reply, and the agent injects them before its
+   * next model call instead of waiting for the run to stop.
+   */
+  const interjectQueue = useCallback(() => {
+    if (!running || queueRef.current.length === 0) return;
+    const pending = queueRef.current;
+    commitQueue([]);
+    // Paint the rows first so a turn-start that races the injection still
+    // opens its assistant below them.
+    setEntries((previous) => [
+      ...previous,
+      ...pending.map((message) =>
+        userEntry(message.text, message.files, {
+          id: message.id,
+          timestamp: message.createdAt,
+        }),
+      ),
+    ]);
+    followRef.current = true;
+    setShowBack(false);
+    scheduleTranscriptFollow();
+    void (async () => {
+      const failed: QueuedMessage[] = [];
+      for (const message of pending) {
+        try {
+          await transport.steer(message.text, message.files);
+        } catch {
+          failed.push(message);
+        }
+      }
+      if (failed.length > 0) {
+        const failedIds = new Set(failed.map((message) => message.id));
+        setEntries((previous) =>
+          previous.filter((entry) => !failedIds.has(entry.id)),
+        );
+        commitQueue([...failed, ...queueRef.current]);
+      }
+    })();
+  }, [commitQueue, running, scheduleTranscriptFollow]);
 
   const handleEvent = useCallback(
     (event: ChatEvent) => {
@@ -353,9 +450,33 @@ export default function App() {
           setApprovalQueue([]);
           setQuestionQueue([]);
           abortedRef.current = false;
-          setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => startTurn(assistant)),
-          );
+          setEntries((previous) => {
+            // An interjected message sits below the still-live row. Settle that
+            // row and open a fresh assistant under the new messages instead of
+            // growing the old reply across them.
+            const liveIndex = liveAssistantIndex(previous);
+            const userAfter =
+              liveIndex !== -1 &&
+              previous
+                .slice(liveIndex + 1)
+                .some((entry) => entry.kind === "user");
+            if (!userAfter) {
+              return withLiveAssistant(previous, (assistant) => startTurn(assistant));
+            }
+            const next = [...previous];
+            const live = next[liveIndex] as AssistantEntry;
+            // Never drop the interrupted row: even when it has no blocks yet,
+            // keeping it makes the interruption explicit instead of silently
+            // swallowing whatever the previous turn had already produced.
+            next[liveIndex] = {
+              ...live,
+              live: false,
+              finalized: true,
+              durationMs: Math.max(1, Date.now() - live.startedAt),
+              stopReason: live.error ? "error" : "stop",
+            };
+            return [...next, startTurn(newAssistant())];
+          });
           break;
 
         case "thinking-start":
@@ -548,10 +669,12 @@ export default function App() {
             if (pending) {
               pendingImmediateRef.current = null;
               launch(pending.text, pending.files, {
-                queued: false,
                 entry: pending.entry,
                 now: true,
               });
+            } else if (!abortedRef.current && queueRef.current.length > 0) {
+              // A manual stop keeps the queue parked until the user resumes it.
+              flushQueued();
             }
           }
           break;
@@ -571,7 +694,7 @@ export default function App() {
           break;
       }
     },
-    [flushDeltas, scheduleFlush, launch],
+    [flushDeltas, scheduleFlush, launch, flushQueued],
   );
 
   useEffect(
@@ -634,10 +757,36 @@ export default function App() {
     };
   }, [scheduleTranscriptFollow]);
 
+  const enqueue = (text: string, picked: File[]) => {
+    commitQueue([
+      ...queueRef.current,
+      {
+        id: uid("queued"),
+        text,
+        files: picked,
+        createdAt: Date.now(),
+      },
+    ]);
+    setDraft("");
+    setFiles([]);
+    setFocusSignal((value) => value + 1);
+  };
+
   const submit = (alternate = false) => {
     const text = draft.trim();
     const picked = files;
-    if (!text && picked.length === 0) return;
+    if (running && alternate && queueRef.current.length > 0) {
+      // Cmd/Ctrl+Enter interjects the whole queue (plus the current draft)
+      // instead of waiting for the live run to finish.
+      if (text || picked.length > 0) enqueue(text, picked);
+      interjectQueue();
+      return;
+    }
+    if (!text && picked.length === 0) {
+      // Enter on an empty composer resumes a parked queue after a stop.
+      if (!running && queueRef.current.length > 0) flushQueued();
+      return;
+    }
     if (running) {
       // Cmd/Ctrl+Enter uses the other choice; Enter and the send button use
       // the saved preference.
@@ -645,57 +794,25 @@ export default function App() {
       if (mode === "now") {
         // Another immediate message is already waiting for the aborted run.
         if (pendingImmediateRef.current) {
-          launch(text, picked, { queued: true });
+          enqueue(text, picked);
           return;
         }
         // Paint the message right away; it is handed to the backend once the
         // aborted turn reports `done`, so it starts a fresh run instead of
         // becoming a follow-up.
-        const entry: UserEntry = {
-          kind: "user",
-          id: uid("user"),
-          text,
-          timestamp: Date.now(),
-          attachments: picked.length
-            ? picked.map((file) => ({
-                name: file.name,
-                path: "",
-                previewUrl: file.type.startsWith("image/")
-                  ? URL.createObjectURL(file)
-                  : undefined,
-              }))
-            : undefined,
-          queued: false,
-        };
-        setEntries((previous) => [...previous, entry]);
+        const entry = userEntry(text, picked);
         setDraft("");
         setFiles([]);
         followRef.current = true;
         setShowBack(false);
         scheduleTranscriptFollow();
-        pendingImmediateRef.current = { text, files: picked, entry };
-        abortedRef.current = true;
-        setApprovalQueue([]);
-        setQuestionQueue([]);
-        void transport.abort().catch(() => {
-          // The run may already be idle; fall back to sending immediately so
-          // the message is not stranded.
-          const pending = pendingImmediateRef.current;
-          if (!pending) return;
-          pendingImmediateRef.current = null;
-          setEntries((previous) => withLiveAssistant(previous, closeLiveTurn, false));
-          launch(pending.text, pending.files, {
-            queued: false,
-            entry: pending.entry,
-            now: true,
-          });
-        });
+        beginImmediate(text, picked, entry);
         return;
       }
-      launch(text, picked, { queued: true });
+      enqueue(text, picked);
       return;
     }
-    launch(text, picked, { queued: false });
+    launch(text, picked);
   };
 
   const stop = () => {
@@ -747,6 +864,54 @@ export default function App() {
       // The run may have been aborted; nothing else to announce.
     });
   }, [question]);
+
+  const editQueued = useCallback(
+    (id: string, text: string) => {
+      const target = queueRef.current.find((item) => item.id === id);
+      if (!target) return;
+      if (!text && target.files.length === 0) {
+        commitQueue(queueRef.current.filter((item) => item.id !== id));
+        return;
+      }
+      commitQueue(
+        queueRef.current.map((item) => (item.id === id ? { ...item, text } : item)),
+      );
+    },
+    [commitQueue],
+  );
+
+  const removeQueued = useCallback(
+    (id: string) => {
+      commitQueue(queueRef.current.filter((item) => item.id !== id));
+    },
+    [commitQueue],
+  );
+
+  /**
+   * Send one queued message immediately. A live run is interrupted and the
+   * message starts a fresh turn; an idle session simply starts that turn now.
+   */
+  const sendQueued = useCallback(
+    (id: string) => {
+      const message = queueRef.current.find((item) => item.id === id);
+      if (!message) return;
+      if (running && pendingImmediateRef.current) return;
+      commitQueue(queueRef.current.filter((item) => item.id !== id));
+      const entry = userEntry(message.text, message.files, {
+        id: message.id,
+        timestamp: message.createdAt,
+      });
+      if (!running) {
+        launch(message.text, message.files, { entry, keepDraft: true });
+        return;
+      }
+      followRef.current = true;
+      setShowBack(false);
+      scheduleTranscriptFollow();
+      beginImmediate(message.text, message.files, entry);
+    },
+    [beginImmediate, commitQueue, launch, running, scheduleTranscriptFollow],
+  );
 
   const saveWorkdir = useCallback(async (next: string) => {
     const saved = await transport.applySettings({ workdir: next });
@@ -842,8 +1007,8 @@ export default function App() {
           <button
             type="button"
             className="settings-trigger"
-            aria-label="设置"
-            title="设置"
+            aria-label={t("app.settings")}
+            title={t("app.settings")}
             aria-haspopup="dialog"
             aria-expanded={settingsOpen}
             onClick={() => setSettingsOpen(true)}
@@ -856,7 +1021,7 @@ export default function App() {
 
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>
-          {!loaded ? <div className="loading">正在载入对话…</div> : null}
+          {!loaded ? <div className="loading">{t("app.loading")}</div> : null}
           {loaded && entries.length === 0 ? (
             <EmptyState onPick={pickSuggestion} />
           ) : null}
@@ -890,7 +1055,7 @@ export default function App() {
 
       {showBack ? (
         <div className="back-bottom">
-          <button type="button" aria-label="回到底部" onClick={backToBottom}>
+          <button type="button" aria-label={t("app.backToBottom")} onClick={backToBottom}>
             <Icon name="chevron" size={16} />
           </button>
         </div>
@@ -900,6 +1065,7 @@ export default function App() {
         running={running}
         value={draft}
         files={files}
+        queue={queue}
         workdir={workdir}
         providers={providers}
         modelBusy={modelBusy}
@@ -910,6 +1076,9 @@ export default function App() {
         busySend={busySend}
         onChange={setDraft}
         onFilesChange={setFiles}
+        onQueueEdit={editQueued}
+        onQueueRemove={removeQueued}
+        onQueueSend={sendQueued}
         onSend={submit}
         onStop={stop}
         onWorkdirSave={saveWorkdir}
@@ -933,6 +1102,7 @@ export default function App() {
 }
 
 function WindowControls() {
+  const { t } = useLocale();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -972,8 +1142,8 @@ function WindowControls() {
       <button
         type="button"
         className="window-btn"
-        aria-label="最小化"
-        title="最小化"
+        aria-label={t("window.minimize")}
+        title={t("window.minimize")}
         onClick={() => void win.minimize()}
       >
         <Minus size={14} strokeWidth={1.5} aria-hidden="true" />
@@ -981,8 +1151,8 @@ function WindowControls() {
       <button
         type="button"
         className="window-btn"
-        aria-label={maximized ? "还原" : "最大化"}
-        title={maximized ? "还原" : "最大化"}
+        aria-label={maximized ? t("window.restore") : t("window.maximize")}
+        title={maximized ? t("window.restore") : t("window.maximize")}
         onClick={() => void win.toggleMaximize()}
       >
         {maximized ? (
@@ -994,8 +1164,8 @@ function WindowControls() {
       <button
         type="button"
         className="window-btn window-btn-close"
-        aria-label="关闭"
-        title="关闭"
+        aria-label={t("window.close")}
+        title={t("window.close")}
         onClick={() => void win.close()}
       >
         <X size={15} strokeWidth={1.5} aria-hidden="true" />
@@ -1005,17 +1175,21 @@ function WindowControls() {
 }
 
 function EmptyState({ onPick }: { onPick: (text: string) => void }) {
+  const { t } = useLocale();
   return (
     <section className="empty">
       <div className="empty-mark" aria-hidden="true" />
-      <div className="empty-title">有什么可以帮你？</div>
-      <div className="empty-sub">写消息、看文件、跑命令，或者创建一个提醒。</div>
+      <div className="empty-title">{t("empty.title")}</div>
+      <div className="empty-sub">{t("empty.sub")}</div>
       <div className="suggestions">
-        {SUGGESTIONS.map((text) => (
-          <button key={text} type="button" className="suggestion" onClick={() => onPick(text)}>
-            {text}
-          </button>
-        ))}
+        {SUGGESTION_KEYS.map((key) => {
+          const text = t(key);
+          return (
+            <button key={key} type="button" className="suggestion" onClick={() => onPick(text)}>
+              {text}
+            </button>
+          );
+        })}
       </div>
     </section>
   );

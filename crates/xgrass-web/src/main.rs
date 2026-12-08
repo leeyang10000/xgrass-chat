@@ -57,6 +57,7 @@ async fn main() {
     let index = ui_dir.join("index.html");
     let app = Router::new()
         .route("/api/chat", post(chat))
+        .route("/api/steer", post(steer))
         .route("/api/abort", post(abort))
         .route("/api/approval", post(answer_approval))
         .route("/api/question", post(answer_question))
@@ -114,6 +115,22 @@ async fn chat(
             .send_user_message(request.text, request.attachments)
     };
     match result {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+async fn steer(
+    State(state): State<AppState>,
+    Json(request): Json<ChatRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .steer_user_message(request.text, request.attachments)
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (
             StatusCode::BAD_REQUEST,

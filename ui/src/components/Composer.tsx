@@ -13,6 +13,47 @@ import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
 import { QuestionCard } from "./composer/QuestionCard";
 import { WorkdirChip } from "./composer/WorkdirChip";
+import { QueuePanel, type QueuedMessage } from "./QueuePanel";
+import { useLocale } from "../lib/locale";
+import { transport } from "../transport";
+
+/** Best-effort MIME type for files read from a Tauri drop. */
+const MIME_BY_EXTENSION: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  avif: "image/avif",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  json: "application/json",
+  csv: "text/csv",
+};
+
+function mimeForName(name: string): string {
+  const index = name.lastIndexOf(".");
+  if (index <= 0) return "application/octet-stream";
+  return MIME_BY_EXTENSION[name.slice(index + 1).toLowerCase()] ?? "application/octet-stream";
+}
+
+/** Read one OS-dropped path through the Tauri shell into a web File. */
+async function fileFromPath(path: string): Promise<File | null> {
+  try {
+    const payload = await transport.readLocalFile(path);
+    const binary = atob(payload.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return new File([bytes], payload.name, { type: mimeForName(payload.name) });
+  } catch {
+    return null;
+  }
+}
 
 type DictationResult = {
   isFinal: boolean;
@@ -66,6 +107,7 @@ export function Composer({
   running,
   value,
   files,
+  queue,
   workdir,
   providers,
   modelBusy,
@@ -76,6 +118,9 @@ export function Composer({
   busySend,
   onChange,
   onFilesChange,
+  onQueueEdit,
+  onQueueRemove,
+  onQueueSend,
   onSend,
   onStop,
   onWorkdirSave,
@@ -92,6 +137,7 @@ export function Composer({
   running: boolean;
   value: string;
   files: File[];
+  queue: QueuedMessage[];
   workdir: string;
   providers: ProvidersPayload | null;
   modelBusy: boolean;
@@ -102,6 +148,9 @@ export function Composer({
   busySend: "queue" | "now";
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
+  onQueueEdit: (id: string, text: string) => void;
+  onQueueRemove: (id: string) => void;
+  onQueueSend: (id: string) => void;
   onSend: (alternate?: boolean) => void;
   onStop: () => void;
   onWorkdirSave: (workdir: string) => Promise<void>;
@@ -115,12 +164,18 @@ export function Composer({
   onAnswerQuestion: (answers: QuestionAnswer[]) => void;
   onCancelQuestion: () => void;
 }) {
+  const { t } = useLocale();
   const textarea = useRef<HTMLTextAreaElement>(null);
   const approvalCard = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const dictation = useRef<Dictation | null>(null);
   const dictationBase = useRef("");
+  const addFilesRef = useRef<(selected: FileList | File[] | null) => void>(() => {});
+  const blockedRef = useRef(false);
+  // The HTML5 drop handler runs first; the native Tauri fallback skips a drop it
+  // already saw so the same files are never added twice.
+  const htmlDropAtRef = useRef(0);
 
   const [expanded, setExpanded] = useState(false);
   const [workdirOpen, setWorkdirOpen] = useState(false);
@@ -176,9 +231,51 @@ export function Composer({
     };
   }, []);
 
+  // Tauri's native drag events carry absolute paths instead of a FileList.
+  // With `dragDropEnabled: false` the HTML5 path is primary; this fallback
+  // covers platforms where the native event still fires.
+  useEffect(() => {
+    if (!transport.isTauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === "leave") {
+            setDragDepth(0);
+            return;
+          }
+          if (payload.type !== "drop") return;
+          if (Date.now() - htmlDropAtRef.current < 1000) return;
+          setDragDepth(0);
+          if (blockedRef.current) return;
+          void Promise.all(payload.paths.map((path) => fileFromPath(path)))
+            .then((picked) => {
+              addFilesRef.current(picked.filter((file): file is File => file !== null));
+            })
+            .catch(() => {
+              // A path that disappears mid-drop is simply skipped.
+            });
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // The browser preview has no webview drag events.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const canSend = Boolean(value.trim()) || files.length > 0;
   const blocked = Boolean(approval) || Boolean(question);
-  const dragging = dragDepth > 0 && !running && !blocked;
+  const dragging = dragDepth > 0 && !blocked;
+  blockedRef.current = blocked;
 
   const stopDictation = useCallback(() => {
     dictation.current?.stop();
@@ -261,6 +358,7 @@ export function Composer({
     }
     onFilesChange(next);
   };
+  addFilesRef.current = addFiles;
 
   const removeFile = (target: File) => {
     onFilesChange(
@@ -276,7 +374,7 @@ export function Composer({
     Array.from(event.dataTransfer?.types ?? []).includes("Files");
 
   const handleDragEnter = (event: ReactDragEvent) => {
-    if (!dragHasFiles(event) || running || blocked) return;
+    if (!dragHasFiles(event) || blocked) return;
     event.preventDefault();
     setDragDepth((depth) => depth + 1);
   };
@@ -284,7 +382,7 @@ export function Composer({
   const handleDragOver = (event: ReactDragEvent) => {
     if (!dragHasFiles(event)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = running || blocked ? "none" : "copy";
+    event.dataTransfer.dropEffect = blocked ? "none" : "copy";
   };
 
   const handleDragLeave = (event: ReactDragEvent) => {
@@ -296,7 +394,9 @@ export function Composer({
     if (!dragHasFiles(event)) return;
     event.preventDefault();
     setDragDepth(0);
-    if (running || blocked) return;
+    htmlDropAtRef.current = Date.now();
+    if (blocked) return;
+    // A drop during a run attaches the files to the next draft.
     addFiles(event.dataTransfer.files);
   };
 
@@ -315,9 +415,13 @@ export function Composer({
     <button
       type="button"
       className={`composer-icon-button${listening ? " mic-listening" : ""}`}
-      aria-label={listening ? "停止听写" : "语音输入"}
+      aria-label={listening ? t("composer.dictationStop") : t("composer.dictationStart")}
       title={
-        micSupported ? (listening ? "停止听写" : "语音输入") : "当前环境不支持语音输入"
+        micSupported
+          ? listening
+            ? t("composer.dictationStop")
+            : t("composer.dictationStart")
+          : t("composer.dictationUnsupported")
       }
       aria-pressed={listening}
       disabled={!micSupported}
@@ -332,16 +436,16 @@ export function Composer({
   const showStop = running && !canSend;
   const sendTitle = running
     ? busySend === "now"
-      ? "立即发送（停止当前运行）"
-      : "排队发送"
-    : "发送";
+      ? t("composer.sendNow")
+      : t("composer.queue")
+    : t("composer.send");
   const sendButton = (
     <button
       type="button"
       id="send-button"
       className={`send-button ${showStop ? "running" : ""}`}
-      aria-label={showStop ? "停止" : "发送"}
-      title={showStop ? "停止" : sendTitle}
+      aria-label={showStop ? t("composer.stop") : t("composer.send")}
+      title={showStop ? t("composer.stop") : sendTitle}
       disabled={!running && !canSend}
       onClick={showStop ? onStop : () => submit(false)}
     >
@@ -356,6 +460,14 @@ export function Composer({
 
   return (
     <footer className="composer-wrap">
+      {queue.length > 0 ? (
+        <QueuePanel
+          messages={queue}
+          onEdit={onQueueEdit}
+          onRemove={onQueueRemove}
+          onSend={onQueueSend}
+        />
+      ) : null}
       <div
         className={`composer composer-stacked${expanded ? " composer-expanded" : ""}`}
         data-dragging={dragging ? "true" : undefined}
@@ -367,8 +479,8 @@ export function Composer({
         <button
           type="button"
           className="composer-icon-button composer-expand"
-          aria-label={expanded ? "收起编辑区" : "展开编辑区"}
-          title={expanded ? "收起编辑区" : "展开编辑区"}
+          aria-label={expanded ? t("composer.collapse") : t("composer.expand")}
+          title={expanded ? t("composer.collapse") : t("composer.expand")}
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? (
@@ -381,7 +493,9 @@ export function Composer({
         {files.length > 0 && !blocked ? (
           <Attachments files={files} onRemove={removeFile} />
         ) : null}
-        {dragging ? <div className="composer-drop-hint">松开以添加文件</div> : null}
+        {dragging ? (
+          <div className="composer-drop-hint">{t("composer.dropHint")}</div>
+        ) : null}
 
         <div className="composer-row">
           {approval ? (
@@ -390,7 +504,7 @@ export function Composer({
               className="approval-card"
               role="alertdialog"
               aria-modal="true"
-              aria-label="等待审批"
+              aria-label={t("approval.waiting")}
               tabIndex={0}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
@@ -404,12 +518,12 @@ export function Composer({
               }}
             >
               <div className="approval-head">
-                <span className="approval-badge">等待审批</span>
+                <span className="approval-badge">{t("approval.waiting")}</span>
                 <span className="approval-tool">{approval.toolName}</span>
               </div>
               <div className="approval-meta">
                 <span className="approval-permission">
-                  请求权限 <code>{approval.permissions}</code>
+                  {t("approval.requestPermission", { permissions: approval.permissions })}
                 </span>
                 {approval.justification ? (
                   <span className="approval-reason">{approval.justification}</span>
@@ -424,14 +538,14 @@ export function Composer({
                   className="approval-deny"
                   onClick={() => onAnswerApproval(false)}
                 >
-                  拒绝
+                  {t("approval.deny")}
                 </button>
                 <button
                   type="button"
                   className="approval-allow"
                   onClick={() => onAnswerApproval(true)}
                 >
-                  允许一次
+                  {t("approval.allowOnce")}
                 </button>
               </div>
             </div>
@@ -443,13 +557,13 @@ export function Composer({
             />
           ) : (
             <label className="input-wrap">
-              <span className="sr-only">消息</span>
+              <span className="sr-only">{t("composer.message")}</span>
               <textarea
                 ref={textarea}
                 id="input"
                 rows={1}
                 value={value}
-                placeholder="有什么可以帮忙的…"
+                placeholder={t("composer.placeholder")}
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(event) => changeValue(event.target.value)}
@@ -509,7 +623,13 @@ export function Composer({
         </div>
       </div>
 
-      <div className="composer-note">Xgrass 可能会出错，请核查重要信息。</div>
+      <div className="composer-note">
+        {queue.length > 0
+          ? running
+            ? t("queue.interjectHint")
+            : t("queue.resumeHint")
+          : t("composer.note")}
+      </div>
 
       <input
         ref={picker}

@@ -76,6 +76,26 @@ export const transport = {
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
 
+  /** Interject a message into the active run instead of waiting for it to stop. */
+  async steer(text: string, files: File[] = []): Promise<void> {
+    const attachments = await toAttachmentInputs(files);
+    if (isTauri) {
+      await invoke("chat_steer", { text, attachments });
+      return;
+    }
+    const data = await request<{ ok?: boolean; error?: string }>("/api/steer", {
+      method: "POST",
+      body: JSON.stringify({ text, attachments }),
+    });
+    if (data && data.ok === false) throw new Error(data.error || "发送失败");
+  },
+
+  /** Read an OS-dropped absolute path into base64 for the webview. */
+  async readLocalFile(path: string): Promise<{ name: string; data: string }> {
+    if (!isTauri) throw new Error("Local file reads require the desktop app");
+    return invoke("chat_read_file", { path });
+  },
+
   async abort(): Promise<void> {
     if (isTauri) {
       await invoke("chat_abort");

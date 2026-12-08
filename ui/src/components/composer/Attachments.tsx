@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FileCode2, FileImage, FileText, X } from "lucide-react";
+import { useLocale } from "../../lib/locale";
+import { ImageLightbox } from "../ImageLightbox";
 
 const IMAGE_EXTENSIONS = new Set([
   "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif",
@@ -63,6 +65,7 @@ function ImageAttachment({
   onPreview: (file: File, url: string) => void;
   onRemove: (file: File) => void;
 }) {
+  const { t } = useLocale();
   const [url, setUrl] = useState("");
 
   useEffect(() => {
@@ -76,8 +79,8 @@ function ImageAttachment({
       <button
         type="button"
         className="attachment-thumb-open"
-        title={`预览 ${file.name}`}
-        aria-label={`预览 ${file.name}`}
+        title={t("attachment.previewName", { name: file.name })}
+        aria-label={t("attachment.previewName", { name: file.name })}
         disabled={!url}
         onClick={() => url && onPreview(file, url)}
       >
@@ -86,8 +89,8 @@ function ImageAttachment({
       <button
         type="button"
         className="attachment-thumb-remove"
-        aria-label={`移除 ${file.name}`}
-        title="移除"
+        aria-label={t("attachment.removeName", { name: file.name })}
+        title={t("common.remove")}
         onClick={() => onRemove(file)}
       >
         <X size={11} strokeWidth={2.2} aria-hidden="true" />
@@ -105,13 +108,14 @@ function FileAttachment({
   onPreview: (file: File, url: string) => void;
   onRemove: (file: File) => void;
 }) {
+  const { t } = useLocale();
   return (
     <span className="attachment-file">
       <button
         type="button"
         className="attachment-file-open"
-        title={`预览 ${file.name}`}
-        aria-label={`预览 ${file.name}`}
+        title={t("attachment.previewName", { name: file.name })}
+        aria-label={t("attachment.previewName", { name: file.name })}
         onClick={() => onPreview(file, "")}
       >
         <span className="attachment-file-icon">
@@ -123,8 +127,8 @@ function FileAttachment({
       <button
         type="button"
         className="attachment-remove"
-        aria-label={`移除 ${file.name}`}
-        title="移除"
+        aria-label={t("attachment.removeName", { name: file.name })}
+        title={t("common.remove")}
         onClick={() => onRemove(file)}
       >
         <X size={11} strokeWidth={2} aria-hidden="true" />
@@ -143,6 +147,7 @@ function AttachmentPreview({
   url: string;
   onClose: () => void;
 }) {
+  const { t } = useLocale();
   const [text, setText] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const cancelled = useRef(false);
@@ -199,8 +204,8 @@ function AttachmentPreview({
           <button
             type="button"
             className="attachment-preview-close"
-            aria-label="关闭预览"
-            title="关闭"
+            aria-label={t("attachment.closePreview")}
+            title={t("common.close")}
             onClick={onClose}
           >
             <X size={15} strokeWidth={1.9} aria-hidden="true" />
@@ -211,18 +216,18 @@ function AttachmentPreview({
             <img className="attachment-preview-image" src={url} alt={file.name} />
           ) : textFile ? (
             loading ? (
-              <div className="attachment-preview-note">正在读取…</div>
+              <div className="attachment-preview-note">{t("attachment.reading")}</div>
             ) : text !== null ? (
               <pre className="attachment-preview-text">{text}</pre>
             ) : (
-              <div className="attachment-preview-note">无法读取此文件</div>
+              <div className="attachment-preview-note">{t("attachment.unreadable")}</div>
             )
           ) : (
             <div className="attachment-preview-file">
               <FileGlyph file={file} size={34} />
               <span className="attachment-preview-file-name">{file.name}</span>
               <span className="attachment-preview-file-meta">
-                {extensionOf(file.name).toUpperCase() || "文件"} · {formatBytes(file.size)}
+                {extensionOf(file.name).toUpperCase() || t("common.file")} · {formatBytes(file.size)}
               </span>
             </div>
           )}
@@ -240,6 +245,7 @@ export function Attachments({
   files: File[];
   onRemove: (file: File) => void;
 }) {
+  const { t } = useLocale();
   const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
   const itemKeys = useMemo(
     () => files.map((file) => `${file.name}-${file.size}-${file.lastModified}`),
@@ -258,7 +264,7 @@ export function Attachments({
 
   return (
     <>
-      <div className="attachment-list" aria-label="待发送附件">
+      <div className="attachment-list" aria-label={t("attachment.pending")}>
         {files.map((file, index) =>
           isImageFile(file) ? (
             <ImageAttachment
@@ -278,11 +284,20 @@ export function Attachments({
         )}
       </div>
       {preview ? (
-        <AttachmentPreview
-          file={preview.file}
-          url={preview.url}
-          onClose={() => setPreview(null)}
-        />
+        isImageFile(preview.file) && preview.url ? (
+          <ImageLightbox
+            src={preview.url}
+            alt={preview.file.name}
+            caption={preview.file.name}
+            onClose={() => setPreview(null)}
+          />
+        ) : (
+          <AttachmentPreview
+            file={preview.file}
+            url={preview.url}
+            onClose={() => setPreview(null)}
+          />
+        )
       ) : null}
     </>
   );

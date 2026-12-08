@@ -64,7 +64,7 @@ function thinkingPreview(step: ThinkingStep): string {
  * The last line of whatever is running now: thinking text or tool output.
  * Falls back to the tool's args summary before any output has streamed.
  */
-function runningPreview(steps: Step[]): string {
+function runningPreview(steps: Step[], t: Translator): string {
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     const step = steps[index];
     if (step.kind === "inject" || !step.running) continue;
@@ -74,7 +74,7 @@ function runningPreview(steps: Step[]): string {
     if (step.kind === "tool") {
       const output = lastLine(stripAnsi(step.content)).trim();
       if (output !== "") return output;
-      return toolPresentation(step.name, step.args, true, step.content).summary;
+      return toolPresentation(step.name, step.args, true, step.content, t).summary;
     }
   }
   return "";
@@ -207,6 +207,7 @@ function DiffBody({ text }: { text: string }) {
 }
 
 function ToolBody({ step }: { step: ToolStep }) {
+  const { t } = useLocale();
   const name = step.name;
   const path = stringArg(step.args, "path", "file_path", "filePath", "target");
   const patch = stringArg(step.args, "patch", "diff");
@@ -220,12 +221,12 @@ function ToolBody({ step }: { step: ToolStep }) {
         ? "error"
         : "done";
     const status = step.running
-      ? "执行中…"
+      ? t("process.terminal.running")
       : typeof exitCode === "number" && exitCode !== 0
-        ? `退出码 ${exitCode}`
+        ? t("process.terminal.exitCode", { code: exitCode })
         : step.isError
-          ? "指令失败"
-          : "已完成";
+          ? t("process.terminal.failed")
+          : t("process.terminal.done");
     return (
       <div className="tool-terminal">
         {command ? (
@@ -263,13 +264,13 @@ function ToolBody({ step }: { step: ToolStep }) {
               <pre>{content}</pre>
             ) : (
               <>
-                <span className="body-label">参数</span>
+                <span className="body-label">{t("process.body.args")}</span>
                 <pre>{JSON.stringify(step.args, null, 2)}</pre>
               </>
             )}
             {step.content ? (
               <>
-                <span className="body-label">输出</span>
+                <span className="body-label">{t("process.body.output")}</span>
                 <pre>{step.content}</pre>
               </>
             ) : null}
@@ -285,13 +286,13 @@ function ToolBody({ step }: { step: ToolStep }) {
     <div className="tool-generic">
       {hasArgs ? (
         <>
-          <span className="body-label">参数</span>
+          <span className="body-label">{t("process.body.args")}</span>
           <pre>{JSON.stringify(step.args, null, 2)}</pre>
         </>
       ) : null}
       {step.content || step.running ? (
         <>
-          <span className="body-label">输出</span>
+          <span className="body-label">{t("process.body.output")}</span>
           <pre>{step.content}</pre>
         </>
       ) : null}
@@ -308,7 +309,14 @@ const ToolRow = memo(function ToolRow({
   open: boolean;
   onToggle: (id: string) => void;
 }) {
-  const presentation = toolPresentation(step.name, step.args, step.running, step.content);
+  const { t } = useLocale();
+  const presentation = toolPresentation(
+    step.name,
+    step.args,
+    step.running,
+    step.content,
+    t,
+  );
   return (
     <DisclosureRow
       className={css.root}
@@ -408,7 +416,7 @@ export function ProcessGroupHeader({
   const label = live ? liveHeadTitle(steps, t) : groupTitle(steps, t);
   const counts = processCounts(steps, t);
   const shimmer = live && runningKind(steps) === undefined;
-  const preview = live ? runningPreview(steps) : "";
+  const preview = live ? runningPreview(steps, t) : "";
   const previewText = useDrainedText(preview, live && preview !== "");
   const tail = useTailFollow<HTMLSpanElement>(previewText);
   return (

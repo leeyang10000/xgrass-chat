@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use base64::Engine as _;
 use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -28,6 +29,40 @@ async fn chat_send(
     } else {
         state.service.send_user_message(text, attachments)
     }
+}
+
+/// Read one OS-dropped file path for the webview's HTML5 attachment flow.
+/// Names and bytes travel as base64 so the frontend can rebuild a `File`.
+#[tauri::command]
+fn chat_read_file(path: String) -> Result<Value, String> {
+    const MAX_BYTES: u64 = 50 * 1024 * 1024;
+    let path = std::path::PathBuf::from(path);
+    let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Dropped path is not a file".to_string());
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err("File is larger than 50 MB".to_string());
+    }
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(serde_json::json!({ "name": name, "data": data }))
+}
+
+#[tauri::command]
+fn chat_steer(
+    state: State<'_, AppState>,
+    text: String,
+    attachments: Option<Vec<AttachmentInput>>,
+) -> Result<(), String> {
+    state
+        .service
+        .steer_user_message(text, attachments.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -346,6 +381,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             chat_send,
+            chat_read_file,
+            chat_steer,
             chat_abort,
             chat_answer_approval,
             chat_answer_question,
