@@ -43,6 +43,7 @@ export const en: Record<LocaleKey, string> = {
   "process.live.nextStep": "Thinking about the next step",
 
   "process.row.thinking": "Thinking",
+  "process.row.thinkingDone": "Thought",
   "process.row.inject": "Context injection",
 
   "running.status": "{title}, {seconds}s ···",

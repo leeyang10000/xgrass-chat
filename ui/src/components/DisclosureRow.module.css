@@ -66,6 +66,17 @@ button.leading {
   transition: opacity 100ms ease;
 }
 
+/* A running row's glyph breathes until the operation settles. */
+.row[data-state="running"] .iconIdle {
+  animation: dsh-row-icon-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes dsh-row-icon-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
 .chevronHover {
   position: absolute;
   inset: 0;
@@ -116,5 +127,9 @@ button.leading {
   .chevronHover,
   .chevronHover svg {
     transition: none;
+  }
+
+  .row[data-state="running"] .iconIdle {
+    animation: none;
   }
 }

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "tsc -b && vite build",
-    "test": "node --test src/metrics.test.ts src/reasoning.test.ts src/process-titles.test.ts src/markdown/incremental.test.ts src/turns.test.ts src/blocks.test.ts src/history.test.ts src/question.test.ts src/locale/translate.test.ts",
+    "test": "node --test src/metrics.test.ts src/reasoning.test.ts src/stream-drain.test.ts src/process-titles.test.ts src/markdown/incremental.test.ts src/turns.test.ts src/blocks.test.ts src/history.test.ts src/question.test.ts src/locale/translate.test.ts",
     "preview": "vite preview --port 4173 --strictPort",
     "sync:catalog": "node scripts/sync-provider-catalog.mjs"
   },

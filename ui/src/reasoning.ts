@@ -7,27 +7,18 @@ export function firstLine(text: string): string {
 }
 
 /**
- * First line of the latest paragraph whose first line has completed.
+ * Last non-empty line of a streaming block.
  *
- * While a block streams, the trailing paragraph is withheld until a newline
- * closes its first line, so a half-written sentence never becomes the preview.
+ * The live preview follows what is being written now, not the last completed
+ * paragraph, so a half-written sentence becomes visible immediately. A lone
+ * carriage return counts as a break so terminal progress lines expose their
+ * newest segment.
  */
-export function latestCompletedParagraphFirstLine(text: string): string {
-  let summary = "";
-  let paragraphStart = 0;
-  const separator = /\r?\n(?:[\t ]*\r?\n)+/g;
-  while (true) {
-    const nextParagraph = separator.exec(text);
-    const paragraphEnd =
-      nextParagraph === null
-        ? text.length
-        : nextParagraph.index + nextParagraph[0].indexOf("\n");
-    const newline = text.indexOf("\n", paragraphStart);
-    if (newline !== -1 && newline <= paragraphEnd) {
-      const candidate = text.slice(paragraphStart, newline).trim();
-      if (candidate !== "") summary = candidate;
-    }
-    if (nextParagraph === null) return summary;
-    paragraphStart = nextParagraph.index + nextParagraph[0].length;
+export function lastLine(text: string): string {
+  const lines = text.split(/\r\n|\r|\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (line !== "") return line;
   }
+  return "";
 }

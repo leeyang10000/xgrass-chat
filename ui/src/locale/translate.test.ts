@@ -11,6 +11,8 @@ test("unknown locales fall back to Chinese", () => {
 
 test("missing keys fall back to Chinese then the key itself", () => {
   assert.equal(translate("en", "usage.title"), "Turn usage");
+  assert.equal(translate("zh", "process.row.thinkingDone"), "思考完成");
+  assert.equal(translate("en", "process.row.thinkingDone"), "Thought");
   assert.equal(translate("en", "no.such.key"), "no.such.key");
 });
 

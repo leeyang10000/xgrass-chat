@@ -43,7 +43,8 @@ export const zh = {
   "process.live.next": "{title}，正在思考下一步",
   "process.live.nextStep": "正在思考下一步",
 
-  "process.row.thinking": "思考",
+  "process.row.thinking": "思考中",
+  "process.row.thinkingDone": "思考完成",
   "process.row.inject": "上下文注入",
 
   "running.status": "{title}，用时 {seconds}秒 ···",

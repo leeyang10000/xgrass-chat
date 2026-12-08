@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { firstLine, latestCompletedParagraphFirstLine } from "./reasoning.ts";
+import { firstLine, lastLine } from "./reasoning.ts";
 
 test("settled preview keeps only the first line", () => {
   assert.equal(firstLine("The user asks\nabout math"), "The user asks");
@@ -8,31 +8,12 @@ test("settled preview keeps only the first line", () => {
   assert.equal(firstLine(""), "");
 });
 
-test("streaming preview waits for the first line to finish", () => {
-  assert.equal(latestCompletedParagraphFirstLine("The user asks about streaming"), "");
-  assert.equal(latestCompletedParagraphFirstLine("The user asks about\nstreaming"), "The user asks about");
-});
-
-test("streaming preview advances only on completed paragraphs", () => {
-  const text = [
-    "First paragraph line",
-    "continued here",
-    "",
-    "Second paragraph line",
-    "more of the second",
-    "",
-    "Third paragraph still growing",
-  ].join("\n");
-  assert.equal(latestCompletedParagraphFirstLine(text), "Second paragraph line");
-});
-
-test("a blank first paragraph does not replace the preview", () => {
-  assert.equal(latestCompletedParagraphFirstLine("\n\nFirst real line\n\nnext"), "First real line");
-});
-
-test("carriage returns behave like newlines", () => {
-  assert.equal(
-    latestCompletedParagraphFirstLine("First line\r\nmore\r\n\r\nSecond line\r\nmore"),
-    "Second line",
-  );
+test("live preview follows the last non-empty line", () => {
+  assert.equal(lastLine("first line\nstill writing the second"), "still writing the second");
+  assert.equal(lastLine("first\n\n  second  \n"), "second");
+  assert.equal(lastLine("only line"), "only line");
+  assert.equal(lastLine(""), "");
+  assert.equal(lastLine("first\r\nsecond\r\n"), "second");
+  // A terminal progress line rewrites itself with carriage returns.
+  assert.equal(lastLine("loading 10%\rloading 60%"), "loading 60%");
 });

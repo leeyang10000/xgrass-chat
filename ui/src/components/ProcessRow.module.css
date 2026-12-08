@@ -67,13 +67,40 @@
   white-space: nowrap;
 }
 
-.summary[data-streaming] {
+/* Static streaming summaries keep the start and fade the cut-off tail. */
+.summary[data-streaming]:not([data-drain]) {
   mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
+}
+
+/* Drained summaries follow the newest characters: the left edge fades where
+   older text has scrolled out, the right edge is always fully visible. */
+.summary[data-drain][data-overflow] {
+  mask-image: linear-gradient(to right, transparent 0, black 48px);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, black 48px);
 }
 
 .summary[data-streaming] .summaryText {
   overflow: visible;
   text-overflow: clip;
+}
+
+/* The live group-head tail preview: one line that scrolls with the newest
+   output instead of truncating to an ellipsis. */
+.groupPreview {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: 8px;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  white-space: nowrap;
+}
+
+.groupPreview[data-overflow] {
+  mask-image: linear-gradient(to right, transparent 0, black 48px);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, black 48px);
 }
 
 .thinkBody {

@@ -10,14 +10,16 @@ import {
   formatDuration,
   formatTime,
   iconForTool,
+  stripAnsi,
   toolPresentation,
 } from "../format";
-import { firstLine, latestCompletedParagraphFirstLine } from "../reasoning";
+import { firstLine, lastLine } from "../reasoning";
 import { Icon, type IconName } from "../icons";
 import { copyText } from "../clipboard";
 import { useLocale } from "../lib/locale";
 import type { Translator } from "../locale/translate";
 import { EMPTY_METRICS } from "../metrics";
+import { useDrainedText, useTailFollow } from "../stream-drain";
 import { TurnUsagePanel } from "./TurnUsagePanel";
 import {
   groupActivity,
@@ -51,25 +53,60 @@ const PROCESS_ICON: Record<ProcessKind, IconName> = {
   tools: "wrench",
 };
 
-/** The collapsed thinking preview: completed paragraph first line while running. */
+/** The collapsed thinking preview: the live last line while running. */
 function thinkingPreview(step: ThinkingStep): string {
-  return (
-    step.running
-      ? latestCompletedParagraphFirstLine(step.text)
-      : firstLine(step.text)
-  )
+  return (step.running ? lastLine(step.text) : firstLine(step.text))
     .replaceAll("**", "")
     .trim();
 }
 
-/** One collapsed-row detail: separator dot plus a masked single-line summary. */
-function RowSummary({ children, streaming }: { children: string; streaming?: boolean }) {
+/**
+ * The last line of whatever is running now: thinking text or tool output.
+ * Falls back to the tool's args summary before any output has streamed.
+ */
+function runningPreview(steps: Step[]): string {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index];
+    if (step.kind === "inject" || !step.running) continue;
+    if (step.kind === "thinking") {
+      return lastLine(step.text).replaceAll("**", "").trim();
+    }
+    if (step.kind === "tool") {
+      const output = lastLine(stripAnsi(step.content)).trim();
+      if (output !== "") return output;
+      return toolPresentation(step.name, step.args, true, step.content).summary;
+    }
+  }
+  return "";
+}
+
+/**
+ * One collapsed-row detail: separator dot plus a masked single-line summary.
+ * `drain` spreads streaming deltas over frames and follows the newest text.
+ */
+function RowSummary({
+  children,
+  streaming,
+  drain = false,
+}: {
+  children: string;
+  streaming?: boolean;
+  drain?: boolean;
+}) {
+  const text = useDrainedText(children, Boolean(streaming) && drain);
+  const tail = useTailFollow<HTMLSpanElement>(drain ? text : "");
   return (
     <>
       <span className={css.separator} data-shimmer-decoration aria-hidden="true" />
-      <span className={css.summary} data-streaming={streaming || undefined}>
+      <span
+        className={css.summary}
+        data-streaming={streaming || undefined}
+        data-drain={drain || undefined}
+        data-overflow={tail.overflowing || undefined}
+        ref={drain ? tail.ref : undefined}
+      >
         <span className={css.summaryText}>
-          <TextShimmer>{children}</TextShimmer>
+          <TextShimmer>{text}</TextShimmer>
         </span>
       </span>
     </>
@@ -88,7 +125,7 @@ const ThinkingRow = memo(
   }) {
     const { t } = useLocale();
     if (!step.text.trim() && !step.running) return null;
-    const summary = thinkingPreview(step);
+    const summary = step.running ? thinkingPreview(step) : "";
     return (
       <DisclosureRow
         className={css.root}
@@ -96,14 +133,20 @@ const ThinkingRow = memo(
         leadingClassName={css.leading}
         titleClassName={css.title}
         icon={<Icon name="think" />}
-        title={t("process.row.thinking")}
+        title={step.running ? t("process.row.thinking") : t("process.row.thinkingDone")}
         running={step.running}
         state={step.running ? "running" : "done"}
         open={open}
         expandable
         expandOnRowClick
         onToggle={() => onToggle(step.id)}
-        collapsedContent={summary !== "" ? <RowSummary streaming={step.running}>{summary}</RowSummary> : undefined}
+        collapsedContent={
+          summary !== "" ? (
+            <RowSummary streaming drain>
+              {summary}
+            </RowSummary>
+          ) : undefined
+        }
       >
         <div className={css.thinkBody} data-text-interaction-source>
           <Markdown text={step.text} variant="compact" streaming={step.running} />
@@ -362,6 +405,9 @@ export function ProcessGroupHeader({
   const label = live ? liveHeadTitle(steps, t) : groupTitle(steps, t);
   const counts = processCounts(steps, t);
   const shimmer = live && runningKind(steps) === undefined;
+  const preview = live ? runningPreview(steps) : "";
+  const previewText = useDrainedText(preview, live && preview !== "");
+  const tail = useTailFollow<HTMLSpanElement>(previewText);
   return (
     <button
       type="button"
@@ -376,6 +422,16 @@ export function ProcessGroupHeader({
       <span className="group-label">
         {shimmer ? <TextShimmer active>{label}</TextShimmer> : label}
       </span>
+      {previewText ? (
+        <span
+          className={css.groupPreview}
+          data-overflow={tail.overflowing || undefined}
+          ref={tail.ref}
+          aria-hidden="true"
+        >
+          {previewText}
+        </span>
+      ) : null}
       {counts ? <span className="process-counts">{counts}</span> : null}
     </button>
   );

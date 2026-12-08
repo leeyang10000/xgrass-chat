@@ -1944,8 +1944,19 @@ button {
   color: var(--deep-dive);
 }
 
+/* A live group's activity glyph breathes until the work settles. */
+.process-group-head[data-live] .disclosure-leading .leading-icon {
+  animation: dsh-process-icon-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes dsh-process-icon-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
 .process-group-head .group-label {
-  min-width: 0;
+  flex: 0 0 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
