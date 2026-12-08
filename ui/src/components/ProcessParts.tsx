@@ -124,6 +124,9 @@ const ThinkingRow = memo(
     onToggle: (id: string) => void;
   }) {
     const { t } = useLocale();
+    // Drain the expanded body too: the row's `step.text` stays whole, only the
+    // Markdown source grows a frame at a time while the step is running.
+    const body = useDrainedText(step.text, step.running);
     if (!step.text.trim() && !step.running) return null;
     const summary = step.running ? thinkingPreview(step) : "";
     return (
@@ -149,7 +152,7 @@ const ThinkingRow = memo(
         }
       >
         <div className={css.thinkBody} data-text-interaction-source>
-          <Markdown text={step.text} variant="compact" streaming={step.running} />
+          <Markdown text={body} variant="compact" streaming={step.running} />
           <button
             type="button"
             className="action-button think-copy"

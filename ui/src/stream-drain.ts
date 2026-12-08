@@ -54,7 +54,13 @@ type DrainState = { source: string; shown: number };
  * line never appears with a chunk of unrelated text already filled in.
  */
 export function useDrainedText(full: string, streaming: boolean): string {
-  const [state, setState] = useState<DrainState>({ source: full, shown: full.length });
+  // A streaming mount often already holds the first backend batch. Starting
+  // at `full.length` would paint that burst in one frame — the jump this
+  // hook exists to hide. Settled text still opens at its full length.
+  const [state, setState] = useState<DrainState>({
+    source: full,
+    shown: streaming ? 0 : full.length,
+  });
 
   if (state.source !== full) {
     // Adjusting state during render is React's documented pattern for deriving

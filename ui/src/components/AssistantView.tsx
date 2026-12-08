@@ -11,6 +11,7 @@ import type { AssistantEntry, ProcessBlock } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
 import { processCounts } from "../process-titles";
+import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
@@ -23,6 +24,16 @@ import {
 } from "./ProcessParts";
 
 const EMPTY_EDGES = { up: false, down: false };
+
+/**
+ * One reply block. While it is the live tail, only the drained prefix reaches
+ * Markdown so a burst of deltas grows a few characters per frame instead of
+ * landing whole. The ledger still holds the full `text` for copy and usage.
+ */
+function ReplyMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const shown = useDrainedText(text, streaming);
+  return <Markdown text={shown} streaming={streaming} />;
+}
 
 /** The capped process body with top/bottom fades while it can scroll. */
 function ProcessBody({
@@ -205,7 +216,7 @@ export const AssistantView = memo(function AssistantView({
           renderProcess(block, index)
         ) : (
           <div key={block.id} className="assistant-content">
-            <Markdown
+            <ReplyMarkdown
               text={block.text}
               streaming={live && index === blocks.length - 1}
             />
