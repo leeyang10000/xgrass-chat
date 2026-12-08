@@ -110,6 +110,8 @@ export const en: Record<LocaleKey, string> = {
   "agent.busySendHint": "Enter and the send button follow this choice while the agent runs; Cmd/Ctrl+Enter uses the other one.",
   "agent.busySend.queue": "Queue message",
   "agent.busySend.now": "Send immediately",
+  "agent.autostart": "Launch at login",
+  "agent.autostartHint": "Open Xgrass Chat automatically after you sign in.",
 
   "agent.skills": "Skills",
   "agent.skillsHint": "SKILL.md files under .xgrass-chat/skills. The model loads them on demand from the <available_skills> catalog; open the folder, add a template, or hide one from the model here.",

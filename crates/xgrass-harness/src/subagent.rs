@@ -204,7 +204,14 @@ async fn spawn(
         fork,
     };
     match manager.backend.spawn(spec).await {
-        Ok(()) => ToolOutcome::success(format!("started subagent {name}")),
+        Ok(()) => ToolOutcome::success(format!("started subagent {name}")).with_meta(json!({
+            "subagent": {
+                "name": name,
+                "status": "running",
+                "text": "",
+                "tools": [],
+            }
+        })),
         Err(message) => ToolOutcome::failure(tool, "SUBAGENT_FAILED", message),
     }
 }
@@ -573,6 +580,8 @@ mod tests {
             .execute(&context(), json!({ "description": "review code", "prompt": "go" }))
             .await;
         assert!(outcome.content[0].as_text().unwrap().contains("agent-1"));
+        let meta = outcome.meta.expect("subagent meta");
+        assert_eq!(meta["subagent"]["name"], "agent-1");
         let outcome = tool
             .execute(
                 &context(),

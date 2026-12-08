@@ -539,6 +539,11 @@ impl HostShell for StdHostShell {
         for (key, value) in &options.env {
             process.env(key, value);
         }
+        // The desktop app has no console of its own, so a console-subsystem
+        // shell (cmd.exe, bash.exe, pwsh.exe) would otherwise open a visible
+        // window for every command.
+        #[cfg(windows)]
+        process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         let mut child = process.spawn().map_err(|error| {
             ExecutionError::new(

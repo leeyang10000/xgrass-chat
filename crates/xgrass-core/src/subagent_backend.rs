@@ -27,7 +27,7 @@ use xgrass_harness::subagent::{
     SubagentStatus,
 };
 
-use crate::chat::{assemble_pipeline, PipelineEnv};
+use crate::chat::{assemble_pipeline, PendingLog, PipelineEnv};
 use crate::events::ChatEvent;
 
 /// One live or settled child.
@@ -53,6 +53,7 @@ pub struct ChatSubagentBackend {
     wakeup: mpsc::UnboundedSender<Message>,
     cwd: String,
     session_store: SessionStoreConfig,
+    pending_log: PendingLog,
     children: Mutex<BTreeMap<String, Child>>,
     root_inbox: Arc<Mutex<VecDeque<Value>>>,
     root_notify: Arc<Notify>,
@@ -72,6 +73,7 @@ impl ChatSubagentBackend {
         wakeup: mpsc::UnboundedSender<Message>,
         cwd: String,
         session_store: SessionStoreConfig,
+        pending_log: PendingLog,
     ) -> Self {
         Self {
             env,
@@ -82,6 +84,7 @@ impl ChatSubagentBackend {
             wakeup,
             cwd,
             session_store,
+            pending_log,
             children: Mutex::new(BTreeMap::new()),
             root_inbox: Arc::new(Mutex::new(VecDeque::new())),
             root_notify: Arc::new(Notify::new()),
@@ -243,6 +246,7 @@ impl SubagentBackend for ChatSubagentBackend {
             inbox: self.root_inbox.clone(),
             notify: self.root_notify.clone(),
             waiters: self.waiters.clone(),
+            pending_log: self.pending_log.clone(),
         };
         let events = self.env.events.clone();
         let name = spec.name.clone();
@@ -451,6 +455,7 @@ struct SettleTarget {
     inbox: Arc<Mutex<VecDeque<Value>>>,
     notify: Arc<Notify>,
     waiters: Arc<AtomicUsize>,
+    pending_log: PendingLog,
 }
 
 impl SettleTarget {
@@ -465,6 +470,26 @@ impl SettleTarget {
             .take()
             .unwrap_or_else(|| "completed".into());
         let closing = closing_message(agent);
+        let text: Option<String> = closing
+            .as_deref()
+            .map(|value| value.chars().take(4096).collect());
+        // The parent owns the session lease while it runs, so queue this
+        // log-only event; `ChatService::flush_pending_log` writes it on the
+        // next turn boundary.
+        self.pending_log
+            .lock()
+            .expect("pending log lock")
+            .push((
+                "subagent/settled".into(),
+                json!({
+                    "name": self.name.clone(),
+                    "childId": self.child_id.clone(),
+                    "status": "inactive",
+                    "reason": reason.clone(),
+                    "text": text,
+                    "tools": child_tool_names(agent),
+                }),
+            ));
         let notice =
             subagent_settled_notice(&self.name, &reason, closing.as_deref(), None, None);
         let _ = self.events.send(ChatEvent::SubagentSettled {
@@ -494,6 +519,23 @@ impl SettleTarget {
             let _ = self.wakeup.send(notice);
         }
     }
+}
+
+/// Unique tool names the child invoked, in first-use order.
+fn child_tool_names(agent: &AgentLoop) -> Vec<String> {
+    let mut names = Vec::new();
+    for event in agent.session().events() {
+        if event.kind != "tool/call" {
+            continue;
+        }
+        let Some(name) = event.data.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 fn closing_message(agent: &AgentLoop) -> Option<String> {

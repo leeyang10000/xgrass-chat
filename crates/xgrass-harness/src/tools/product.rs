@@ -170,9 +170,29 @@ impl ScheduleEditTool {
 fn schedule_result(tool: &str, result: Result<Value, String>) -> ToolOutcome {
     match result {
         Ok(value) => {
-            ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+            let outcome =
+                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default());
+            match schedule_meta(tool, &value) {
+                Some(meta) => outcome.with_meta(meta),
+                None => outcome,
+            }
         }
         Err(message) => ToolOutcome::failure(tool, "SCHEDULE_FAILED", message),
+    }
+}
+
+/// Presentation metadata that lets the transcript rebuild schedule cards from
+/// `tool/result.meta` without parsing the pretty JSON text.
+fn schedule_meta(tool: &str, value: &Value) -> Option<Value> {
+    match tool {
+        "schedule_create" | "schedule_view" => Some(json!({ "schedule": value })),
+        // A delete returns `{ "deleted": true }`; only a real record is a card.
+        "schedule_edit" if value.get("id").is_some() => Some(json!({ "schedule": value })),
+        "schedule_list" => value
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(|tasks| json!({ "schedules": tasks })),
+        _ => None,
     }
 }
 
@@ -458,6 +478,15 @@ mod tests {
             .execute(&ctx(), json!({ "title": "t" }))
             .await;
         assert_eq!(outcome.error.unwrap().code, "INVALID_ARGUMENTS");
+    }
+
+    #[test]
+    fn schedule_success_meta_only_carries_real_records() {
+        let created = schedule_meta("schedule_create", &json!({ "id": "s1", "title": "t" }));
+        assert_eq!(created.unwrap()["schedule"]["id"], "s1");
+        assert!(schedule_meta("schedule_edit", &json!({ "deleted": true })).is_none());
+        let listed = schedule_meta("schedule_list", &json!({ "tasks": [{ "id": "s1" }] }));
+        assert_eq!(listed.unwrap()["schedules"][0]["id"], "s1");
     }
 
     #[tokio::test]

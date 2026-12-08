@@ -221,7 +221,8 @@ export interface ScheduleRecord {
 
 export interface ReminderRef {
   scheduleId?: string | null;
-  occurrenceAt?: string | null;
+  title?: string | null;
+  occurrenceAt?: number | string | null;
   prompt?: string | null;
 }
 
@@ -231,7 +232,12 @@ export interface HistoryTool {
   args: Record<string, unknown>;
   content?: string;
   isError?: boolean;
-  details?: { schedule?: ScheduleRecord; schedules?: ScheduleRecord[] } | null;
+  details?: {
+    schedule?: ScheduleRecord;
+    schedules?: ScheduleRecord[];
+    todos?: TodoItem[];
+    subagent?: SubagentTrace;
+  } | null;
 }
 
 /** Token usage persisted with an assistant message. */

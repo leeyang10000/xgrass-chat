@@ -66,6 +66,7 @@ export async function toAttachmentInputs(files: File[]): Promise<AttachmentInput
 export const transport = {
   kind: isTauri ? "tauri" : "http",
   isTauri,
+  isDesktop: isTauri,
 
   async send(
     text: string,
@@ -420,6 +421,20 @@ export const transport = {
       method: "POST",
       body: JSON.stringify(appearance),
     });
+  },
+
+  /** Whether the desktop app launches at OS login. False in the web shell. */
+  async getAutostart(): Promise<boolean> {
+    if (isTauri) return invoke<boolean>("chat_autostart_enabled");
+    return false;
+  },
+
+  /** Toggle the OS login item; returns the state the OS reports. */
+  async setAutostart(enabled: boolean): Promise<boolean> {
+    if (isTauri) {
+      return invoke<boolean>("chat_set_autostart", { enabled });
+    }
+    throw new Error("Autostart is only available in the desktop app");
   },
 
   async subscribe(

@@ -327,6 +327,27 @@ fn chat_appearance(
         .save_appearance(theme, palette, locale, busy_send, font_size)
 }
 
+/// Whether the app is registered to launch when the user logs in.
+#[tauri::command]
+fn chat_autostart_enabled(app: tauri::AppHandle) -> bool {
+    use tauri_plugin_autostart::ManagerExt as _;
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+/// Toggle the OS login item and return the state the OS reports afterwards.
+#[tauri::command]
+fn chat_set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|error| error.to_string())?;
+    manager.is_enabled().map_err(|error| error.to_string())
+}
+
 /// Style the borderless window so it blends with native chrome: four rounded
 /// corners, no system border, and the native drop shadow.
 #[cfg(windows)]
@@ -434,9 +455,13 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示 Xgrass", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+    // The notification area needs a small ICO; the application PNG is too large
+    // and often renders blank on Windows.
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.ico"))?;
 
-    let tray = TrayIconBuilder::with_id("main")
+    // Use a tray id distinct from the window label ("main"). Tauri indexes its
+    // resource table by id, and a shared id lets the window evict the tray.
+    let tray = TrayIconBuilder::with_id("tray")
         .icon(icon)
         .tooltip("Xgrass Chat")
         .menu(&menu)
@@ -457,6 +482,8 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    // Explicit visibility: some notification-area states start hidden.
+    tray.set_visible(true)?;
 
     // Keep the tray icon alive for the whole application lifetime. Tauri also
     // registers it in the resource table, but keeping the handle makes that
@@ -473,6 +500,12 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        // Windows writes the login item under HKCU\...\Run; macOS installs a
+        // LaunchAgent. The OS is the source of truth, not the app database.
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let config = Config::from_env()?;
             // `setup` runs on the main thread, outside Tokio. Build and start
@@ -509,7 +542,11 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 style_window(&window);
             }
-            setup_tray(app)?;
+            // A tray failure (for example a missing icon decoder) must not take
+            // down the whole app: the window still opens and stays usable.
+            if let Err(error) = setup_tray(app) {
+                eprintln!("failed to create tray icon: {error}");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -558,7 +595,9 @@ fn main() {
             chat_create_skill,
             chat_toggle_skill,
             chat_open_skills_dir,
-            chat_appearance
+            chat_appearance,
+            chat_autostart_enabled,
+            chat_set_autostart
         ])
         .run(tauri::generate_context!())
         .expect("error while running Xgrass Chat");

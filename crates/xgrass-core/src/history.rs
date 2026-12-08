@@ -108,7 +108,14 @@ pub fn build(
                     continue;
                 };
                 let (text, attachments) = split_attachments(content);
-                let reminder = parse_reminder(&text);
+                let mut reminder = parse_reminder(&text);
+                if let Some(value) = reminder.as_mut() {
+                    // The trigger time is not always inside the persisted text;
+                    // the message append time is the best replay fallback.
+                    if value.get("occurrenceAt").is_none() {
+                        value["occurrenceAt"] = json!(event.time);
+                    }
+                }
                 items.push(TranscriptItem::User {
                     text,
                     timestamp: event.time,
@@ -231,10 +238,29 @@ pub fn build(
                 }) {
                     target.content = Some(text);
                     target.is_error = *is_error;
-                    target.details = event.data.get("meta").cloned();
+                    let mut details = event.data.get("meta").cloned();
+                    // Older `todo_write` results carry no meta, but the full
+                    // merged checklist is logged right after the result.
+                    if details.is_none() {
+                        if let Some(next) = events.get(*seq as usize + 1) {
+                            if next.kind == "todo/write" {
+                                details = Some(next.data.clone());
+                            }
+                        }
+                    }
+                    target.details = details;
                 }
             }
             _ => {}
+        }
+    }
+
+    // Subagent settlement is a log-only event written after the spawn tool's
+    // result. Fold it into that tool's meta so replay shows the same card the
+    // live `SubagentSettled` event produced.
+    for event in events {
+        if event.kind == "subagent/settled" {
+            merge_subagent_settled(&mut items, &event.data);
         }
     }
 
@@ -242,6 +268,62 @@ pub fn build(
         "messages": items,
         "schedules": schedules,
     })
+}
+
+fn merge_subagent_settled(items: &mut [TranscriptItem], data: &Value) {
+    let Some(name) = data.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    for item in items.iter_mut() {
+        let TranscriptItem::Assistant { tools, .. } = item else {
+            continue;
+        };
+        for tool in tools.iter_mut() {
+            let Some(details) = tool.details.as_mut() else {
+                continue;
+            };
+            let Some(subagent) = details.get_mut("subagent") else {
+                continue;
+            };
+            if subagent.get("name").and_then(Value::as_str) != Some(name) {
+                continue;
+            }
+            if let Some(child_id) = data.get("childId").and_then(Value::as_str) {
+                subagent["childId"] = json!(child_id);
+            }
+            if let Some(status) = data.get("status").and_then(Value::as_str) {
+                subagent["status"] = json!(status);
+            }
+            if let Some(reason) = data.get("reason").and_then(Value::as_str) {
+                subagent["reason"] = json!(reason);
+            }
+            if let Some(text) = data
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+            {
+                subagent["text"] = json!(text);
+            }
+            if let Some(list) = data.get("tools").and_then(Value::as_array) {
+                let merged: Vec<Value> = list.iter().filter_map(subagent_tool).collect();
+                subagent["tools"] = Value::Array(merged);
+            }
+        }
+    }
+}
+
+fn subagent_tool(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(name) => Some(json!({ "name": name, "done": true })),
+        Value::Object(object) => {
+            let name = object.get("name").and_then(Value::as_str)?;
+            Some(json!({
+                "name": name,
+                "done": object.get("done").and_then(Value::as_bool).unwrap_or(true),
+            }))
+        }
+        _ => None,
+    }
 }
 
 fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
@@ -283,28 +365,259 @@ fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
     (text, attachments)
 }
 
+/// Read the body of the first `<tag>…</tag>` pair.
+fn tag_content<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(&text[start..end])
+}
+
+/// Remove the first `<tag>…</tag>` pair from `text`.
+fn strip_tag(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = text.find(&open) else {
+        return text.to_string();
+    };
+    let Some(relative_end) = text[start + open.len()..].find(&close) else {
+        return text.to_string();
+    };
+    let end = start + open.len() + relative_end + close.len();
+    format!("{}{}", &text[..start], &text[end..])
+}
+
+/// Recognise both the current `<schedule-reminder>` block and the legacy
+/// `[SCHEDULE REMINDER]` + `<title>` text. Returns the fields the transcript
+/// reminder row and `ReminderRef` consume.
 fn parse_reminder(text: &str) -> Option<Value> {
-    let start = text.find("<schedule-reminder>")?;
-    let end = text.find("</schedule-reminder>")? + "</schedule-reminder>".len();
-    let body = &text[start..end];
-    let title = text
-        .find("<title>")
-        .and_then(|index| text[index + 7..].find("</title>").map(|end| (index + 7, index + 7 + end)))
-        .map(|(start, end)| text[start..end].to_string())
-        .unwrap_or_default();
-    Some(json!({ "body": body, "title": title }))
+    let body = if let Some(start) = text.find("<schedule-reminder>") {
+        let content_start = start + "<schedule-reminder>".len();
+        let end = text[content_start..].find("</schedule-reminder>")? + content_start;
+        &text[content_start..end]
+    } else if let Some(marker) = text.find("[SCHEDULE REMINDER]") {
+        &text[marker + "[SCHEDULE REMINDER]".len()..]
+    } else {
+        return None;
+    };
+
+    let title = tag_content(body, "title")?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let schedule_id = tag_content(body, "schedule-id")
+        .or_else(|| tag_content(body, "id"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let occurrence = tag_content(body, "occurrence-at")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut prompt = strip_tag(body, "title");
+    prompt = strip_tag(&prompt, "schedule-id");
+    prompt = strip_tag(&prompt, "occurrence-at");
+    prompt = strip_tag(&prompt, "id");
+    let prompt = prompt.trim().to_string();
+
+    let mut reminder = json!({ "title": title, "prompt": prompt });
+    if let Some(id) = schedule_id {
+        reminder["scheduleId"] = json!(id);
+    }
+    if let Some(occurrence) = occurrence {
+        reminder["occurrenceAt"] = match occurrence.parse::<i64>() {
+            Ok(value) => json!(value),
+            Err(_) => json!(occurrence),
+        };
+    }
+    Some(reminder)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xgrass_harness::session::SessionEvent;
+
+    fn event(seq: u64, kind: &str, data: Value) -> SessionEvent {
+        SessionEvent {
+            kind: kind.into(),
+            seq,
+            time: 1_000 + seq as i64,
+            data,
+            ignorable: None,
+            surface_op: None,
+            source_event_seqs: None,
+        }
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: Value) -> ContentBlock {
+        ContentBlock::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: serde_json::to_string(&arguments).unwrap(),
+        }
+    }
 
     #[test]
-    fn reminders_are_extracted_from_the_text() {
-        let reminder = parse_reminder(
-            "before <schedule-reminder><title>Standup</title>body</schedule-reminder> after",
+    fn reminders_are_extracted_from_both_formats() {
+        let current = parse_reminder(
+            "[SCHEDULE REMINDER]\n<schedule-reminder>\n<title>Standup</title>\n\
+             <schedule-id>s1</schedule-id>\n<occurrence-at>1700000000000</occurrence-at>\n\
+             check in\n</schedule-reminder>",
         )
         .unwrap();
-        assert_eq!(reminder["title"], "Standup");
+        assert_eq!(current["title"], "Standup");
+        assert_eq!(current["scheduleId"], "s1");
+        assert_eq!(current["prompt"], "check in");
+        assert_eq!(current["occurrenceAt"], 1_700_000_000_000i64);
+
+        let legacy =
+            parse_reminder("[SCHEDULE REMINDER]\n<title>喝水</title>\n该喝水了").unwrap();
+        assert_eq!(legacy["title"], "喝水");
+        assert_eq!(legacy["prompt"], "该喝水了");
+        assert!(legacy.get("scheduleId").is_none());
+    }
+
+    #[test]
+    fn build_restores_schedule_todo_and_subagent_meta() {
+        let schedule = json!({
+            "id": "s1",
+            "title": "喝水",
+            "prompt": "多喝水",
+            "rrule": "",
+            "target": "this_session",
+            "frequency": "每天",
+            "timeZone": "UTC",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "nextAt": null,
+            "lastFiredAt": null,
+            "lastOccurrenceAt": null,
+        });
+        let todos = json!([
+            { "id": "a", "content": "one", "status": "completed" },
+            { "id": "b", "content": "two", "status": "in_progress" }
+        ]);
+        let subagent = json!({
+            "name": "agent-1",
+            "status": "running",
+            "text": "",
+            "tools": [],
+        });
+        let calls = vec![
+            tool_call("c1", "schedule_create", json!({ "title": "喝水" })),
+            tool_call("c2", "todo_write", json!({ "merge": true })),
+            tool_call("c3", "subagent", json!({ "name": "agent-1" })),
+        ];
+        let events = vec![
+            event(
+                0,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "tool",
+                    "message": Message::assistant(calls, "p", "m"),
+                }),
+            ),
+            event(
+                1,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result("c1", vec![ContentBlock::text("ok")], false),
+                    "meta": { "schedule": schedule },
+                }),
+            ),
+            event(
+                2,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result("c2", vec![ContentBlock::text("ok")], false),
+                    "meta": { "todos": todos },
+                }),
+            ),
+            event(
+                3,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result("c3", vec![ContentBlock::text("ok")], false),
+                    "meta": { "subagent": subagent },
+                }),
+            ),
+            event(
+                4,
+                "subagent/settled",
+                json!({
+                    "name": "agent-1",
+                    "status": "inactive",
+                    "reason": "completed",
+                    "text": "done",
+                    "tools": ["read", "grep"],
+                }),
+            ),
+        ];
+        let built = build(&events, &[0, 1, 2, 3], &[]);
+        let tools = &built["messages"][0]["tools"];
+        assert_eq!(tools[0]["details"]["schedule"]["id"], "s1");
+        assert_eq!(tools[1]["details"]["todos"][1]["content"], "two");
+        assert_eq!(tools[2]["details"]["subagent"]["status"], "inactive");
+        assert_eq!(tools[2]["details"]["subagent"]["reason"], "completed");
+        assert_eq!(tools[2]["details"]["subagent"]["text"], "done");
+        assert_eq!(tools[2]["details"]["subagent"]["tools"][0]["name"], "read");
+        assert_eq!(tools[2]["details"]["subagent"]["tools"][0]["done"], true);
+    }
+
+    #[test]
+    fn legacy_todo_write_log_restores_the_full_list() {
+        let todos = json!([
+            { "id": "a", "content": "one", "status": "completed" },
+            { "id": "b", "content": "two", "status": "pending" }
+        ]);
+        let events = vec![
+            event(
+                0,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "tool",
+                    "message": Message::assistant(
+                        vec![tool_call("c1", "todo_write", json!({ "merge": true }))],
+                        "p",
+                        "m",
+                    ),
+                }),
+            ),
+            event(
+                1,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result("c1", vec![ContentBlock::text("ok")], false),
+                }),
+            ),
+            event(2, "todo/write", json!({ "todos": todos })),
+        ];
+        let built = build(&events, &[0, 1], &[]);
+        assert_eq!(
+            built["messages"][0]["tools"][0]["details"]["todos"][1]["id"],
+            "b"
+        );
+    }
+
+    #[test]
+    fn build_fills_reminder_time_from_the_user_message() {
+        let events = vec![event(
+            0,
+            "user/message",
+            serde_json::to_value(Message::user(
+                "[SCHEDULE REMINDER]\n<schedule-reminder>\n<title>喝水</title>\n多喝水\n</schedule-reminder>",
+            ))
+            .unwrap(),
+        )];
+        let built = build(&events, &[0], &[]);
+        let message = &built["messages"][0];
+        assert_eq!(message["reminder"]["title"], "喝水");
+        assert_eq!(message["reminder"]["prompt"], "多喝水");
+        assert_eq!(message["reminder"]["occurrenceAt"], 1_000i64);
     }
 }

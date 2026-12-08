@@ -111,6 +111,8 @@ export const zh = {
   "agent.busySendHint": "智能体运行时，Enter 和发送按钮按这里的选项执行；Cmd/Ctrl+Enter 使用另一项。",
   "agent.busySend.queue": "排队发送",
   "agent.busySend.now": "立即发送",
+  "agent.autostart": "开机启动",
+  "agent.autostartHint": "登录系统后自动打开 Xgrass Chat。",
 
   "agent.skills": "技能",
   "agent.skillsHint": "工作区 .xgrass-chat/skills 下的 SKILL.md。模型按 <available_skills> 目录按需加载；这里可以打开目录、新建模板或对模型隐藏。",

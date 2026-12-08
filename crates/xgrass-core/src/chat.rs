@@ -31,7 +31,8 @@ use xgrass_harness::pty::{
     TerminalEventSink, UserTerminalPanel,
 };
 use xgrass_harness::session::{
-    log_path, read_session_events, replay_surface, Session, SessionHeader, SessionStoreConfig,
+    log_path, read_session_events, replay_surface, AppendOptions, Session, SessionHeader,
+    SessionStoreConfig,
 };
 use xgrass_harness::skills::{
     format_skill_invocation, format_skills_for_system_prompt, skill_slash_names, SkillCatalog,
@@ -78,6 +79,12 @@ pub struct WorkspaceMention {
 type ApprovalRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 type QuestionRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<QuestionAnswer>>>>>;
 type PlanReviewRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<PlanReviewOutcome>>>>;
+
+/// Log-only events produced outside the root agent (currently subagent
+/// settlement) that still belong in the parent session log. The root agent
+/// owns the session lease, so background tasks queue here and the service
+/// flushes them before and after the next turn.
+pub(crate) type PendingLog = Arc<Mutex<Vec<(String, Value)>>>;
 
 pub struct ChatService {
     inner: Arc<Inner>,
@@ -128,6 +135,7 @@ struct Inner {
     wake_budget: Option<usize>,
     /// Turns opened by job completion notices since the last user input.
     spent_wakes: AtomicUsize,
+    pending_log: PendingLog,
 }
 
 impl Clone for ChatService {
@@ -179,6 +187,7 @@ impl ChatService {
             events.clone(),
         )));
         let external = Arc::new(Mutex::new(Vec::new()));
+        let pending_log: PendingLog = Arc::new(Mutex::new(Vec::new()));
         let runtime = build_runtime(
             config,
             db.clone(),
@@ -191,6 +200,7 @@ impl ChatService {
             external.clone(),
             wakeup_tx.clone(),
             session_id.clone(),
+            pending_log.clone(),
             None,
         )
         .await?;
@@ -216,6 +226,7 @@ impl ChatService {
                 wakeup_rx: Mutex::new(Some(wakeup_rx)),
                 wake_budget: read_wake_budget(),
                 spent_wakes: AtomicUsize::new(0),
+                pending_log,
             }),
         })
     }
@@ -701,6 +712,7 @@ impl ChatService {
             self.inner.external.clone(),
             self.inner.wakeup_tx.clone(),
             self.inner.session_id.clone(),
+            self.inner.pending_log.clone(),
             Some(plan_active),
         )
         .await?;
@@ -1110,6 +1122,20 @@ impl ChatService {
         *runtime.cancel.lock().expect("runtime cancel lock") = CancellationToken::new();
     }
 
+    /// Append log-only events produced by background tasks to the parent log.
+    fn flush_pending_log(&self, session: &mut Session) {
+        let pending: Vec<(String, Value)> = {
+            let mut queue = self.inner.pending_log.lock().expect("pending log lock");
+            std::mem::take(&mut *queue)
+        };
+        for (kind, data) in pending {
+            if let Err(error) = session.append(kind, data, AppendOptions::default()) {
+                warn!("pending session log event: {error}");
+                break;
+            }
+        }
+    }
+
     async fn run_turn(&self, mut messages: Vec<Message>) {
         if let Some(first) = messages.first() {
             let extra = self
@@ -1142,7 +1168,7 @@ impl ChatService {
             }
         };
         let session_id = self.ensure_session_id();
-        let session = match self.open_session(&runtime.config, &session_id) {
+        let mut session = match self.open_session(&runtime.config, &session_id) {
             Ok(session) => session,
             Err(error) => {
                 let store =
@@ -1157,6 +1183,9 @@ impl ChatService {
                 return;
             }
         };
+        // Settlement events can be produced while the previous turn still
+        // owned the log; write them before this turn starts.
+        self.flush_pending_log(&mut session);
         let run_started = Instant::now();
         let state = Arc::new(RunState::new(
             runtime.config.provider.clone(),
@@ -1186,6 +1215,9 @@ impl ChatService {
             agent.enqueue(message, SendMode::NextTurn);
         }
         let result = agent.run().await;
+        // Flush anything that settled while this turn was running, while the
+        // session handle is still available.
+        self.flush_pending_log(agent.session_mut());
         if let Err(error) = result {
             let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
             let cwd = runtime.config.workdir.to_string_lossy();
@@ -1340,9 +1372,15 @@ impl ChatService {
                         schedule: serde_json::to_value(&record).unwrap_or(Value::Null),
                         occurrence_at: now.timestamp_millis(),
                     });
+                    // Keep the legacy marker for older readers, but carry the
+                    // schedule id and occurrence so history replay can rebuild
+                    // the reminder card instead of showing a plain user bubble.
                     let text = format!(
-                        "[SCHEDULE REMINDER]\n<title>{}</title>\n{}",
-                        record.title, record.prompt
+                        "[SCHEDULE REMINDER]\n<schedule-reminder>\n<title>{}</title>\n<schedule-id>{}</schedule-id>\n<occurrence-at>{}</occurrence-at>\n{}\n</schedule-reminder>",
+                        record.title,
+                        record.id,
+                        now.timestamp_millis(),
+                        record.prompt
                     );
                     let message = Message::user(text);
                     if let Err(error) = service.deliver(message, SendMode::NextTurn) {
@@ -1672,6 +1710,7 @@ async fn build_runtime(
     _external: Arc<Mutex<Vec<(Message, SendMode)>>>,
     wakeup_tx: mpsc::UnboundedSender<Message>,
     session_id: Arc<Mutex<Option<String>>>,
+    pending_log: PendingLog,
     initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -1766,6 +1805,7 @@ async fn build_runtime(
         wakeup_tx,
         config.workdir.to_string_lossy().into_owned(),
         SessionStoreConfig::new(config.data_dir.join("sessions")),
+        pending_log,
     ));
     let subagents = Arc::new(xgrass_harness::subagent::SubagentManager::new(backend));
 

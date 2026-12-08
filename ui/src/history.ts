@@ -8,7 +8,9 @@ import type {
   ProcessBlock,
   ScheduleRecord,
   Step,
+  SubagentTrace,
   TextBlock,
+  TodoItem,
   TurnBlock,
 } from "./types";
 
@@ -35,16 +37,88 @@ function addMetrics(
   };
 }
 
-function scheduleFromTool(tool: { name: string; details?: unknown }): ScheduleRecord | null {
+function scheduleRecord(value: unknown): ScheduleRecord | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.id !== "string" || typeof record.title !== "string") return null;
+  return value as ScheduleRecord;
+}
+
+function scheduleFromTool(tool: HistoryTool): ScheduleRecord | null {
   if (tool.name !== "schedule_create" && tool.name !== "schedule_edit") return null;
   const details = tool.details as
-    | { schedule?: ScheduleRecord; schedules?: ScheduleRecord[] }
+    | { schedule?: unknown; schedules?: unknown }
     | null
     | undefined;
-  if (!details) return null;
-  if (details.schedule) return details.schedule;
-  if (details.schedules?.length === 1) return details.schedules[0];
+  if (details) {
+    const single = scheduleRecord(details.schedule);
+    if (single) return single;
+    if (Array.isArray(details.schedules)) {
+      const records = details.schedules
+        .map(scheduleRecord)
+        .filter((value): value is ScheduleRecord => Boolean(value));
+      if (records.length === 1) return records[0];
+    }
+  }
+  // Sessions written before `tool/result.meta` carried the schedule still hold
+  // the full record as pretty JSON in the tool result text.
+  if (tool.content) {
+    try {
+      return scheduleRecord(JSON.parse(tool.content));
+    } catch {
+      return null;
+    }
+  }
   return null;
+}
+
+function todoItemsFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): TodoItem[] | undefined {
+  const raw = details?.todos;
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object")
+    .map((entry, index) => ({
+      id: typeof entry.id === "string" ? entry.id : String(index),
+      content: typeof entry.content === "string" ? entry.content : "",
+      status:
+        entry.status === "in_progress" ||
+        entry.status === "completed" ||
+        entry.status === "cancelled" ||
+        entry.status === "pending"
+          ? entry.status
+          : "pending",
+    }));
+}
+
+function subagentFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): SubagentTrace | undefined {
+  const raw = details?.subagent;
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const name = typeof record.name === "string" ? record.name : "";
+  if (!name) return undefined;
+  const tools: SubagentTrace["tools"] = [];
+  for (const entry of Array.isArray(record.tools) ? record.tools : []) {
+    if (typeof entry === "string") {
+      tools.push({ name: entry, done: true });
+    } else if (entry && typeof entry === "object") {
+      const tool = entry as Record<string, unknown>;
+      if (typeof tool.name === "string") {
+        tools.push({ name: tool.name, done: Boolean(tool.done) });
+      }
+    }
+  }
+  return {
+    name,
+    childId: typeof record.childId === "string" ? record.childId : undefined,
+    status: typeof record.status === "string" ? record.status : "inactive",
+    text: typeof record.text === "string" ? record.text : "",
+    tools,
+    reason: typeof record.reason === "string" ? record.reason : undefined,
+  };
 }
 
 /**
@@ -89,6 +163,7 @@ function messageBlocks(
 }
 
 function toolStep(tool: HistoryTool): Step {
+  const details = (tool.details as Record<string, unknown> | null | undefined) || null;
   return {
     kind: "tool",
     id: tool.id,
@@ -97,7 +172,11 @@ function toolStep(tool: HistoryTool): Step {
     content: tool.content || "",
     isError: Boolean(tool.isError),
     running: false,
-    details: (tool.details as Record<string, unknown> | null | undefined) || null,
+    details,
+    // Details win over the call args: a `merge: true` todo call only carries
+    // its delta, while `details.todos` is the full persisted list.
+    todos: todoItemsFromDetails(details),
+    subagent: subagentFromDetails(details),
   };
 }
 
@@ -114,9 +193,14 @@ export function historyToEntries(payload: HistoryPayload): {
       const reminder = item.reminder;
       if (reminder) {
         const schedule =
-          schedules.find((value) => value.id === reminder.scheduleId) || {
+          (reminder.scheduleId
+            ? schedules.find((value) => value.id === reminder.scheduleId)
+            : undefined) ||
+          (reminder.title
+            ? schedules.find((value) => value.title === reminder.title)
+            : undefined) || {
             id: reminder.scheduleId || `reminder-${index}`,
-            title: "自动提醒",
+            title: reminder.title || "自动提醒",
             prompt: reminder.prompt || "",
             rrule: "",
             target: "this_session",
@@ -132,7 +216,7 @@ export function historyToEntries(payload: HistoryPayload): {
           kind: "reminder",
           id: `history-reminder-${index++}`,
           schedule: { ...schedule, prompt: reminder.prompt || schedule.prompt },
-          occurrenceAt: reminder.occurrenceAt || item.timestamp,
+          occurrenceAt: reminder.occurrenceAt ?? item.timestamp,
           prompt: reminder.prompt || "",
         });
       } else {

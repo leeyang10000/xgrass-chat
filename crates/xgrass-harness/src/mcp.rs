@@ -249,6 +249,10 @@ impl McpManager {
                             if let Some(cwd) = cwd {
                                 process.current_dir(cwd);
                             }
+                            // MCP servers run node/npx and friends; keep their
+                            // console hidden in the GUI desktop build.
+                            #[cfg(windows)]
+                            process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
                         }),
                     )
                     .map_err(|error| format!("spawn MCP server {server:?}: {error}"))?;

@@ -135,6 +135,191 @@ test("a reloaded image attachment keeps its path for preview", () => {
   assert.equal(entry.attachments?.[0].previewUrl, undefined);
 });
 
+test("a stored reminder restores its schedule card instead of a user bubble", () => {
+  const schedule = {
+    id: "s1",
+    title: "喝水",
+    prompt: "多喝水",
+    rrule: "",
+    target: "this_session",
+    frequency: "每天",
+    timeZone: "UTC",
+    createdAt: 1,
+    updatedAt: 1,
+    nextAt: null,
+    lastFiredAt: null,
+    lastOccurrenceAt: null,
+  };
+  const { entries } = historyToEntries({
+    messages: [
+      {
+        role: "user",
+        text: "[SCHEDULE REMINDER]",
+        timestamp: 100,
+        reminder: {
+          scheduleId: "s1",
+          title: "喝水",
+          prompt: "多喝水",
+          occurrenceAt: 99,
+        },
+      },
+    ],
+    schedules: [schedule],
+  });
+  const entry = entries[0];
+  assert.equal(entry.kind, "reminder");
+  if (entry.kind !== "reminder") return;
+  assert.equal(entry.schedule.id, "s1");
+  assert.equal(entry.schedule.title, "喝水");
+  assert.equal(entry.occurrenceAt, 99);
+});
+
+test("a legacy reminder without an id matches its schedule by title", () => {
+  const schedule = {
+    id: "s1",
+    title: "喝水",
+    prompt: "多喝水",
+    rrule: "",
+    target: "this_session",
+    frequency: "每天",
+    timeZone: "UTC",
+    createdAt: 1,
+    updatedAt: 1,
+    nextAt: null,
+    lastFiredAt: null,
+    lastOccurrenceAt: null,
+  };
+  const { entries } = historyToEntries({
+    messages: [
+      {
+        role: "user",
+        text: "[SCHEDULE REMINDER]",
+        timestamp: 100,
+        reminder: { title: "喝水", prompt: "多喝水" },
+      },
+    ],
+    schedules: [schedule],
+  });
+  const entry = entries[0];
+  assert.equal(entry.kind, "reminder");
+  if (entry.kind !== "reminder") return;
+  assert.equal(entry.schedule.id, "s1");
+  assert.equal(entry.occurrenceAt, 100);
+});
+
+test("a schedule card is rebuilt from the tool content when meta is absent", () => {
+  const record = {
+    id: "s1",
+    title: "喝水",
+    prompt: "多喝水",
+    rrule: "",
+    target: "this_session",
+    frequency: "每天",
+    timeZone: "UTC",
+    createdAt: 1,
+    updatedAt: 1,
+    nextAt: null,
+    lastFiredAt: null,
+    lastOccurrenceAt: null,
+  };
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "schedule_create",
+            args: {},
+            content: JSON.stringify(record),
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.cards[0]?.id, "s1");
+});
+
+test("a merged todo call restores the full checklist from details", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "todo_write",
+            args: {
+              merge: true,
+              todos: [{ id: "b", content: "two", status: "completed" }],
+            },
+            content: "ok",
+            details: {
+              todos: [
+                { id: "a", content: "one", status: "completed" },
+                { id: "b", content: "two", status: "completed" },
+              ],
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  const block = entry.blocks[0];
+  assert.equal(block.kind, "process");
+  if (block.kind !== "process") return;
+  const step = block.steps[0];
+  assert.equal(step.kind, "tool");
+  if (step.kind !== "tool") return;
+  assert.deepEqual(
+    step.todos?.map((todo) => todo.id),
+    ["a", "b"],
+  );
+});
+
+test("a settled subagent restores its delegation card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "subagent",
+            args: { name: "agent-1" },
+            content: "started subagent agent-1",
+            details: {
+              subagent: {
+                name: "agent-1",
+                status: "inactive",
+                text: "done",
+                tools: [{ name: "read", done: true }],
+                reason: "completed",
+              },
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  const block = entry.blocks[0];
+  assert.equal(block.kind, "process");
+  if (block.kind !== "process") return;
+  const step = block.steps[0];
+  assert.equal(step.kind, "tool");
+  if (step.kind !== "tool") return;
+  assert.equal(step.subagent?.name, "agent-1");
+  assert.equal(step.subagent?.status, "inactive");
+  assert.equal(step.subagent?.text, "done");
+  assert.equal(step.subagent?.tools[0]?.name, "read");
+});
+
 test("a user row separates assistant turns", () => {
   const { entries } = historyToEntries(
     payload([

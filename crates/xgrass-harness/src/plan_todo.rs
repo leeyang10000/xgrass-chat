@@ -531,6 +531,7 @@ impl Tool for TodoWriteTool {
                     .join("\n");
                 let data = serde_json::to_value(&items).unwrap_or(Value::Array(Vec::new()));
                 ToolOutcome::success(format!("Update todo list\n{checklist}"))
+                    .with_meta(json!({ "todos": data.clone() }))
                     .with_log_event("todo/write", json!({ "todos": data }))
             }
             Err(message) => ToolOutcome::failure("todo_write", "TODO_FAILED", message),
@@ -699,6 +700,8 @@ mod tests {
             )
             .await;
         assert!(outcome.content[0].as_text().unwrap().contains("- [~] two"));
+        let meta = outcome.meta.expect("todo meta");
+        assert_eq!(meta["todos"].as_array().unwrap().len(), 2);
         let outcome = tool
             .execute(
                 &context(),
