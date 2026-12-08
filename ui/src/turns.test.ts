@@ -105,7 +105,7 @@ test("a live turn still accumulates a second context note", () => {
   });
 });
 
-test("done usage fills only when the turn still has no metrics", () => {
+test("done usage fills only when the turn still has no token total", () => {
   const empty = { ...newAssistant(), live: false, finalized: true };
   const filled = applyDoneUsage(empty, usage);
   assert.equal(hasMetrics(filled.metrics), true);
@@ -117,4 +117,27 @@ test("done usage fills only when the turn still has no metrics", () => {
     decode_ms: 10,
   });
   assert.deepEqual(already.metrics, filled.metrics);
+});
+
+test("a done with no usage fields still stamps empty metrics", () => {
+  const empty = { ...newAssistant(), live: false, finalized: true };
+  const filled = applyDoneUsage(empty, {});
+  assert.equal(filled.metrics?.inputTokens, 0);
+  assert.equal(filled.metrics?.outputTokens, 0);
+  assert.equal(filled.metrics?.totalTokens, 0);
+});
+
+test("a zero-token done still keeps route and timing", () => {
+  const empty = { ...newAssistant(), live: false, finalized: true };
+  const filled = applyDoneUsage(empty, {
+    total_tokens: 0,
+    output_tokens: 0,
+    provider: "deepseek",
+    model: "deepseek-chat",
+    first_token_ms: 120,
+  });
+  assert.equal(filled.metrics?.provider, "deepseek");
+  assert.equal(filled.metrics?.model, "deepseek-chat");
+  assert.equal(filled.metrics?.firstTokenMs, 120);
+  assert.equal(filled.metrics?.totalTokens, 0);
 });

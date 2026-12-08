@@ -136,8 +136,9 @@ fn chat_appearance(
     state: State<'_, AppState>,
     theme: Option<String>,
     palette: Option<String>,
+    locale: Option<String>,
 ) -> Result<Value, String> {
-    state.service.save_appearance(theme, palette)
+    state.service.save_appearance(theme, palette, locale)
 }
 
 /// Style the borderless window so it blends with native chrome: four rounded

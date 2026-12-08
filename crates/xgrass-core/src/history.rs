@@ -123,12 +123,9 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
                 } else {
                     input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
                 };
-                let has_usage = input_tokens > 0
-                    || cache_read_tokens > 0
-                    || cache_write_tokens > 0
-                    || output_tokens > 0
-                    || total_tokens > 0;
-                let usage = has_usage.then_some(UsageView {
+                // Every assistant row carries usage, even all zeros, so the
+                // settled row always has a chip to show.
+                let usage = Some(UsageView {
                     input_tokens,
                     cache_read_tokens: (cache_read_tokens > 0).then_some(cache_read_tokens),
                     cache_write_tokens: (cache_write_tokens > 0).then_some(cache_write_tokens),

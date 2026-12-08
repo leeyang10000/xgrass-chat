@@ -1,4 +1,5 @@
 import type { IconName } from "./icons";
+import type { Translator } from "./locale/translate";
 
 export function toDate(value: number | string | null | undefined): Date {
   if (typeof value === "number") return new Date(value);
@@ -37,12 +38,17 @@ export function formatDateTime(value: number | string | null | undefined): strin
   }
 }
 
-export function formatDuration(milliseconds: number): string {
+export function formatDuration(
+  milliseconds: number,
+  t: Translator,
+): string {
   const seconds = Math.max(1, Math.round(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}秒`;
+  if (seconds < 60) return t("duration.seconds", { seconds });
   const minutes = Math.floor(seconds / 60);
   const rest = seconds % 60;
-  return rest ? `${minutes}分${rest}秒` : `${minutes}分`;
+  return rest
+    ? t("duration.minutesSeconds", { minutes, seconds: rest })
+    : t("duration.minutes", { minutes });
 }
 
 export function shortText(value: unknown, limit = 110): string {

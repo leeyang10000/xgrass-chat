@@ -1,8 +1,10 @@
 /**
- * Chinese process-group titles, mirroring the harness `step-process.ts`
- * vocabulary. A group is titled by the kinds of work it contains, not by a
- * step count.
+ * Process-group titles and counts, mirroring the harness `step-process.ts`
+ * vocabulary. Titles are composed from dictionary keys so the caller supplies
+ * the active translator; a group is titled by the kinds of work it contains,
+ * not by a step count.
  */
+import type { Translator } from "./locale/translate.ts";
 import type { Step } from "./types";
 
 export type ProcessKind =
@@ -22,42 +24,42 @@ export type ProcessKind =
   | "questions"
   | "tools";
 
-/** The completed-work verb for one kind. */
+/** The completed-work dictionary key for one kind. */
 const DONE: Record<ProcessKind, string> = {
-  thinking: "已完成分析",
-  read: "已读取文件",
-  readImage: "已读取图片",
-  write: "已写入文件",
-  edit: "修改了文件",
-  search: "已搜索代码",
-  commands: "执行了命令",
-  code: "运行了代码",
-  webSearch: "已搜索网页",
-  webFetch: "已访问网页",
-  plan: "更新了计划",
-  subagents: "已协调子智能体",
-  context: "已注入上下文",
-  questions: "向用户提出了问题",
-  tools: "已调用工具",
+  thinking: "process.done.thinking",
+  read: "process.done.read",
+  readImage: "process.done.readImage",
+  write: "process.done.write",
+  edit: "process.done.edit",
+  search: "process.done.search",
+  commands: "process.done.commands",
+  code: "process.done.code",
+  webSearch: "process.done.webSearch",
+  webFetch: "process.done.webFetch",
+  plan: "process.done.plan",
+  subagents: "process.done.subagents",
+  context: "process.done.context",
+  questions: "process.done.questions",
+  tools: "process.done.tools",
 };
 
-/** The in-flight verb for one kind. */
+/** The in-flight dictionary key for one kind. */
 const LIVE: Record<ProcessKind, string> = {
-  thinking: "正在分析请求",
-  read: "正在读取文件",
-  readImage: "正在读取图片",
-  write: "正在写入文件",
-  edit: "正在修改文件",
-  search: "正在搜索代码",
-  commands: "正在运行命令",
-  code: "正在运行代码",
-  webSearch: "正在搜索网页",
-  webFetch: "正在访问网页",
-  plan: "正在更新计划",
-  subagents: "正在协调子智能体",
-  context: "正在注入上下文",
-  questions: "等待你的操作",
-  tools: "正在调用工具",
+  thinking: "process.live.thinking",
+  read: "process.live.read",
+  readImage: "process.live.readImage",
+  write: "process.live.write",
+  edit: "process.live.edit",
+  search: "process.live.search",
+  commands: "process.live.commands",
+  code: "process.live.code",
+  webSearch: "process.live.webSearch",
+  webFetch: "process.live.webFetch",
+  plan: "process.live.plan",
+  subagents: "process.live.subagents",
+  context: "process.live.context",
+  questions: "process.live.questions",
+  tools: "process.live.tools",
 };
 
 /** Ranked display order when kinds have the same count. */
@@ -128,13 +130,17 @@ export function runningKind(steps: Step[]): ProcessKind | undefined {
   return last;
 }
 
-/** `已读取文件并写入文件`: drop the shared `已` from the second verb. */
+/**
+ * `已读取文件并写入文件`: drop the shared `已` from the second Chinese verb.
+ * English titles lowercase the second clause instead.
+ */
 function continuation(label: string): string {
-  return label.startsWith("已") ? label.slice(1) : label;
+  if (label.startsWith("已")) return label.slice(1);
+  return label.charAt(0).toLowerCase() + label.slice(1);
 }
 
-function joinTwo(first: string, second: string): string {
-  return `${first}并${continuation(second)}`;
+function joinTwo(first: string, second: string, t: Translator): string {
+  return t("process.join", { first, second: continuation(second) });
 }
 
 function rankedKinds(steps: Step[]): { kind: ProcessKind; count: number }[] {
@@ -153,16 +159,18 @@ function rankedKinds(steps: Step[]): { kind: ProcessKind; count: number }[] {
 }
 
 /** The settled group title, composed from its first three kinds. */
-export function groupTitle(steps: Step[]): string {
+export function groupTitle(steps: Step[], t: Translator): string {
   const counts = rankedKinds(steps);
-  const labels = counts.slice(0, 3).map(({ kind }) => DONE[kind]);
+  const labels = counts.slice(0, 3).map(({ kind }) => t(DONE[kind]));
   const first = labels[0];
-  if (first === undefined) return DONE.thinking;
+  if (first === undefined) return t(DONE.thinking);
   const second = labels[1];
   if (second === undefined) return first;
-  if (labels.length === 2) return joinTwo(first, second);
-  const title = [first, ...labels.slice(1).map(continuation)].join("，");
-  return counts.length > 3 ? `${title}等` : title;
+  if (labels.length === 2) return joinTwo(first, second, t);
+  const title = [first, ...labels.slice(1).map(continuation)].join(
+    t("process.listSeparator"),
+  );
+  return counts.length > 3 ? t("process.more", { title }) : title;
 }
 
 /**
@@ -171,20 +179,68 @@ export function groupTitle(steps: Step[]): string {
  * phrase before any non-context work. Analysis and context never title live
  * work, as in the harness, where reasoning is not a counted kind.
  */
-export function liveGroupTitle(steps: Step[]): string {
+export function liveGroupTitle(steps: Step[], t: Translator): string {
   const running = runningKind(steps);
-  if (running !== undefined) return LIVE[running];
+  if (running !== undefined) return t(LIVE[running]);
   const work = steps.filter((step) => {
     const kind = processKind(step);
     return kind !== "thinking" && kind !== "context";
   });
   const first = rankedKinds(work)[0];
-  if (first === undefined) return LIVE.thinking;
-  return `${groupTitle(work)}，正在思考下一步`;
+  if (first === undefined) return t(LIVE.thinking);
+  return t("process.live.next", { title: groupTitle(work, t) });
 }
 
 /** The icon-relevant activity for a live or settled header. */
 export function groupActivity(steps: Step[], live: boolean): ProcessKind {
   if (live) return runningKind(steps) ?? "thinking";
   return rankedKinds(steps)[0]?.kind ?? "thinking";
+}
+
+/** The five buckets shown after the status line; zero buckets are omitted. */
+export type CountBucket = "commands" | "edits" | "thoughts" | "reads" | "tools";
+
+// `context` is an injected note, not a tool step, so it has no bucket.
+const COUNT_BUCKET: Record<ProcessKind, CountBucket | null> = {
+  thinking: "thoughts",
+  read: "reads",
+  readImage: "reads",
+  write: "edits",
+  edit: "edits",
+  search: "tools",
+  commands: "commands",
+  code: "tools",
+  webSearch: "tools",
+  webFetch: "tools",
+  plan: "tools",
+  subagents: "tools",
+  context: null,
+  questions: "tools",
+  tools: "tools",
+};
+
+const COUNT_ORDER: CountBucket[] = [
+  "commands",
+  "edits",
+  "thoughts",
+  "reads",
+  "tools",
+];
+
+/** Per-bucket step counts in display order, skipping empty buckets. */
+export function processCounts(
+  steps: Step[],
+  t: Translator,
+): string {
+  const counts = new Map<CountBucket, number>();
+  for (const step of steps) {
+    const bucket = COUNT_BUCKET[processKind(step)];
+    if (bucket === null) continue;
+    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+  }
+  const parts = COUNT_ORDER.filter((bucket) => (counts.get(bucket) ?? 0) > 0).map(
+    (bucket) => t(`counts.${bucket}`, { count: counts.get(bucket) ?? 0 }),
+  );
+  if (parts.length === 0) return "";
+  return `${t("counts.prefix")} ${parts.join(t("counts.separator"))}`;
 }

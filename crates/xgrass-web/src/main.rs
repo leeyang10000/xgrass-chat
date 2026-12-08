@@ -116,6 +116,7 @@ async fn chat(
 struct AppearanceRequest {
     theme: Option<String>,
     palette: Option<String>,
+    locale: Option<String>,
 }
 
 async fn apply_appearance(
@@ -124,7 +125,7 @@ async fn apply_appearance(
 ) -> impl IntoResponse {
     match state
         .service
-        .save_appearance(request.theme, request.palette)
+        .save_appearance(request.theme, request.palette, request.locale)
     {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),

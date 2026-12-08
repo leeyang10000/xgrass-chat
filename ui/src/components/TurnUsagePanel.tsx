@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../icons";
+import { useLocale } from "../lib/locale";
 import {
   billedInputTokens,
   formatCacheHitPercent,
@@ -26,6 +27,7 @@ interface AnchorRect {
  * TTFT, decode window and generation rate.
  */
 export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
+  const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -112,11 +114,13 @@ export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
         className={css.trigger}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`用量 ${formatExactTokens(total)} tok`}
+        aria-label={t("usage.chip", { total: formatExactTokens(total) })}
         onClick={() => setOpen((value) => !value)}
       >
         <Icon name="database" size={14} />
-        <span className={css.label}>用量 {formatCompactTokens(total)} tok</span>
+        <span className={css.label}>
+          {t("usage.chip", { total: formatCompactTokens(total) })}
+        </span>
       </button>
 
       {open && anchor
@@ -125,13 +129,13 @@ export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
               ref={panelRef}
               className={css.panel}
               role="dialog"
-              aria-label="本轮用量"
+              aria-label={t("usage.title")}
               style={{ top: anchor.top, left: anchor.left }}
             >
               <div className={css.title}>
                 <span className={css.titleLabel}>
                   <Icon name="database" size={14} />
-                  本轮用量
+                  {t("usage.title")}
                 </span>
                 <span className={css.titleValue}>{formatExactTokens(total)} tok</span>
               </div>
@@ -139,51 +143,51 @@ export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
               <dl className={css.details}>
                 {route ? (
                   <>
-                    <dt>提供方 / 模型</dt>
+                    <dt>{t("usage.providerModel")}</dt>
                     <dd className={css.route}>{route}</dd>
                   </>
                 ) : null}
                 {cacheHit !== null ? (
                   <>
-                    <dt>缓存命中</dt>
+                    <dt>{t("usage.cacheHit")}</dt>
                     <dd>{cacheHit}%</dd>
                   </>
                 ) : null}
-                <dt>未缓存输入</dt>
+                <dt>{t("usage.uncachedInput")}</dt>
                 <dd>{formatExactTokens(metrics.inputTokens)}</dd>
                 {(cacheRead ?? 0) > 0 ? (
                   <>
-                    <dt>缓存读取</dt>
+                    <dt>{t("usage.cacheRead")}</dt>
                     <dd>{formatExactTokens(cacheRead ?? 0)}</dd>
                   </>
                 ) : null}
                 {(cacheWrite ?? 0) > 0 ? (
                   <>
-                    <dt>缓存写入</dt>
+                    <dt>{t("usage.cacheWrite")}</dt>
                     <dd>{formatExactTokens(cacheWrite ?? 0)}</dd>
                   </>
                 ) : null}
-                <dt>输出</dt>
+                <dt>{t("usage.output")}</dt>
                 <dd>{formatExactTokens(output)}</dd>
-                <dt>输入</dt>
+                <dt>{t("usage.input")}</dt>
                 <dd>{formatExactTokens(billedInput)}</dd>
-                <dt>总计</dt>
+                <dt>{t("usage.total")}</dt>
                 <dd>{formatExactTokens(total)}</dd>
                 {typeof metrics.firstTokenMs === "number" ? (
                   <>
-                    <dt>首 token</dt>
+                    <dt>{t("usage.firstToken")}</dt>
                     <dd>{formatMetricsDuration(metrics.firstTokenMs)}</dd>
                   </>
                 ) : null}
                 {typeof decodeMs === "number" && decodeMs > 0 ? (
                   <>
-                    <dt>解码耗时</dt>
+                    <dt>{t("usage.decode")}</dt>
                     <dd>{formatMetricsDuration(decodeMs)}</dd>
                   </>
                 ) : null}
                 {tokensPerSecond !== null ? (
                   <>
-                    <dt>续写</dt>
+                    <dt>{t("usage.rate")}</dt>
                     <dd>{formatTokensPerSecond(tokensPerSecond)} t/s</dd>
                   </>
                 ) : null}

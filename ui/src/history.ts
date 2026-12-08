@@ -135,23 +135,16 @@ export function historyToEntries(payload: HistoryPayload): {
       }
     }
 
+    // Every settled row gets metrics so the usage chip is never missing,
+    // including older transcripts that omitted a usage object.
     const usage = item.usage;
-    const hasUsage =
-      usage &&
-      (usage.inputTokens > 0 ||
-        usage.outputTokens > 0 ||
-        (usage.cacheReadTokens ?? 0) > 0 ||
-        (usage.cacheWriteTokens ?? 0) > 0 ||
-        (usage.totalTokens ?? 0) > 0);
-    const metrics = hasUsage
-      ? {
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
-          cacheReadTokens: usage.cacheReadTokens,
-          cacheWriteTokens: usage.cacheWriteTokens,
-          totalTokens: usage.totalTokens,
-        }
-      : undefined;
+    const metrics = {
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      cacheReadTokens: usage?.cacheReadTokens ?? 0,
+      cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+      totalTokens: usage?.totalTokens ?? 0,
+    };
 
     const assistant: AssistantEntry = {
       kind: "assistant",

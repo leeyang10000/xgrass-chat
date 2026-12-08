@@ -46,7 +46,9 @@ export function hasContextUsage(event: ContextUsage): boolean {
     typeof event.total_tokens === "number" ||
     typeof event.output_tokens === "number" ||
     typeof event.first_token_ms === "number" ||
-    typeof event.decode_ms === "number"
+    typeof event.decode_ms === "number" ||
+    Boolean(event.provider?.trim()) ||
+    Boolean(event.model?.trim())
   );
 }
 
@@ -208,6 +210,15 @@ export function formatTokensPerSecond(tokensPerSecond: number): string {
     ? String(Math.round(tokensPerSecond))
     : String(Math.round(tokensPerSecond * 10) / 10);
 }
+
+/** A zeroed usage row so a settled turn can always render the chip. */
+export const EMPTY_METRICS: AssistantMetrics = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  totalTokens: 0,
+};
 
 /** Whether the row has any usage or timing worth showing. */
 export function hasMetrics(metrics: AssistantMetrics | undefined): boolean {

@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { LocaleProvider } from "./lib/locale";
 import { ThemeProvider } from "./lib/theme";
 import "./markdown/tokens.css";
 import "./styles.css";
@@ -8,7 +9,9 @@ import "./styles.css";
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider>
-      <App />
+      <LocaleProvider>
+        <App />
+      </LocaleProvider>
     </ThemeProvider>
   </StrictMode>,
 );

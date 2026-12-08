@@ -4,9 +4,16 @@ import {
   groupActivity,
   groupTitle,
   liveGroupTitle,
+  processCounts,
   processKind,
 } from "./process-titles.ts";
+import { translate } from "./locale/translate.ts";
 import type { Step } from "./types.ts";
+
+const t = (key: string, vars?: Record<string, string | number>) =>
+  translate("zh", key, vars);
+const en = (key: string, vars?: Record<string, string | number>) =>
+  translate("en", key, vars);
 
 function thinking(partial: Partial<Extract<Step, { kind: "thinking" }>> = {}): Step {
   return { kind: "thinking", id: "t", text: "hi", running: false, ...partial };
@@ -36,31 +43,31 @@ function inject(): Step {
 }
 
 test("thinking-only groups settle as 已完成分析", () => {
-  assert.equal(groupTitle([thinking()]), "已完成分析");
+  assert.equal(groupTitle([thinking()], t), "已完成分析");
 });
 
 test("command groups compose without a step count", () => {
-  assert.equal(groupTitle([tool("bash")]), "执行了命令");
-  assert.equal(groupTitle([thinking(), tool("bash")]), "执行了命令并完成分析");
+  assert.equal(groupTitle([tool("bash")], t), "执行了命令");
+  assert.equal(groupTitle([thinking(), tool("bash")], t), "执行了命令并完成分析");
 });
 
 test("three kinds join with a Chinese comma", () => {
   assert.equal(
-    groupTitle([thinking(), tool("read"), tool("bash")]),
+    groupTitle([thinking(), tool("read"), tool("bash")], t),
     "执行了命令，读取文件，完成分析",
   );
 });
 
 test("live titles follow the running tool, else the next step", () => {
-  assert.equal(liveGroupTitle([thinking({ running: true })]), "正在分析请求");
-  assert.equal(liveGroupTitle([thinking(), tool("bash", true)]), "正在运行命令");
-  assert.equal(liveGroupTitle([inject()]), "正在分析请求");
-  assert.equal(liveGroupTitle([tool("web_fetch", true)]), "正在访问网页");
+  assert.equal(liveGroupTitle([thinking({ running: true })], t), "正在分析请求");
+  assert.equal(liveGroupTitle([thinking(), tool("bash", true)], t), "正在运行命令");
+  assert.equal(liveGroupTitle([inject()], t), "正在分析请求");
+  assert.equal(liveGroupTitle([tool("web_fetch", true)], t), "正在访问网页");
   assert.equal(
-    liveGroupTitle([thinking(), tool("web_fetch")]),
+    liveGroupTitle([thinking(), tool("web_fetch")], t),
     "已访问网页，正在思考下一步",
   );
-  assert.equal(groupTitle([tool("web_fetch")]), "已访问网页");
+  assert.equal(groupTitle([tool("web_fetch")], t), "已访问网页");
 });
 
 test("harness web and search kinds map to their own titles", () => {
@@ -68,18 +75,21 @@ test("harness web and search kinds map to their own titles", () => {
   assert.equal(processKind(tool("web_search")), "webSearch");
   assert.equal(processKind(tool("grep")), "search");
   assert.equal(processKind(tool("glob")), "search");
-  assert.equal(liveGroupTitle([tool("web_search", true)]), "正在搜索网页");
-  assert.equal(liveGroupTitle([tool("grep", true)]), "正在搜索代码");
-  assert.equal(groupTitle([tool("web_fetch"), tool("web_search")]), "已访问网页并搜索网页");
+  assert.equal(liveGroupTitle([tool("web_search", true)], t), "正在搜索网页");
+  assert.equal(liveGroupTitle([tool("grep", true)], t), "正在搜索代码");
+  assert.equal(
+    groupTitle([tool("web_fetch"), tool("web_search")], t),
+    "已访问网页并搜索网页",
+  );
 });
 
 test("question groups wait for the user", () => {
-  assert.equal(liveGroupTitle([tool("ask_user_question", true)]), "等待你的操作");
-  assert.equal(groupTitle([tool("ask_user_question")]), "向用户提出了问题");
+  assert.equal(liveGroupTitle([tool("ask_user_question", true)], t), "等待你的操作");
+  assert.equal(groupTitle([tool("ask_user_question")], t), "向用户提出了问题");
   assert.equal(processKind(tool("ask_user_question")), "questions");
   // A pending question wins over a concurrently running peer.
   assert.equal(
-    liveGroupTitle([tool("ask_user_question", true), tool("bash", true)]),
+    liveGroupTitle([tool("ask_user_question", true), tool("bash", true)], t),
     "等待你的操作",
   );
 });
@@ -93,4 +103,38 @@ test("processKind maps inject and shell tools", () => {
 test("settled activity is the ranked first kind", () => {
   assert.equal(groupActivity([thinking(), tool("bash")], false), "commands");
   assert.equal(groupActivity([thinking()], true), "thinking");
+});
+
+test("process counts bucket steps and omit empty buckets", () => {
+  const steps = [
+    tool("bash"),
+    tool("pwsh"),
+    tool("edit"),
+    tool("write"),
+    thinking(),
+    thinking(),
+    tool("read"),
+    tool("mcp_call"),
+  ];
+  assert.equal(
+    processCounts(steps, t),
+    "+ 2 条命令，2 次修改，2 次思考，1 次读取，1 个工具",
+  );
+  assert.equal(processCounts([], t), "");
+  // Context injections are notes, not counted tool work.
+  assert.equal(processCounts([inject()], t), "");
+});
+
+test("English dictionaries compose titles and counts", () => {
+  assert.equal(groupTitle([thinking()], en), "Analyzed request");
+  assert.equal(groupTitle([tool("web_fetch")], en), "Fetched web page");
+  assert.equal(liveGroupTitle([thinking({ running: true })], en), "Analyzing request");
+  assert.equal(
+    groupTitle([tool("bash"), tool("edit")], en),
+    "Ran command and edited file",
+  );
+  assert.equal(
+    processCounts([tool("bash"), thinking(), thinking()], en),
+    "+ 1 command, 2 thoughts",
+  );
 });

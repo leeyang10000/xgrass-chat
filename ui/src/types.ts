@@ -21,6 +21,7 @@ export interface SettingsView {
   permission: string;
   theme?: string | null;
   palette?: string | null;
+  locale?: string | null;
   hasApiKey: boolean;
 }
 
@@ -73,6 +74,7 @@ export interface ProvidersPayload {
 export interface AppearanceInput {
   theme?: string;
   palette?: string;
+  locale?: string;
 }
 
 /** A picked file travelling to the backend (bytes as base64). */

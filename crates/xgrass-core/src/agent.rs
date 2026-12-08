@@ -238,6 +238,7 @@ impl ChatService {
             "permission": runtime.config.permission.as_str(),
             "theme": stored.theme,
             "palette": stored.palette,
+            "locale": stored.locale,
             "hasApiKey": runtime
                 .config
                 .api_key
@@ -252,11 +253,13 @@ impl ChatService {
         &self,
         theme: Option<String>,
         palette: Option<String>,
+        locale: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
             theme,
             palette,
+            locale,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -264,6 +267,7 @@ impl ChatService {
         Ok(json!({
             "theme": settings.theme,
             "palette": settings.palette,
+            "locale": settings.locale,
         }))
     }
 
@@ -1755,18 +1759,15 @@ fn handle_agent_event(
         }
         AgentEvent::AgentEnd { .. } => {
             let usage = timing.run_tokens();
-            let has_tokens = usage.input > 0
-                || usage.cache_read > 0
-                || usage.cache_write > 0
-                || usage.total > 0
-                || usage.output > 0;
+            // Always send the buckets, including zeros, so the settled chip
+            // has something to show even when the provider omitted usage.
             let _ = events.send(ChatEvent::Done {
                 duration_ms: Some(run_started.elapsed().as_millis() as u64),
-                input_tokens: has_tokens.then_some(usage.input),
-                cache_read_tokens: has_tokens.then_some(usage.cache_read),
-                cache_write_tokens: has_tokens.then_some(usage.cache_write),
-                total_tokens: has_tokens.then_some(usage.total),
-                output_tokens: has_tokens.then_some(usage.output),
+                input_tokens: Some(usage.input),
+                cache_read_tokens: Some(usage.cache_read),
+                cache_write_tokens: Some(usage.cache_write),
+                total_tokens: Some(usage.total),
+                output_tokens: Some(usage.output),
                 provider: Some(provider.to_string()),
                 model: Some(model.to_string()),
                 first_token_ms: timing.first_token_ms,

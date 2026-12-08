@@ -203,7 +203,11 @@ export const transport = {
 
   async saveAppearance(
     appearance: AppearanceInput,
-  ): Promise<{ theme?: string | null; palette?: string | null }> {
+  ): Promise<{
+    theme?: string | null;
+    palette?: string | null;
+    locale?: string | null;
+  }> {
     if (isTauri) return invoke("chat_appearance", { ...appearance });
     return request("/api/appearance", {
       method: "POST",

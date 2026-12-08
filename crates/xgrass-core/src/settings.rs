@@ -152,6 +152,8 @@ pub struct Settings {
     pub theme: Option<String>,
     /// Palette id (`neutral`, `warm`, `forest`, `ocean`, `dusk`, `graphite`).
     pub palette: Option<String>,
+    /// Interface language: `zh` or `en`.
+    pub locale: Option<String>,
 }
 
 impl Settings {
@@ -182,6 +184,7 @@ impl Settings {
         );
         merge_field(&mut self.theme, patch.theme);
         merge_field(&mut self.palette, patch.palette);
+        merge_field(&mut self.locale, patch.locale);
     }
 
     pub fn provider_views(&self) -> Vec<ProviderView> {

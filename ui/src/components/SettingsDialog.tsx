@@ -7,6 +7,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { useLocale } from "../lib/locale";
 import { PALETTES } from "../lib/palettes";
 import type { PaletteId } from "../lib/palettes";
 import { isAppearanceTransitioning, useTheme } from "../lib/theme";
@@ -17,12 +18,12 @@ import { ModelsSection } from "./ModelsSection";
 
 const THEME_OPTIONS: Array<{
   id: ThemePreference;
-  label: string;
+  key: string;
   icon: typeof Sun;
 }> = [
-  { id: "light", label: "亮色", icon: Sun },
-  { id: "dark", label: "暗色", icon: Moon },
-  { id: "system", label: "跟随", icon: Monitor },
+  { id: "light", key: "appearance.theme.light", icon: Sun },
+  { id: "dark", key: "appearance.theme.dark", icon: Moon },
+  { id: "system", key: "appearance.theme.system", icon: Monitor },
 ];
 
 type SettingsSection = "appearance" | "model";
@@ -34,6 +35,7 @@ export function SettingsDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const { t } = useLocale();
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -90,16 +92,16 @@ export function SettingsDialog({
         className="dialog-card"
         role="dialog"
         aria-modal="true"
-        aria-label="设置"
+        aria-label={t("settings.title")}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="dialog-head">
-          <span className="dialog-title">设置</span>
+          <span className="dialog-title">{t("settings.title")}</span>
           <button
             type="button"
             className="dialog-close"
-            aria-label="关闭设置"
-            title="关闭"
+            aria-label={t("settings.close")}
+            title={t("settings.closeTitle")}
             onClick={close}
           >
             <X size={16} strokeWidth={1.75} aria-hidden="true" />
@@ -107,7 +109,7 @@ export function SettingsDialog({
         </header>
 
         <div className="dialog-body">
-          <nav className="dialog-nav" aria-label="设置">
+          <nav className="dialog-nav" aria-label={t("settings.title")}>
             <button
               type="button"
               className="dialog-nav-item"
@@ -115,7 +117,7 @@ export function SettingsDialog({
               onClick={() => setSection("appearance")}
             >
               <PaletteIcon size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>外观</span>
+              <span>{t("settings.nav.appearance")}</span>
             </button>
             <button
               type="button"
@@ -124,7 +126,7 @@ export function SettingsDialog({
               onClick={() => setSection("model")}
             >
               <Bot size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>模型</span>
+              <span>{t("settings.nav.model")}</span>
             </button>
           </nav>
 
@@ -132,7 +134,7 @@ export function SettingsDialog({
             {section === "appearance" ? (
               <AppearancePane />
             ) : loading ? (
-              <div className="settings-loading">正在读取设置…</div>
+              <div className="settings-loading">{t("settings.loading")}</div>
             ) : view && providers ? (
               <ModelsSection
                 payload={providers}
@@ -142,7 +144,7 @@ export function SettingsDialog({
               />
             ) : (
               <div className="settings-error">
-                {error || "读取设置失败，请重试。"}
+                {error || t("settings.error")}
               </div>
             )}
           </div>
@@ -153,6 +155,7 @@ export function SettingsDialog({
 }
 
 function AppearancePane() {
+  const { t, locale, setLocale } = useLocale();
   const {
     theme,
     resolvedTheme,
@@ -164,8 +167,12 @@ function AppearancePane() {
   return (
     <div className="settings-form">
       <section className="settings-section">
-        <h3 className="settings-section-title">主题</h3>
-        <div className="theme-group" role="group" aria-label="主题">
+        <h3 className="settings-section-title">{t("appearance.theme")}</h3>
+        <div
+          className="theme-group"
+          role="group"
+          aria-label={t("appearance.theme")}
+        >
           {THEME_OPTIONS.map((option) => {
             const Glyph = option.icon;
             return (
@@ -179,7 +186,7 @@ function AppearancePane() {
                 }
               >
                 <Glyph size={14} strokeWidth={1.75} aria-hidden="true" />
-                <span>{option.label}</span>
+                <span>{t(option.key)}</span>
               </button>
             );
           })}
@@ -187,8 +194,12 @@ function AppearancePane() {
       </section>
 
       <section className="settings-section">
-        <h3 className="settings-section-title">配色</h3>
-        <div className="palette-grid" role="radiogroup" aria-label="配色">
+        <h3 className="settings-section-title">{t("appearance.palette")}</h3>
+        <div
+          className="palette-grid"
+          role="radiogroup"
+          aria-label={t("appearance.palette")}
+        >
           {PALETTES.map((option) => {
             const selected = option.id === palette;
             // Preview with the scheme the app is actually in, otherwise a
@@ -221,10 +232,38 @@ function AppearancePane() {
                     style={{ background: swatch.card }}
                   />
                 </span>
-                <span className="palette-label">{option.label}</span>
+                <span className="palette-label">
+                  {t(`appearance.palette.${option.id}`)}
+                </span>
               </button>
             );
           })}
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <h3 className="settings-section-title">{t("appearance.language")}</h3>
+        <div
+          className="theme-group"
+          role="group"
+          aria-label={t("appearance.language")}
+        >
+          <button
+            type="button"
+            className="theme-option"
+            aria-pressed={locale === "zh"}
+            onClick={() => setLocale("zh")}
+          >
+            <span>{t("appearance.language.zh")}</span>
+          </button>
+          <button
+            type="button"
+            className="theme-option"
+            aria-pressed={locale === "en"}
+            onClick={() => setLocale("en")}
+          >
+            <span>{t("appearance.language.en")}</span>
+          </button>
         </div>
       </section>
     </div>

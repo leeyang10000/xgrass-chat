@@ -1,4 +1,9 @@
-import { addContextUsage, hasContextUsage, hasMetrics } from "./metrics.ts";
+import {
+  addContextUsage,
+  EMPTY_METRICS,
+  hasContextUsage,
+  metricsTotalTokens,
+} from "./metrics.ts";
 import type { ContextUsage } from "./metrics.ts";
 import type { AssistantEntry, Entry } from "./types.ts";
 
@@ -73,17 +78,23 @@ export function withLatestAssistant(
   return next;
 }
 
+/** A row with real tokens is already accounted for (timing alone is not). */
+function hasTokenTotal(assistant: AssistantEntry): boolean {
+  if (!assistant.metrics) return false;
+  return metricsTotalTokens(assistant.metrics) > 0;
+}
+
 /**
  * Fold a `context` usage note into one assistant. Live turns always
- * accumulate (one LLM call per note). A settled row that already has
- * metrics skips, so a `done` fallback and a late `context` cannot
- * double-count the same totals.
+ * accumulate (one LLM call per note). A settled row that already has a token
+ * total skips, so a `done` fallback and a late `context` cannot double-count
+ * the same totals. A settled row with only timing still accepts late tokens.
  */
 export function applyContextUsage(
   assistant: AssistantEntry,
   event: ContextUsage,
 ): AssistantEntry {
-  if (!assistant.live && hasMetrics(assistant.metrics)) return assistant;
+  if (!assistant.live && hasTokenTotal(assistant)) return assistant;
   return {
     ...assistant,
     metrics: addContextUsage(assistant.metrics, event),
@@ -91,13 +102,18 @@ export function applyContextUsage(
 }
 
 /**
- * `done` may carry the same totals as the per-call notes. Use them only
- * when the row still has nothing to show.
+ * `done` may carry the same totals as the per-call notes. Apply it whenever
+ * the row has no token total yet, even for an all-zero usage, so provider,
+ * TTFT and decode time survive. A `done` with no usage fields still stamps
+ * empty metrics so the settled chip is never missing.
  */
 export function applyDoneUsage(
   assistant: AssistantEntry,
   event: ContextUsage,
 ): AssistantEntry {
-  if (hasMetrics(assistant.metrics) || !hasContextUsage(event)) return assistant;
+  if (hasTokenTotal(assistant)) return assistant;
+  if (!hasContextUsage(event)) {
+    return { ...assistant, metrics: assistant.metrics ?? EMPTY_METRICS };
+  }
   return { ...assistant, metrics: addContextUsage(assistant.metrics, event) };
 }

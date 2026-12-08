@@ -15,12 +15,15 @@ import {
 import { firstLine, latestCompletedParagraphFirstLine } from "../reasoning";
 import { Icon, type IconName } from "../icons";
 import { copyText } from "../clipboard";
-import { metricsTotalTokens } from "../metrics";
+import { useLocale } from "../lib/locale";
+import type { Translator } from "../locale/translate";
+import { EMPTY_METRICS } from "../metrics";
 import { TurnUsagePanel } from "./TurnUsagePanel";
 import {
   groupActivity,
   groupTitle,
   liveGroupTitle,
+  processCounts,
   runningKind,
   type ProcessKind,
 } from "../process-titles";
@@ -82,6 +85,7 @@ const ThinkingRow = memo(
     open: boolean;
     onToggle: (id: string) => void;
   }) {
+    const { t } = useLocale();
     if (!step.text.trim() && !step.running) return null;
     const summary = thinkingPreview(step);
     return (
@@ -91,7 +95,7 @@ const ThinkingRow = memo(
         leadingClassName={css.leading}
         titleClassName={css.title}
         icon={<Icon name="think" />}
-        title="思考"
+        title={t("process.row.thinking")}
         running={step.running}
         state={step.running ? "running" : "done"}
         open={open}
@@ -108,7 +112,7 @@ const ThinkingRow = memo(
             onClick={() => void copyText(step.text)}
           >
             <Icon name="copy" size={13} />
-            <span>复制</span>
+            <span>{t("common.copy")}</span>
           </button>
         </div>
       </DisclosureRow>
@@ -294,6 +298,7 @@ const InjectRow = memo(function InjectRow({
   open: boolean;
   onToggle: (id: string) => void;
 }) {
+  const { t } = useLocale();
   return (
     <DisclosureRow
       className={css.root}
@@ -301,7 +306,7 @@ const InjectRow = memo(function InjectRow({
       leadingClassName={css.leading}
       titleClassName={css.title}
       icon={<Icon name="context" />}
-      title="上下文注入"
+      title={t("process.row.inject")}
       state="done"
       open={open}
       expandable
@@ -351,8 +356,9 @@ export function ProcessGroupHeader({
   open: boolean;
   onToggle?: () => void;
 }) {
+  const { t } = useLocale();
   const activity = groupActivity(steps, live);
-  const label = live ? liveGroupTitle(steps) : groupTitle(steps);
+  const label = live ? liveGroupTitle(steps, t) : groupTitle(steps, t);
   const shimmer = live && runningKind(steps) === undefined;
   return (
     <button
@@ -410,14 +416,22 @@ export function RunningStatus({
   startedAt: number;
   now: number;
 }) {
+  const { t } = useLocale();
   const seconds = Math.max(1, Math.round((now - startedAt) / 1000));
+  const counts = processCounts(steps, t);
+  const title = liveGroupTitle(steps, t);
   return (
     <div className="running-status">
       <span className="running-divider" aria-hidden="true" />
-      <span className="running-glyph" aria-hidden="true" />
-      <TextShimmer active>
-        {liveGroupTitle(steps)}，用时 {seconds}秒 ···
-      </TextShimmer>
+      <div className="running-status-head">
+        <span className="running-glyph" aria-hidden="true" />
+        <span className="running-status-title">
+          <TextShimmer active>
+            {t("running.status", { title, seconds })}
+          </TextShimmer>
+        </span>
+      </div>
+      {counts ? <div className="process-counts">{counts}</div> : null}
     </div>
   );
 }
@@ -433,22 +447,22 @@ export function MessageActions({
   metrics?: AssistantMetrics;
   latest?: boolean;
 }) {
-  const showUsage = Boolean(metrics && metricsTotalTokens(metrics) > 0);
+  const { t } = useLocale();
   return (
     <div className={`message-actions ${latest ? "is-latest" : ""}`}>
       {text.trim() ? (
         <button
           type="button"
           className="action-button action-icon"
-          aria-label="复制"
-          title="复制"
+          aria-label={t("common.copy")}
+          title={t("common.copy")}
           onClick={() => void copyText(text)}
         >
           <Icon name="copy" size={16} />
         </button>
       ) : null}
+      <TurnUsagePanel metrics={metrics ?? EMPTY_METRICS} />
       {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
-      {showUsage && metrics ? <TurnUsagePanel metrics={metrics} /> : null}
     </div>
   );
 }
@@ -459,11 +473,15 @@ export type { ProcessKind };
 export function formatRunSummary(
   durationMs: number | undefined,
   stopReason: string | undefined,
+  t: Translator,
 ): { prefix: string; duration?: string } {
-  if (stopReason === "aborted") return { prefix: "已停止" };
-  if (stopReason === "error") return { prefix: "处理失败" };
+  if (stopReason === "aborted") return { prefix: t("run.aborted") };
+  if (stopReason === "error") return { prefix: t("run.failed") };
   if (durationMs && durationMs > 0) {
-    return { prefix: "已完成，用时 ", duration: formatDuration(durationMs) };
+    return {
+      prefix: t("run.doneWithDuration"),
+      duration: formatDuration(durationMs, t),
+    };
   }
-  return { prefix: "已完成" };
+  return { prefix: t("run.done") };
 }

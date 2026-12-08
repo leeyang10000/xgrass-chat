@@ -8,6 +8,8 @@ import {
 } from "react";
 import type { AssistantEntry } from "../types";
 import { Chevron } from "../icons";
+import { useLocale } from "../lib/locale";
+import { processCounts } from "../process-titles";
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import {
@@ -108,6 +110,7 @@ export const AssistantView = memo(function AssistantView({
   now: number;
   latest?: boolean;
 }) {
+  const { t } = useLocale();
   const [processOpen, setProcessOpen] = useState(latest ?? true);
   const [groupOpen, setGroupOpen] = useState(false);
   const live = entry.live && !entry.finalized;
@@ -116,8 +119,9 @@ export const AssistantView = memo(function AssistantView({
     !aborted &&
     (entry.stopReason === "error" ||
       Boolean(entry.error && !entry.text.trim()));
-  const summary = formatRunSummary(entry.durationMs, entry.stopReason);
+  const summary = formatRunSummary(entry.durationMs, entry.stopReason, t);
   const steps = entry.steps.length;
+  const counts = steps > 0 ? processCounts(entry.steps, t) : "";
 
   // The latest completed turn stays open; sending the next message folds it.
   useEffect(() => {
@@ -141,19 +145,25 @@ export const AssistantView = memo(function AssistantView({
               <span className="duration-number">{summary.duration}</span>
             ) : null}
           </span>
+          {counts ? <span className="process-counts">{counts}</span> : null}
           <Chevron className="turn-process-chevron" />
         </button>
       ) : null}
 
       {steps > 0 ? (
         <div className="process-section" hidden={!live && !processOpen}>
-          <ProcessGroupHeader
-            steps={entry.steps}
-            live={live}
-            open={groupOpen}
-            onToggle={() => setGroupOpen((value) => !value)}
-          />
-          <ProcessBody open={groupOpen} follow={live && groupOpen}>
+          {live ? (
+            <ProcessGroupHeader
+              steps={entry.steps}
+              live
+              open={groupOpen}
+              onToggle={() => setGroupOpen((value) => !value)}
+            />
+          ) : null}
+          <ProcessBody
+            open={live ? groupOpen : processOpen}
+            follow={live && groupOpen}
+          >
             <StepRows steps={entry.steps} />
           </ProcessBody>
         </div>
@@ -171,7 +181,7 @@ export const AssistantView = memo(function AssistantView({
 
       {aborted ? (
         <div className="stopped-note">
-          <span className="stopped-pill">已停止</span>
+          <span className="stopped-pill">{t("run.aborted")}</span>
         </div>
       ) : null}
 
@@ -181,15 +191,15 @@ export const AssistantView = memo(function AssistantView({
 
       {!live && failed ? (
         <div className="turn-error" data-state="error">
-          <span className="turn-error-title">本轮运行失败</span>
+          <span className="turn-error-title">{t("turn.failedTitle")}</span>
           <span className="turn-error-message">
-            {entry.error || "处理失败"}
+            {entry.error || t("turn.failedFallback")}
           </span>
         </div>
       ) : null}
 
       {!live && !entry.text.trim() && steps === 0 && !entry.error && !aborted ? (
-        <div className="turn-error">本轮没有返回内容。</div>
+        <div className="turn-error">{t("turn.empty")}</div>
       ) : null}
 
       {!live ? (

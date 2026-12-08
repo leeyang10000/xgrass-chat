@@ -140,6 +140,7 @@ impl Db {
                 "permission" => settings.permission = Some(value),
                 "theme" => settings.theme = Some(value),
                 "palette" => settings.palette = Some(value),
+                "locale" => settings.locale = Some(value),
                 "activeProvider" => settings.active_provider = Some(value),
                 "activeModel" => settings.active_model = Some(value),
                 "providers" => match serde_json::from_str::<Vec<Provider>>(&value) {
@@ -159,6 +160,7 @@ impl Db {
         push_field(&mut fields, "permission", &settings.permission);
         push_field(&mut fields, "theme", &settings.theme);
         push_field(&mut fields, "palette", &settings.palette);
+        push_field(&mut fields, "locale", &settings.locale);
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);
         if settings.providers.is_empty() {
@@ -378,6 +380,7 @@ mod tests {
             active_model: Some("deepseek-chat".into()),
             theme: Some("dark".into()),
             palette: Some("warm".into()),
+            locale: Some("en".into()),
             ..Settings::default()
         };
         db.save_settings(&settings).unwrap();
@@ -387,6 +390,7 @@ mod tests {
         assert_eq!(loaded.providers[0].api_key.as_deref(), Some("sk-test"));
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.palette.as_deref(), Some("warm"));
+        assert_eq!(loaded.locale.as_deref(), Some("en"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
