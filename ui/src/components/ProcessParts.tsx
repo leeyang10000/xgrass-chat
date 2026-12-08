@@ -422,6 +422,7 @@ export function ProcessGroupHeader({
       <span className="group-label">
         {shimmer ? <TextShimmer active>{label}</TextShimmer> : label}
       </span>
+      {counts ? <span className="process-counts">{counts}</span> : null}
       {previewText ? (
         <span
           className={css.groupPreview}
@@ -432,7 +433,6 @@ export function ProcessGroupHeader({
           {previewText}
         </span>
       ) : null}
-      {counts ? <span className="process-counts">{counts}</span> : null}
     </button>
   );
 }

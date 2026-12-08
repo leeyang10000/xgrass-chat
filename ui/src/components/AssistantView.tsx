@@ -149,7 +149,11 @@ export const AssistantView = memo(function AssistantView({
     // settled, the current one stays live. Once folded, the group right under
     // "已完成" drops its head; groups behind a reply keep it to say what ran.
     const showHeader = live || index > 0;
-    const open = groupOpen[block.id] ?? (live ? false : true);
+    // The headless settled group is the one directly under "已完成", so its
+    // body is exactly what that row expands and folds.
+    const open = showHeader
+      ? (groupOpen[block.id] ?? (live ? false : true))
+      : processOpen;
     const toggle = () =>
       setGroupOpen((current) => ({ ...current, [block.id]: !open }));
     return (

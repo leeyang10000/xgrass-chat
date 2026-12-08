@@ -60,10 +60,10 @@ test("three kinds join with a Chinese comma", () => {
 });
 
 test("live titles follow the running tool, else the next step", () => {
-  assert.equal(liveGroupTitle([thinking({ running: true })], t), "正在分析请求");
-  assert.equal(liveGroupTitle([thinking(), tool("bash", true)], t), "正在运行命令");
-  assert.equal(liveGroupTitle([inject()], t), "正在分析请求");
-  assert.equal(liveGroupTitle([tool("web_fetch", true)], t), "正在访问网页");
+  assert.equal(liveGroupTitle([thinking({ running: true })], t), "正在思考");
+  assert.equal(liveGroupTitle([thinking(), tool("bash", true)], t), "正在运行");
+  assert.equal(liveGroupTitle([inject()], t), "正在思考");
+  assert.equal(liveGroupTitle([tool("web_fetch", true)], t), "正在访问");
   assert.equal(
     liveGroupTitle([thinking(), tool("web_fetch")], t),
     "已访问网页，正在思考下一步",
@@ -72,15 +72,12 @@ test("live titles follow the running tool, else the next step", () => {
 });
 
 test("live head names the running tool or the next step, never the finished work", () => {
-  assert.equal(liveHeadTitle([thinking(), tool("bash", true)], t), "正在运行命令");
+  assert.equal(liveHeadTitle([thinking(), tool("bash", true)], t), "正在运行");
   // A finished tool does not repeat its completed title in the group head.
-  assert.equal(liveHeadTitle([thinking(), tool("bash")], t), "正在思考下一步");
-  assert.equal(liveHeadTitle([thinking()], t), "正在分析请求");
-  assert.equal(liveHeadTitle([inject()], t), "正在分析请求");
-  assert.equal(
-    liveHeadTitle([tool("ask_user_question", true)], t),
-    "等待你的操作",
-  );
+  assert.equal(liveHeadTitle([thinking(), tool("bash")], t), "正在思考");
+  assert.equal(liveHeadTitle([thinking()], t), "正在思考");
+  assert.equal(liveHeadTitle([inject()], t), "正在思考");
+  assert.equal(liveHeadTitle([tool("ask_user_question", true)], t), "等待操作");
   assert.equal(
     liveHeadTitle([thinking(), tool("web_fetch")], en),
     "Thinking about the next step",
@@ -92,8 +89,8 @@ test("harness web and search kinds map to their own titles", () => {
   assert.equal(processKind(tool("web_search")), "webSearch");
   assert.equal(processKind(tool("grep")), "search");
   assert.equal(processKind(tool("glob")), "search");
-  assert.equal(liveGroupTitle([tool("web_search", true)], t), "正在搜索网页");
-  assert.equal(liveGroupTitle([tool("grep", true)], t), "正在搜索代码");
+  assert.equal(liveGroupTitle([tool("web_search", true)], t), "正在搜索");
+  assert.equal(liveGroupTitle([tool("grep", true)], t), "正在搜索");
   assert.equal(
     groupTitle([tool("web_fetch"), tool("web_search")], t),
     "已访问网页并搜索网页",
@@ -101,13 +98,13 @@ test("harness web and search kinds map to their own titles", () => {
 });
 
 test("question groups wait for the user", () => {
-  assert.equal(liveGroupTitle([tool("ask_user_question", true)], t), "等待你的操作");
+  assert.equal(liveGroupTitle([tool("ask_user_question", true)], t), "等待操作");
   assert.equal(groupTitle([tool("ask_user_question")], t), "向用户提出了问题");
   assert.equal(processKind(tool("ask_user_question")), "questions");
   // A pending question wins over a concurrently running peer.
   assert.equal(
     liveGroupTitle([tool("ask_user_question", true), tool("bash", true)], t),
-    "等待你的操作",
+    "等待操作",
   );
 });
 

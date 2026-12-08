@@ -1888,14 +1888,14 @@ button {
   transform: rotate(180deg);
 }
 
-.process-section[hidden] {
-  display: none;
-}
-
 .process-section {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+.process-section[hidden] {
+  display: none;
 }
 
 .process {
@@ -2388,7 +2388,7 @@ button {
 }
 
 .process-group-head .process-counts {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   margin-left: 8px;
 }
 
