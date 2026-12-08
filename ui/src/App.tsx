@@ -742,7 +742,7 @@ export default function App() {
             aria-expanded={settingsOpen}
             onClick={() => setSettingsOpen(true)}
           >
-            <Settings size={15} strokeWidth={1.75} aria-hidden="true" />
+            <Settings size={15} strokeWidth={1.5} aria-hidden="true" />
           </button>
           {transport.isTauri ? <WindowControls /> : null}
         </div>
@@ -861,6 +861,7 @@ function WindowControls() {
 
   return (
     <div className="window-controls">
+      <span className="window-controls-rule" aria-hidden="true" />
       <button
         type="button"
         className="window-btn"
@@ -868,7 +869,7 @@ function WindowControls() {
         title="最小化"
         onClick={() => void win.minimize()}
       >
-        <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
+        <Minus size={14} strokeWidth={1.5} aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -878,9 +879,9 @@ function WindowControls() {
         onClick={() => void win.toggleMaximize()}
       >
         {maximized ? (
-          <Minimize2 size={13} strokeWidth={1.75} aria-hidden="true" />
+          <Minimize2 size={13} strokeWidth={1.5} aria-hidden="true" />
         ) : (
-          <Maximize2 size={13} strokeWidth={1.75} aria-hidden="true" />
+          <Maximize2 size={13} strokeWidth={1.5} aria-hidden="true" />
         )}
       </button>
       <button
@@ -890,7 +891,7 @@ function WindowControls() {
         title="关闭"
         onClick={() => void win.close()}
       >
-        <X size={15} strokeWidth={1.75} aria-hidden="true" />
+        <X size={15} strokeWidth={1.5} aria-hidden="true" />
       </button>
     </div>
   );
