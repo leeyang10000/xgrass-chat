@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AppearanceInput,
@@ -94,6 +94,13 @@ export const transport = {
   async readLocalFile(path: string): Promise<{ name: string; data: string }> {
     if (!isTauri) throw new Error("Local file reads require the desktop app");
     return invoke("chat_read_file", { path });
+  },
+
+  /** A URL the webview can load for an attachment path from history. */
+  attachmentSrc(path: string): string {
+    if (!path) return "";
+    if (isTauri) return convertFileSrc(path);
+    return `/api/attachment?path=${encodeURIComponent(path)}`;
   },
 
   async abort(): Promise<void> {

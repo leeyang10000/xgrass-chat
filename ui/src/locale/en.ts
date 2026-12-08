@@ -3,6 +3,7 @@ import type { LocaleKey } from "./zh.ts";
 /** English mirror of `zh.ts`; every Chinese key must have a translation. */
 export const en: Record<LocaleKey, string> = {
   "common.copy": "Copy",
+  "common.copied": "Copied",
 
   "process.done.thinking": "Analyzed request",
   "process.done.read": "Read file",
@@ -84,6 +85,7 @@ export const en: Record<LocaleKey, string> = {
   "usage.output": "Output",
   "usage.input": "Input",
   "usage.total": "Total",
+  "usage.totalTime": "Total time",
   "usage.firstToken": "First token",
   "usage.decode": "Decode time",
   "usage.rate": "Generation",

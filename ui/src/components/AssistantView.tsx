@@ -254,6 +254,7 @@ export const AssistantView = memo(function AssistantView({
           text={text}
           timestamp={entry.startedAt}
           metrics={entry.metrics}
+          durationMs={entry.durationMs}
           latest={latest}
         />
       ) : null}

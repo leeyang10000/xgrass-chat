@@ -15,8 +15,8 @@ import {
 } from "../format";
 import { firstLine, lastLine } from "../reasoning";
 import { Chevron, Icon, type IconName } from "../icons";
-import { copyText } from "../clipboard";
 import { useLocale } from "../lib/locale";
+import { useClipboardCopy } from "../lib/useClipboardCopy";
 import type { Translator } from "../locale/translate";
 import { EMPTY_METRICS } from "../metrics";
 import { useDrainedText, useTailFollow } from "../stream-drain";
@@ -127,6 +127,7 @@ const ThinkingRow = memo(
     // Drain the expanded body too: the row's `step.text` stays whole, only the
     // Markdown source grows a frame at a time while the step is running.
     const body = useDrainedText(step.text, step.running, { mode: "pace" });
+    const { copied, onCopy } = useClipboardCopy(step.text);
     if (!step.text.trim() && !step.running) return null;
     const summary = step.running ? thinkingPreview(step) : "";
     return (
@@ -156,10 +157,11 @@ const ThinkingRow = memo(
           <button
             type="button"
             className="action-button think-copy"
-            onClick={() => void copyText(step.text)}
+            aria-label={copied ? t("common.copied") : t("common.copy")}
+            onClick={onCopy}
           >
-            <Icon name="copy" size={13} />
-            <span>{t("common.copy")}</span>
+            <Icon name={copied ? "check" : "copy"} size={13} />
+            <span>{copied ? t("common.copied") : t("common.copy")}</span>
           </button>
         </div>
       </DisclosureRow>
@@ -496,28 +498,31 @@ export function MessageActions({
   text,
   timestamp,
   metrics,
+  durationMs,
   latest,
 }: {
   text: string;
   timestamp?: number;
   metrics?: AssistantMetrics;
+  durationMs?: number;
   latest?: boolean;
 }) {
   const { t } = useLocale();
+  const { copied, onCopy } = useClipboardCopy(text);
   return (
     <div className={`message-actions ${latest ? "is-latest" : ""}`}>
       {text.trim() ? (
         <button
           type="button"
           className="action-button action-icon"
-          aria-label={t("common.copy")}
-          title={t("common.copy")}
-          onClick={() => void copyText(text)}
+          aria-label={copied ? t("common.copied") : t("common.copy")}
+          title={copied ? t("common.copied") : t("common.copy")}
+          onClick={onCopy}
         >
-          <Icon name="copy" size={16} />
+          <Icon name={copied ? "check" : "copy"} size={16} />
         </button>
       ) : null}
-      <TurnUsagePanel metrics={metrics ?? EMPTY_METRICS} />
+      <TurnUsagePanel metrics={metrics ?? EMPTY_METRICS} durationMs={durationMs} />
       {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
     </div>
   );

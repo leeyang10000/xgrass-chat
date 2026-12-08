@@ -81,6 +81,29 @@ test("a message with only a reply stays a single text block", () => {
   assert.deepEqual(entry.blocks.map((block) => block.kind), ["text"]);
 });
 
+test("a reloaded image attachment keeps its path for preview", () => {
+  const { entries } = historyToEntries(
+    payload([
+      {
+        role: "user",
+        text: "看看这张图",
+        timestamp: 2,
+        attachments: [
+          { name: "images.jpg", path: "C:\\data\\uploads\\abc-images.jpg" },
+        ],
+      },
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "user");
+  if (entry.kind !== "user") return;
+  assert.deepEqual(entry.attachments, [
+    { name: "images.jpg", path: "C:\\data\\uploads\\abc-images.jpg" },
+  ]);
+  assert.equal(entry.attachments?.[0].previewUrl, undefined);
+});
+
 test("a user row separates assistant turns", () => {
   const { entries } = historyToEntries(
     payload([

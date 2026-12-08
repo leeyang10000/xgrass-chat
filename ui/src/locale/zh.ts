@@ -4,6 +4,7 @@
  */
 export const zh = {
   "common.copy": "复制",
+  "common.copied": "已复制",
 
   "process.done.thinking": "已完成分析",
   "process.done.read": "已读取文件",
@@ -85,6 +86,7 @@ export const zh = {
   "usage.output": "输出",
   "usage.input": "输入",
   "usage.total": "总计",
+  "usage.totalTime": "总耗时",
   "usage.firstToken": "首 token",
   "usage.decode": "解码耗时",
   "usage.rate": "续写",

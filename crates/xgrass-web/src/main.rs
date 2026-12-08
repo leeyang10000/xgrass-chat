@@ -4,10 +4,11 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
@@ -62,6 +63,7 @@ async fn main() {
         .route("/api/approval", post(answer_approval))
         .route("/api/question", post(answer_question))
         .route("/api/history", get(history))
+        .route("/api/attachment", get(attachment))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -225,6 +227,82 @@ async fn answer_question(
 
 async fn history(State(state): State<AppState>) -> Json<Value> {
     Json(state.service.history())
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentQuery {
+    path: String,
+}
+
+/// Read one attachment file for an `<img>` preview. Only images inside the
+/// agent's uploads or workspace folders are exposed; everything else is a 404
+/// so the URL cannot be used to probe the filesystem.
+async fn attachment(
+    State(state): State<AppState>,
+    Query(query): Query<AttachmentQuery>,
+) -> Response {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "attachment not found" })),
+        )
+            .into_response()
+    };
+    let Ok(path) = state.service.attachment_path(&query.path) else {
+        return not_found();
+    };
+    let Some(mime) = image_mime(&path) else {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({ "error": "attachment is not a previewable image" })),
+        )
+            .into_response();
+    };
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.len() > MAX_BYTES => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "attachment is too large to preview" })),
+            )
+                .into_response();
+        }
+        Ok(metadata) if !metadata.is_file() => return not_found(),
+        Ok(_) => {}
+        Err(_) => return not_found(),
+    }
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return not_found();
+    };
+    let mut response = Response::new(Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    response
+}
+
+/// Content type for the image extensions the transcript renders as thumbs.
+fn image_mime(path: &std::path::Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        _ => return None,
+    })
 }
 
 async fn meta(State(state): State<AppState>) -> Json<Value> {

@@ -209,7 +209,8 @@ export function CodeBlock({
   const onCopy = useCallback(() => {
     if (copied) return;
     const text = rootRef.current?.querySelector("pre")?.textContent ?? trimmed;
-    void copyText(text).then(() => {
+    void copyText(text).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       window.setTimeout(() => {
         setCopied(false);

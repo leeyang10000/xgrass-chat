@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { FileCode2, FileImage, FileText } from "lucide-react";
-import type { ReminderEntry, UserEntry } from "../types";
+import type { AttachmentRef, ReminderEntry, UserEntry } from "../types";
 import { formatTime } from "../format";
 import { Icon } from "../icons";
-import { copyText } from "../clipboard";
+import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
+import { transport } from "../transport";
 import { ImageLightbox } from "./ImageLightbox";
 import { ScheduleCard } from "./ScheduleCard";
 
@@ -28,6 +29,51 @@ function AttachmentIcon({ name }: { name: string }) {
   return <FileText size={22} strokeWidth={1.6} />;
 }
 
+/**
+ * One transcript attachment. Images resolve a preview URL from the live blob
+ * or, after a reload, from the historical path; a load failure falls back to
+ * the file card so a stale path never leaves an empty thumb.
+ */
+function AttachmentTile({
+  attachment,
+  onPreview,
+}: {
+  attachment: AttachmentRef;
+  onPreview: (src: string, alt: string) => void;
+}) {
+  const { t } = useLocale();
+  const [failed, setFailed] = useState(false);
+  const extension = extensionOf(attachment.name);
+  const src =
+    attachment.previewUrl ||
+    (attachment.path ? transport.attachmentSrc(attachment.path) : "");
+  if (IMAGE_EXTENSIONS.has(extension) && src && !failed) {
+    return (
+      <button
+        type="button"
+        className="user-image"
+        title={attachment.name}
+        onClick={() => onPreview(src, attachment.name)}
+      >
+        <img src={src} alt={attachment.name} onError={() => setFailed(true)} />
+      </button>
+    );
+  }
+  return (
+    <span className="user-file" title={attachment.path || attachment.name}>
+      <span className="user-file-icon">
+        <AttachmentIcon name={attachment.name} />
+      </span>
+      <span className="user-file-body">
+        <span className="user-file-name">{attachment.name}</span>
+        <span className="user-file-meta">
+          {extension ? extension.toUpperCase() : t("common.file")}
+        </span>
+      </span>
+    </span>
+  );
+}
+
 export function UserRow({
   entry,
   latest,
@@ -36,6 +82,7 @@ export function UserRow({
   latest?: boolean;
 }) {
   const { t } = useLocale();
+  const { copied, onCopy } = useClipboardCopy(entry.text);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const attachments = entry.attachments || [];
   return (
@@ -44,42 +91,13 @@ export function UserRow({
       <div className="user-stack">
         {attachments.length > 0 ? (
           <div className="user-attachments">
-            {attachments.map((attachment, index) => {
-              const key = `${attachment.name}-${index}`;
-              if (attachment.previewUrl) {
-                return (
-                  <button
-                    type="button"
-                    className="user-image"
-                    key={key}
-                    title={attachment.name}
-                    onClick={() =>
-                      setLightbox({ src: attachment.previewUrl ?? "", alt: attachment.name })
-                    }
-                  >
-                    <img src={attachment.previewUrl} alt={attachment.name} />
-                  </button>
-                );
-              }
-              const extension = extensionOf(attachment.name);
-              return (
-                <span
-                  className="user-file"
-                  key={key}
-                  title={attachment.path || attachment.name}
-                >
-                  <span className="user-file-icon">
-                    <AttachmentIcon name={attachment.name} />
-                  </span>
-                  <span className="user-file-body">
-                    <span className="user-file-name">{attachment.name}</span>
-                    <span className="user-file-meta">
-                      {extension ? extension.toUpperCase() : t("common.file")}
-                    </span>
-                  </span>
-                </span>
-              );
-            })}
+            {attachments.map((attachment, index) => (
+              <AttachmentTile
+                key={`${attachment.name}-${index}`}
+                attachment={attachment}
+                onPreview={(src, alt) => setLightbox({ src, alt })}
+              />
+            ))}
           </div>
         ) : null}
         {entry.text.trim() ? <div className="user-bubble">{entry.text}</div> : null}
@@ -89,11 +107,11 @@ export function UserRow({
             <button
               type="button"
               className="action-button action-icon"
-              aria-label={t("common.copy")}
-              title={t("common.copy")}
-              onClick={() => void copyText(entry.text)}
+              aria-label={copied ? t("common.copied") : t("common.copy")}
+              title={copied ? t("common.copied") : t("common.copy")}
+              onClick={onCopy}
             >
-              <Icon name="copy" size={16} />
+              <Icon name={copied ? "check" : "copy"} size={16} />
             </button>
           ) : null}
         </div>

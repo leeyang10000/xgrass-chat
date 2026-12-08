@@ -24,9 +24,15 @@ interface AnchorRect {
  * The per-turn usage chip and its accounting popover. The chip shows the
  * compact billed total; the panel breaks it into the same disjoint buckets the
  * harness uses (uncached / cache read / cache write / output) plus the live
- * TTFT, decode window and generation rate.
+ * TTFT, decode window, generation rate and the turn's total wall-clock time.
  */
-export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
+export function TurnUsagePanel({
+  metrics,
+  durationMs,
+}: {
+  metrics: AssistantMetrics;
+  durationMs?: number;
+}) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
@@ -95,16 +101,17 @@ export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
   const cacheRead = metrics.cacheReadTokens;
   const cacheWrite = metrics.cacheWriteTokens;
   const output = Math.max(0, Math.round(metrics.outputTokens));
-  const cacheHit =
-    cacheRead === undefined ? null : formatCacheHitPercent(cacheRead, billedInput);
+  const cacheHit = formatCacheHitPercent(cacheRead ?? 0, billedInput) ?? "0";
   const route = [metrics.provider, metrics.model]
     .filter((value): value is string => Boolean(value && value.trim()))
     .join(" / ");
   const decodeMs = metrics.decodeMs;
-  const tokensPerSecond =
-    typeof decodeMs === "number" && decodeMs > 0 && output > 0
+  const timingKnown = typeof decodeMs === "number";
+  const tokensPerSecond = timingKnown
+    ? decodeMs > 0
       ? output / (decodeMs / 1000)
-      : null;
+      : 0
+    : null;
 
   return (
     <span className={css.root}>
@@ -147,39 +154,33 @@ export function TurnUsagePanel({ metrics }: { metrics: AssistantMetrics }) {
                     <dd className={css.route}>{route}</dd>
                   </>
                 ) : null}
-                {cacheHit !== null ? (
-                  <>
-                    <dt>{t("usage.cacheHit")}</dt>
-                    <dd>{cacheHit}%</dd>
-                  </>
-                ) : null}
+                <dt>{t("usage.cacheHit")}</dt>
+                <dd>{cacheHit}%</dd>
                 <dt>{t("usage.uncachedInput")}</dt>
                 <dd>{formatExactTokens(metrics.inputTokens)}</dd>
-                {(cacheRead ?? 0) > 0 ? (
-                  <>
-                    <dt>{t("usage.cacheRead")}</dt>
-                    <dd>{formatExactTokens(cacheRead ?? 0)}</dd>
-                  </>
-                ) : null}
-                {(cacheWrite ?? 0) > 0 ? (
-                  <>
-                    <dt>{t("usage.cacheWrite")}</dt>
-                    <dd>{formatExactTokens(cacheWrite ?? 0)}</dd>
-                  </>
-                ) : null}
+                <dt>{t("usage.cacheRead")}</dt>
+                <dd>{formatExactTokens(cacheRead ?? 0)}</dd>
+                <dt>{t("usage.cacheWrite")}</dt>
+                <dd>{formatExactTokens(cacheWrite ?? 0)}</dd>
                 <dt>{t("usage.output")}</dt>
                 <dd>{formatExactTokens(output)}</dd>
                 <dt>{t("usage.input")}</dt>
                 <dd>{formatExactTokens(billedInput)}</dd>
                 <dt>{t("usage.total")}</dt>
                 <dd>{formatExactTokens(total)}</dd>
+                {typeof durationMs === "number" && durationMs > 0 ? (
+                  <>
+                    <dt>{t("usage.totalTime")}</dt>
+                    <dd>{formatMetricsDuration(durationMs)}</dd>
+                  </>
+                ) : null}
                 {typeof metrics.firstTokenMs === "number" ? (
                   <>
                     <dt>{t("usage.firstToken")}</dt>
                     <dd>{formatMetricsDuration(metrics.firstTokenMs)}</dd>
                   </>
                 ) : null}
-                {typeof decodeMs === "number" && decodeMs > 0 ? (
+                {typeof decodeMs === "number" ? (
                   <>
                     <dt>{t("usage.decode")}</dt>
                     <dd>{formatMetricsDuration(decodeMs)}</dd>

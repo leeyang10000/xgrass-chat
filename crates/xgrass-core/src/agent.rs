@@ -2,7 +2,7 @@
 //! persistence, and the RRULE scheduler.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -614,6 +614,14 @@ impl ChatService {
         history::build(&agent.state().messages, &self.inner.schedules.list())
     }
 
+    /// Resolve a transcript attachment path to a local file the UI may
+    /// preview. Only uploads and the current workspace are allowed, and the
+    /// file must already exist.
+    pub fn attachment_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let runtime = self.inner.runtime.read().expect("runtime lock");
+        resolve_attachment_path(raw, &runtime.config.uploads_dir(), &runtime.config.workdir)
+    }
+
     pub fn schedules(&self) -> Vec<crate::schedule::ScheduleRecord> {
         self.inner.schedules.list()
     }
@@ -968,6 +976,31 @@ impl ChatService {
         }
         Ok(())
     }
+}
+
+/// Resolve `raw` to an existing file below `uploads` or `workspace`. Both the
+/// candidate and the roots are canonicalized, so `..`, symlinks and
+/// differently-cased Windows paths cannot escape the two allowed directories.
+fn resolve_attachment_path(raw: &str, uploads: &Path, workspace: &Path) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("attachment path is empty".into());
+    }
+    let candidate =
+        std::fs::canonicalize(raw).map_err(|_| "attachment file is not available".to_string())?;
+    if !candidate.is_file() {
+        return Err("attachment path is not a file".into());
+    }
+    let uploads = std::fs::canonicalize(uploads).ok();
+    let workspace = std::fs::canonicalize(workspace).ok();
+    let allowed = uploads
+        .iter()
+        .chain(workspace.iter())
+        .any(|root| candidate.starts_with(root));
+    if !allowed {
+        return Err("attachment is outside the uploads and workspace folders".into());
+    }
+    Ok(candidate)
 }
 
 /// Provider ids become request identities, so keep them to a kebab form that
@@ -2515,6 +2548,43 @@ mod tests {
             .find(|entry| entry.file_name().to_string_lossy().ends_with("-note.txt"))
             .expect("text upload");
         assert_eq!(std::fs::read_to_string(note.path()).unwrap(), "hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_paths_stay_inside_uploads_and_workspace() {
+        let dir = temp_dir();
+        let config = config(&dir);
+        let uploads = config.uploads_dir();
+        let workspace = config.workdir.clone();
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let image = uploads.join("abc-pic.jpg");
+        std::fs::write(&image, b"jpg").unwrap();
+        let note = workspace.join("note.txt");
+        std::fs::write(&note, b"hi").unwrap();
+        let outside = dir.join("secret.txt");
+        std::fs::write(&outside, b"no").unwrap();
+
+        assert_eq!(
+            resolve_attachment_path(image.to_str().unwrap(), &uploads, &workspace).unwrap(),
+            std::fs::canonicalize(&image).unwrap()
+        );
+        assert!(resolve_attachment_path(note.to_str().unwrap(), &uploads, &workspace).is_ok());
+
+        // A sibling of uploads and a `..` escape must both be rejected.
+        assert!(resolve_attachment_path(outside.to_str().unwrap(), &uploads, &workspace).is_err());
+        let escape = uploads.join("..").join("secret.txt");
+        assert!(resolve_attachment_path(escape.to_str().unwrap(), &uploads, &workspace).is_err());
+        // Missing files and directories are rejected too.
+        assert!(resolve_attachment_path("", &uploads, &workspace).is_err());
+        assert!(resolve_attachment_path(
+            uploads.join("missing.jpg").to_str().unwrap(),
+            &uploads,
+            &workspace
+        )
+        .is_err());
+        assert!(resolve_attachment_path(uploads.to_str().unwrap(), &uploads, &workspace).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
