@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FileCode2, FileImage, FileText, X } from "lucide-react";
 import { useLocale } from "../../lib/locale";
 import { ImageLightbox } from "../ImageLightbox";
@@ -93,7 +93,7 @@ function ImageAttachment({
         title={t("common.remove")}
         onClick={() => onRemove(file)}
       >
-        <X size={11} strokeWidth={2.2} aria-hidden="true" />
+        <X size={12} strokeWidth={2.2} aria-hidden="true" />
       </button>
     </div>
   );
@@ -109,6 +109,7 @@ function FileAttachment({
   onRemove: (file: File) => void;
 }) {
   const { t } = useLocale();
+  const extension = extensionOf(file.name).toUpperCase();
   return (
     <span className="attachment-file">
       <button
@@ -119,10 +120,14 @@ function FileAttachment({
         onClick={() => onPreview(file, "")}
       >
         <span className="attachment-file-icon">
-          <FileGlyph file={file} />
+          <FileGlyph file={file} size={22} />
         </span>
-        <span className="attachment-file-name">{file.name}</span>
-        <span className="attachment-file-size">{formatBytes(file.size)}</span>
+        <span className="attachment-file-body">
+          <span className="attachment-file-name">{file.name}</span>
+          <span className="attachment-file-meta">
+            {extension || t("common.file")} {formatBytes(file.size)}
+          </span>
+        </span>
       </button>
       <button
         type="button"
@@ -131,7 +136,7 @@ function FileAttachment({
         title={t("common.remove")}
         onClick={() => onRemove(file)}
       >
-        <X size={11} strokeWidth={2} aria-hidden="true" />
+        <X size={12} strokeWidth={2.2} aria-hidden="true" />
       </button>
     </span>
   );
@@ -237,7 +242,7 @@ function AttachmentPreview({
   );
 }
 
-/** The pending file strip above the input, aligned with ai-mate. */
+/** The pending-file rail above the input, aligned with the harness composer. */
 export function Attachments({
   files,
   onRemove,
@@ -247,10 +252,47 @@ export function Attachments({
 }) {
   const { t } = useLocale();
   const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
+  const railRef = useRef<HTMLDivElement>(null);
+  const countRef = useRef<number | null>(null);
   const itemKeys = useMemo(
     () => files.map((file) => `${file.name}-${file.size}-${file.lastModified}`),
     [files],
   );
+
+  // The rail scrolls horizontally only: a vertical wheel becomes a horizontal
+  // step instead of scrolling the conversation behind the composer. React's
+  // root wheel listener is passive, so this needs a native non-passive one.
+  useEffect(() => {
+    const rail = railRef.current;
+    if (!rail) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY === 0) return;
+      const scale =
+        event.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? 16
+          : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? rail.clientWidth
+            : 1;
+      event.preventDefault();
+      rail.scrollBy({
+        left:
+          event.deltaX !== 0
+            ? event.deltaX * scale
+            : Math.sign(event.deltaY) * Math.min(Math.abs(event.deltaY) * scale, 60),
+        behavior: "auto",
+      });
+    };
+    rail.addEventListener("wheel", onWheel, { passive: false });
+    return () => rail.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // A newly added attachment lands at the rail's end: reveal it.
+  useLayoutEffect(() => {
+    const rail = railRef.current;
+    const grew = countRef.current !== null && files.length > countRef.current;
+    countRef.current = files.length;
+    if (rail && grew) rail.scrollLeft = rail.scrollWidth;
+  }, [files.length]);
 
   // Removing the previewed file revokes its object URL; close the overlay
   // instead of leaving a broken image behind.
@@ -264,7 +306,7 @@ export function Attachments({
 
   return (
     <>
-      <div className="attachment-list" aria-label={t("attachment.pending")}>
+      <div ref={railRef} className="attachment-list" aria-label={t("attachment.pending")}>
         {files.map((file, index) =>
           isImageFile(file) ? (
             <ImageAttachment
@@ -288,7 +330,6 @@ export function Attachments({
           <ImageLightbox
             src={preview.url}
             alt={preview.file.name}
-            caption={preview.file.name}
             onClose={() => setPreview(null)}
           />
         ) : (

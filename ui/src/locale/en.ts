@@ -178,7 +178,8 @@ export const en: Record<LocaleKey, string> = {
   "composer.dictationUnsupported": "Voice input is not available here",
   "composer.expand": "Expand editor",
   "composer.collapse": "Collapse editor",
-  "composer.dropHint": "Drop to add files",
+  "composer.dropTitle": "Drop files or images here to add",
+  "composer.dropDesc": "Release to attach them to this message",
   "composer.note": "Xgrass can make mistakes. Check important information.",
   "composer.add": "Add",
   "composer.addFiles": "Add files",
@@ -257,9 +258,6 @@ export const en: Record<LocaleKey, string> = {
   "suggestion.workspace": "Show me what is in the current workspace",
   "suggestion.readme": "Help me write a README",
 
-  "image.zoomOut": "Zoom out",
-  "image.zoomIn": "Zoom in",
-  "image.zoomActual": "Reset zoom",
   "image.preview": "Image preview",
 
   "settings.nav.about": "About",

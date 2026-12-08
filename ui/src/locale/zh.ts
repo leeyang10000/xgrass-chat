@@ -179,7 +179,8 @@ export const zh = {
   "composer.dictationUnsupported": "当前环境不支持语音输入",
   "composer.expand": "展开编辑区",
   "composer.collapse": "收起编辑区",
-  "composer.dropHint": "松开以添加文件",
+  "composer.dropTitle": "将文件或图片拖到此处添加",
+  "composer.dropDesc": "松开即可附加到当前消息",
   "composer.note": "Xgrass 可能会出错，请核查重要信息。",
   "composer.add": "添加",
   "composer.addFiles": "添加文件",
@@ -258,9 +259,6 @@ export const zh = {
   "suggestion.workspace": "看看当前工作区里有什么",
   "suggestion.readme": "帮我写一个 README",
 
-  "image.zoomOut": "缩小",
-  "image.zoomIn": "放大",
-  "image.zoomActual": "恢复原始大小",
   "image.preview": "图片预览",
 
   "settings.nav.about": "关于",

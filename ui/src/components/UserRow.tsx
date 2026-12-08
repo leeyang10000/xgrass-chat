@@ -103,7 +103,6 @@ export function UserRow({
       <ImageLightbox
         src={lightbox.src}
         alt={lightbox.alt}
-        caption={lightbox.alt}
         onClose={() => setLightbox(null)}
       />
     ) : null}

@@ -2,80 +2,110 @@ import {
   useEffect,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
-  type SyntheticEvent,
 } from "react";
-import { X, ZoomIn, ZoomOut } from "lucide-react";
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
 import { useLocale } from "../lib/locale";
 
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 4;
-const ZOOM_STEP = 0.25;
-/** Each wheel notch multiplies the zoom by this factor, as in ai-mate. */
+/** Each wheel notch multiplies the zoom by this factor. */
 const WHEEL_FACTOR = 1.15;
-/** Breathing room around the image so the controls never cover it. */
-const VIEWPORT_PADDING = 40;
+/** Hold this long and the image arms for panning even without movement. */
+const LONG_PRESS_MS = 350;
+/** Movement beyond this many pixels starts panning immediately. */
+const DRAG_THRESHOLD = 3;
+
+type View = { zoom: number; x: number; y: number };
+
+type Press = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  baseX: number;
+  baseY: number;
+  timer: number;
+  active: boolean;
+};
+
+type Pan = {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  baseX: number;
+  baseY: number;
+};
 
 function clampZoom(value: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 100) / 100));
 }
 
 /**
- * Full-screen image lightbox: a dim backdrop with the image centred and
- * contained. Wheel or the top-right buttons zoom; a zoomed image can be panned
- * by dragging. Esc, the backdrop, and the close button all dismiss it.
+ * Full-screen image preview matching the harness chat lightbox — a dimmed
+ * backdrop with a contained, rounded image and a circular close button.
+ * Wheel zooms between 0.5× and 4×; dragging (or holding ~350ms) pans the
+ * image, applied as a translate/scale transform. Esc, the backdrop, and the
+ * close button all dismiss it, and focus returns to the opener on unmount.
  */
 export function ImageLightbox({
   src,
   alt = "",
-  caption,
   onClose,
 }: {
   src: string;
   alt?: string;
-  caption?: string;
   onClose: () => void;
 }) {
   const { t } = useLocale();
-  const [zoom, setZoom] = useState(1);
-  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
-  const [viewport, setViewport] = useState(() => ({
-    width: typeof window === "undefined" ? 1 : window.innerWidth,
-    height: typeof window === "undefined" ? 1 : window.innerHeight,
-  }));
+  const [view, setView] = useState<View>({ zoom: 1, x: 0, y: 0 });
   const [panning, setPanning] = useState(false);
-  const paneRef = useRef<HTMLDivElement>(null);
-  const panRef = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-  /** The browser also fires a click after a drag; don't let it close the view. */
-  const movedRef = useRef(false);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
+  const restoreRef = useRef<HTMLElement | null>(null);
+  const pressRef = useRef<Press | null>(null);
+  const panRef = useRef<Pan | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  // A new image resets the zoom, measured size, and scroll position.
+  // A new image starts fitted and centred.
   useEffect(() => {
-    setZoom(1);
-    setNatural(null);
-    const pane = paneRef.current;
-    if (pane) {
-      pane.scrollTop = 0;
-      pane.scrollLeft = 0;
-    }
+    setView({ zoom: 1, x: 0, y: 0 });
   }, [src]);
 
-  useEffect(() => {
-    const measure = () =>
-      setViewport({ width: window.innerWidth, height: window.innerHeight });
-    measure();
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, []);
+  // Drop a pending hold when the preview closes before the timer fires.
+  useEffect(
+    () => () => {
+      if (pressRef.current) window.clearTimeout(pressRef.current.timer);
+    },
+    [],
+  );
 
   useEffect(() => {
+    restoreRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onCloseRef.current();
+      }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        closeRef.current?.focus();
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      restoreRef.current?.focus();
+    };
+  }, []);
 
   // Lock the page behind the lightbox while it is open.
   useEffect(() => {
@@ -89,169 +119,156 @@ export function ImageLightbox({
   // A native listener is required to preventDefault the wheel so the page does
   // not scroll behind the lightbox.
   useEffect(() => {
-    const pane = paneRef.current;
-    if (!pane) return;
+    const stage = stageRef.current;
+    if (!stage) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      const factor = event.deltaY < 0 ? WHEEL_FACTOR : 1 / WHEEL_FACTOR;
-      setZoom((current) => clampZoom(current * factor));
+      const current = viewRef.current;
+      const next = clampZoom(
+        event.deltaY < 0 ? current.zoom * WHEEL_FACTOR : current.zoom / WHEEL_FACTOR,
+      );
+      if (next === current.zoom) return;
+      // Keep the point under the cursor still while the scale changes.
+      const rect = stage.getBoundingClientRect();
+      const offsetX = event.clientX - (rect.left + rect.width / 2);
+      const offsetY = event.clientY - (rect.top + rect.height / 2);
+      const ratio = next / current.zoom;
+      const x = current.x + (1 - ratio) * (offsetX - current.x);
+      const y = current.y + (1 - ratio) * (offsetY - current.y);
+      setView({ zoom: next, x, y });
     };
-    pane.addEventListener("wheel", onWheel, { passive: false });
-    return () => pane.removeEventListener("wheel", onWheel);
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
   }, []);
 
-  // Zooming back out cannot overflow, so recentre the pane.
-  useEffect(() => {
-    if (zoom > 1) return;
-    const pane = paneRef.current;
-    if (!pane) return;
-    pane.scrollTop = 0;
-    pane.scrollLeft = 0;
-  }, [zoom]);
-
-  const availableWidth = Math.max(1, viewport.width - VIEWPORT_PADDING * 2);
-  const availableHeight = Math.max(1, viewport.height - VIEWPORT_PADDING * 2);
-  const fitted = natural
-    ? Math.min(1, availableWidth / natural.width, availableHeight / natural.height)
-    : 1;
-  const displayWidth = natural
-    ? Math.max(1, Math.round(natural.width * fitted * zoom))
-    : null;
-  const displayHeight = natural
-    ? Math.max(1, Math.round(natural.height * fitted * zoom))
-    : null;
-  const canPan = zoom > 1 && natural !== null;
-
-  const startPan = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const pane = paneRef.current;
-    movedRef.current = false;
-    if (!pane || !canPan || event.button !== 0) return;
-    if (pane.scrollWidth <= pane.clientWidth && pane.scrollHeight <= pane.clientHeight) {
-      return;
-    }
-    panRef.current = {
-      x: event.clientX,
-      y: event.clientY,
-      left: pane.scrollLeft,
-      top: pane.scrollTop,
-    };
-    pane.setPointerCapture(event.pointerId);
-    setPanning(true);
-  };
-
-  const movePan = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const pane = paneRef.current;
-    const start = panRef.current;
-    if (!pane || !start) return;
-    const dx = event.clientX - start.x;
-    const dy = event.clientY - start.y;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) movedRef.current = true;
-    pane.scrollLeft = start.left - dx;
-    pane.scrollTop = start.top - dy;
-  };
-
-  const endPan = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const pane = paneRef.current;
-    if (!panRef.current) return;
+  const endPress = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const press = pressRef.current;
+    if (press) window.clearTimeout(press.timer);
+    pressRef.current = null;
     panRef.current = null;
     setPanning(false);
-    if (pane?.hasPointerCapture(event.pointerId)) {
-      pane.releasePointerCapture(event.pointerId);
+    const stage = stageRef.current;
+    if (stage?.hasPointerCapture(event.pointerId)) {
+      stage.releasePointerCapture(event.pointerId);
     }
   };
 
-  const closeOnBackdrop = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (movedRef.current) {
-      movedRef.current = false;
+  const startPress = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !stageRef.current) return;
+    event.preventDefault();
+    const pointerId = event.pointerId;
+    try {
+      // Capture on the stage so fast drags keep panning even off the image.
+      stageRef.current.setPointerCapture(pointerId);
+    } catch {
+      // Pointer capture is best effort; the handlers still see local moves.
+    }
+    if (pressRef.current) window.clearTimeout(pressRef.current.timer);
+    const timer = window.setTimeout(() => {
+      const press = pressRef.current;
+      if (!press || press.pointerId !== pointerId || press.active) return;
+      press.active = true;
+      panRef.current = {
+        pointerId,
+        startX: press.lastX,
+        startY: press.lastY,
+        baseX: press.baseX,
+        baseY: press.baseY,
+      };
+      setPanning(true);
+    }, LONG_PRESS_MS);
+    pressRef.current = {
+      pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      baseX: viewRef.current.x,
+      baseY: viewRef.current.y,
+      timer,
+      active: false,
+    };
+  };
+
+  const movePress = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const press = pressRef.current;
+    if (!press || press.pointerId !== event.pointerId) return;
+    press.lastX = event.clientX;
+    press.lastY = event.clientY;
+    if (!press.active) {
+      // Dragging should always pan: enter pan mode as soon as the pointer moves.
+      const movedX = event.clientX - press.startX;
+      const movedY = event.clientY - press.startY;
+      if (Math.abs(movedX) <= DRAG_THRESHOLD && Math.abs(movedY) <= DRAG_THRESHOLD) {
+        return;
+      }
+      window.clearTimeout(press.timer);
+      press.active = true;
+      panRef.current = {
+        pointerId: press.pointerId,
+        startX: press.startX,
+        startY: press.startY,
+        baseX: press.baseX,
+        baseY: press.baseY,
+      };
+      setPanning(true);
+    }
+    const pan = panRef.current;
+    if (!pan) return;
+    setView((current) => ({
+      ...current,
+      x: pan.baseX + (event.clientX - pan.startX),
+      y: pan.baseY + (event.clientY - pan.startY),
+    }));
+  };
+
+  const handleStagePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.target === event.currentTarget) {
+      onClose();
       return;
     }
-    if (event.target instanceof Element && event.target.closest("img")) return;
-    onClose();
+    if (event.target !== imageRef.current) return;
+    startPress(event);
   };
 
-  const handleLoad = (event: SyntheticEvent<HTMLImageElement>) => {
-    const image = event.currentTarget;
-    if (image.naturalWidth > 1 && image.naturalHeight > 1) {
-      setNatural({ width: image.naturalWidth, height: image.naturalHeight });
-    }
-  };
-
-  return (
+  return createPortal(
     <div
-      className="image-lightbox"
+      className={`image-lightbox${panning ? " is-panning" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label={alt || t("image.preview")}
     >
       <div
-        ref={paneRef}
-        className={`image-lightbox-pane${canPan ? (panning ? " is-panning" : " is-pannable") : ""}`}
-        onClick={closeOnBackdrop}
-        onPointerDown={startPan}
-        onPointerMove={movePan}
-        onPointerUp={endPan}
-        onPointerCancel={endPan}
+        ref={stageRef}
+        className="image-lightbox-stage"
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={movePress}
+        onPointerUp={endPress}
+        onPointerCancel={endPress}
       >
-        <div className="image-lightbox-stage">
-          <img
-            className="image-lightbox-image"
-            src={src}
-            alt={alt}
-            draggable={false}
-            onLoad={handleLoad}
-            style={
-              displayWidth !== null && displayHeight !== null
-                ? { width: `${displayWidth}px`, height: `${displayHeight}px` }
-                : undefined
-            }
-          />
-        </div>
+        <img
+          ref={imageRef}
+          className="image-lightbox-image"
+          src={src}
+          alt={alt}
+          draggable={false}
+          style={{
+            transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.zoom})`,
+          }}
+          onDragStart={(event) => event.preventDefault()}
+        />
       </div>
-
-      <div className="image-lightbox-controls">
-        <button
-          type="button"
-          title={t("image.zoomOut")}
-          aria-label={t("image.zoomOut")}
-          disabled={zoom <= MIN_ZOOM}
-          onClick={() => setZoom((current) => clampZoom(current - ZOOM_STEP))}
-        >
-          <ZoomOut size={14} strokeWidth={1.9} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="image-lightbox-zoom"
-          title={t("image.zoomActual")}
-          aria-label={t("image.zoomActual")}
-          onClick={() => setZoom(1)}
-        >
-          {Math.round(zoom * 100)}%
-        </button>
-        <button
-          type="button"
-          title={t("image.zoomIn")}
-          aria-label={t("image.zoomIn")}
-          disabled={zoom >= MAX_ZOOM}
-          onClick={() => setZoom((current) => clampZoom(current + ZOOM_STEP))}
-        >
-          <ZoomIn size={14} strokeWidth={1.9} aria-hidden="true" />
-        </button>
-        <span className="image-lightbox-rule" aria-hidden="true" />
-        <button
-          type="button"
-          title={t("common.close")}
-          aria-label={t("common.close")}
-          onClick={onClose}
-        >
-          <X size={15} strokeWidth={1.9} aria-hidden="true" />
-        </button>
-      </div>
-
-      {caption ? (
-        <div className="image-lightbox-caption" title={caption}>
-          {caption}
-        </div>
-      ) : null}
-    </div>
+      <button
+        ref={closeRef}
+        type="button"
+        className="image-lightbox-close"
+        title={t("common.close")}
+        aria-label={t("common.close")}
+        onClick={onClose}
+      >
+        <X size={16} strokeWidth={1.9} aria-hidden="true" />
+      </button>
+    </div>,
+    document.body,
   );
 }

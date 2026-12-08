@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DragEvent as ReactDragEvent } from "react";
 import { ArrowUp, Maximize2, Mic, Minimize2, Square } from "lucide-react";
 import type {
   ApprovalAsk,
@@ -9,6 +8,7 @@ import type {
 } from "../types";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
+import { DropOverlay } from "./DropOverlay";
 import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
 import { QuestionCard } from "./composer/QuestionCard";
@@ -209,31 +209,72 @@ export function Composer({
     if (approval) approvalCard.current?.focus({ preventScroll: true });
   }, [approval?.requestId]);
 
-  // Keep files dropped outside the composer from opening in the browser. The
-  // card's own drop handler still runs first because React listens at the root.
+  // Page-wide drag tracking: the full-viewport overlay is only a display, so
+  // these window listeners own the enter/leave count and keep a drop from
+  // opening in the browser. The composer's own drop handler still adds files.
   useEffect(() => {
     const hasFiles = (event: DragEvent) =>
       Array.from(event.dataTransfer?.types ?? []).includes("Files");
-    const allow = (event: DragEvent) => {
+    const onDragEnter = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
+      setDragDepth((depth) => depth + 1);
     };
-    const settle = (event: DragEvent) => {
+    const onDragOver = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = blockedRef.current ? "none" : "copy";
+      }
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      // `relatedTarget === null` means the pointer left the window entirely.
+      if (!event.relatedTarget) {
+        setDragDepth(0);
+        return;
+      }
+      const leftViewport =
+        event.clientX <= 0 ||
+        event.clientY <= 0 ||
+        event.clientX >= window.innerWidth ||
+        event.clientY >= window.innerHeight;
+      if (
+        (event.target === document.documentElement || event.target === document.body) &&
+        leftViewport
+      ) {
+        setDragDepth(0);
+        return;
+      }
+      setDragDepth((depth) => Math.max(0, depth - 1));
+    };
+    const onDrop = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
       setDragDepth(0);
+      htmlDropAtRef.current = Date.now();
+      if (blockedRef.current) return;
+      const dropped = Array.from(event.dataTransfer?.files ?? []);
+      if (dropped.length > 0) addFilesRef.current(dropped);
     };
-    window.addEventListener("dragover", allow);
-    window.addEventListener("drop", settle);
+    const onDragEnd = () => setDragDepth(0);
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    window.addEventListener("dragend", onDragEnd);
     return () => {
-      window.removeEventListener("dragover", allow);
-      window.removeEventListener("drop", settle);
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+      window.removeEventListener("dragend", onDragEnd);
     };
   }, []);
 
-  // Tauri's native drag events carry absolute paths instead of a FileList.
-  // With `dragDropEnabled: false` the HTML5 path is primary; this fallback
-  // covers platforms where the native event still fires.
+  // The desktop shell uses Tauri's native drag-drop handler: WebView2 cannot
+  // expose OS-dropped files through HTML5 `dataTransfer`, so the native events
+  // carry absolute paths instead. Both paths share the same overlay counter.
   useEffect(() => {
     if (!transport.isTauri) return;
     let disposed = false;
@@ -242,13 +283,17 @@ export function Composer({
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((event) => {
           const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setDragDepth(1);
+            return;
+          }
           if (payload.type === "leave") {
             setDragDepth(0);
             return;
           }
           if (payload.type !== "drop") return;
-          if (Date.now() - htmlDropAtRef.current < 1000) return;
           setDragDepth(0);
+          if (Date.now() - htmlDropAtRef.current < 1000) return;
           if (blockedRef.current) return;
           void Promise.all(payload.paths.map((path) => fileFromPath(path)))
             .then((picked) => {
@@ -274,7 +319,7 @@ export function Composer({
 
   const canSend = Boolean(value.trim()) || files.length > 0;
   const blocked = Boolean(approval) || Boolean(question);
-  const dragging = dragDepth > 0 && !blocked;
+  const dragging = dragDepth > 0;
   blockedRef.current = blocked;
 
   const stopDictation = useCallback(() => {
@@ -370,36 +415,6 @@ export function Composer({
 
   const pickFiles = () => picker.current?.click();
 
-  const dragHasFiles = (event: ReactDragEvent) =>
-    Array.from(event.dataTransfer?.types ?? []).includes("Files");
-
-  const handleDragEnter = (event: ReactDragEvent) => {
-    if (!dragHasFiles(event) || blocked) return;
-    event.preventDefault();
-    setDragDepth((depth) => depth + 1);
-  };
-
-  const handleDragOver = (event: ReactDragEvent) => {
-    if (!dragHasFiles(event)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = blocked ? "none" : "copy";
-  };
-
-  const handleDragLeave = (event: ReactDragEvent) => {
-    if (!dragHasFiles(event)) return;
-    setDragDepth((depth) => Math.max(0, depth - 1));
-  };
-
-  const handleDrop = (event: ReactDragEvent) => {
-    if (!dragHasFiles(event)) return;
-    event.preventDefault();
-    setDragDepth(0);
-    htmlDropAtRef.current = Date.now();
-    if (blocked) return;
-    // A drop during a run attaches the files to the next draft.
-    addFiles(event.dataTransfer.files);
-  };
-
   const modelPicker = (
     <ModelPicker
       providers={providers}
@@ -460,6 +475,7 @@ export function Composer({
 
   return (
     <footer className="composer-wrap">
+      {dragging ? <DropOverlay disabled={blocked} /> : null}
       {queue.length > 0 ? (
         <QueuePanel
           messages={queue}
@@ -471,10 +487,6 @@ export function Composer({
       <div
         className={`composer composer-stacked${expanded ? " composer-expanded" : ""}`}
         data-dragging={dragging ? "true" : undefined}
-        onDragEnter={handleDragEnter}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
       >
         <button
           type="button"
@@ -492,9 +504,6 @@ export function Composer({
 
         {files.length > 0 && !blocked ? (
           <Attachments files={files} onRemove={removeFile} />
-        ) : null}
-        {dragging ? (
-          <div className="composer-drop-hint">{t("composer.dropHint")}</div>
         ) : null}
 
         <div className="composer-row">

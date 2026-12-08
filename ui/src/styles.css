@@ -2803,19 +2803,64 @@ button {
   box-shadow: var(--composer-shadow), var(--focus-ring);
 }
 
-.composer-drop-hint {
-  position: absolute;
+/* Full-viewport drop invitation (decoration only: drops land on the page). */
+.drop-overlay {
+  position: fixed;
   inset: 0;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  border-radius: inherit;
-  background: color-mix(in srgb, var(--blue-soft) 78%, transparent);
-  color: var(--blue);
-  font-size: 13px;
-  font-weight: 560;
-  letter-spacing: 0.02em;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   pointer-events: none;
+  animation: drop-overlay-fade 160ms ease-out;
+}
+
+@keyframes drop-overlay-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drop-overlay {
+    animation: none;
+  }
+}
+
+.drop-overlay-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: -3%;
+  padding: 0 40px;
+  color: var(--text);
+  text-align: center;
+}
+
+.drop-overlay-illustration {
+  width: 115px;
+  height: 84px;
+}
+
+.drop-overlay-title {
+  margin-top: 16px;
+  font-size: 20px;
+  font-weight: 560;
+  letter-spacing: 0.01em;
+}
+
+.drop-overlay-desc {
+  margin-top: 16px;
+  color: var(--secondary);
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 /* Text above the toolbar row. */
@@ -3262,10 +3307,17 @@ button {
 
 .attachment-list {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 0 2px 6px;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+  padding: 0 2px 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.attachment-list::-webkit-scrollbar {
+  display: none;
 }
 
 .composer-stacked .attachment-list {
@@ -3275,12 +3327,12 @@ button {
 .attachment-thumb {
   position: relative;
   flex: none;
-  width: 54px;
-  height: 54px;
-  overflow: hidden;
+  width: 64px;
+  height: 64px;
   border: 0.5px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--bg-soft);
+  cursor: zoom-in;
 }
 
 .attachment-thumb-open {
@@ -3288,7 +3340,9 @@ button {
   width: 100%;
   height: 100%;
   padding: 0;
+  overflow: hidden;
   border: 0;
+  border-radius: inherit;
   background: transparent;
   cursor: zoom-in;
 }
@@ -3300,104 +3354,144 @@ button {
   object-fit: cover;
 }
 
-.attachment-thumb-remove {
+.attachment-thumb-remove,
+.attachment-remove {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: 4px;
+  right: 4px;
+  z-index: 1;
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: rgba(0, 0, 0, 0.55);
   color: #ffffff;
   cursor: pointer;
-  transition: background-color 100ms ease;
+  opacity: 0;
+  transition: opacity 0.2s ease-in-out, background-color 100ms ease;
 }
 
-.attachment-thumb-remove:hover {
+.attachment-thumb-remove:hover,
+.attachment-remove:hover {
   background: rgba(0, 0, 0, 0.78);
 }
 
+.attachment-thumb-remove:focus-visible,
+.attachment-remove:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .attachment-thumb:hover .attachment-thumb-remove,
+  .attachment-file:hover .attachment-remove {
+    opacity: 1;
+  }
+}
+
+/* Touch surfaces have no hover to reveal the control. */
+@media (hover: none), (pointer: coarse) {
+  .attachment-thumb-remove,
+  .attachment-remove {
+    opacity: 1;
+  }
+}
+
 .attachment-file {
+  position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
-  gap: 3px;
-  max-width: 100%;
-  padding: 4px 7px;
-  border: 0.5px solid var(--border);
-  border-radius: 6px;
+  width: 240px;
+  height: 64px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 12px;
   background: var(--surface);
   color: var(--secondary);
-  font-size: 11px;
   user-select: none;
 }
 
 .attachment-file-open {
-  display: inline-flex;
+  display: flex;
+  flex: 1;
   align-items: center;
-  gap: 5px;
+  gap: 10px;
   min-width: 0;
+  height: 100%;
   padding: 0;
   border: 0;
+  border-radius: inherit;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: color 100ms ease;
 }
 
-.attachment-file-open:hover {
-  color: var(--text);
+.attachment-file-open:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 .attachment-file-icon {
-  display: grid;
-  place-items: center;
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   color: var(--tertiary);
 }
 
-.attachment-file-name {
+.attachment-file-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
   min-width: 0;
-  max-width: 180px;
+  padding: 8px 0;
+}
+
+.attachment-file-name {
   overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 100ms ease;
+}
+
+.attachment-file-meta {
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 12px;
+  line-height: 15px;
+  letter-spacing: 0.02em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.attachment-file-size {
-  flex: none;
-  color: var(--tertiary);
+.attachment-file:focus-within .attachment-file-name {
+  padding-right: 18px;
+}
+
+@media (hover: hover) {
+  .attachment-file:hover .attachment-file-name {
+    padding-right: 18px;
+  }
 }
 
 .attachment-remove {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--tertiary);
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease;
+  top: 6px;
+  right: 6px;
 }
 
-.attachment-remove:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.attachment-remove:focus-visible,
-.attachment-thumb-remove:focus-visible,
-.attachment-thumb-open:focus-visible,
-.attachment-file-open:focus-visible {
+.attachment-thumb-open:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
 }
@@ -3547,122 +3641,69 @@ button {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(0, 0, 0, 0.7);
-}
-
-.image-lightbox-pane {
-  position: absolute;
-  inset: 0;
-  overflow: auto;
-  scrollbar-width: none;
-}
-
-.image-lightbox-pane::-webkit-scrollbar {
-  display: none;
-}
-
-.image-lightbox-pane.is-pannable {
-  cursor: grab;
-}
-
-.image-lightbox-pane.is-panning {
-  cursor: grabbing;
+  overflow: hidden;
 }
 
 .image-lightbox-stage {
+  position: absolute;
+  inset: 0;
   display: flex;
-  width: 100%;
-  min-height: 100%;
+  align-items: center;
+  justify-content: center;
   padding: 40px;
   box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  touch-action: none;
 }
 
 .image-lightbox-image {
   display: block;
-  flex: none;
-  max-width: 100%;
+  max-width: min(100%, 1600px);
   max-height: 100%;
-  margin: auto;
   object-fit: contain;
+  border-radius: 12px;
+  background: var(--bg-soft);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
+  transform-origin: center center;
+  will-change: transform;
   user-select: none;
   -webkit-user-select: none;
+  cursor: grab;
+  touch-action: none;
 }
 
-.image-lightbox-controls {
+.image-lightbox.is-panning .image-lightbox-image {
+  cursor: grabbing;
+}
+
+.image-lightbox-close {
   position: absolute;
-  top: 16px;
-  right: 16px;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
-  background: rgba(0, 0, 0, 0.5);
-  color: rgba(255, 255, 255, 0.8);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-}
-
-.image-lightbox-controls button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
+  top: 20px;
+  right: 20px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
   padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--card-shadow);
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease;
 }
 
-.image-lightbox-controls button:hover {
-  background: rgba(255, 255, 255, 0.15);
-  color: #ffffff;
+.image-lightbox-close:hover {
+  background: var(--hover);
 }
 
-.image-lightbox-controls button:disabled {
-  opacity: 0.3;
-  cursor: default;
-}
-
-.image-lightbox-controls button:disabled:hover {
-  background: transparent;
-  color: inherit;
-}
-
-.image-lightbox-controls button:focus-visible {
+.image-lightbox-close:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
-}
-
-.image-lightbox-zoom {
-  min-width: 42px;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
-.image-lightbox-rule {
-  width: 1px;
-  height: 16px;
-  margin: 0 2px;
-  background: rgba(255, 255, 255, 0.2);
-}
-
-.image-lightbox-caption {
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  padding: 40px 20px 16px;
-  overflow: hidden;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.55), transparent);
-  color: rgba(255, 255, 255, 0.8);
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  pointer-events: none;
+  box-shadow: var(--focus-ring);
 }
 
 /* ------------------------------------------------------------- about page */
