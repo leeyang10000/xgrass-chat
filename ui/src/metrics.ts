@@ -37,7 +37,9 @@ export function metricsTotalTokens(metrics: AssistantMetrics): number {
   return billedInputTokens(metrics) + nonNegative(metrics.outputTokens);
 }
 
-/** Whether a usage note carries any number worth folding into metrics. */
+/** Whether a usage note carries any number worth folding into metrics.
+ * Provider/model alone is not usage — a Done that only names the route must
+ * not stamp a 0-token chip. */
 export function hasContextUsage(event: ContextUsage): boolean {
   return (
     typeof event.input_tokens === "number" ||
@@ -46,9 +48,7 @@ export function hasContextUsage(event: ContextUsage): boolean {
     typeof event.total_tokens === "number" ||
     typeof event.output_tokens === "number" ||
     typeof event.first_token_ms === "number" ||
-    typeof event.decode_ms === "number" ||
-    Boolean(event.provider?.trim()) ||
-    Boolean(event.model?.trim())
+    typeof event.decode_ms === "number"
   );
 }
 

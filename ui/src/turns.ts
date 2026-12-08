@@ -1,6 +1,5 @@
 import {
   addContextUsage,
-  EMPTY_METRICS,
   hasContextUsage,
   metricsTotalTokens,
 } from "./metrics.ts";
@@ -268,18 +267,19 @@ export function applyContextUsage(
 }
 
 /**
- * `done` may carry the same totals as the per-call notes. Apply it whenever
- * the row has no token total yet, even for an all-zero usage, so provider,
- * TTFT and decode time survive. A `done` with no usage fields still stamps
- * empty metrics so the settled chip is never missing.
+ * `done` is a run-level fallback for the per-call `context` notes. The local
+ * ledger already populated the row, so a row with a token total skips it to
+ * avoid double-counting. A `done` with no usage fields at all (for example the
+ * error path) leaves the notes untouched instead of stamping an empty chip.
+ * An all-zero `done` adds zero to the existing buckets, so local numbers are
+ * never wiped. Provider/model may still be copied onto metrics that already
+ * exist.
  */
 export function applyDoneUsage(
   assistant: AssistantEntry,
   event: ContextUsage,
 ): AssistantEntry {
   if (hasTokenTotal(assistant)) return assistant;
-  if (!hasContextUsage(event)) {
-    return { ...assistant, metrics: assistant.metrics ?? EMPTY_METRICS };
-  }
+  if (!hasContextUsage(event) && !assistant.metrics) return assistant;
   return { ...assistant, metrics: addContextUsage(assistant.metrics, event) };
 }

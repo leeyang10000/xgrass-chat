@@ -1,7 +1,7 @@
 //! The one conversation: agent construction, event translation, transcript
 //! persistence, and the RRULE scheduler.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -32,7 +32,7 @@ use rpi_tools::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 use xgrass_sandbox::Sandbox;
@@ -78,6 +78,13 @@ struct Runtime {
     agent: Agent,
     skills: Vec<Skill>,
     mcp: McpManager,
+    /// Local token ledger shared by the provider stream (which sees the real
+    /// request context) and the event pump (which sees the deltas). Rebuilt
+    /// with the runtime so one run can never inherit another's totals.
+    timing: Arc<Mutex<StreamTiming>>,
+    /// Signalled once the pump has processed `AgentEnd`, so persistence reads
+    /// a complete ledger instead of racing the final events.
+    finished: Arc<Notify>,
 }
 
 struct Inner {
@@ -701,16 +708,40 @@ impl ChatService {
 
         let db = self.inner.db.clone();
         let service = self.clone();
-        let (provider, model) = {
+        let (timing, finished, provider, model) = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
             (
+                runtime.timing.clone(),
+                runtime.finished.clone(),
                 runtime.config.provider.clone(),
                 runtime.config.model.clone(),
             )
         };
+        // The previous run has already waited for its pump before clearing
+        // `busy`, so this reset cannot race a late event from it.
+        timing
+            .lock()
+            .expect("timing lock")
+            .run_reset(Instant::now());
         tokio::spawn(async move {
+            let run_start = agent.state().messages.len();
             let run = agent.prompt_message(message).await;
-            let messages = agent.state().messages;
+            // `AgentEnd` is broadcast before `prompt_message` returns, but the
+            // pump consumes it on another task. Wait so the local totals we
+            // persist below are complete. The loop also drains a stale permit
+            // left by the previous run.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if timing.lock().expect("timing lock").finished {
+                        break;
+                    }
+                    finished.notified().await;
+                }
+            })
+            .await;
+            let mut messages = agent.state().messages;
+            let usage = timing.lock().expect("timing lock").run_tokens();
+            stamp_run_usage(&mut messages, run_start, usage);
             if let Err(e) = store::save_messages(&db, &messages) {
                 error!("persist transcript: {e}");
                 service.emit(ChatEvent::Error { message: e });
@@ -746,11 +777,13 @@ impl ChatService {
     fn start_event_pump(&self) {
         let mut rx = self.agent().subscribe();
         let events = self.inner.events.clone();
-        let (provider, model) = {
+        let (provider, model, timing, finished) = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
             (
                 runtime.config.provider.clone(),
                 runtime.config.model.clone(),
+                runtime.timing.clone(),
+                runtime.finished.clone(),
             )
         };
         let token = CancellationToken::new();
@@ -767,22 +800,29 @@ impl ChatService {
         tokio::spawn(async move {
             let mut turn: u64 = 0;
             let mut run_started = Instant::now();
-            let mut timing = StreamTiming::new(Instant::now());
             loop {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
                     result = rx.recv() => match result {
                         Ok(event) => {
-                            handle_agent_event(
-                                event,
-                                &events,
-                                &mut turn,
-                                &mut run_started,
-                                &mut timing,
-                                &provider,
-                                &model,
-                            );
+                            let ended = matches!(event, AgentEvent::AgentEnd { .. });
+                            {
+                                let mut ledger = timing.lock().expect("timing lock");
+                                handle_agent_event(
+                                    event,
+                                    &events,
+                                    &mut turn,
+                                    &mut run_started,
+                                    &mut ledger,
+                                    &provider,
+                                    &model,
+                                );
+                            }
+                            if ended {
+                                timing.lock().expect("timing lock").finished = true;
+                                finished.notify_one();
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             // `recv` already advanced the cursor to the oldest
@@ -796,6 +836,10 @@ impl ChatService {
                     },
                 }
             }
+            // Cancellation during a rebuild also ends the wait, so persisting an
+            // aborted run does not stall for the timeout.
+            timing.lock().expect("timing lock").finished = true;
+            finished.notify_one();
         });
     }
 
@@ -1079,7 +1123,18 @@ async fn build_runtime(
         reqwest::Client::new(),
         vec![model.clone()],
     ));
+    let timing = Arc::new(Mutex::new(StreamTiming::new(Instant::now())));
+    let finished = Arc::new(Notify::new());
+    let stream_timing = Arc::clone(&timing);
     let stream_fn = async_stream_fn(move |model, ctx, opts| {
+        // The provider stream is the only place that sees the request context
+        // exactly as it will be sent: system prompt, messages and tool
+        // schemas. Estimate it here, before the call leaves.
+        let estimate = estimate_context_tokens(ctx);
+        stream_timing
+            .lock()
+            .expect("timing lock")
+            .record_input(estimate);
         let provider = Arc::clone(&provider);
         // rpi-ai 1.1.0 keeps `session_id` on the options but does not turn it
         // into OpenCode's required routing header; pi-ai 1.8.0 does. Patch
@@ -1121,6 +1176,8 @@ async fn build_runtime(
         agent,
         skills,
         mcp,
+        timing,
+        finished,
     })
 }
 
@@ -1487,58 +1544,51 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
     prompt
 }
 
-/// One LLM call's disjoint token buckets, copied from `rpi-ai`'s `Usage`.
-/// `input` is already the uncached remainder; never subtract the cache
-/// buckets from it again.
+/// One LLM call's disjoint token buckets. The provider's `Usage` is not used:
+/// opencode-go often reports zeros, so both prompt and output are estimated
+/// locally. Cache buckets are unknowable locally and stay absent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CallUsage {
     input: u64,
-    cache_read: u64,
-    cache_write: u64,
     output: u64,
     total: u64,
 }
 
 impl CallUsage {
-    fn from_usage(usage: &rpi_ai::types::Usage) -> Self {
-        let input = usage.input.max(0) as u64;
-        let cache_read = usage.cache_read.max(0) as u64;
-        let cache_write = usage.cache_write.max(0) as u64;
-        let output = usage.output.max(0) as u64;
-        // rpi-ai already sums the buckets; only recompute when a provider
-        // omitted the total.
-        let total = if usage.total_tokens > 0 {
-            usage.total_tokens as u64
-        } else {
-            input + cache_read + cache_write + output
-        };
+    fn local(input: u64, output: u64) -> Self {
         Self {
             input,
-            cache_read,
-            cache_write,
             output,
-            total,
+            total: input + output,
         }
     }
 }
 
-/// Wall-clock marks for one assistant turn. The pump resets it on each
-/// `TurnStart`, records the first non-empty thinking/text/tool-call delta and
-/// keeps moving `last_token` on every delta. `done` turns those marks into
-/// TTFT/decode without waiting for the usage trailer. Token totals span the
-/// whole agent run so `ChatEvent::Done` can still carry usage if a per-call
-/// `Context` note is dropped.
+/// The single local usage ledger for one run, shared by the provider stream
+/// (which sees the real request context) and the event pump (which sees the
+/// deltas). `stream_fn` records each call's prompt estimate before it is sent;
+/// the pump converts that call's output deltas into tokens at its terminal
+/// event. Timings stay wall-clock based.
 struct StreamTiming {
     turn_started: Instant,
     first_token: Option<Instant>,
     last_token: Option<Instant>,
+    /// Run totals across every LLM call in this run.
     input_tokens: u64,
-    cache_read_tokens: u64,
-    cache_write_tokens: u64,
-    total_tokens: u64,
     output_tokens: u64,
+    /// Prompt estimates for calls whose terminal event has not reached the
+    /// pump yet. A broadcast subscriber can lag, so this queue keeps each
+    /// estimate tied to its own call instead of one shared slot.
+    pending_input: VecDeque<u64>,
+    /// The current call's output characters. Counting characters and dividing
+    /// once avoids per-delta rounding inflating short streams.
+    call_cjk: u64,
+    call_other: u64,
     first_token_ms: Option<u64>,
     decode_ms: u64,
+    /// Set by the pump once `AgentEnd` has been folded, so persistence never
+    /// writes a half-updated ledger.
+    finished: bool,
 }
 
 impl StreamTiming {
@@ -1548,12 +1598,13 @@ impl StreamTiming {
             first_token: None,
             last_token: None,
             input_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            total_tokens: 0,
             output_tokens: 0,
+            pending_input: VecDeque::new(),
+            call_cjk: 0,
+            call_other: 0,
             first_token_ms: None,
             decode_ms: 0,
+            finished: false,
         }
     }
 
@@ -1565,25 +1616,16 @@ impl StreamTiming {
         self.turn_started = now;
         self.first_token = None;
         self.last_token = None;
+        self.call_cjk = 0;
+        self.call_other = 0;
     }
 
-    fn fold_usage(
-        &mut self,
-        usage: CallUsage,
-        first_token_ms: Option<u64>,
-        decode_ms: Option<u64>,
-    ) {
-        self.input_tokens += usage.input;
-        self.cache_read_tokens += usage.cache_read;
-        self.cache_write_tokens += usage.cache_write;
-        self.total_tokens += usage.total;
-        self.output_tokens += usage.output;
-        if self.first_token_ms.is_none() {
-            self.first_token_ms = first_token_ms;
-        }
-        if let Some(ms) = decode_ms {
-            self.decode_ms += ms;
-        }
+    /// Record the estimated prompt for one provider call. The run total is
+    /// updated immediately; the per-call value waits in `pending_input` for
+    /// the pump to emit its `Context` note.
+    fn record_input(&mut self, input: u64) {
+        self.pending_input.push_back(input);
+        self.input_tokens = self.input_tokens.saturating_add(input);
     }
 
     /// Any non-empty delta counts, including whitespace and tool-call JSON.
@@ -1597,12 +1639,27 @@ impl StreamTiming {
             self.first_token = Some(now);
         }
         self.last_token = Some(now);
+        for ch in delta.chars() {
+            if is_cjk(ch) {
+                self.call_cjk += 1;
+            } else {
+                self.call_other += 1;
+            }
+        }
+    }
+
+    /// Turn the current call's character counts into tokens and clear them.
+    fn take_output(&mut self) -> u64 {
+        let output = self.call_cjk + self.call_other.div_ceil(4);
+        self.call_cjk = 0;
+        self.call_other = 0;
+        output
     }
 
     /// `(first_token_ms, decode_ms)` for the LLM call that just finished, then
     /// clear the marks so a repeated `Done` cannot count the same call twice.
-    /// Decode stops at the last delta, not at `Done`: the usage trailer can
-    /// arrive noticeably later and would inflate the rate.
+    /// Decode stops at the last delta, not at `Done`: a late trailer would
+    /// inflate the window.
     fn done(&mut self) -> (Option<u64>, Option<u64>) {
         let first = self.first_token.take();
         let last = self.last_token.take();
@@ -1617,18 +1674,191 @@ impl StreamTiming {
         (first_token_ms, decode_ms)
     }
 
+    fn fold_timing(&mut self, first_token_ms: Option<u64>, decode_ms: Option<u64>) {
+        if self.first_token_ms.is_none() {
+            self.first_token_ms = first_token_ms;
+        }
+        if let Some(ms) = decode_ms {
+            self.decode_ms = self.decode_ms.saturating_add(ms);
+        }
+    }
+
+    /// Whether a call has started but its terminal event has not been folded.
+    fn has_open_call(&self) -> bool {
+        !self.pending_input.is_empty()
+            || self.call_cjk > 0
+            || self.call_other > 0
+            || self.first_token.is_some()
+            || self.last_token.is_some()
+    }
+
+    /// Fold the call that just ended into the run totals. `fallback_output` is
+    /// used only when no deltas were seen (a provider that sends the whole
+    /// message on `Done`).
+    fn finish_call(&mut self, fallback_output: u64) -> CallUsage {
+        let input = self.pending_input.pop_front().unwrap_or(0);
+        let mut output = self.take_output();
+        if output == 0 {
+            output = fallback_output;
+        }
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        CallUsage::local(input, output)
+    }
+
     fn turn_elapsed_ms(&self) -> u64 {
         self.turn_started.elapsed().as_millis() as u64
     }
 
     fn run_tokens(&self) -> CallUsage {
-        CallUsage {
-            input: self.input_tokens,
-            cache_read: self.cache_read_tokens,
-            cache_write: self.cache_write_tokens,
-            output: self.output_tokens,
-            total: self.total_tokens,
+        CallUsage::local(self.input_tokens, self.output_tokens)
+    }
+}
+
+/// True for scripts where one character is roughly one token. Latin text is
+/// closer to four characters per token (the faux `len/4` rule), which badly
+/// underestimates Chinese.
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x2EFF        // CJK radicals supplement
+            | 0x3000..=0x303F  // CJK punctuation
+            | 0x3040..=0x30FF  // Hiragana / Katakana
+            | 0x3400..=0x4DBF  // CJK extension A
+            | 0x4E00..=0x9FFF  // CJK unified ideographs
+            | 0xAC00..=0xD7AF  // Hangul syllables
+            | 0xF900..=0xFAFF  // CJK compatibility ideographs
+            | 0xFF00..=0xFFEF  // Fullwidth forms
+            | 0x20000..=0x2FA1F // CJK extensions B-F and compatibility supplement
+    )
+}
+
+fn estimate_text_tokens(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            cjk += 1;
+        } else {
+            other += 1;
         }
+    }
+    cjk + other.div_ceil(4)
+}
+
+fn estimate_content_tokens(content: &Content) -> u64 {
+    match content {
+        Content::Text(text) => estimate_text_tokens(&text.text),
+        Content::Thinking(thinking) => estimate_text_tokens(&thinking.thinking),
+        Content::ToolCall(call) => {
+            let arguments = serde_json::to_string(&call.arguments).unwrap_or_default();
+            estimate_text_tokens(&call.name) + estimate_text_tokens(&arguments)
+        }
+        // Image token counts depend on the provider and dimensions; the base64
+        // bytes are not text and must not be counted as four characters each.
+        Content::Image(_) => 0,
+    }
+}
+
+fn estimate_message_tokens(message: &Message) -> u64 {
+    match message {
+        Message::User(user) => match &user.content {
+            UserContent::Text(text) => estimate_text_tokens(text),
+            UserContent::Blocks(blocks) => blocks.iter().map(estimate_content_tokens).sum(),
+        },
+        Message::Assistant(assistant) => {
+            assistant.content.iter().map(estimate_content_tokens).sum()
+        }
+        Message::ToolResult(result) => result.content.iter().map(estimate_content_tokens).sum(),
+    }
+}
+
+fn estimate_context_tokens(context: &rpi_ai::types::Context) -> u64 {
+    let mut tokens = context
+        .system_prompt
+        .as_deref()
+        .map(estimate_text_tokens)
+        .unwrap_or(0);
+    for message in &context.messages {
+        tokens = tokens.saturating_add(estimate_message_tokens(message));
+    }
+    // Tool schemas travel as prompt tokens too, so they belong to the input.
+    for tool in &context.tools {
+        tokens = tokens.saturating_add(estimate_text_tokens(&tool.name));
+        tokens = tokens.saturating_add(estimate_text_tokens(&tool.description));
+        if let Ok(schema) = serde_json::to_string(&tool.parameters.0) {
+            tokens = tokens.saturating_add(estimate_text_tokens(&schema));
+        }
+    }
+    tokens
+}
+
+fn estimate_assistant_tokens(message: &rpi_ai::types::AssistantMessage) -> u64 {
+    message.content.iter().map(estimate_content_tokens).sum()
+}
+
+/// Close one LLM call: turn its timing marks and output characters into the
+/// per-call buckets, fold them into the run, and emit the `Context` note.
+fn finish_llm_call(
+    timing: &mut StreamTiming,
+    events: &broadcast::Sender<ChatEvent>,
+    provider: &str,
+    model: &str,
+    fallback_output: u64,
+) -> CallUsage {
+    let (first_token_ms, decode_ms) = timing.done();
+    let usage = timing.finish_call(fallback_output);
+    timing.fold_timing(first_token_ms, decode_ms);
+    let _ = events.send(ChatEvent::Context {
+        input_tokens: Some(usage.input),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        total_tokens: Some(usage.total),
+        output_tokens: Some(usage.output),
+        provider: Some(provider.to_string()),
+        model: Some(model.to_string()),
+        first_token_ms,
+        decode_ms,
+    });
+    usage
+}
+
+/// Write the run's local totals onto the last assistant message so a reloaded
+/// transcript is not all zeros. Earlier assistant messages in the same run are
+/// cleared: `history.rs` sums a turn's messages, and the provider buckets they
+/// carried may be stale or duplicated.
+fn stamp_run_usage(messages: &mut [AgentMessage], run_start: usize, usage: CallUsage) {
+    if usage.total == 0 {
+        return;
+    }
+    let last = messages
+        .iter()
+        .enumerate()
+        .rfind(|(index, message)| {
+            *index >= run_start && matches!(message, AgentMessage::Assistant(_))
+        })
+        .map(|(index, _)| index);
+    let Some(last) = last else {
+        return;
+    };
+    for (index, message) in messages.iter_mut().enumerate() {
+        if index < run_start {
+            continue;
+        }
+        if let AgentMessage::Assistant(assistant) = message {
+            assistant.usage = rpi_ai::types::Usage::zero();
+        }
+    }
+    if let AgentMessage::Assistant(assistant) = &mut messages[last] {
+        assistant.usage = rpi_ai::types::Usage {
+            input: usage.input as i64,
+            output: usage.output as i64,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: None,
+            reasoning: None,
+            total_tokens: usage.total as i64,
+            cost: Default::default(),
+        };
     }
 }
 
@@ -1643,8 +1873,9 @@ fn handle_agent_event(
 ) {
     match event {
         AgentEvent::AgentStart => {
+            // Token totals were reset by `deliver` before the run started; a
+            // reset here could race a `stream_fn` that already recorded input.
             *run_started = Instant::now();
-            timing.run_reset(*run_started);
         }
         AgentEvent::TurnStart => {
             *turn += 1;
@@ -1673,22 +1904,16 @@ fn handle_agent_event(
                 timing.delta(Instant::now(), &delta);
             }
             rpi_ai::AssistantMessageEvent::Done { message, .. } => {
-                let (first_token_ms, decode_ms) = timing.done();
-                let usage = CallUsage::from_usage(&message.usage);
-                timing.fold_usage(usage, first_token_ms, decode_ms);
-                let _ = events.send(ChatEvent::Context {
-                    input_tokens: Some(usage.input),
-                    cache_read_tokens: Some(usage.cache_read),
-                    cache_write_tokens: Some(usage.cache_write),
-                    total_tokens: Some(usage.total),
-                    output_tokens: Some(usage.output),
-                    provider: Some(provider.to_string()),
-                    model: Some(model.to_string()),
-                    first_token_ms,
-                    decode_ms,
-                });
+                if timing.has_open_call() {
+                    let fallback = estimate_assistant_tokens(&message);
+                    finish_llm_call(timing, events, provider, model, fallback);
+                }
             }
             rpi_ai::AssistantMessageEvent::Error { error, .. } => {
+                if timing.has_open_call() {
+                    let fallback = estimate_assistant_tokens(&error);
+                    finish_llm_call(timing, events, provider, model, fallback);
+                }
                 let message = error
                     .error_message
                     .unwrap_or_else(|| "provider request failed".into());
@@ -1758,16 +1983,20 @@ fn handle_agent_event(
             });
         }
         AgentEvent::AgentEnd { .. } => {
+            // An abort can end the run without a terminal AssistantMessageEvent.
+            // Fold any remaining marks once so the run total is not lost.
+            if timing.has_open_call() {
+                finish_llm_call(timing, events, provider, model, 0);
+            }
             let usage = timing.run_tokens();
-            // Always send the buckets, including zeros, so the settled chip
-            // has something to show even when the provider omitted usage.
+            let tokens = (usage.total > 0).then_some(usage);
             let _ = events.send(ChatEvent::Done {
                 duration_ms: Some(run_started.elapsed().as_millis() as u64),
-                input_tokens: Some(usage.input),
-                cache_read_tokens: Some(usage.cache_read),
-                cache_write_tokens: Some(usage.cache_write),
-                total_tokens: Some(usage.total),
-                output_tokens: Some(usage.output),
+                input_tokens: tokens.map(|value| value.input),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: tokens.map(|value| value.total),
+                output_tokens: tokens.map(|value| value.output),
                 provider: Some(provider.to_string()),
                 model: Some(model.to_string()),
                 first_token_ms: timing.first_token_ms,
@@ -1907,28 +2136,22 @@ mod tests {
         let start = Instant::now();
         let mut timing = StreamTiming::new(start);
         timing.turn_start(start);
+        timing.record_input(16_274);
         // Whitespace counts too: ai-mate only checks for a non-empty delta.
         timing.delta(start + Duration::from_millis(100), "  \n");
         timing.delta(start + Duration::from_millis(198), "你");
         timing.delta(start + Duration::from_millis(250), "好");
         // Decode stops at the last delta, not at some later Done/usage trailer.
-        assert_eq!(timing.done(), (Some(100), Some(150)));
-        timing.fold_usage(
-            CallUsage {
-                input: 16_274,
-                cache_read: 0,
-                cache_write: 0,
-                output: 302,
-                total: 16_576,
-            },
-            Some(100),
-            Some(150),
-        );
-        assert_eq!(timing.input_tokens, 16_274);
-        assert_eq!(timing.output_tokens, 302);
-        assert_eq!(timing.total_tokens, 16_576);
+        let (first_token_ms, decode_ms) = timing.done();
+        assert_eq!((first_token_ms, decode_ms), (Some(100), Some(150)));
+        let usage = timing.finish_call(0);
+        timing.fold_timing(first_token_ms, decode_ms);
+        // Two CJK characters plus three ASCII characters: 2 + ceil(3 / 4).
+        assert_eq!(usage, CallUsage::local(16_274, 3));
+        assert_eq!(timing.run_tokens(), usage);
         assert_eq!(timing.first_token_ms, Some(100));
         assert_eq!(timing.decode_ms, 150);
+        assert!(!timing.has_open_call());
     }
 
     #[test]
@@ -1936,98 +2159,62 @@ mod tests {
         let start = Instant::now();
         let mut timing = StreamTiming::new(start);
         timing.turn_start(start);
+        timing.record_input(10);
         timing.delta(start + Duration::from_millis(200), "a");
         timing.delta(start + Duration::from_millis(800), "b");
-        assert_eq!(timing.done(), (Some(200), Some(600)));
+        let (first_token_ms, decode_ms) = timing.done();
+        assert_eq!((first_token_ms, decode_ms), (Some(200), Some(600)));
+        assert_eq!(timing.finish_call(0), CallUsage::local(10, 1));
+        timing.fold_timing(first_token_ms, decode_ms);
         // A repeated Done must not count the same call twice.
-        assert_eq!(timing.done(), (None, None));
+        assert!(!timing.has_open_call());
+        assert_eq!(timing.finish_call(0), CallUsage::local(0, 0));
 
-        timing.fold_usage(
-            CallUsage {
-                input: 10,
-                cache_read: 0,
-                cache_write: 0,
-                output: 2,
-                total: 12,
-            },
-            Some(200),
-            Some(600),
-        );
         // The next LLM call in the same round has its own TurnStart.
         timing.turn_start(start + Duration::from_millis(2000));
+        timing.record_input(20);
         timing.delta(start + Duration::from_millis(2250), "b");
         timing.delta(start + Duration::from_millis(2750), "c");
-        assert_eq!(timing.done(), (Some(250), Some(500)));
-        timing.fold_usage(
-            CallUsage {
-                input: 20,
-                cache_read: 0,
-                cache_write: 0,
-                output: 3,
-                total: 23,
-            },
-            Some(250),
-            Some(500),
-        );
-        assert_eq!(timing.input_tokens, 30);
-        assert_eq!(timing.output_tokens, 5);
-        assert_eq!(timing.total_tokens, 35);
+        let (first_token_ms, decode_ms) = timing.done();
+        assert_eq!((first_token_ms, decode_ms), (Some(250), Some(500)));
+        assert_eq!(timing.finish_call(0), CallUsage::local(20, 1));
+        timing.fold_timing(first_token_ms, decode_ms);
+
+        assert_eq!(timing.run_tokens(), CallUsage::local(30, 2));
         assert_eq!(timing.first_token_ms, Some(200));
         assert_eq!(timing.decode_ms, 1100);
     }
 
     #[test]
-    fn usage_buckets_fold_without_double_subtracting() {
-        let start = Instant::now();
-        let mut timing = StreamTiming::new(start);
-        // rpi-ai already split prompt=100 into uncached=50, read=40, write=10.
-        let first = rpi_ai::types::Usage {
-            input: 50,
-            output: 20,
-            cache_read: 40,
-            cache_write: 10,
-            cache_write_1h: None,
-            reasoning: None,
-            total_tokens: 120,
-            cost: Default::default(),
-        };
-        let first = CallUsage::from_usage(&first);
-        assert_eq!(
-            first,
-            CallUsage {
-                input: 50,
-                cache_read: 40,
-                cache_write: 10,
-                output: 20,
-                total: 120,
-            }
-        );
-        timing.fold_usage(first, Some(90), Some(400));
+    fn cjk_text_estimates_one_token_per_character() {
+        assert_eq!(estimate_text_tokens("你好世界"), 4);
+        assert_eq!(estimate_text_tokens("abcd"), 1);
+        assert_eq!(estimate_text_tokens("abcde"), 2);
+        assert_eq!(estimate_text_tokens("你好abcd"), 3);
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert_eq!(estimate_text_tokens("  \n"), 1);
+    }
 
-        let second = rpi_ai::types::Usage {
-            input: 5,
-            output: 8,
-            cache_read: 6,
-            cache_write: 7,
-            cache_write_1h: None,
-            reasoning: None,
-            total_tokens: 0,
-            cost: Default::default(),
+    #[test]
+    fn context_estimate_counts_system_messages_and_tool_schemas() {
+        let context = rpi_ai::types::Context {
+            system_prompt: Some("abcd".into()),
+            messages: vec![Message::User(UserMessage::new(
+                UserContent::Text("你好".into()),
+                0,
+            ))],
+            tools: vec![rpi_ai::types::Tool {
+                name: "read".into(),
+                description: "abcd".into(),
+                parameters: rpi_ai::types::Schema::new(json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } }
+                })),
+                constrained_sampling: None,
+            }],
         };
-        // A provider that omits the total still bills every bucket.
-        let second = CallUsage::from_usage(&second);
-        assert_eq!(second.total, 26);
-        timing.turn_start(start + Duration::from_secs(2));
-        timing.fold_usage(second, Some(70), Some(200));
-
-        let usage = timing.run_tokens();
-        assert_eq!(usage.input, 55);
-        assert_eq!(usage.cache_read, 46);
-        assert_eq!(usage.cache_write, 17);
-        assert_eq!(usage.output, 28);
-        assert_eq!(usage.total, 146);
-        assert_eq!(timing.first_token_ms, Some(90));
-        assert_eq!(timing.decode_ms, 600);
+        // system 1 + user 2 + name 1 + description 1 + schema > 0.
+        assert!(estimate_context_tokens(&context) > 5);
     }
 
     #[test]
@@ -2046,6 +2233,36 @@ mod tests {
         let mut timing = StreamTiming::new(start);
         timing.turn_start(start);
         assert_eq!(timing.done(), (None, None));
+    }
+
+    #[test]
+    fn run_usage_is_stamped_on_the_last_assistant_message() {
+        fn assistant(input: i64, output: i64) -> AgentMessage {
+            let mut message = rpi_ai::types::AssistantMessage::empty(
+                Api::OpenaiCompletions,
+                "provider",
+                "model",
+                0,
+            );
+            message.usage.input = input;
+            message.usage.output = output;
+            message.usage.total_tokens = input + output;
+            AgentMessage::Assistant(Box::new(message))
+        }
+
+        let mut messages = vec![
+            AgentMessage::User(UserMessage::new(UserContent::Text("hi".into()), 0)),
+            assistant(10, 2),
+            assistant(20, 3),
+        ];
+        stamp_run_usage(&mut messages, 1, CallUsage::local(300, 40));
+
+        let first = messages[1].as_assistant().unwrap();
+        assert_eq!(first.usage.total_tokens, 0);
+        let last = messages[2].as_assistant().unwrap();
+        assert_eq!(last.usage.input, 300);
+        assert_eq!(last.usage.output, 40);
+        assert_eq!(last.usage.total_tokens, 340);
     }
 
     #[test]

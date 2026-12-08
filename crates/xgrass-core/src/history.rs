@@ -30,8 +30,8 @@ struct AttachmentRef {
 
 /// Token totals for one assistant message. Timing is live-only, so a reloaded
 /// transcript shows the usage numbers without first-token/decode figures.
-/// `input_tokens` is the uncached bucket; the cache buckets and billed total
-/// are copied verbatim from `assistant.usage` (never re-subtracted).
+/// The run's locally estimated totals are written onto its last assistant
+/// message before persistence, so these values survive a restart.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageView {

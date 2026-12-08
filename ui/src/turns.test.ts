@@ -119,12 +119,33 @@ test("done usage fills only when the turn still has no token total", () => {
   assert.deepEqual(already.metrics, filled.metrics);
 });
 
-test("a done with no usage fields still stamps empty metrics", () => {
+test("a done with no usage fields leaves the row untouched", () => {
   const empty = { ...newAssistant(), live: false, finalized: true };
   const filled = applyDoneUsage(empty, {});
-  assert.equal(filled.metrics?.inputTokens, 0);
-  assert.equal(filled.metrics?.outputTokens, 0);
-  assert.equal(filled.metrics?.totalTokens, 0);
+  assert.equal(filled.metrics, undefined);
+});
+
+test("a provider-only done never stamps a zero-token chip", () => {
+  const empty = { ...newAssistant(), live: false, finalized: true };
+  const filled = applyDoneUsage(empty, {
+    provider: "opencode-go",
+    model: "deepseek-v4.1-flash",
+  });
+  assert.equal(filled.metrics, undefined);
+});
+
+test("an all-zero done never wipes the local numbers", () => {
+  const local = applyContextUsage(newAssistant(), {
+    input_tokens: 120,
+    output_tokens: 8,
+  });
+  const settled = applyDoneUsage(
+    { ...local, live: false, finalized: true },
+    { total_tokens: 0, output_tokens: 0 },
+  );
+  assert.deepEqual(settled.metrics, local.metrics);
+  assert.equal(settled.metrics?.inputTokens, 120);
+  assert.equal(settled.metrics?.outputTokens, 8);
 });
 
 test("a zero-token done still keeps route and timing", () => {

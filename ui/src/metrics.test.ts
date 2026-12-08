@@ -124,5 +124,6 @@ test("hasContextUsage is true when any usage field is present", () => {
   assert.equal(hasContextUsage({ input_tokens: 0 }), true);
   assert.equal(hasContextUsage({ cache_read_tokens: 0 }), true);
   assert.equal(hasContextUsage({ first_token_ms: 198 }), true);
-  assert.equal(hasContextUsage({ provider: "deepseek" }), true);
+  assert.equal(hasContextUsage({ provider: "deepseek" }), false);
+  assert.equal(hasContextUsage({ model: "deepseek-chat" }), false);
 });
