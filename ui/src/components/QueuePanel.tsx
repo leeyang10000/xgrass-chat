@@ -10,11 +10,13 @@ import {
   X,
 } from "lucide-react";
 import { useLocale } from "../lib/locale";
+import type { WorkspaceMention } from "../types";
 
 export interface QueuedMessage {
   id: string;
   text: string;
   files: File[];
+  mentions: WorkspaceMention[];
   createdAt: number;
 }
 

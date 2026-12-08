@@ -254,9 +254,18 @@ impl AgentLoop {
         self.send(message, mode);
     }
 
-    /// Attach the Plan-mode state machine.
+    /// Attach the Plan-mode state machine. The last logged `plan/mode` is the
+    /// baseline for this run, so an idle switch made between runs still writes
+    /// the mode and its narration at the next step boundary.
     pub fn set_plan_mode(&mut self, plan: Arc<crate::plan_todo::PlanMode>) {
-        self.last_plan_active = plan.active();
+        self.last_plan_active = self
+            .session
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "plan/mode")
+            .and_then(|event| event.data.get("active").and_then(|value| value.as_bool()))
+            .unwrap_or(false);
         self.plan = Some(plan);
     }
 

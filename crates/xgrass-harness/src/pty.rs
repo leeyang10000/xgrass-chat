@@ -4,7 +4,7 @@
 //! separate registry: the model may list and read it, but never type into it.
 //! A user's first keypress in a terminal the agent owns takes it over.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -28,6 +28,18 @@ const IDLE_SILENCE_MS: u64 = 3000;
 const PROBE_INTERVAL_MS: u64 = 50;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_READ_LINES: usize = 500;
+
+/// One raw PTY event forwarded to the UI's terminal emulator.
+#[derive(Clone, Debug)]
+pub struct TerminalEvent {
+    pub session_id: String,
+    /// `data`, `exit` or `title`.
+    pub event: String,
+    pub data: Value,
+}
+
+/// Sink that turns PTY activity into the shell's `ChatEvent::Terminal`.
+pub type TerminalEventSink = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
 
 /// Terminal output paging result.
 #[derive(Clone, Debug)]
@@ -133,6 +145,37 @@ impl TerminalOutput {
     }
 }
 
+/// Raw byte ring feeding the UI terminal emulator. The line buffer above stays
+/// authoritative for `terminal_read` and the model; this copy keeps escape
+/// sequences and cursor movement intact so xterm can replay a screen.
+struct RawOutput {
+    bytes: VecDeque<u8>,
+    dropped: bool,
+}
+
+impl RawOutput {
+    fn new() -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            dropped: false,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.bytes.extend(bytes.iter().copied());
+        while self.bytes.len() > MAX_OUTPUT_BYTES {
+            self.bytes.pop_front();
+            self.dropped = true;
+        }
+    }
+
+    /// Decoded approximate history; `true` when the front was truncated.
+    fn snapshot(&self) -> (String, bool) {
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        (String::from_utf8_lossy(&bytes).into_owned(), self.dropped)
+    }
+}
+
 /// One persistent terminal.
 pub struct PtySession {
     id: String,
@@ -140,10 +183,12 @@ pub struct PtySession {
     kind: String,
     cwd: PathBuf,
     created_at: i64,
-    _master: Mutex<Box<dyn MasterPty + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn std::io::Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     output: Mutex<TerminalOutput>,
+    raw: Mutex<RawOutput>,
+    events: Option<TerminalEventSink>,
     alive: AtomicBool,
     user_owned: AtomicBool,
     active_send: AtomicBool,
@@ -193,6 +238,39 @@ impl PtySession {
             .map_err(|error| format!("write terminal: {error}"))?;
         writer.flush().map_err(|error| format!("flush terminal: {error}"))?;
         Ok(())
+    }
+
+    /// Resize the PTY so full-screen programs repaint at the panel's size.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        let cols = cols.clamp(2, 500);
+        let rows = rows.clamp(1, 500);
+        self.master
+            .lock()
+            .expect("pty master lock")
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| format!("resize terminal: {error}"))
+    }
+
+    /// Approximate screen history decoded from the raw byte ring.
+    pub fn raw_snapshot(&self) -> Value {
+        let (data, truncated) = self.raw.lock().expect("pty raw lock").snapshot();
+        json!({ "data": data, "truncated": truncated })
+    }
+
+    fn emit(&self, event: &str, data: Value) {
+        let Some(sink) = &self.events else {
+            return;
+        };
+        sink(TerminalEvent {
+            session_id: self.id.clone(),
+            event: event.to_string(),
+            data,
+        });
     }
 
     /// Read a page of retained output.
@@ -315,6 +393,7 @@ impl PtySession {
 /// Agent-owned terminal registry.
 pub struct PtyManager {
     sessions: Mutex<BTreeMap<String, Arc<PtySession>>>,
+    events: Option<TerminalEventSink>,
 }
 
 impl Default for PtyManager {
@@ -328,6 +407,15 @@ impl PtyManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
+            events: None,
+        }
+    }
+
+    /// Empty manager that forwards raw output to the shell's event stream.
+    pub fn with_events(events: TerminalEventSink) -> Self {
+        Self {
+            sessions: Mutex::new(BTreeMap::new()),
+            events: Some(events),
         }
     }
 
@@ -378,10 +466,12 @@ impl PtyManager {
             kind: kind.to_string(),
             cwd: cwd.to_path_buf(),
             created_at: now_ms(),
-            _master: Mutex::new(pair.master),
+            master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             child: Mutex::new(child),
             output: Mutex::new(TerminalOutput::new()),
+            raw: Mutex::new(RawOutput::new()),
+            events: self.events.clone(),
             alive: AtomicBool::new(true),
             user_owned: AtomicBool::new(false),
             active_send: AtomicBool::new(false),
@@ -425,15 +515,15 @@ fn spawn_reader(session: Arc<PtySession>, mut reader: Box<dyn Read + Send>) {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    session
+                        .raw
+                        .lock()
+                        .expect("pty raw lock")
+                        .append(&buffer[..n]);
                     let text = decoder.push(&buffer[..n]);
-                    if text.contains("\u{1b}[6n") {
-                        // ConPTY asks the host for a cursor position; portable-pty
-                        // does not answer on its own, and an unanswered DSR stalls
-                        // the shell before it reads our input.
-                        let _ = session.write_text("\u{1b}[1;1R");
-                    }
                     if !text.is_empty() {
                         session.output.lock().expect("pty output lock").append(&text);
+                        session.emit("data", json!({ "data": text }));
                     }
                 }
             }
@@ -441,8 +531,10 @@ fn spawn_reader(session: Arc<PtySession>, mut reader: Box<dyn Read + Send>) {
         let tail = decoder.finish();
         if !tail.is_empty() {
             session.output.lock().expect("pty output lock").append(&tail);
+            session.emit("data", json!({ "data": tail }));
         }
         session.alive.store(false, Ordering::SeqCst);
+        session.emit("exit", json!({}));
     });
 }
 
@@ -461,6 +553,7 @@ fn shell_command() -> (String, Vec<String>) {
 /// User-controlled side-panel terminals.
 pub struct UserTerminalPanel {
     sessions: Mutex<BTreeMap<String, Arc<PtySession>>>,
+    events: Option<TerminalEventSink>,
 }
 
 impl Default for UserTerminalPanel {
@@ -474,6 +567,15 @@ impl UserTerminalPanel {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
+            events: None,
+        }
+    }
+
+    /// Empty panel that forwards raw output to the shell's event stream.
+    pub fn with_events(events: TerminalEventSink) -> Self {
+        Self {
+            sessions: Mutex::new(BTreeMap::new()),
+            events: Some(events),
         }
     }
 
@@ -495,6 +597,7 @@ impl UserTerminalPanel {
         command.cwd(cwd);
         command.env("PAGER", "cat");
         command.env("GIT_PAGER", "cat");
+        command.env("TERM", "xterm-256color");
         let child = pair
             .slave
             .spawn_command(command)
@@ -515,10 +618,12 @@ impl UserTerminalPanel {
             kind: "shell".into(),
             cwd: cwd.to_path_buf(),
             created_at: now_ms(),
-            _master: Mutex::new(pair.master),
+            master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             child: Mutex::new(child),
             output: Mutex::new(TerminalOutput::new()),
+            raw: Mutex::new(RawOutput::new()),
+            events: self.events.clone(),
             alive: AtomicBool::new(true),
             user_owned: AtomicBool::new(true),
             active_send: AtomicBool::new(false),
@@ -1062,12 +1167,25 @@ mod tests {
         assert_eq!(page.text, "progress 50%");
     }
 
+    #[test]
+    fn the_raw_ring_keeps_escape_sequences_for_xterm() {
+        let mut raw = RawOutput::new();
+        raw.append(b"\x1b[31mred\x1b[0m");
+        let (text, truncated) = raw.snapshot();
+        assert_eq!(text, "\x1b[31mred\x1b[0m");
+        assert!(!truncated);
+    }
+
     #[tokio::test]
     async fn a_shell_round_trips_through_the_pty() {
         let manager = PtyManager::new();
         let cwd = std::env::temp_dir();
         let session = manager.open("shell", Some("test"), &cwd).unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
+        // With no UI emulator attached in this test, answer ConPTY's startup
+        // cursor-position query the way xterm.js would in the app.
+        #[cfg(windows)]
+        session.write_text("\u{1b}[1;1R").unwrap();
         let command = "echo pty-ok";
         let (reason, output) = session
             .send_and_wait(command, true, Duration::from_secs(15))

@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { filterSkills, slashQuery } from "./skills.ts";
+import {
+  filterBuiltinCommands,
+  parseModeCommand,
+} from "./skills.ts";
 import type { SkillInfo } from "./types.ts";
 
 const skills: SkillInfo[] = [
@@ -34,4 +38,32 @@ test("user-only skills stay selectable", () => {
   const picked = filterSkills(skills, "release");
   assert.equal(picked.length, 1);
   assert.equal(picked[0].disableModelInvocation, true);
+});
+
+test("built-in mode commands sort ahead of skills", () => {
+  assert.deepEqual(
+    filterBuiltinCommands("p").map((command) => command.name),
+    ["plan"],
+  );
+  assert.deepEqual(
+    filterBuiltinCommands("a").map((command) => command.name),
+    ["agent"],
+  );
+  assert.deepEqual(
+    filterBuiltinCommands("").map((command) => command.name),
+    ["plan", "agent"],
+  );
+});
+
+test("/plan switches mode, optionally sending the body", () => {
+  assert.deepEqual(parseModeCommand("/plan"), { active: true, text: "" });
+  assert.deepEqual(parseModeCommand("  /plan 写方案 "), {
+    active: true,
+    text: "写方案",
+  });
+  assert.deepEqual(parseModeCommand("/plan off"), { active: false, text: "" });
+  assert.deepEqual(parseModeCommand("/agent"), { active: false, text: "" });
+  assert.equal(parseModeCommand("/agent now"), null);
+  assert.equal(parseModeCommand("/review"), null);
+  assert.equal(parseModeCommand("plan"), null);
 });

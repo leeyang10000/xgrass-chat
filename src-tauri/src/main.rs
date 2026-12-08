@@ -12,6 +12,7 @@ use tauri::{Emitter, Manager, State};
 use tokio::sync::broadcast;
 use xgrass_core::{
     AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
+    WorkspaceMention,
 };
 
 struct AppState {
@@ -23,13 +24,18 @@ async fn chat_send(
     state: State<'_, AppState>,
     text: String,
     attachments: Option<Vec<AttachmentInput>>,
+    mentions: Option<Vec<WorkspaceMention>>,
     now: Option<bool>,
 ) -> Result<(), String> {
     let attachments = attachments.unwrap_or_default();
+    let mentions = mentions.unwrap_or_default();
     if now.unwrap_or(false) {
-        state.service.send_user_message_now(text, attachments).await
+        state
+            .service
+            .send_user_message_now(text, attachments, mentions)
+            .await
     } else {
-        state.service.send_user_message(text, attachments)
+        state.service.send_user_message(text, attachments, mentions)
     }
 }
 
@@ -61,10 +67,13 @@ fn chat_steer(
     state: State<'_, AppState>,
     text: String,
     attachments: Option<Vec<AttachmentInput>>,
+    mentions: Option<Vec<WorkspaceMention>>,
 ) -> Result<(), String> {
-    state
-        .service
-        .steer_user_message(text, attachments.unwrap_or_default())
+    state.service.steer_user_message(
+        text,
+        attachments.unwrap_or_default(),
+        mentions.unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
@@ -135,6 +144,15 @@ fn chat_user_terminal_input(
 }
 
 #[tauri::command]
+fn chat_user_terminal_write(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<(), String> {
+    state.service.user_terminal_write(&id, &text)
+}
+
+#[tauri::command]
 fn chat_user_terminal_read(
     state: State<'_, AppState>,
     id: String,
@@ -143,6 +161,33 @@ fn chat_user_terminal_read(
     state
         .service
         .user_terminal_read(&id, lines.unwrap_or(500).clamp(1, 4000))
+}
+
+#[tauri::command]
+fn chat_user_terminal_snapshot(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    state.service.user_terminal_snapshot(&id)
+}
+
+#[tauri::command]
+fn chat_user_terminal_resize(
+    state: State<'_, AppState>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state.service.user_terminal_resize(&id, cols, rows)
+}
+
+#[tauri::command]
+async fn chat_workspace_entries(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    state
+        .service
+        .workspace_entries(query.unwrap_or_default(), limit.unwrap_or(50))
+        .await
 }
 
 #[tauri::command]
@@ -490,8 +535,12 @@ fn main() {
             chat_user_terminal_list,
             chat_user_terminal_create,
             chat_user_terminal_input,
+            chat_user_terminal_write,
             chat_user_terminal_read,
+            chat_user_terminal_snapshot,
+            chat_user_terminal_resize,
             chat_user_terminal_close,
+            chat_workspace_entries,
             chat_history,
             chat_meta,
             chat_schedules,

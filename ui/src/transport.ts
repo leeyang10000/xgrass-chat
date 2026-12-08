@@ -16,6 +16,8 @@ import type {
   ScheduleRecord,
   SettingsInput,
   SettingsView,
+  WorkspaceEntry,
+  WorkspaceMention,
 } from "./types";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -65,29 +67,38 @@ export const transport = {
   kind: isTauri ? "tauri" : "http",
   isTauri,
 
-  async send(text: string, files: File[] = [], now = false): Promise<void> {
+  async send(
+    text: string,
+    files: File[] = [],
+    mentions: WorkspaceMention[] = [],
+    now = false,
+  ): Promise<void> {
     const attachments = await toAttachmentInputs(files);
     if (isTauri) {
-      await invoke("chat_send", { text, attachments, now });
+      await invoke("chat_send", { text, attachments, mentions, now });
       return;
     }
     const data = await request<{ ok?: boolean; error?: string }>("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, attachments, now }),
+      body: JSON.stringify({ text, attachments, mentions, now }),
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
 
   /** Interject a message into the active run instead of waiting for it to stop. */
-  async steer(text: string, files: File[] = []): Promise<void> {
+  async steer(
+    text: string,
+    files: File[] = [],
+    mentions: WorkspaceMention[] = [],
+  ): Promise<void> {
     const attachments = await toAttachmentInputs(files);
     if (isTauri) {
-      await invoke("chat_steer", { text, attachments });
+      await invoke("chat_steer", { text, attachments, mentions });
       return;
     }
     const data = await request<{ ok?: boolean; error?: string }>("/api/steer", {
       method: "POST",
-      body: JSON.stringify({ text, attachments }),
+      body: JSON.stringify({ text, attachments, mentions }),
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
@@ -198,6 +209,18 @@ export const transport = {
     });
   },
 
+  /** Write an emulator reply without taking an agent terminal over. */
+  async userTerminalWrite(id: string, text: string): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_user_terminal_write", { id, text });
+      return;
+    }
+    await request("/api/user-terminals/write", {
+      method: "POST",
+      body: JSON.stringify({ id, text }),
+    });
+  },
+
   async userTerminalRead(
     id: string,
     lines = 500,
@@ -215,6 +238,28 @@ export const transport = {
     });
   },
 
+  /** Approximate raw history for the xterm emulator. */
+  async userTerminalSnapshot(
+    id: string,
+  ): Promise<{ data: string; truncated: boolean; alive: boolean }> {
+    if (isTauri) return invoke("chat_user_terminal_snapshot", { id });
+    return request("/api/user-terminals/snapshot", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+  },
+
+  async userTerminalResize(id: string, cols: number, rows: number): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_user_terminal_resize", { id, cols, rows });
+      return;
+    }
+    await request("/api/user-terminals/resize", {
+      method: "POST",
+      body: JSON.stringify({ id, cols, rows }),
+    });
+  },
+
   async userTerminalClose(id: string): Promise<void> {
     if (isTauri) {
       await invoke("chat_user_terminal_close", { id });
@@ -226,8 +271,23 @@ export const transport = {
     });
   },
 
-  async history(): Promise<HistoryPayload> {
-    if (isTauri) return invoke<HistoryPayload>("chat_history");
+  /** List workspace files/folders for the composer's `@` menu. */
+  async workspaceEntries(
+    query = "",
+    limit = 50,
+  ): Promise<WorkspaceEntry[]> {
+    const payload = isTauri
+      ? await invoke<{ entries: WorkspaceEntry[] }>("chat_workspace_entries", {
+          query,
+          limit,
+        })
+      : await request<{ entries: WorkspaceEntry[] }>(
+          `/api/workspace-entries?q=${encodeURIComponent(query)}&limit=${limit}`,
+        );
+    return payload.entries ?? [];
+  },
+
+  async history(): Promise<HistoryPayload> {    if (isTauri) return invoke<HistoryPayload>("chat_history");
     return request<HistoryPayload>("/api/history");
   },
 

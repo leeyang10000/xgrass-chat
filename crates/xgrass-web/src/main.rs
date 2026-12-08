@@ -19,6 +19,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
 use xgrass_core::{
     AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
+    WorkspaceMention,
 };
 
 #[derive(Clone)]
@@ -69,8 +70,12 @@ async fn main() {
         .route("/api/user-terminals", get(user_terminal_list))
         .route("/api/user-terminals/create", post(user_terminal_create))
         .route("/api/user-terminals/input", post(user_terminal_input))
+        .route("/api/user-terminals/write", post(user_terminal_write))
         .route("/api/user-terminals/read", post(user_terminal_read))
+        .route("/api/user-terminals/snapshot", post(user_terminal_snapshot))
+        .route("/api/user-terminals/resize", post(user_terminal_resize))
         .route("/api/user-terminals/close", post(user_terminal_close))
+        .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/attachment", get(attachment))
         .route("/api/meta", get(meta))
@@ -112,6 +117,8 @@ struct ChatRequest {
     text: String,
     #[serde(default)]
     attachments: Vec<AttachmentInput>,
+    #[serde(default)]
+    mentions: Vec<WorkspaceMention>,
     /// Abort the active run and start this message as a fresh turn.
     #[serde(default)]
     now: bool,
@@ -124,12 +131,12 @@ async fn chat(
     let result = if request.now {
         state
             .service
-            .send_user_message_now(request.text, request.attachments)
+            .send_user_message_now(request.text, request.attachments, request.mentions)
             .await
     } else {
         state
             .service
-            .send_user_message(request.text, request.attachments)
+            .send_user_message(request.text, request.attachments, request.mentions)
     };
     match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
@@ -146,7 +153,7 @@ async fn steer(
 ) -> impl IntoResponse {
     match state
         .service
-        .steer_user_message(request.text, request.attachments)
+        .steer_user_message(request.text, request.attachments, request.mentions)
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (
@@ -250,6 +257,28 @@ struct UserTerminalReadRequest {
 #[serde(rename_all = "camelCase")]
 struct UserTerminalCloseRequest {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserTerminalSnapshotRequest {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserTerminalResizeRequest {
+    id: String,
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceEntriesQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -567,6 +596,16 @@ async fn user_terminal_input(
     }
 }
 
+async fn user_terminal_write(
+    State(state): State<AppState>,
+    Json(request): Json<UserTerminalInputRequest>,
+) -> impl IntoResponse {
+    match state.service.user_terminal_write(&request.id, &request.text) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
 async fn user_terminal_read(
     State(state): State<AppState>,
     Json(request): Json<UserTerminalReadRequest>,
@@ -574,6 +613,43 @@ async fn user_terminal_read(
     match state
         .service
         .user_terminal_read(&request.id, request.lines.unwrap_or(500).clamp(1, 4000))
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn user_terminal_snapshot(
+    State(state): State<AppState>,
+    Json(request): Json<UserTerminalSnapshotRequest>,
+) -> impl IntoResponse {
+    match state.service.user_terminal_snapshot(&request.id) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn user_terminal_resize(
+    State(state): State<AppState>,
+    Json(request): Json<UserTerminalResizeRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .user_terminal_resize(&request.id, request.cols, request.rows)
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn workspace_entries(
+    State(state): State<AppState>,
+    Query(query): Query<WorkspaceEntriesQuery>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .workspace_entries(query.q, query.limit.unwrap_or(50))
+        .await
     {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),

@@ -1,6 +1,7 @@
 //! Cursor-style Plan mode and todo protocol.
 //!
-//! Plan mode is a composer-level mode, not a slash command. While active only a
+//! Plan mode is a composer mode chosen from the mode menu or the `/plan`
+//! command; the model cannot switch modes itself. While active only a
 //! read-only whitelist may run; `exit_plan_mode` submits a markdown plan and
 //! the user either approves, asks for revisions, or closes the card (returning
 //! the turn to the user). Todos use Cursor's `id` / `merge` / `cancelled`

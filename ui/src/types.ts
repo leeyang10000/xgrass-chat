@@ -148,6 +148,22 @@ export interface AttachmentInput {
   data: string;
 }
 
+/** A workspace path referenced from the composer with `@`. */
+export interface WorkspaceMention {
+  path: string;
+  kind: "file" | "dir";
+}
+
+/** One row in the composer's `@` menu. */
+export interface WorkspaceEntry {
+  path: string;
+  kind: "file" | "dir";
+}
+
+export interface WorkspaceEntriesPayload {
+  entries: WorkspaceEntry[];
+}
+
 /** Files referenced by a user message in the transcript. */
 export interface AttachmentRef {
   name: string;

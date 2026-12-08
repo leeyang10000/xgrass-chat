@@ -6,13 +6,16 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "tsc -b && vite build",
-    "test": "node --test src/metrics.test.ts src/reasoning.test.ts src/stream-drain.test.ts src/process-titles.test.ts src/markdown/incremental.test.ts src/turns.test.ts src/blocks.test.ts src/history.test.ts src/question.test.ts src/locale/translate.test.ts src/skills.test.ts",
+    "test": "node --test src/metrics.test.ts src/reasoning.test.ts src/stream-drain.test.ts src/process-titles.test.ts src/markdown/incremental.test.ts src/turns.test.ts src/blocks.test.ts src/history.test.ts src/question.test.ts src/locale/translate.test.ts src/skills.test.ts src/mentions.test.ts",
     "preview": "vite preview --port 4173 --strictPort",
     "sync:catalog": "node scripts/sync-provider-catalog.mjs"
   },
   "dependencies": {
     "@shikijs/langs": "^4.6.0",
     "@tauri-apps/api": "^2.9.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/xterm": "^6.0.0",
     "clsx": "^2.1.1",
     "katex": "^0.19.1",
     "lucide-react": "^1.88.0",

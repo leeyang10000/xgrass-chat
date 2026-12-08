@@ -25,3 +25,50 @@ export function filterSkills(skills: SkillInfo[], query: string): SkillInfo[] {
       skill.description.toLowerCase().includes(needle),
   );
 }
+
+/** Built-in slash commands that take priority over skills with the same name. */
+export interface BuiltinSlashCommand {
+  name: "plan" | "agent";
+  descriptionKey: string;
+}
+
+export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommand[] = [
+  { name: "plan", descriptionKey: "composer.builtinPlan" },
+  { name: "agent", descriptionKey: "composer.builtinAgent" },
+];
+
+export function filterBuiltinCommands(query: string): BuiltinSlashCommand[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...BUILTIN_SLASH_COMMANDS];
+  return BUILTIN_SLASH_COMMANDS.filter((command) =>
+    command.name.startsWith(needle),
+  );
+}
+
+/** A parsed `/plan` / `/plan off` / `/agent` gesture. */
+export interface ModeCommand {
+  active: boolean;
+  /** Text to send after switching, if any. */
+  text: string;
+}
+
+/**
+ * Parse a first-word mode gesture. `/plan` alone switches without sending;
+ * `/plan <body>` switches and sends the body; `/plan off` and `/agent` leave
+ * Plan mode without sending anything.
+ */
+export function parseModeCommand(draft: string): ModeCommand | null {
+  const trimmed = draft.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const head = trimmed.split(/\s+/, 1)[0];
+  const name = head.slice(1).toLowerCase();
+  const rest = trimmed.slice(head.length).trim();
+
+  if (name === "agent") {
+    return rest ? null : { active: false, text: "" };
+  }
+  if (name !== "plan") return null;
+  if (!rest) return { active: true, text: "" };
+  if (rest.toLowerCase() === "off") return { active: false, text: "" };
+  return { active: true, text: rest };
+}

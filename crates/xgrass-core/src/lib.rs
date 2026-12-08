@@ -17,7 +17,7 @@ pub mod subagent_backend;
 pub mod web;
 pub mod web_backend;
 
-pub use chat::{AttachmentInput, ChatService};
+pub use chat::{AttachmentInput, ChatService, WorkspaceMention};
 pub use config::Config;
 pub use db::Db;
 pub use events::{ChatEvent, QuestionAnswer, QuestionOption, QuestionSpec};

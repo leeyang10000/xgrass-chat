@@ -2,26 +2,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { transport } from "../transport";
 import { useLocale } from "../lib/locale";
+import { XTermView } from "./XTermView";
 
 interface TerminalInfo {
   id: string;
   title: string;
   cwd?: string;
   running?: boolean;
-}
-
-/** Drop ANSI/OSC control sequences so the raw PTY stream stays readable. */
-function stripAnsi(value: string): string {
-  return value
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-Z\\-_]/g, "");
+  owner?: "user" | "agent";
 }
 
 /**
- * User-owned sidebar terminals. The model can read these but never types into
- * them; the first keystroke here takes the terminal over, matching DSH's
- * terminal-panel contract. This panel is the user side of that channel.
+ * User-owned sidebar terminals plus agent `terminal_*` sessions, rendered with
+ * xterm.js off the raw PTY stream. The model can read these but never types
+ * into a user terminal; the first keypress here takes an agent terminal over.
  */
 export function UserTerminalPanel({
   open,
@@ -33,11 +27,8 @@ export function UserTerminalPanel({
   const { t } = useLocale();
   const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [output, setOutput] = useState("");
-  const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const scrollRef = useRef<HTMLPreElement>(null);
   const activeRef = useRef<string | null>(null);
   activeRef.current = activeId;
 
@@ -60,38 +51,12 @@ export function UserTerminalPanel({
     }
   }, []);
 
-  const refreshOutput = useCallback(async () => {
-    const id = activeRef.current;
-    if (!id) {
-      setOutput("");
-      return;
-    }
-    try {
-      const page = await transport.userTerminalRead(id, 500);
-      setOutput(stripAnsi(page.text ?? ""));
-    } catch (cause) {
-      setError(String(cause));
-    }
-  }, []);
-
   useEffect(() => {
     if (!open) return;
     void refreshList();
     const handle = setInterval(() => void refreshList(), 3000);
     return () => clearInterval(handle);
   }, [open, refreshList]);
-
-  useEffect(() => {
-    if (!open) return;
-    void refreshOutput();
-    const handle = setInterval(() => void refreshOutput(), 1000);
-    return () => clearInterval(handle);
-  }, [open, activeId, refreshOutput]);
-
-  useEffect(() => {
-    const node = scrollRef.current;
-    if (node) node.scrollTop = node.scrollHeight;
-  }, [output]);
 
   const createTerminal = async () => {
     setBusy(true);
@@ -100,7 +65,6 @@ export function UserTerminalPanel({
       const created = await transport.userTerminalCreate();
       setActiveId(created.id);
       await refreshList();
-      await refreshOutput();
     } catch (cause) {
       setError(String(cause));
     } finally {
@@ -115,24 +79,11 @@ export function UserTerminalPanel({
     try {
       await transport.userTerminalClose(id);
       setActiveId(null);
-      setOutput("");
       await refreshList();
     } catch (cause) {
       setError(String(cause));
     } finally {
       setBusy(false);
-    }
-  };
-
-  const send = async () => {
-    const id = activeRef.current;
-    if (!id || !input) return;
-    try {
-      await transport.userTerminalInput(id, `${input}\r`);
-      setInput("");
-      window.setTimeout(() => void refreshOutput(), 120);
-    } catch (cause) {
-      setError(String(cause));
     }
   };
 
@@ -183,35 +134,34 @@ export function UserTerminalPanel({
               role="tab"
               aria-selected={term.id === activeId}
               className={`terminal-tab${term.id === activeId ? " active" : ""}`}
+              title={
+                term.owner === "agent"
+                  ? `${term.title} · ${t("terminal.agent")}`
+                  : term.title
+              }
               onClick={() => setActiveId(term.id)}
             >
               <span className={`terminal-dot${term.running ? " on" : ""}`} />
+              {term.owner === "agent" ? (
+                <span className="terminal-owner">{t("terminal.agent")}</span>
+              ) : null}
               {term.title}
             </button>
           ))}
         </div>
       ) : null}
       {error ? <div className="terminal-error">{error}</div> : null}
-      <pre className="terminal-output" ref={scrollRef}>
-        {output || (terminals.length ? "" : t("terminal.empty"))}
-      </pre>
-      <form
-        className="terminal-input"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void send();
-        }}
-      >
-        <input
-          value={input}
-          placeholder={t("terminal.placeholder")}
-          onChange={(event) => setInput(event.target.value)}
-          disabled={!activeId || busy}
-        />
-        <button type="submit" disabled={!activeId || !input || busy}>
-          {t("terminal.send")}
-        </button>
-      </form>
+      <div className="terminal-body">
+        {activeId ? (
+          <XTermView
+            key={activeId}
+            sessionId={activeId}
+            active
+          />
+        ) : (
+          <div className="terminal-empty">{t("terminal.empty")}</div>
+        )}
+      </div>
     </aside>
   );
 }

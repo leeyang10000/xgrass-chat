@@ -26,7 +26,10 @@ use xgrass_harness::plan_todo::{
     apply_todo_write, ComposerMode, ExitPlanModeTool, PlanMode, PlanModeGate, PlanProjection,
     PlanReviewOutcome, PlanReviewer, TodoBackend, TodoItem, TodoStatus, TodoWriteTool,
 };
-use xgrass_harness::pty::{register_terminal_tools, register_user_terminal_tools, PtyManager, UserTerminalPanel};
+use xgrass_harness::pty::{
+    register_terminal_tools, register_user_terminal_tools, PtyManager, PtySession, TerminalEvent,
+    TerminalEventSink, UserTerminalPanel,
+};
 use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig};
 use xgrass_harness::skills::{
     format_skill_invocation, format_skills_for_system_prompt, skill_slash_names, SkillCatalog,
@@ -57,6 +60,16 @@ use crate::web_backend::ConfigWebBackend;
 pub struct AttachmentInput {
     pub name: String,
     pub data: String,
+}
+
+/// One workspace path referenced from the composer with `@`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMention {
+    /// Workspace-relative path, using `/` separators.
+    pub path: String,
+    /// `file` or `dir`.
+    pub kind: String,
 }
 
 type ApprovalRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
@@ -156,7 +169,9 @@ impl ChatService {
         let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plan_reviews: PlanReviewRegistry = Arc::new(Mutex::new(HashMap::new()));
         let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
-        let ui_terminals = Arc::new(UserTerminalPanel::new());
+        let ui_terminals = Arc::new(UserTerminalPanel::with_events(terminal_event_sink(
+            events.clone(),
+        )));
         let external = Arc::new(Mutex::new(Vec::new()));
         let runtime = build_runtime(
             config,
@@ -170,6 +185,7 @@ impl ChatService {
             external.clone(),
             wakeup_tx.clone(),
             session_id.clone(),
+            None,
         )
         .await?;
 
@@ -607,14 +623,19 @@ impl ChatService {
     async fn rebuild_with(&self, settings: Settings) -> Result<(), String> {
         let mut config = self.inner.environment.clone();
         settings.apply_to(&mut config)?;
-        self.inner
-            .runtime
-            .read()
-            .expect("runtime lock")
-            .cancel
-            .lock()
-            .expect("runtime cancel lock")
-            .cancel();
+        // Keep the composer mode across a rebuild: only the first startup reads
+        // it back from the JSONL log, otherwise a stale log entry would undo an
+        // idle Plan/Agent switch.
+        let cancel = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let token = runtime
+                .cancel
+                .lock()
+                .expect("runtime cancel lock")
+                .clone();
+            token
+        };
+        cancel.cancel();
         let deadline = Instant::now() + Duration::from_secs(8);
         while self.inner.busy.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
@@ -622,6 +643,13 @@ impl ChatService {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let plan_active = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .plan
+            .active();
         let runtime = build_runtime(
             config,
             self.inner.db.clone(),
@@ -634,6 +662,7 @@ impl ChatService {
             self.inner.external.clone(),
             self.inner.wakeup_tx.clone(),
             self.inner.session_id.clone(),
+            Some(plan_active),
         )
         .await?;
         Settings::save(&self.inner.db, &settings)?;
@@ -667,16 +696,17 @@ impl ChatService {
     }
 
     pub fn send_user_text(&self, text: impl Into<String>) -> Result<(), String> {
-        self.send_user_message(text, Vec::new())
+        self.send_user_message(text, Vec::new(), Vec::new())
     }
 
     pub async fn send_user_message_now(
         &self,
         text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
+        mentions: Vec<WorkspaceMention>,
     ) -> Result<(), String> {
         let text = text.into();
-        if text.trim().is_empty() && attachments.is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
             return Err("message is empty".into());
         }
         if self.is_busy() {
@@ -689,21 +719,22 @@ impl ChatService {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        self.send_user_message(text, attachments)
+        self.send_user_message(text, attachments, mentions)
     }
 
     pub fn send_user_message(
         &self,
         text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
+        mentions: Vec<WorkspaceMention>,
     ) -> Result<(), String> {
         let text = text.into();
-        if text.trim().is_empty() && attachments.is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
             return Err("message is empty".into());
         }
         let runtime = self.inner.runtime.read().expect("runtime lock");
         ensure_provider_configured(&runtime.config)?;
-        let message = build_user_message(&runtime.config, &text, &attachments)?;
+        let message = build_user_message(&runtime.config, &text, &attachments, &mentions)?;
         // `/name` gestures are expanded only from user-authored text and are
         // appended after the prompt so the model reads them last.
         let mut messages = vec![message];
@@ -722,9 +753,10 @@ impl ChatService {
         &self,
         text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
+        mentions: Vec<WorkspaceMention>,
     ) -> Result<(), String> {
         let text = text.into();
-        if text.trim().is_empty() && attachments.is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
             return Err("message is empty".into());
         }
         if !self.is_busy() {
@@ -732,7 +764,7 @@ impl ChatService {
         }
         let runtime = self.inner.runtime.read().expect("runtime lock");
         ensure_provider_configured(&runtime.config)?;
-        let message = build_user_message(&runtime.config, &text, &attachments)?;
+        let message = build_user_message(&runtime.config, &text, &attachments, &mentions)?;
         drop(runtime);
         self.reset_wake_budget();
         self.inner
@@ -824,10 +856,24 @@ impl ChatService {
 
     pub fn set_mode(&self, active: bool) -> Value {
         let runtime = self.inner.runtime.read().expect("runtime lock");
-        runtime
-            .plan
-            .request(if active { ComposerMode::Plan } else { ComposerMode::Agent });
-        mode_view(runtime.plan.projection())
+        let mode = if active {
+            ComposerMode::Plan
+        } else {
+            ComposerMode::Agent
+        };
+        // An idle switch is immediate: there is no step boundary to wait for,
+        // so the chip and every later tool gate agree right away.
+        if self.is_busy() {
+            runtime.plan.request(mode);
+        } else {
+            runtime.plan.set_active(active);
+        }
+        let projection = runtime.plan.projection();
+        let _ = self.inner.events.send(ChatEvent::Mode {
+            active: projection.active,
+            pending: projection.pending,
+        });
+        mode_view(projection)
     }
 
     pub fn mode(&self) -> Value {
@@ -836,14 +882,22 @@ impl ChatService {
     }
 
     pub fn user_terminal_list(&self) -> Value {
-        json!({
-            "terminals": self.inner.ui_terminals.list().iter().map(|session| json!({
-                "id": session.id(),
-                "title": session.title(),
-                "cwd": session.cwd().to_string_lossy().replace('\\', "/"),
-                "running": session.is_alive(),
-            })).collect::<Vec<_>>()
-        })
+        let mut terminals: Vec<Value> = self
+            .inner
+            .ui_terminals
+            .list()
+            .iter()
+            .map(|session| user_terminal_view(session, "user"))
+            .collect();
+        // Agent-owned `terminal_*` sessions share the panel. They stay
+        // read-only until the user's first keypress takes them over.
+        let runtime = self.inner.runtime.read().expect("runtime lock");
+        for session in runtime.pty.list() {
+            if session.is_alive() {
+                terminals.push(user_terminal_view(&session, "agent"));
+            }
+        }
+        json!({ "terminals": terminals })
     }
 
     pub fn user_terminal_create(&self, name: Option<String>) -> Result<Value, String> {
@@ -854,19 +908,46 @@ impl ChatService {
 
     pub fn user_terminal_input(&self, id: &str, text: &str) -> Result<(), String> {
         let session = self
-            .inner
-            .ui_terminals
-            .get(id)
+            .terminal_session(id)
             .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
+        // The first keypress takes over an agent-owned terminal, exactly as the
+        // panel contract promises: the agent's `terminal_send` then refuses.
         session.take_over();
         session.write_text(text)
     }
 
+    /// Write an emulator-generated reply (DSR, device attributes, focus) to an
+    /// agent-owned terminal without claiming it as the user's.
+    pub fn user_terminal_write(&self, id: &str, text: &str) -> Result<(), String> {
+        let session = self
+            .terminal_session(id)
+            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
+        session.write_text(text)
+    }
+
+    pub fn user_terminal_resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let session = self
+            .terminal_session(id)
+            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
+        session.resize(cols, rows)
+    }
+
+    /// Approximate screen history for a terminal emulator opened late or after
+    /// a tab switch. The line-buffer page stays available to the model tools.
+    pub fn user_terminal_snapshot(&self, id: &str) -> Result<Value, String> {
+        let session = self
+            .terminal_session(id)
+            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
+        let mut snapshot = session.raw_snapshot();
+        if let Some(object) = snapshot.as_object_mut() {
+            object.insert("alive".into(), Value::Bool(session.is_alive()));
+        }
+        Ok(snapshot)
+    }
+
     pub fn user_terminal_read(&self, id: &str, lines: usize) -> Result<Value, String> {
         let session = self
-            .inner
-            .ui_terminals
-            .get(id)
+            .terminal_session(id)
             .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
         let page = session.read(0, lines);
         Ok(json!({
@@ -879,7 +960,44 @@ impl ChatService {
     }
 
     pub fn user_terminal_close(&self, id: &str) {
-        self.inner.ui_terminals.detach(id);
+        if self.inner.ui_terminals.get(id).is_some() {
+            // User-owned sessions detach from the panel; the shell keeps running
+            // so a reopen does not kill its state.
+            self.inner.ui_terminals.detach(id);
+            return;
+        }
+        if let Some(session) = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .pty
+            .get(id)
+        {
+            let _ = session.close();
+        }
+    }
+
+    fn terminal_session(&self, id: &str) -> Option<Arc<PtySession>> {
+        if let Some(session) = self.inner.ui_terminals.get(id) {
+            return Some(session);
+        }
+        self.inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .pty
+            .get(id)
+    }
+
+    /// List workspace files and folders for the composer's `@` menu.
+    pub async fn workspace_entries(&self, query: String, limit: usize) -> Result<Value, String> {
+        let workdir = self.inner.runtime.read().expect("runtime lock").config.workdir.clone();
+        let limit = limit.clamp(1, 100);
+        let entries = tokio::task::spawn_blocking(move || scan_workspace_entries(&workdir, &query, limit))
+            .await
+            .map_err(|error| format!("workspace scan task: {error}"))?;
+        Ok(json!({ "entries": entries }))
     }
 
     fn deliver(&self, message: Message, mode: SendMode) -> Result<(), String> {
@@ -1460,7 +1578,17 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
 // Runtime construction
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+/// Forward raw PTY output into the one wire event stream both shells share.
+fn terminal_event_sink(events: broadcast::Sender<ChatEvent>) -> TerminalEventSink {
+    Arc::new(move |event: TerminalEvent| {
+        let _ = events.send(ChatEvent::Terminal {
+            session_id: event.session_id,
+            event: event.event,
+            data: event.data,
+        });
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_runtime(
     config: Config,
@@ -1474,6 +1602,7 @@ async fn build_runtime(
     _external: Arc<Mutex<Vec<(Message, SendMode)>>>,
     wakeup_tx: mpsc::UnboundedSender<Message>,
     session_id: Arc<Mutex<Option<String>>>,
+    initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
     let workdir = config.workdir.clone();
@@ -1515,8 +1644,10 @@ async fn build_runtime(
         wakeup: wakeup_tx.clone(),
     });
     let jobs = xgrass_harness::jobs::JobRegistry::new(Some(notifier));
-    let pty = Arc::new(PtyManager::new());
-    let plan = Arc::new(PlanMode::new(false));
+    let terminal_events = terminal_event_sink(events.clone());
+    let pty = Arc::new(PtyManager::with_events(terminal_events.clone()));
+    let plan_active = initial_mode.unwrap_or_else(|| restore_plan_active(&config, &session_id));
+    let plan = Arc::new(PlanMode::new(plan_active));
     let todos: Arc<dyn TodoBackend> = Arc::new(UiTodoBackend {
         inner: Arc::new(DbTodoStore { db }),
         events: events.clone(),
@@ -1966,6 +2097,135 @@ fn mode_view(projection: PlanProjection) -> Value {
     json!({ "active": projection.active, "pending": projection.pending })
 }
 
+/// One row in the sidebar terminal list. Agent-owned sessions are marked so
+/// the UI can keep them read-only until the first user keypress.
+fn user_terminal_view(session: &PtySession, owner: &str) -> Value {
+    json!({
+        "id": session.id(),
+        "title": session.title(),
+        "cwd": session.cwd().to_string_lossy().replace('\\', "/"),
+        "running": session.is_alive(),
+        "owner": owner,
+    })
+}
+
+/// Recover the mode from the last `plan/mode` entry so a restart cannot show an
+/// Agent chip while the persisted policy is still Plan.
+fn restore_plan_active(config: &Config, session_id: &Arc<Mutex<Option<String>>>) -> bool {
+    let Some(id) = session_id.lock().expect("session id lock").clone() else {
+        return false;
+    };
+    let store = SessionStoreConfig::new(config.data_dir.join("sessions"));
+    let cwd = config.workdir.to_string_lossy().into_owned();
+    let Ok(session) = Session::open(store, Some(&cwd), &id) else {
+        return false;
+    };
+    session
+        .events()
+        .iter()
+        .rev()
+        .find(|event| event.kind == "plan/mode")
+        .and_then(|event| event.data.get("active").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Search files and folders under `workdir` for the composer's `@` menu.
+/// Unlike the model's `glob`, this respects `.gitignore` and hidden-file rules.
+fn scan_workspace_entries(workdir: &Path, query: &str, limit: usize) -> Vec<Value> {
+    const MAX_SCAN: usize = 20_000;
+    const MAX_MATCHES: usize = 500;
+
+    let needle = query
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_lowercase();
+    // The menu never resolves a path, so `..` is only a literal query. Reject
+    // it anyway to keep the contract obvious.
+    if needle.split('/').any(|part| part == "..") {
+        return Vec::new();
+    }
+
+    let mut matched: Vec<(String, bool, u8)> = Vec::new();
+    let mut scanned = 0usize;
+    let walker = ignore::WalkBuilder::new(workdir)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true)
+        .build();
+    for result in walker {
+        let Ok(entry) = result else {
+            continue;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        scanned += 1;
+        if scanned > MAX_SCAN {
+            break;
+        }
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() && !file_type.is_dir() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(workdir) else {
+            continue;
+        };
+        let path = relative.to_string_lossy().replace('\\', "/");
+        if path.is_empty() {
+            continue;
+        }
+        let haystack = path.to_lowercase();
+        let basename = haystack.rsplit('/').next().unwrap_or(&haystack);
+        let is_dir = file_type.is_dir();
+        let rank = if needle.is_empty() {
+            if is_dir {
+                0
+            } else {
+                1
+            }
+        } else if basename == needle {
+            0
+        } else if basename.starts_with(&needle) {
+            1
+        } else if haystack.starts_with(&needle) {
+            2
+        } else if basename.contains(&needle) {
+            3
+        } else if haystack.contains(&needle) {
+            4
+        } else {
+            continue;
+        };
+        matched.push((path, is_dir, rank));
+        if matched.len() >= MAX_MATCHES {
+            break;
+        }
+    }
+
+    matched.sort_by(|left, right| {
+        left.2
+            .cmp(&right.2)
+            .then_with(|| left.0.len().cmp(&right.0.len()))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    matched
+        .into_iter()
+        .take(limit)
+        .map(|(path, is_dir, _)| {
+            json!({
+                "path": path,
+                "kind": if is_dir { "dir" } else { "file" },
+            })
+        })
+        .collect()
+}
+
+
 fn permission_policy(config: &Config) -> String {
     match config.permission {
         xgrass_sandbox::SandboxMode::ReadOnly => "File policy: read-only. Every write, edit, delete, directory creation and shell command that writes a file is denied. Reads are allowed. Do not try to bypass the sandbox.".into(),
@@ -2136,50 +2396,165 @@ fn build_user_message(
     config: &Config,
     text: &str,
     attachments: &[AttachmentInput],
+    mentions: &[WorkspaceMention],
 ) -> Result<Message, String> {
-    if attachments.is_empty() {
+    if attachments.is_empty() && mentions.is_empty() {
         return Ok(Message::user(text));
     }
-    let uploads = config.uploads_dir();
-    std::fs::create_dir_all(&uploads)
-        .map_err(|e| format!("create uploads dir {}: {e}", uploads.display()))?;
-    let mut listing = String::new();
-    let mut blocks: Vec<ContentBlock> = Vec::new();
-    for attachment in attachments {
-        let name = safe_file_name(&attachment.name);
-        let data = attachment.data.trim();
-        let bytes = BASE64
-            .decode(data)
-            .map_err(|e| format!("decode attachment {name}: {e}"))?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let path = uploads.join(format!("{}-{name}", &id[..8]));
-        std::fs::write(&path, &bytes)
-            .map_err(|e| format!("write attachment {}: {e}", path.display()))?;
-        listing.push_str(&format!("\n- {name} -> {}", path.display()));
-        if let Some(mime) = image_mime(&name) {
-            blocks.push(ContentBlock::Image {
-                attachment: AttachmentRef {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    media_type: Some(mime.to_string()),
-                    bytes: Some(bytes.len() as u64),
-                    path: Some(path.to_string_lossy().into_owned()),
-                    width: None,
-                    height: None,
-                    data: Some(data.to_string()),
-                    extra: BTreeMap::new(),
-                },
-                offloaded: None,
-            });
-        }
+    let mut parts: Vec<String> = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(text.to_string());
     }
-    let combined = if text.trim().is_empty() {
-        format!("[attachments]{listing}")
-    } else {
-        format!("{text}\n[attachments]{listing}")
-    };
+
+    if !mentions.is_empty() {
+        parts.push(build_references_section(config, mentions));
+    }
+
+    let mut blocks: Vec<ContentBlock> = Vec::new();
+    if !attachments.is_empty() {
+        let uploads = config.uploads_dir();
+        std::fs::create_dir_all(&uploads)
+            .map_err(|e| format!("create uploads dir {}: {e}", uploads.display()))?;
+        let mut listing = String::new();
+        for attachment in attachments {
+            let name = safe_file_name(&attachment.name);
+            let data = attachment.data.trim();
+            let bytes = BASE64
+                .decode(data)
+                .map_err(|e| format!("decode attachment {name}: {e}"))?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let path = uploads.join(format!("{}-{name}", &id[..8]));
+            std::fs::write(&path, &bytes)
+                .map_err(|e| format!("write attachment {}: {e}", path.display()))?;
+            listing.push_str(&format!("\n- {name} -> {}", path.display()));
+            if let Some(mime) = image_mime(&name) {
+                blocks.push(ContentBlock::Image {
+                    attachment: AttachmentRef {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        media_type: Some(mime.to_string()),
+                        bytes: Some(bytes.len() as u64),
+                        path: Some(path.to_string_lossy().into_owned()),
+                        width: None,
+                        height: None,
+                        data: Some(data.to_string()),
+                        extra: BTreeMap::new(),
+                    },
+                    offloaded: None,
+                });
+            }
+        }
+        parts.push(format!("[attachments]{listing}"));
+    }
+
+    let combined = parts.join("\n");
     let mut content = vec![ContentBlock::text(combined)];
     content.extend(blocks);
     Ok(Message::injected(MessageSource::user(), content))
+}
+
+/// `[references]` plus inline contents for small UTF-8 files and a short
+/// directory listing. Larger or binary files stay path-only for the model's
+/// own `read` / `glob` tools.
+fn build_references_section(config: &Config, mentions: &[WorkspaceMention]) -> String {
+    const INLINE_MAX_BYTES: u64 = 100 * 1024;
+    const DIR_LISTING_LIMIT: usize = 30;
+
+    let mut out = String::from("[references]");
+    for mention in mentions {
+        let kind = if mention.kind == "dir" { "dir" } else { "file" };
+        out.push_str(&format!("\n- {kind} {}", mention.path.trim()));
+    }
+
+    for mention in mentions {
+        let Ok(path) = resolve_mention_path(&config.workdir, &mention.path) else {
+            continue;
+        };
+        if mention.kind == "dir" {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    Some(if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        format!("{name}/")
+                    } else {
+                        name
+                    })
+                })
+                .collect();
+            names.sort();
+            let total = names.len();
+            names.truncate(DIR_LISTING_LIMIT);
+            out.push_str(&format!(
+                "\n\n<directory path=\"{}\">\n{}",
+                mention.path.trim(),
+                names.join("\n")
+            ));
+            if total > DIR_LISTING_LIMIT {
+                out.push_str(&format!(
+                    "\n… {} more entries; use glob to list the rest.",
+                    total - DIR_LISTING_LIMIT
+                ));
+            } else {
+                out.push_str("\nUse glob to list the rest.");
+            }
+            out.push_str("\n</directory>");
+            continue;
+        }
+
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > INLINE_MAX_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if content.contains('\0') {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n\n<file path=\"{}\">\n{}\n</file>",
+            mention.path.trim(),
+            content.trim_end()
+        ));
+    }
+    out
+}
+
+/// Resolve one `@` reference strictly inside the workspace. Absolute paths and
+/// `..` components are rejected before canonicalisation.
+fn resolve_mention_path(workdir: &Path, raw: &str) -> Result<PathBuf, String> {
+    let relative = raw.trim().replace('\\', "/");
+    let relative = relative.trim_start_matches("./").trim_end_matches('/');
+    if relative.is_empty() {
+        return Err("empty reference".into());
+    }
+    let candidate = Path::new(relative);
+    if candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("reference escapes the workspace".into());
+    }
+    let root = std::fs::canonicalize(workdir)
+        .map_err(|error| format!("workspace is unavailable: {error}"))?;
+    let resolved = std::fs::canonicalize(root.join(candidate))
+        .map_err(|error| format!("reference is unavailable: {error}"))?;
+    if !resolved.starts_with(&root) {
+        return Err("reference escapes the workspace".into());
+    }
+    Ok(resolved)
 }
 
 fn safe_file_name(raw: &str) -> String {
@@ -2259,4 +2634,103 @@ fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xgrass_sandbox::SandboxMode;
+
+    fn test_config(workdir: PathBuf) -> Config {
+        Config {
+            provider: "test".into(),
+            api_key: None,
+            base_url: String::new(),
+            model: "test".into(),
+            thinking: ThinkingLevel::Off,
+            permission: SandboxMode::WorkspaceWrite,
+            workdir,
+            data_dir: std::env::temp_dir(),
+            port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: String::new(),
+            web_search_api_key: None,
+        }
+    }
+
+    fn test_root(prefix: &str) -> PathBuf {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        base.join(format!(
+            "{prefix}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ))
+    }
+
+    #[test]
+    fn mentions_add_references_and_inline_small_files() {
+        let root = test_root("mentions");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("docs/readme.md"), "# docs\n").unwrap();
+        let config = test_config(root.clone());
+
+        let message = build_user_message(
+            &config,
+            "看看 @src/main.rs 和 @docs/",
+            &[],
+            &[
+                WorkspaceMention {
+                    path: "src/main.rs".into(),
+                    kind: "file".into(),
+                },
+                WorkspaceMention {
+                    path: "docs".into(),
+                    kind: "dir".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let text = message.content()[0].as_text().unwrap();
+        assert!(text.contains("[references]"));
+        assert!(text.contains("- file src/main.rs"));
+        assert!(text.contains("- dir docs"));
+        assert!(text.contains("<file path=\"src/main.rs\">"));
+        assert!(text.contains("fn main()"));
+        assert!(text.contains("readme.md"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn references_cannot_escape_the_workspace() {
+        let root = test_root("escape");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ok.txt"), "ok").unwrap();
+        assert!(resolve_mention_path(&root, "ok.txt").is_ok());
+        assert!(resolve_mention_path(&root, "../outside.txt").is_err());
+        assert!(resolve_mention_path(&root, "C:\\Windows\\win.ini").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_entries_respect_gitignore() {
+        let root = test_root("entries");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("src/keep.rs"), "").unwrap();
+        std::fs::write(root.join("ignored.txt"), "").unwrap();
+
+        let entries = scan_workspace_entries(&root, "", 50);
+        let paths: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.get("path").and_then(Value::as_str))
+            .collect();
+        assert!(paths.contains(&"src/keep.rs"));
+        assert!(!paths.contains(&"ignored.txt"));
+        assert!(paths.contains(&"src"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

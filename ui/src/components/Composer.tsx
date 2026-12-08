@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, Maximize2, Mic, Minimize2, Square } from "lucide-react";
+import {
+  ArrowUp,
+  FileText,
+  Folder,
+  Maximize2,
+  Mic,
+  Minimize2,
+  Square,
+  X,
+} from "lucide-react";
 import type {
   ApprovalAsk,
   PlanModeState,
@@ -8,14 +17,30 @@ import type {
   QuestionAnswer,
   QuestionAsk,
   SkillInfo,
+  WorkspaceEntry,
+  WorkspaceMention,
 } from "../types";
-import { filterSkills, slashQuery } from "../skills";
+import {
+  filterBuiltinCommands,
+  filterSkills,
+  slashQuery,
+  type BuiltinSlashCommand,
+} from "../skills";
+import {
+  deleteMentionAt,
+  insertMention,
+  mentionQuery,
+  mentionToken,
+  pruneMentions,
+  stripMention,
+} from "../mentions";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
+import { MentionMenu } from "./composer/MentionMenu";
+import { ModePicker } from "./composer/ModePicker";
 import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
-import { PlanModeChip } from "./composer/PlanModeChip";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { WorkdirChip } from "./composer/WorkdirChip";
@@ -113,6 +138,7 @@ export function Composer({
   running,
   value,
   files,
+  mentions,
   queue,
   workdir,
   providers,
@@ -125,6 +151,7 @@ export function Composer({
   skills,
   onChange,
   onFilesChange,
+  onMentionsChange,
   onQueueEdit,
   onQueueRemove,
   onQueueSend,
@@ -141,7 +168,6 @@ export function Composer({
   onAnswerQuestion,
   onCancelQuestion,
   mode,
-  modeBusy,
   onModeChange,
   planReview,
   onAnswerPlanReview,
@@ -149,6 +175,7 @@ export function Composer({
   running: boolean;
   value: string;
   files: File[];
+  mentions: WorkspaceMention[];
   queue: QueuedMessage[];
   workdir: string;
   providers: ProvidersPayload | null;
@@ -161,6 +188,7 @@ export function Composer({
   skills: SkillInfo[];
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
+  onMentionsChange: (mentions: WorkspaceMention[]) => void;
   onQueueEdit: (id: string, text: string) => void;
   onQueueRemove: (id: string) => void;
   onQueueSend: (id: string) => void;
@@ -177,7 +205,6 @@ export function Composer({
   onAnswerQuestion: (answers: QuestionAnswer[]) => void;
   onCancelQuestion: () => void;
   mode: PlanModeState;
-  modeBusy?: boolean;
   onModeChange: (active: boolean) => void;
   planReview?: PlanReviewAsk | null;
   onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
@@ -202,6 +229,10 @@ export function Composer({
   const [dragDepth, setDragDepth] = useState(0);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashClosed, setSlashClosed] = useState(false);
+  const [caret, setCaret] = useState(0);
+  const [mentionClosed, setMentionClosed] = useState(false);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionItems, setMentionItems] = useState<WorkspaceEntry[]>([]);
 
   useEffect(() => {
     setMicSupported(Boolean(dictationConstructor()));
@@ -342,10 +373,26 @@ export function Composer({
   const dragging = dragDepth > 0;
   blockedRef.current = blocked;
 
-  const query = slashClosed || blocked ? null : slashQuery(value);
+  const activeMention = blocked
+    ? null
+    : mentionClosed
+      ? null
+      : mentionQuery(value, caret);
+  const mentionOpen = activeMention !== null;
+  const mentionNeedle = activeMention?.query ?? null;
+
+  const query =
+    slashClosed || blocked || mentionOpen ? null : slashQuery(value);
+  const builtinCandidates =
+    query === null ? [] : filterBuiltinCommands(query);
   const slashCandidates = query === null ? [] : filterSkills(skills, query);
   const slashOpen = query !== null;
-  const activeSlash = Math.min(slashIndex, Math.max(0, slashCandidates.length - 1));
+  const slashTotal = builtinCandidates.length + slashCandidates.length;
+  const activeSlash = Math.min(slashIndex, Math.max(0, slashTotal - 1));
+  const activeMentionIndex = Math.min(
+    mentionIndex,
+    Math.max(0, mentionItems.length - 1),
+  );
 
   useEffect(() => {
     setSlashIndex(0);
@@ -353,12 +400,78 @@ export function Composer({
 
   useEffect(() => {
     setSlashClosed(false);
+    setMentionClosed(false);
   }, [value]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionNeedle]);
+
+  useEffect(() => {
+    if (mentionNeedle === null) {
+      setMentionItems([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      transport
+        .workspaceEntries(mentionNeedle, 50)
+        .then((entries) => {
+          if (!cancelled) setMentionItems(entries);
+        })
+        .catch(() => {
+          if (!cancelled) setMentionItems([]);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mentionNeedle]);
 
   const chooseSkill = (skill: SkillInfo) => {
     onChange(`/${skill.name} `);
     setSlashClosed(false);
     setSlashIndex(0);
+    setCaret(skill.name.length + 2);
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
+
+  const chooseBuiltin = (command: BuiltinSlashCommand) => {
+    onChange(`/${command.name} `);
+    setSlashClosed(false);
+    setSlashIndex(0);
+    setCaret(command.name.length + 2);
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
+
+  const chooseMention = (entry: WorkspaceEntry) => {
+    if (!activeMention) return;
+    const inserted = insertMention(value, activeMention, entry);
+    const mention: WorkspaceMention = { path: entry.path, kind: entry.kind };
+    onChange(inserted.text);
+    onMentionsChange([
+      ...mentions.filter(
+        (item) => item.path !== mention.path || item.kind !== mention.kind,
+      ),
+      mention,
+    ]);
+    setMentionItems([]);
+    setMentionIndex(0);
+    setCaret(inserted.caret);
+    requestAnimationFrame(() => {
+      textarea.current?.setSelectionRange(inserted.caret, inserted.caret);
+      textarea.current?.focus({ preventScroll: true });
+    });
+  };
+
+  const removeMention = (mention: WorkspaceMention) => {
+    onChange(stripMention(value, mention));
+    onMentionsChange(
+      mentions.filter(
+        (item) => item.path !== mention.path || item.kind !== mention.kind,
+      ),
+    );
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
@@ -418,6 +531,7 @@ export function Composer({
   const changeValue = (next: string) => {
     if (listening) dictationBase.current = next;
     onChange(next);
+    onMentionsChange(pruneMentions(next, mentions));
   };
 
   const submit = (alternate = false) => {
@@ -548,41 +662,107 @@ export function Composer({
             role="listbox"
             aria-label={t("composer.skillMenu")}
           >
-            <div className="slash-menu-head">{t("composer.skills")}</div>
-            {slashCandidates.length === 0 ? (
+            {slashTotal === 0 ? (
               <div className="slash-empty">
                 {skills.length === 0
                   ? t("composer.skillEmpty")
                   : t("composer.skillNoMatch")}
               </div>
             ) : (
-              slashCandidates.map((skill, index) => (
-                <button
-                  key={skill.name}
-                  type="button"
-                  role="option"
-                  aria-selected={index === activeSlash}
-                  className={`slash-item${index === activeSlash ? " slash-item-active" : ""}`}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => chooseSkill(skill)}
-                >
-                  <span className="slash-name">/{skill.name}</span>
-                  <span className="slash-desc">
-                    {skill.description}
-                    {skill.disableModelInvocation ? (
-                      <span className="slash-badge">
-                        {t("composer.skillUserOnly")}
-                      </span>
-                    ) : null}
-                  </span>
-                </button>
-              ))
+              <>
+                {builtinCandidates.length > 0 ? (
+                  <>
+                    <div className="slash-menu-head">
+                      {t("composer.builtinCommands")}
+                    </div>
+                    {builtinCandidates.map((command, index) => (
+                      <button
+                        key={`builtin:${command.name}`}
+                        type="button"
+                        role="option"
+                        aria-selected={index === activeSlash}
+                        className={`slash-item${index === activeSlash ? " slash-item-active" : ""}`}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => chooseBuiltin(command)}
+                      >
+                        <span className="slash-name">/{command.name}</span>
+                        <span className="slash-desc">{t(command.descriptionKey)}</span>
+                      </button>
+                    ))}
+                  </>
+                ) : null}
+                {slashCandidates.length > 0 ? (
+                  <>
+                    <div className="slash-menu-head">{t("composer.skills")}</div>
+                    {slashCandidates.map((skill, offset) => {
+                      const index = builtinCandidates.length + offset;
+                      return (
+                        <button
+                          key={skill.name}
+                          type="button"
+                          role="option"
+                          aria-selected={index === activeSlash}
+                          className={`slash-item${index === activeSlash ? " slash-item-active" : ""}`}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => chooseSkill(skill)}
+                        >
+                          <span className="slash-name">/{skill.name}</span>
+                          <span className="slash-desc">
+                            {skill.description}
+                            {skill.disableModelInvocation ? (
+                              <span className="slash-badge">
+                                {t("composer.skillUserOnly")}
+                              </span>
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                ) : null}
+              </>
             )}
           </div>
         ) : null}
 
         {files.length > 0 && !blocked ? (
           <Attachments files={files} onRemove={removeFile} />
+        ) : null}
+
+        {mentions.length > 0 && !blocked ? (
+          <div className="reference-list" aria-label={t("composer.references")}>
+            {mentions.map((mention) => (
+              <span
+                key={`${mention.kind}:${mention.path}`}
+                className="reference-chip"
+                title={mention.path}
+              >
+                {mention.kind === "dir" ? (
+                  <Folder size={12} strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <FileText size={12} strokeWidth={1.75} aria-hidden="true" />
+                )}
+                <span className="reference-path">{mention.path}</span>
+                <button
+                  type="button"
+                  className="reference-remove"
+                  aria-label={t("composer.removeReference", { path: mention.path })}
+                  title={t("common.remove")}
+                  onClick={() => removeMention(mention)}
+                >
+                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        {mentionOpen ? (
+          <MentionMenu
+            items={mentionItems}
+            activeIndex={activeMentionIndex}
+            onPick={chooseMention}
+          />
         ) : null}
 
         <div className="composer-row">
@@ -656,7 +836,10 @@ export function Composer({
                 placeholder={t("composer.placeholder")}
                 autoComplete="off"
                 spellCheck={false}
-                onChange={(event) => changeValue(event.target.value)}
+                onChange={(event) => {
+                  changeValue(event.target.value);
+                  setCaret(event.target.selectionStart ?? 0);
+                }}
                 onPaste={(event) => {
                   const pasted = Array.from(event.clipboardData.items)
                     .filter((item) => item.kind === "file")
@@ -673,19 +856,91 @@ export function Composer({
                 onCompositionEnd={() => {
                   composing.current = false;
                 }}
+                onSelect={(event) =>
+                  setCaret(event.currentTarget.selectionStart ?? 0)
+                }
+                onClick={(event) =>
+                  setCaret(event.currentTarget.selectionStart ?? 0)
+                }
                 onKeyDown={(event) => {
-                  if (slashOpen && slashCandidates.length > 0) {
+                  if (
+                    event.key === "Backspace" &&
+                    !composing.current &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.altKey
+                  ) {
+                    const node = event.currentTarget;
+                    if (node.selectionStart === node.selectionEnd) {
+                      const deleted = deleteMentionAt(
+                        value,
+                        node.selectionStart ?? value.length,
+                      );
+                      // Only a token the user picked is deleted whole; an
+                      // in-progress `@query` keeps normal character editing.
+                      if (
+                        deleted &&
+                        mentions.some(
+                          (mention) => mentionToken(mention) === deleted.token,
+                        )
+                      ) {
+                        event.preventDefault();
+                        changeValue(deleted.text);
+                        setCaret(deleted.caret);
+                        requestAnimationFrame(() => {
+                          textarea.current?.setSelectionRange(
+                            deleted.caret,
+                            deleted.caret,
+                          );
+                        });
+                        return;
+                      }
+                    }
+                  }
+                  if (mentionOpen) {
+                    if (event.key === "ArrowDown" && mentionItems.length > 0) {
+                      event.preventDefault();
+                      setMentionIndex(
+                        (index) => (index + 1) % mentionItems.length,
+                      );
+                      return;
+                    }
+                    if (event.key === "ArrowUp" && mentionItems.length > 0) {
+                      event.preventDefault();
+                      setMentionIndex(
+                        (index) =>
+                          (index - 1 + mentionItems.length) %
+                          mentionItems.length,
+                      );
+                      return;
+                    }
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      setMentionClosed(true);
+                      return;
+                    }
+                    if (
+                      (event.key === "Enter" || event.key === "Tab") &&
+                      !event.shiftKey &&
+                      !composing.current &&
+                      mentionItems.length > 0
+                    ) {
+                      event.preventDefault();
+                      chooseMention(mentionItems[activeMentionIndex]);
+                      return;
+                    }
+                  }
+
+                  if (slashOpen && slashTotal > 0) {
                     if (event.key === "ArrowDown") {
                       event.preventDefault();
-                      setSlashIndex((index) => (index + 1) % slashCandidates.length);
+                      setSlashIndex((index) => (index + 1) % slashTotal);
                       return;
                     }
                     if (event.key === "ArrowUp") {
                       event.preventDefault();
                       setSlashIndex(
-                        (index) =>
-                          (index - 1 + slashCandidates.length) %
-                          slashCandidates.length,
+                        (index) => (index - 1 + slashTotal) % slashTotal,
                       );
                       return;
                     }
@@ -702,10 +957,23 @@ export function Composer({
                     !event.metaKey &&
                     !event.ctrlKey &&
                     !composing.current &&
-                    slashCandidates.length > 0
+                    slashTotal > 0
                   ) {
                     event.preventDefault();
-                    chooseSkill(slashCandidates[activeSlash]);
+                    if (activeSlash < builtinCandidates.length) {
+                      const command = builtinCandidates[activeSlash];
+                      // Typing the exact command and pressing Enter runs it
+                      // instead of inserting a trailing space first.
+                      if (value.trim().toLowerCase() === `/${command.name}`) {
+                        submit(false);
+                      } else {
+                        chooseBuiltin(command);
+                      }
+                      return;
+                    }
+                    const skill =
+                      slashCandidates[activeSlash - builtinCandidates.length];
+                    if (skill) chooseSkill(skill);
                     return;
                   }
                   if (event.key === "Enter" && !event.shiftKey && !composing.current) {
@@ -733,7 +1001,6 @@ export function Composer({
                 />
               }
             />
-            <PlanModeChip mode={mode} busy={modeBusy} onChange={onModeChange} />
             <PermissionChip
               value={permission}
               busy={permissionBusy}
@@ -741,6 +1008,7 @@ export function Composer({
             />
           </div>
           <div className="toolbar-right">
+            <ModePicker mode={mode} onChange={onModeChange} />
             {modelPicker}
             {micButton}
             {approval || question ? null : sendButton}
