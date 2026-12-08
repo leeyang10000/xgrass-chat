@@ -1,4 +1,5 @@
 import {
+  Fragment,
   memo,
   useCallback,
   useEffect,
@@ -6,10 +7,11 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { AssistantEntry } from "../types";
+import type { AssistantEntry, ProcessBlock } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
 import { processCounts } from "../process-titles";
+import { assistantSteps, assistantText } from "../turns";
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import {
@@ -112,25 +114,67 @@ export const AssistantView = memo(function AssistantView({
 }) {
   const { t } = useLocale();
   const [processOpen, setProcessOpen] = useState(latest ?? true);
-  const [groupOpen, setGroupOpen] = useState(false);
+  const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
   const live = entry.live && !entry.finalized;
   const aborted = entry.stopReason === "aborted";
+  const text = assistantText(entry);
   const failed =
     !aborted &&
     (entry.stopReason === "error" ||
-      Boolean(entry.error && !entry.text.trim()));
+      Boolean(entry.error && !text.trim()));
   const summary = formatRunSummary(entry.durationMs, entry.stopReason, t);
-  const steps = entry.steps.length;
-  const counts = steps > 0 ? processCounts(entry.steps, t) : "";
+  const steps = assistantSteps(entry);
+  const stepCount = steps.length;
+  const counts = stepCount > 0 ? processCounts(steps, t) : "";
+  // Empty process groups (a thinking row that was dropped) and blank text
+  // blocks should not consume a block position in the interleaved layout.
+  const blocks = entry.blocks.filter((block) =>
+    block.kind === "text" ? block.text.trim() !== "" : block.steps.length > 0,
+  );
+  const lastProcessIndex = blocks.reduce(
+    (last, block, index) => (block.kind === "process" ? index : last),
+    -1,
+  );
+  const cards = entry.cards.map((schedule) => (
+    <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
+  ));
 
   // The latest completed turn stays open; sending the next message folds it.
   useEffect(() => {
     if (!latest && !live) setProcessOpen(false);
   }, [latest, live]);
 
+  const renderProcess = (block: ProcessBlock, index: number) => {
+    // During streaming every group keeps its head: earlier ones read as
+    // settled, the current one stays live. Once folded, the group right under
+    // "已完成" drops its head; groups behind a reply keep it to say what ran.
+    const showHeader = live || index > 0;
+    const open = groupOpen[block.id] ?? (live ? false : true);
+    const toggle = () =>
+      setGroupOpen((current) => ({ ...current, [block.id]: !open }));
+    return (
+      <Fragment key={block.id}>
+        <div className="process-section" hidden={!live && !processOpen}>
+          {showHeader ? (
+            <ProcessGroupHeader
+              steps={block.steps}
+              live={live && index === lastProcessIndex}
+              open={open}
+              onToggle={toggle}
+            />
+          ) : null}
+          <ProcessBody open={open} follow={live && open}>
+            <StepRows steps={block.steps} />
+          </ProcessBody>
+        </div>
+        {index === lastProcessIndex ? cards : null}
+      </Fragment>
+    );
+  };
+
   return (
     <section className={`turn ${live ? "live" : "settled"}`}>
-      {!live && steps > 0 ? (
+      {!live && stepCount > 0 ? (
         <button
           type="button"
           className="turn-process"
@@ -150,34 +194,20 @@ export const AssistantView = memo(function AssistantView({
         </button>
       ) : null}
 
-      {steps > 0 ? (
-        <div className="process-section" hidden={!live && !processOpen}>
-          {live ? (
-            <ProcessGroupHeader
-              steps={entry.steps}
-              live
-              open={groupOpen}
-              onToggle={() => setGroupOpen((value) => !value)}
+      {blocks.map((block, index) =>
+        block.kind === "process" ? (
+          renderProcess(block, index)
+        ) : (
+          <div key={block.id} className="assistant-content">
+            <Markdown
+              text={block.text}
+              streaming={live && index === blocks.length - 1}
             />
-          ) : null}
-          <ProcessBody
-            open={live ? groupOpen : processOpen}
-            follow={live && groupOpen}
-          >
-            <StepRows steps={entry.steps} />
-          </ProcessBody>
-        </div>
-      ) : null}
+          </div>
+        ),
+      )}
 
-      {entry.cards.map((schedule) => (
-        <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
-      ))}
-
-      {entry.text.trim() ? (
-        <div className="assistant-content">
-          <Markdown text={entry.text} streaming={live} />
-        </div>
-      ) : null}
+      {lastProcessIndex === -1 ? cards : null}
 
       {aborted ? (
         <div className="stopped-note">
@@ -186,7 +216,7 @@ export const AssistantView = memo(function AssistantView({
       ) : null}
 
       {live ? (
-        <RunningStatus steps={entry.steps} startedAt={entry.startedAt} now={now} />
+        <RunningStatus steps={steps} startedAt={entry.startedAt} now={now} />
       ) : null}
 
       {!live && failed ? (
@@ -198,13 +228,13 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
-      {!live && !entry.text.trim() && steps === 0 && !entry.error && !aborted ? (
+      {!live && !text.trim() && stepCount === 0 && !entry.error && !aborted ? (
         <div className="turn-error">{t("turn.empty")}</div>
       ) : null}
 
       {!live ? (
         <MessageActions
-          text={entry.text}
+          text={text}
           timestamp={entry.startedAt}
           metrics={entry.metrics}
           latest={latest}

@@ -22,10 +22,20 @@ import { ReminderRow, UserRow } from "./components/UserRow";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Icon } from "./icons";
 import {
+  appendText,
+  appendThinking,
   applyContextUsage,
   applyDoneUsage,
+  assistantSteps,
+  assistantText,
+  finishThinking,
   newAssistant,
+  pushInject,
+  startThinking,
+  startTool,
+  startTurn,
   uid,
+  updateTool,
   withLatestAssistant,
   withLiveAssistant,
 } from "./turns";
@@ -105,8 +115,11 @@ export default function App() {
   const unsubscribeRef = useRef<(() => void) | null>(null);
   // Streaming text/thinking deltas land here and reach React at most once per
   // animation frame. Every non-delta event flushes first so ordering (and the
-  // turn's final text) stays exact.
-  const pendingDeltaRef = useRef({ text: "", thinking: "" });
+  // turn's final text) stays exact. Consecutive deltas of the same kind merge,
+  // but a text/thinking switch keeps its order so process groups interleave.
+  const pendingDeltasRef = useRef<Array<{ kind: "text" | "thinking"; delta: string }>>(
+    [],
+  );
   const frameRef = useRef<number | null>(null);
   const abortedRef = useRef(false);
   const answeredApprovalRef = useRef<string | null>(null);
@@ -174,48 +187,21 @@ export default function App() {
       window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
     }
-    const pending = pendingDeltaRef.current;
-    const text = pending.text;
-    const thinking = pending.thinking;
-    if (!text && !thinking) return;
-    pendingDeltaRef.current = { text: "", thinking: "" };
-    setEntries((previous) => {
-      let next = previous;
-      if (thinking) {
-        next = withLiveAssistant(next, (assistant) => {
-          const steps = [...assistant.steps];
-          let index = -1;
-          for (let i = steps.length - 1; i >= 0; i -= 1) {
-            const step = steps[i];
-            if (step.kind === "thinking" && step.running) {
-              index = i;
-              break;
-            }
-          }
-          if (index === -1) {
-            steps.push({
-              kind: "thinking",
-              id: uid("thinking"),
-              text: thinking,
-              running: true,
-            });
-          } else {
-            const step = steps[index];
-            if (step.kind === "thinking") {
-              steps[index] = { ...step, text: step.text + thinking };
-            }
-          }
-          return { ...assistant, steps };
-        });
-      }
-      if (text) {
-        next = withLiveAssistant(next, (assistant) => ({
-          ...assistant,
-          text: assistant.text + text,
-        }));
-      }
-      return next;
-    });
+    const pending = pendingDeltasRef.current;
+    if (pending.length === 0) return;
+    pendingDeltasRef.current = [];
+    setEntries((previous) =>
+      withLiveAssistant(previous, (assistant) => {
+        let next = assistant;
+        for (const chunk of pending) {
+          next =
+            chunk.kind === "text"
+              ? appendText(next, chunk.delta)
+              : appendThinking(next, chunk.delta);
+        }
+        return next;
+      }),
+    );
     scheduleTranscriptFollow();
   }, [scheduleTranscriptFollow]);
 
@@ -230,12 +216,18 @@ export default function App() {
   const handleEvent = useCallback(
     (event: ChatEvent) => {
       if (event.type === "text-delta") {
-        pendingDeltaRef.current.text += event.delta;
+        const pending = pendingDeltasRef.current;
+        const last = pending[pending.length - 1];
+        if (last?.kind === "text") last.delta += event.delta;
+        else pending.push({ kind: "text", delta: event.delta });
         scheduleFlush();
         return;
       }
       if (event.type === "thinking-delta") {
-        pendingDeltaRef.current.thinking += event.delta;
+        const pending = pendingDeltasRef.current;
+        const last = pending[pending.length - 1];
+        if (last?.kind === "thinking") last.delta += event.delta;
+        else pending.push({ kind: "thinking", delta: event.delta });
         scheduleFlush();
         return;
       }
@@ -251,65 +243,34 @@ export default function App() {
           setQuestionQueue([]);
           abortedRef.current = false;
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => {
-              const turnCount = (assistant.turnCount || 0) + 1;
-              const text =
-                turnCount > 1 && assistant.text.trim()
-                  ? `${assistant.text}\n\n`
-                  : assistant.text;
-              return { ...assistant, turnCount, text };
-            }),
+            withLiveAssistant(previous, (assistant) => startTurn(assistant)),
           );
           break;
 
         case "thinking-start":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => ({
-              ...assistant,
-              steps: [
-                ...assistant.steps,
-                { kind: "thinking", id: uid("thinking"), text: "", running: true },
-              ],
-            })),
+            withLiveAssistant(previous, (assistant) => startThinking(assistant)),
           );
           break;
 
         case "thinking-end":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => {
-              const steps = [...assistant.steps];
-              for (let i = steps.length - 1; i >= 0; i -= 1) {
-                const step = steps[i];
-                if (step.kind === "thinking" && step.running) {
-                  if (!step.text.trim()) {
-                    steps.splice(i, 1);
-                  } else {
-                    steps[i] = { ...step, running: false };
-                  }
-                  break;
-                }
-              }
-              return { ...assistant, steps };
-            }),
+            withLiveAssistant(previous, (assistant) => finishThinking(assistant)),
           );
           break;
 
         case "context-inject":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => ({
-              ...assistant,
-              steps: [
-                {
-                  kind: "inject",
-                  id: uid("inject"),
-                  producer: event.producer,
-                  label: event.label,
-                  form: event.form,
-                  text: event.text,
-                },
-                ...assistant.steps,
-              ],
-            })),
+            withLiveAssistant(previous, (assistant) =>
+              pushInject(assistant, {
+                kind: "inject",
+                id: uid("inject"),
+                producer: event.producer,
+                label: event.label,
+                form: event.form,
+                text: event.text,
+              }),
+            ),
           );
           break;
 
@@ -346,40 +307,30 @@ export default function App() {
 
         case "tool-start":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => {
-              if (assistant.steps.some((step) => step.kind === "tool" && step.id === event.tool_call_id)) {
-                return assistant;
-              }
-              return {
-                ...assistant,
-                steps: [
-                  ...assistant.steps,
-                  {
-                    kind: "tool",
-                    id: event.tool_call_id,
-                    name: event.tool_name,
-                    args: event.args || {},
-                    content: "",
-                    isError: false,
-                    running: true,
-                    details: null,
-                  },
-                ],
-              };
-            }),
+            withLiveAssistant(previous, (assistant) =>
+              startTool(assistant, {
+                kind: "tool",
+                id: event.tool_call_id,
+                name: event.tool_name,
+                args: event.args || {},
+                content: "",
+                isError: false,
+                running: true,
+                details: null,
+              }),
+            ),
           );
           break;
 
         case "tool-update":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => ({
-              ...assistant,
-              steps: assistant.steps.map((step) =>
-                step.kind === "tool" && step.id === event.tool_call_id
-                  ? { ...step, content: event.text || step.content, args: event.args || step.args }
-                  : step,
-              ),
-            })),
+            withLiveAssistant(previous, (assistant) =>
+              updateTool(assistant, event.tool_call_id, (step) => ({
+                ...step,
+                content: event.text || step.content,
+                args: event.args || step.args,
+              })),
+            ),
           );
           break;
 
@@ -387,18 +338,13 @@ export default function App() {
           const schedule = scheduleFromDetails(event.details, event.tool_name);
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
-              const steps = assistant.steps.map((step) =>
-                step.kind === "tool" && step.id === event.tool_call_id
-                  ? {
-                      ...step,
-                      content: event.content || step.content,
-                      isError: Boolean(event.is_error),
-                      running: false,
-                      details: event.details || step.details,
-                    }
-                  : step,
-              );
-              const next = { ...assistant, steps };
+              const next = updateTool(assistant, event.tool_call_id, (step) => ({
+                ...step,
+                content: event.content || step.content,
+                isError: Boolean(event.is_error),
+                running: false,
+                details: event.details || step.details,
+              }));
               return schedule ? addCard(next, schedule) : next;
             }),
           );
@@ -418,7 +364,7 @@ export default function App() {
             const closed = withLiveAssistant(
               previous,
               (assistant) => {
-                if (!assistant.text.trim() && assistant.steps.length === 0) {
+                if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
                   return assistant;
                 }
                 return {
@@ -462,8 +408,8 @@ export default function App() {
               previous,
               (assistant) => {
                 const produced =
-                  assistant.text.trim().length > 0 ||
-                  assistant.steps.some((step) => step.kind === "tool");
+                  assistantText(assistant).trim().length > 0 ||
+                  assistantSteps(assistant).some((step) => step.kind === "tool");
                 const aborted =
                   abortedRef.current ||
                   Boolean(assistant.error && /abort/i.test(assistant.error));
@@ -598,7 +544,7 @@ export default function App() {
       const closed = withLiveAssistant(
         previous,
         (assistant) => {
-          if (!assistant.text.trim() && assistant.steps.length === 0) {
+          if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
             return assistant;
           }
           return {

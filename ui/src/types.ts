@@ -325,12 +325,28 @@ export interface ReminderEntry {
   prompt?: string;
 }
 
+/** A run of process rows: it ends as soon as the assistant starts replying. */
+export interface ProcessBlock {
+  kind: "process";
+  id: string;
+  steps: Step[];
+}
+
+/** One assistant reply paragraph that stands between process groups. */
+export interface TextBlock {
+  kind: "text";
+  id: string;
+  text: string;
+}
+
+/** Interleaved process and reply blocks of one assistant turn. */
+export type TurnBlock = ProcessBlock | TextBlock;
+
 export interface AssistantEntry {
   kind: "assistant";
   id: string;
-  steps: Step[];
+  blocks: TurnBlock[];
   cards: ScheduleRecord[];
-  text: string;
   live: boolean;
   startedAt: number;
   durationMs?: number;

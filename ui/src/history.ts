@@ -1,53 +1,30 @@
 import type {
   AssistantEntry,
+  AssistantMetrics,
   Entry,
   HistoryItem,
   HistoryPayload,
+  HistoryTool,
+  ProcessBlock,
   ScheduleRecord,
   Step,
+  TextBlock,
+  TurnBlock,
 } from "./types";
-import { joinText } from "./format";
 
-interface MergedAssistant extends Extract<HistoryItem, { role: "assistant" }> {}
+type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
 
-function mergeUsage(
-  first: MergedAssistant["usage"],
-  second: MergedAssistant["usage"],
-): MergedAssistant["usage"] {
-  if (!first && !second) return undefined;
+function addMetrics(
+  first: AssistantMetrics | undefined,
+  second: AssistantMetrics,
+): AssistantMetrics {
   return {
-    inputTokens: (first?.inputTokens ?? 0) + (second?.inputTokens ?? 0),
-    outputTokens: (first?.outputTokens ?? 0) + (second?.outputTokens ?? 0),
-    cacheReadTokens: (first?.cacheReadTokens ?? 0) + (second?.cacheReadTokens ?? 0),
-    cacheWriteTokens: (first?.cacheWriteTokens ?? 0) + (second?.cacheWriteTokens ?? 0),
-    totalTokens: (first?.totalTokens ?? 0) + (second?.totalTokens ?? 0),
+    inputTokens: (first?.inputTokens ?? 0) + second.inputTokens,
+    outputTokens: (first?.outputTokens ?? 0) + second.outputTokens,
+    cacheReadTokens: (first?.cacheReadTokens ?? 0) + (second.cacheReadTokens ?? 0),
+    cacheWriteTokens: (first?.cacheWriteTokens ?? 0) + (second.cacheWriteTokens ?? 0),
+    totalTokens: (first?.totalTokens ?? 0) + (second.totalTokens ?? 0),
   };
-}
-
-function groupItems(items: HistoryItem[]): HistoryItem[] {
-  const grouped: HistoryItem[] = [];
-  for (const item of items) {
-    if (item.role !== "assistant") {
-      grouped.push(item);
-      continue;
-    }
-    const previous = grouped[grouped.length - 1];
-    if (!previous || previous.role !== "assistant") {
-      grouped.push({ ...item, tools: [...(item.tools || [])] });
-      continue;
-    }
-    const merged: MergedAssistant = {
-      ...previous,
-      text: joinText(previous.text, item.text),
-      thinking: joinText(previous.thinking, item.thinking),
-      tools: [...previous.tools, ...(item.tools || [])],
-      stopReason: item.stopReason || previous.stopReason,
-      error: item.error || previous.error,
-      usage: mergeUsage(previous.usage, item.usage),
-    };
-    grouped[grouped.length - 1] = merged;
-  }
-  return grouped;
 }
 
 function scheduleFromTool(tool: { name: string; details?: unknown }): ScheduleRecord | null {
@@ -62,6 +39,60 @@ function scheduleFromTool(tool: { name: string; details?: unknown }): ScheduleRe
   return null;
 }
 
+/**
+ * One stored assistant message is one thinking/tool run followed by its reply.
+ * Grouping keeps consecutive messages in one turn, but never reorders their
+ * process and text runs.
+ */
+function messageBlocks(
+  item: AssistantItem,
+  entryIndex: number,
+): { blocks: TurnBlock[]; cards: ScheduleRecord[] } {
+  const blocks: TurnBlock[] = [];
+  const cards: ScheduleRecord[] = [];
+  const steps: Step[] = [];
+  const base = `history-${entryIndex}`;
+
+  if (item.thinking?.trim()) {
+    steps.push({
+      kind: "thinking",
+      id: `${base}-thinking`,
+      text: item.thinking,
+      running: false,
+    });
+  }
+
+  for (const tool of item.tools || []) {
+    steps.push(toolStep(tool));
+    const schedule = scheduleFromTool(tool);
+    if (schedule && !cards.some((value) => value.id === schedule.id)) {
+      cards.push(schedule);
+    }
+  }
+
+  if (steps.length > 0) {
+    blocks.push({ kind: "process", id: `${base}-process`, steps } satisfies ProcessBlock);
+  }
+  if (item.text) {
+    blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
+  }
+
+  return { blocks, cards };
+}
+
+function toolStep(tool: HistoryTool): Step {
+  return {
+    kind: "tool",
+    id: tool.id,
+    name: tool.name,
+    args: tool.args || {},
+    content: tool.content || "",
+    isError: Boolean(tool.isError),
+    running: false,
+    details: (tool.details as Record<string, unknown> | null | undefined) || null,
+  };
+}
+
 export function historyToEntries(payload: HistoryPayload): {
   entries: Entry[];
   schedules: ScheduleRecord[];
@@ -70,7 +101,7 @@ export function historyToEntries(payload: HistoryPayload): {
   const entries: Entry[] = [];
   let index = 0;
 
-  for (const item of groupItems(payload?.messages || [])) {
+  for (const item of payload?.messages || []) {
     if (item.role === "user") {
       const reminder = item.reminder;
       if (reminder) {
@@ -108,37 +139,12 @@ export function historyToEntries(payload: HistoryPayload): {
       continue;
     }
 
-    const steps: Step[] = [];
-    if (item.thinking?.trim()) {
-      steps.push({
-        kind: "thinking",
-        id: `history-thinking-${index}`,
-        text: item.thinking,
-        running: false,
-      });
-    }
-    const cards: ScheduleRecord[] = [];
-    for (const tool of item.tools || []) {
-      steps.push({
-        kind: "tool",
-        id: tool.id,
-        name: tool.name,
-        args: tool.args || {},
-        content: tool.content || "",
-        isError: Boolean(tool.isError),
-        running: false,
-        details: (tool.details as Record<string, unknown> | null | undefined) || null,
-      });
-      const schedule = scheduleFromTool(tool);
-      if (schedule && !cards.some((value) => value.id === schedule.id)) {
-        cards.push(schedule);
-      }
-    }
-
+    const entryIndex = index++;
+    const { blocks, cards } = messageBlocks(item, entryIndex);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
     const usage = item.usage;
-    const metrics = {
+    const metrics: AssistantMetrics = {
       inputTokens: usage?.inputTokens ?? 0,
       outputTokens: usage?.outputTokens ?? 0,
       cacheReadTokens: usage?.cacheReadTokens ?? 0,
@@ -146,12 +152,29 @@ export function historyToEntries(payload: HistoryPayload): {
       totalTokens: usage?.totalTokens ?? 0,
     };
 
+    const previous = entries[entries.length - 1];
+    if (previous && previous.kind === "assistant") {
+      entries[entries.length - 1] = {
+        ...previous,
+        blocks: [...previous.blocks, ...blocks],
+        cards: [
+          ...previous.cards,
+          ...cards.filter(
+            (card) => !previous.cards.some((value) => value.id === card.id),
+          ),
+        ],
+        stopReason: item.stopReason || previous.stopReason,
+        error: item.error || previous.error,
+        metrics: addMetrics(previous.metrics, metrics),
+      };
+      continue;
+    }
+
     const assistant: AssistantEntry = {
       kind: "assistant",
-      id: `history-assistant-${index++}`,
-      steps,
+      id: `history-assistant-${entryIndex}`,
+      blocks,
       cards,
-      text: item.text || "",
       live: false,
       startedAt: item.timestamp,
       durationMs: 0,

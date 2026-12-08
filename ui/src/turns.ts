@@ -5,7 +5,15 @@ import {
   metricsTotalTokens,
 } from "./metrics.ts";
 import type { ContextUsage } from "./metrics.ts";
-import type { AssistantEntry, Entry } from "./types.ts";
+import type {
+  AssistantEntry,
+  Entry,
+  InjectStep,
+  ProcessBlock,
+  Step,
+  ToolStep,
+  TurnBlock,
+} from "./types.ts";
 
 let count = 0;
 
@@ -19,13 +27,171 @@ export function newAssistant(): AssistantEntry {
   return {
     kind: "assistant",
     id: uid("assistant"),
-    steps: [],
+    blocks: [],
     cards: [],
-    text: "",
     live: true,
     startedAt: Date.now(),
     finalized: false,
     turnCount: 0,
+  };
+}
+
+/** The process steps of every group, in transcript order. */
+export function assistantSteps(assistant: AssistantEntry): Step[] {
+  return assistant.blocks.flatMap((block) =>
+    block.kind === "process" ? block.steps : [],
+  );
+}
+
+/** The reply text of every text block, joined the way the copy action expects. */
+export function assistantText(assistant: AssistantEntry): string {
+  let text = "";
+  for (const block of assistant.blocks) {
+    if (block.kind !== "text") continue;
+    const part = block.text.trim();
+    if (!part) continue;
+    text = text ? `${text}\n\n${part}` : part;
+  }
+  return text;
+}
+
+/** A new process group opens after a reply (or at the start of the turn). */
+function ensureProcess(blocks: TurnBlock[]): TurnBlock[] {
+  const last = blocks[blocks.length - 1];
+  if (last?.kind === "process") return blocks;
+  return [...blocks, { kind: "process", id: uid("process"), steps: [] }];
+}
+
+/** Mutate the current (last) process group, opening one when needed. */
+function withProcess(
+  assistant: AssistantEntry,
+  mutate: (steps: Step[]) => Step[],
+): AssistantEntry {
+  const blocks = ensureProcess(assistant.blocks);
+  const index = blocks.length - 1;
+  const block = blocks[index] as ProcessBlock;
+  const steps = mutate(block.steps);
+  if (steps === block.steps) {
+    return blocks === assistant.blocks ? assistant : { ...assistant, blocks };
+  }
+  const next = [...blocks];
+  next[index] = { ...block, steps };
+  return { ...assistant, blocks: next };
+}
+
+/** A new assistant message starts: never append its text to the previous reply. */
+export function startTurn(assistant: AssistantEntry): AssistantEntry {
+  const turnCount = (assistant.turnCount || 0) + 1;
+  const last = assistant.blocks[assistant.blocks.length - 1];
+  const blocks =
+    last?.kind === "text" && last.text.trim()
+      ? [...assistant.blocks, { kind: "text", id: uid("text"), text: "" } satisfies TurnBlock]
+      : assistant.blocks;
+  return { ...assistant, turnCount, blocks };
+}
+
+/** Open a thinking row in the current process group. */
+export function startThinking(assistant: AssistantEntry): AssistantEntry {
+  return withProcess(assistant, (steps) => [
+    ...steps,
+    { kind: "thinking", id: uid("thinking"), text: "", running: true },
+  ]);
+}
+
+/** Append a reasoning delta to the current running thinking row. */
+export function appendThinking(
+  assistant: AssistantEntry,
+  delta: string,
+): AssistantEntry {
+  return withProcess(assistant, (steps) => {
+    for (let index = steps.length - 1; index >= 0; index -= 1) {
+      const step = steps[index];
+      if (step.kind === "thinking" && step.running) {
+        const next = [...steps];
+        next[index] = { ...step, text: step.text + delta };
+        return next;
+      }
+    }
+    return [
+      ...steps,
+      { kind: "thinking", id: uid("thinking"), text: delta, running: true },
+    ];
+  });
+}
+
+/** Close the newest running thinking row; empty ones are dropped. */
+export function finishThinking(assistant: AssistantEntry): AssistantEntry {
+  let found = false;
+  const blocks = [...assistant.blocks];
+  for (let blockIndex = blocks.length - 1; blockIndex >= 0 && !found; blockIndex -= 1) {
+    const block = blocks[blockIndex];
+    if (block.kind !== "process") continue;
+    const steps = [...block.steps];
+    for (let index = steps.length - 1; index >= 0; index -= 1) {
+      const step = steps[index];
+      if (step.kind !== "thinking" || !step.running) continue;
+      if (!step.text.trim()) steps.splice(index, 1);
+      else steps[index] = { ...step, running: false };
+      blocks[blockIndex] = { ...block, steps };
+      found = true;
+      break;
+    }
+  }
+  return found ? { ...assistant, blocks } : assistant;
+}
+
+/** Add a context injection row to the current process group. */
+export function pushInject(assistant: AssistantEntry, step: InjectStep): AssistantEntry {
+  return withProcess(assistant, (steps) => [...steps, step]);
+}
+
+/** Append a tool row to the current process group unless it is already there. */
+export function startTool(assistant: AssistantEntry, tool: ToolStep): AssistantEntry {
+  if (
+    assistantSteps(assistant).some(
+      (step) => step.kind === "tool" && step.id === tool.id,
+    )
+  ) {
+    return assistant;
+  }
+  return withProcess(assistant, (steps) => [...steps, tool]);
+}
+
+/** Update one tool row wherever its process group lives. */
+export function updateTool(
+  assistant: AssistantEntry,
+  id: string,
+  mutate: (tool: ToolStep) => ToolStep,
+): AssistantEntry {
+  let changed = false;
+  const blocks = assistant.blocks.map((block) => {
+    if (block.kind !== "process") return block;
+    let blockChanged = false;
+    const steps = block.steps.map((step) => {
+      if (step.kind !== "tool" || step.id !== id) return step;
+      const next = mutate(step);
+      if (next !== step) blockChanged = true;
+      return next;
+    });
+    if (!blockChanged) return block;
+    changed = true;
+    return { ...block, steps };
+  });
+  return changed ? { ...assistant, blocks } : assistant;
+}
+
+/** Append a text delta to the current reply; a process group closes first. */
+export function appendText(assistant: AssistantEntry, delta: string): AssistantEntry {
+  const blocks = assistant.blocks;
+  const last = blocks[blocks.length - 1];
+  if (last?.kind === "text") {
+    const next = [...blocks];
+    next[next.length - 1] = { ...last, text: last.text + delta };
+    return { ...assistant, blocks: next };
+  }
+  return {
+    ...assistant,
+    blocks: [...blocks, { kind: "text", id: uid("text"), text: delta }],
   };
 }
 
