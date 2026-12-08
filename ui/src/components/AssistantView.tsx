@@ -31,7 +31,7 @@ const EMPTY_EDGES = { up: false, down: false };
  * landing whole. The ledger still holds the full `text` for copy and usage.
  */
 function ReplyMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
-  const shown = useDrainedText(text, streaming);
+  const shown = useDrainedText(text, streaming, { mode: "pace" });
   return <Markdown text={shown} streaming={streaming} />;
 }
 

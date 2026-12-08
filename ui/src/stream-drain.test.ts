@@ -45,3 +45,39 @@ test("a step never splits an emoji surrogate pair", () => {
     3,
   );
 });
+
+test("paced reveals a small buffer one character per frame", () => {
+  assert.equal(nextDrainLength("x".repeat(24), 0, { mode: "pace" }), 1);
+  assert.equal(nextDrainLength("x".repeat(10), 3, { mode: "pace" }), 4);
+});
+
+test("paced speeds up as the backlog grows", () => {
+  assert.equal(nextDrainLength("x".repeat(25), 0, { mode: "pace" }), 2);
+  assert.equal(nextDrainLength("x".repeat(81), 0, { mode: "pace" }), 4);
+  assert.equal(nextDrainLength("x".repeat(241), 0, { mode: "pace" }), 8);
+});
+
+test("paced snaps a large backlog straight to the end", () => {
+  assert.equal(nextDrainLength("x".repeat(1500), 0, { mode: "pace" }), 1500);
+});
+
+test("paced works through a batch over many frames without stalling", () => {
+  const full = "x".repeat(60);
+  let shown = 0;
+  const advances: number[] = [];
+  while (shown < full.length) {
+    const next = nextDrainLength(full, shown, { mode: "pace" });
+    assert.ok(next > shown, "each frame advances");
+    assert.ok(next - shown <= 8, "each frame stays paced");
+    advances.push(next - shown);
+    shown = next;
+  }
+  assert.equal(shown, full.length);
+  // It takes many more frames than the 6-frame catchup.
+  assert.ok(advances.length > 6);
+  assert.equal(advances[0], 2);
+});
+
+test("paced never splits an emoji surrogate pair", () => {
+  assert.equal(nextDrainLength("a😀b", 1, { mode: "pace" }), 3);
+});

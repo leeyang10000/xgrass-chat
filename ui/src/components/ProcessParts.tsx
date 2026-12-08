@@ -126,7 +126,7 @@ const ThinkingRow = memo(
     const { t } = useLocale();
     // Drain the expanded body too: the row's `step.text` stays whole, only the
     // Markdown source grows a frame at a time while the step is running.
-    const body = useDrainedText(step.text, step.running);
+    const body = useDrainedText(step.text, step.running, { mode: "pace" });
     if (!step.text.trim() && !step.running) return null;
     const summary = step.running ? thinkingPreview(step) : "";
     return (

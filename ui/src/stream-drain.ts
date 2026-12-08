@@ -6,15 +6,33 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
+/**
+ * `catchup` drains the backlog in a handful of frames so a collapsed preview
+ * reaches the newest text quickly. `pace` instead reveals the buffer at a
+ * steady rate, so batched deltas keep the body growing continuously instead of
+ * finishing each batch and waiting for the next one.
+ */
+export type DrainMode = "catchup" | "pace";
+
 export type DrainOptions = {
   catchUpFrames?: number;
   maxStepPerFrame?: number;
   snapThreshold?: number;
+  mode?: DrainMode;
 };
 
 const DEFAULT_CATCH_UP_FRAMES = 6;
 const DEFAULT_MAX_STEP_PER_FRAME = 48;
 const DEFAULT_SNAP_THRESHOLD = 1500;
+const DEFAULT_MODE: DrainMode = "catchup";
+
+/** How many characters `pace` reveals per frame for a given backlog. */
+function pacedStep(remaining: number): number {
+  if (remaining > 240) return 8;
+  if (remaining > 80) return 4;
+  if (remaining > 24) return 2;
+  return 1;
+}
 
 /** The prefix length (`[0, full.length]`, never below `shown`) to show next. */
 export function nextDrainLength(
@@ -26,13 +44,17 @@ export function nextDrainLength(
   const catchUpFrames = Math.max(1, options.catchUpFrames ?? DEFAULT_CATCH_UP_FRAMES);
   const maxStep = Math.max(1, options.maxStepPerFrame ?? DEFAULT_MAX_STEP_PER_FRAME);
   const snapThreshold = Math.max(1, options.snapThreshold ?? DEFAULT_SNAP_THRESHOLD);
+  const mode = options.mode ?? DEFAULT_MODE;
 
   const current = Math.min(Math.max(shown, 0), total);
   const remaining = total - current;
   if (remaining <= 0) return total;
   if (remaining >= snapThreshold) return total;
 
-  const step = Math.min(maxStep, Math.max(1, Math.ceil(remaining / catchUpFrames)));
+  const step =
+    mode === "pace"
+      ? pacedStep(remaining)
+      : Math.min(maxStep, Math.max(1, Math.ceil(remaining / catchUpFrames)));
   return atCodePointBoundary(full, current + step);
 }
 
@@ -53,7 +75,11 @@ type DrainState = { source: string; shown: number };
  * different source (a new line, step or row) restarts from the beginning so a
  * line never appears with a chunk of unrelated text already filled in.
  */
-export function useDrainedText(full: string, streaming: boolean): string {
+export function useDrainedText(
+  full: string,
+  streaming: boolean,
+  options: DrainOptions = {},
+): string {
   // A streaming mount often already holds the first backend batch. Starting
   // at `full.length` would paint that burst in one frame — the jump this
   // hook exists to hide. Settled text still opens at its full length.
@@ -61,6 +87,7 @@ export function useDrainedText(full: string, streaming: boolean): string {
     source: full,
     shown: streaming ? 0 : full.length,
   });
+  const { catchUpFrames, maxStepPerFrame, snapThreshold, mode } = options;
 
   if (state.source !== full) {
     // Adjusting state during render is React's documented pattern for deriving
@@ -78,12 +105,20 @@ export function useDrainedText(full: string, streaming: boolean): string {
     const frame = requestAnimationFrame(() => {
       setState((current) =>
         current.source === full
-          ? { source: full, shown: nextDrainLength(full, current.shown) }
+          ? {
+              source: full,
+              shown: nextDrainLength(full, current.shown, {
+                catchUpFrames,
+                maxStepPerFrame,
+                snapThreshold,
+                mode,
+              }),
+            }
           : current,
       );
     });
     return () => cancelAnimationFrame(frame);
-  }, [full, streaming, shown]);
+  }, [full, streaming, shown, catchUpFrames, maxStepPerFrame, snapThreshold, mode]);
 
   return streaming ? full.slice(0, shown) : full;
 }
