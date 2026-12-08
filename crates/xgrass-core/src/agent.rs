@@ -39,7 +39,7 @@ use xgrass_sandbox::Sandbox;
 
 use crate::config::Config;
 use crate::db::Db;
-use crate::events::ChatEvent;
+use crate::events::{ChatEvent, QuestionAnswer};
 use crate::history;
 use crate::mcp::McpManager;
 use crate::rrule;
@@ -51,8 +51,8 @@ use crate::settings::{
 };
 use crate::store;
 use crate::tools::{
-    EscalatingTool, EventSender, McpCallTool, McpListTool, McpResourceTool, ScheduleCreateTool,
-    ScheduleEditTool, ScheduleListTool, ScheduleViewTool,
+    AskUserQuestionTool, EscalatingTool, EventSender, McpCallTool, McpListTool, McpResourceTool,
+    QuestionRegistry, ScheduleCreateTool, ScheduleEditTool, ScheduleListTool, ScheduleViewTool,
 };
 
 /// A file the user selected in the composer. Bytes travel as base64 so the
@@ -93,6 +93,7 @@ struct Inner {
     events: broadcast::Sender<ChatEvent>,
     schedules: ScheduleStore,
     approvals: ApprovalRegistry,
+    questions: QuestionRegistry,
     busy: AtomicBool,
     started: AtomicBool,
     pump: Mutex<Option<CancellationToken>>,
@@ -152,11 +153,13 @@ impl ChatService {
         // bridge, not the render.
         let (events, _) = broadcast::channel::<ChatEvent>(4096);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let runtime = build_runtime(
             config,
             &schedules,
             events.clone(),
             approvals.clone(),
+            questions.clone(),
             messages,
         )
         .await?;
@@ -170,6 +173,7 @@ impl ChatService {
                 events,
                 schedules,
                 approvals,
+                questions,
                 busy: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 pump: Mutex::new(None),
@@ -562,6 +566,7 @@ impl ChatService {
             &self.inner.schedules,
             self.inner.events.clone(),
             self.inner.approvals.clone(),
+            self.inner.questions.clone(),
             messages,
         )
         .await?;
@@ -634,6 +639,40 @@ impl ChatService {
         }
     }
 
+    /// Resolve one pending `ask_user_question` call with the composer's
+    /// answers. An empty `selected` list means the user skipped the question.
+    pub fn answer_question(
+        &self,
+        request_id: &str,
+        answers: Vec<QuestionAnswer>,
+    ) -> Result<(), String> {
+        let sender = self
+            .inner
+            .questions
+            .lock()
+            .expect("questions lock")
+            .remove(request_id);
+        match sender {
+            Some(sender) => sender.send(answers).map_err(|_| "提问已失效".to_string()),
+            None => Err("提问不存在或已失效".to_string()),
+        }
+    }
+
+    /// Drop a pending question without answering. The blocked tool call
+    /// resumes as a tool error so the model knows the card was dismissed.
+    pub fn cancel_question(&self, request_id: &str) -> Result<(), String> {
+        let sender = self
+            .inner
+            .questions
+            .lock()
+            .expect("questions lock")
+            .remove(request_id);
+        match sender {
+            Some(_) => Ok(()),
+            None => Err("提问不存在或已失效".to_string()),
+        }
+    }
+
     fn agent(&self) -> Agent {
         self.inner
             .runtime
@@ -671,7 +710,13 @@ impl ChatService {
                 });
                 // A state error can happen before the loop emits AgentEnd.
                 // Always close the UI's run state.
-                service.emit(ChatEvent::Done { duration_ms: None });
+                service.emit(ChatEvent::Done {
+                    duration_ms: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    first_token_ms: None,
+                    decode_ms: None,
+                });
             }
             service.inner.busy.store(false, Ordering::SeqCst);
         });
@@ -976,6 +1021,7 @@ async fn build_runtime(
     schedules: &ScheduleStore,
     events: EventSender,
     approvals: ApprovalRegistry,
+    questions: QuestionRegistry,
     messages: Vec<AgentMessage>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -1019,7 +1065,14 @@ async fn build_runtime(
         Box::pin(async move { provider.stream_simple(model, ctx, &opts).await })
     });
 
-    let tools = build_tools(&config, schedules, events.clone(), env.clone(), mcp.clone());
+    let tools = build_tools(
+        &config,
+        schedules,
+        events.clone(),
+        env.clone(),
+        mcp.clone(),
+        questions,
+    );
     let system_prompt = system_prompt(&config, &skills);
     let convert = time_context_convert(events.clone());
     let before_tool_call = approval_before_tool(approvals, events, env.clone());
@@ -1172,6 +1225,7 @@ fn build_tools(
     events: EventSender,
     env: Arc<SandboxedEnv>,
     mcp: McpManager,
+    questions: QuestionRegistry,
 ) -> Vec<Arc<dyn AgentTool>> {
     let env_dyn: Arc<dyn ExecutionEnv> = env.clone();
     let mut_env: Arc<dyn MutatingEnv> = env;
@@ -1189,7 +1243,8 @@ fn build_tools(
     tools.push(ScheduleCreateTool::new(schedules.clone(), events.clone()));
     tools.push(ScheduleListTool::new(schedules.clone()));
     tools.push(ScheduleViewTool::new(schedules.clone()));
-    tools.push(ScheduleEditTool::new(schedules.clone(), events));
+    tools.push(ScheduleEditTool::new(schedules.clone(), events.clone()));
+    tools.push(AskUserQuestionTool::new(events, questions));
     tools.push(McpListTool::new(mcp.clone()));
     tools.push(McpCallTool::new(mcp.clone()));
     tools.push(McpResourceTool::new(mcp));
@@ -1384,7 +1439,10 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
          - MCP configuration is read from XGRASS_MCP_CONFIG / RPI_MCP_CONFIG, `.rpi/mcp.json` in the workspace, or `~/.rpi/agent/mcp.json`.\n\
          - Use mcp_list to list configured servers or discover a server's tools.\n\
          - Use mcp_call with server/tool/arguments to invoke a discovered MCP tool.\n\
-         - Use mcp_resource to list/read MCP resources.\n",
+         - Use mcp_resource to list/read MCP resources.\n\n\
+         Questions:\n\
+         - Use ask_user_question when a decision or missing detail belongs to the user; it blocks until they answer.\n\
+         - Offer concrete options when possible; do not ask for facts you can find in the workspace.\n",
         workdir = config.workdir.display(),
         policy = permission_policy(config),
         boundaries = "Sandbox boundaries (same as DeepSeek Harness): reads and network are not isolated; \
@@ -1406,10 +1464,16 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
 
 /// Wall-clock marks for one assistant turn. The pump resets it on each
 /// `TurnStart`, records the first non-empty thinking/text delta, and turns the
-/// marks into TTFT/decode when the call's `Done` arrives.
+/// marks into TTFT/decode when the call's `Done` arrives. Token totals span
+/// the whole agent run so `ChatEvent::Done` can still carry usage if a
+/// per-call `Context` note is dropped.
 struct StreamTiming {
     turn_started: Instant,
     first_token: Option<Instant>,
+    input_tokens: u64,
+    output_tokens: u64,
+    first_token_ms: Option<u64>,
+    decode_ms: u64,
 }
 
 impl StreamTiming {
@@ -1417,12 +1481,37 @@ impl StreamTiming {
         Self {
             turn_started: now,
             first_token: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            first_token_ms: None,
+            decode_ms: 0,
         }
+    }
+
+    fn run_reset(&mut self, now: Instant) {
+        *self = Self::new(now);
     }
 
     fn turn_start(&mut self, now: Instant) {
         self.turn_started = now;
         self.first_token = None;
+    }
+
+    fn fold_usage(
+        &mut self,
+        input_tokens: u64,
+        output_tokens: u64,
+        first_token_ms: Option<u64>,
+        decode_ms: Option<u64>,
+    ) {
+        self.input_tokens += input_tokens;
+        self.output_tokens += output_tokens;
+        if self.first_token_ms.is_none() {
+            self.first_token_ms = first_token_ms;
+        }
+        if let Some(ms) = decode_ms {
+            self.decode_ms += ms;
+        }
     }
 
     fn delta(&mut self, now: Instant, delta: &str) {
@@ -1456,6 +1545,7 @@ fn handle_agent_event(
     match event {
         AgentEvent::AgentStart => {
             *run_started = Instant::now();
+            timing.run_reset(*run_started);
         }
         AgentEvent::TurnStart => {
             *turn += 1;
@@ -1482,9 +1572,12 @@ fn handle_agent_event(
             }
             rpi_ai::AssistantMessageEvent::Done { message, .. } => {
                 let (first_token_ms, decode_ms) = timing.done(Instant::now());
+                let input_tokens = message.usage.input.max(0) as u64;
+                let output_tokens = message.usage.output.max(0) as u64;
+                timing.fold_usage(input_tokens, output_tokens, first_token_ms, decode_ms);
                 let _ = events.send(ChatEvent::Context {
-                    input_tokens: Some(message.usage.input.max(0) as u64),
-                    output_tokens: Some(message.usage.output.max(0) as u64),
+                    input_tokens: Some(input_tokens),
+                    output_tokens: Some(output_tokens),
                     first_token_ms,
                     decode_ms,
                 });
@@ -1559,8 +1652,13 @@ fn handle_agent_event(
             });
         }
         AgentEvent::AgentEnd { .. } => {
+            let has_tokens = timing.input_tokens > 0 || timing.output_tokens > 0;
             let _ = events.send(ChatEvent::Done {
                 duration_ms: Some(run_started.elapsed().as_millis() as u64),
+                input_tokens: has_tokens.then_some(timing.input_tokens),
+                output_tokens: has_tokens.then_some(timing.output_tokens),
+                first_token_ms: timing.first_token_ms,
+                decode_ms: (timing.decode_ms > 0).then_some(timing.decode_ms),
             });
         }
         AgentEvent::RetryScheduled {
@@ -1623,7 +1721,17 @@ mod tests {
             sandbox,
         ));
         let (tx, _rx) = broadcast::channel(8);
-        let tools = build_tools(&cfg, &store, tx, env, McpManager::new(cfg.workdir.clone()));
+        let tools = build_tools(
+            &cfg,
+            &store,
+            tx,
+            env,
+            McpManager::new(cfg.workdir.clone()),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        assert!(tools
+            .iter()
+            .any(|tool| tool.schema().name == "ask_user_question"));
         for name in ["bash", "read", "write", "edit"] {
             let tool = tools
                 .iter()
@@ -1690,6 +1798,11 @@ mod tests {
         // 2168 - 198 = 1970ms of decoding.
         let done = start + Duration::from_millis(2168);
         assert_eq!(timing.done(done), (Some(198), Some(1970)));
+        timing.fold_usage(16_274, 302, Some(198), Some(1970));
+        assert_eq!(timing.input_tokens, 16_274);
+        assert_eq!(timing.output_tokens, 302);
+        assert_eq!(timing.first_token_ms, Some(198));
+        assert_eq!(timing.decode_ms, 1970);
     }
 
     #[test]
@@ -1708,6 +1821,7 @@ mod tests {
             (None, None)
         );
 
+        timing.fold_usage(10, 2, Some(200), Some(600));
         // The next LLM call in the same round has its own TurnStart.
         timing.turn_start(start + Duration::from_millis(2000));
         timing.delta(start + Duration::from_millis(2250), "b");
@@ -1715,6 +1829,11 @@ mod tests {
             timing.done(start + Duration::from_millis(2750)),
             (Some(250), Some(500))
         );
+        timing.fold_usage(20, 3, Some(250), Some(500));
+        assert_eq!(timing.input_tokens, 30);
+        assert_eq!(timing.output_tokens, 5);
+        assert_eq!(timing.first_token_ms, Some(200));
+        assert_eq!(timing.decode_ms, 1100);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import {
   addContextUsage,
   formatMetricsDuration,
   formatTokenCount,
+  hasContextUsage,
   hasMetrics,
   metricParts,
 } from "./metrics.ts";
@@ -72,4 +73,10 @@ test("a call without text contributes no timing", () => {
   const metrics = addContextUsage(undefined, { input_tokens: 12, output_tokens: 3 });
   assert.deepEqual(metrics, { inputTokens: 12, outputTokens: 3 });
   assert.ok(!metricParts(metrics).some((part) => part.startsWith("解码耗时")));
+});
+
+test("hasContextUsage is true when any usage field is present", () => {
+  assert.equal(hasContextUsage({}), false);
+  assert.equal(hasContextUsage({ input_tokens: 0 }), true);
+  assert.equal(hasContextUsage({ first_token_ms: 198 }), true);
 });

@@ -4,6 +4,38 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One selectable answer on a [`QuestionSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One question the model asks the user. Mirrors the harness `questions[]`
+/// argument of `ask_user_question`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionSpec {
+    #[serde(default)]
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, alias = "multiSelect")]
+    pub multi_select: bool,
+}
+
+/// One answered question travelling back from the composer card.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub selected: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ChatEvent {
@@ -69,6 +101,13 @@ pub enum ChatEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
     },
+    /// The `ask_user_question` tool wants the user to pick or type an answer.
+    /// The composer shows a question card and replies with
+    /// [`ChatService::answer_question`](crate::agent::ChatService::answer_question).
+    QuestionAsk {
+        request_id: String,
+        questions: Vec<QuestionSpec>,
+    },
     TurnStart {
         turn: u64,
     },
@@ -86,6 +125,17 @@ pub enum ChatEvent {
     Done {
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        /// Run totals copied from the per-call `Context` notes. The UI uses
+        /// these only when those notes were dropped (for example a lagged
+        /// subscriber), so a settled turn can still show 「查看指标」.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        first_token_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        decode_ms: Option<u64>,
     },
     Error {
         message: String,

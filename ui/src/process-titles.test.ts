@@ -57,6 +57,17 @@ test("live titles follow the running tool, else 正在分析请求", () => {
   assert.equal(liveGroupTitle([inject()]), "正在分析请求");
 });
 
+test("question groups wait for the user", () => {
+  assert.equal(liveGroupTitle([tool("ask_user_question", true)]), "等待你的操作");
+  assert.equal(groupTitle([tool("ask_user_question")]), "向用户提出了问题");
+  assert.equal(processKind(tool("ask_user_question")), "questions");
+  // A pending question wins over a concurrently running peer.
+  assert.equal(
+    liveGroupTitle([tool("ask_user_question", true), tool("bash", true)]),
+    "等待你的操作",
+  );
+});
+
 test("processKind maps inject and shell tools", () => {
   assert.equal(processKind(inject()), "context");
   assert.equal(processKind(tool("pwsh")), "commands");

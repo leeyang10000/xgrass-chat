@@ -113,6 +113,19 @@ export function toolPresentation(
       return { title: running ? "正在写入文件" : "写入文件", summary: shortText(path) };
     case "edit":
       return { title: running ? "正在修改文件" : "修改文件", summary: shortText(path) };
+    case "ask_user_question": {
+      const questions = Array.isArray(value.questions) ? value.questions : [];
+      const first = questions[0] as
+        | { question?: unknown; header?: unknown }
+        | undefined;
+      const summary =
+        typeof first?.question === "string"
+          ? first.question
+          : typeof first?.header === "string"
+            ? first.header
+            : firstLine(resultText);
+      return { title: "提问", summary: shortText(summary) };
+    }
     case "schedule_create":
       return {
         title: running ? "正在创建自动化任务" : "创建自动化任务",
@@ -172,6 +185,8 @@ export function iconForTool(name: string): IconName {
     case "write":
     case "edit":
       return "edit";
+    case "ask_user_question":
+      return "help";
     case "schedule_create":
     case "schedule_edit":
       return "clock";

@@ -4,13 +4,14 @@ import { Maximize2, Minimize2, Minus, Settings, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import { historyToEntries } from "./history";
-import { addContextUsage } from "./metrics";
 import type {
   ApprovalAsk,
   AssistantEntry,
   ChatEvent,
   Entry,
   ProvidersPayload,
+  QuestionAnswer,
+  QuestionAsk,
   ScheduleRecord,
   UserEntry,
 } from "./types";
@@ -20,49 +21,14 @@ import type { Permission } from "./components/composer/PermissionChip";
 import { ReminderRow, UserRow } from "./components/UserRow";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Icon } from "./icons";
-
-let count = 0;
-function uid(prefix: string): string {
-  count += 1;
-  return `${prefix}-${Date.now().toString(36)}-${count}`;
-}
-
-function liveAssistantIndex(entries: Entry[]): number {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (entry.kind === "assistant" && entry.live && !entry.finalized) return index;
-  }
-  return -1;
-}
-
-function newAssistant(): AssistantEntry {
-  return {
-    kind: "assistant",
-    id: uid("assistant"),
-    steps: [],
-    cards: [],
-    text: "",
-    live: true,
-    startedAt: Date.now(),
-    finalized: false,
-    turnCount: 0,
-  };
-}
-
-function withLiveAssistant(
-  entries: Entry[],
-  mutate: (assistant: AssistantEntry) => AssistantEntry,
-  create = true,
-): Entry[] {
-  const index = liveAssistantIndex(entries);
-  if (index === -1) {
-    if (!create) return entries;
-    return [...entries, mutate(newAssistant())];
-  }
-  const next = [...entries];
-  next[index] = mutate(next[index] as AssistantEntry);
-  return next;
-}
+import {
+  applyContextUsage,
+  applyDoneUsage,
+  newAssistant,
+  uid,
+  withLatestAssistant,
+  withLiveAssistant,
+} from "./turns";
 
 function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
   const index = assistant.cards.findIndex((value) => value.id === schedule.id);
@@ -129,9 +95,13 @@ export default function App() {
   const [thinkingBusy, setThinkingBusy] = useState(false);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
   const approval = approvalQueue[0] ?? null;
+  const [questionQueue, setQuestionQueue] = useState<QuestionAsk[]>([]);
+  const question = questionQueue[0] ?? null;
 
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const followFrameRef = useRef<number | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   // Streaming text/thinking deltas land here and reach React at most once per
   // animation frame. Every non-delta event flushes first so ordering (and the
@@ -140,6 +110,7 @@ export default function App() {
   const frameRef = useRef<number | null>(null);
   const abortedRef = useRef(false);
   const answeredApprovalRef = useRef<string | null>(null);
+  const answeredQuestionRef = useRef<string | null>(null);
 
   const loadComposerMeta = useCallback(async () => {
     try {
@@ -185,6 +156,18 @@ export default function App() {
       void loadComposerMeta();
     }
   }, [settingsOpen, loadComposerMeta]);
+
+  // Transcript follow shares the delta frame: content growth only schedules a
+  // scroll write for the next frame, never a layout read per token.
+  const scheduleTranscriptFollow = useCallback(() => {
+    if (followFrameRef.current !== null) return;
+    followFrameRef.current = window.requestAnimationFrame(() => {
+      followFrameRef.current = null;
+      if (!followRef.current) return;
+      const node = transcriptRef.current;
+      if (node) node.scrollTop = node.scrollHeight;
+    });
+  }, []);
 
   const flushDeltas = useCallback(() => {
     if (frameRef.current !== null) {
@@ -233,7 +216,8 @@ export default function App() {
       }
       return next;
     });
-  }, []);
+    scheduleTranscriptFollow();
+  }, [scheduleTranscriptFollow]);
 
   const scheduleFlush = useCallback(() => {
     if (frameRef.current !== null) return;
@@ -264,6 +248,7 @@ export default function App() {
           setRunning(true);
           setNow(Date.now());
           setApprovalQueue([]);
+          setQuestionQueue([]);
           abortedRef.current = false;
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
@@ -338,6 +323,23 @@ export default function App() {
               permissions: event.permissions,
               justification: event.justification,
               command: event.command ?? undefined,
+            },
+          ]);
+          break;
+
+        case "question-ask":
+          answeredQuestionRef.current = null;
+          setQuestionQueue((queue) => [
+            ...queue,
+            {
+              requestId: event.request_id,
+              questions: event.questions.map((item, itemIndex) => ({
+                id: item.id?.trim() || `q${itemIndex + 1}`,
+                question: item.question,
+                header: item.header ?? "",
+                options: item.options ?? [],
+                multi_select: Boolean(item.multi_select),
+              })),
             },
           ]);
           break;
@@ -465,7 +467,7 @@ export default function App() {
                 const aborted =
                   abortedRef.current ||
                   Boolean(assistant.error && /abort/i.test(assistant.error));
-                return {
+                const settled: AssistantEntry = {
                   ...assistant,
                   live: false,
                   finalized: true,
@@ -473,6 +475,9 @@ export default function App() {
                     event.duration_ms ?? Math.max(1, Date.now() - assistant.startedAt),
                   stopReason: aborted ? "aborted" : produced || !assistant.error ? "stop" : "error",
                 };
+                // A backend that puts usage on `done` still gets a metrics row
+                // when the per-call `context` note was skipped.
+                return applyDoneUsage(settled, event);
               },
               false,
             ),
@@ -480,14 +485,17 @@ export default function App() {
           setRunning(false);
           setFocusSignal((value) => value + 1);
           setApprovalQueue([]);
+          setQuestionQueue([]);
           break;
 
         case "context":
+          // Usage can arrive after `done` already settled the row, so target
+          // the newest assistant instead of only the live one. A late note
+          // never opens a new turn. Once the row is settled with metrics
+          // (including a `done` fallback), skip so the same totals are not
+          // counted twice.
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => ({
-              ...assistant,
-              metrics: addContextUsage(assistant.metrics, event),
-            })),
+            withLatestAssistant(previous, (assistant) => applyContextUsage(assistant, event)),
           );
           break;
 
@@ -545,10 +553,18 @@ export default function App() {
   }, [running]);
 
   useEffect(() => {
-    if (!followRef.current) return;
-    const node = transcriptRef.current;
-    if (node) node.scrollTop = node.scrollHeight;
-  }, [entries]);
+    const node = messagesRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(scheduleTranscriptFollow);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      if (followFrameRef.current !== null) {
+        window.cancelAnimationFrame(followFrameRef.current);
+        followFrameRef.current = null;
+      }
+    };
+  }, [scheduleTranscriptFollow]);
 
   const submit = () => {
     const text = draft.trim();
@@ -601,6 +617,7 @@ export default function App() {
     setFiles([]);
     followRef.current = true;
     setShowBack(false);
+    scheduleTranscriptFollow();
     if (!queued) {
       setRunning(true);
       setNow(Date.now());
@@ -632,6 +649,7 @@ export default function App() {
   const stop = () => {
     if (!running) return;
     abortedRef.current = true;
+    setQuestionQueue([]);
     void transport.abort();
   };
 
@@ -648,6 +666,35 @@ export default function App() {
     },
     [approval],
   );
+
+  const answerQuestion = useCallback(
+    (answers: QuestionAnswer[]) => {
+      const request = question;
+      if (!request || answeredQuestionRef.current === request.requestId) return;
+      answeredQuestionRef.current = request.requestId;
+      setQuestionQueue((queue) =>
+        queue.filter((item) => item.requestId !== request.requestId),
+      );
+      setFocusSignal((value) => value + 1);
+      transport.answerQuestion(request.requestId, answers).catch(() => {
+        // The run may have been aborted; nothing else to announce.
+      });
+    },
+    [question],
+  );
+
+  const cancelQuestion = useCallback(() => {
+    const request = question;
+    if (!request || answeredQuestionRef.current === request.requestId) return;
+    answeredQuestionRef.current = request.requestId;
+    setQuestionQueue((queue) =>
+      queue.filter((item) => item.requestId !== request.requestId),
+    );
+    setFocusSignal((value) => value + 1);
+    transport.cancelQuestion(request.requestId).catch(() => {
+      // The run may have been aborted; nothing else to announce.
+    });
+  }, [question]);
 
   const saveWorkdir = useCallback(async (next: string) => {
     const saved = await transport.applySettings({ workdir: next });
@@ -756,7 +803,7 @@ export default function App() {
       </header>
 
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
-        <div id="messages" className="column">
+        <div id="messages" className="column" ref={messagesRef}>
           {!loaded ? <div className="loading">正在载入对话…</div> : null}
           {loaded && entries.length === 0 ? (
             <EmptyState onPick={pickSuggestion} />
@@ -819,6 +866,9 @@ export default function App() {
         focusSignal={focusSignal}
         approval={approval}
         onAnswerApproval={answerApproval}
+        question={question}
+        onAnswerQuestion={answerQuestion}
+        onCancelQuestion={cancelQuestion}
       />
 
       <SettingsDialog

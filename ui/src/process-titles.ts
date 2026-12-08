@@ -12,6 +12,7 @@ export type ProcessKind =
   | "edit"
   | "commands"
   | "context"
+  | "questions"
   | "tools";
 
 /** The completed-work verb for one kind. */
@@ -22,6 +23,7 @@ const DONE: Record<ProcessKind, string> = {
   edit: "修改了文件",
   commands: "执行了命令",
   context: "已注入上下文",
+  questions: "向用户提出了问题",
   tools: "已调用工具",
 };
 
@@ -33,6 +35,7 @@ const LIVE: Record<ProcessKind, string> = {
   edit: "正在修改文件",
   commands: "正在运行命令",
   context: "正在注入上下文",
+  questions: "等待你的操作",
   tools: "正在调用工具",
 };
 
@@ -42,6 +45,7 @@ const ORDER: ProcessKind[] = [
   "edit",
   "write",
   "read",
+  "questions",
   "tools",
   "context",
   "thinking",
@@ -61,6 +65,8 @@ export function processKind(step: Step): ProcessKind {
       return "write";
     case "edit":
       return "edit";
+    case "ask_user_question":
+      return "questions";
     case "schedule_create":
     case "schedule_edit":
     case "schedule_list":
@@ -74,13 +80,18 @@ export function processKind(step: Step): ProcessKind {
   }
 }
 
-/** The kind of the tool that is currently running, if any. */
+/** The kind of the tool that is currently running, if any. A pending question
+ * wins over peers so the group head keeps saying 等待你的操作. */
 export function runningKind(steps: Step[]): ProcessKind | undefined {
+  let last: ProcessKind | undefined;
   for (let index = steps.length - 1; index >= 0; index -= 1) {
     const step = steps[index];
-    if (step.kind === "tool" && step.running) return processKind(step);
+    if (step.kind !== "tool" || !step.running) continue;
+    const kind = processKind(step);
+    if (kind === "questions") return kind;
+    if (last === undefined) last = kind;
   }
-  return undefined;
+  return last;
 }
 
 /** `已读取文件并写入文件`: drop the shared `已` from the second verb. */

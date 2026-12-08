@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
-use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, Settings};
+use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, QuestionAnswer, Settings};
 
 #[derive(Clone)]
 struct AppState {
@@ -59,6 +59,7 @@ async fn main() {
         .route("/api/chat", post(chat))
         .route("/api/abort", post(abort))
         .route("/api/approval", post(answer_approval))
+        .route("/api/question", post(answer_question))
         .route("/api/history", get(history))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
@@ -150,6 +151,36 @@ async fn answer_approval(
         .service
         .answer_approval(&answer.request_id, answer.allowed)
     {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuestionAnswerRequest {
+    request_id: String,
+    #[serde(default)]
+    answers: Vec<QuestionAnswer>,
+    #[serde(default)]
+    cancelled: bool,
+}
+
+async fn answer_question(
+    State(state): State<AppState>,
+    Json(answer): Json<QuestionAnswerRequest>,
+) -> impl IntoResponse {
+    let result = if answer.cancelled {
+        state.service.cancel_question(&answer.request_id)
+    } else {
+        state
+            .service
+            .answer_question(&answer.request_id, answer.answers)
+    };
+    match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (
             StatusCode::BAD_REQUEST,

@@ -2,6 +2,7 @@ import {
   Brain,
   Check,
   ChevronDown,
+  CircleHelp,
   Clock,
   Copy,
   FileText,
@@ -28,7 +29,8 @@ export type IconName =
   | "wrench"
   | "copy"
   | "alert"
-  | "settings";
+  | "settings"
+  | "help";
 
 const ICONS: Record<IconName, LucideIcon> = {
   chevron: ChevronDown,
@@ -44,6 +46,7 @@ const ICONS: Record<IconName, LucideIcon> = {
   copy: Copy,
   alert: TriangleAlert,
   settings: Settings,
+  help: CircleHelp,
 };
 
 export function Icon({

@@ -10,6 +10,7 @@ import type {
   ProviderInput,
   ProviderModel,
   ProvidersPayload,
+  QuestionAnswer,
   ScheduleRecord,
   SettingsInput,
   SettingsView,
@@ -92,6 +93,30 @@ export const transport = {
     await request("/api/approval", {
       method: "POST",
       body: JSON.stringify({ requestId, allowed }),
+    });
+  },
+
+  /** Resolve one pending `ask_user_question` card from the composer. */
+  async answerQuestion(requestId: string, answers: QuestionAnswer[]): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_answer_question", { requestId, answers });
+      return;
+    }
+    await request("/api/question", {
+      method: "POST",
+      body: JSON.stringify({ requestId, answers }),
+    });
+  },
+
+  /** Dismiss the question card; the tool call resumes as a cancellation error. */
+  async cancelQuestion(requestId: string): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_cancel_question", { requestId });
+      return;
+    }
+    await request("/api/question", {
+      method: "POST",
+      body: JSON.stringify({ requestId, cancelled: true }),
     });
   },
 

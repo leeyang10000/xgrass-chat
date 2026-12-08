@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useCallback, useState } from "react";
 import type {
   AssistantMetrics,
   InjectStep,
@@ -13,9 +13,9 @@ import {
   toolPresentation,
 } from "../format";
 import { firstLine, latestCompletedParagraphFirstLine } from "../reasoning";
-import { Chevron, Icon, type IconName } from "../icons";
+import { Icon, type IconName } from "../icons";
 import { copyText } from "../clipboard";
-import { metricParts } from "../metrics";
+import { hasMetrics, metricParts } from "../metrics";
 import {
   groupActivity,
   groupTitle,
@@ -23,7 +23,10 @@ import {
   runningKind,
   type ProcessKind,
 } from "../process-titles";
+import { DisclosureRow } from "./DisclosureRow";
 import { Markdown } from "./Markdown";
+import { TextShimmer } from "./TextShimmer";
+import css from "./ProcessRow.module.css";
 
 const PROCESS_ICON: Record<ProcessKind, IconName> = {
   thinking: "think",
@@ -32,71 +35,64 @@ const PROCESS_ICON: Record<ProcessKind, IconName> = {
   edit: "edit",
   commands: "terminal",
   context: "context",
+  questions: "help",
   tools: "wrench",
 };
 
-/**
- * The 16px leading box shared by process rows: the activity glyph at rest,
- * replaced by a chevron on hover and while expanded.
- */
-function DisclosureLeading({
-  icon,
-  expandable = true,
-}: {
-  icon: IconName;
-  expandable?: boolean;
-}) {
+/** The collapsed thinking preview: completed paragraph first line while running. */
+function thinkingPreview(step: ThinkingStep): string {
   return (
-    <span className="disclosure-leading" aria-hidden="true">
-      <span className="leading-icon">
-        <Icon name={icon} />
-      </span>
-      {expandable ? (
-        <span className="leading-chevron">
-          <Chevron />
-        </span>
-      ) : null}
-    </span>
-  );
-}
-
-function ThinkingRow({ step }: { step: ThinkingStep }) {
-  const [open, setOpen] = useState(false);
-  if (!step.text.trim() && !step.running) return null;
-  const summary = (step.running
-    ? latestCompletedParagraphFirstLine(step.text)
-    : firstLine(step.text)
+    step.running
+      ? latestCompletedParagraphFirstLine(step.text)
+      : firstLine(step.text)
   )
     .replaceAll("**", "")
     .trim();
-  const preview = summary !== "";
+}
+
+/** One collapsed-row detail: separator dot plus a masked single-line summary. */
+function RowSummary({ children, streaming }: { children: string; streaming?: boolean }) {
   return (
     <>
-      <button
-        type="button"
-        className="process-row process-thinking"
-        data-state={step.running ? "running" : "done"}
-        data-preview={preview || undefined}
-        data-open={open || undefined}
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
+      <span className={css.separator} data-shimmer-decoration aria-hidden="true" />
+      <span className={css.summary} data-streaming={streaming || undefined}>
+        <span className={css.summaryText}>
+          <TextShimmer>{children}</TextShimmer>
+        </span>
+      </span>
+    </>
+  );
+}
+
+const ThinkingRow = memo(
+  function ThinkingRow({
+    step,
+    open,
+    onToggle,
+  }: {
+    step: ThinkingStep;
+    open: boolean;
+    onToggle: (id: string) => void;
+  }) {
+    if (!step.text.trim() && !step.running) return null;
+    const summary = thinkingPreview(step);
+    return (
+      <DisclosureRow
+        className={css.root}
+        rowClassName={css.row}
+        leadingClassName={css.leading}
+        titleClassName={css.title}
+        icon={<Icon name="think" />}
+        title="思考"
+        running={step.running}
+        state={step.running ? "running" : "done"}
+        open={open}
+        expandable
+        expandOnRowClick
+        onToggle={() => onToggle(step.id)}
+        collapsedContent={summary !== "" ? <RowSummary streaming={step.running}>{summary}</RowSummary> : undefined}
       >
-        <DisclosureLeading icon="think" />
-        <span className="row-title">思考</span>
-        {preview ? (
-          <>
-            <span className="row-dot" aria-hidden="true" />
-            <span
-              className={`row-summary ${step.running ? "shimmer-text" : ""}`}
-              data-streaming={step.running || undefined}
-            >
-              <span className="row-summary-text">{summary}</span>
-            </span>
-          </>
-        ) : null}
-      </button>
-      {open ? (
-        <div className="row-body think-body">
+        <div className={css.thinkBody} data-text-interaction-source>
           <Markdown text={step.text} variant="compact" streaming={step.running} />
           <button
             type="button"
@@ -107,10 +103,17 @@ function ThinkingRow({ step }: { step: ThinkingStep }) {
             <span>复制</span>
           </button>
         </div>
-      ) : null}
-    </>
-  );
-}
+      </DisclosureRow>
+    );
+  },
+  (prev, next) =>
+    prev.step.id === next.step.id &&
+    prev.open === next.open &&
+    prev.step.running === next.step.running &&
+    (prev.open
+      ? prev.step.text === next.step.text
+      : thinkingPreview(prev.step) === thinkingPreview(next.step)),
+);
 
 function stringArg(args: Record<string, unknown>, ...keys: string[]): string {
   for (const key of keys) {
@@ -124,15 +127,16 @@ function DiffBody({ text }: { text: string }) {
   return (
     <pre className="tool-diff">
       {text.split("\n").map((line, index) => {
-        const kind = line.startsWith("+++") || line.startsWith("---")
-          ? "meta"
-          : line.startsWith("+")
-            ? "add"
-            : line.startsWith("-")
-              ? "del"
-              : line.startsWith("@@")
-                ? "hunk"
-                : "context";
+        const kind =
+          line.startsWith("+++") || line.startsWith("---")
+            ? "meta"
+            : line.startsWith("+")
+              ? "add"
+              : line.startsWith("-")
+                ? "del"
+                : line.startsWith("@@")
+                  ? "hunk"
+                  : "context";
         return (
           <span key={index} className={`diff-line diff-${kind}`}>
             {line || " "}
@@ -236,65 +240,92 @@ function ToolBody({ step }: { step: ToolStep }) {
   );
 }
 
-function ToolRow({ step }: { step: ToolStep }) {
-  const [open, setOpen] = useState(false);
+const ToolRow = memo(function ToolRow({
+  step,
+  open,
+  onToggle,
+}: {
+  step: ToolStep;
+  open: boolean;
+  onToggle: (id: string) => void;
+}) {
   const presentation = toolPresentation(step.name, step.args, step.running, step.content);
   return (
-    <>
-      <button
-        type="button"
-        className="process-row process-tool"
-        data-tool={step.name}
-        data-state={step.isError ? "error" : step.running ? "running" : "done"}
-        data-open={open || undefined}
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <DisclosureLeading icon={iconForTool(step.name)} />
-        <span className="row-title">{presentation.title}</span>
-        <span className="row-dot" aria-hidden="true" />
-        <span className="row-summary">{presentation.summary || step.name}</span>
-      </button>
-      <div className="row-body tool-body" hidden={!open}>
+    <DisclosureRow
+      className={css.root}
+      rowClassName={css.row}
+      leadingClassName={css.leading}
+      titleClassName={css.title}
+      icon={<Icon name={iconForTool(step.name)} />}
+      title={presentation.title}
+      running={step.running}
+      state={step.isError ? "error" : step.running ? "running" : "done"}
+      open={open}
+      expandable
+      expandOnRowClick
+      onToggle={() => onToggle(step.id)}
+      collapsedContent={
+        <RowSummary streaming={step.running}>
+          {presentation.summary || step.name}
+        </RowSummary>
+      }
+    >
+      <div className="row-body tool-body">
         <ToolBody step={step} />
       </div>
-    </>
+    </DisclosureRow>
   );
-}
+});
 
-function InjectRow({ step }: { step: InjectStep }) {
-  const [open, setOpen] = useState(false);
+const InjectRow = memo(function InjectRow({
+  step,
+  open,
+  onToggle,
+}: {
+  step: InjectStep;
+  open: boolean;
+  onToggle: (id: string) => void;
+}) {
   return (
-    <>
-      <button
-        type="button"
-        className="process-row process-inject"
-        data-state="done"
-        data-open={open || undefined}
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <DisclosureLeading icon="context" />
-        <span className="row-title">上下文注入</span>
-        <span className="row-dot" aria-hidden="true" />
-        <span className="row-summary">{step.label || step.producer}</span>
-      </button>
-      {open ? (
-        <div className="row-body inject-body">
-          <pre>{step.text}</pre>
-        </div>
-      ) : null}
-    </>
+    <DisclosureRow
+      className={css.root}
+      rowClassName={css.row}
+      leadingClassName={css.leading}
+      titleClassName={css.title}
+      icon={<Icon name="context" />}
+      title="上下文注入"
+      state="done"
+      open={open}
+      expandable
+      expandOnRowClick
+      onToggle={() => onToggle(step.id)}
+      collapsedContent={<RowSummary>{step.label || step.producer}</RowSummary>}
+    >
+      <div className="row-body inject-body">
+        <pre>{step.text}</pre>
+      </div>
+    </DisclosureRow>
   );
-}
+});
 
 export function StepRows({ steps }: { steps: Step[] }) {
+  const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
+  const toggle = useCallback((id: string) => {
+    setOpenRows((current) => ({ ...current, [id]: !current[id] }));
+  }, []);
   return (
     <>
       {steps.map((step) => {
-        if (step.kind === "thinking") return <ThinkingRow key={step.id} step={step} />;
-        if (step.kind === "inject") return <InjectRow key={step.id} step={step} />;
-        return <ToolRow key={step.id} step={step} />;
+        const open = openRows[step.id] === true;
+        if (step.kind === "thinking") {
+          return (
+            <ThinkingRow key={step.id} step={step} open={open} onToggle={toggle} />
+          );
+        }
+        if (step.kind === "inject") {
+          return <InjectRow key={step.id} step={step} open={open} onToggle={toggle} />;
+        }
+        return <ToolRow key={step.id} step={step} open={open} onToggle={toggle} />;
       })}
     </>
   );
@@ -326,9 +357,40 @@ export function ProcessGroupHeader({
       onClick={onToggle}
     >
       <DisclosureLeading icon={PROCESS_ICON[activity]} expandable={Boolean(onToggle)} />
-      <span className={`group-label ${shimmer ? "shimmer-text" : ""}`}>{label}</span>
+      <span className="group-label">
+        {shimmer ? <TextShimmer active>{label}</TextShimmer> : label}
+      </span>
     </button>
   );
+}
+
+/**
+ * The 16px leading box shared by the group head: the activity glyph at rest,
+ * replaced by a chevron on hover and while expanded.
+ */
+function DisclosureLeading({
+  icon,
+  expandable = true,
+}: {
+  icon: IconName;
+  expandable?: boolean;
+}) {
+  return (
+    <span className="disclosure-leading" aria-hidden="true">
+      <span className="leading-icon">
+        <Icon name={icon} />
+      </span>
+      {expandable ? (
+        <span className="leading-chevron">
+          <ChevronIcon />
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function ChevronIcon() {
+  return <Icon name="chevron" size={12} />;
 }
 
 export function RunningStatus({ startedAt, now }: { startedAt: number; now: number }) {
@@ -337,7 +399,7 @@ export function RunningStatus({ startedAt, now }: { startedAt: number; now: numb
     <div className="running-status">
       <span className="running-divider" aria-hidden="true" />
       <span className="running-glyph" aria-hidden="true" />
-      <span className="shimmer-text">正在处理，用时 {seconds}秒 ···</span>
+      <TextShimmer active>正在处理，用时 {seconds}秒 ···</TextShimmer>
     </div>
   );
 }
@@ -355,7 +417,7 @@ export function MessageActions({
 }) {
   const [metricsOpen, setMetricsOpen] = useState(false);
   const parts = metrics ? metricParts(metrics) : [];
-  const showMetrics = parts.length > 0;
+  const showMetrics = hasMetrics(metrics);
   return (
     <>
       <div
@@ -372,6 +434,7 @@ export function MessageActions({
             <Icon name="copy" size={16} />
           </button>
         ) : null}
+        {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
         {showMetrics ? (
           <button
             type="button"
@@ -382,7 +445,6 @@ export function MessageActions({
             <span>{metricsOpen ? "收起指标" : "查看指标"}</span>
           </button>
         ) : null}
-        {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
       </div>
       {showMetrics && metricsOpen ? (
         <div className="metrics-row">

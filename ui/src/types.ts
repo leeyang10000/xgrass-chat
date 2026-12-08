@@ -200,11 +200,23 @@ export type ChatEvent =
       justification: string;
       command?: string | null;
     }
+  | {
+      type: "question-ask";
+      request_id: string;
+      questions: QuestionSpec[];
+    }
   | { type: "turn-start"; turn: number }
   | { type: "turn-end"; turn: number; duration_ms: number }
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
-  | { type: "done"; duration_ms?: number }
+  | {
+      type: "done";
+      duration_ms?: number;
+      input_tokens?: number;
+      output_tokens?: number;
+      first_token_ms?: number;
+      decode_ms?: number;
+    }
   | { type: "error"; message: string };
 
 export interface ToolStep {
@@ -244,6 +256,32 @@ export interface ApprovalAsk {
   permissions: string;
   justification: string;
   command?: string;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+/** One question the model wants the user to answer in the composer. */
+export interface QuestionSpec {
+  id: string;
+  question: string;
+  header?: string;
+  options?: QuestionOption[];
+  multi_select?: boolean;
+}
+
+/** One answered question sent back to the blocked tool call. */
+export interface QuestionAnswer {
+  id: string;
+  selected: string[];
+}
+
+/** A pending `ask_user_question` card. */
+export interface QuestionAsk {
+  requestId: string;
+  questions: QuestionSpec[];
 }
 
 export interface UserEntry {

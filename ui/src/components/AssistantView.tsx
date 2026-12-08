@@ -1,4 +1,11 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { AssistantEntry } from "../types";
 import { Chevron } from "../icons";
 import { Markdown } from "./Markdown";
@@ -24,9 +31,12 @@ function ProcessBody({
   follow?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
   const [edges, setEdges] = useState(EMPTY_EDGES);
+  const followRef = useRef(follow);
+  const frameRef = useRef<number | null>(null);
 
-  const measure = () => {
+  const measure = useCallback(() => {
     const node = ref.current;
     if (!node) {
       setEdges(EMPTY_EDGES);
@@ -35,14 +45,41 @@ function ProcessBody({
     const up = node.scrollTop > 1;
     const down = node.scrollTop + node.clientHeight < node.scrollHeight - 1;
     setEdges((current) => (current.up === up && current.down === down ? current : { up, down }));
-  };
+  }, []);
+
+  // Follow through one rAF at a time: content growth resizes the inner column
+  // (ResizeObserver) and the callback writes scrollTop only when this body is
+  // still following, so a stream chunk never measures the DOM per token.
+  const schedule = useCallback(() => {
+    if (frameRef.current !== null) return;
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null;
+      const node = ref.current;
+      if (node && followRef.current) node.scrollTop = node.scrollHeight;
+      measure();
+    });
+  }, [measure]);
+
+  useEffect(() => {
+    followRef.current = follow;
+    if (follow && open) schedule();
+  }, [follow, open, schedule]);
 
   useEffect(() => {
     if (!open) return;
-    const node = ref.current;
-    if (node && follow) node.scrollTop = node.scrollHeight;
-    measure();
-  }, [open, follow, children]);
+    schedule();
+    const inner = innerRef.current;
+    if (!inner || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(schedule);
+    observer.observe(inner);
+    return () => {
+      observer.disconnect();
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
+    };
+  }, [open, schedule]);
 
   const classes = [
     "process",
@@ -55,7 +92,9 @@ function ProcessBody({
 
   return (
     <div ref={ref} className={classes} hidden={!open} onScroll={measure}>
-      {children}
+      <div ref={innerRef} className="process-group-body-inner">
+        {children}
+      </div>
     </div>
   );
 }
@@ -70,7 +109,7 @@ export const AssistantView = memo(function AssistantView({
   latest?: boolean;
 }) {
   const [processOpen, setProcessOpen] = useState(latest ?? true);
-  const [groupOpen, setGroupOpen] = useState(true);
+  const [groupOpen, setGroupOpen] = useState(false);
   const live = entry.live && !entry.finalized;
   const aborted = entry.stopReason === "aborted";
   const failed =
@@ -111,10 +150,10 @@ export const AssistantView = memo(function AssistantView({
           <ProcessGroupHeader
             steps={entry.steps}
             live={live}
-            open={live || groupOpen}
-            onToggle={live ? undefined : () => setGroupOpen((value) => !value)}
+            open={groupOpen}
+            onToggle={() => setGroupOpen((value) => !value)}
           />
-          <ProcessBody open={live || groupOpen} follow={live}>
+          <ProcessBody open={groupOpen} follow={live && groupOpen}>
             <StepRows steps={entry.steps} />
           </ProcessBody>
         </div>

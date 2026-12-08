@@ -1,6 +1,7 @@
 //! Extra tools owned by this app. The file/shell tools come from `rpi-tools`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -9,14 +10,18 @@ use rpi_agent::{AgentError, AgentTool};
 use rpi_ai::types::{Schema, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::events::ChatEvent;
+use crate::events::{ChatEvent, QuestionAnswer, QuestionSpec};
 use crate::mcp::McpManager;
 use crate::schedule::{ScheduleRecord, ScheduleStore, ONLY_TARGET};
 
 pub type EventSender = broadcast::Sender<ChatEvent>;
+
+/// Pending `ask_user_question` calls, keyed by request id. The tool waits on
+/// the receiver; `answer_question` removes and wakes it.
+pub type QuestionRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<QuestionAnswer>>>>>;
 
 fn schedule_schema(name: &str, description: &str, parameters: Value) -> Tool {
     Tool {
@@ -51,6 +56,164 @@ fn require_string(value: Option<&str>, name: &str) -> Result<String, AgentError>
 
 fn mcp_text(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// ask_user_question
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct AskInput {
+    #[serde(default)]
+    questions: Vec<QuestionSpec>,
+}
+
+/// Blocks the current tool call until the composer answers one or more
+/// questions. A skipped question comes back as an empty `selected` list.
+pub struct AskUserQuestionTool {
+    schema: Tool,
+    events: EventSender,
+    questions: QuestionRegistry,
+}
+
+impl AskUserQuestionTool {
+    pub fn new(events: EventSender, questions: QuestionRegistry) -> Arc<dyn AgentTool> {
+        Arc::new(Self {
+            schema: schedule_schema(
+                "ask_user_question",
+                "Ask the user to choose between options or type a short answer. \
+                 This blocks the run until the composer submits the answers. \
+                 Use it when a decision or missing detail is genuinely the user's to make; \
+                 do not use it for facts you can look up. A skipped question returns an empty `selected` list.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "One or more questions shown together in the composer",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "description": "Stable id used in the answer payload" },
+                                    "question": { "type": "string", "description": "The full question text" },
+                                    "header": { "type": "string", "description": "Short eyebrow, e.g. 确认城市" },
+                                    "options": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "label": { "type": "string" },
+                                                "description": { "type": "string" }
+                                            },
+                                            "required": ["label"]
+                                        }
+                                    },
+                                    "multi_select": { "type": "boolean", "description": "Allow more than one option" }
+                                },
+                                "required": ["id", "question"]
+                            }
+                        }
+                    },
+                    "required": ["questions"]
+                }),
+            ),
+            events,
+            questions,
+        })
+    }
+}
+
+#[async_trait]
+impl AgentTool for AskUserQuestionTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "ask_user_question"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let input: AskInput = serde_json::from_value(params)
+            .map_err(|e| AgentError::Validation(format!("ask_user_question input invalid: {e}")))?;
+        if input.questions.is_empty() {
+            return Err(AgentError::Validation(
+                "ask_user_question needs at least one question".into(),
+            ));
+        }
+
+        let mut questions = input.questions;
+        for (index, question) in questions.iter_mut().enumerate() {
+            question.question = question.question.trim().to_string();
+            if question.question.is_empty() {
+                return Err(AgentError::Validation(format!(
+                    "question {} is empty",
+                    index + 1
+                )));
+            }
+            if question.id.trim().is_empty() {
+                question.id = format!("q{}", index + 1);
+            }
+        }
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (sender, receiver) = oneshot::channel();
+        self.questions
+            .lock()
+            .expect("questions lock")
+            .insert(request_id.clone(), sender);
+        let _ = self.events.send(ChatEvent::QuestionAsk {
+            request_id: request_id.clone(),
+            questions: questions.clone(),
+        });
+
+        let answers = tokio::select! {
+            result = receiver => match result {
+                Ok(answers) => answers,
+                Err(_) => {
+                    self.questions
+                        .lock()
+                        .expect("questions lock")
+                        .remove(&request_id);
+                    return Err(AgentError::Tool("提问已取消".into()));
+                }
+            },
+            _ = signal.cancelled() => {
+                self.questions
+                    .lock()
+                    .expect("questions lock")
+                    .remove(&request_id);
+                return Err(AgentError::Abort);
+            }
+        };
+        self.questions
+            .lock()
+            .expect("questions lock")
+            .remove(&request_id);
+
+        // Keep one answer per question, even when the card skipped some.
+        let normalized = questions
+            .iter()
+            .map(|question| QuestionAnswer {
+                id: question.id.clone(),
+                selected: answers
+                    .iter()
+                    .find(|answer| answer.id == question.id)
+                    .map(|answer| answer.selected.clone())
+                    .unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        let payload = json!({ "answers": normalized });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        Ok(text_result(text, payload))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +821,125 @@ mod tests {
         let event = rx.recv().await.unwrap();
         assert!(matches!(event, ChatEvent::ScheduleCreated { .. }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_user_question_blocks_then_returns_the_selected_answers() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let tool = AskUserQuestionTool::new(tx, registry.clone());
+        let args = json!({
+            "questions": [{
+                "id": "q1",
+                "question": "去哪个城市？",
+                "header": "确认城市",
+                "options": [{ "label": "北京" }, { "label": "上海", "description": "南方" }]
+            }]
+        });
+        let call = tokio::spawn(async move {
+            tool.execute("call-ask", args, CancellationToken::new(), Arc::new(|_| {}))
+                .await
+        });
+
+        let request_id = match rx.recv().await.unwrap() {
+            ChatEvent::QuestionAsk {
+                request_id,
+                questions,
+            } => {
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].header, "确认城市");
+                request_id
+            }
+            other => panic!("expected QuestionAsk, got {other:?}"),
+        };
+        let sender = registry
+            .lock()
+            .expect("questions lock")
+            .remove(&request_id)
+            .unwrap();
+        sender
+            .send(vec![QuestionAnswer {
+                id: "q1".into(),
+                selected: vec!["北京".into()],
+            }])
+            .unwrap();
+
+        let result = call.await.unwrap().unwrap();
+        assert_eq!(result.details["answers"][0]["id"], "q1");
+        assert_eq!(result.details["answers"][0]["selected"][0], "北京");
+    }
+
+    #[tokio::test]
+    async fn ask_user_question_fills_skipped_questions_with_empty_answers() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let tool = AskUserQuestionTool::new(tx, registry.clone());
+        let call = tokio::spawn(async move {
+            tool.execute(
+                "call-skip",
+                json!({
+                    "questions": [{ "id": "q1", "question": "继续吗？", "header": "确认" }]
+                }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+        });
+
+        let request_id = match rx.recv().await.unwrap() {
+            ChatEvent::QuestionAsk { request_id, .. } => request_id,
+            other => panic!("expected QuestionAsk, got {other:?}"),
+        };
+        let sender = registry
+            .lock()
+            .expect("questions lock")
+            .remove(&request_id)
+            .unwrap();
+        sender.send(Vec::new()).unwrap();
+
+        let result = call.await.unwrap().unwrap();
+        assert_eq!(result.details["answers"][0]["id"], "q1");
+        assert_eq!(
+            result.details["answers"][0]["selected"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_user_question_cancel_returns_a_tool_error() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let tool = AskUserQuestionTool::new(tx, registry.clone());
+        let call = tokio::spawn(async move {
+            tool.execute(
+                "call-cancel",
+                json!({ "questions": [{ "id": "q1", "question": "继续吗？" }] }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+        });
+
+        let request_id = match rx.recv().await.unwrap() {
+            ChatEvent::QuestionAsk { request_id, .. } => request_id,
+            other => panic!("expected QuestionAsk, got {other:?}"),
+        };
+        drop(
+            registry
+                .lock()
+                .expect("questions lock")
+                .remove(&request_id)
+                .unwrap(),
+        );
+
+        let result = call.await.unwrap();
+        match result {
+            Err(AgentError::Tool(message)) => assert!(message.contains("取消")),
+            other => panic!("expected a cancelled tool error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

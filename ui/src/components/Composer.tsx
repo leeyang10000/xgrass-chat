@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Maximize2, Mic, Minimize2, Square, X } from "lucide-react";
-import type { ApprovalAsk, ProvidersPayload } from "../types";
+import type {
+  ApprovalAsk,
+  ProvidersPayload,
+  QuestionAnswer,
+  QuestionAsk,
+} from "../types";
 import { AddMenu } from "./composer/AddMenu";
 import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
+import { QuestionCard } from "./composer/QuestionCard";
 import { WorkdirChip } from "./composer/WorkdirChip";
 
 type DictationResult = {
@@ -76,6 +82,9 @@ export function Composer({
   focusSignal,
   approval,
   onAnswerApproval,
+  question,
+  onAnswerQuestion,
+  onCancelQuestion,
 }: {
   running: boolean;
   value: string;
@@ -98,6 +107,9 @@ export function Composer({
   focusSignal: number;
   approval?: ApprovalAsk | null;
   onAnswerApproval: (allowed: boolean) => void;
+  question?: QuestionAsk | null;
+  onAnswerQuestion: (answers: QuestionAnswer[]) => void;
+  onCancelQuestion: () => void;
 }) {
   const textarea = useRef<HTMLTextAreaElement>(null);
   const approvalCard = useRef<HTMLDivElement>(null);
@@ -293,7 +305,7 @@ export function Composer({
           )}
         </button>
 
-        {files.length > 0 && !approval ? (
+        {files.length > 0 && !approval && !question ? (
           <div className="attachment-list" aria-label="待发送附件">
             {files.map((file) => (
               <span className="attachment-chip" key={`${file.name}-${file.size}`}>
@@ -365,6 +377,12 @@ export function Composer({
                 </button>
               </div>
             </div>
+          ) : question ? (
+            <QuestionCard
+              ask={question}
+              onAnswer={onAnswerQuestion}
+              onCancel={onCancelQuestion}
+            />
           ) : (
             <label className="input-wrap">
               <span className="sr-only">消息</span>
@@ -428,7 +446,7 @@ export function Composer({
           <div className="toolbar-right">
             {modelPicker}
             {micButton}
-            {approval ? null : sendButton}
+            {approval || question ? null : sendButton}
           </div>
         </div>
       </div>

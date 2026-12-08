@@ -9,7 +9,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::broadcast;
-use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, Settings};
+use xgrass_core::{AttachmentInput, ChatService, Config, ProviderInput, QuestionAnswer, Settings};
 
 struct AppState {
     service: Arc<ChatService>,
@@ -38,6 +38,20 @@ fn chat_answer_approval(
     allowed: bool,
 ) -> Result<(), String> {
     state.service.answer_approval(&request_id, allowed)
+}
+
+#[tauri::command]
+fn chat_answer_question(
+    state: State<'_, AppState>,
+    request_id: String,
+    answers: Vec<QuestionAnswer>,
+) -> Result<(), String> {
+    state.service.answer_question(&request_id, answers)
+}
+
+#[tauri::command]
+fn chat_cancel_question(state: State<'_, AppState>, request_id: String) -> Result<(), String> {
+    state.service.cancel_question(&request_id)
 }
 
 #[tauri::command]
@@ -325,6 +339,8 @@ fn main() {
             chat_send,
             chat_abort,
             chat_answer_approval,
+            chat_answer_question,
+            chat_cancel_question,
             chat_history,
             chat_meta,
             chat_schedules,

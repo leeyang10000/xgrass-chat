@@ -13,6 +13,16 @@ function nonNegative(value: number | undefined): number {
   return Math.max(0, Math.round(value));
 }
 
+/** Whether a usage note carries any number worth folding into metrics. */
+export function hasContextUsage(event: ContextUsage): boolean {
+  return (
+    typeof event.input_tokens === "number" ||
+    typeof event.output_tokens === "number" ||
+    typeof event.first_token_ms === "number" ||
+    typeof event.decode_ms === "number"
+  );
+}
+
 /**
  * Fold one `Done` usage note into the turn's metrics. Tokens and decode time
  * accumulate over every LLM call in the turn; only the first call's TTFT is

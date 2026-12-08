@@ -1,0 +1,85 @@
+/*
+ * Bridge between the ported Harness markdown/process CSS modules and the
+ * Xgrass design tokens. The modules were copied verbatim from the Harness UI
+ * primitives, so they reference `--dsw-*` / `--dsh-*` aliases; this sheet maps
+ * those aliases onto the app's own palette, which follows light/dark and theme
+ * palettes automatically.
+ */
+
+:root {
+  /* Typography */
+  --dsw-font-family: var(--sans);
+  --ds-font-family-code: var(--mono);
+  --dsw-font-markdown-base: 400 14px/1.68 var(--sans);
+  --dsw-font-markdown-base-strong: 650 14px/1.68 var(--sans);
+  --dsw-font-markdown-h1: 640 20px/1.35 var(--sans);
+  --dsw-font-markdown-h2: 640 17px/1.35 var(--sans);
+  --dsw-font-markdown-h3: 640 15.5px/1.35 var(--sans);
+  --dsw-font-markdown-h4: 640 14.5px/1.35 var(--sans);
+  --dsw-font-markdown-code: 400 0.9em/1.5 var(--mono);
+  --dsw-font-markdown-code-block: 400 12.5px/1.58 var(--mono);
+  --dsw-font-markdown-table-head: 600 13px/1.5 var(--sans);
+  --dsw-font-markdown-table: 400 13px/1.5 var(--sans);
+  --dsh-content-font-size-secondary: 13px;
+  --dsh-content-font-delta: 0px;
+  --dsh-content-font-delta-secondary: 0px;
+
+  /* Surfaces and ink */
+  --dsw-alias-bg-base: var(--bg);
+  --dsw-alias-label-primary: var(--text);
+  --dsw-alias-label-secondary: var(--secondary);
+  --dsw-alias-label-tertiary: var(--tertiary);
+  --dsw-alias-label-caption: var(--caption);
+  --dsw-alias-label-shimmer: var(--blue);
+  --dsw-alias-link: var(--blue);
+  --dsw-alias-border-l1: var(--border);
+  --dsw-alias-border-l2: var(--border);
+  --dsw-alias-border-l3: var(--border-strong);
+  --dsw-alias-markdown-inline-code: var(--code-bg);
+  --dsw-alias-markdown-code-block: var(--code-bg);
+  --dsw-alias-markdown-code-block-banner: var(--bg-soft);
+  --dsw-alias-state-business-primary: var(--blue);
+  --dsw-focus-ring-color: var(--blue);
+  --dsw-focus-ring-width: 2px;
+
+  /* Diff rows (ported code-block CSS keeps the rules) */
+  --dsw-alias-file-diff-added-bg: color-mix(in srgb, var(--green) 14%, transparent);
+  --dsw-alias-file-diff-added-marker: var(--green);
+  --dsw-alias-file-diff-deleted-bg: color-mix(in srgb, var(--red) 14%, transparent);
+  --dsw-alias-file-diff-deleted-marker: var(--red);
+
+  /* Shape and motion */
+  --dsw-radius-xs: 4px;
+  --dsw-radius-sm: 5px;
+  --dsw-radius-md: 10px;
+  --dsw-radius-lg: 11px;
+  --ds-transition-duration: 120ms;
+  --ds-ease-in-out: ease;
+  --dsh-scrollbar-width: 5px;
+
+  /* Shiki css-variables theme */
+  --shiki-foreground: var(--text);
+  --shiki-background: var(--code-bg);
+  --shiki-token-constant: #1c7ed6;
+  --shiki-token-string: #2f9e44;
+  --shiki-token-comment: #868e96;
+  --shiki-token-keyword: #d6336c;
+  --shiki-token-parameter: #e8590c;
+  --shiki-token-function: #6741d9;
+  --shiki-token-string-expression: #2b8a3e;
+  --shiki-token-punctuation: #495057;
+  --shiki-token-link: #1971c2;
+}
+
+html.dark {
+  --dsw-alias-label-shimmer: var(--blue-strong);
+  --shiki-token-constant: #4dabf7;
+  --shiki-token-string: #69db7c;
+  --shiki-token-comment: #adb5bd;
+  --shiki-token-keyword: #faa2c1;
+  --shiki-token-parameter: #ffa94d;
+  --shiki-token-function: #b197fc;
+  --shiki-token-string-expression: #8ce99a;
+  --shiki-token-punctuation: #ced4da;
+  --shiki-token-link: #74c0fc;
+}

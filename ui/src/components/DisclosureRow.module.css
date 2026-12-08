@@ -1,0 +1,120 @@
+/* Shared disclosure header: [16px leading] gap 6 [title 13/24] at the default
+   size. Token aliases mirror the Harness primitives through tokens.css. */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.row {
+  flex: 1 1 auto;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  height: calc(24px + var(--dsh-content-font-delta, 0px));
+  min-width: 0;
+  color: var(--dsw-alias-label-tertiary);
+  transition: color 100ms ease;
+}
+
+.row[data-expandable] {
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .row:hover {
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+.leading {
+  position: relative;
+  flex: none;
+  width: calc(16px + var(--dsh-content-font-delta, 0px));
+  height: calc(16px + var(--dsh-content-font-delta, 0px));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+.leading svg {
+  width: calc(14px + var(--dsh-content-font-delta, 0px));
+  height: calc(14px + var(--dsh-content-font-delta, 0px));
+}
+
+button.leading {
+  cursor: pointer;
+}
+
+.iconIdle {
+  display: inline-flex;
+  opacity: 1;
+  transition: opacity 100ms ease;
+}
+
+.chevronHover {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: auto;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.chevronHover svg {
+  transition: transform 120ms ease;
+}
+
+@media (hover: hover) {
+  .row:hover .iconIdle {
+    opacity: 0;
+  }
+
+  .row:hover .chevronHover {
+    opacity: 1;
+  }
+}
+
+.root[data-open] .iconIdle {
+  opacity: 0;
+}
+
+.root[data-open] .chevronHover {
+  opacity: 1;
+}
+
+.root[data-open] .chevronHover svg {
+  transform: rotate(180deg);
+}
+
+.title {
+  flex: none;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row,
+  .iconIdle,
+  .chevronHover,
+  .chevronHover svg {
+    transition: none;
+  }
+}
