@@ -18,6 +18,7 @@ import type {
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
 import type { Permission } from "./components/composer/PermissionChip";
+import { saveChatFontSize } from "./lib/chatFont";
 import { ReminderRow, UserRow } from "./components/UserRow";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Icon } from "./icons";
@@ -85,6 +86,26 @@ function normalizePermission(value: string | undefined): Permission {
     : "workspace-write";
 }
 
+type BusySend = "queue" | "now";
+
+function normalizeBusySend(value: string | undefined | null): BusySend {
+  return value === "now" ? "now" : "queue";
+}
+
+/** Close the live turn so a queued message can appear below its output. */
+function closeLiveTurn(assistant: AssistantEntry): AssistantEntry {
+  if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
+    return assistant;
+  }
+  return {
+    ...assistant,
+    live: false,
+    finalized: true,
+    durationMs: Math.max(1, Date.now() - assistant.startedAt),
+    stopReason: assistant.error ? "error" : "stop",
+  };
+}
+
 export default function App() {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
@@ -100,6 +121,7 @@ export default function App() {
   const [thinking, setThinking] = useState("off");
   const [permission, setPermission] = useState<Permission>("workspace-write");
   const [permissionBusy, setPermissionBusy] = useState(false);
+  const [busySend, setBusySend] = useState<BusySend>("queue");
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
   const [thinkingBusy, setThinkingBusy] = useState(false);
@@ -124,6 +146,13 @@ export default function App() {
   const abortedRef = useRef(false);
   const answeredApprovalRef = useRef<string | null>(null);
   const answeredQuestionRef = useRef<string | null>(null);
+  // A busy "send now" message waits for the aborted run's `done` event so the
+  // backend never treats it as a queued follow-up.
+  const pendingImmediateRef = useRef<{
+    text: string;
+    files: File[];
+    entry: UserEntry;
+  } | null>(null);
 
   const loadComposerMeta = useCallback(async () => {
     try {
@@ -134,6 +163,10 @@ export default function App() {
       setWorkdir(settings.workdir);
       setThinking(settings.thinking);
       setPermission(normalizePermission(settings.permission));
+      setBusySend(normalizeBusySend(settings.busySend));
+      if (settings.fontSize !== undefined && settings.fontSize !== null) {
+        saveChatFontSize(settings.fontSize);
+      }
       // A catalog route may store no models of its own. If nothing is
       // selected yet, pick the first inherited id so the composer can send.
       const active = loaded.providers.find(
@@ -212,6 +245,84 @@ export default function App() {
       flushDeltas();
     });
   }, [flushDeltas]);
+
+  /**
+   * Paint one outgoing user message and hand it to the backend. A queued
+   * follow-up closes the live turn first; an immediate run opens a fresh
+   * assistant row after the user entry.
+   */
+  const launch = useCallback(
+    (
+      text: string,
+      picked: File[],
+      options: { queued: boolean; entry?: UserEntry; now?: boolean },
+    ) => {
+      const queued = options.queued;
+      const entry: UserEntry =
+        options.entry ?? {
+          kind: "user",
+          id: uid("user"),
+          text,
+          timestamp: Date.now(),
+          attachments: picked.length
+            ? picked.map((file) => ({
+                name: file.name,
+                path: "",
+                previewUrl: file.type.startsWith("image/")
+                  ? URL.createObjectURL(file)
+                  : undefined,
+              }))
+            : undefined,
+          queued,
+        };
+      setEntries((previous) => {
+        if (queued) {
+          // A follow-up is admitted after the current turn settles. Close the
+          // in-flight assistant entry so its later output can appear below the
+          // queued message instead of growing above it.
+          const closed = withLiveAssistant(previous, closeLiveTurn, false);
+          return [...closed, entry];
+        }
+        // Paint the turn immediately so a send failure has a row to land on.
+        return [...previous, entry, newAssistant()];
+      });
+      if (!options.entry) {
+        setDraft("");
+        setFiles([]);
+        followRef.current = true;
+        setShowBack(false);
+        scheduleTranscriptFollow();
+      }
+      if (!queued) {
+        abortedRef.current = false;
+        setRunning(true);
+        setNow(Date.now());
+      }
+      transport.send(text, picked, options.now).catch((error) => {
+        setFiles((current) => (current.length ? current : picked));
+        const message = (error as Error).message || String(error);
+        if (!queued) {
+          setRunning(false);
+        }
+        setEntries((previous) => {
+          const failed = (assistant: AssistantEntry): AssistantEntry => ({
+            ...assistant,
+            live: false,
+            finalized: true,
+            error: message,
+            stopReason: "error",
+          });
+          if (queued) {
+            // The failure belongs to the follow-up message, so put its error
+            // below that message instead of hijacking the in-flight turn.
+            return [...previous, failed(newAssistant())];
+          }
+          return withLiveAssistant(previous, failed);
+        });
+      });
+    },
+    [scheduleTranscriptFollow],
+  );
 
   const handleEvent = useCallback(
     (event: ChatEvent) => {
@@ -432,6 +543,17 @@ export default function App() {
           setFocusSignal((value) => value + 1);
           setApprovalQueue([]);
           setQuestionQueue([]);
+          {
+            const pending = pendingImmediateRef.current;
+            if (pending) {
+              pendingImmediateRef.current = null;
+              launch(pending.text, pending.files, {
+                queued: false,
+                entry: pending.entry,
+                now: true,
+              });
+            }
+          }
           break;
 
         case "context":
@@ -449,7 +571,7 @@ export default function App() {
           break;
       }
     },
-    [flushDeltas, scheduleFlush],
+    [flushDeltas, scheduleFlush, launch],
   );
 
   useEffect(
@@ -512,84 +634,68 @@ export default function App() {
     };
   }, [scheduleTranscriptFollow]);
 
-  const submit = () => {
+  const submit = (alternate = false) => {
     const text = draft.trim();
     const picked = files;
     if (!text && picked.length === 0) return;
-    const queued = running;
-    const entry: UserEntry = {
-      kind: "user",
-      id: uid("user"),
-      text,
-      timestamp: Date.now(),
-      attachments: picked.length
-        ? picked.map((file) => ({
-            name: file.name,
-            path: "",
-            previewUrl: file.type.startsWith("image/")
-              ? URL.createObjectURL(file)
-              : undefined,
-          }))
-        : undefined,
-      queued,
-    };
-    setEntries((previous) => {
-      if (!queued) {
-        // Paint the turn immediately so a send failure has a row to land on.
-        return [...previous, entry, newAssistant()];
-      }
-      // A follow-up is admitted after the current turn settles. Close the
-      // in-flight assistant entry so its later output can appear below the
-      // queued message instead of growing above it.
-      const closed = withLiveAssistant(
-        previous,
-        (assistant) => {
-          if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
-            return assistant;
-          }
-          return {
-            ...assistant,
-            live: false,
-            finalized: true,
-            durationMs: Math.max(1, Date.now() - assistant.startedAt),
-            stopReason: assistant.error ? "error" : "stop",
-          };
-        },
-        false,
-      );
-      return [...closed, entry];
-    });
-    setDraft("");
-    setFiles([]);
-    followRef.current = true;
-    setShowBack(false);
-    scheduleTranscriptFollow();
-    if (!queued) {
-      setRunning(true);
-      setNow(Date.now());
-    }
-    transport.send(text, picked).catch((error) => {
-      setFiles((current) => (current.length ? current : picked));
-      const message = (error as Error).message || String(error);
-      if (!queued) {
-        setRunning(false);
-      }
-      setEntries((previous) => {
-        const failed = (assistant: AssistantEntry): AssistantEntry => ({
-          ...assistant,
-          live: false,
-          finalized: true,
-          error: message,
-          stopReason: "error",
-        });
-        if (queued) {
-          // The failure belongs to the follow-up message, so put its error
-          // below that message instead of hijacking the in-flight turn.
-          return [...previous, failed(newAssistant())];
+    if (running) {
+      // Cmd/Ctrl+Enter uses the other choice; Enter and the send button use
+      // the saved preference.
+      const mode = alternate ? (busySend === "queue" ? "now" : "queue") : busySend;
+      if (mode === "now") {
+        // Another immediate message is already waiting for the aborted run.
+        if (pendingImmediateRef.current) {
+          launch(text, picked, { queued: true });
+          return;
         }
-        return withLiveAssistant(previous, failed);
-      });
-    });
+        // Paint the message right away; it is handed to the backend once the
+        // aborted turn reports `done`, so it starts a fresh run instead of
+        // becoming a follow-up.
+        const entry: UserEntry = {
+          kind: "user",
+          id: uid("user"),
+          text,
+          timestamp: Date.now(),
+          attachments: picked.length
+            ? picked.map((file) => ({
+                name: file.name,
+                path: "",
+                previewUrl: file.type.startsWith("image/")
+                  ? URL.createObjectURL(file)
+                  : undefined,
+              }))
+            : undefined,
+          queued: false,
+        };
+        setEntries((previous) => [...previous, entry]);
+        setDraft("");
+        setFiles([]);
+        followRef.current = true;
+        setShowBack(false);
+        scheduleTranscriptFollow();
+        pendingImmediateRef.current = { text, files: picked, entry };
+        abortedRef.current = true;
+        setApprovalQueue([]);
+        setQuestionQueue([]);
+        void transport.abort().catch(() => {
+          // The run may already be idle; fall back to sending immediately so
+          // the message is not stranded.
+          const pending = pendingImmediateRef.current;
+          if (!pending) return;
+          pendingImmediateRef.current = null;
+          setEntries((previous) => withLiveAssistant(previous, closeLiveTurn, false));
+          launch(pending.text, pending.files, {
+            queued: false,
+            entry: pending.entry,
+            now: true,
+          });
+        });
+        return;
+      }
+      launch(text, picked, { queued: true });
+      return;
+    }
+    launch(text, picked, { queued: false });
   };
 
   const stop = () => {
@@ -801,6 +907,7 @@ export default function App() {
         thinkingBusy={thinkingBusy}
         permission={permission}
         permissionBusy={permissionBusy}
+        busySend={busySend}
         onChange={setDraft}
         onFilesChange={setFiles}
         onSend={submit}

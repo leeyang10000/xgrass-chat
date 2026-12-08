@@ -20,10 +20,14 @@ async fn chat_send(
     state: State<'_, AppState>,
     text: String,
     attachments: Option<Vec<AttachmentInput>>,
+    now: Option<bool>,
 ) -> Result<(), String> {
-    state
-        .service
-        .send_user_message(text, attachments.unwrap_or_default())
+    let attachments = attachments.unwrap_or_default();
+    if now.unwrap_or(false) {
+        state.service.send_user_message_now(text, attachments).await
+    } else {
+        state.service.send_user_message(text, attachments)
+    }
 }
 
 #[tauri::command]
@@ -137,8 +141,12 @@ fn chat_appearance(
     theme: Option<String>,
     palette: Option<String>,
     locale: Option<String>,
+    busy_send: Option<String>,
+    font_size: Option<u32>,
 ) -> Result<Value, String> {
-    state.service.save_appearance(theme, palette, locale)
+    state
+        .service
+        .save_appearance(theme, palette, locale, busy_send, font_size)
 }
 
 /// Style the borderless window so it blends with native chrome: four rounded

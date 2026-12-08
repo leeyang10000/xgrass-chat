@@ -141,6 +141,8 @@ impl Db {
                 "theme" => settings.theme = Some(value),
                 "palette" => settings.palette = Some(value),
                 "locale" => settings.locale = Some(value),
+                "busySend" => settings.busy_send = Some(value),
+                "fontSize" => settings.font_size = Some(value),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
@@ -164,6 +166,8 @@ impl Db {
         push_field(&mut fields, "theme", &settings.theme);
         push_field(&mut fields, "palette", &settings.palette);
         push_field(&mut fields, "locale", &settings.locale);
+        push_field(&mut fields, "busySend", &settings.busy_send);
+        push_field(&mut fields, "fontSize", &settings.font_size);
         push_field(
             &mut fields,
             "webSearchProvider",
@@ -391,6 +395,8 @@ mod tests {
             theme: Some("dark".into()),
             palette: Some("warm".into()),
             locale: Some("en".into()),
+            busy_send: Some("now".into()),
+            font_size: Some("16".into()),
             web_search_provider: Some("brave".into()),
             web_search_mode: Some("balanced".into()),
             web_search_api_key: Some("sk-search".into()),
@@ -404,6 +410,8 @@ mod tests {
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.palette.as_deref(), Some("warm"));
         assert_eq!(loaded.locale.as_deref(), Some("en"));
+        assert_eq!(loaded.busy_send_name(), "now");
+        assert_eq!(loaded.font_size_px(), 16);
         assert_eq!(loaded.web_search_provider.as_deref(), Some("brave"));
         assert_eq!(loaded.web_search_mode.as_deref(), Some("balanced"));
         assert_eq!(loaded.web_search_api_key.as_deref(), Some("sk-search"));

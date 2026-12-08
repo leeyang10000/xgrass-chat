@@ -154,6 +154,11 @@ pub struct Settings {
     pub palette: Option<String>,
     /// Interface language: `zh` or `en`.
     pub locale: Option<String>,
+    /// What Enter / the send button do while the agent is busy: `queue` or
+    /// `now`.
+    pub busy_send: Option<String>,
+    /// Transcript font size in px (12/13/14/15/16/18).
+    pub font_size: Option<String>,
     /// Web search backend: `bocha`, `brave`, `deepseek`, `duckduckgo`, or empty
     /// for off. Stored in SQLite only when enabled.
     pub web_search_provider: Option<String>,
@@ -196,6 +201,18 @@ impl Settings {
         merge_field(&mut self.theme, patch.theme);
         merge_field(&mut self.palette, patch.palette);
         merge_field(&mut self.locale, patch.locale);
+        if let Some(value) = nonempty(&patch.busy_send) {
+            if matches!(value.as_str(), "queue" | "now") {
+                self.busy_send = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.font_size) {
+            if let Ok(size) = value.parse::<u32>() {
+                if matches!(size, 12 | 13 | 14 | 15 | 16 | 18) {
+                    self.font_size = Some(size.to_string());
+                }
+            }
+        }
 
         // Search settings need their own merge: `off` must erase the stored key
         // (unlike a blank field, which keeps it), and an explicit clear flag
@@ -253,6 +270,23 @@ impl Settings {
 
     pub fn web_search_has_key(&self) -> bool {
         nonempty(&self.web_search_api_key).is_some()
+    }
+
+    /// The effective busy-send behavior, defaulting to `queue`.
+    pub fn busy_send_name(&self) -> &'static str {
+        match self.busy_send.as_deref() {
+            Some("now") => "now",
+            _ => "queue",
+        }
+    }
+
+    /// The effective transcript font size, defaulting to 14 px.
+    pub fn font_size_px(&self) -> u32 {
+        self.font_size
+            .as_deref()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|size| matches!(size, 12 | 13 | 14 | 15 | 16 | 18))
+            .unwrap_or(14)
     }
 
     pub fn provider_views(&self) -> Vec<ProviderView> {
@@ -706,6 +740,30 @@ mod tests {
         });
         assert_eq!(settings.permission.as_deref(), Some("read-only"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_send_and_font_size_merge_with_valid_values() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.busy_send_name(), "queue");
+        assert_eq!(settings.font_size_px(), 14);
+
+        settings.merge(Settings {
+            busy_send: Some("now".into()),
+            font_size: Some("16".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.busy_send_name(), "now");
+        assert_eq!(settings.font_size_px(), 16);
+
+        // Unknown options keep the previous value.
+        settings.merge(Settings {
+            busy_send: Some("later".into()),
+            font_size: Some("17".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.busy_send_name(), "now");
+        assert_eq!(settings.font_size_px(), 16);
     }
 
     #[test]

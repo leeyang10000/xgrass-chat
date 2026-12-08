@@ -103,6 +103,10 @@ export const en: Record<LocaleKey, string> = {
   "agent.workdirHint": "Switching copies the files from the old directory into the new one; the old directory is kept.",
   "agent.save": "Save workspace settings",
   "agent.saving": "Saving…",
+  "agent.busySend": "When the agent is busy",
+  "agent.busySendHint": "Enter and the send button follow this choice while the agent runs; Cmd/Ctrl+Enter uses the other one.",
+  "agent.busySend.queue": "Queue message",
+  "agent.busySend.now": "Send immediately",
 
   "settings.webSearch.title": "Web search",
   "settings.webSearch.hint": "The model uses this service to search public pages. The key stays on this machine and is never sent to the model.",
@@ -143,4 +147,7 @@ export const en: Record<LocaleKey, string> = {
   "appearance.language": "Language",
   "appearance.language.zh": "中文",
   "appearance.language.en": "English",
+  "appearance.fontSize": "Font size",
+  "appearance.fontSizeHint": "Only changes the size of conversation content.",
+  "appearance.fontSize.value": "{size} px",
 };

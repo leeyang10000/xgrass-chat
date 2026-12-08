@@ -63,15 +63,15 @@ export const transport = {
   kind: isTauri ? "tauri" : "http",
   isTauri,
 
-  async send(text: string, files: File[] = []): Promise<void> {
+  async send(text: string, files: File[] = [], now = false): Promise<void> {
     const attachments = await toAttachmentInputs(files);
     if (isTauri) {
-      await invoke("chat_send", { text, attachments });
+      await invoke("chat_send", { text, attachments, now });
       return;
     }
     const data = await request<{ ok?: boolean; error?: string }>("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, attachments }),
+      body: JSON.stringify({ text, attachments, now }),
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
@@ -201,13 +201,7 @@ export const transport = {
     return payload.models ?? [];
   },
 
-  async saveAppearance(
-    appearance: AppearanceInput,
-  ): Promise<{
-    theme?: string | null;
-    palette?: string | null;
-    locale?: string | null;
-  }> {
+  async saveAppearance(appearance: AppearanceInput): Promise<SettingsView> {
     if (isTauri) return invoke("chat_appearance", { ...appearance });
     return request("/api/appearance", {
       method: "POST",

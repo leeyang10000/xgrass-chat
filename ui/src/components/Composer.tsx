@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, Maximize2, Mic, Minimize2, Square, X } from "lucide-react";
+import type { DragEvent as ReactDragEvent } from "react";
+import { ArrowUp, Maximize2, Mic, Minimize2, Square } from "lucide-react";
 import type {
   ApprovalAsk,
   ProvidersPayload,
@@ -7,6 +8,7 @@ import type {
   QuestionAsk,
 } from "../types";
 import { AddMenu } from "./composer/AddMenu";
+import { Attachments } from "./composer/Attachments";
 import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
 import { QuestionCard } from "./composer/QuestionCard";
@@ -71,6 +73,7 @@ export function Composer({
   thinkingBusy,
   permission,
   permissionBusy,
+  busySend,
   onChange,
   onFilesChange,
   onSend,
@@ -96,9 +99,10 @@ export function Composer({
   thinkingBusy: boolean;
   permission: Permission;
   permissionBusy: boolean;
+  busySend: "queue" | "now";
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
-  onSend: () => void;
+  onSend: (alternate?: boolean) => void;
   onStop: () => void;
   onWorkdirSave: (workdir: string) => Promise<void>;
   onSelectModel: (provider: string, model: string) => Promise<boolean>;
@@ -122,6 +126,7 @@ export function Composer({
   const [workdirOpen, setWorkdirOpen] = useState(false);
   const [micSupported, setMicSupported] = useState(false);
   const [listening, setListening] = useState(false);
+  const [dragDepth, setDragDepth] = useState(0);
 
   useEffect(() => {
     setMicSupported(Boolean(dictationConstructor()));
@@ -149,7 +154,31 @@ export function Composer({
     if (approval) approvalCard.current?.focus({ preventScroll: true });
   }, [approval?.requestId]);
 
+  // Keep files dropped outside the composer from opening in the browser. The
+  // card's own drop handler still runs first because React listens at the root.
+  useEffect(() => {
+    const hasFiles = (event: DragEvent) =>
+      Array.from(event.dataTransfer?.types ?? []).includes("Files");
+    const allow = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+    };
+    const settle = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      setDragDepth(0);
+    };
+    window.addEventListener("dragover", allow);
+    window.addEventListener("drop", settle);
+    return () => {
+      window.removeEventListener("dragover", allow);
+      window.removeEventListener("drop", settle);
+    };
+  }, []);
+
   const canSend = Boolean(value.trim()) || files.length > 0;
+  const blocked = Boolean(approval) || Boolean(question);
+  const dragging = dragDepth > 0 && !running && !blocked;
 
   const stopDictation = useCallback(() => {
     dictation.current?.stop();
@@ -209,14 +238,14 @@ export function Composer({
     onChange(next);
   };
 
-  const submit = () => {
+  const submit = (alternate = false) => {
     if (listening) {
       // Drop any trailing dictation results so they don't refill the cleared draft.
       dictation.current?.abort();
       setListening(false);
     }
     if (!canSend) return;
-    onSend();
+    onSend(alternate);
   };
 
   const addFiles = (selected: FileList | File[] | null) => {
@@ -242,6 +271,34 @@ export function Composer({
   };
 
   const pickFiles = () => picker.current?.click();
+
+  const dragHasFiles = (event: ReactDragEvent) =>
+    Array.from(event.dataTransfer?.types ?? []).includes("Files");
+
+  const handleDragEnter = (event: ReactDragEvent) => {
+    if (!dragHasFiles(event) || running || blocked) return;
+    event.preventDefault();
+    setDragDepth((depth) => depth + 1);
+  };
+
+  const handleDragOver = (event: ReactDragEvent) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = running || blocked ? "none" : "copy";
+  };
+
+  const handleDragLeave = (event: ReactDragEvent) => {
+    if (!dragHasFiles(event)) return;
+    setDragDepth((depth) => Math.max(0, depth - 1));
+  };
+
+  const handleDrop = (event: ReactDragEvent) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    setDragDepth(0);
+    if (running || blocked) return;
+    addFiles(event.dataTransfer.files);
+  };
 
   const modelPicker = (
     <ModelPicker
@@ -270,16 +327,25 @@ export function Composer({
     </button>
   );
 
+  // While a run is active the button sends (using the busy preference) when
+  // there is something to send, and stops when the draft is empty.
+  const showStop = running && !canSend;
+  const sendTitle = running
+    ? busySend === "now"
+      ? "立即发送（停止当前运行）"
+      : "排队发送"
+    : "发送";
   const sendButton = (
     <button
       type="button"
       id="send-button"
-      className={`send-button ${running ? "running" : ""}`}
-      aria-label={running ? "停止" : "发送"}
+      className={`send-button ${showStop ? "running" : ""}`}
+      aria-label={showStop ? "停止" : "发送"}
+      title={showStop ? "停止" : sendTitle}
       disabled={!running && !canSend}
-      onClick={running ? onStop : submit}
+      onClick={showStop ? onStop : () => submit(false)}
     >
-      {running ? (
+      {showStop ? (
         <Square size={16} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />
       ) : (
         <ArrowUp size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -290,7 +356,14 @@ export function Composer({
 
   return (
     <footer className="composer-wrap">
-      <div className={`composer composer-stacked${expanded ? " composer-expanded" : ""}`}>
+      <div
+        className={`composer composer-stacked${expanded ? " composer-expanded" : ""}`}
+        data-dragging={dragging ? "true" : undefined}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
         <button
           type="button"
           className="composer-icon-button composer-expand"
@@ -305,25 +378,10 @@ export function Composer({
           )}
         </button>
 
-        {files.length > 0 && !approval && !question ? (
-          <div className="attachment-list" aria-label="待发送附件">
-            {files.map((file) => (
-              <span className="attachment-chip" key={`${file.name}-${file.size}`}>
-                <span className="attachment-name" title={file.name}>
-                  {file.name}
-                </span>
-                <button
-                  type="button"
-                  className="attachment-remove"
-                  aria-label={`移除 ${file.name}`}
-                  onClick={() => removeFile(file)}
-                >
-                  <X size={12} strokeWidth={1.75} aria-hidden="true" />
-                </button>
-              </span>
-            ))}
-          </div>
+        {files.length > 0 && !blocked ? (
+          <Attachments files={files} onRemove={removeFile} />
         ) : null}
+        {dragging ? <div className="composer-drop-hint">松开以添加文件</div> : null}
 
         <div className="composer-row">
           {approval ? (
@@ -414,7 +472,7 @@ export function Composer({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.shiftKey && !composing.current) {
                     event.preventDefault();
-                    if (!running) submit();
+                    submit(event.metaKey || event.ctrlKey);
                   }
                 }}
               />

@@ -94,16 +94,26 @@ struct ChatRequest {
     text: String,
     #[serde(default)]
     attachments: Vec<AttachmentInput>,
+    /// Abort the active run and start this message as a fresh turn.
+    #[serde(default)]
+    now: bool,
 }
 
 async fn chat(
     State(state): State<AppState>,
     Json(request): Json<ChatRequest>,
 ) -> impl IntoResponse {
-    match state
-        .service
-        .send_user_message(request.text, request.attachments)
-    {
+    let result = if request.now {
+        state
+            .service
+            .send_user_message_now(request.text, request.attachments)
+            .await
+    } else {
+        state
+            .service
+            .send_user_message(request.text, request.attachments)
+    };
+    match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (
             StatusCode::BAD_REQUEST,
@@ -113,20 +123,26 @@ async fn chat(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AppearanceRequest {
     theme: Option<String>,
     palette: Option<String>,
     locale: Option<String>,
+    busy_send: Option<String>,
+    font_size: Option<u32>,
 }
 
 async fn apply_appearance(
     State(state): State<AppState>,
     Json(request): Json<AppearanceRequest>,
 ) -> impl IntoResponse {
-    match state
-        .service
-        .save_appearance(request.theme, request.palette, request.locale)
-    {
+    match state.service.save_appearance(
+        request.theme,
+        request.palette,
+        request.locale,
+        request.busy_send,
+        request.font_size,
+    ) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

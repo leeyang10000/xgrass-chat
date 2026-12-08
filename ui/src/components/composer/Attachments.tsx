@@ -1,0 +1,289 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { FileCode2, FileImage, FileText, X } from "lucide-react";
+
+const IMAGE_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif",
+]);
+
+const TEXT_EXTENSIONS = new Set([
+  "txt", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "xml",
+  "csv", "tsv", "log", "ini", "conf", "cfg", "env", "html", "htm", "css",
+  "scss", "less", "js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte",
+  "py", "rs", "go", "java", "kt", "kts", "c", "cc", "cpp", "h", "hpp",
+  "cs", "rb", "php", "swift", "sh", "bash", "zsh", "ps1", "bat", "sql",
+]);
+
+function extensionOf(name: string): string {
+  const index = name.lastIndexOf(".");
+  if (index <= 0 || index === name.length - 1) return "";
+  return name.slice(index + 1).toLowerCase();
+}
+
+export function formatBytes(size: number): string {
+  if (!Number.isFinite(size) || size <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = size;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = value >= 10 || unit === 0 ? 0 : 1;
+  return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
+export function isImageFile(file: File): boolean {
+  return file.type.startsWith("image/") || IMAGE_EXTENSIONS.has(extensionOf(file.name));
+}
+
+function isTextFile(file: File): boolean {
+  return (
+    file.type.startsWith("text/") ||
+    file.type.includes("json") ||
+    file.type.includes("xml") ||
+    TEXT_EXTENSIONS.has(extensionOf(file.name))
+  );
+}
+
+function FileGlyph({ file, size = 12 }: { file: File; size?: number }) {
+  if (isImageFile(file)) return <FileImage size={size} strokeWidth={1.7} aria-hidden="true" />;
+  if (TEXT_EXTENSIONS.has(extensionOf(file.name))) {
+    return <FileCode2 size={size} strokeWidth={1.7} aria-hidden="true" />;
+  }
+  return <FileText size={size} strokeWidth={1.7} aria-hidden="true" />;
+}
+
+/** One image tile with a translucent remove button over its top-right corner. */
+function ImageAttachment({
+  file,
+  onPreview,
+  onRemove,
+}: {
+  file: File;
+  onPreview: (file: File, url: string) => void;
+  onRemove: (file: File) => void;
+}) {
+  const [url, setUrl] = useState("");
+
+  useEffect(() => {
+    const next = URL.createObjectURL(file);
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [file]);
+
+  return (
+    <div className="attachment-thumb">
+      <button
+        type="button"
+        className="attachment-thumb-open"
+        title={`预览 ${file.name}`}
+        aria-label={`预览 ${file.name}`}
+        disabled={!url}
+        onClick={() => url && onPreview(file, url)}
+      >
+        {url ? <img src={url} alt={file.name} /> : null}
+      </button>
+      <button
+        type="button"
+        className="attachment-thumb-remove"
+        aria-label={`移除 ${file.name}`}
+        title="移除"
+        onClick={() => onRemove(file)}
+      >
+        <X size={11} strokeWidth={2.2} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+function FileAttachment({
+  file,
+  onPreview,
+  onRemove,
+}: {
+  file: File;
+  onPreview: (file: File, url: string) => void;
+  onRemove: (file: File) => void;
+}) {
+  return (
+    <span className="attachment-file">
+      <button
+        type="button"
+        className="attachment-file-open"
+        title={`预览 ${file.name}`}
+        aria-label={`预览 ${file.name}`}
+        onClick={() => onPreview(file, "")}
+      >
+        <span className="attachment-file-icon">
+          <FileGlyph file={file} />
+        </span>
+        <span className="attachment-file-name">{file.name}</span>
+        <span className="attachment-file-size">{formatBytes(file.size)}</span>
+      </button>
+      <button
+        type="button"
+        className="attachment-remove"
+        aria-label={`移除 ${file.name}`}
+        title="移除"
+        onClick={() => onRemove(file)}
+      >
+        <X size={11} strokeWidth={2} aria-hidden="true" />
+      </button>
+    </span>
+  );
+}
+
+/** A simple preview: image, short text contents, or a file-name card. */
+function AttachmentPreview({
+  file,
+  url,
+  onClose,
+}: {
+  file: File;
+  url: string;
+  onClose: () => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const cancelled = useRef(false);
+  const image = isImageFile(file);
+  const textFile = !image && isTextFile(file);
+
+  useEffect(() => {
+    cancelled.current = false;
+    if (!textFile) return;
+    setLoading(true);
+    void file
+      .text()
+      .then((value) => {
+        if (cancelled.current) return;
+        setText(value.length > 40000 ? `${value.slice(0, 40000)}\n\n…` : value);
+      })
+      .catch(() => {
+        if (!cancelled.current) setText(null);
+      })
+      .finally(() => {
+        if (!cancelled.current) setLoading(false);
+      });
+    return () => {
+      cancelled.current = true;
+    };
+  }, [file, textFile]);
+
+  useEffect(() => {
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [onClose]);
+
+  return (
+    <div
+      className="attachment-preview-overlay"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="attachment-preview-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={file.name}
+      >
+        <header className="attachment-preview-head">
+          <span className="attachment-preview-title" title={file.name}>
+            {file.name}
+          </span>
+          <span className="attachment-preview-size">{formatBytes(file.size)}</span>
+          <button
+            type="button"
+            className="attachment-preview-close"
+            aria-label="关闭预览"
+            title="关闭"
+            onClick={onClose}
+          >
+            <X size={15} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </header>
+        <div className="attachment-preview-body" data-kind={image ? "image" : textFile ? "text" : "file"}>
+          {image && url ? (
+            <img className="attachment-preview-image" src={url} alt={file.name} />
+          ) : textFile ? (
+            loading ? (
+              <div className="attachment-preview-note">正在读取…</div>
+            ) : text !== null ? (
+              <pre className="attachment-preview-text">{text}</pre>
+            ) : (
+              <div className="attachment-preview-note">无法读取此文件</div>
+            )
+          ) : (
+            <div className="attachment-preview-file">
+              <FileGlyph file={file} size={34} />
+              <span className="attachment-preview-file-name">{file.name}</span>
+              <span className="attachment-preview-file-meta">
+                {extensionOf(file.name).toUpperCase() || "文件"} · {formatBytes(file.size)}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The pending file strip above the input, aligned with ai-mate. */
+export function Attachments({
+  files,
+  onRemove,
+}: {
+  files: File[];
+  onRemove: (file: File) => void;
+}) {
+  const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
+  const itemKeys = useMemo(
+    () => files.map((file) => `${file.name}-${file.size}-${file.lastModified}`),
+    [files],
+  );
+
+  // Removing the previewed file revokes its object URL; close the overlay
+  // instead of leaving a broken image behind.
+  useEffect(() => {
+    if (preview && !files.includes(preview.file)) setPreview(null);
+  }, [files, preview]);
+
+  const openPreview = (file: File, url: string) => {
+    setPreview({ file, url });
+  };
+
+  return (
+    <>
+      <div className="attachment-list" aria-label="待发送附件">
+        {files.map((file, index) =>
+          isImageFile(file) ? (
+            <ImageAttachment
+              key={itemKeys[index]}
+              file={file}
+              onPreview={openPreview}
+              onRemove={onRemove}
+            />
+          ) : (
+            <FileAttachment
+              key={itemKeys[index]}
+              file={file}
+              onPreview={openPreview}
+              onRemove={onRemove}
+            />
+          ),
+        )}
+      </div>
+      {preview ? (
+        <AttachmentPreview
+          file={preview.file}
+          url={preview.url}
+          onClose={() => setPreview(null)}
+        />
+      ) : null}
+    </>
+  );
+}

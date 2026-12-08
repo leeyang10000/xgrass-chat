@@ -22,6 +22,8 @@ export interface SettingsView {
   theme?: string | null;
   palette?: string | null;
   locale?: string | null;
+  busySend?: string | null;
+  fontSize?: string | number | null;
   webSearchProvider?: string | null;
   webSearchMode?: string | null;
   webSearchHasKey: boolean;
@@ -82,6 +84,8 @@ export interface AppearanceInput {
   theme?: string;
   palette?: string;
   locale?: string;
+  busySend?: string;
+  fontSize?: number;
 }
 
 /** A picked file travelling to the backend (bytes as base64). */

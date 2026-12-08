@@ -246,6 +246,8 @@ impl ChatService {
             "theme": stored.theme,
             "palette": stored.palette,
             "locale": stored.locale,
+            "busySend": stored.busy_send_name(),
+            "fontSize": stored.font_size_px(),
             "webSearchProvider": stored.web_search_provider_name(),
             "webSearchMode": stored.web_search_mode_name(),
             "webSearchHasKey": stored.web_search_has_key(),
@@ -264,21 +266,21 @@ impl ChatService {
         theme: Option<String>,
         palette: Option<String>,
         locale: Option<String>,
+        busy_send: Option<String>,
+        font_size: Option<u32>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
             theme,
             palette,
             locale,
+            busy_send,
+            font_size: font_size.map(|size| size.to_string()),
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
-        *self.inner.settings.write().expect("settings lock") = settings.clone();
-        Ok(json!({
-            "theme": settings.theme,
-            "palette": settings.palette,
-            "locale": settings.locale,
-        }))
+        *self.inner.settings.write().expect("settings lock") = settings;
+        Ok(self.settings())
     }
 
     /// Persist a patch (workspace/thinking and legacy fields), then rebuild
@@ -622,6 +624,31 @@ impl ChatService {
 
     pub fn send_user_text(&self, text: impl Into<String>) -> Result<(), String> {
         self.send_user_message(text, Vec::new())
+    }
+
+    /// Abort the current run (when one is active), wait for it to settle, then
+    /// start a fresh turn with `text`. Unlike a plain send while busy this is
+    /// never queued as a follow-up.
+    pub async fn send_user_message_now(
+        &self,
+        text: impl Into<String>,
+        attachments: Vec<AttachmentInput>,
+    ) -> Result<(), String> {
+        let text = text.into();
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("message is empty".into());
+        }
+        if self.is_busy() {
+            self.abort();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while self.is_busy() {
+                if Instant::now() >= deadline {
+                    return Err("当前运行没有及时停止，请重试。".into());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.send_user_message(text, attachments)
     }
 
     /// Send a user turn with optional files. Each file is copied into

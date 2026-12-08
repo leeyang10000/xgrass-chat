@@ -104,6 +104,10 @@ export const zh = {
   "agent.workdirHint": "切换目录时会把旧目录里的文件复制到新目录，旧目录不会删除。",
   "agent.save": "保存工作区设置",
   "agent.saving": "保存中…",
+  "agent.busySend": "繁忙时的发送行为",
+  "agent.busySendHint": "智能体运行时，Enter 和发送按钮按这里的选项执行；Cmd/Ctrl+Enter 使用另一项。",
+  "agent.busySend.queue": "排队发送",
+  "agent.busySend.now": "立即发送",
 
   "settings.webSearch.title": "联网搜索",
   "settings.webSearch.hint": "模型用这里的服务搜索公开网页。密钥只存在本机，不会发给模型。",
@@ -144,6 +148,9 @@ export const zh = {
   "appearance.language": "语言",
   "appearance.language.zh": "中文",
   "appearance.language.en": "English",
+  "appearance.fontSize": "字号大小",
+  "appearance.fontSizeHint": "仅影响会话内容的字号。",
+  "appearance.fontSize.value": "{size} px",
 } as const;
 
 export type LocaleKey = keyof typeof zh;

@@ -10,8 +10,8 @@
   /* Typography */
   --dsw-font-family: var(--sans);
   --ds-font-family-code: var(--mono);
-  --dsw-font-markdown-base: 400 14px/1.68 var(--sans);
-  --dsw-font-markdown-base-strong: 650 14px/1.68 var(--sans);
+  --dsw-font-markdown-base: 400 var(--chat-font-size)/1.68 var(--sans);
+  --dsw-font-markdown-base-strong: 650 var(--chat-font-size)/1.68 var(--sans);
   --dsw-font-markdown-h1: 640 20px/1.35 var(--sans);
   --dsw-font-markdown-h2: 640 17px/1.35 var(--sans);
   --dsw-font-markdown-h3: 640 15.5px/1.35 var(--sans);

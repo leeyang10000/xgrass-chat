@@ -3,7 +3,7 @@ import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { SettingsView } from "../types";
 
-/** Agent settings pane: the workspace the file and shell tools operate in. */
+/** Agent settings pane: workspace, plus what sending does while a run is live. */
 export function AgentSection({
   settings,
   onSaved,
@@ -13,23 +13,50 @@ export function AgentSection({
 }) {
   const { t } = useLocale();
   const [workdir, setWorkdir] = useState(settings.workdir);
+  const [busySend, setBusySend] = useState<"queue" | "now">(
+    settings.busySend === "now" ? "now" : "queue",
+  );
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [busySaving, setBusySaving] = useState(false);
+  const [workdirError, setWorkdirError] = useState("");
+  const [busyError, setBusyError] = useState("");
 
   useEffect(() => {
     setWorkdir(settings.workdir);
   }, [settings.workdir]);
 
+  useEffect(() => {
+    setBusySend(settings.busySend === "now" ? "now" : "queue");
+  }, [settings.busySend]);
+
+  const saveBusySend = async (next: "queue" | "now") => {
+    if (busySaving || next === busySend) return;
+    const previous = busySend;
+    setBusySend(next);
+    setBusySaving(true);
+    setBusyError("");
+    try {
+      const saved = await transport.saveAppearance({ busySend: next });
+      // Only take the busy field back so an unsaved workdir draft is not reset.
+      onSaved({ ...settings, busySend: saved.busySend ?? next });
+    } catch (saveError) {
+      setBusySend(previous);
+      setBusyError((saveError as Error)?.message || String(saveError));
+    } finally {
+      setBusySaving(false);
+    }
+  };
+
   const save = async () => {
     if (saving) return;
     setSaving(true);
-    setError("");
+    setWorkdirError("");
     try {
       const saved = await transport.applySettings({ workdir: workdir.trim() });
       onSaved(saved);
       setWorkdir(saved.workdir);
     } catch (saveError) {
-      setError((saveError as Error)?.message || String(saveError));
+      setWorkdirError((saveError as Error)?.message || String(saveError));
     } finally {
       setSaving(false);
     }
@@ -50,7 +77,9 @@ export function AgentSection({
           />
         </label>
         <p className="settings-hint">{t("agent.workdirHint")}</p>
-        {error ? <div className="settings-error">{error}</div> : null}
+        {workdirError ? (
+          <div className="settings-error">{workdirError}</div>
+        ) : null}
         <div className="settings-actions">
           <button
             type="button"
@@ -61,6 +90,28 @@ export function AgentSection({
             {saving ? t("agent.saving") : t("agent.save")}
           </button>
         </div>
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.busySend")}</h3>
+            <p className="settings-hint">{t("agent.busySendHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("agent.busySend")}
+            value={busySend}
+            disabled={busySaving}
+            onChange={(event) =>
+              void saveBusySend(event.target.value === "now" ? "now" : "queue")
+            }
+          >
+            <option value="queue">{t("agent.busySend.queue")}</option>
+            <option value="now">{t("agent.busySend.now")}</option>
+          </select>
+        </div>
+        {busyError ? <div className="settings-error">{busyError}</div> : null}
       </section>
     </div>
   );

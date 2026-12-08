@@ -8,6 +8,13 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import {
+  CHAT_FONT_SIZES,
+  detectChatFontSize,
+  normalizeChatFontSize,
+  saveChatFontSize,
+} from "../lib/chatFont";
+import type { ChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
 import { PALETTES } from "../lib/palettes";
 import type { PaletteId } from "../lib/palettes";
@@ -182,6 +189,14 @@ function AppearancePane() {
     palette,
     runPaletteTransition,
   } = useTheme();
+  const [fontSize, setFontSize] = useState<ChatFontSize>(detectChatFontSize);
+
+  const changeFontSize = (value: string) => {
+    const next = normalizeChatFontSize(value);
+    setFontSize(next);
+    saveChatFontSize(next);
+    void transport.saveAppearance({ fontSize: next }).catch(() => {});
+  };
 
   return (
     <div className="settings-form">
@@ -283,6 +298,27 @@ function AppearancePane() {
           >
             <span>{t("appearance.language.en")}</span>
           </button>
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("appearance.fontSize")}</h3>
+            <p className="settings-hint">{t("appearance.fontSizeHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("appearance.fontSize")}
+            value={fontSize}
+            onChange={(event) => changeFontSize(event.target.value)}
+          >
+            {CHAT_FONT_SIZES.map((size) => (
+              <option key={size} value={size}>
+                {t("appearance.fontSize.value", { size })}
+              </option>
+            ))}
+          </select>
         </div>
       </section>
     </div>
