@@ -51,10 +51,26 @@ test("three kinds join with a Chinese comma", () => {
   );
 });
 
-test("live titles follow the running tool, else 正在分析请求", () => {
+test("live titles follow the running tool, else the next step", () => {
   assert.equal(liveGroupTitle([thinking({ running: true })]), "正在分析请求");
   assert.equal(liveGroupTitle([thinking(), tool("bash", true)]), "正在运行命令");
   assert.equal(liveGroupTitle([inject()]), "正在分析请求");
+  assert.equal(liveGroupTitle([tool("web_fetch", true)]), "正在访问网页");
+  assert.equal(
+    liveGroupTitle([thinking(), tool("web_fetch")]),
+    "已访问网页，正在思考下一步",
+  );
+  assert.equal(groupTitle([tool("web_fetch")]), "已访问网页");
+});
+
+test("harness web and search kinds map to their own titles", () => {
+  assert.equal(processKind(tool("web_fetch")), "webFetch");
+  assert.equal(processKind(tool("web_search")), "webSearch");
+  assert.equal(processKind(tool("grep")), "search");
+  assert.equal(processKind(tool("glob")), "search");
+  assert.equal(liveGroupTitle([tool("web_search", true)]), "正在搜索网页");
+  assert.equal(liveGroupTitle([tool("grep", true)]), "正在搜索代码");
+  assert.equal(groupTitle([tool("web_fetch"), tool("web_search")]), "已访问网页并搜索网页");
 });
 
 test("question groups wait for the user", () => {

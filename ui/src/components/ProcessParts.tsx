@@ -32,9 +32,16 @@ import css from "./ProcessRow.module.css";
 const PROCESS_ICON: Record<ProcessKind, IconName> = {
   thinking: "think",
   read: "read",
+  readImage: "read",
   write: "edit",
   edit: "edit",
+  search: "wrench",
   commands: "terminal",
+  code: "terminal",
+  webSearch: "read",
+  webFetch: "read",
+  plan: "list",
+  subagents: "context",
   context: "context",
   questions: "help",
   tools: "wrench",
@@ -394,13 +401,23 @@ function ChevronIcon() {
   return <Icon name="chevron" size={12} />;
 }
 
-export function RunningStatus({ startedAt, now }: { startedAt: number; now: number }) {
+export function RunningStatus({
+  steps,
+  startedAt,
+  now,
+}: {
+  steps: Step[];
+  startedAt: number;
+  now: number;
+}) {
   const seconds = Math.max(1, Math.round((now - startedAt) / 1000));
   return (
     <div className="running-status">
       <span className="running-divider" aria-hidden="true" />
       <span className="running-glyph" aria-hidden="true" />
-      <TextShimmer active>正在处理，用时 {seconds}秒 ···</TextShimmer>
+      <TextShimmer active>
+        {liveGroupTitle(steps)}，用时 {seconds}秒 ···
+      </TextShimmer>
     </div>
   );
 }

@@ -8,9 +8,16 @@ import type { Step } from "./types";
 export type ProcessKind =
   | "thinking"
   | "read"
+  | "readImage"
   | "write"
   | "edit"
+  | "search"
   | "commands"
+  | "code"
+  | "webSearch"
+  | "webFetch"
+  | "plan"
+  | "subagents"
   | "context"
   | "questions"
   | "tools";
@@ -19,9 +26,16 @@ export type ProcessKind =
 const DONE: Record<ProcessKind, string> = {
   thinking: "已完成分析",
   read: "已读取文件",
+  readImage: "已读取图片",
   write: "已写入文件",
   edit: "修改了文件",
+  search: "已搜索代码",
   commands: "执行了命令",
+  code: "运行了代码",
+  webSearch: "已搜索网页",
+  webFetch: "已访问网页",
+  plan: "更新了计划",
+  subagents: "已协调子智能体",
   context: "已注入上下文",
   questions: "向用户提出了问题",
   tools: "已调用工具",
@@ -31,9 +45,16 @@ const DONE: Record<ProcessKind, string> = {
 const LIVE: Record<ProcessKind, string> = {
   thinking: "正在分析请求",
   read: "正在读取文件",
+  readImage: "正在读取图片",
   write: "正在写入文件",
   edit: "正在修改文件",
+  search: "正在搜索代码",
   commands: "正在运行命令",
+  code: "正在运行代码",
+  webSearch: "正在搜索网页",
+  webFetch: "正在访问网页",
+  plan: "正在更新计划",
+  subagents: "正在协调子智能体",
   context: "正在注入上下文",
   questions: "等待你的操作",
   tools: "正在调用工具",
@@ -45,6 +66,13 @@ const ORDER: ProcessKind[] = [
   "edit",
   "write",
   "read",
+  "readImage",
+  "search",
+  "webFetch",
+  "webSearch",
+  "code",
+  "plan",
+  "subagents",
   "questions",
   "tools",
   "context",
@@ -54,30 +82,36 @@ const ORDER: ProcessKind[] = [
 export function processKind(step: Step): ProcessKind {
   if (step.kind === "thinking") return "thinking";
   if (step.kind === "inject") return "context";
-  switch (step.name) {
-    case "bash":
-    case "powershell":
-    case "pwsh":
-      return "commands";
-    case "read":
-      return "read";
-    case "write":
-      return "write";
-    case "edit":
-      return "edit";
-    case "ask_user_question":
-      return "questions";
-    case "schedule_create":
-    case "schedule_edit":
-    case "schedule_list":
-    case "schedule_view":
-    case "mcp_list":
-    case "mcp_call":
-    case "mcp_resource":
-      return "tools";
-    default:
-      return "tools";
+  const name = step.name;
+  if (name === "read") return "read";
+  if (name === "read_image") return "readImage";
+  if (name === "grep" || name === "glob" || name.endsWith("_inspect")) return "search";
+  if (name === "write") return "write";
+  if (name === "edit" || name === "apply_patch") return "edit";
+  if (
+    name === "bash" ||
+    name === "powershell" ||
+    name === "pwsh" ||
+    name === "exec_command" ||
+    name === "write_stdin" ||
+    name.startsWith("terminal_")
+  ) {
+    return "commands";
   }
+  if (name === "run_code" || name === "cua_run_code") return "code";
+  if (name === "web_search") return "webSearch";
+  if (name === "web_fetch") return "webFetch";
+  if (name === "subagent" || name.startsWith("subagent_")) return "subagents";
+  if (
+    name === "todo_write" ||
+    name === "create_goal" ||
+    name === "update_goal" ||
+    name === "get_goal"
+  ) {
+    return "plan";
+  }
+  if (name === "ask_user_question" || name === "request_user_input") return "questions";
+  return "tools";
 }
 
 /** The kind of the tool that is currently running, if any. A pending question
@@ -132,13 +166,21 @@ export function groupTitle(steps: Step[]): string {
 }
 
 /**
- * The live group title: the running tool's verb; otherwise the analysis
- * phrase (the harness also treats a context-only tail as "analyzing").
+ * The live group title, mirroring the harness `thinkingTitle`: the running
+ * tool's verb; otherwise the completed work plus the next step, or the analysis
+ * phrase before any non-context work. Analysis and context never title live
+ * work, as in the harness, where reasoning is not a counted kind.
  */
 export function liveGroupTitle(steps: Step[]): string {
   const running = runningKind(steps);
   if (running !== undefined) return LIVE[running];
-  return LIVE.thinking;
+  const work = steps.filter((step) => {
+    const kind = processKind(step);
+    return kind !== "thinking" && kind !== "context";
+  });
+  const first = rankedKinds(work)[0];
+  if (first === undefined) return LIVE.thinking;
+  return `${groupTitle(work)}，正在思考下一步`;
 }
 
 /** The icon-relevant activity for a live or settled header. */

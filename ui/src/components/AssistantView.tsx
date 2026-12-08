@@ -175,7 +175,9 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
-      {live ? <RunningStatus startedAt={entry.startedAt} now={now} /> : null}
+      {live ? (
+        <RunningStatus steps={entry.steps} startedAt={entry.startedAt} now={now} />
+      ) : null}
 
       {!live && failed ? (
         <div className="turn-error" data-state="error">

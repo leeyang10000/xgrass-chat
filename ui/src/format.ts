@@ -109,6 +109,24 @@ export function toolPresentation(
     }
     case "read":
       return { title: running ? "正在读取文件" : "读取文件", summary: shortText(path) };
+    case "read_image":
+      return { title: running ? "正在读取图片" : "读取图片", summary: shortText(path) };
+    case "grep":
+    case "glob":
+      return {
+        title: running ? "正在搜索代码" : "搜索代码",
+        summary: shortText(value.pattern || value.query || path),
+      };
+    case "web_fetch":
+      return {
+        title: running ? "正在访问网页" : "已访问网页",
+        summary: shortText(value.url || value.uri || firstLine(resultText)),
+      };
+    case "web_search":
+      return {
+        title: running ? "正在搜索网页" : "已搜索网页",
+        summary: shortText(value.query || firstLine(resultText)),
+      };
     case "write":
       return { title: running ? "正在写入文件" : "写入文件", summary: shortText(path) };
     case "edit":
@@ -181,7 +199,13 @@ export function iconForTool(name: string): IconName {
     case "pwsh":
       return "terminal";
     case "read":
+    case "read_image":
+    case "web_fetch":
+    case "web_search":
       return "read";
+    case "grep":
+    case "glob":
+      return "wrench";
     case "write":
     case "edit":
       return "edit";
