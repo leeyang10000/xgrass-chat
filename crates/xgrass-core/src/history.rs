@@ -28,10 +28,14 @@ struct AttachmentRef {
     path: String,
 }
 
-/// Token totals for one assistant message. Timing is live-only, so a reloaded
-/// transcript shows the usage numbers without first-token/decode figures.
-/// The run's locally estimated totals are written onto its last assistant
-/// message before persistence, so these values survive a restart.
+/// Sidecar custom-message role for timing fields `rpi_ai::Usage` cannot store.
+/// Must match the role `stamp_run_metrics` writes.
+pub(crate) const USAGE_CUSTOM_ROLE: &str = "xgrass.usage";
+
+/// Token totals and route/timing for one assistant message. Token buckets live
+/// on `assistant.usage`; provider/model/TTFT/decode/duration are restored from
+/// the message itself and the `xgrass.usage` sidecar so a reload matches the
+/// live popover.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageView {
@@ -42,6 +46,16 @@ struct UsageView {
     cache_write_tokens: Option<u64>,
     total_tokens: u64,
     output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_token_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +145,11 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
                     cache_write_tokens: (cache_write_tokens > 0).then_some(cache_write_tokens),
                     total_tokens,
                     output_tokens,
+                    provider: nonempty(&assistant.provider),
+                    model: nonempty(&assistant.model),
+                    first_token_ms: None,
+                    decode_ms: None,
+                    duration_ms: None,
                 });
                 items.push(TranscriptItem::Assistant {
                     text,
@@ -165,6 +184,16 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
                     tool.details = result.details.clone();
                 }
             }
+            AgentMessage::Custom(custom) if custom.role == USAGE_CUSTOM_ROLE => {
+                if let Some(index) = last_assistant {
+                    if let TranscriptItem::Assistant {
+                        usage: Some(usage), ..
+                    } = &mut items[index]
+                    {
+                        overlay_usage(usage, &custom.data);
+                    }
+                }
+            }
             AgentMessage::Custom(_) => {}
         }
     }
@@ -173,6 +202,39 @@ pub fn build(messages: &[AgentMessage], schedules: &[ScheduleRecord]) -> Value {
         "messages": items,
         "schedules": schedules,
     })
+}
+
+fn nonempty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn overlay_usage(usage: &mut UsageView, data: &Value) {
+    if let Some(value) = data
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        usage.provider = Some(value.to_string());
+    }
+    if let Some(value) = data
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        usage.model = Some(value.to_string());
+    }
+    if let Some(ms) = data.get("firstTokenMs").and_then(Value::as_u64) {
+        usage.first_token_ms = Some(ms);
+    }
+    if let Some(ms) = data.get("decodeMs").and_then(Value::as_u64) {
+        usage.decode_ms = Some(ms);
+    }
+    if let Some(ms) = data.get("durationMs").and_then(Value::as_u64) {
+        usage.duration_ms = Some(ms);
+    }
 }
 
 fn user_text(content: &UserContent) -> String {
@@ -266,6 +328,11 @@ mod tests {
             cache_write_tokens: Some(30),
             total_tokens: 17_806,
             output_tokens: 302,
+            provider: Some("opencode-go".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            first_token_ms: Some(1_650),
+            decode_ms: Some(2_360),
+            duration_ms: Some(4_010),
         })
         .unwrap();
         assert_eq!(json["inputTokens"], 16274);
@@ -273,6 +340,11 @@ mod tests {
         assert_eq!(json["cacheWriteTokens"], 30);
         assert_eq!(json["totalTokens"], 17806);
         assert_eq!(json["outputTokens"], 302);
+        assert_eq!(json["provider"], "opencode-go");
+        assert_eq!(json["model"], "deepseek-v4.1-flash");
+        assert_eq!(json["firstTokenMs"], 1650);
+        assert_eq!(json["decodeMs"], 2360);
+        assert_eq!(json["durationMs"], 4010);
         assert!(json.get("input_tokens").is_none());
     }
 
@@ -284,10 +356,57 @@ mod tests {
             cache_write_tokens: None,
             total_tokens: 12,
             output_tokens: 2,
+            provider: None,
+            model: None,
+            first_token_ms: None,
+            decode_ms: None,
+            duration_ms: None,
         })
         .unwrap();
         assert!(json.get("cacheReadTokens").is_none());
         assert!(json.get("cacheWriteTokens").is_none());
         assert_eq!(json["totalTokens"], 12);
+    }
+
+    #[test]
+    fn history_build_restores_route_and_timing() {
+        use rpi_agent::CustomMessage;
+        use rpi_ai::types::{Api, AssistantMessage, UserContent, UserMessage};
+
+        let mut assistant = AssistantMessage::empty(
+            Api::OpenaiCompletions,
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            8,
+        );
+        assistant.usage.input = 670;
+        assistant.usage.cache_read = 8_320;
+        assistant.usage.output = 164;
+        assistant.usage.total_tokens = 9_154;
+        let messages = vec![
+            AgentMessage::User(UserMessage::new(UserContent::Text("hi".into()), 1)),
+            AgentMessage::Assistant(Box::new(assistant)),
+            AgentMessage::Custom(CustomMessage::new(
+                USAGE_CUSTOM_ROLE,
+                Vec::new(),
+                json!({
+                    "firstTokenMs": 1650,
+                    "decodeMs": 2360,
+                    "durationMs": 4010,
+                }),
+                8,
+            )),
+        ];
+
+        let json = build(&messages, &[]);
+        let usage = &json["messages"][1]["usage"];
+        assert_eq!(usage["provider"], "opencode-go");
+        assert_eq!(usage["model"], "deepseek-v4.1-flash");
+        assert_eq!(usage["inputTokens"], 670);
+        assert_eq!(usage["cacheReadTokens"], 8320);
+        assert_eq!(usage["outputTokens"], 164);
+        assert_eq!(usage["firstTokenMs"], 1650);
+        assert_eq!(usage["decodeMs"], 2360);
+        assert_eq!(usage["durationMs"], 4010);
     }
 }

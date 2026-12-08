@@ -73,6 +73,37 @@ test("consecutive stored messages keep their process and reply order", () => {
   assert.equal(entry.metrics?.totalTokens, 15);
 });
 
+test("a reloaded turn restores provider, duration and decode timing", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        text: "好",
+        usage: {
+          inputTokens: 670,
+          outputTokens: 164,
+          cacheReadTokens: 8320,
+          totalTokens: 9154,
+          provider: "opencode-go",
+          model: "deepseek-v4.1-flash",
+          firstTokenMs: 1650,
+          decodeMs: 2360,
+          durationMs: 4010,
+        },
+      }),
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.durationMs, 4010);
+  assert.equal(entry.metrics?.provider, "opencode-go");
+  assert.equal(entry.metrics?.model, "deepseek-v4.1-flash");
+  assert.equal(entry.metrics?.firstTokenMs, 1650);
+  assert.equal(entry.metrics?.decodeMs, 2360);
+  assert.equal(entry.metrics?.cacheReadTokens, 8320);
+});
+
 test("a message with only a reply stays a single text block", () => {
   const { entries } = historyToEntries(payload([assistant({ text: "只有正文" })]));
   const entry = entries[0];

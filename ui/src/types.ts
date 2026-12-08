@@ -140,6 +140,11 @@ export interface HistoryUsage {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   totalTokens?: number;
+  provider?: string;
+  model?: string;
+  firstTokenMs?: number;
+  decodeMs?: number;
+  durationMs?: number;
 }
 
 /** Per-turn usage and speed shown under a settled assistant reply. */

@@ -18,12 +18,20 @@ function addMetrics(
   first: AssistantMetrics | undefined,
   second: AssistantMetrics,
 ): AssistantMetrics {
+  const decodeMs =
+    first?.decodeMs != null || second.decodeMs != null
+      ? (first?.decodeMs ?? 0) + (second.decodeMs ?? 0)
+      : undefined;
   return {
     inputTokens: (first?.inputTokens ?? 0) + second.inputTokens,
     outputTokens: (first?.outputTokens ?? 0) + second.outputTokens,
     cacheReadTokens: (first?.cacheReadTokens ?? 0) + (second.cacheReadTokens ?? 0),
     cacheWriteTokens: (first?.cacheWriteTokens ?? 0) + (second.cacheWriteTokens ?? 0),
     totalTokens: (first?.totalTokens ?? 0) + (second.totalTokens ?? 0),
+    provider: first?.provider || second.provider,
+    model: first?.model || second.model,
+    firstTokenMs: first?.firstTokenMs ?? second.firstTokenMs,
+    decodeMs,
   };
 }
 
@@ -150,7 +158,12 @@ export function historyToEntries(payload: HistoryPayload): {
       cacheReadTokens: usage?.cacheReadTokens ?? 0,
       cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
       totalTokens: usage?.totalTokens ?? 0,
+      provider: usage?.provider,
+      model: usage?.model,
+      firstTokenMs: usage?.firstTokenMs,
+      decodeMs: usage?.decodeMs,
     };
+    const durationMs = usage?.durationMs ?? 0;
 
     const previous = entries[entries.length - 1];
     if (previous && previous.kind === "assistant") {
@@ -165,6 +178,7 @@ export function historyToEntries(payload: HistoryPayload): {
         ],
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
+        durationMs: durationMs || previous.durationMs,
         metrics: addMetrics(previous.metrics, metrics),
       };
       continue;
@@ -177,7 +191,7 @@ export function historyToEntries(payload: HistoryPayload): {
       cards,
       live: false,
       startedAt: item.timestamp,
-      durationMs: 0,
+      durationMs,
       stopReason: item.stopReason || "stop",
       error: item.error || undefined,
       finalized: true,

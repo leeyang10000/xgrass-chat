@@ -82,7 +82,6 @@ export const zh = {
   "usage.cacheHit": "缓存命中",
   "usage.uncachedInput": "未缓存输入",
   "usage.cacheRead": "缓存读取",
-  "usage.cacheWrite": "缓存写入",
   "usage.output": "输出",
   "usage.input": "输入",
   "usage.total": "总计",

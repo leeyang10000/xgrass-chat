@@ -99,7 +99,6 @@ export function TurnUsagePanel({
   const total = metricsTotalTokens(metrics);
   const billedInput = billedInputTokens(metrics);
   const cacheRead = metrics.cacheReadTokens;
-  const cacheWrite = metrics.cacheWriteTokens;
   const output = Math.max(0, Math.round(metrics.outputTokens));
   const cacheHit = formatCacheHitPercent(cacheRead ?? 0, billedInput) ?? "0";
   const route = [metrics.provider, metrics.model]
@@ -160,8 +159,6 @@ export function TurnUsagePanel({
                 <dd>{formatExactTokens(metrics.inputTokens)}</dd>
                 <dt>{t("usage.cacheRead")}</dt>
                 <dd>{formatExactTokens(cacheRead ?? 0)}</dd>
-                <dt>{t("usage.cacheWrite")}</dt>
-                <dd>{formatExactTokens(cacheWrite ?? 0)}</dd>
                 <dt>{t("usage.output")}</dt>
                 <dd>{formatExactTokens(output)}</dd>
                 <dt>{t("usage.input")}</dt>

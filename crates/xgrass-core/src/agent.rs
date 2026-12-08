@@ -12,9 +12,11 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use rpi_agent::events::AgentEvent;
-use rpi_agent::hooks::{default_convert_to_llm, AfterToolCall, BeforeToolCall};
+use rpi_agent::hooks::{AfterToolCall, BeforeToolCall};
 use rpi_agent::types::{AfterToolCallResult, BeforeToolCallResult};
-use rpi_agent::{async_stream_fn, Agent, AgentBuilder, AgentMessage, AgentTool, ConvertToLlm};
+use rpi_agent::{
+    async_stream_fn, Agent, AgentBuilder, AgentMessage, AgentTool, ConvertToLlm, CustomMessage,
+};
 use rpi_ai::model::{
     Model, OpenaiCompletionsCompat, OpenaiThinkingFormat, StreamingProtocolCompat,
 };
@@ -34,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 use xgrass_sandbox::Sandbox;
 
 use crate::config::Config;
@@ -815,8 +817,25 @@ impl ChatService {
             })
             .await;
             let mut messages = agent.state().messages;
-            let usage = timing.lock().expect("timing lock").run_tokens();
-            stamp_run_usage(&mut messages, run_start, usage);
+            let (usage, first_token_ms, decode_ms, duration_ms) = {
+                let ledger = timing.lock().expect("timing lock");
+                (
+                    ledger.run_tokens(),
+                    ledger.first_token_ms,
+                    ledger.decode_ms,
+                    ledger.duration_ms,
+                )
+            };
+            stamp_run_metrics(
+                &mut messages,
+                run_start,
+                usage,
+                first_token_ms,
+                decode_ms,
+                duration_ms,
+                &provider,
+                &model,
+            );
             if let Err(e) = store::save_messages(&db, &messages) {
                 error!("persist transcript: {e}");
                 service.emit(ChatEvent::Error { message: e });
@@ -1604,93 +1623,167 @@ fn render_time_context(
     )
 }
 
-/// The injected time reminder, frozen for one interval. Freezing the whole
-/// body (clock, turn/step, elapsed) keeps the provider's prompt prefix stable:
-/// rewriting it on every tool step would invalidate the cached suffix.
+/// One durable time reminder. `after` records how many agent messages existed
+/// when it was generated; every later request re-inserts it at that same
+/// boundary, so the provider prefix never shifts.
+#[derive(Clone)]
+struct TimeInjection {
+    after: usize,
+    turn: u64,
+    wall_ms: i64,
+    body: String,
+    injected_at: Instant,
+}
+
+/// Injected time reminders, each frozen for one interval. Freezing the whole
+/// body (clock, turn/step, elapsed) keeps the bytes stable, and remembering
+/// the injection point keeps the position stable too: rewriting either on
+/// every tool step would invalidate the provider's cached suffix.
 struct TimeContext {
     interval: Duration,
-    /// `(injected_at, turn, wall_ms, body)` for the reminder currently in use.
-    injected: Option<(Instant, u64, i64, String)>,
+    /// Reminders already injected, oldest first.
+    injections: Vec<TimeInjection>,
 }
 
 impl TimeContext {
     fn new(interval: Duration) -> Self {
         Self {
             interval,
-            injected: None,
+            injections: Vec::new(),
         }
     }
 
-    /// Return `(body, wall_ms, refreshed)`. `refreshed` is true only when a
-    /// new body was generated, so the UI announces the injection once per
-    /// window instead of on every LLM call.
+    /// Return `(body, wall_ms, refreshed)` for the newest reminder. A new
+    /// body is generated (and stored with the current message count) only on
+    /// the first call or once the interval has elapsed; inside the window the
+    /// previous bytes are replayed as-is.
     fn reminder(
         &mut self,
         messages: &[AgentMessage],
         now: Instant,
         wall: DateTime<Utc>,
     ) -> (String, i64, bool) {
-        if let Some((injected_at, _, wall_ms, body)) = &self.injected {
-            if now.saturating_duration_since(*injected_at) < self.interval {
-                return (body.clone(), *wall_ms, false);
+        if let Some(last) = self.injections.last() {
+            if now.saturating_duration_since(last.injected_at) < self.interval {
+                return (last.body.clone(), last.wall_ms, false);
             }
         }
         let (turn, step) = turn_and_step(messages);
         let elapsed_ms = if step <= 1 {
             last_visible_timestamp(messages).map(|at| wall.timestamp_millis() - at)
         } else {
-            self.injected
-                .as_ref()
-                .filter(|(_, injected_turn, _, _)| *injected_turn == turn)
-                .map(|(injected_at, _, _, _)| {
-                    now.saturating_duration_since(*injected_at).as_millis() as i64
+            self.injections
+                .iter()
+                .rev()
+                .find(|injection| injection.turn == turn)
+                .map(|injection| {
+                    now.saturating_duration_since(injection.injected_at)
+                        .as_millis() as i64
                 })
         };
         let body = render_time_context(wall, local_time_zone(), turn, step, elapsed_ms);
         let wall_ms = wall.timestamp_millis();
-        self.injected = Some((now, turn, wall_ms, body.clone()));
+        self.injections.push(TimeInjection {
+            after: messages.len(),
+            turn,
+            wall_ms,
+            body: body.clone(),
+            injected_at: now,
+        });
         (body, wall_ms, true)
     }
+
+    /// Snapshot the durable segments so the provider list can be rebuilt
+    /// without holding the state lock.
+    fn snapshot(&self) -> Vec<TimeInjection> {
+        self.injections.clone()
+    }
+}
+
+/// Rebuild the provider message list, re-inserting every durable time reminder
+/// at the boundary where it was first injected. `after` counts agent messages,
+/// so custom messages (which `default_convert_to_llm` drops) do not skew the
+/// position. Reminders are stored oldest first, and a new one always lands at
+/// the current tail, making each request an append-extension of the previous.
+fn convert_with_time_context(
+    messages: Vec<AgentMessage>,
+    injections: &[TimeInjection],
+) -> Vec<Message> {
+    let mut converted = Vec::with_capacity(messages.len() + injections.len());
+    let mut pending = injections.iter().peekable();
+    for (index, message) in messages.into_iter().enumerate() {
+        while matches!(pending.peek(), Some(injection) if injection.after <= index) {
+            let injection = pending.next().expect("peeked injection");
+            converted.push(time_reminder_message(injection));
+        }
+        match message {
+            AgentMessage::User(user) => converted.push(Message::User(user)),
+            AgentMessage::Assistant(assistant) => converted.push(Message::Assistant(assistant)),
+            AgentMessage::ToolResult(result) => converted.push(Message::ToolResult(result)),
+            AgentMessage::Custom(_) => {}
+        }
+    }
+    // Injections recorded after the newest message (the common case: the first
+    // reminder lands at the tail of the current transcript).
+    for injection in pending {
+        converted.push(time_reminder_message(injection));
+    }
+    converted
+}
+
+fn time_reminder_message(injection: &TimeInjection) -> Message {
+    Message::User(UserMessage::new(
+        UserContent::Text(format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            injection.body
+        )),
+        injection.wall_ms,
+    ))
 }
 
 /// A real context injection appended to each LLM request: the first call (or
 /// one ten minutes later) generates a new `<system-reminder>` with the current
 /// time and tells the UI; calls inside the window replay the exact same bytes
-/// at the end of the message list. The reminder only exists at the provider
-/// boundary, so it never shows up as a user bubble in the transcript.
+/// at the same position in the message list. The reminder only exists at the
+/// provider boundary, so it never shows up as a user bubble in the transcript.
 fn time_context_convert(events: EventSender) -> ConvertToLlm {
     time_context_convert_with_interval(events, TIME_CONTEXT_INTERVAL)
 }
 
 fn time_context_convert_with_interval(events: EventSender, interval: Duration) -> ConvertToLlm {
+    time_context_convert_with_clock(events, interval, || (Instant::now(), Utc::now()))
+}
+
+fn time_context_convert_with_clock<F>(
+    events: EventSender,
+    interval: Duration,
+    clock: F,
+) -> ConvertToLlm
+where
+    F: Fn() -> (Instant, DateTime<Utc>) + Send + Sync + 'static,
+{
     let state = Arc::new(Mutex::new(TimeContext::new(interval)));
+    let clock = Arc::new(clock);
     Arc::new(move |messages: Vec<AgentMessage>| {
         let events = events.clone();
         let state = state.clone();
+        let clock = clock.clone();
         Box::pin(async move {
-            let (body, wall_ms, refreshed) = state.lock().expect("time-context lock").reminder(
-                &messages,
-                Instant::now(),
-                Utc::now(),
-            );
+            let (now, wall) = clock();
+            let (body, refreshed, injections) = {
+                let mut state = state.lock().expect("time-context lock");
+                let (body, _, refreshed) = state.reminder(&messages, now, wall);
+                (body, refreshed, state.snapshot())
+            };
             if refreshed {
                 let _ = events.send(ChatEvent::ContextInject {
                     producer: "time-context".into(),
                     label: "time-context".into(),
                     form: "snapshot".into(),
-                    text: body.clone(),
+                    text: body,
                 });
             }
-            let mut converted: Vec<Message> = default_convert_to_llm(messages);
-            let content = format!("<system-reminder>\n{body}\n</system-reminder>");
-            // Append after the newest user message (and any tool traffic that
-            // followed it), like DSH. History plus the current question stay a
-            // stable prefix even while the frozen reminder sits at the tail.
-            converted.push(Message::User(UserMessage::new(
-                UserContent::Text(content),
-                wall_ms,
-            )));
-            converted
+            convert_with_time_context(messages, &injections)
         }) as BoxFuture<'static, Vec<Message>>
     })
 }
@@ -1919,6 +2012,9 @@ struct StreamTiming {
     call_other: u64,
     first_token_ms: Option<u64>,
     decode_ms: u64,
+    /// Whole-run wall clock, set when `AgentEnd` is folded so history can
+    /// restore 总耗时 after a reload.
+    duration_ms: u64,
     /// Set by the pump once `AgentEnd` has been folded, so persistence never
     /// writes a half-updated ledger.
     finished: bool,
@@ -1939,6 +2035,7 @@ impl StreamTiming {
             call_other: 0,
             first_token_ms: None,
             decode_ms: 0,
+            duration_ms: 0,
             finished: false,
         }
     }
@@ -2153,6 +2250,15 @@ fn finish_llm_call(
     fallback_output: u64,
     provider_usage: &rpi_ai::types::Usage,
 ) -> CallUsage {
+    let local_input = timing.pending_input.front().copied().unwrap_or(0);
+    debug!(
+        local_input,
+        provider_input = provider_usage.input,
+        provider_cache_read = provider_usage.cache_read,
+        provider_cache_write = provider_usage.cache_write,
+        provider_output = provider_usage.output,
+        "folding llm call usage"
+    );
     let (first_token_ms, decode_ms) = timing.done();
     let usage = timing.finish_call(fallback_output, provider_usage);
     timing.fold_timing(first_token_ms, decode_ms);
@@ -2168,6 +2274,13 @@ fn finish_llm_call(
         decode_ms,
     });
     usage
+}
+
+fn is_usage_custom(message: &AgentMessage) -> bool {
+    matches!(
+        message,
+        AgentMessage::Custom(custom) if custom.role == crate::history::USAGE_CUSTOM_ROLE
+    )
 }
 
 /// Write the run's local totals onto the last assistant message so a reloaded
@@ -2208,6 +2321,60 @@ fn stamp_run_usage(messages: &mut [AgentMessage], run_start: usize, usage: CallU
             cost: Default::default(),
         };
     }
+}
+
+/// Persist token totals on the last assistant and a sidecar custom message
+/// for provider/model/TTFT/decode/duration, which `rpi_ai::Usage` cannot store.
+fn stamp_run_metrics(
+    messages: &mut Vec<AgentMessage>,
+    run_start: usize,
+    usage: CallUsage,
+    first_token_ms: Option<u64>,
+    decode_ms: u64,
+    duration_ms: u64,
+    provider: &str,
+    model: &str,
+) {
+    stamp_run_usage(messages, run_start, usage);
+    let mut index = 0;
+    messages.retain(|message| {
+        let keep = index < run_start || !is_usage_custom(message);
+        index += 1;
+        keep
+    });
+    let decode_ms = (decode_ms > 0).then_some(decode_ms);
+    let duration_ms = (duration_ms > 0).then_some(duration_ms);
+    if first_token_ms.is_none()
+        && decode_ms.is_none()
+        && duration_ms.is_none()
+        && provider.trim().is_empty()
+        && model.trim().is_empty()
+    {
+        return;
+    }
+    let mut data = serde_json::Map::new();
+    if !provider.trim().is_empty() {
+        data.insert("provider".into(), json!(provider));
+    }
+    if !model.trim().is_empty() {
+        data.insert("model".into(), json!(model));
+    }
+    if let Some(ms) = first_token_ms {
+        data.insert("firstTokenMs".into(), json!(ms));
+    }
+    if let Some(ms) = decode_ms {
+        data.insert("decodeMs".into(), json!(ms));
+    }
+    if let Some(ms) = duration_ms {
+        data.insert("durationMs".into(), json!(ms));
+    }
+    let timestamp = last_visible_timestamp(messages).unwrap_or(0);
+    messages.push(AgentMessage::Custom(CustomMessage::new(
+        crate::history::USAGE_CUSTOM_ROLE,
+        Vec::new(),
+        Value::Object(data),
+        timestamp,
+    )));
 }
 
 fn handle_agent_event(
@@ -2269,6 +2436,18 @@ fn handle_agent_event(
             }
             _ => {}
         },
+        // rpi-agent rewrites Done/Error into MessageEnd and never forwards
+        // them as MessageUpdate. The assistant payload still carries the
+        // provider usage (including cache buckets) that merge_provider needs.
+        AgentEvent::MessageEnd { message, .. } => {
+            let Some(assistant) = message.as_assistant() else {
+                return;
+            };
+            if timing.has_open_call() {
+                let fallback = estimate_assistant_tokens(assistant);
+                finish_llm_call(timing, events, provider, model, fallback, &assistant.usage);
+            }
+        }
         AgentEvent::ToolExecutionStart {
             tool_call_id,
             tool_name,
@@ -2343,6 +2522,7 @@ fn handle_agent_event(
                     &rpi_ai::types::Usage::zero(),
                 );
             }
+            timing.duration_ms = run_started.elapsed().as_millis() as u64;
             let usage = timing.run_tokens();
             let tokens = (usage.total > 0).then_some(usage);
             let _ = events.send(ChatEvent::Done {
@@ -2527,6 +2707,8 @@ mod tests {
 
     #[tokio::test]
     async fn time_context_freezes_the_reminder_after_the_last_user_message() {
+        use chrono::TimeZone;
+
         fn reminder_text(message: &Message) -> &str {
             match message {
                 Message::User(user) => match &user.content {
@@ -2538,14 +2720,24 @@ mod tests {
         }
 
         let (tx, mut rx) = broadcast::channel(8);
-        let convert = time_context_convert(tx);
+        let start = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 12, 8, 6, 3, 21).unwrap();
+        let offset = Arc::new(Mutex::new(Duration::ZERO));
+        let clock_offset = offset.clone();
+        let convert = time_context_convert_with_clock(tx, TIME_CONTEXT_INTERVAL, move || {
+            let elapsed = *clock_offset.lock().expect("clock lock");
+            (
+                start + elapsed,
+                wall + chrono::Duration::from_std(elapsed).expect("clock offset fits chrono"),
+            )
+        });
         let messages = vec![
             AgentMessage::User(UserMessage::new(UserContent::Text("old".into()), 1)),
             AgentMessage::User(UserMessage::new(UserContent::Text("new".into()), 2)),
         ];
         let converted = convert(messages.clone()).await;
         assert_eq!(converted.len(), 3);
-        // The reminder is appended after the newest user message, not before it.
+        // The reminder is injected after the newest user message, not before it.
         assert!(matches!(converted[0], Message::User(_)));
         assert!(matches!(converted[1], Message::User(_)));
         let reminder = reminder_text(&converted[2]).to_string();
@@ -2576,16 +2768,90 @@ mod tests {
         }
 
         // A second request within ten minutes replays the exact same bytes at
-        // the tail, even though another assistant step has landed. It neither
-        // regenerates the body nor announces it again.
+        // the same place: after the newest user message (index 2), even though
+        // another assistant step has landed. It neither regenerates the body
+        // nor announces it again.
         let mut later = messages;
         later.push(AgentMessage::Assistant(Box::new(
             rpi_ai::types::AssistantMessage::empty(Api::OpenaiCompletions, "test", "test-model", 3),
         )));
-        let again = convert(later).await;
+        let again = convert(later.clone()).await;
         assert_eq!(again.len(), 4);
-        assert_eq!(reminder_text(&again[3]), reminder);
+        assert_eq!(reminder_text(&again[2]), reminder);
+        assert!(matches!(again[3], Message::Assistant(_)));
         assert!(rx.try_recv().is_err());
+
+        // Once the interval elapses a new segment is appended at the tail; the
+        // earlier one stays at its original index, so the prefix grows by
+        // appending instead of moving.
+        *offset.lock().expect("clock lock") = TIME_CONTEXT_INTERVAL;
+        let refreshed = convert(later).await;
+        assert_eq!(refreshed.len(), 5);
+        assert_eq!(reminder_text(&refreshed[2]), reminder);
+        assert!(matches!(refreshed[3], Message::Assistant(_)));
+        let fresh = reminder_text(&refreshed[4]).to_string();
+        assert!(fresh.contains("<system-reminder>"));
+        assert!(fresh.contains("step 2"));
+        assert_ne!(fresh, reminder);
+        assert!(matches!(rx.try_recv(), Ok(ChatEvent::ContextInject { .. })));
+    }
+
+    #[tokio::test]
+    async fn time_context_extends_the_previous_prompt_as_a_prefix() {
+        use chrono::TimeZone;
+
+        let (tx, _rx) = broadcast::channel(8);
+        let start = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 12, 8, 6, 3, 21).unwrap();
+        let offset = Arc::new(Mutex::new(Duration::ZERO));
+        let clock_offset = offset.clone();
+        let convert = time_context_convert_with_clock(tx, TIME_CONTEXT_INTERVAL, move || {
+            let elapsed = *clock_offset.lock().expect("clock lock");
+            (
+                start + elapsed,
+                wall + chrono::Duration::from_std(elapsed).expect("clock offset fits chrono"),
+            )
+        });
+        let user = |text: &str, at| {
+            AgentMessage::User(UserMessage::new(UserContent::Text(text.into()), at))
+        };
+        let assistant = |at| {
+            AgentMessage::Assistant(Box::new(rpi_ai::types::AssistantMessage::empty(
+                Api::OpenaiCompletions,
+                "test",
+                "test-model",
+                at,
+            )))
+        };
+
+        // Turn 1, first model call.
+        let first = convert(vec![user("u1", 1)]).await;
+        assert_eq!(first.len(), 2);
+
+        // The tool loop appends an assistant turn; the earlier prompt must stay
+        // a byte-stable prefix instead of the reminder drifting to the tail.
+        let mut messages = vec![user("u1", 1), assistant(2)];
+        let second = convert(messages.clone()).await;
+        assert_eq!(&second[..first.len()], &first[..]);
+        assert!(matches!(second.last(), Some(Message::Assistant(_))));
+
+        // A new user turn arrives after the assistant; the reminder still sits
+        // right after u1, so every previous prompt remains a prefix.
+        messages.push(user("u2", 3));
+        let third = convert(messages.clone()).await;
+        assert_eq!(&third[..second.len()], &second[..]);
+
+        // Another step in the new turn also only extends the transcript.
+        messages.push(assistant(4));
+        let fourth = convert(messages.clone()).await;
+        assert_eq!(&fourth[..third.len()], &third[..]);
+
+        // When the interval elapses, the fresh segment is appended at the tail
+        // and the whole previous prompt is still its prefix.
+        *offset.lock().expect("clock lock") = TIME_CONTEXT_INTERVAL;
+        let refreshed = convert(messages).await;
+        assert_eq!(&refreshed[..fourth.len()], &fourth[..]);
+        assert_eq!(refreshed.len(), fourth.len() + 1);
     }
 
     #[test]
@@ -2844,6 +3110,60 @@ mod tests {
     }
 
     #[test]
+    fn stamp_run_metrics_writes_a_timing_sidecar() {
+        fn assistant() -> AgentMessage {
+            AgentMessage::Assistant(Box::new(rpi_ai::types::AssistantMessage::empty(
+                Api::OpenaiCompletions,
+                "opencode-go",
+                "deepseek-v4.1-flash",
+                8,
+            )))
+        }
+
+        let mut messages = vec![
+            AgentMessage::User(UserMessage::new(UserContent::Text("hi".into()), 0)),
+            assistant(),
+            AgentMessage::Custom(CustomMessage::new(
+                crate::history::USAGE_CUSTOM_ROLE,
+                Vec::new(),
+                json!({"durationMs": 1}),
+                1,
+            )),
+        ];
+        stamp_run_metrics(
+            &mut messages,
+            1,
+            CallUsage {
+                input: 670,
+                output: 164,
+                cache_read: 8_320,
+                cache_write: 0,
+                total: 9_154,
+            },
+            Some(1_650),
+            2_360,
+            4_010,
+            "opencode-go",
+            "deepseek-v4.1-flash",
+        );
+
+        assert_eq!(messages.len(), 3);
+        let last = messages[1].as_assistant().unwrap();
+        assert_eq!(last.usage.cache_read, 8_320);
+        match &messages[2] {
+            AgentMessage::Custom(custom) => {
+                assert_eq!(custom.role, crate::history::USAGE_CUSTOM_ROLE);
+                assert_eq!(custom.data["provider"], "opencode-go");
+                assert_eq!(custom.data["model"], "deepseek-v4.1-flash");
+                assert_eq!(custom.data["firstTokenMs"], 1_650);
+                assert_eq!(custom.data["decodeMs"], 2_360);
+                assert_eq!(custom.data["durationMs"], 4_010);
+            }
+            other => panic!("expected usage sidecar, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn provider_cache_is_merged_into_the_local_estimate() {
         let mut provider = rpi_ai::types::Usage::zero();
         provider.cache_read = 1_200;
@@ -2890,6 +3210,168 @@ mod tests {
         assert_eq!(timing.run_tokens().cache_read, 1_200);
         assert_eq!(timing.run_tokens().input, 1_800);
         assert_eq!(timing.run_tokens().total, 1_800 + 1_200 + 100);
+    }
+
+    fn pump_events(
+        timing: &mut StreamTiming,
+        events: impl IntoIterator<Item = AgentEvent>,
+    ) -> Vec<ChatEvent> {
+        let (tx, mut rx) = broadcast::channel(32);
+        let mut turn = 0u64;
+        let mut run_started = Instant::now();
+        for event in events {
+            handle_agent_event(
+                event,
+                &tx,
+                &mut turn,
+                &mut run_started,
+                timing,
+                "opencode-go",
+                "deepseek-v4.1-flash",
+            );
+        }
+        drop(tx);
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    fn assistant_usage(input: i64, cache_read: i64, output: i64) -> AgentMessage {
+        let mut message = rpi_ai::types::AssistantMessage::empty(
+            Api::OpenaiCompletions,
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            0,
+        );
+        message.usage.input = input;
+        message.usage.cache_read = cache_read;
+        message.usage.output = output;
+        message.usage.total_tokens = input + cache_read + output;
+        AgentMessage::Assistant(Box::new(message))
+    }
+
+    fn context_notes(events: &[ChatEvent]) -> Vec<&ChatEvent> {
+        events
+            .iter()
+            .filter(|event| matches!(event, ChatEvent::Context { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn message_end_merges_provider_cache_and_agent_end_does_not_refold() {
+        let mut timing = StreamTiming::new(Instant::now());
+        timing.record_input(3_000);
+        let events = pump_events(
+            &mut timing,
+            [
+                AgentEvent::MessageEnd {
+                    message_id: None,
+                    message: assistant_usage(1_800, 1_200, 40),
+                },
+                AgentEvent::AgentEnd { messages: vec![] },
+            ],
+        );
+
+        assert!(!timing.has_open_call());
+        assert_eq!(timing.run_tokens().cache_read, 1_200);
+        assert_eq!(timing.run_tokens().input, 1_800);
+        match context_notes(&events).as_slice() {
+            [ChatEvent::Context {
+                cache_read_tokens: Some(1_200),
+                input_tokens: Some(1_800),
+                ..
+            }] => {}
+            other => panic!("expected one cached context note, got {other:?}"),
+        }
+        match events.last() {
+            Some(ChatEvent::Done {
+                cache_read_tokens: Some(1_200),
+                input_tokens: Some(1_800),
+                ..
+            }) => {}
+            other => panic!("expected done to keep the cache, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_message_end_does_not_fold_an_open_call() {
+        let mut timing = StreamTiming::new(Instant::now());
+        timing.record_input(3_000);
+        let events = pump_events(
+            &mut timing,
+            [AgentEvent::MessageEnd {
+                message_id: None,
+                message: AgentMessage::User(UserMessage::new(UserContent::Text("hi".into()), 0)),
+            }],
+        );
+
+        assert!(timing.has_open_call());
+        assert!(context_notes(&events).is_empty());
+        assert_eq!(timing.run_tokens().total, 0);
+    }
+
+    #[test]
+    fn agent_end_without_message_end_keeps_the_local_estimate() {
+        let mut timing = StreamTiming::new(Instant::now());
+        timing.record_input(3_000);
+        let events = pump_events(&mut timing, [AgentEvent::AgentEnd { messages: vec![] }]);
+
+        assert!(!timing.has_open_call());
+        assert_eq!(timing.run_tokens(), CallUsage::local(3_000, 0));
+        match context_notes(&events).as_slice() {
+            [ChatEvent::Context {
+                input_tokens: Some(3_000),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                ..
+            }] => {}
+            other => panic!("expected a local-only context note, got {other:?}"),
+        }
+        match events.last() {
+            Some(ChatEvent::Done {
+                cache_read_tokens: None,
+                input_tokens: Some(3_000),
+                ..
+            }) => {}
+            other => panic!("expected done to omit zero cache, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn two_message_ends_accumulate_provider_cache() {
+        let mut timing = StreamTiming::new(Instant::now());
+        timing.record_input(3_000);
+        timing.record_input(3_100);
+        let events = pump_events(
+            &mut timing,
+            [
+                AgentEvent::MessageEnd {
+                    message_id: None,
+                    message: assistant_usage(1_800, 1_200, 10),
+                },
+                AgentEvent::MessageEnd {
+                    message_id: None,
+                    message: assistant_usage(600, 2_500, 20),
+                },
+                AgentEvent::AgentEnd { messages: vec![] },
+            ],
+        );
+
+        assert!(!timing.has_open_call());
+        let notes = context_notes(&events);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(timing.run_tokens().cache_read, 3_700);
+        assert_eq!(timing.run_tokens().input, 2_400);
+        match events.last() {
+            Some(ChatEvent::Done {
+                cache_read_tokens: Some(3_700),
+                input_tokens: Some(2_400),
+                ..
+            }) => {}
+            other => panic!("expected summed cache on done, got {other:?}"),
+        }
     }
 
     #[test]

@@ -81,7 +81,6 @@ export const en: Record<LocaleKey, string> = {
   "usage.cacheHit": "Cache hit",
   "usage.uncachedInput": "Uncached input",
   "usage.cacheRead": "Cache read",
-  "usage.cacheWrite": "Cache write",
   "usage.output": "Output",
   "usage.input": "Input",
   "usage.total": "Total",
