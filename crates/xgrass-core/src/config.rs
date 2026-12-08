@@ -16,8 +16,34 @@
 
 use std::path::{Path, PathBuf};
 
-use rpi_ai::types::ThinkingLevel;
 use xgrass_sandbox::SandboxMode;
+
+/// Reasoning effort vocabulary shared with the harness and the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingLevel {
+    #[default]
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
 
 /// Folder name used when `XGRASS_HOME` is not set.
 pub const HOME_DIR_NAME: &str = ".xgrass-chat";
@@ -180,15 +206,7 @@ fn default_workdir_for(data_dir: &Path) -> PathBuf {
 }
 
 pub fn thinking_name(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh => "xhigh",
-        ThinkingLevel::Max => "max",
-    }
+    level.as_str()
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {

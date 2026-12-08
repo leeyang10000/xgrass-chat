@@ -96,6 +96,61 @@ fn chat_cancel_question(state: State<'_, AppState>, request_id: String) -> Resul
 }
 
 #[tauri::command]
+fn chat_set_mode(state: State<'_, AppState>, active: bool) -> Value {
+    state.service.set_mode(active)
+}
+
+#[tauri::command]
+fn chat_answer_plan_review(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+    feedback: Option<String>,
+) -> Result<(), String> {
+    state
+        .service
+        .answer_plan_review(&request_id, approved, feedback)
+}
+
+#[tauri::command]
+fn chat_user_terminal_list(state: State<'_, AppState>) -> Value {
+    state.service.user_terminal_list()
+}
+
+#[tauri::command]
+fn chat_user_terminal_create(
+    state: State<'_, AppState>,
+    name: Option<String>,
+) -> Result<Value, String> {
+    state.service.user_terminal_create(name)
+}
+
+#[tauri::command]
+fn chat_user_terminal_input(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<(), String> {
+    state.service.user_terminal_input(&id, &text)
+}
+
+#[tauri::command]
+fn chat_user_terminal_read(
+    state: State<'_, AppState>,
+    id: String,
+    lines: Option<usize>,
+) -> Result<Value, String> {
+    state
+        .service
+        .user_terminal_read(&id, lines.unwrap_or(500).clamp(1, 4000))
+}
+
+#[tauri::command]
+fn chat_user_terminal_close(state: State<'_, AppState>, id: String) {
+    state.service.user_terminal_close(&id)
+}
+
+#[tauri::command]
 fn chat_history(state: State<'_, AppState>) -> Value {
     state.service.history()
 }
@@ -430,6 +485,13 @@ fn main() {
             chat_answer_approval,
             chat_answer_question,
             chat_cancel_question,
+            chat_set_mode,
+            chat_answer_plan_review,
+            chat_user_terminal_list,
+            chat_user_terminal_create,
+            chat_user_terminal_input,
+            chat_user_terminal_read,
+            chat_user_terminal_close,
             chat_history,
             chat_meta,
             chat_schedules,

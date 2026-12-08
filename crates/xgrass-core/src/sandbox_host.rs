@@ -1,0 +1,655 @@
+//! Sandbox-backed `HostFs` / `HostShell` implementation.
+//!
+//! This is the harness-facing execution environment. File mutations pass the
+//! sandbox fence; shell commands run under
+//! the kernel confinement (or the plain OS shell in `danger-full-access`).
+//! Sandbox escalation is bound to one tool-call id and never expires on a
+//! timer, so a long job cannot silently lose its approved bypass.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use xgrass_harness::host::{
+    AppendFile, ExecutionError, ExecutionErrorCode, FileError, FileErrorCode, FileInfo, HostFs,
+    HostShell, ShellExecOptions, ShellOutput, ShellOverride, StdHostShell, HOST_PRIVATE_ENV,
+};
+use xgrass_sandbox::{CommandSpec, ExecError, ExecErrorKind, Sandbox};
+
+/// Sandbox-backed host used by harness tools and PTYs.
+pub struct SandboxedEnv {
+    cwd: PathBuf,
+    sandbox: Sandbox,
+    shell: StdHostShell,
+    temp_root: PathBuf,
+    harness_temp: Mutex<HashSet<PathBuf>>,
+    /// Approved tool-call ids; the set is cleared by `end_escalation`.
+    escalations: Mutex<HashSet<String>>,
+}
+
+impl SandboxedEnv {
+    /// Build a host for `cwd` under `sandbox`.
+    pub fn new(cwd: impl Into<PathBuf>, sandbox: Sandbox) -> Self {
+        let cwd = cwd.into();
+        let temp_root = std::env::temp_dir().join(format!(
+            "xgrass-harness-env-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        Self {
+            cwd,
+            sandbox,
+            shell: StdHostShell,
+            temp_root,
+            harness_temp: Mutex::new(HashSet::new()),
+            escalations: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// The underlying sandbox.
+    pub fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
+    }
+
+    /// Let one approved tool call bypass the sandbox until it finishes.
+    pub fn begin_escalation(&self, tool_call_id: &str) {
+        self.escalations
+            .lock()
+            .expect("escalation lock")
+            .insert(tool_call_id.to_string());
+    }
+
+    /// Clear the bypass for one finished tool call.
+    pub fn end_escalation(&self, tool_call_id: &str) {
+        self.escalations
+            .lock()
+            .expect("escalation lock")
+            .remove(tool_call_id);
+    }
+
+    /// Whether any tool call currently holds an approved escalation.
+    pub fn is_escalated(&self) -> bool {
+        !self.escalations.lock().expect("escalation lock").is_empty()
+    }
+
+    fn fence(&self, path: &Path) -> Result<(), FileError> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        };
+        let key = xgrass_sandbox::canonical_key(&absolute);
+        if self.is_harness_temp(&key) || self.is_escalated() {
+            return Ok(());
+        }
+        self.sandbox.check_write(&absolute).map_err(|_| {
+            FileError::new(
+                FileErrorCode::PermissionDenied,
+                format!(
+                    "[sandbox: file access denied under {} mode]",
+                    self.sandbox.mode().as_str()
+                ),
+            )
+            .with_path(absolute)
+        })
+    }
+
+    fn register_harness_temp(&self, path: &Path) {
+        let key = xgrass_sandbox::canonical_key(path);
+        let mut registered = self.harness_temp.lock().expect("harness temp lock");
+        if let Some(parent) = key.parent() {
+            registered.insert(parent.to_path_buf());
+        }
+        registered.insert(key);
+    }
+
+    fn is_harness_temp(&self, key: &Path) -> bool {
+        self.harness_temp
+            .lock()
+            .expect("harness temp lock")
+            .iter()
+            .any(|root| xgrass_sandbox::is_path_under(key, root))
+    }
+
+    fn map_exec_error(error: ExecError) -> ExecutionError {
+        let code = match error.kind {
+            ExecErrorKind::Unavailable | ExecErrorKind::RunnerFailed => {
+                ExecutionErrorCode::ShellUnavailable
+            }
+            ExecErrorKind::Aborted => ExecutionErrorCode::Aborted,
+            ExecErrorKind::Timeout => ExecutionErrorCode::Timeout,
+            ExecErrorKind::Spawn => ExecutionErrorCode::SpawnError,
+        };
+        ExecutionError::new(code, error.message)
+    }
+}
+
+#[async_trait]
+impl HostFs for SandboxedEnv {
+    fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    fn native_file_path(&self, path: &str) -> PathBuf {
+        let path = path.trim().strip_prefix("file://").unwrap_or(path.trim());
+        // A POSIX-looking `/c:/dir` path originated on Windows.
+        #[cfg(windows)]
+        if let Some(rest) = path.strip_prefix('/') {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+        PathBuf::from(path)
+    }
+
+    async fn read_text_file(&self, path: &str) -> Result<String, FileError> {
+        let path = self.absolute_path(path);
+        std::fs::read_to_string(&path).map_err(|error| FileError::io(error, path))
+    }
+
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String, FileError> {
+        let path = self.absolute_path(path);
+        let bytes = std::fs::read(&path).map_err(|error| FileError::io(error, path))?;
+        let slice = if bytes.len() > max_bytes {
+            &bytes[..max_bytes]
+        } else {
+            &bytes[..]
+        };
+        Ok(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    async fn read_text_lines(&self, path: &str) -> Result<Vec<String>, FileError> {
+        Ok(self
+            .read_text_file(path)
+            .await?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn read_binary_file(&self, path: &str) -> Result<Vec<u8>, FileError> {
+        let path = self.absolute_path(path);
+        std::fs::read(&path).map_err(|error| FileError::io(error, path))
+    }
+
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| FileError::io(error, parent))?;
+        }
+        std::fs::write(&path, content).map_err(|error| FileError::io(error, path))
+    }
+
+    async fn write_new_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| FileError::io(error, parent))?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| FileError::io(error, &path))?;
+        std::io::Write::write_all(&mut file, content).map_err(|error| FileError::io(error, path))
+    }
+
+    async fn append_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| FileError::io(error, &path))?;
+        std::io::Write::write_all(&mut file, content).map_err(|error| FileError::io(error, path))
+    }
+
+    fn open_append_file(&self, path: &str) -> Result<Box<dyn AppendFile>, FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| FileError::io(error, path))?;
+        Ok(Box::new(file))
+    }
+
+    async fn truncate_file(&self, path: &str) -> Result<(), FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map(|_| ())
+            .map_err(|error| FileError::io(error, path))
+    }
+
+    async fn rename_file(&self, from: &str, to: &str) -> Result<(), FileError> {
+        let from = self.absolute_path(from);
+        let to = self.absolute_path(to);
+        self.fence(&from)?;
+        self.fence(&to)?;
+        std::fs::rename(&from, &to).map_err(|error| FileError::io(error, from))
+    }
+
+    async fn file_info(&self, path: &str) -> Result<FileInfo, FileError> {
+        let path = self.absolute_path(path);
+        let metadata = std::fs::metadata(&path).map_err(|error| FileError::io(error, &path))?;
+        Ok(FileInfo {
+            path: path.clone(),
+            is_file: metadata.is_file(),
+            is_dir: metadata.is_dir(),
+            len: metadata.len(),
+            modified_ms: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64),
+        })
+    }
+
+    async fn list_dir(&self, path: &str) -> Result<Vec<String>, FileError> {
+        let path = self.absolute_path(path);
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&path).map_err(|error| FileError::io(error, &path))? {
+            let entry = entry.map_err(|error| FileError::io(error, &path))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    async fn has_file_with_suffix(&self, dir: &str, suffix: &str) -> Result<bool, FileError> {
+        let dir = self.absolute_path(dir);
+        let entries = std::fs::read_dir(&dir).map_err(|error| FileError::io(error, &dir))?;
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(suffix)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn canonical_path(&self, path: &str) -> Result<PathBuf, FileError> {
+        let path = self.absolute_path(path);
+        match std::fs::canonicalize(&path) {
+            Ok(path) => Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                    let parent =
+                        std::fs::canonicalize(parent).map_err(|error| FileError::io(error, parent))?;
+                    Ok(parent.join(name))
+                } else {
+                    Err(FileError::io(error, path))
+                }
+            }
+            Err(error) => Err(FileError::io(error, path)),
+        }
+    }
+
+    async fn exists(&self, path: &str) -> bool {
+        self.absolute_path(path).exists()
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        std::fs::create_dir_all(&path).map_err(|error| FileError::io(error, path))
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), FileError> {
+        let path = self.absolute_path(path);
+        self.fence(&path)?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(FileError::io(error, &path)),
+        };
+        if metadata.is_dir() {
+            std::fs::remove_dir_all(&path).map_err(|error| FileError::io(error, path))
+        } else {
+            std::fs::remove_file(&path).map_err(|error| FileError::io(error, path))
+        }
+    }
+
+    async fn create_temp_dir(&self) -> Result<PathBuf, FileError> {
+        std::fs::create_dir_all(&self.temp_root)
+            .map_err(|error| FileError::io(error, &self.temp_root))?;
+        let path = self.temp_root.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&path).map_err(|error| FileError::io(error, path.clone()))?;
+        self.register_harness_temp(&path);
+        Ok(path)
+    }
+
+    async fn create_temp_file(&self) -> Result<PathBuf, FileError> {
+        std::fs::create_dir_all(&self.temp_root)
+            .map_err(|error| FileError::io(error, &self.temp_root))?;
+        let path = self
+            .temp_root
+            .join(format!("{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::File::create(&path).map_err(|error| FileError::io(error, path.clone()))?;
+        self.register_harness_temp(&path);
+        Ok(path)
+    }
+
+    async fn cleanup(&self) {
+        let _ = std::fs::remove_dir_all(&self.temp_root);
+        self.shell.cleanup().await;
+    }
+}
+
+#[async_trait]
+impl HostShell for SandboxedEnv {
+    async fn exec(
+        &self,
+        command: &str,
+        options: ShellExecOptions,
+    ) -> Result<ShellOutput, ExecutionError> {
+        if !self.sandbox.is_confined() || self.is_escalated() {
+            return self.shell.exec(command, options).await;
+        }
+
+        let ShellExecOptions {
+            shell,
+            cwd,
+            env,
+            inherit_env,
+            timeout,
+            cancel,
+            on_stdout,
+            on_stderr,
+        } = options;
+
+        let (program, args) = match shell {
+            Some(ShellOverride { mut args, program }) => {
+                args.push(command.to_string());
+                (PathBuf::from(program), args)
+            }
+            None => match resolve_bash() {
+                Some(program) => (program, vec!["-c".to_string(), command.to_string()]),
+                None => {
+                    return Err(ExecutionError::new(
+                        ExecutionErrorCode::ShellUnavailable,
+                        "bash was not found on this host",
+                    ))
+                }
+            },
+        };
+        let msys = looks_like_msys(&program);
+
+        let mut child_env: HashMap<String, String> = HashMap::new();
+        if inherit_env {
+            for (name, value) in std::env::vars_os() {
+                let name = name.to_string_lossy().into_owned();
+                if HOST_PRIVATE_ENV.contains(&name.as_str()) {
+                    continue;
+                }
+                child_env.insert(name, value.to_string_lossy().into_owned());
+            }
+        }
+        for (name, value) in env {
+            if HOST_PRIVATE_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            child_env.insert(name, value);
+        }
+
+        let spec = CommandSpec {
+            program,
+            args,
+            cwd: cwd.unwrap_or_else(|| self.cwd.clone()),
+            env: child_env,
+            // The host environment was already copied with private entries removed.
+            inherit_env: false,
+            msys,
+        };
+        let timeout = timeout.filter(|duration| !duration.is_zero());
+
+        let mut stdout_cb = |text: &str| {
+            if let Some(callback) = on_stdout.as_ref() {
+                callback(text);
+            }
+        };
+        let mut stderr_cb = |text: &str| {
+            if let Some(callback) = on_stderr.as_ref() {
+                callback(text);
+            }
+        };
+
+        let output = self
+            .sandbox
+            .exec(
+                spec,
+                timeout,
+                cancel.as_ref(),
+                &mut stdout_cb,
+                &mut stderr_cb,
+            )
+            .await
+            .map_err(Self::map_exec_error)?;
+
+        Ok(ShellOutput {
+            stdout: output.stdout,
+            stderr: output.stderr,
+            exit_code: output.exit_code,
+        })
+    }
+
+    async fn cleanup(&self) {
+        self.shell.cleanup().await;
+    }
+}
+
+/// Locate bash: `XGRASS_BASH_PATH`, then the usual Git-for-Windows locations or
+/// `bash` on PATH.
+pub fn resolve_bash() -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("XGRASS_BASH_PATH") {
+        let path = PathBuf::from(configured);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if cfg!(windows) {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(variable) {
+                candidates.push(PathBuf::from(root).join("Git/bin/bash.exe"));
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let git = dir.join("git.exe");
+                if git.is_file() {
+                    if let Some(root) = dir.parent() {
+                        candidates.push(root.join("bin/bash.exe"));
+                    }
+                }
+            }
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let names = if cfg!(windows) {
+        vec!["bash.exe", "bash"]
+    } else {
+        vec!["bash", "sh"]
+    };
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                let lowered = candidate.to_string_lossy().to_ascii_lowercase();
+                if lowered.contains("system32\\bash") || lowered.contains("sysnative\\bash") {
+                    continue;
+                }
+                return Some(candidate);
+            }
+        }
+    }
+    for candidate in ["/bin/bash", "/bin/sh"] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// MSYS2/Cygwin binaries need the sandbox's compatibility token.
+fn looks_like_msys(program: &Path) -> bool {
+    let lowered = program.to_string_lossy().to_ascii_lowercase();
+    let name = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "bash.exe" | "sh.exe" | "dash.exe" | "uname.exe" | "grep.exe" | "sed.exe" | "awk.exe"
+    ) || lowered.contains("\\usr\\bin\\")
+        || lowered.contains("\\msys")
+        || lowered.contains("\\cygwin")
+        || lowered.contains("/usr/bin/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xgrass_sandbox::SandboxMode;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xgrass-host-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn env_for(dir: &Path, mode: SandboxMode) -> SandboxedEnv {
+        let sandbox = Sandbox::new(mode, dir).unwrap();
+        SandboxedEnv::new(dir, sandbox)
+    }
+
+    #[tokio::test]
+    async fn file_fence_allows_the_workspace_and_denies_the_sibling() {
+        let dir = temp_dir();
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let env = env_for(&workspace, SandboxMode::WorkspaceWrite);
+
+        env.write_file("inside.txt", b"ok").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("inside.txt")).unwrap(),
+            "ok"
+        );
+
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(format!("xgrass-outside-{}.txt", uuid::Uuid::new_v4()));
+        let error = env
+            .write_file(&outside.to_string_lossy(), b"no")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, FileErrorCode::PermissionDenied);
+        assert!(error
+            .message
+            .contains("[sandbox: file access denied under workspace-write mode]"));
+        assert!(!outside.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_only_denies_the_write_tool_even_inside_the_workspace() {
+        let dir = temp_dir();
+        let env = env_for(&dir, SandboxMode::ReadOnly);
+        let error = env.write_file("blocked.txt", b"no").await.unwrap_err();
+        assert_eq!(error.code, FileErrorCode::PermissionDenied);
+        assert!(error
+            .message
+            .contains("[sandbox: file access denied under read-only mode]"));
+        assert!(!dir.join("blocked.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_active_escalation_bypasses_the_fence_until_its_call_ends() {
+        let dir = temp_dir();
+        let env = env_for(&dir, SandboxMode::ReadOnly);
+        env.begin_escalation("call-1");
+        env.write_file("approved.txt", b"ok").await.unwrap();
+        env.end_escalation("call-1");
+        let error = env.write_file("denied.txt", b"no").await.unwrap_err();
+        assert_eq!(error.code, FileErrorCode::PermissionDenied);
+        assert!(!dir.join("denied.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn full_access_does_not_fence() {
+        let dir = temp_dir();
+        let env = env_for(&dir, SandboxMode::DangerFullAccess);
+        env.write_file("allowed.txt", b"ok").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("allowed.txt")).unwrap(),
+            "ok"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn confined_shell_filters_host_private_environment() {
+        let dir = temp_dir();
+        let env = env_for(&dir, SandboxMode::WorkspaceWrite);
+        std::env::set_var("XGRASS_SESSION_ID", "hidden");
+        let shell = if cfg!(windows) {
+            ShellOverride {
+                program: std::env::var_os("ComSpec")
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "cmd.exe".into()),
+                args: vec!["/d".into(), "/c".into()],
+            }
+        } else {
+            ShellOverride {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into()],
+            }
+        };
+        let output = env
+            .exec(
+                if cfg!(windows) {
+                    "echo %XGRASS_SESSION_ID%"
+                } else {
+                    "echo $XGRASS_SESSION_ID"
+                },
+                ShellExecOptions {
+                    shell: Some(shell),
+                    cwd: Some(dir.clone()),
+                    inherit_env: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        std::env::remove_var("XGRASS_SESSION_ID");
+        assert!(!output.stdout.contains("hidden"), "stdout={:?}", output.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

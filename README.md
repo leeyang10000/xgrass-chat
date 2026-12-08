@@ -14,7 +14,7 @@
 - Rust 1.89+（含 Cargo）
 - Node.js 20+、pnpm
 - Windows 上运行 Tauri 需要 WebView2
-- `rpi-agent` / `rpi-ai` / `rpi-tools` / `rpi-harness` 使用 crates.io `=1.1.0`，MCP 使用 `rpi-mcp-core = 0.1.5`，不再依赖本地 `D:\pi-rust`
+- LLM、工具、JSONL session、subagent、jobs 与 PTY 由本仓库的 `crates/xgrass-harness` 提供（对齐 DeepSeek Harness 契约，不依赖 Node 运行时）
 
 ```bash
 npm install              # 根目录的 @tauri-apps/cli
@@ -85,42 +85,34 @@ npm run tauri dev
 
 ## Skills
 
-使用 rpi-harness 的标准 `SKILL.md` 格式（YAML frontmatter + Markdown 正文）。启动时按项目优先顺序加载：
+使用标准 `SKILL.md` 格式（YAML frontmatter + Markdown 正文）。启动时按项目优先顺序加载：
 
 1. `XGRASS_SKILLS_DIR`（可用 `;` 分隔多个目录）
 2. `<workdir>/.xgrass-chat/skills`
-3. `<workdir>/.rpi/skills`（旧路径，只读回退）
-4. `<workdir>/.agents/skills`（旧路径，只读回退）
-5. `<workdir>/.claude/skills`（旧路径，只读回退）
-6. `~/.rpi/agent/skills`
-7. `~/.agents/skills`
-8. `~/.claude/skills`
+3. `<workdir>/.agents/skills`
+4. `~/.agents/skills`
 
-同名 skill 项目目录优先。加载后的列表会以 `<available_skills>` 写入 system prompt，模型会按需用 `read` 读取完整的 `SKILL.md`。
+同名 skill 项目目录优先。列表以 `<available_skills>` 写入 system prompt；模型调用 `skill` 工具按名字加载完整内容，不再用 `read` 猜路径。输入 `/name` 只对用户消息生效，未知或不可模型调用的名字保持普通文本。
 
 ```text
 workspace/
   .xgrass-chat/skills/review/SKILL.md
 ```
 
-添加或修改 skill 后重启应用生效。
+保存设置或技能开关会立即重建运行时，不需要重启。
 
 ## MCP
 
-MCP 使用 `rpi-mcp-core` 的持久 stdio / Streamable HTTP 连接。模型可调用：
+MCP 使用 `rmcp` 的持久 stdio / Streamable HTTP 连接。每个服务初始只暴露 `mcp__{server}__load_tools`；模型调用后才把该服务的工具加入 schema。另有：
 
-- `mcp_list`：列出配置的服务，或发现某个服务的工具
-- `mcp_call`：调用 `server`/`url` 上的 `tool`，传 `arguments`
-- `mcp_resource`：`list` / `read` / `subscribe` / `unsubscribe` 资源
+- `list_mcp_resources` / `list_mcp_resource_templates` / `read_mcp_resource`
 
 配置查找顺序：
 
 1. `XGRASS_MCP_CONFIG`
 2. `<workdir>/.xgrass-chat/mcp.json`
-3. `<workdir>/.rpi/mcp.json`（旧路径，只读回退）
-4. `<workdir>/.mcp.json`
-5. `~/.rpi/agent/mcp.json`
-6. `~/.xgrass/mcp.json`
+3. `<workdir>/.mcp.json`
+4. `~/.xgrass/mcp.json`
 
 示例 `.xgrass-chat/mcp.json`：
 
@@ -142,7 +134,7 @@ MCP 使用 `rpi-mcp-core` 的持久 stdio / Streamable HTTP 连接。模型可�
 }
 ```
 
-`rpi-mcp-core` 会校验工具目录、超时、消息大小，并复用连接。配置修改后下一次工具调用生效。
+`rmcp` 负责握手、协议版本与连接复用。配置修改会重建运行时，下一次工具调用生效。
 
 ## 提醒（完整 RRULE 子集）
 
@@ -164,22 +156,29 @@ RRULE:FREQ=DAILY;COUNT=1
 
 到期时：空闲则作为新的 `prompt_message`，忙则进入 `follow_up`；停机期间漏掉的多次只投递最近一次。投递消息以 `[SCHEDULE REMINDER]` 开头，带 `schedule_id` / `occurrence_at` / `reminder_prompt`。
 
+## Plan、todo、jobs 与终端
+
+- **Plan 模式**：composer 的 `Agent` / `Plan` chip 切换。Plan 只允许只读工具；模型用 `exit_plan_mode` 提交计划，用户可批准、继续规划或关闭计划卡。`todo_write` 使用 `id` / `merge` / `cancelled` 协议。
+- **Jobs**：`bash` / `pwsh` / `terminal_send` 可后台运行；`job_list` / `job_output` / `job_kill` 管理。完成通知按 wakeup 语义投递（空闲开新 turn，忙则注入下一步）。
+- **终端**：`terminal_open` / `terminal_send` / `terminal_read` / `terminal_signal` / `terminal_close` 是 agent 自己的持久 PTY；侧栏终端由用户控制，模型只能用 `user_terminal_list` / `user_terminal_read` 查看，用户第一次按键即接管。
+- **Subagent**：`subagent` / `subagent_fork` / `list_agents` / `send_message` / `wait_agent` / `interrupt_agent` 提供树状委派与完成通知。
+
 ## 数据
 
 `~/.xgrass-chat/xgrass.db`（SQLite，WAL）保存：
 
-- `messages`：本会话的 `AgentMessage` 历史，启动时重新载入。
-- `schedules`：提醒记录；重启后重装下一次触发。
 - `settings`：提供商列表（含各自的 API Key）、当前提供商/模型、工作目录、Thinking、theme 与 palette。
-- `meta`：迁移标记。
+- `schedules`：提醒记录；重启后重装下一次触发。
+- `meta`：应用自己的标记。
 
-旧版本的 `transcript.json` / `schedules.json` / `settings.json` 会在表为空时导入一次，随后由 `meta` 标记保证不再重复导入。上传的文件保留在 `<workdir>/.xgrass-chat/uploads/`。
+会话历史是 append-only JSONL：`$XGRASS_HOME/sessions/--<cwd>--/<session-id>/session.v4.jsonl.zstd`，旁边有 `session.lock` 租约。没有 `messages` 表，也没有旧 `transcript.json` 导入。上传的文件保留在 `<workdir>/.xgrass-chat/uploads/`。
 
 ## 常用命令
 
 ```bash
-cargo test -p xgrass-core
-cargo check -p xgrass-core -p xgrass-web -p xgrass-chat
-pnpm --dir ui build
+cargo test -p xgrass-harness -p xgrass-core -p xgrass-sandbox
+cargo check -p xgrass-web -p xgrass-chat
+npm --prefix ui test
+npm --prefix ui run build
 npm run tauri dev
 ```

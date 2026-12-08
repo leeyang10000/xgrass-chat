@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Maximize2, Mic, Minimize2, Square } from "lucide-react";
 import type {
   ApprovalAsk,
+  PlanModeState,
+  PlanReviewAsk,
   ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
@@ -13,6 +15,8 @@ import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
 import { ModelPicker } from "./composer/ModelPicker";
 import { PermissionChip, type Permission } from "./composer/PermissionChip";
+import { PlanModeChip } from "./composer/PlanModeChip";
+import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { WorkdirChip } from "./composer/WorkdirChip";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
@@ -136,6 +140,11 @@ export function Composer({
   question,
   onAnswerQuestion,
   onCancelQuestion,
+  mode,
+  modeBusy,
+  onModeChange,
+  planReview,
+  onAnswerPlanReview,
 }: {
   running: boolean;
   value: string;
@@ -167,6 +176,11 @@ export function Composer({
   question?: QuestionAsk | null;
   onAnswerQuestion: (answers: QuestionAnswer[]) => void;
   onCancelQuestion: () => void;
+  mode: PlanModeState;
+  modeBusy?: boolean;
+  onModeChange: (active: boolean) => void;
+  planReview?: PlanReviewAsk | null;
+  onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
 }) {
   const { t } = useLocale();
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -623,6 +637,8 @@ export function Composer({
                 </button>
               </div>
             </div>
+          ) : planReview ? (
+            <PlanReviewCard ask={planReview} onAnswer={onAnswerPlanReview} />
           ) : question ? (
             <QuestionCard
               ask={question}
@@ -717,6 +733,7 @@ export function Composer({
                 />
               }
             />
+            <PlanModeChip mode={mode} busy={modeBusy} onChange={onModeChange} />
             <PermissionChip
               value={permission}
               busy={permissionBusy}

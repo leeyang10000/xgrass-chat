@@ -6,11 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-rpi-agent.workspace = true
-rpi-ai.workspace = true
-rpi-tools.workspace = true
-rpi-harness.workspace = true
-rpi-mcp-core.workspace = true
+xgrass-harness.workspace = true
 xgrass-sandbox.workspace = true
 yaml_serde.workspace = true
 tokio.workspace = true

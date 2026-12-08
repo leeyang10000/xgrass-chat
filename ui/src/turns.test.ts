@@ -4,10 +4,13 @@ import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
   applyContextUsage,
   applyDoneUsage,
+  applySubagent,
+  applyTodo,
   newAssistant,
+  settleSubagent,
   withLatestAssistant,
 } from "./turns.ts";
-import type { AssistantEntry, Entry } from "./types";
+import type { AssistantEntry, Entry, ToolStep } from "./types";
 
 const usage = {
   input_tokens: 16274,
@@ -146,6 +149,101 @@ test("an all-zero done never wipes the local numbers", () => {
   assert.deepEqual(settled.metrics, local.metrics);
   assert.equal(settled.metrics?.inputTokens, 120);
   assert.equal(settled.metrics?.outputTokens, 8);
+});
+
+function assistantWith(step: ToolStep): AssistantEntry {
+  return {
+    ...newAssistant(),
+    blocks: [{ kind: "process", id: "p1", steps: [step] }],
+  };
+}
+
+function firstTool(assistant: AssistantEntry): ToolStep {
+  const block = assistant.blocks[0];
+  assert.equal(block.kind, "process");
+  const step = (block as { steps: ToolStep[] }).steps[0];
+  assert.equal(step.kind, "tool");
+  return step;
+}
+
+test("todo events fill the checklist on the todo_write card", () => {
+  const assistant = assistantWith({
+    kind: "tool",
+    id: "t1",
+    name: "todo_write",
+    args: { todos: [{ id: "a", content: "one", status: "pending" }] },
+    content: "",
+    isError: false,
+    running: true,
+  });
+  const next = applyTodo(assistant, [
+    { id: "a", content: "one", status: "completed" },
+    { id: "b", content: "two", status: "in_progress" },
+  ]);
+  assert.deepEqual(firstTool(next).todos, [
+    { id: "a", content: "one", status: "completed" },
+    { id: "b", content: "two", status: "in_progress" },
+  ]);
+});
+
+test("subagent events attach to the delegation card and settle", () => {
+  let assistant = assistantWith({
+    kind: "tool",
+    id: "t1",
+    name: "subagent",
+    args: { description: "work", prompt: "go" },
+    content: "started subagent agent-1",
+    isError: false,
+    running: false,
+  });
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    childId: "c1",
+    status: "running",
+  });
+  assert.equal(firstTool(assistant).subagent?.name, "agent-1");
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "running",
+    event: "text-delta",
+    text: "hello ",
+  });
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "running",
+    event: "tool-start",
+    tool: "read",
+  });
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "running",
+    event: "tool-end",
+    tool: "read",
+  });
+  const trace = firstTool(assistant).subagent;
+  assert.equal(trace?.text, "hello ");
+  assert.deepEqual(trace?.tools, [{ name: "read", done: true }]);
+  const settled = settleSubagent(assistant, {
+    name: "agent-1",
+    stopReason: "completed",
+    closingMessage: "all done",
+  });
+  assert.equal(firstTool(settled).subagent?.status, "inactive");
+  assert.equal(firstTool(settled).subagent?.reason, "completed");
+});
+
+test("subagent events for an unknown child do not create a card", () => {
+  const assistant = assistantWith({
+    kind: "tool",
+    id: "t1",
+    name: "read",
+    args: {},
+    content: "",
+    isError: false,
+    running: false,
+  });
+  const next = applySubagent(assistant, { name: "ghost", event: "text-delta", text: "x" });
+  assert.equal(next, assistant);
 });
 
 test("a zero-token done still keeps route and timing", () => {

@@ -1,0 +1,757 @@
+//! Model-facing filesystem tools: read, write, edit, apply_patch, read_image.
+
+use std::path::Path;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::host::FileErrorCode;
+use crate::llm::{AttachmentRef, ContentBlock, ToolSchema};
+use crate::tool::{Tool, ToolContext, ToolOutcome};
+
+const READ_LINE_LIMIT: usize = 2000;
+const READ_WINDOW_BYTES: usize = 50 * 1024;
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolOutcome> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(name_hint(key), format!("missing string argument \"{key}\"")))
+}
+
+fn arg_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
+}
+
+fn arg_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn invalid(tool: &str, message: impl Into<String>) -> ToolOutcome {
+    ToolOutcome::failure(tool, "INVALID_ARGUMENTS", message)
+}
+
+fn name_hint(key: &str) -> &str {
+    if key == "file_path" {
+        "read"
+    } else {
+        "tool"
+    }
+}
+
+fn file_error(tool: &str, code: &str, error: crate::host::FileError) -> ToolOutcome {
+    let message = match &error.path {
+        Some(path) => format!("{code}: {}: {}", path.display(), error.message),
+        None => format!("{code}: {}", error.message),
+    };
+    ToolOutcome::failure(tool, code, message)
+}
+
+fn map_file_code(error: &crate::host::FileError, read: bool) -> &'static str {
+    match error.code {
+        FileErrorCode::NotFound if read => "FS_NOT_FOUND",
+        FileErrorCode::PermissionDenied => "FS_PERMISSION_DENIED",
+        FileErrorCode::InvalidPath => "FS_INVALID_PATH",
+        _ if read => "FS_READ_FAILED",
+        _ => "FS_WRITE_FAILED",
+    }
+}
+
+fn display_path(host: &dyn crate::host::HostFs, path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        host.cwd().join(path)
+    };
+    let display = absolute
+        .strip_prefix(host.cwd())
+        .unwrap_or(&absolute)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if display.is_empty() {
+        ".".to_string()
+    } else {
+        display
+    }
+}
+
+/// `read` tool.
+pub struct ReadTool;
+
+#[async_trait]
+impl Tool for ReadTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "read",
+            "Read a UTF-8 text file and return line-numbered content.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Path to read, resolved by the filesystem backend." },
+                    "offset": { "type": "number", "description": "1-based first line to return. Defaults to 1." },
+                    "limit": { "type": "number", "description": "Maximum number of lines to return. Defaults to 2000." }
+                },
+                "required": ["file_path"]
+            }),
+        )
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let path = match arg_str(&args, "file_path") {
+            Ok(path) => path,
+            Err(outcome) => return outcome,
+        };
+        let offset = arg_u64(&args, "offset").unwrap_or(1).max(1) as usize;
+        let limit = arg_u64(&args, "limit")
+            .unwrap_or(READ_LINE_LIMIT as u64)
+            .clamp(1, READ_LINE_LIMIT as u64) as usize;
+        let text = match ctx.host.read_text_file(path).await {
+            Ok(text) => text,
+            Err(error) => {
+                let code = map_file_code(&error, true);
+                return file_error("read", code, error);
+            }
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        if total == 0 {
+            let display = display_path(ctx.host.as_ref(), Path::new(path));
+            return ToolOutcome::success(format!(
+                "<path>{display}</path>\n<type>file</type>\n<content>\n</content>\nEnd of file - total 0 lines"
+            ));
+        }
+        if offset > total {
+            return ToolOutcome::failure(
+                "read",
+                "FS_NOT_FOUND",
+                format!("offset {offset} is beyond the end of the file ({total} lines)"),
+            );
+        }
+        let start = offset - 1;
+        let end = (start + limit).min(total);
+        let display = display_path(ctx.host.as_ref(), Path::new(path));
+        let mut content = String::new();
+        let mut bytes = 0usize;
+        let mut capped = false;
+        for (index, line) in lines[start..end].iter().enumerate() {
+            let line = truncate_line(line);
+            let entry = format!("{}: {}\n", start + index + 1, line);
+            if bytes + entry.len() > READ_WINDOW_BYTES {
+                capped = true;
+                break;
+            }
+            bytes += entry.len();
+            content.push_str(&entry);
+        }
+        let note = if capped {
+            format!(
+                "Output capped at {READ_WINDOW_BYTES} bytes. Use offset={} to continue.",
+                start + 1 + content.lines().count()
+            )
+        } else if end < total {
+            format!(
+                "Showing lines {}-{} of {total}. Use offset={} to continue.",
+                start + 1,
+                end,
+                end + 1
+            )
+        } else {
+            format!("End of file - total {total} lines")
+        };
+        ToolOutcome::success(format!(
+            "<path>{display}</path>\n<type>file</type>\n<content>\n{content}</content>\n{note}"
+        ))
+    }
+}
+
+fn truncate_line(line: &str) -> String {
+    if line.chars().count() <= READ_LINE_LIMIT {
+        return line.to_string();
+    }
+    let truncated: String = line.chars().take(READ_LINE_LIMIT).collect();
+    format!("{truncated}... (line truncated to {READ_LINE_LIMIT} chars)")
+}
+
+/// `write` tool.
+pub struct WriteTool;
+
+#[async_trait]
+impl Tool for WriteTool {
+    fn schema(&self) -> ToolSchema {
+        sandboxed_schema(
+            "write",
+            "Create or fully replace a UTF-8 text file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments." },
+                    "content": { "type": "string", "description": "Full UTF-8 text content to write." }
+                },
+                "required": ["file_path", "content"]
+            }),
+        )
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let path = match arg_str(&args, "file_path") {
+            Ok(path) => path,
+            Err(outcome) => return outcome,
+        };
+        let content = match arg_str(&args, "content") {
+            Ok(content) => content,
+            Err(outcome) => return outcome,
+        };
+        match ctx.host.write_file(path, content.as_bytes()).await {
+            Ok(()) => ToolOutcome::success(format!(
+                "Wrote {} bytes to {}",
+                content.len(),
+                display_path(ctx.host.as_ref(), Path::new(path))
+            )),
+            Err(error) => {
+                let code = map_file_code(&error, false);
+                file_error("write", code, error)
+            }
+        }
+    }
+}
+
+/// `edit` tool.
+pub struct EditTool;
+
+#[async_trait]
+impl Tool for EditTool {
+    fn schema(&self) -> ToolSchema {
+        sandboxed_schema(
+            "edit",
+            "Edit an existing UTF-8 text file by replacing literal text.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments." },
+                    "old_string": { "type": "string", "description": "Literal text to replace." },
+                    "new_string": { "type": "string", "description": "Literal replacement text. Use an empty string to delete the match." },
+                    "replace_all": { "type": "boolean", "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once." }
+                },
+                "required": ["file_path", "old_string", "new_string"]
+            }),
+        )
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let path = match arg_str(&args, "file_path") {
+            Ok(path) => path,
+            Err(outcome) => return outcome,
+        };
+        let old = match arg_str(&args, "old_string") {
+            Ok(old) => old,
+            Err(outcome) => return outcome,
+        };
+        let new = match arg_str(&args, "new_string") {
+            Ok(new) => new,
+            Err(outcome) => return outcome,
+        };
+        let replace_all = arg_bool(&args, "replace_all");
+        if old.is_empty() {
+            return ToolOutcome::failure("edit", "INVALID_ARGUMENTS", "old_string must not be empty");
+        }
+        let text = match ctx.host.read_text_file(path).await {
+            Ok(text) => text,
+            Err(error) => {
+                let code = map_file_code(&error, true);
+                return file_error("edit", code, error);
+            }
+        };
+        let count = text.matches(old).count();
+        if count == 0 {
+            return ToolOutcome::failure(
+                "edit",
+                "EDIT_NOT_FOUND",
+                format!("old_string was not found in {path}"),
+            );
+        }
+        if count > 1 && !replace_all {
+            return ToolOutcome::failure(
+                "edit",
+                "EDIT_MULTIPLE_MATCHES",
+                format!("old_string appears {count} times in {path}; add context or set replace_all"),
+            );
+        }
+        let updated = if replace_all {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        };
+        match ctx.host.write_file(path, updated.as_bytes()).await {
+            Ok(()) => ToolOutcome::success(format!(
+                "Edited {} ({} replacement{})",
+                display_path(ctx.host.as_ref(), Path::new(path)),
+                if replace_all { count } else { 1 },
+                if replace_all && count != 1 { "s" } else { "" }
+            )),
+            Err(error) => {
+                let code = map_file_code(&error, false);
+                file_error("edit", code, error)
+            }
+        }
+    }
+}
+
+fn sandboxed_schema(name: &str, description: &str, mut parameters: Value) -> ToolSchema {
+    if let Some(properties) = parameters
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "sandbox_permissions".into(),
+            json!({
+                "type": "string",
+                "enum": ["read-only", "workspace-write", "danger-full-access"],
+                "description": "Request a stronger sandbox mode for this call. A request at or below the current mode is a no-op; a stronger mode requires user approval and a non-empty justification."
+            }),
+        );
+        properties.insert(
+            "justification".into(),
+            json!({
+                "type": "string",
+                "description": "One-sentence reason shown to the user when requesting stronger sandbox permissions."
+            }),
+        );
+    }
+    ToolSchema::new(name, description, parameters)
+}
+
+/// `apply_patch` tool.
+pub struct ApplyPatchTool;
+
+#[async_trait]
+impl Tool for ApplyPatchTool {
+    fn schema(&self) -> ToolSchema {
+        sandboxed_schema(
+            "apply_patch",
+            "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Patch text: start with *** Begin Patch and end with *** End Patch. Use *** Add File: path with + lines; *** Update File: path, optionally followed by *** Move to: path, with @@ or @@ context and space-prefixed context, + added, or - removed lines; *** End of File anchors the last hunk to the file end. Use *** Delete File: path to delete. Paths are relative to the Session working directory." }
+                },
+                "required": ["input"]
+            }),
+        )
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let input = match arg_str(&args, "input") {
+            Ok(input) => input,
+            Err(outcome) => return outcome,
+        };
+        let operations = match parse_patch(input) {
+            Ok(operations) => operations,
+            Err(message) => return ToolOutcome::failure("apply_patch", "PATCH_INVALID", message),
+        };
+        for operation in operations {
+            if let Err(message) = apply_operation(ctx, &operation).await {
+                return ToolOutcome::failure("apply_patch", "PATCH_FAILED", message);
+            }
+        }
+        ToolOutcome::success("Applied patch")
+    }
+}
+
+enum PatchOp {
+    Add {
+        path: String,
+        lines: Vec<String>,
+    },
+    Delete {
+        path: String,
+    },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        hunks: Vec<Hunk>,
+    },
+}
+
+struct Hunk {
+    lines: Vec<(char, String)>,
+    end_of_file: bool,
+}
+
+fn parse_patch(input: &str) -> Result<Vec<PatchOp>, String> {
+    let lines: Vec<&str> = input.lines().collect();
+    if lines.first().map(|line| line.trim()) != Some("*** Begin Patch") {
+        return Err("patch must start with *** Begin Patch".into());
+    }
+    if lines.last().map(|line| line.trim()) != Some("*** End Patch") {
+        return Err("patch must end with *** End Patch".into());
+    }
+    let mut operations = Vec::new();
+    let mut index = 1;
+    while index < lines.len() - 1 {
+        let line = lines[index];
+        if let Some(path) = line.strip_prefix("*** Add File: ") {
+            index += 1;
+            let mut content = Vec::new();
+            while index < lines.len() - 1 && !lines[index].starts_with("*** ") {
+                let entry = lines[index];
+                content.push(entry.strip_prefix('+').unwrap_or(entry).to_string());
+                index += 1;
+            }
+            operations.push(PatchOp::Add {
+                path: path.to_string(),
+                lines: content,
+            });
+        } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+            operations.push(PatchOp::Delete {
+                path: path.to_string(),
+            });
+            index += 1;
+        } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+            index += 1;
+            let mut move_to = None;
+            if index < lines.len() - 1 {
+                if let Some(target) = lines[index].strip_prefix("*** Move to: ") {
+                    move_to = Some(target.to_string());
+                    index += 1;
+                }
+            }
+            let mut hunks: Vec<Hunk> = Vec::new();
+            let mut current: Option<Hunk> = None;
+            while index < lines.len() - 1 {
+                let entry = lines[index];
+                if entry.starts_with("*** ") && !entry.starts_with("*** End of File") {
+                    break;
+                }
+                if entry.starts_with("@@") {
+                    if let Some(hunk) = current.take() {
+                        hunks.push(hunk);
+                    }
+                    current = Some(Hunk {
+                        lines: Vec::new(),
+                        end_of_file: false,
+                    });
+                } else if entry == "*** End of File" {
+                    if let Some(hunk) = current.as_mut() {
+                        hunk.end_of_file = true;
+                    }
+                } else {
+                    let hunk = current
+                        .as_mut()
+                        .ok_or_else(|| "patch hunk line before its @@ header".to_string())?;
+                    let mut chars = entry.chars();
+                    let prefix = chars.next().unwrap_or(' ');
+                    let rest = chars.as_str().to_string();
+                    match prefix {
+                        ' ' | '+' | '-' => hunk.lines.push((prefix, rest)),
+                        _ => hunk.lines.push((' ', entry.to_string())),
+                    }
+                }
+                index += 1;
+            }
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            if hunks.is_empty() {
+                return Err(format!("update for {path} has no hunks"));
+            }
+            operations.push(PatchOp::Update {
+                path: path.to_string(),
+                move_to,
+                hunks,
+            });
+        } else if line.trim().is_empty() {
+            index += 1;
+        } else {
+            return Err(format!("unrecognized patch line: {line}"));
+        }
+    }
+    Ok(operations)
+}
+
+async fn apply_operation(ctx: &ToolContext, operation: &PatchOp) -> Result<(), String> {
+    match operation {
+        PatchOp::Add { path, lines } => {
+            let mut content = lines.join("\n");
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            ctx.host
+                .write_new_file(path, content.as_bytes())
+                .await
+                .map_err(|error| format!("add {path}: {}", error.message))
+        }
+        PatchOp::Delete { path } => ctx
+            .host
+            .remove(path)
+            .await
+            .map_err(|error| format!("delete {path}: {}", error.message)),
+        PatchOp::Update {
+            path,
+            move_to,
+            hunks,
+        } => {
+            let text = ctx
+                .host
+                .read_text_file(path)
+                .await
+                .map_err(|error| format!("read {path}: {}", error.message))?;
+            let had_trailing_newline = text.ends_with('\n');
+            let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            for hunk in hunks {
+                apply_hunk(&mut lines, hunk, path)?;
+            }
+            let mut updated = lines.join("\n");
+            if had_trailing_newline {
+                updated.push('\n');
+            }
+            let target = move_to.as_deref().unwrap_or(path);
+            if move_to.is_some() {
+                ctx.host
+                    .write_new_file(target, updated.as_bytes())
+                    .await
+                    .map_err(|error| format!("move {path} -> {target}: {}", error.message))?;
+                ctx.host
+                    .remove(path)
+                    .await
+                    .map_err(|error| format!("remove {path}: {}", error.message))?;
+            } else {
+                ctx.host
+                    .write_file(path, updated.as_bytes())
+                    .await
+                    .map_err(|error| format!("write {path}: {}", error.message))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn apply_hunk(lines: &mut Vec<String>, hunk: &Hunk, path: &str) -> Result<(), String> {
+    let old: Vec<String> = hunk
+        .lines
+        .iter()
+        .filter(|(prefix, _)| *prefix == ' ' || *prefix == '-')
+        .map(|(_, text)| text.clone())
+        .collect();
+    let new: Vec<String> = hunk
+        .lines
+        .iter()
+        .filter(|(prefix, _)| *prefix == ' ' || *prefix == '+')
+        .map(|(_, text)| text.clone())
+        .collect();
+    if old.is_empty() {
+        return Err(format!("empty hunk in {path}"));
+    }
+    let mut matches = Vec::new();
+    if old.len() <= lines.len() {
+        for start in 0..=lines.len() - old.len() {
+            if lines[start..start + old.len()] == old[..] {
+                matches.push(start);
+            }
+        }
+    }
+    if hunk.end_of_file {
+        matches.retain(|start| *start + old.len() == lines.len());
+    }
+    let start = match matches.len() {
+        0 => return Err(format!("hunk context was not found in {path}")),
+        1 => matches[0],
+        _ => return Err(format!("hunk context is ambiguous in {path}")),
+    };
+    lines.splice(start..start + old.len(), new);
+    Ok(())
+}
+
+/// `read_image` tool.
+pub struct ReadImageTool;
+
+#[async_trait]
+impl Tool for ReadImageTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "read_image",
+            "Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Path to the image file, resolved by the filesystem backend." }
+                },
+                "required": ["file_path"]
+            }),
+        )
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let path = match arg_str(&args, "file_path") {
+            Ok(path) => path,
+            Err(outcome) => return outcome,
+        };
+        let bytes = match ctx.host.read_binary_file(path).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let code = map_file_code(&error, true);
+                return file_error("read_image", code, error);
+            }
+        };
+        let (media_type, extension) = match sniff_image(&bytes) {
+            Some(value) => value,
+            None => {
+                return ToolOutcome::failure(
+                    "read_image",
+                    "INVALID_IMAGE",
+                    format!("{path} is not a PNG, JPEG, WebP or GIF image"),
+                )
+            }
+        };
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let display = display_path(ctx.host.as_ref(), Path::new(path));
+        let attachment = AttachmentRef {
+            id: uuid::Uuid::new_v4().to_string(),
+            media_type: Some(media_type.to_string()),
+            bytes: Some(bytes.len() as u64),
+            path: Some(display.clone()),
+            width: None,
+            height: None,
+            data: Some(data),
+            extra: Default::default(),
+        };
+        let _ = extension;
+        ToolOutcome::blocks(vec![ContentBlock::Image {
+            attachment,
+            offloaded: None,
+        }])
+    }
+}
+
+fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("image/png", "png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("image/jpeg", "jpg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("image/gif", "gif"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", "webp"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{StdHostFs, StdHostShell};
+    use std::sync::Arc;
+
+    fn ctx(root: &Path) -> ToolContext {
+        ToolContext {
+            call_id: "c1".into(),
+            cwd: root.to_path_buf(),
+            host: Arc::new(StdHostFs::new(root)),
+            shell: Arc::new(StdHostShell),
+            cancel: None,
+            plan_mode: false,
+        }
+    }
+
+    fn root() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xgrass-fs-tools-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn read_numbers_lines_and_reports_the_tail() {
+        let dir = root();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let outcome = ReadTool
+            .execute(
+                &ctx(&dir),
+                json!({ "file_path": "a.txt", "offset": 2, "limit": 1 }),
+            )
+            .await;
+        let text = outcome.content[0].as_text().unwrap();
+        assert!(text.contains("2: two"));
+        assert!(text.contains("Showing lines 2-2 of 3. Use offset=3 to continue."));
+        let outcome = ReadTool
+            .execute(&ctx(&dir), json!({ "file_path": "a.txt" }))
+            .await;
+        assert!(outcome.content[0]
+            .as_text()
+            .unwrap()
+            .contains("End of file - total 3 lines"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_follow_literal_semantics() {
+        let dir = root();
+        WriteTool
+            .execute(
+                &ctx(&dir),
+                json!({ "file_path": "b.txt", "content": "hello world\nhello" }),
+            )
+            .await;
+        let outcome = EditTool
+            .execute(
+                &ctx(&dir),
+                json!({ "file_path": "b.txt", "old_string": "hello", "new_string": "hi" }),
+            )
+            .await;
+        assert_eq!(outcome.error.unwrap().code, "EDIT_MULTIPLE_MATCHES");
+        let outcome = EditTool
+            .execute(
+                &ctx(&dir),
+                json!({ "file_path": "b.txt", "old_string": "hello", "new_string": "hi", "replace_all": true }),
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "hi world\nhi"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_adds_updates_and_deletes() {
+        let dir = root();
+        let patch = "*** Begin Patch\n*** Add File: one.txt\n+hello\n+world\n*** Update File: one.txt\n@@\n hello\n-world\n+there\n*** Add File: two.txt\n+second\n*** Delete File: two.txt\n*** End Patch";
+        let outcome = ApplyPatchTool
+            .execute(&ctx(&dir), json!({ "input": patch }))
+            .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("one.txt")).unwrap(),
+            "hello\nthere\n"
+        );
+        assert!(!dir.join("two.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_image_sniffs_magic_bytes() {
+        let dir = root();
+        std::fs::write(
+            dir.join("p.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+        )
+        .unwrap();
+        let outcome = ReadImageTool
+            .execute(&ctx(&dir), json!({ "file_path": "p.png" }))
+            .await;
+        assert!(outcome.error.is_none());
+        match &outcome.content[0] {
+            ContentBlock::Image { attachment, .. } => {
+                assert_eq!(attachment.media_type.as_deref(), Some("image/png"));
+                assert!(attachment.data.is_some());
+            }
+            _ => panic!("expected an image block"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

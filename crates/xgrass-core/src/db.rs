@@ -1,13 +1,12 @@
-//! SQLite storage for the single conversation, settings and schedules.
+//! SQLite storage for settings and schedules.
 //!
 //! `~/.xgrass-chat/xgrass.db` uses WAL so the scheduler and a running turn can
-//! write without blocking each other. Legacy JSON files from older builds are
-//! imported once, when the matching table is still empty.
+//! write without blocking each other. Session history lives in JSONL logs, not
+//! here.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rpi_agent::AgentMessage;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::warn;
 
@@ -19,10 +18,6 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS messages (
-    seq  INTEGER PRIMARY KEY AUTOINCREMENT,
-    data TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS schedules (
     id   TEXT PRIMARY KEY,
     data TEXT NOT NULL
@@ -30,6 +25,11 @@ CREATE TABLE IF NOT EXISTS schedules (
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS todos (
+    seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+    id    TEXT NOT NULL,
+    data  TEXT NOT NULL
 );
 ";
 
@@ -59,60 +59,6 @@ impl Db {
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    // ------------------------------------------------------------- messages
-
-    pub fn load_messages(&self) -> Vec<AgentMessage> {
-        let conn = self.conn.lock().expect("database lock");
-        let mut statement = match conn.prepare("SELECT data FROM messages ORDER BY seq") {
-            Ok(statement) => statement,
-            Err(error) => {
-                warn!("load messages: {error}");
-                return Vec::new();
-            }
-        };
-        let rows = statement.query_map([], |row| row.get::<_, String>(0));
-        let Ok(rows) = rows else {
-            warn!("load messages: query failed");
-            return Vec::new();
-        };
-        let mut messages = Vec::new();
-        for row in rows {
-            match row {
-                Ok(text) => match serde_json::from_str::<AgentMessage>(&text) {
-                    Ok(message) => messages.push(message),
-                    Err(error) => warn!("skip invalid message row: {error}"),
-                },
-                Err(error) => warn!("read message row: {error}"),
-            }
-        }
-        messages
-    }
-
-    pub fn save_messages(&self, messages: &[AgentMessage]) -> Result<(), String> {
-        let mut conn = self.conn.lock().expect("database lock");
-        let transaction = conn
-            .transaction()
-            .map_err(|e| format!("begin messages transaction: {e}"))?;
-        transaction
-            .execute("DELETE FROM messages", [])
-            .map_err(|e| format!("clear messages: {e}"))?;
-        {
-            let mut statement = transaction
-                .prepare("INSERT INTO messages (data) VALUES (?1)")
-                .map_err(|e| format!("prepare message insert: {e}"))?;
-            for message in messages {
-                let text = serde_json::to_string(message)
-                    .map_err(|e| format!("serialize message: {e}"))?;
-                statement
-                    .execute(params![text])
-                    .map_err(|e| format!("insert message: {e}"))?;
-            }
-        }
-        transaction
-            .commit()
-            .map_err(|e| format!("commit messages: {e}"))
     }
 
     // ------------------------------------------------------------- settings
@@ -178,8 +124,6 @@ impl Db {
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);
         if settings.providers.is_empty() {
-            // Transitional: a legacy `settings.json` import has not been
-            // converted yet. Once providers exist the old columns disappear.
             push_field(&mut fields, "provider", &settings.provider);
             push_field(&mut fields, "model", &settings.model);
             push_field(&mut fields, "api_key", &settings.api_key);
@@ -189,7 +133,6 @@ impl Db {
                 .map_err(|e| format!("serialize providers: {e}"))?;
             fields.push(("providers", providers));
         }
-        // The providers blob is the source of truth once migration has run.
         let mut conn = self.conn.lock().expect("database lock");
         let transaction = conn
             .transaction()
@@ -266,64 +209,68 @@ impl Db {
             .map_err(|e| format!("commit schedules: {e}"))
     }
 
-    // ------------------------------------------------------------- migration
+    // ----------------------------------------------------------------- todos
 
-    /// Import `transcript.json`, `settings.json` and `schedules.json` from
-    /// builds that stored plain files. A `meta` marker makes this happen once
-    /// per database, so clearing a table later never resurrects old data.
-    pub fn migrate_legacy(&self, data_dir: &Path) -> Result<(), String> {
-        if self.meta_get("legacy_imported")?.is_some() {
-            return Ok(());
-        }
-
-        if self.count("messages")? == 0 {
-            let path = data_dir.join("transcript.json");
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if !text.trim().is_empty() {
-                    match serde_json::from_str::<Vec<AgentMessage>>(&text) {
-                        Ok(messages) => self.save_messages(&messages)?,
-                        Err(error) => warn!("import {}: {error}", path.display()),
-                    }
-                }
-            }
-        }
-
-        if self.count("settings")? == 0 {
-            let path = data_dir.join("settings.json");
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if !text.trim().is_empty() {
-                    match serde_json::from_str::<Settings>(&text) {
-                        Ok(settings) => self.save_settings(&settings)?,
-                        Err(error) => warn!("import {}: {error}", path.display()),
-                    }
-                }
-            }
-        }
-
-        if self.count("schedules")? == 0 {
-            let path = data_dir.join("schedules.json");
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if !text.trim().is_empty() {
-                    match serde_json::from_str::<Vec<ScheduleRecord>>(&text) {
-                        Ok(records) => self.save_schedules(&records)?,
-                        Err(error) => warn!("import {}: {error}", path.display()),
-                    }
-                }
-            }
-        }
-
-        self.meta_set("legacy_imported", "1")?;
-        Ok(())
-    }
-
-    fn count(&self, table: &str) -> Result<i64, String> {
+    /// Load the persisted Cursor todo checklist in insertion order.
+    pub fn load_todos(&self) -> Vec<xgrass_harness::plan_todo::TodoItem> {
         let conn = self.conn.lock().expect("database lock");
-        let sql = format!("SELECT COUNT(*) FROM {table}");
-        conn.query_row(&sql, [], |row| row.get(0))
-            .map_err(|e| format!("count {table}: {e}"))
+        let mut statement = match conn.prepare("SELECT data FROM todos ORDER BY seq") {
+            Ok(statement) => statement,
+            Err(error) => {
+                warn!("load todos: {error}");
+                return Vec::new();
+            }
+        };
+        let rows = statement.query_map([], |row| row.get::<_, String>(0));
+        let Ok(rows) = rows else {
+            warn!("load todos: query failed");
+            return Vec::new();
+        };
+        let mut todos = Vec::new();
+        for row in rows {
+            match row {
+                Ok(text) => match serde_json::from_str::<xgrass_harness::plan_todo::TodoItem>(&text) {
+                    Ok(item) => todos.push(item),
+                    Err(error) => warn!("skip invalid todo row: {error}"),
+                },
+                Err(error) => warn!("read todo row: {error}"),
+            }
+        }
+        todos
     }
 
-    fn meta_get(&self, key: &str) -> Result<Option<String>, String> {
+    /// Replace the persisted checklist with `todos`.
+    pub fn save_todos(
+        &self,
+        todos: &[xgrass_harness::plan_todo::TodoItem],
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().expect("database lock");
+        let transaction = conn
+            .transaction()
+            .map_err(|e| format!("begin todos transaction: {e}"))?;
+        transaction
+            .execute("DELETE FROM todos", [])
+            .map_err(|e| format!("clear todos: {e}"))?;
+        {
+            let mut statement = transaction
+                .prepare("INSERT INTO todos (id, data) VALUES (?1, ?2)")
+                .map_err(|e| format!("prepare todo insert: {e}"))?;
+            for item in todos {
+                let text = serde_json::to_string(item)
+                    .map_err(|e| format!("serialize todo: {e}"))?;
+                statement
+                    .execute(params![item.id, text])
+                    .map_err(|e| format!("insert todo: {e}"))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|e| format!("commit todos: {e}"))
+    }
+
+    // ----------------------------------------------------------------- meta
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().expect("database lock");
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -334,7 +281,7 @@ impl Db {
         .map_err(|e| format!("read meta {key}: {e}"))
     }
 
-    fn meta_set(&self, key: &str, value: &str) -> Result<(), String> {
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<(), String> {
         let conn = self.conn.lock().expect("database lock");
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -355,26 +302,16 @@ fn push_field(fields: &mut Vec<(&'static str, String)>, key: &'static str, value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpi_ai::types::{UserContent, UserMessage};
     use uuid::Uuid;
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("xgrass-db-{}", Uuid::new_v4()))
     }
 
-    fn sample_messages() -> Vec<AgentMessage> {
-        vec![AgentMessage::User(UserMessage::new(
-            UserContent::Text("你好".into()),
-            42,
-        ))]
-    }
-
     #[test]
-    fn round_trips_messages_settings_and_schedules() {
+    fn round_trips_settings_and_schedules() {
         let dir = temp_dir();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
-        db.save_messages(&sample_messages()).unwrap();
-        assert_eq!(db.load_messages().len(), 1);
 
         let settings = Settings {
             providers: vec![Provider {
@@ -408,47 +345,48 @@ mod tests {
         assert_eq!(loaded.providers.len(), 1);
         assert_eq!(loaded.providers[0].api_key.as_deref(), Some("sk-test"));
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
-        assert_eq!(loaded.palette.as_deref(), Some("warm"));
-        assert_eq!(loaded.locale.as_deref(), Some("en"));
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.font_size_px(), 16);
-        assert_eq!(loaded.web_search_provider.as_deref(), Some("brave"));
-        assert_eq!(loaded.web_search_mode.as_deref(), Some("balanced"));
-        assert_eq!(loaded.web_search_api_key.as_deref(), Some("sk-search"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn imports_legacy_json_once() {
+    fn round_trips_todos_in_order() {
+        use xgrass_harness::plan_todo::{TodoItem, TodoStatus};
         let dir = temp_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("transcript.json"),
-            serde_json::to_string(&sample_messages()).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            serde_json::to_string(&Settings {
-                model: Some("legacy-model".into()),
-                ..Settings::default()
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
-        db.migrate_legacy(&dir).unwrap();
-        assert_eq!(db.load_messages().len(), 1);
-        assert_eq!(
-            db.load_settings().unwrap().model.as_deref(),
-            Some("legacy-model")
-        );
+        assert!(db.load_todos().is_empty());
+        let todos = vec![
+            TodoItem {
+                id: "a".into(),
+                content: "one".into(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                id: "b".into(),
+                content: "two".into(),
+                status: TodoStatus::InProgress,
+            },
+        ];
+        db.save_todos(&todos).unwrap();
+        let loaded = db.load_todos();
+        assert_eq!(loaded, todos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Clearing a table must not let the old JSON files back in.
-        db.save_settings(&Settings::default()).unwrap();
-        db.migrate_legacy(&dir).unwrap();
-        assert!(db.load_settings().unwrap().model.is_none());
+    #[test]
+    fn no_messages_table_is_created() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

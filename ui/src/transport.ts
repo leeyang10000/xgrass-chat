@@ -8,6 +8,7 @@ import type {
   HistoryPayload,
   McpServerInput,
   Meta,
+  PlanModeState,
   ProviderInput,
   ProviderModel,
   ProvidersPayload,
@@ -145,6 +146,83 @@ export const transport = {
     await request("/api/question", {
       method: "POST",
       body: JSON.stringify({ requestId, cancelled: true }),
+    });
+  },
+
+  /** Switch the composer between Agent and Plan mode. */
+  async setMode(active: boolean): Promise<PlanModeState> {
+    if (isTauri) return invoke<PlanModeState>("chat_set_mode", { active });
+    return request<PlanModeState>("/api/mode", {
+      method: "POST",
+      body: JSON.stringify({ active }),
+    });
+  },
+
+  /** Approve or ask for revisions on a submitted plan. */
+  async answerPlanReview(
+    requestId: string,
+    approved: boolean,
+    feedback?: string,
+  ): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_answer_plan_review", { requestId, approved, feedback });
+      return;
+    }
+    await request("/api/plan-review", {
+      method: "POST",
+      body: JSON.stringify({ requestId, approved, feedback }),
+    });
+  },
+
+  async userTerminalList(): Promise<{ terminals: Array<Record<string, unknown>> }> {
+    if (isTauri) return invoke("chat_user_terminal_list");
+    return request("/api/user-terminals");
+  },
+
+  async userTerminalCreate(name?: string): Promise<{ id: string; title: string }> {
+    if (isTauri) return invoke("chat_user_terminal_create", { name });
+    return request("/api/user-terminals/create", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  async userTerminalInput(id: string, text: string): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_user_terminal_input", { id, text });
+      return;
+    }
+    await request("/api/user-terminals/input", {
+      method: "POST",
+      body: JSON.stringify({ id, text }),
+    });
+  },
+
+  async userTerminalRead(
+    id: string,
+    lines = 500,
+  ): Promise<{
+    text: string;
+    totalLines: number;
+    lineBegin: number;
+    lineEnd: number;
+    truncated: boolean;
+  }> {
+    if (isTauri) return invoke("chat_user_terminal_read", { id, lines });
+    return request("/api/user-terminals/read", {
+      method: "POST",
+      body: JSON.stringify({ id, lines }),
+    });
+  },
+
+  async userTerminalClose(id: string): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_user_terminal_close", { id });
+      return;
+    }
+    await request("/api/user-terminals/close", {
+      method: "POST",
+      body: JSON.stringify({ id }),
     });
   },
 

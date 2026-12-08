@@ -1,26 +1,22 @@
-//! MCP support backed by `rpi-mcp-core`.
+//! MCP configuration and runtime backed by `xgrass-harness` (`rmcp`).
 //!
-//! Every enabled server's tools are registered directly as `mcp__server__tool`
-//! agent tools at rebuild time, so the model calls them like any other tool.
-//! `mcp_resource` stays separate because resources are not tools. Configuration
-//! is `XGRASS_MCP_CONFIG`, then `<workdir>/.xgrass-chat/mcp.json`, then the
-//! legacy `.rpi/mcp.json`, `.mcp.json`, `~/.rpi/agent/mcp.json` and
-//! `~/.xgrass/mcp.json` files.
+//! Configuration is `XGRASS_MCP_CONFIG`, then `<workdir>/.xgrass-chat/mcp.json`,
+//! then `<workdir>/.mcp.json`, then `~/.xgrass/mcp.json`. The harness owns
+//! connections, on-demand tool loading, and resource reads; this module keeps
+//! the settings UI and the legacy discovery helpers the current ChatService
+//! still calls until the M8 cutover.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use rpi_mcp_core::{ClientIdentity, Control, CoreRequestContext, McpRuntime};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use xgrass_harness::mcp::{McpEvent, McpManager as HarnessMcpManager};
 
 /// A cheap upper bound so an unreachable server cannot stall startup.
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
-
 /// One MCP tool discovered at rebuild time.
 #[derive(Clone, Debug)]
 pub struct McpToolSpec {
@@ -77,27 +73,38 @@ pub struct McpManager {
 }
 
 struct Inner {
-    runtime: McpRuntime,
     workdir: PathBuf,
     source_config_path: Option<PathBuf>,
     discovery: Mutex<Discovery>,
+    runtime: Mutex<Option<Arc<HarnessMcpManager>>>,
 }
 
 impl McpManager {
     pub fn new(workdir: PathBuf) -> Self {
         let source_config_path = resolve_config_path(&workdir);
-        let runtime = McpRuntime::with_identity(ClientIdentity::new(
-            "xgrass-chat",
-            env!("CARGO_PKG_VERSION"),
-        ));
         Self {
             inner: Arc::new(Inner {
-                runtime,
                 workdir,
                 source_config_path,
                 discovery: Mutex::new(Discovery::default()),
+                runtime: Mutex::new(None),
             }),
         }
+    }
+
+    /// The harness runtime for the current config, rebuilt after a config edit.
+    fn runtime(&self) -> Arc<HarnessMcpManager> {
+        let mut runtime = self.inner.runtime.lock().expect("mcp runtime lock");
+        runtime
+            .get_or_insert_with(|| {
+                let sink: xgrass_harness::mcp::McpEventSink = Arc::new(|_event: McpEvent| {});
+                Arc::new(HarnessMcpManager::from_workdir(&self.inner.workdir, sink))
+            })
+            .clone()
+    }
+
+    fn invalidate_runtime(&self) {
+        *self.inner.runtime.lock().expect("mcp runtime lock") = None;
     }
 
     /// The active config file. The cached path is preferred, but a file created
@@ -187,44 +194,56 @@ impl McpManager {
     }
 
     pub async fn list(&self, params: Value) -> Result<Value, String> {
-        let manager = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let params = manager.prepare(params)?;
-            manager
-                .inner
-                .runtime
-                .list(&manager.context(), &params, &Control::default())
-        })
-        .await
-        .map_err(|error| format!("MCP task failed: {error}"))?
+        let server = require_server(&params)?;
+        let runtime = self.runtime();
+        runtime.load_tools(&server).await?;
+        let schemas = runtime.loaded_schemas();
+        let tools = schemas
+            .get(&server)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| {
+                        let raw = tool
+                            .name
+                            .strip_prefix(&format!("mcp__{server}__"))
+                            .unwrap_or(&tool.name);
+                        json!({
+                            "name": raw,
+                            "description": tool.description,
+                            "inputSchema": tool.parameters,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(json!({ "tools": tools }))
     }
 
     pub async fn call(&self, params: Value) -> Result<Value, String> {
-        let manager = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let params = manager.prepare(params)?;
-            manager.inner.runtime.call_checked(
-                &manager.context(),
-                &params,
-                &Control::default(),
-                |_tool, _arguments| Ok(()),
-            )
-        })
-        .await
-        .map_err(|error| format!("MCP task failed: {error}"))?
+        let server = require_server(&params)?;
+        let tool = params
+            .get("tool")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "MCP call requires tool".to_string())?;
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let text = self.runtime().call_tool(&server, tool, arguments).await?;
+        Ok(json!({ "content": [{ "type": "text", "text": text }] }))
     }
 
     pub async fn resource(&self, params: Value) -> Result<Value, String> {
-        let manager = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let params = manager.prepare(params)?;
-            manager
-                .inner
-                .runtime
-                .resources(&manager.context(), &params, &Control::default())
-        })
-        .await
-        .map_err(|error| format!("MCP task failed: {error}"))?
+        let server = require_server(&params)?;
+        let runtime = self.runtime();
+        match params.get("uri").and_then(Value::as_str) {
+            Some(uri) => {
+                let text = runtime.read_resource(&server, uri).await?;
+                Ok(json!({ "contents": [{ "uri": uri, "text": text }] }))
+            }
+            None => runtime.list_resources(&server).await,
+        }
     }
 
     /// Connect to every enabled server (with a timeout) and collect its tools.
@@ -232,54 +251,27 @@ impl McpManager {
     pub async fn discover(&self) -> Vec<McpToolSpec> {
         let mut specs = Vec::new();
         let mut errors = Vec::new();
-        let servers = self.enabled_servers();
-        // Probe enabled servers concurrently so one slow/hung server only costs
-        // the discovery timeout, not a multiple of it.
-        let probes = servers.into_iter().map(|server| {
-            let manager = self.clone();
-            async move {
-                let outcome = tokio::time::timeout(
-                    DISCOVERY_TIMEOUT,
-                    manager.list(json!({ "server": server })),
-                )
-                .await;
-                (server, outcome)
-            }
-        });
-        for (server, outcome) in futures::future::join_all(probes).await {
-            match outcome {
-                Ok(Ok(value)) => {
-                    let Some(tools) = value.get("tools").and_then(Value::as_array) else {
-                        continue;
-                    };
-                    for tool in tools {
+        let runtime = self.runtime();
+        for server in self.enabled_servers() {
+            match runtime.load_tools(&server).await {
+                Ok(_) => {
+                    let schemas = runtime.loaded_schemas();
+                    for tool in schemas.get(&server).into_iter().flatten() {
                         let raw = tool
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty());
-                        let Some(raw) = raw else { continue };
-                        let description = tool
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .trim()
+                            .name
+                            .strip_prefix(&format!("mcp__{server}__"))
+                            .unwrap_or(&tool.name)
                             .to_string();
-                        let input_schema = normalize_schema(tool.get("inputSchema"));
                         specs.push(McpToolSpec {
                             server: server.clone(),
-                            raw_name: raw.to_string(),
-                            name: public_tool_name(&server, raw),
-                            description,
-                            input_schema,
+                            raw_name: raw.clone(),
+                            name: public_tool_name(&server, &raw),
+                            description: tool.description.clone(),
+                            input_schema: normalize_schema(Some(&tool.parameters)),
                         });
                     }
                 }
-                Ok(Err(error)) => errors.push((server, error)),
-                Err(_) => errors.push((
-                    server,
-                    format!("连接超时（{} 秒），工具未注册", DISCOVERY_TIMEOUT.as_secs()),
-                )),
+                Err(error) => errors.push((server, error)),
             }
         }
         // Two raw names can sanitize to the same public name; keep the first.
@@ -390,7 +382,9 @@ impl McpManager {
             entry.insert(key, value);
         }
         servers.insert(name, Value::Object(entry));
-        write_doc(&path, &doc)
+        write_doc(&path, &doc)?;
+        self.invalidate_runtime();
+        Ok(())
     }
 
     /// Flip one server's `enabled` flag.
@@ -405,7 +399,9 @@ impl McpManager {
             .and_then(Value::as_object_mut)
             .ok_or_else(|| format!("MCP 服务器 {name} 不存在"))?;
         server.insert("enabled".into(), json!(enabled));
-        write_doc(&path, &doc)
+        write_doc(&path, &doc)?;
+        self.invalidate_runtime();
+        Ok(())
     }
 
     /// Remove one server.
@@ -421,32 +417,9 @@ impl McpManager {
         if !removed {
             return Err(format!("MCP 服务器 {name} 不存在"));
         }
-        write_doc(&path, &doc)
-    }
-
-    fn context(&self) -> CoreRequestContext {
-        CoreRequestContext {
-            scope: "xgrass-chat".to_string(),
-            cwd: self.inner.workdir.clone(),
-        }
-    }
-
-    fn prepare(&self, mut params: Value) -> Result<Value, String> {
-        if !params.is_object() {
-            params = json!({});
-        }
-        if params.get("configPath").is_none() && params.get("url").is_none() {
-            let path = self.config_path().ok_or_else(|| {
-                format!(
-                    "MCP config not found; create {}/.xgrass-chat/mcp.json or set XGRASS_MCP_CONFIG",
-                    self.inner.workdir.display()
-                )
-            })?;
-            let path = normalized_config_path(&path)
-                .ok_or_else(|| format!("MCP config not readable: {}", path.display()))?;
-            params["configPath"] = json!(path.to_string_lossy());
-        }
-        Ok(params)
+        write_doc(&path, &doc)?;
+        self.invalidate_runtime();
+        Ok(())
     }
 
     fn read_doc(&self) -> Result<Option<(PathBuf, Value)>, String> {
@@ -638,28 +611,26 @@ fn resolve_config_path(workdir: &Path) -> Option<PathBuf> {
     if project.is_file() {
         return Some(project);
     }
-    // Legacy layouts remain read-only fallbacks. Writes go back to the file
-    // that was discovered, so an existing `.rpi/mcp.json` is never duplicated.
-    let legacy = workdir.join(".rpi/mcp.json");
-    if legacy.is_file() {
-        return Some(legacy);
-    }
     let project_root = workdir.join(".mcp.json");
     if project_root.is_file() {
         return Some(project_root);
     }
 
     if let Some(home) = home_dir() {
-        let global = home.join(".rpi/agent/mcp.json");
-        if global.is_file() {
-            return Some(global);
-        }
         let xgrass = home.join(".xgrass/mcp.json");
         if xgrass.is_file() {
             return Some(xgrass);
         }
     }
     None
+}
+
+fn require_server(params: &Value) -> Result<String, String> {
+    params
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "MCP request requires server".to_string())
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -676,7 +647,6 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use uuid::Uuid;
 
     fn temp_dir() -> PathBuf {
@@ -686,9 +656,9 @@ mod tests {
     #[tokio::test]
     async fn lists_configured_servers_without_starting_them() {
         let dir = temp_dir();
-        std::fs::create_dir_all(dir.join(".rpi")).unwrap();
+        std::fs::create_dir_all(dir.join(".xgrass-chat")).unwrap();
         std::fs::write(
-            dir.join(".rpi/mcp.json"),
+            dir.join(".xgrass-chat/mcp.json"),
             r#"{
                 "mcpServers": {
                     "docs": {"command": "node", "args": ["server.js"]},
@@ -706,9 +676,7 @@ mod tests {
         assert_eq!(meta["servers"][0]["transport"], "stdio");
         assert_eq!(meta["servers"][1]["transport"], "http");
 
-        let listed = manager.list(json!({})).await.unwrap();
-        let servers = listed["servers"].as_array().unwrap();
-        assert!(servers.iter().any(|value| value["server"] == "docs"));
+        assert_eq!(manager.enabled_servers(), vec!["docs", "remote"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -717,8 +685,8 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let manager = McpManager::new(dir.clone());
-        let error = manager.list(json!({})).await.unwrap_err();
-        assert!(error.contains("MCP config not found"));
+        let error = manager.list(json!({ "server": "missing" })).await.unwrap_err();
+        assert!(error.contains("unknown MCP server"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -790,8 +758,8 @@ mod tests {
     #[test]
     fn saving_a_server_updates_an_existing_legacy_config_in_place() {
         let dir = temp_dir();
-        std::fs::create_dir_all(dir.join(".rpi")).unwrap();
-        let legacy = dir.join(".rpi/mcp.json");
+        std::fs::create_dir_all(dir.join(".xgrass-chat")).unwrap();
+        let legacy = dir.join(".xgrass-chat/mcp.json");
         std::fs::write(
             &legacy,
             r#"{"mcpServers":{"docs":{"command":"node","args":["old.js"]}}}"#,
@@ -813,16 +781,15 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(&legacy).unwrap();
         assert!(text.contains("new.js"));
-        assert!(!dir.join(".xgrass-chat/mcp.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn http_server_keeps_unknown_keys_and_masks_headers() {
         let dir = temp_dir();
-        std::fs::create_dir_all(dir.join(".rpi")).unwrap();
+        std::fs::create_dir_all(dir.join(".xgrass-chat")).unwrap();
         std::fs::write(
-            dir.join(".rpi/mcp.json"),
+            dir.join(".xgrass-chat/mcp.json"),
             r#"{"mcpServers":{"remote":{"url":"https://old.test/mcp","timeout":12,"exposure":"direct","headers":{"Authorization":"Bearer x"}}}}"#,
         )
         .unwrap();
@@ -843,7 +810,7 @@ mod tests {
                 }],
             })
             .unwrap();
-        let text = std::fs::read_to_string(dir.join(".rpi/mcp.json")).unwrap();
+        let text = std::fs::read_to_string(dir.join(".xgrass-chat/mcp.json")).unwrap();
         assert!(text.contains("new.test"));
         assert!(text.contains("\"timeout\": 12"));
         assert!(text.contains("\"exposure\": \"direct\""));
@@ -876,7 +843,7 @@ mod tests {
         }
 
         let dir = temp_dir();
-        std::fs::create_dir_all(dir.join(".rpi")).unwrap();
+        std::fs::create_dir_all(dir.join(".xgrass-chat")).unwrap();
         let server = dir.join("fake-mcp.js");
         std::fs::write(
             &server,
@@ -914,7 +881,7 @@ rl.on('line', (line) => {
         )
         .unwrap();
         std::fs::write(
-            dir.join(".rpi/mcp.json"),
+            dir.join(".xgrass-chat/mcp.json"),
             serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "fake": {
@@ -957,7 +924,7 @@ rl.on('line', (line) => {
         }
 
         let dir = temp_dir();
-        std::fs::create_dir_all(dir.join(".rpi")).unwrap();
+        std::fs::create_dir_all(dir.join(".xgrass-chat")).unwrap();
         let server = dir.join("fake-mcp.js");
         std::fs::write(
             &server,
@@ -992,7 +959,7 @@ rl.on('line', (line) => {
         )
         .unwrap();
         std::fs::write(
-            dir.join(".rpi/mcp.json"),
+            dir.join(".xgrass-chat/mcp.json"),
             serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "fake": { "command": "node", "args": [server.to_string_lossy()], "timeout": 10 },
@@ -1014,21 +981,16 @@ rl.on('line', (line) => {
         assert_eq!(manager.meta()["servers"][1]["name"], "off");
         assert!(manager.meta()["servers"][1]["error"].is_null());
 
-        // The discovered spec can execute as a normal agent tool.
-        let tool = crate::tools::McpTool::new(manager.clone(), &tools[0]);
-        let result = tool
-            .execute(
-                "call-echo",
-                json!({ "text": "hello" }),
-                tokio_util::sync::CancellationToken::new(),
-                Arc::new(|_| {}),
-            )
+        // The discovered spec can execute through the harness runtime.
+        let result = manager
+            .call(json!({
+                "server": "fake",
+                "tool": "echo",
+                "arguments": { "text": "hello" }
+            }))
             .await
             .unwrap();
-        assert_eq!(
-            result.details["mcp"]["content"][0]["text"],
-            serde_json::json!("echo:hello")
-        );
+        assert_eq!(result["content"][0]["text"], serde_json::json!("echo:hello"));
 
         drop(manager);
         let _ = std::fs::remove_dir_all(&dir);

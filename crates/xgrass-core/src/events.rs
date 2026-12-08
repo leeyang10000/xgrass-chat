@@ -58,6 +58,11 @@ pub enum ChatEvent {
         args: Value,
         text: String,
     },
+    ToolCallDelta {
+        tool_call_id: String,
+        tool_name: String,
+        delta: String,
+    },
     ToolEnd {
         tool_call_id: String,
         tool_name: String,
@@ -122,6 +127,36 @@ pub enum ChatEvent {
     QuestionAsk {
         request_id: String,
         questions: Vec<QuestionSpec>,
+    },
+    PlanReviewAsk {
+        request_id: String,
+        plan: String,
+        title: String,
+    },
+    Mode {
+        active: bool,
+        pending: bool,
+    },
+    Todo {
+        todos: Value,
+    },
+    Job {
+        job: Value,
+    },
+    Terminal {
+        session_id: String,
+        event: String,
+        data: Value,
+    },
+    Subagent {
+        agent: Value,
+    },
+    SubagentSettled {
+        agent: Value,
+    },
+    McpToolsLoaded {
+        server: String,
+        tools: Vec<String>,
     },
     TurnStart {
         turn: u64,

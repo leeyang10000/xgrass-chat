@@ -2,8 +2,8 @@ import type { AssistantMetrics } from "./types";
 
 /**
  * The usage fields carried by a `context`/`done` chat event. Buckets mirror
- * `rpi-ai`'s `Usage`: `input_tokens` is already the uncached remainder, so it
- * must not have the cache buckets subtracted again.
+ * the harness `TokenUsage`: `input_tokens` is already the uncached remainder,
+ * so it must not have the cache buckets subtracted again.
  */
 export interface ContextUsage {
   input_tokens?: number;

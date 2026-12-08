@@ -11,6 +11,7 @@ import type {
   ProcessBlock,
   Step,
   ToolStep,
+  TodoItem,
   TurnBlock,
 } from "./types.ts";
 
@@ -177,6 +178,137 @@ export function updateTool(
     return { ...block, steps };
   });
   return changed ? { ...assistant, blocks } : assistant;
+}
+
+/** Mutate the last tool step matching `predicate`, scanning blocks backwards. */
+function updateLastToolStep(
+  assistant: AssistantEntry,
+  predicate: (step: ToolStep) => boolean,
+  mutate: (step: ToolStep) => ToolStep,
+): AssistantEntry {
+  const blocks = [...assistant.blocks];
+  for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex -= 1) {
+    const block = blocks[blockIndex];
+    if (block.kind !== "process") continue;
+    for (let index = block.steps.length - 1; index >= 0; index -= 1) {
+      const step = block.steps[index];
+      if (step.kind !== "tool" || !predicate(step)) continue;
+      const next = mutate(step);
+      if (next === step) return assistant;
+      const steps = [...block.steps];
+      steps[index] = next;
+      blocks[blockIndex] = { ...block, steps };
+      return { ...assistant, blocks };
+    }
+  }
+  return assistant;
+}
+
+/** Fold the authoritative full checklist into the live `todo_write` card. */
+export function applyTodo(assistant: AssistantEntry, todos: TodoItem[]): AssistantEntry {
+  return updateLastToolStep(
+    assistant,
+    (step) => step.name === "todo_write",
+    (step) => ({ ...step, todos }),
+  );
+}
+
+/** Attach or update one delegated child's live activity. */
+export function applySubagent(
+  assistant: AssistantEntry,
+  agent: Record<string, unknown>,
+): AssistantEntry {
+  const name = typeof agent.name === "string" ? agent.name : "";
+  if (!name) return assistant;
+  const event = typeof agent.event === "string" ? agent.event : "";
+  const status = typeof agent.status === "string" ? agent.status : "running";
+  const childId = typeof agent.childId === "string" ? agent.childId : undefined;
+  if (!event) {
+    // The spawn descriptor names the child; bind it to the delegation card.
+    return updateLastToolStep(
+      assistant,
+      (step) =>
+        (step.name === "subagent" || step.name === "subagent_fork") &&
+        step.subagent === undefined,
+      (step) => ({
+        ...step,
+        subagent: { name, childId, status, text: "", tools: [] },
+      }),
+    );
+  }
+  return updateLastToolStep(
+    assistant,
+    (step) => step.subagent?.name === name,
+    (step) => {
+      const trace = step.subagent;
+      if (!trace) return step;
+      let text = trace.text;
+      let tools = trace.tools;
+      let reason = trace.reason;
+      if (event === "text-delta" && typeof agent.text === "string") {
+        text += agent.text;
+      } else if (event === "tool-start" && typeof agent.tool === "string") {
+        tools = [...tools, { name: agent.tool, done: false }];
+      } else if (event === "tool-end" && typeof agent.tool === "string") {
+        const reversed = [...tools].reverse();
+        const offset = reversed.findIndex(
+          (tool) => tool.name === agent.tool && !tool.done,
+        );
+        if (offset === -1) {
+          tools = [...tools, { name: agent.tool, done: true }];
+        } else {
+          const target = tools.length - 1 - offset;
+          tools = tools.map((tool, index) =>
+            index === target ? { ...tool, done: true } : tool,
+          );
+        }
+      } else if (event === "error" && typeof agent.message === "string") {
+        text += `${text ? "\n" : ""}${agent.message}`;
+      } else if (event === "turn-end" && typeof agent.reason === "string") {
+        reason = agent.reason;
+      }
+      return {
+        ...step,
+        subagent: {
+          name,
+          childId: trace.childId ?? childId,
+          status,
+          text,
+          tools,
+          reason,
+        },
+      };
+    },
+  );
+}
+
+/** Mark a delegated child inactive when its settlement notice arrives. */
+export function settleSubagent(
+  assistant: AssistantEntry,
+  agent: Record<string, unknown>,
+): AssistantEntry {
+  const name = typeof agent.name === "string" ? agent.name : "";
+  if (!name) return assistant;
+  return updateLastToolStep(
+    assistant,
+    (step) => step.subagent?.name === name,
+    (step) => {
+      const trace = step.subagent;
+      if (!trace) return step;
+      const closing =
+        typeof agent.closingMessage === "string" ? agent.closingMessage : "";
+      return {
+        ...step,
+        subagent: {
+          ...trace,
+          status: "inactive",
+          reason:
+            typeof agent.stopReason === "string" ? agent.stopReason : trace.reason,
+          text: trace.text || closing,
+        },
+      };
+    },
+  );
 }
 
 /** Append a text delta to the current reply; a process group closes first. */

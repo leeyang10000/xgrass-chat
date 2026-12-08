@@ -16,6 +16,7 @@ mod containment;
 mod error;
 mod exec;
 mod mode;
+pub mod output_decode;
 
 #[cfg(windows)]
 mod windows;

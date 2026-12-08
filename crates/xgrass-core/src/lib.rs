@@ -1,7 +1,7 @@
-//! Shared core for the two Xgrass shells: one agent, one transcript, one
+//! Shared core for the two Xgrass shells: one harness conversation, one
 //! recurrence scheduler. Tauri and Axum only adapt transport around this crate.
 
-pub mod agent;
+pub mod chat;
 pub mod config;
 pub mod db;
 pub mod events;
@@ -9,15 +9,15 @@ pub mod history;
 pub mod mcp;
 pub mod provider_catalog;
 pub mod rrule;
-pub mod sandbox_env;
+pub mod sandbox_host;
 pub mod schedule;
 pub mod settings;
 pub mod skills;
-pub mod store;
-pub mod tools;
+pub mod subagent_backend;
 pub mod web;
+pub mod web_backend;
 
-pub use agent::{AttachmentInput, ChatService};
+pub use chat::{AttachmentInput, ChatService};
 pub use config::Config;
 pub use db::Db;
 pub use events::{ChatEvent, QuestionAnswer, QuestionOption, QuestionSpec};

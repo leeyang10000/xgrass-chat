@@ -4,6 +4,8 @@ import type {
   InjectStep,
   Step,
   ThinkingStep,
+  TodoItem,
+  TodoStatus,
   ToolStep,
 } from "../types";
 import {
@@ -208,12 +210,101 @@ function DiffBody({ text }: { text: string }) {
   );
 }
 
+function normalizeTodoStatus(value: unknown): TodoStatus {
+  return value === "in_progress" ||
+    value === "completed" ||
+    value === "cancelled" ||
+    value === "pending"
+    ? value
+    : "pending";
+}
+
+/** The checklist the `todo_write` args carry before the full store answers. */
+function argsTodoItems(args: Record<string, unknown>): TodoItem[] {
+  const raw = args.todos;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object")
+    .map((entry, index) => ({
+      id: typeof entry.id === "string" ? entry.id : String(index),
+      content: typeof entry.content === "string" ? entry.content : "",
+      status: normalizeTodoStatus(entry.status),
+    }));
+}
+
+const TODO_MARK: Record<TodoStatus, string> = {
+  pending: "○",
+  in_progress: "◐",
+  completed: "✓",
+  cancelled: "×",
+};
+
+function TodoChecklist({ items }: { items: TodoItem[] }) {
+  const { t } = useLocale();
+  if (items.length === 0) return <pre>{t("todo.empty")}</pre>;
+  return (
+    <ul className="todo-checklist">
+      {items.map((item) => (
+        <li key={item.id} className="todo-item" data-status={item.status}>
+          <span className="todo-mark" aria-hidden="true">
+            {TODO_MARK[item.status]}
+          </span>
+          <span className="todo-content">{item.content}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SubagentTraceBody({ step }: { step: ToolStep }) {
+  const { t } = useLocale();
+  const trace = step.subagent;
+  if (!trace) {
+    return <pre>{step.content}</pre>;
+  }
+  const running = trace.status === "running";
+  return (
+    <div className="subagent-trace" data-status={trace.status}>
+      <div className="subagent-head">
+        <span className="subagent-name">{trace.name}</span>
+        <span className="subagent-state" data-running={running || undefined}>
+          {running ? t("subagent.running") : t("subagent.inactive")}
+        </span>
+        {!running && trace.reason ? (
+          <span className="subagent-reason">{trace.reason}</span>
+        ) : null}
+      </div>
+      {trace.tools.length > 0 ? (
+        <ul className="subagent-tools">
+          {trace.tools.map((tool, index) => (
+            <li key={`${tool.name}-${index}`} data-done={tool.done || undefined}>
+              <span className="subagent-tool-mark" aria-hidden="true">
+                {tool.done ? "✓" : "·"}
+              </span>
+              {tool.name}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {trace.text.trim() ? <pre className="subagent-text">{trace.text}</pre> : null}
+    </div>
+  );
+}
+
 function ToolBody({ step }: { step: ToolStep }) {
   const { t } = useLocale();
   const name = step.name;
   const path = stringArg(step.args, "path", "file_path", "filePath", "target");
   const patch = stringArg(step.args, "patch", "diff");
   const command = stringArg(step.args, "command", "script");
+
+  if (name === "todo_write") {
+    return <TodoChecklist items={step.todos ?? argsTodoItems(step.args)} />;
+  }
+
+  if (name === "subagent" || name === "subagent_fork") {
+    return <SubagentTraceBody step={step} />;
+  }
 
   if (name === "bash" || name === "powershell" || name === "pwsh") {
     const exitCode = step.details?.exit_code;
@@ -386,7 +477,14 @@ export function StepRows({ steps }: { steps: Step[] }) {
   return (
     <>
       {steps.map((step) => {
-        const open = openRows[step.id] === true;
+        // Checklists and delegation activity are useful at rest, so they open
+        // by default while still allowing the user to fold them.
+        const autoOpen =
+          step.kind === "tool" &&
+          (step.name === "todo_write" ||
+            step.name === "subagent" ||
+            step.name === "subagent_fork");
+        const open = openRows[step.id] ?? autoOpen;
         if (step.kind === "thinking") {
           return (
             <ThinkingRow key={step.id} step={step} open={open} onToggle={toggle} />

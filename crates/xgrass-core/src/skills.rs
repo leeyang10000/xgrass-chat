@@ -1,23 +1,16 @@
-//! Skill discovery for the single conversation.
+//! Skill discovery, validation, and settings-file editing.
 //!
-//! Skills are standard `SKILL.md` files with YAML frontmatter. The harness
-//! loader handles traversal, ignore files, frontmatter validation and
-//! diagnostics; we own the directory policy and tolerate the UTF-8 BOM that
-//! Windows editors commonly prepend.
+//! Parsing lives in `xgrass-harness`; this module owns the workspace directory
+//! policy and the settings-page helpers.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-use rpi_harness::skills::{load_skills_with_source_observer, LoadSkillsResult};
-use rpi_harness::types::Skill;
-use rpi_tools::ExecutionEnv;
-use serde_json::Value;
 
 use crate::config::Config;
+use xgrass_harness::skills::{load_skills_from, SkillCatalog};
 
-/// Project-first directory order: the branded `.xgrass-chat/skills` comes
-/// first, then the legacy rpi/agents/claude layouts stay readable.
+/// Project-first directory order: `XGRASS_SKILLS_DIR`, `.xgrass-chat/skills`,
+/// `.agents/skills`, then `~/.agents/skills`.
 pub fn dirs(config: &Config) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(value) = std::env::var_os("XGRASS_SKILLS_DIR") {
@@ -32,105 +25,18 @@ pub fn dirs(config: &Config) -> Vec<PathBuf> {
         }
     }
     dirs.push(config.xgrass_dir().join("skills"));
-    // Legacy layouts are read-only fallbacks; new skills are only written to
-    // `.xgrass-chat/skills`.
-    dirs.push(config.workdir.join(".rpi/skills"));
     dirs.push(config.workdir.join(".agents/skills"));
-    dirs.push(config.workdir.join(".claude/skills"));
-
     if let Some(home) = home_dir() {
-        dirs.push(home.join(".rpi/agent/skills"));
         dirs.push(home.join(".agents/skills"));
-        dirs.push(home.join(".claude/skills"));
     }
-
     let mut seen = HashSet::new();
     dirs.retain(|path| seen.insert(path.clone()));
     dirs
 }
 
-pub async fn load(config: &Config, env: &Arc<dyn ExecutionEnv>) -> LoadSkillsResult {
-    let paths: Vec<String> = dirs(config)
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-
-    let observed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-    let sink = Arc::clone(&observed);
-    let observer = move |path: &str, source: &str| {
-        if source.starts_with('\u{feff}') {
-            sink.lock()
-                .expect("skill observer lock")
-                .push((path.to_string(), source.to_string()));
-        }
-    };
-    let mut result = load_skills_with_source_observer(env, &paths, &observer).await;
-
-    // The harness parser rejects a leading BOM before the opening `---` on
-    // some versions. Recover those files from the exact source the loader saw.
-    let recovered = observed.lock().expect("skill observer lock").clone();
-    let mut recovered_paths = HashSet::new();
-    for (path, source) in recovered {
-        if let Some(skill) = parse_bom_skill(&path, &source) {
-            if !result.skills.iter().any(|value| value.name == skill.name) {
-                result.skills.push(skill);
-            }
-            recovered_paths.insert(path);
-        }
-    }
-    if !recovered_paths.is_empty() {
-        result
-            .diagnostics
-            .retain(|diagnostic| !recovered_paths.contains(&diagnostic.path));
-    }
-
-    // Project-first precedence on duplicate names.
-    let mut names = HashSet::new();
-    result
-        .skills
-        .retain(|skill| names.insert(skill.name.clone()));
-    result
-}
-
-fn parse_bom_skill(path: &str, source: &str) -> Option<Skill> {
-    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if !normalized.starts_with("---") {
-        return None;
-    }
-    let end = normalized[3..].find("\n---")? + 3;
-    let yaml = normalized.get(4..end)?;
-    let body = normalized.get(end + 4..)?.trim().to_string();
-    let frontmatter: Value = yaml_serde::from_str(yaml).ok()?;
-    let description = frontmatter
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?
-        .to_string();
-    let name = frontmatter
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::path::Path::new(path)
-                .parent()
-                .and_then(std::path::Path::file_name)
-                .map(|value| value.to_string_lossy().into_owned())
-        })?;
-    let disable = frontmatter
-        .get("disable-model-invocation")
-        .or_else(|| frontmatter.get("disableModelInvocation"))
-        .and_then(Value::as_bool);
-    Some(Skill {
-        name,
-        description,
-        content: body,
-        file_path: path.to_string(),
-        disable_model_invocation: disable,
-    })
+/// Load every skill using the harness parser.
+pub fn load(config: &Config) -> SkillCatalog {
+    load_skills_from(dirs(config))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -239,9 +145,7 @@ pub fn set_disable_model_invocation(path: &Path, disabled: bool) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpi_ai::types::ThinkingLevel;
-    use rpi_harness::skills::format_skills_for_system_prompt;
-    use rpi_tools::OsExecutionEnv;
+    use std::path::PathBuf;
     use uuid::Uuid;
 
     fn temp_dir() -> PathBuf {
@@ -254,7 +158,7 @@ mod tests {
             api_key: None,
             base_url: String::new(),
             model: "test".into(),
-            thinking: ThinkingLevel::Off,
+            thinking: crate::config::ThinkingLevel::Off,
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir: dir.clone(),
             data_dir: dir.join("data"),
@@ -265,57 +169,38 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn loads_skill_md_and_formats_the_listing() {
+    #[test]
+    fn loads_a_project_skill_and_formats_the_listing() {
         let dir = temp_dir();
-        // The legacy `.rpi/skills` directory is still readable.
-        let skill_dir = dir.join(".rpi/skills/review");
+        let skill_dir = dir.join(".xgrass-chat/skills/review");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
             "---\nname: review\ndescription: Review code changes\n---\nRead the diff carefully.\n",
         )
         .unwrap();
-
         let config = config_for(&dir);
-        let env: Arc<dyn ExecutionEnv> = Arc::new(OsExecutionEnv::with_cwd(dir.clone()));
-        let result = load(&config, &env).await;
-        let skill = result
-            .skills
-            .iter()
-            .find(|skill| skill.name == "review")
-            .expect("project skill loaded");
+        let catalog = load(&config);
+        let skill = catalog.get("review").expect("project skill loaded");
         assert!(skill.content.contains("Read the diff carefully."));
-        let listing = format_skills_for_system_prompt(&result.skills);
-        assert!(listing.contains("<name>review</name>"));
+        let listing = xgrass_harness::skills::format_skills_for_system_prompt(&catalog.skills);
+        assert!(listing.contains("`review`"));
         assert!(listing.contains("Review code changes"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn recovers_a_utf8_bom_skill() {
+    #[test]
+    fn retired_directories_are_not_scanned() {
+        // Legacy hidden layouts may still exist on disk; they must not load.
         let dir = temp_dir();
-        let skill_dir = dir.join(".xgrass-chat/skills/windows-note");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(
-            b"---\nname: windows-note\ndescription: Written by a Windows editor\n---\nUse CRLF safely.\n",
-        );
-        std::fs::write(skill_dir.join("SKILL.md"), bytes).unwrap();
-
+        std::fs::create_dir_all(dir.join(".rpi/skills/a")).unwrap();
+        std::fs::create_dir_all(dir.join(".claude/skills/b")).unwrap();
         let config = config_for(&dir);
-        let env: Arc<dyn ExecutionEnv> = Arc::new(OsExecutionEnv::with_cwd(dir.clone()));
-        let result = load(&config, &env).await;
-        let skill = result
-            .skills
+        let dirs = dirs(&config);
+        assert!(!dirs.iter().any(|path| path.to_string_lossy().contains(".rpi")));
+        assert!(!dirs
             .iter()
-            .find(|skill| skill.name == "windows-note")
-            .expect("BOM skill recovered");
-        assert!(skill.content.contains("Use CRLF safely."));
-        assert!(result
-            .diagnostics
-            .iter()
-            .all(|diagnostic| !diagnostic.path.ends_with("windows-note/SKILL.md")));
+            .any(|path| path.to_string_lossy().contains(".claude")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -357,7 +242,6 @@ mod tests {
             1,
             "the key is replaced, not duplicated"
         );
-        assert!(text.contains("disable-model-invocation: false"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

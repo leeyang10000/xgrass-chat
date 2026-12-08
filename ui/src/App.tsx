@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Maximize2, Minimize2, Minus, Settings, X } from "lucide-react";
+import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import { historyToEntries } from "./history";
@@ -10,6 +10,8 @@ import type {
   AttachmentRef,
   ChatEvent,
   Entry,
+  PlanModeState,
+  PlanReviewAsk,
   ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
@@ -25,15 +27,19 @@ import { useLocale } from "./lib/locale";
 import { ReminderRow, UserRow } from "./components/UserRow";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { UserTerminalPanel } from "./components/UserTerminalPanel";
 import { Icon } from "./icons";
 import {
   appendText,
   appendThinking,
   applyContextUsage,
   applyDoneUsage,
+  applySubagent,
+  applyTodo,
   assistantSteps,
   assistantText,
   finishThinking,
+  settleSubagent,
   liveAssistantIndex,
   newAssistant,
   pushInject,
@@ -65,6 +71,25 @@ function scheduleFromDetails(
   const schedules = details.schedules as ScheduleRecord[] | undefined;
   if (schedules && schedules.length === 1) return schedules[0];
   return null;
+}
+
+/** Apply a subagent event to the assistant row that owns its delegation card. */
+function updateSubagentEntry(
+  entries: Entry[],
+  agent: Record<string, unknown>,
+  apply: (assistant: AssistantEntry, agent: Record<string, unknown>) => AssistantEntry,
+): Entry[] {
+  const next = [...entries];
+  for (let index = next.length - 1; index >= 0; index -= 1) {
+    const entry = next[index];
+    if (entry.kind !== "assistant") continue;
+    const updated = apply(entry, agent);
+    if (updated !== entry) {
+      next[index] = updated;
+      return next;
+    }
+  }
+  return entries;
 }
 
 function mergeSchedule(list: ScheduleRecord[], schedule: ScheduleRecord): ScheduleRecord[] {
@@ -152,6 +177,7 @@ export default function App() {
   const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [terminalsOpen, setTerminalsOpen] = useState(false);
   const [workdir, setWorkdir] = useState("");
   const [thinking, setThinking] = useState("off");
   const [permission, setPermission] = useState<Permission>("workspace-write");
@@ -165,6 +191,10 @@ export default function App() {
   const approval = approvalQueue[0] ?? null;
   const [questionQueue, setQuestionQueue] = useState<QuestionAsk[]>([]);
   const question = questionQueue[0] ?? null;
+  const [planReviewQueue, setPlanReviewQueue] = useState<PlanReviewAsk[]>([]);
+  const planReview = planReviewQueue[0] ?? null;
+  const [mode, setMode] = useState<PlanModeState>({ active: false, pending: false });
+  const [modeBusy, setModeBusy] = useState(false);
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
@@ -530,6 +560,41 @@ export default function App() {
           ]);
           break;
 
+        case "mode":
+          setMode({ active: event.active, pending: event.pending });
+          break;
+
+        case "todo":
+          setEntries((previous) =>
+            withLatestAssistant(previous, (assistant) =>
+              applyTodo(assistant, event.todos),
+            ),
+          );
+          break;
+
+        case "subagent":
+          setEntries((previous) =>
+            updateSubagentEntry(previous, event.agent, applySubagent),
+          );
+          break;
+
+        case "subagent-settled":
+          setEntries((previous) =>
+            updateSubagentEntry(previous, event.agent, settleSubagent),
+          );
+          break;
+
+        case "plan-review-ask":
+          setPlanReviewQueue((queue) => [
+            ...queue,
+            {
+              requestId: event.request_id,
+              plan: event.plan,
+              title: event.title,
+            },
+          ]);
+          break;
+
         case "question-ask":
           answeredQuestionRef.current = null;
           setQuestionQueue((queue) => [
@@ -721,6 +786,12 @@ export default function App() {
     let cancelled = false;
     const boot = async () => {
       try {
+        const meta = await transport.meta();
+        if (!cancelled && meta.mode) setMode(meta.mode);
+      } catch {
+        // A fresh install has no provider yet; keep the default Agent chip.
+      }
+      try {
         const history = await transport.history();
         if (cancelled) return;
         const converted = historyToEntries(history);
@@ -845,6 +916,30 @@ export default function App() {
     },
     [approval],
   );
+
+  const answerPlanReview = useCallback(
+    (approved: boolean, feedback?: string) => {
+      const request = planReview;
+      if (!request) return;
+      setPlanReviewQueue((queue) => queue.slice(1));
+      transport.answerPlanReview(request.requestId, approved, feedback).catch(() => {
+        setPlanReviewQueue((queue) => [request, ...queue]);
+      });
+    },
+    [planReview],
+  );
+
+  const changeMode = useCallback(async (active: boolean) => {
+    setModeBusy(true);
+    try {
+      const next = await transport.setMode(active);
+      setMode(next);
+    } catch {
+      // Keep the previous chip when the backend rejects the switch.
+    } finally {
+      setModeBusy(false);
+    }
+  }, []);
 
   const answerQuestion = useCallback(
     (answers: QuestionAnswer[]) => {
@@ -1017,6 +1112,16 @@ export default function App() {
           <button
             type="button"
             className="settings-trigger"
+            aria-label={t("terminal.open")}
+            title={t("terminal.open")}
+            aria-pressed={terminalsOpen}
+            onClick={() => setTerminalsOpen((value) => !value)}
+          >
+            <Terminal size={15} strokeWidth={1.5} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="settings-trigger"
             aria-label={t("app.settings")}
             title={t("app.settings")}
             aria-haspopup="dialog"
@@ -1100,8 +1205,18 @@ export default function App() {
         approval={approval}
         onAnswerApproval={answerApproval}
         question={question}
+        mode={mode}
+        modeBusy={modeBusy}
+        onModeChange={changeMode}
+        planReview={planReview}
+        onAnswerPlanReview={answerPlanReview}
         onAnswerQuestion={answerQuestion}
         onCancelQuestion={cancelQuestion}
+      />
+
+      <UserTerminalPanel
+        open={terminalsOpen}
+        onClose={() => setTerminalsOpen(false)}
       />
 
       <SettingsDialog

@@ -49,6 +49,11 @@ export interface McpServerInput {
   headers?: McpKeyValueInput[];
 }
 
+export interface PlanModeState {
+  active: boolean;
+  pending: boolean;
+}
+
 export interface Meta {
   provider: string;
   model: string;
@@ -58,6 +63,7 @@ export interface Meta {
   schedules: number;
   skills?: SkillInfo[];
   mcp?: McpPayload;
+  mode?: PlanModeState;
 }
 
 export interface SettingsView {
@@ -257,6 +263,12 @@ export type ChatEvent =
       details?: Record<string, unknown> | null;
     }
   | {
+      type: "tool-call-delta";
+      tool_call_id: string;
+      tool_name: string;
+      delta: string;
+    }
+  | {
       type: "context";
       input_tokens?: number;
       cache_read_tokens?: number;
@@ -288,6 +300,19 @@ export type ChatEvent =
       request_id: string;
       questions: QuestionSpec[];
     }
+  | {
+      type: "plan-review-ask";
+      request_id: string;
+      plan: string;
+      title: string;
+    }
+  | { type: "mode"; active: boolean; pending: boolean }
+  | { type: "todo"; todos: TodoItem[] }
+  | { type: "job"; job: JobView }
+  | { type: "terminal"; session_id: string; event: string; data: Record<string, unknown> }
+  | { type: "subagent"; agent: Record<string, unknown> }
+  | { type: "subagent-settled"; agent: Record<string, unknown> }
+  | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
   | { type: "turn-end"; turn: number; duration_ms: number }
   | { type: "schedule-created"; schedule: ScheduleRecord }
@@ -307,6 +332,22 @@ export type ChatEvent =
     }
   | { type: "error"; message: string };
 
+/** One child tool invocation shown under a subagent's delegation card. */
+export interface SubagentToolEvent {
+  name: string;
+  done: boolean;
+}
+
+/** Live activity of one delegated child, keyed by its owner-local name. */
+export interface SubagentTrace {
+  name: string;
+  childId?: string;
+  status: string;
+  text: string;
+  tools: SubagentToolEvent[];
+  reason?: string;
+}
+
 export interface ToolStep {
   kind: "tool";
   id: string;
@@ -316,6 +357,10 @@ export interface ToolStep {
   isError: boolean;
   running: boolean;
   details?: Record<string, unknown> | null;
+  /** Full checklist from the latest `todo` event for `todo_write`. */
+  todos?: TodoItem[];
+  /** Delegated child activity for `subagent` / `subagent_fork`. */
+  subagent?: SubagentTrace;
 }
 
 export interface ThinkingStep {
@@ -336,6 +381,23 @@ export interface InjectStep {
 }
 
 export type Step = ToolStep | ThinkingStep | InjectStep;
+
+export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: TodoStatus;
+}
+
+export interface JobView {
+  jobId: string;
+  kind: string;
+  label: string;
+  status: string;
+  cause?: string | null;
+  detail?: string | null;
+}
 
 /** One pending sandbox escalation shown as a composer overlay. */
 export interface ApprovalAsk {
@@ -370,6 +432,13 @@ export interface QuestionAnswer {
 export interface QuestionAsk {
   requestId: string;
   questions: QuestionSpec[];
+}
+
+/** A pending plan review card emitted by `exit_plan_mode`. */
+export interface PlanReviewAsk {
+  requestId: string;
+  plan: string;
+  title: string;
 }
 
 export interface UserEntry {

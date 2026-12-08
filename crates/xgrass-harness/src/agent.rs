@@ -1,0 +1,1508 @@
+//! Turn/step loop over one JSONL session.
+//!
+//! Lifecycle invariants copied from DeepSeek Harness `dsh-agent-loop`:
+//! one turn claims queued input, every model call is one step, assistant
+//! messages and tool results are logged in order, and a terminal usage/`finish`
+//! chunk always reaches the log before the step closes.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::host::{HostFs, HostShell};
+use crate::llm::{
+    AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, LlmError,
+    LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
+    ToolHistory, ToolHistoryUpdate, ToolSchema,
+};
+use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
+use crate::tool::{
+    tool_result_event_data, ToolCallRequest, ToolContext, ToolOutcome, ToolPipeline,
+};
+
+/// Why a turn ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TurnEndReason {
+    /// The turn completed normally.
+    Completed,
+    /// A cancellation interrupted the turn.
+    Aborted {
+        reason: CancelCause,
+    },
+    /// Pre-step rejected the turn.
+    Blocked,
+    /// The turn failed.
+    Error {
+        error: LlmFailure,
+    },
+    /// At least one step reached its output ceiling.
+    MaxTokens,
+    /// A crash/orphan closer.
+    Interrupted,
+    /// A fork seed closed an open turn.
+    Forked,
+}
+
+/// Why a turn was cancelled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CancelCause {
+    User,
+    Parent,
+    Hook { reason: String },
+    Disposed,
+    Legacy,
+}
+
+/// Events the shell adapts into its own wire events.
+#[derive(Clone, Debug)]
+pub enum AgentEvent {
+    TurnStart {
+        turn: u64,
+    },
+    TurnEnd {
+        turn: u64,
+        reason: TurnEndReason,
+    },
+    StepStart {
+        turn: u64,
+        step: u64,
+    },
+    StepEnd {
+        turn: u64,
+        step: u64,
+    },
+    TextDelta {
+        index: u32,
+        text: String,
+    },
+    ReasoningDelta {
+        index: u32,
+        text: String,
+    },
+    ToolCallDelta {
+        index: u32,
+        id: String,
+        name: Option<String>,
+        arguments_delta: String,
+    },
+    Usage {
+        usage: TokenUsage,
+    },
+    ToolStart {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolEnd {
+        call_id: String,
+        name: String,
+        outcome: ToolOutcome,
+    },
+    Timing {
+        turn: u64,
+        step: u64,
+        provider: String,
+        model: String,
+        first_token_ms: Option<u64>,
+        decode_ms: Option<u64>,
+        duration_ms: u64,
+    },
+    Mode {
+        active: bool,
+        pending: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Event sink the shells provide.
+pub type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
+/// Where queued input wakes the loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendMode {
+    /// Start a new turn after the current one.
+    NextTurn,
+    /// Continue the current turn at the next step.
+    NextStep,
+}
+
+#[derive(Default)]
+struct Inbox {
+    next_turn: Vec<Message>,
+    next_step: Vec<Message>,
+}
+
+impl Inbox {
+    fn is_empty(&self) -> bool {
+        self.next_turn.is_empty() && self.next_step.is_empty()
+    }
+
+    fn take_next_turn(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.next_turn)
+    }
+
+    fn take_next_step(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.next_step)
+    }
+}
+
+/// Outcome of one model step.
+enum StepResult {
+    Completed,
+    Continued,
+    MaxTokens,
+    Concluded,
+}
+
+/// The harness agent for one session.
+pub struct AgentLoop {
+    session: Session,
+    runtime: Arc<LlmRuntime>,
+    route: ProviderRoute,
+    profile: ModelProfile,
+    pipeline: ToolPipeline,
+    host: Arc<dyn HostFs>,
+    shell: Arc<dyn HostShell>,
+    system_prompt: String,
+    reasoning_effort: Option<String>,
+    max_tokens: Option<u64>,
+    temperature: Option<f64>,
+    inbox: Inbox,
+    sink: EventSink,
+    cancel: CancellationToken,
+    turn: u64,
+    step: u64,
+    system_prompt_logged: bool,
+    last_system_prompt: String,
+    plan: Option<Arc<crate::plan_todo::PlanMode>>,
+    last_plan_active: bool,
+    external: Option<Arc<std::sync::Mutex<Vec<(Message, SendMode)>>>>,
+    /// Tool declarations active at the first request of this session log.
+    tool_baseline: Vec<ToolSchema>,
+    /// Tools currently declared in the session (baseline plus additions).
+    tool_known: BTreeMap<String, ToolSchema>,
+    /// Developer-message additions folded into `ToolHistory.updates`.
+    tool_updates: Vec<ToolHistoryUpdate>,
+    tools_initialized: bool,
+}
+
+impl AgentLoop {
+    /// Build an agent over an existing session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session: Session,
+        runtime: Arc<LlmRuntime>,
+        route: ProviderRoute,
+        profile: ModelProfile,
+        pipeline: ToolPipeline,
+        host: Arc<dyn HostFs>,
+        shell: Arc<dyn HostShell>,
+        system_prompt: impl Into<String>,
+        sink: EventSink,
+    ) -> Self {
+        let turn = session
+            .events()
+            .iter()
+            .filter(|event| event.kind == "turn/start")
+            .filter_map(|event| event.data.get("turn").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(0);
+        Self {
+            session,
+            runtime,
+            route,
+            profile,
+            pipeline,
+            host,
+            shell,
+            system_prompt: system_prompt.into(),
+            reasoning_effort: None,
+            max_tokens: None,
+            temperature: None,
+            inbox: Inbox::default(),
+            sink,
+            cancel: CancellationToken::new(),
+            turn,
+            step: 0,
+            system_prompt_logged: false,
+            last_system_prompt: String::new(),
+            plan: None,
+            last_plan_active: false,
+            external: None,
+            tool_baseline: Vec::new(),
+            tool_known: BTreeMap::new(),
+            tool_updates: Vec::new(),
+            tools_initialized: false,
+        }
+    }
+
+    /// Attach the shared inbox the shell pushes follow-ups and steers into.
+    pub fn set_external_inbox(&mut self, inbox: Arc<std::sync::Mutex<Vec<(Message, SendMode)>>>) {
+        self.external = Some(inbox);
+    }
+
+    /// Deliver a message directly, waking the loop.
+    pub fn enqueue(&mut self, message: Message, mode: SendMode) {
+        self.send(message, mode);
+    }
+
+    /// Attach the Plan-mode state machine.
+    pub fn set_plan_mode(&mut self, plan: Arc<crate::plan_todo::PlanMode>) {
+        self.last_plan_active = plan.active();
+        self.plan = Some(plan);
+    }
+
+    /// Current Plan projection, when Plan mode is attached.
+    pub fn plan_projection(&self) -> Option<crate::plan_todo::PlanProjection> {
+        self.plan.as_ref().map(|plan| plan.projection())
+    }
+
+    /// Access the underlying session.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Access the session mutably (plan/todo plugins append log-only events).
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    /// Replace the model route between turns.
+    pub fn set_route(&mut self, route: ProviderRoute, profile: ModelProfile) {
+        self.route = route;
+        self.profile = profile;
+    }
+
+    /// Replace the reasoning effort between turns.
+    pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
+        self.reasoning_effort = effort;
+    }
+
+    /// Set an explicit output cap.
+    pub fn set_max_tokens(&mut self, max_tokens: Option<u64>) {
+        self.max_tokens = max_tokens;
+    }
+
+    /// Set temperature.
+    pub fn set_temperature(&mut self, temperature: Option<f64>) {
+        self.temperature = temperature;
+    }
+
+    /// Replace the system prompt; it is logged at the next step.
+    pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
+        self.system_prompt = prompt.into();
+    }
+
+    /// Replace the tool pipeline.
+    pub fn set_pipeline(&mut self, pipeline: ToolPipeline) {
+        self.pipeline = pipeline;
+    }
+
+    /// Queue input. `wake` is accepted for DSH-compatible call sites; a queued
+    /// message always wakes this driver.
+    pub fn send(&mut self, message: Message, mode: SendMode) {
+        match mode {
+            SendMode::NextTurn => self.inbox.next_turn.push(message),
+            SendMode::NextStep => self.inbox.next_step.push(message),
+        }
+    }
+
+    /// Queue a follow-up that opens a new turn.
+    pub fn followup(&mut self, message: Message) {
+        self.send(message, SendMode::NextTurn);
+    }
+
+    /// Queue a steering message for the next step.
+    pub fn steer(&mut self, message: Message) {
+        self.send(message, SendMode::NextStep);
+    }
+
+    /// Inject a message without waking (matches DSH `inject`).
+    pub fn inject(&mut self, message: Message) {
+        self.inbox.next_step.push(message);
+    }
+
+    /// Whether work is pending.
+    pub fn has_pending(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
+    /// Move shell-injected messages into the queue. A subagent driver uses this
+    /// to wake an idle child; during a running turn the loop drains the same
+    /// inbox itself at each step boundary.
+    pub fn drain_external_into_inbox(&mut self) {
+        self.drain_external();
+    }
+
+    /// Cancel the live turn.
+    pub fn abort(&self) {
+        self.cancel.cancel();
+    }
+
+    /// The cancellation token observed by adapters/tools.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Replace the loop's cancellation token with a shell-owned one.
+    pub fn set_cancel_token(&mut self, token: CancellationToken) {
+        self.cancel = token;
+    }
+
+    /// Drain every pending turn. Returns the first fatal error after it has been
+    /// logged; ordinary turn failures are recorded in `turn/end` and contained.
+    pub async fn run(&mut self) -> Result<(), LlmError> {
+        while !self.inbox.is_empty() {
+            self.turn += 1;
+            let turn = self.turn;
+            self.step = 0;
+            if self.cancel.is_cancelled() {
+                self.cancel = CancellationToken::new();
+            }
+            self.append("turn/start", json!({ "turn": turn }), false)?;
+            self.emit(AgentEvent::TurnStart { turn });
+            let reason = self.run_turn(turn).await;
+            let reason_value = serde_json::to_value(&reason).unwrap_or_else(|_| json!({ "kind": "error" }));
+            self.append(
+                "turn/end",
+                json!({ "turn": turn, "reason": reason_value }),
+                false,
+            )?;
+            self.emit(AgentEvent::TurnEnd {
+                turn,
+                reason: reason.clone(),
+            });
+            if let TurnEndReason::Error { .. } = reason {
+                if self.inbox.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_turn(&mut self, turn: u64) -> TurnEndReason {
+        let first = self.inbox.take_next_turn();
+        if first.is_empty() && self.inbox.next_step.is_empty() {
+            return TurnEndReason::Completed;
+        }
+        let mut pending = Vec::new();
+        let mut step = 0u64;
+        let mut reason = TurnEndReason::Completed;
+        loop {
+            step += 1;
+            self.step = step;
+            self.append("step/start", json!({ "turn": turn, "step": step }), false).ok();
+            self.emit(AgentEvent::StepStart { turn, step });
+            if step == 1 {
+                self.admit_user_messages(turn, step, &first);
+            } else {
+                self.admit_user_messages(turn, step, &pending);
+                pending.clear();
+            }
+            let result = self.step(turn, step).await;
+            self.append("step/end", json!({ "turn": turn, "step": step }), false).ok();
+            self.emit(AgentEvent::StepEnd { turn, step });
+            match result {
+                Ok(StepResult::MaxTokens) => {
+                    reason = TurnEndReason::MaxTokens;
+                }
+                Ok(StepResult::Completed) => {
+                    reason = TurnEndReason::Completed;
+                }
+                Ok(StepResult::Concluded) => {
+                    reason = TurnEndReason::Completed;
+                    break;
+                }
+                Ok(StepResult::Continued) => {}
+                Err(error) => {
+                    reason = TurnEndReason::Error {
+                        error: error.failure.clone(),
+                    };
+                    self.emit(AgentEvent::Error {
+                        message: error.failure.message.clone(),
+                    });
+                    break;
+                }
+            }
+            if self.cancel.is_cancelled() {
+                reason = TurnEndReason::Aborted {
+                    reason: CancelCause::User,
+                };
+                break;
+            }
+            self.drain_external();
+            let steering = self.inbox.take_next_step();
+            let continue_step = matches!(reason, TurnEndReason::MaxTokens)
+                || matches!(result, Ok(StepResult::Continued))
+                || !steering.is_empty();
+            if !continue_step {
+                // A pending `next_turn` message is handled by `run`.
+                break;
+            }
+            pending = steering;
+        }
+        reason
+    }
+
+    fn drain_external(&mut self) {
+        let Some(external) = self.external.clone() else {
+            return;
+        };
+        let pending = std::mem::take(&mut *external.lock().expect("external inbox lock"));
+        for (message, mode) in pending {
+            self.send(message, mode);
+        }
+    }
+
+    fn admit_user_messages(&mut self, turn: u64, step: u64, messages: &[Message]) {
+        for message in messages {
+            let _ = (turn, step);
+            if let Ok(value) = serde_json::to_value(message) {
+                let _ = self.session.append_surface("user/message", value, SurfaceOp::Append);
+            }
+        }
+    }
+
+    async fn step(&mut self, turn: u64, step: u64) -> Result<StepResult, LlmError> {
+        if let Some(plan) = self.plan.clone() {
+            let _ = plan.apply_at_step_boundary();
+            let active = plan.active();
+            if active != self.last_plan_active {
+                self.last_plan_active = active;
+                self.append("plan/mode", json!({ "active": active }), false)?;
+                let narration = crate::plan_todo::plan_narration(active);
+                if let Ok(value) = serde_json::to_value(&narration) {
+                    self.append_surface("user/message", value, SurfaceOp::Append)?;
+                }
+                self.emit(AgentEvent::Mode {
+                    active,
+                    pending: plan.projection().pending,
+                });
+            }
+        }
+        self.ensure_system_prompt(turn, step);
+        self.log_request_header(turn, step)?;
+        self.log_request_context(turn, step)?;
+
+        let tools = self.pipeline.schemas();
+        self.track_tool_changes(turn, step, &tools)?;
+        let messages = self.session.derive_messages();
+        let mut options = GenerateOptions::new(self.route.id.clone(), self.profile.id.clone());
+        options.reasoning_effort = self.reasoning_effort.clone();
+        options.messages = messages;
+        options.tools = tools;
+        options.tool_history = Some(ToolHistory {
+            tools: self.tool_baseline.clone(),
+            updates: self.tool_updates.clone(),
+        });
+        options.temperature = self.temperature;
+        options.max_tokens = self.max_tokens;
+        options.session_id = Some(self.session.id().to_string());
+        options.cancel = Some(self.cancel.clone());
+
+        let started = Instant::now();
+        let mut first_token_at: Option<Instant> = None;
+        let mut first_token_ms = None;
+        let mut finish_reason: Option<FinishReason> = None;
+        let mut usage = TokenUsage::zero();
+        let mut saw_usage = false;
+        let mut records = Vec::new();
+        let mut blocks: BTreeMap<u32, BlockAccum> = BTreeMap::new();
+        let mut order: Vec<u32> = Vec::new();
+
+        let mut stream = match self
+            .runtime
+            .stream(&self.route, &self.profile, options)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.emit(AgentEvent::Error {
+                    message: error.failure.message.clone(),
+                });
+                return Err(error);
+            }
+        };
+
+        use futures::StreamExt;
+        while let Some(item) = stream.next().await {
+            let chunk = match item {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    self.emit(AgentEvent::Error {
+                        message: error.failure.message.clone(),
+                    });
+                    finish_reason = Some(FinishReason::Error {
+                        failure: error.failure.clone(),
+                    });
+                    break;
+                }
+            };
+            if first_token_at.is_none()
+                && matches!(
+                    chunk,
+                    StreamChunk::TextDelta { .. }
+                        | StreamChunk::ReasoningDelta { .. }
+                        | StreamChunk::ToolCallDelta { .. }
+                )
+            {
+                first_token_at = Some(Instant::now());
+                first_token_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            records.push(AssistantStreamRecord::Chunk {
+                time: now_ms(),
+                chunk: chunk.clone(),
+            });
+            match &chunk {
+                StreamChunk::BlockStart { index, block_type } => {
+                    blocks.entry(*index).or_insert_with(|| BlockAccum {
+                        block_type: block_type.clone(),
+                        text: String::new(),
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                        block: None,
+                    });
+                    if !order.contains(index) {
+                        order.push(*index);
+                    }
+                }
+                StreamChunk::TextDelta { index, text } => {
+                    let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
+                        block_type: "text".into(),
+                        text: String::new(),
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                        block: None,
+                    });
+                    entry.text.push_str(text);
+                    self.emit(AgentEvent::TextDelta {
+                        index: *index,
+                        text: text.clone(),
+                    });
+                }
+                StreamChunk::ReasoningDelta { index, text } => {
+                    let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
+                        block_type: "reasoning".into(),
+                        text: String::new(),
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                        block: None,
+                    });
+                    entry.text.push_str(text);
+                    self.emit(AgentEvent::ReasoningDelta {
+                        index: *index,
+                        text: text.clone(),
+                    });
+                }
+                StreamChunk::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                } => {
+                    let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
+                        block_type: "tool-call".into(),
+                        text: String::new(),
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                        block: None,
+                    });
+                    if !id.is_empty() {
+                        entry.id = id.clone();
+                    }
+                    if let Some(name) = name {
+                        entry.name = name.clone();
+                    }
+                    entry.arguments.push_str(arguments_delta);
+                    if !order.contains(index) {
+                        order.push(*index);
+                    }
+                    self.emit(AgentEvent::ToolCallDelta {
+                        index: *index,
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments_delta: arguments_delta.clone(),
+                    });
+                }
+                StreamChunk::BlockEnd { index, block } => {
+                    let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
+                        block_type: "text".into(),
+                        text: String::new(),
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                        block: None,
+                    });
+                    entry.block = Some(block.clone());
+                }
+                StreamChunk::Usage { usage: reported } => {
+                    usage = reported.clone();
+                    saw_usage = true;
+                    self.emit(AgentEvent::Usage {
+                        usage: reported.clone(),
+                    });
+                }
+                StreamChunk::Finish { reason, .. } => {
+                    finish_reason = Some(reason.clone());
+                }
+            }
+        }
+
+        let reason = finish_reason.unwrap_or(FinishReason::Stop);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let decode_ms = first_token_at.map(|at| at.elapsed().as_millis() as u64);
+
+        // Close any blocks that the adapter did not explicitly close.
+        let content = assemble_blocks(&mut blocks, &order);
+        let interrupted = matches!(reason, FinishReason::Aborted { .. });
+
+        match &reason {
+            FinishReason::Error { failure } | FinishReason::Aborted { failure } => {
+                if interrupted && !content.is_empty() {
+                    let message = Message::assistant(
+                        content,
+                        self.route.id.clone(),
+                        self.profile.id.clone(),
+                    );
+                    let mut data = json!({
+                        "turn": turn,
+                        "step": step,
+                        "message": message,
+                        "stream": records,
+                        "interrupted": true,
+                    });
+                    if saw_usage {
+                        data["usage"] = json!(usage);
+                    }
+                    self.append_surface("assistant/message", data, SurfaceOp::Append)?;
+                } else {
+                    self.append(
+                        "assistant/attempt",
+                        json!({ "turn": turn, "step": step, "stream": records }),
+                        true,
+                    )?;
+                }
+                self.append_timing(
+                    turn,
+                    step,
+                    first_token_ms,
+                    decode_ms,
+                    duration_ms,
+                )?;
+                return Err(LlmError::new(failure.clone()));
+            }
+            _ => {}
+        }
+
+        let message = Message::assistant(
+            content.clone(),
+            self.route.id.clone(),
+            self.profile.id.clone(),
+        );
+        let mut data = json!({
+            "turn": turn,
+            "step": step,
+            "message": message,
+            "stream": records,
+        });
+        if saw_usage {
+            data["usage"] = json!(usage);
+        }
+        self.append_surface("assistant/message", data, SurfaceOp::Append)?;
+        self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
+
+        if matches!(reason, FinishReason::MaxTokens) {
+            return Ok(StepResult::MaxTokens);
+        }
+        if let FinishReason::Aborted { .. } = reason {
+            return Ok(StepResult::Completed);
+        }
+
+        let tool_calls: Vec<(String, String, String)> = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id.clone(), name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        if tool_calls.is_empty() {
+            return Ok(StepResult::Completed);
+        }
+
+        let mut continued = false;
+        let mut conclude = false;
+        for (call_id, name, arguments) in tool_calls {
+            self.append(
+                "tool/call",
+                json!({
+                    "turn": turn,
+                    "step": step,
+                    "callId": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }),
+                false,
+            )?;
+            self.emit(AgentEvent::ToolStart {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            });
+            let ctx = ToolContext {
+                call_id: call_id.clone(),
+                cwd: self
+                    .session
+                    .cwd()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.host.cwd().to_path_buf()),
+                host: self.host.clone(),
+                shell: self.shell.clone(),
+                cancel: Some(self.cancel.clone()),
+                plan_mode: false,
+            };
+            let outcome = self
+                .pipeline
+                .execute(
+                    &ctx,
+                    &ToolCallRequest {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        arguments,
+                    },
+                )
+                .await;
+            self.emit(AgentEvent::ToolEnd {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                outcome: outcome.clone(),
+            });
+            let data = tool_result_event_data(turn, step, &call_id, &outcome);
+            self.append_surface("tool/result", data, SurfaceOp::Append)?;
+            for (kind, value) in outcome.log_events.clone() {
+                self.append(&kind, value, true)?;
+            }
+            if let Some(context) = outcome.additional_context.clone() {
+                self.inbox.next_step.push(context);
+            }
+            if outcome.conclude_turn {
+                conclude = true;
+            }
+            continued = true;
+        }
+        if conclude {
+            Ok(StepResult::Concluded)
+        } else if continued {
+            Ok(StepResult::Continued)
+        } else {
+            Ok(StepResult::Completed)
+        }
+    }
+
+    /// Log developer-message tool additions/removals when the dynamic tool set
+    /// changes, and fold additions into `ToolHistory.updates` so a replayed
+    /// session re-derives the same schema timeline. This is how MCP
+    /// `load_tools` appears to the model and in the JSONL log.
+    fn track_tool_changes(
+        &mut self,
+        turn: u64,
+        step: u64,
+        tools: &[ToolSchema],
+    ) -> Result<(), LlmError> {
+        let current: BTreeMap<String, ToolSchema> = tools
+            .iter()
+            .map(|tool| (tool.name.clone(), tool.clone()))
+            .collect();
+        if !self.tools_initialized {
+            self.tool_baseline = tools.to_vec();
+            self.tool_known = current;
+            self.tools_initialized = true;
+            return Ok(());
+        }
+        let additions: Vec<ToolSchema> = current
+            .values()
+            .filter(|tool| !self.tool_known.contains_key(&tool.name))
+            .cloned()
+            .collect();
+        let removals: Vec<String> = self
+            .tool_known
+            .keys()
+            .filter(|name| !current.contains_key(*name))
+            .cloned()
+            .collect();
+        if !additions.is_empty() {
+            let content = additions
+                .iter()
+                .map(|tool| ContentBlock::ToolAddition {
+                    tool_name: tool.name.clone(),
+                })
+                .collect();
+            let message = Message::developer(content, "tool-additions");
+            let message_id = message.id().to_string();
+            if let Ok(value) = serde_json::to_value(&message) {
+                self.append_surface(
+                    "developer/message",
+                    json!({ "turn": turn, "step": step, "message": value }),
+                    SurfaceOp::Append,
+                )?;
+            }
+            self.tool_updates.push(ToolHistoryUpdate {
+                message_id,
+                additions,
+            });
+        }
+        if !removals.is_empty() {
+            let content = removals
+                .iter()
+                .map(|name| ContentBlock::ToolRemoval {
+                    tool_name: name.clone(),
+                })
+                .collect();
+            let message = Message::developer(content, "tool-removals");
+            if let Ok(value) = serde_json::to_value(&message) {
+                self.append_surface(
+                    "developer/message",
+                    json!({ "turn": turn, "step": step, "message": value }),
+                    SurfaceOp::Append,
+                )?;
+            }
+        }
+        for (name, schema) in current {
+            self.tool_known.insert(name, schema);
+        }
+        Ok(())
+    }
+
+    fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
+        let prompt = if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.active())
+        {
+            format!(
+                "{}\n\n{}\n\nPlan mode is active. Follow the plan-mode instructions.",
+                self.system_prompt,
+                crate::plan_todo::plan_policy_section()
+            )
+        } else {
+            self.system_prompt.clone()
+        };
+        if !self.system_prompt_logged || prompt != self.last_system_prompt {
+            let message = Message::system(prompt.clone());
+            if let Ok(value) = serde_json::to_value(&message) {
+                let _ = self.session.append_surface(
+                    "system/message",
+                    json!({ "turn": turn, "step": step, "message": value }),
+                    SurfaceOp::Append,
+                );
+            }
+            self.last_system_prompt = prompt;
+            self.system_prompt_logged = true;
+        }
+    }
+
+    fn log_request_header(&mut self, turn: u64, step: u64) -> Result<(), LlmError> {
+        let tools = self.pipeline.schemas();
+        let config = LlmCallConfig {
+            provider: self.route.id.clone(),
+            model: self.profile.id.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            stop: Vec::new(),
+        };
+        let has_header = self
+            .session
+            .events()
+            .iter()
+            .any(|event| event.kind == "request/header");
+        let mut header = json!({
+            "config": config,
+        });
+        if !tools.is_empty() {
+            header["tools"] = serde_json::to_value(&tools).unwrap_or(Value::Null);
+        }
+        let reason = if has_header { "change" } else { "initial" };
+        self.append(
+            "request/header",
+            json!({ "header": header, "reason": reason, "turn": turn, "step": step }),
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn log_request_context(&mut self, turn: u64, step: u64) -> Result<(), LlmError> {
+        let mut data = json!({
+            "provider": self.route.id,
+            "model": self.profile.id,
+            "turn": turn,
+            "step": step,
+        });
+        if let Some(window) = self.profile.context_window {
+            data["contextWindow"] = json!(window);
+        }
+        self.append("request/context", data, false)?;
+        Ok(())
+    }
+
+    fn append_timing(
+        &mut self,
+        turn: u64,
+        step: u64,
+        first_token_ms: Option<u64>,
+        decode_ms: Option<u64>,
+        duration_ms: u64,
+    ) -> Result<(), LlmError> {
+        self.append(
+            "xgrass/timing",
+            json!({
+                "turn": turn,
+                "step": step,
+                "provider": self.route.id,
+                "model": self.profile.id,
+                "firstTokenMs": first_token_ms,
+                "decodeMs": decode_ms,
+                "durationMs": duration_ms,
+            }),
+            true,
+        )?;
+        self.emit(AgentEvent::Timing {
+            turn,
+            step,
+            provider: self.route.id.clone(),
+            model: self.profile.id.clone(),
+            first_token_ms,
+            decode_ms,
+            duration_ms,
+        });
+        Ok(())
+    }
+
+    fn append(&mut self, kind: &str, data: Value, ignorable: bool) -> Result<u64, LlmError> {
+        self.session
+            .append(
+                kind,
+                data,
+                AppendOptions {
+                    ignorable,
+                    ..Default::default()
+                },
+            )
+            .map_err(session_error)
+    }
+
+    fn append_surface(
+        &mut self,
+        kind: &str,
+        data: Value,
+        op: SurfaceOp,
+    ) -> Result<u64, LlmError> {
+        self.session
+            .append_surface(kind, data, op)
+            .map_err(session_error)
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        (self.sink)(event);
+    }
+}
+
+fn session_error(error: SessionError) -> LlmError {
+    LlmError::code("SESSION_IO", error.to_string())
+}
+
+struct BlockAccum {
+    block_type: String,
+    text: String,
+    id: String,
+    name: String,
+    arguments: String,
+    block: Option<ContentBlock>,
+}
+
+fn assemble_blocks(
+    blocks: &mut BTreeMap<u32, BlockAccum>,
+    order: &[u32],
+) -> Vec<ContentBlock> {
+    let mut content = Vec::new();
+    for index in order {
+        let Some(accum) = blocks.remove(index) else {
+            continue;
+        };
+        if let Some(block) = accum.block {
+            content.push(block);
+            continue;
+        }
+        match accum.block_type.as_str() {
+            "text" => {
+                if !accum.text.is_empty() {
+                    content.push(ContentBlock::Text { text: accum.text });
+                }
+            }
+            "reasoning" => {
+                if !accum.text.is_empty() {
+                    content.push(ContentBlock::Reasoning { text: accum.text });
+                }
+            }
+            "tool-call" => {
+                if !accum.name.is_empty() {
+                    content.push(ContentBlock::ToolCall {
+                        id: accum.id,
+                        name: accum.name,
+                        arguments: accum.arguments,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    content
+}
+
+/// Turn-end reason helper used by adapters of this crate.
+pub fn turn_end_reason_value(reason: &TurnEndReason) -> Value {
+    serde_json::to_value(reason).unwrap_or_else(|_| json!({ "kind": "error" }))
+}
+
+/// Map a harness failure to the stable `TurnEndReason::Error` payload.
+pub fn turn_error(error: LlmError) -> TurnEndReason {
+    TurnEndReason::Error {
+        error: error.failure,
+    }
+}
+
+/// Test helper: build a failure from a code.
+pub fn error(code: &str, message: &str) -> LlmError {
+    LlmError::code(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{StdHostFs, StdHostShell};
+    use crate::llm::LlmAdapter;
+    use crate::llm::ToolSchema;
+    use crate::session::{SessionHeader, SessionStoreConfig};
+    use crate::tool::{Tool, ToolOutcome};
+    use async_trait::async_trait;
+    use futures::stream;
+    use std::sync::Mutex;
+
+    struct FakeAdapter {
+        responses: Mutex<Vec<Vec<StreamChunk>>>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for FakeAdapter {
+        fn api(&self) -> &'static str {
+            "fake"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<crate::llm::LlmStream, LlmError> {
+            let mut responses = self.responses.lock().unwrap();
+            let chunks = responses.remove(0);
+            Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    fn text_response(text: &str) -> Vec<StreamChunk> {
+        vec![
+            StreamChunk::BlockStart {
+                index: 0,
+                block_type: "text".into(),
+            },
+            StreamChunk::TextDelta {
+                index: 0,
+                text: text.into(),
+            },
+            StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::text(text),
+            },
+            StreamChunk::Usage {
+                usage: TokenUsage {
+                    input_tokens: 5,
+                    output_tokens: 2,
+                    total_tokens: Some(7),
+                    ..Default::default()
+                },
+            },
+            StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                replay_state: None,
+            },
+        ]
+    }
+
+    fn tool_response(call_id: &str, name: &str, arguments: &str) -> Vec<StreamChunk> {
+        vec![
+            StreamChunk::BlockStart {
+                index: 0,
+                block_type: "tool-call".into(),
+            },
+            StreamChunk::ToolCallDelta {
+                index: 0,
+                id: call_id.into(),
+                name: Some(name.into()),
+                arguments_delta: arguments.into(),
+            },
+            StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::ToolCall {
+                    id: call_id.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+            },
+            StreamChunk::Usage {
+                usage: TokenUsage {
+                    input_tokens: 5,
+                    output_tokens: 1,
+                    ..Default::default()
+                },
+            },
+            StreamChunk::Finish {
+                reason: FinishReason::ToolCalls,
+                replay_state: None,
+            },
+        ]
+    }
+
+    struct UpperTool;
+
+    #[async_trait]
+    impl Tool for UpperTool {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "upper",
+                "Uppercase text",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"]
+                }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+            ToolOutcome::success(args["text"].as_str().unwrap_or_default().to_uppercase())
+        }
+    }
+
+    fn setup(
+        name: &str,
+        responses: Vec<Vec<StreamChunk>>,
+        with_tool: bool,
+    ) -> (AgentLoop, Arc<Mutex<Vec<AgentEvent>>>) {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-agent-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = SessionStoreConfig::new(root.join("sessions"));
+        let session = Session::create(config, SessionHeader::new("s1", None)).unwrap();
+        let mut runtime = LlmRuntime::new();
+        runtime.register(Arc::new(FakeAdapter {
+            responses: Mutex::new(responses),
+        }));
+        let mut pipeline = ToolPipeline::new();
+        if with_tool {
+            pipeline.register(Arc::new(UpperTool));
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let agent = AgentLoop::new(
+            session,
+            Arc::new(runtime),
+            ProviderRoute {
+                id: "fake".into(),
+                api: "fake".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            },
+            ModelProfile {
+                id: "fake-model".into(),
+                context_window: Some(1000),
+                ..Default::default()
+            },
+            pipeline,
+            Arc::new(StdHostFs::new(&root)),
+            Arc::new(StdHostShell),
+            "You are a test.",
+            sink,
+        );
+        (agent, events)
+    }
+
+    #[tokio::test]
+    async fn a_turn_logs_message_usage_and_timing() {
+        let (mut agent, events) = setup("text", vec![text_response("hello")], false);
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        let kinds: Vec<&str> = agent
+            .session()
+            .events()
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert!(kinds.contains(&"turn/start"));
+        assert!(kinds.contains(&"step/start"));
+        assert!(kinds.contains(&"assistant/message"));
+        assert!(kinds.contains(&"xgrass/timing"));
+        assert!(kinds.contains(&"turn/end"));
+        let derived = agent.session().derive_messages();
+        assert_eq!(derived.last().unwrap().text(""), "hello");
+        let assistant = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| event.kind == "assistant/message")
+            .unwrap();
+        assert_eq!(assistant.data["usage"]["inputTokens"], 5);
+        let events = events.lock().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextDelta { .. })));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Timing { .. })));
+    }
+
+    #[tokio::test]
+    async fn tool_calls_append_call_and_result_and_continue() {
+        let (mut agent, _events) = setup(
+            "tool",
+            vec![
+                tool_response("c1", "upper", r#"{"text":"hi"}"#),
+                text_response("done"),
+            ],
+            true,
+        );
+        agent.followup(Message::user("go"));
+        agent.run().await.unwrap();
+        let kinds: Vec<&str> = agent
+            .session()
+            .events()
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert!(kinds.contains(&"tool/call"));
+        assert!(kinds.contains(&"tool/result"));
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "step/start").count(),
+            2
+        );
+        let tool_result = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| event.kind == "tool/result")
+            .unwrap();
+        assert_eq!(tool_result.data["message"]["content"][0]["text"], "HI");
+        let derived = agent.session().derive_messages();
+        assert_eq!(derived.last().unwrap().text(""), "done");
+    }
+
+    #[tokio::test]
+    async fn steering_continues_the_same_turn() {
+        let (mut agent, _events) = setup(
+            "steer",
+            vec![text_response("one"), text_response("two")],
+            false,
+        );
+        agent.followup(Message::user("start"));
+        agent.steer(Message::user("also"));
+        agent.run().await.unwrap();
+        let turns = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "turn/start")
+            .count();
+        let steps = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "step/start")
+            .count();
+        assert_eq!(turns, 1);
+        assert_eq!(steps, 2);
+    }
+
+    struct FlipTool {
+        active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for FlipTool {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "flip",
+                "Activate the late tool",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+            self.active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            ToolOutcome::success("flipped")
+        }
+    }
+
+    struct LateTool;
+
+    #[async_trait]
+    impl Tool for LateTool {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "late",
+                "Appears after the first step",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+            ToolOutcome::success("late")
+        }
+    }
+
+    struct LateGate {
+        active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::tool::DynamicTools for LateGate {
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            if self.active.load(std::sync::atomic::Ordering::SeqCst) {
+                vec![Arc::new(LateTool)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamically_added_tools_log_a_tool_addition_developer_message() {
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-agent-dynamic-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = SessionStoreConfig::new(root.join("sessions"));
+        let session = Session::create(config, SessionHeader::new("s1", None)).unwrap();
+        let mut runtime = LlmRuntime::new();
+        runtime.register(Arc::new(FakeAdapter {
+            responses: Mutex::new(vec![
+                tool_response("c1", "flip", "{}"),
+                text_response("done"),
+            ]),
+        }));
+        let mut pipeline = ToolPipeline::new();
+        pipeline.register(Arc::new(FlipTool {
+            active: active.clone(),
+        }));
+        pipeline.add_dynamic(Arc::new(LateGate {
+            active: active.clone(),
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let mut agent = AgentLoop::new(
+            session,
+            Arc::new(runtime),
+            ProviderRoute {
+                id: "fake".into(),
+                api: "fake".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            },
+            ModelProfile {
+                id: "fake-model".into(),
+                context_window: Some(1000),
+                ..Default::default()
+            },
+            pipeline,
+            Arc::new(StdHostFs::new(&root)),
+            Arc::new(StdHostShell),
+            "You are a test.",
+            sink,
+        );
+        agent.followup(Message::user("go"));
+        agent.run().await.unwrap();
+        let addition = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| {
+                event.kind == "developer/message"
+                    && event.data["message"]["content"][0]["type"] == "tool-addition"
+            })
+            .expect("tool-addition developer message");
+        assert_eq!(
+            addition.data["message"]["content"][0]["toolName"],
+            "late"
+        );
+        let last_header = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "request/header")
+            .last()
+            .unwrap();
+        assert!(last_header.data["header"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "late"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_second_followup_opens_a_new_turn() {
+        let (mut agent, _events) = setup(
+            "followup",
+            vec![text_response("one"), text_response("two")],
+            false,
+        );
+        agent.followup(Message::user("first"));
+        agent.run().await.unwrap();
+        agent.followup(Message::user("second"));
+        agent.run().await.unwrap();
+        let turns = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "turn/start")
+            .count();
+        assert_eq!(turns, 2);
+    }
+}

@@ -360,8 +360,8 @@ where
         spawn_process(token, spec, timeout, cancel, temp_dir, tx);
     });
 
-    let mut stdout_decoder = rpi_tools::output_decode::StreamDecoder::new();
-    let mut stderr_decoder = rpi_tools::output_decode::StreamDecoder::new();
+    let mut stdout_decoder = crate::output_decode::StreamDecoder::new();
+    let mut stderr_decoder = crate::output_decode::StreamDecoder::new();
     let mut output = ExecOutput::default();
     let mut failure = None;
     let mut saw_exit = false;

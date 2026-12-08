@@ -536,7 +536,7 @@ fn nonempty(value: &Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpi_ai::types::ThinkingLevel;
+    use crate::config::ThinkingLevel;
     use serde_json::json;
     use std::path::PathBuf;
     use uuid::Uuid;
