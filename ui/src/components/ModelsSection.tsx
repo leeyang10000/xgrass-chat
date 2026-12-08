@@ -1,14 +1,14 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Plus } from "lucide-react";
 import type {
   ProviderInput,
   ProvidersPayload,
-  SettingsInput,
   SettingsView,
 } from "../types";
 import { transport } from "../transport";
 import { AddProviderCard } from "./models/AddProviderCard";
 import { ProviderEditor } from "./models/ProviderEditor";
+import { SearchSection } from "./models/SearchSection";
 import { catalogDefaultModel } from "./models/providerCatalog";
 
 /** The model settings pane: provider rows, one inline editor, add card. */
@@ -28,12 +28,6 @@ export function ModelsSection({
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [workdir, setWorkdir] = useState(settings.workdir);
-  const [savingApp, setSavingApp] = useState(false);
-
-  useEffect(() => {
-    setWorkdir(settings.workdir);
-  }, [settings.workdir]);
 
   const activeProvider = payload.activeProvider ?? "";
 
@@ -92,24 +86,6 @@ export function ModelsSection({
       handleError(deleteError);
     } finally {
       setBusy(null);
-    }
-  };
-
-  const saveAppSettings = async () => {
-    if (savingApp) return;
-    setSavingApp(true);
-    setError("");
-    try {
-      const input: SettingsInput = {
-        workdir: workdir.trim(),
-      };
-      const saved = await transport.applySettings(input);
-      onSettingsSaved(saved);
-      setWorkdir(saved.workdir);
-    } catch (saveError) {
-      handleError(saveError);
-    } finally {
-      setSavingApp(false);
     }
   };
 
@@ -259,29 +235,7 @@ export function ModelsSection({
         </button>
       )}
 
-      <section className="models-footer">
-        <h3 className="settings-section-title">工作区</h3>
-        <label className="settings-field">
-          <span>工作目录</span>
-          <input
-            value={workdir}
-            placeholder="~/.xgrass-chat/agents/main/workspace"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setWorkdir(event.target.value)}
-          />
-        </label>
-        <div className="settings-actions">
-          <button
-            type="button"
-            className="settings-save"
-            disabled={savingApp}
-            onClick={() => void saveAppSettings()}
-          >
-            {savingApp ? "保存中…" : "保存工作区设置"}
-          </button>
-        </div>
-      </section>
+      <SearchSection settings={settings} onSaved={onSettingsSaved} />
     </div>
   );
 }

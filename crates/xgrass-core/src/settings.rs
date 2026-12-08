@@ -154,6 +154,17 @@ pub struct Settings {
     pub palette: Option<String>,
     /// Interface language: `zh` or `en`.
     pub locale: Option<String>,
+    /// Web search backend: `bocha`, `brave`, `deepseek`, `duckduckgo`, or empty
+    /// for off. Stored in SQLite only when enabled.
+    pub web_search_provider: Option<String>,
+    /// `speed` / `balanced` / `quality`; absent means balanced.
+    pub web_search_mode: Option<String>,
+    /// Stored in SQLite only. Views reduce this to `webSearchHasKey`.
+    pub web_search_api_key: Option<String>,
+    /// Input-only flag: clear the saved search key instead of replacing it.
+    /// Never persisted.
+    #[serde(default)]
+    pub web_search_clear_key: bool,
 }
 
 impl Settings {
@@ -185,6 +196,63 @@ impl Settings {
         merge_field(&mut self.theme, patch.theme);
         merge_field(&mut self.palette, patch.palette);
         merge_field(&mut self.locale, patch.locale);
+
+        // Search settings need their own merge: `off` must erase the stored key
+        // (unlike a blank field, which keeps it), and an explicit clear flag
+        // erases the key while leaving the provider untouched.
+        let mut provider_off = false;
+        if let Some(raw) = patch.web_search_provider {
+            match crate::web::normalize_provider(&raw) {
+                Some(value) if value.is_empty() => {
+                    self.web_search_provider = None;
+                    provider_off = true;
+                }
+                Some(value) => self.web_search_provider = Some(value),
+                None => {}
+            }
+        }
+        if let Some(raw) = patch.web_search_mode {
+            if let Some(value) = crate::web::normalize_mode(&raw) {
+                self.web_search_mode = Some(value.as_str().to_string());
+            }
+        }
+        if let Some(key) =
+            nonempty(&patch.web_search_api_key).and_then(|key| sanitize_api_key(&key))
+        {
+            self.web_search_api_key = Some(key);
+        }
+        if patch.web_search_clear_key || provider_off {
+            self.web_search_api_key = None;
+        }
+    }
+
+    /// The effective search provider name (`off` when disabled).
+    pub fn web_search_provider_name(&self) -> &'static str {
+        match self
+            .web_search_provider
+            .as_deref()
+            .and_then(crate::web::normalize_provider)
+            .as_deref()
+        {
+            Some("bocha") => "bocha",
+            Some("brave") => "brave",
+            Some("deepseek") => "deepseek",
+            Some("duckduckgo") => "duckduckgo",
+            _ => "off",
+        }
+    }
+
+    /// The effective search mode name, defaulting to `balanced`.
+    pub fn web_search_mode_name(&self) -> &'static str {
+        self.web_search_mode
+            .as_deref()
+            .and_then(crate::web::normalize_mode)
+            .map(|mode| mode.as_str())
+            .unwrap_or("balanced")
+    }
+
+    pub fn web_search_has_key(&self) -> bool {
+        nonempty(&self.web_search_api_key).is_some()
     }
 
     pub fn provider_views(&self) -> Vec<ProviderView> {
@@ -364,6 +432,13 @@ impl Settings {
         if let Some(value) = nonempty(&self.permission) {
             config.permission = SandboxMode::parse(&value);
         }
+        config.web_search_provider = match self.web_search_provider_name() {
+            "off" => String::new(),
+            provider => provider.to_string(),
+        };
+        config.web_search_mode = self.web_search_mode_name().to_string();
+        config.web_search_api_key =
+            nonempty(&self.web_search_api_key).and_then(|key| sanitize_api_key(&key));
         Ok(())
     }
 }
@@ -428,6 +503,7 @@ fn nonempty(value: &Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use rpi_ai::types::ThinkingLevel;
+    use serde_json::json;
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -446,6 +522,9 @@ mod tests {
             workdir: dir.to_path_buf(),
             data_dir: dir.join("data"),
             port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: "balanced".into(),
+            web_search_api_key: None,
         }
     }
 
@@ -796,5 +875,77 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings.api_key.as_deref(), Some("new-key"));
+    }
+
+    #[test]
+    fn web_search_settings_merge_clears_and_hides_the_key() {
+        let mut settings = Settings::default();
+        settings.merge(Settings {
+            web_search_provider: Some("bocha".into()),
+            web_search_mode: Some("quality".into()),
+            web_search_api_key: Some("  sk-search \n".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.web_search_provider_name(), "bocha");
+        assert_eq!(settings.web_search_mode_name(), "quality");
+        assert_eq!(settings.web_search_api_key.as_deref(), Some("sk-search"));
+        assert!(settings.web_search_has_key());
+
+        // Blank key keeps it, an explicit clear removes it.
+        settings.merge(Settings {
+            web_search_api_key: Some("   ".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.web_search_api_key.as_deref(), Some("sk-search"));
+        settings.merge(Settings {
+            web_search_clear_key: true,
+            ..Settings::default()
+        });
+        assert!(!settings.web_search_has_key());
+
+        // Switching off also erases the key so a later enable starts clean.
+        settings.merge(Settings {
+            web_search_api_key: Some("sk-again".into()),
+            ..Settings::default()
+        });
+        settings.merge(Settings {
+            web_search_provider: Some("off".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.web_search_provider_name(), "off");
+        assert!(!settings.web_search_has_key());
+
+        // The view JSON carries a boolean, never the key.
+        let view = json!({
+            "provider": settings.web_search_provider_name(),
+            "mode": settings.web_search_mode_name(),
+            "hasKey": settings.web_search_has_key(),
+        });
+        assert!(view.get("key").is_none());
+    }
+
+    #[test]
+    fn saved_web_search_settings_round_trip_without_viewing_the_key() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let settings = Settings {
+            web_search_provider: Some("deepseek".into()),
+            web_search_mode: Some("speed".into()),
+            web_search_api_key: Some("sk-secret".into()),
+            ..Settings::default()
+        };
+        Settings::save(&db, &settings).unwrap();
+        let loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.web_search_provider_name(), "deepseek");
+        assert_eq!(loaded.web_search_mode_name(), "speed");
+        assert_eq!(loaded.web_search_api_key.as_deref(), Some("sk-secret"));
+
+        let mut config = base_config(&dir);
+        loaded.apply_to(&mut config).unwrap();
+        assert_eq!(config.web_search_provider, "deepseek");
+        assert_eq!(config.web_search_mode, "speed");
+        assert_eq!(config.web_search_api_key.as_deref(), Some("sk-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

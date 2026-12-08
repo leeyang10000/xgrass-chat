@@ -15,6 +15,7 @@ pub mod settings;
 pub mod skills;
 pub mod store;
 pub mod tools;
+pub mod web;
 
 pub use agent::{AttachmentInput, ChatService};
 pub use config::Config;

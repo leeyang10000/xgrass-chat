@@ -141,6 +141,9 @@ impl Db {
                 "theme" => settings.theme = Some(value),
                 "palette" => settings.palette = Some(value),
                 "locale" => settings.locale = Some(value),
+                "webSearchProvider" => settings.web_search_provider = Some(value),
+                "webSearchMode" => settings.web_search_mode = Some(value),
+                "webSearchApiKey" => settings.web_search_api_key = Some(value),
                 "activeProvider" => settings.active_provider = Some(value),
                 "activeModel" => settings.active_model = Some(value),
                 "providers" => match serde_json::from_str::<Vec<Provider>>(&value) {
@@ -161,6 +164,13 @@ impl Db {
         push_field(&mut fields, "theme", &settings.theme);
         push_field(&mut fields, "palette", &settings.palette);
         push_field(&mut fields, "locale", &settings.locale);
+        push_field(
+            &mut fields,
+            "webSearchProvider",
+            &settings.web_search_provider,
+        );
+        push_field(&mut fields, "webSearchMode", &settings.web_search_mode);
+        push_field(&mut fields, "webSearchApiKey", &settings.web_search_api_key);
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);
         if settings.providers.is_empty() {
@@ -381,6 +391,9 @@ mod tests {
             theme: Some("dark".into()),
             palette: Some("warm".into()),
             locale: Some("en".into()),
+            web_search_provider: Some("brave".into()),
+            web_search_mode: Some("balanced".into()),
+            web_search_api_key: Some("sk-search".into()),
             ..Settings::default()
         };
         db.save_settings(&settings).unwrap();
@@ -391,6 +404,9 @@ mod tests {
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.palette.as_deref(), Some("warm"));
         assert_eq!(loaded.locale.as_deref(), Some("en"));
+        assert_eq!(loaded.web_search_provider.as_deref(), Some("brave"));
+        assert_eq!(loaded.web_search_mode.as_deref(), Some("balanced"));
+        assert_eq!(loaded.web_search_api_key.as_deref(), Some("sk-search"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

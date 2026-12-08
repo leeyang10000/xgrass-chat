@@ -163,6 +163,9 @@ mod tests {
             workdir: dir.clone(),
             data_dir: dir.join("data"),
             port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: "balanced".into(),
+            web_search_api_key: None,
         }
     }
 

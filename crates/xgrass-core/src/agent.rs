@@ -246,6 +246,9 @@ impl ChatService {
             "theme": stored.theme,
             "palette": stored.palette,
             "locale": stored.locale,
+            "webSearchProvider": stored.web_search_provider_name(),
+            "webSearchMode": stored.web_search_mode_name(),
+            "webSearchHasKey": stored.web_search_has_key(),
             "hasApiKey": runtime
                 .config
                 .api_key
@@ -284,6 +287,19 @@ impl ChatService {
     pub async fn apply_settings(&self, patch: Settings) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(patch);
+        // Resolve the target directory (and create it) once here so the copy
+        // runs before the sandbox is rebuilt around the new workspace.
+        let previous = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .config
+            .workdir
+            .clone();
+        let mut probe = self.inner.environment.clone();
+        settings.apply_to(&mut probe)?;
+        sync_workspace(&previous, &probe.workdir)?;
         self.rebuild_with(settings).await?;
         Ok(self.settings())
     }
@@ -1301,8 +1317,59 @@ fn build_model(config: &Config) -> Model {
     model
 }
 
+/// Copy the previous workspace into a new one without deleting the source.
+/// Switching to a path inside the current workspace is rejected because the
+/// recursive copy would walk into its own destination.
+pub(crate) fn sync_workspace(previous: &Path, next: &Path) -> Result<(), String> {
+    if !previous.exists() {
+        return Ok(());
+    }
+    let previous = std::fs::canonicalize(previous)
+        .map_err(|error| format!("读取旧工作目录 {} 失败：{error}", previous.display()))?;
+    let next = std::fs::canonicalize(next)
+        .map_err(|error| format!("读取新工作目录 {} 失败：{error}", next.display()))?;
+    if previous == next {
+        return Ok(());
+    }
+    if next.starts_with(&previous) {
+        return Err("新的工作目录不能位于旧工作目录里面".into());
+    }
+    copy_dir_contents(&previous, &next)
+}
+
+fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(from)
+        .map_err(|error| format!("读取目录 {} 失败：{error}", from.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("读取目录项失败：{error}"))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("读取文件类型 {} 失败：{error}", source.display()))?;
+        if file_type.is_symlink() {
+            // Skip links: following them could loop or copy outside the tree.
+            continue;
+        }
+        if file_type.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|error| format!("创建目录 {} 失败：{error}", target.display()))?;
+            copy_dir_contents(&source, &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&source, &target).map_err(|error| {
+                format!(
+                    "复制 {} 到 {} 失败：{error}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn build_tools(
-    _config: &Config,
+    config: &Config,
     schedules: &ScheduleStore,
     events: EventSender,
     env: Arc<SandboxedEnv>,
@@ -1330,6 +1397,17 @@ fn build_tools(
     tools.push(McpListTool::new(mcp.clone()));
     tools.push(McpCallTool::new(mcp.clone()));
     tools.push(McpResourceTool::new(mcp));
+    if crate::web::enabled(config) {
+        for tool in [
+            crate::web::WebSearchTool::new(config),
+            crate::web::WebFetchTool::new(config),
+        ] {
+            match tool {
+                Ok(tool) => tools.push(tool),
+                Err(error) => warn!("web tool: {error}"),
+            }
+        }
+    }
     tools
 }
 
@@ -2046,6 +2124,9 @@ mod tests {
             workdir: dir.join("agents/main/workspace"),
             data_dir: dir.to_path_buf(),
             port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: "balanced".into(),
+            web_search_api_key: None,
         }
     }
 
@@ -2088,6 +2169,78 @@ mod tests {
                 "{name} schema lacks justification"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_workspace_copies_files_and_keeps_the_old_directory() {
+        let dir = temp_dir();
+        let old = dir.join("old");
+        let new = dir.join("new");
+        std::fs::create_dir_all(old.join("notes")).unwrap();
+        std::fs::write(old.join("a.txt"), "alpha").unwrap();
+        std::fs::write(old.join("notes/b.txt"), "beta").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        // An existing file at the destination is overwritten.
+        std::fs::write(new.join("a.txt"), "stale").unwrap();
+
+        sync_workspace(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("a.txt")).unwrap(), "alpha");
+        assert_eq!(
+            std::fs::read_to_string(new.join("notes/b.txt")).unwrap(),
+            "beta"
+        );
+        // The old directory and its files stay in place.
+        assert!(old.join("a.txt").exists());
+        assert_eq!(std::fs::read_to_string(old.join("a.txt")).unwrap(), "alpha");
+
+        // A target inside the source would recurse into itself.
+        let nested = old.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(sync_workspace(&old, &nested).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_tools_are_only_registered_while_search_is_enabled() {
+        let dir = temp_dir();
+        let db = crate::db::Db::open(&dir.join("xgrass.db")).unwrap();
+        let store = ScheduleStore::load(&db).unwrap();
+        let cfg = config(&dir);
+        std::fs::create_dir_all(&cfg.workdir).unwrap();
+        let sandbox =
+            Sandbox::new(xgrass_sandbox::SandboxMode::WorkspaceWrite, &cfg.workdir).unwrap();
+        let env = Arc::new(SandboxedEnv::new(
+            Arc::new(OsExecutionEnv::with_cwd(cfg.workdir.clone())),
+            sandbox,
+        ));
+        let (tx, _rx) = broadcast::channel(8);
+
+        let mut off = cfg.clone();
+        off.web_search_provider = "off".into();
+        let tools = build_tools(
+            &off,
+            &store,
+            tx.clone(),
+            env.clone(),
+            McpManager::new(cfg.workdir.clone()),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        assert!(!tools.iter().any(|tool| tool.schema().name == "web_search"));
+        assert!(!tools.iter().any(|tool| tool.schema().name == "web_fetch"));
+
+        let mut on = cfg;
+        on.web_search_provider = "duckduckgo".into();
+        let tools = build_tools(
+            &on,
+            &store,
+            tx,
+            env,
+            McpManager::new(on.workdir.clone()),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        assert!(tools.iter().any(|tool| tool.schema().name == "web_search"));
+        assert!(tools.iter().any(|tool| tool.schema().name == "web_fetch"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -22,6 +22,9 @@ export interface SettingsView {
   theme?: string | null;
   palette?: string | null;
   locale?: string | null;
+  webSearchProvider?: string | null;
+  webSearchMode?: string | null;
+  webSearchHasKey: boolean;
   hasApiKey: boolean;
 }
 
@@ -29,6 +32,10 @@ export interface SettingsInput {
   workdir?: string;
   thinking?: string;
   permission?: string;
+  webSearchProvider?: string;
+  webSearchMode?: string;
+  webSearchApiKey?: string;
+  webSearchClearKey?: boolean;
 }
 
 export type ProviderSource = "builtin" | "catalog" | "custom";

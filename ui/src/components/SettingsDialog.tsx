@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Bot,
+  Folder,
   Monitor,
   Moon,
   Palette as PaletteIcon,
@@ -15,6 +16,7 @@ import type { ThemePreference, ThemeTransitionOrigin } from "../lib/theme";
 import { transport } from "../transport";
 import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
+import { AgentSection } from "./AgentSection";
 
 const THEME_OPTIONS: Array<{
   id: ThemePreference;
@@ -26,7 +28,7 @@ const THEME_OPTIONS: Array<{
   { id: "system", key: "appearance.theme.system", icon: Monitor },
 ];
 
-type SettingsSection = "appearance" | "model";
+type SettingsSection = "appearance" | "model" | "agent";
 
 export function SettingsDialog({
   open,
@@ -128,6 +130,15 @@ export function SettingsDialog({
               <Bot size={14} strokeWidth={1.75} aria-hidden="true" />
               <span>{t("settings.nav.model")}</span>
             </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
+              aria-current={section === "agent" ? "page" : undefined}
+              onClick={() => setSection("agent")}
+            >
+              <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.agent")}</span>
+            </button>
           </nav>
 
           <div className="dialog-panel">
@@ -135,13 +146,21 @@ export function SettingsDialog({
               <AppearancePane />
             ) : loading ? (
               <div className="settings-loading">{t("settings.loading")}</div>
-            ) : view && providers ? (
-              <ModelsSection
-                payload={providers}
-                settings={view}
-                onProvidersChange={setProviders}
-                onSettingsSaved={setView}
-              />
+            ) : view && (section === "agent" || providers) ? (
+              section === "agent" ? (
+                <AgentSection settings={view} onSaved={setView} />
+              ) : providers ? (
+                <ModelsSection
+                  payload={providers}
+                  settings={view}
+                  onProvidersChange={setProviders}
+                  onSettingsSaved={setView}
+                />
+              ) : (
+                <div className="settings-error">
+                  {error || t("settings.error")}
+                </div>
+              )
             ) : (
               <div className="settings-error">
                 {error || t("settings.error")}

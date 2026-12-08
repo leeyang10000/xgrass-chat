@@ -34,6 +34,12 @@ pub struct Config {
     /// SQLite database + agent state. Defaults to `~/.xgrass-chat`.
     pub data_dir: PathBuf,
     pub port: u16,
+    /// Web search backend: empty/`off`, `bocha`, `brave`, `deepseek` or
+    /// `duckduckgo`. Saved settings always overwrite this.
+    pub web_search_provider: String,
+    /// `speed` / `balanced` / `quality`.
+    pub web_search_mode: String,
+    pub web_search_api_key: Option<String>,
 }
 
 impl Config {
@@ -97,6 +103,9 @@ impl Config {
             workdir,
             data_dir,
             port,
+            web_search_provider: String::new(),
+            web_search_mode: "balanced".into(),
+            web_search_api_key: None,
         })
     }
 
