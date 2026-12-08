@@ -67,13 +67,14 @@ pub enum ChatEvent {
     },
     /// Optional context/usage note; accepted by the UI but not required.
     ///
-    /// Token buckets are local estimates: `input_tokens` covers the request
-    /// context (system prompt, messages and tool schemas) and `output_tokens`
-    /// the streamed deltas. `first_token_ms` measures this LLM call's TurnStart
-    /// up to its first non-empty thinking/text/tool-call delta; `decode_ms`
-    /// measures that first token to the last delta (not to `Done`, which can
-    /// wait on the usage trailer). Both are absent when the call produced no
-    /// text.
+    /// `input_tokens` is the uncached prompt remainder: locally estimated when
+    /// the provider reports nothing, otherwise taken from the provider's
+    /// disjoint bucket. `cache_read_tokens`/`cache_write_tokens` come from the
+    /// provider and are omitted when zero. `first_token_ms` measures this LLM
+    /// call's TurnStart up to its first non-empty thinking/text/tool-call
+    /// delta; `decode_ms` measures that first token to the last delta (not to
+    /// `Done`, which can wait on the usage trailer). Both are absent when the
+    /// call produced no text.
     Context {
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u64>,
@@ -139,11 +140,11 @@ pub enum ChatEvent {
     Done {
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
-        /// Local run totals, summed from the per-call `Context` notes. The UI
-        /// uses these only when those notes were dropped (for example a lagged
+        /// Run totals, summed from the per-call `Context` notes. The UI uses
+        /// these only when those notes were dropped (for example a lagged
         /// subscriber), so a settled turn can still show its usage chip.
-        /// `input_tokens` is the estimated prompt bucket; cache buckets are
-        /// unknown locally and omitted.
+        /// `input_tokens` is the uncached prompt remainder; cache buckets are
+        /// the provider-reported ones and are omitted when zero.
         #[serde(skip_serializing_if = "Option::is_none")]
         input_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]

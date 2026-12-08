@@ -1604,61 +1604,92 @@ fn render_time_context(
     )
 }
 
-/// A real context injection before each LLM request: when ten minutes have
-/// passed (or this is the first call), prepend a user `<system-reminder>` with
-/// the current time and tell the UI. The message only exists at the provider
+/// The injected time reminder, frozen for one interval. Freezing the whole
+/// body (clock, turn/step, elapsed) keeps the provider's prompt prefix stable:
+/// rewriting it on every tool step would invalidate the cached suffix.
+struct TimeContext {
+    interval: Duration,
+    /// `(injected_at, turn, wall_ms, body)` for the reminder currently in use.
+    injected: Option<(Instant, u64, i64, String)>,
+}
+
+impl TimeContext {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            injected: None,
+        }
+    }
+
+    /// Return `(body, wall_ms, refreshed)`. `refreshed` is true only when a
+    /// new body was generated, so the UI announces the injection once per
+    /// window instead of on every LLM call.
+    fn reminder(
+        &mut self,
+        messages: &[AgentMessage],
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> (String, i64, bool) {
+        if let Some((injected_at, _, wall_ms, body)) = &self.injected {
+            if now.saturating_duration_since(*injected_at) < self.interval {
+                return (body.clone(), *wall_ms, false);
+            }
+        }
+        let (turn, step) = turn_and_step(messages);
+        let elapsed_ms = if step <= 1 {
+            last_visible_timestamp(messages).map(|at| wall.timestamp_millis() - at)
+        } else {
+            self.injected
+                .as_ref()
+                .filter(|(_, injected_turn, _, _)| *injected_turn == turn)
+                .map(|(injected_at, _, _, _)| {
+                    now.saturating_duration_since(*injected_at).as_millis() as i64
+                })
+        };
+        let body = render_time_context(wall, local_time_zone(), turn, step, elapsed_ms);
+        let wall_ms = wall.timestamp_millis();
+        self.injected = Some((now, turn, wall_ms, body.clone()));
+        (body, wall_ms, true)
+    }
+}
+
+/// A real context injection appended to each LLM request: the first call (or
+/// one ten minutes later) generates a new `<system-reminder>` with the current
+/// time and tells the UI; calls inside the window replay the exact same bytes
+/// at the end of the message list. The reminder only exists at the provider
 /// boundary, so it never shows up as a user bubble in the transcript.
 fn time_context_convert(events: EventSender) -> ConvertToLlm {
-    let last = Arc::new(Mutex::new(None::<(Instant, u64)>));
+    time_context_convert_with_interval(events, TIME_CONTEXT_INTERVAL)
+}
+
+fn time_context_convert_with_interval(events: EventSender, interval: Duration) -> ConvertToLlm {
+    let state = Arc::new(Mutex::new(TimeContext::new(interval)));
     Arc::new(move |messages: Vec<AgentMessage>| {
         let events = events.clone();
-        let last = last.clone();
+        let state = state.clone();
         Box::pin(async move {
-            let visible = last_visible_timestamp(&messages);
-            let (turn, step) = turn_and_step(&messages);
-            let mut converted: Vec<Message> = default_convert_to_llm(messages);
-            let (due, same_turn_injection) = {
-                let mut guard = last.lock().expect("time-context lock");
-                let due = guard
-                    .map(|(at, _): (Instant, u64)| at.elapsed() >= TIME_CONTEXT_INTERVAL)
-                    .unwrap_or(true);
-                let same_turn = guard
-                    .filter(|(_, injected_turn)| *injected_turn == turn)
-                    .map(|(at, _)| at);
-                if due {
-                    *guard = Some((Instant::now(), turn));
-                }
-                (due, same_turn)
-            };
-            if due {
-                let now = Utc::now();
-                // Step 1 measures from the message that opened the turn; later
-                // steps measure from the previous injection in the same turn.
-                let elapsed_ms = if step <= 1 {
-                    visible.map(|at| now.timestamp_millis() - at)
-                } else {
-                    same_turn_injection.map(|at| at.elapsed().as_millis() as i64)
-                };
-                let body = render_time_context(now, local_time_zone(), turn, step, elapsed_ms);
+            let (body, wall_ms, refreshed) = state.lock().expect("time-context lock").reminder(
+                &messages,
+                Instant::now(),
+                Utc::now(),
+            );
+            if refreshed {
                 let _ = events.send(ChatEvent::ContextInject {
                     producer: "time-context".into(),
                     label: "time-context".into(),
                     form: "snapshot".into(),
                     text: body.clone(),
                 });
-                let content = format!("<system-reminder>\n{body}\n</system-reminder>");
-                let reminder = Message::User(UserMessage::new(
-                    UserContent::Text(content),
-                    now.timestamp_millis(),
-                ));
-                // Put the clock just before the newest user message, where the
-                // harness pre-step injection lands, instead of at the very top.
-                let index = converted
-                    .iter()
-                    .rposition(|message| matches!(message, Message::User(_)))
-                    .unwrap_or(converted.len());
-                converted.insert(index, reminder);
             }
+            let mut converted: Vec<Message> = default_convert_to_llm(messages);
+            let content = format!("<system-reminder>\n{body}\n</system-reminder>");
+            // Append after the newest user message (and any tool traffic that
+            // followed it), like DSH. History plus the current question stay a
+            // stable prefix even while the frozen reminder sits at the tail.
+            converted.push(Message::User(UserMessage::new(
+                UserContent::Text(content),
+                wall_ms,
+            )));
             converted
         }) as BoxFuture<'static, Vec<Message>>
     })
@@ -1821,13 +1852,16 @@ fn system_prompt(config: &Config, skills: &[Skill]) -> String {
     prompt
 }
 
-/// One LLM call's disjoint token buckets. The provider's `Usage` is not used:
-/// opencode-go often reports zeros, so both prompt and output are estimated
-/// locally. Cache buckets are unknowable locally and stay absent.
+/// One LLM call's disjoint token buckets. Prompt and output are estimated
+/// locally because opencode-go often reports zeros. Cache buckets cannot be
+/// estimated, so they come from the provider and are only trusted when
+/// positive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CallUsage {
     input: u64,
     output: u64,
+    cache_read: u64,
+    cache_write: u64,
     total: u64,
 }
 
@@ -1836,8 +1870,28 @@ impl CallUsage {
         Self {
             input,
             output,
+            cache_read: 0,
+            cache_write: 0,
             total: input + output,
         }
+    }
+
+    /// Merge the provider's disjoint cache buckets into a locally estimated
+    /// call. `Usage::input` is already the uncached remainder, so use it when
+    /// the provider reports one; otherwise subtract the cache read from the
+    /// local prompt estimate instead of adding both (which would bill the
+    /// cached prefix twice).
+    fn merge_provider(mut self, provider: &rpi_ai::types::Usage) -> Self {
+        self.cache_read = provider.cache_read.max(0) as u64;
+        self.cache_write = provider.cache_write.max(0) as u64;
+        let provider_input = provider.input.max(0) as u64;
+        self.input = if provider_input > 0 {
+            provider_input
+        } else {
+            self.input.saturating_sub(self.cache_read)
+        };
+        self.total = self.input + self.cache_read + self.cache_write + self.output;
+        self
     }
 }
 
@@ -1853,6 +1907,8 @@ struct StreamTiming {
     /// Run totals across every LLM call in this run.
     input_tokens: u64,
     output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
     /// Prompt estimates for calls whose terminal event has not reached the
     /// pump yet. A broadcast subscriber can lag, so this queue keeps each
     /// estimate tied to its own call instead of one shared slot.
@@ -1876,6 +1932,8 @@ impl StreamTiming {
             last_token: None,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             pending_input: VecDeque::new(),
             call_cjk: 0,
             call_other: 0,
@@ -1897,12 +1955,11 @@ impl StreamTiming {
         self.call_other = 0;
     }
 
-    /// Record the estimated prompt for one provider call. The run total is
-    /// updated immediately; the per-call value waits in `pending_input` for
-    /// the pump to emit its `Context` note.
+    /// Record the estimated prompt for one provider call. The run total waits
+    /// for `finish_call`, where the provider's cache buckets can turn the
+    /// estimate into disjoint input/cache buckets.
     fn record_input(&mut self, input: u64) {
         self.pending_input.push_back(input);
-        self.input_tokens = self.input_tokens.saturating_add(input);
     }
 
     /// Any non-empty delta counts, including whitespace and tool-call JSON.
@@ -1971,15 +2028,19 @@ impl StreamTiming {
 
     /// Fold the call that just ended into the run totals. `fallback_output` is
     /// used only when no deltas were seen (a provider that sends the whole
-    /// message on `Done`).
-    fn finish_call(&mut self, fallback_output: u64) -> CallUsage {
+    /// message on `Done`). The provider's usage supplies the cache buckets.
+    fn finish_call(&mut self, fallback_output: u64, provider: &rpi_ai::types::Usage) -> CallUsage {
         let input = self.pending_input.pop_front().unwrap_or(0);
         let mut output = self.take_output();
         if output == 0 {
             output = fallback_output;
         }
-        self.output_tokens = self.output_tokens.saturating_add(output);
-        CallUsage::local(input, output)
+        let usage = CallUsage::local(input, output).merge_provider(provider);
+        self.input_tokens = self.input_tokens.saturating_add(usage.input);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(usage.cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(usage.cache_write);
+        usage
     }
 
     fn turn_elapsed_ms(&self) -> u64 {
@@ -1987,7 +2048,16 @@ impl StreamTiming {
     }
 
     fn run_tokens(&self) -> CallUsage {
-        CallUsage::local(self.input_tokens, self.output_tokens)
+        CallUsage {
+            input: self.input_tokens,
+            output: self.output_tokens,
+            cache_read: self.cache_read_tokens,
+            cache_write: self.cache_write_tokens,
+            total: self.input_tokens
+                + self.cache_read_tokens
+                + self.cache_write_tokens
+                + self.output_tokens,
+        }
     }
 }
 
@@ -2081,14 +2151,15 @@ fn finish_llm_call(
     provider: &str,
     model: &str,
     fallback_output: u64,
+    provider_usage: &rpi_ai::types::Usage,
 ) -> CallUsage {
     let (first_token_ms, decode_ms) = timing.done();
-    let usage = timing.finish_call(fallback_output);
+    let usage = timing.finish_call(fallback_output, provider_usage);
     timing.fold_timing(first_token_ms, decode_ms);
     let _ = events.send(ChatEvent::Context {
         input_tokens: Some(usage.input),
-        cache_read_tokens: None,
-        cache_write_tokens: None,
+        cache_read_tokens: (usage.cache_read > 0).then_some(usage.cache_read),
+        cache_write_tokens: (usage.cache_write > 0).then_some(usage.cache_write),
         total_tokens: Some(usage.total),
         output_tokens: Some(usage.output),
         provider: Some(provider.to_string()),
@@ -2129,8 +2200,8 @@ fn stamp_run_usage(messages: &mut [AgentMessage], run_start: usize, usage: CallU
         assistant.usage = rpi_ai::types::Usage {
             input: usage.input as i64,
             output: usage.output as i64,
-            cache_read: 0,
-            cache_write: 0,
+            cache_read: usage.cache_read as i64,
+            cache_write: usage.cache_write as i64,
             cache_write_1h: None,
             reasoning: None,
             total_tokens: usage.total as i64,
@@ -2183,13 +2254,13 @@ fn handle_agent_event(
             rpi_ai::AssistantMessageEvent::Done { message, .. } => {
                 if timing.has_open_call() {
                     let fallback = estimate_assistant_tokens(&message);
-                    finish_llm_call(timing, events, provider, model, fallback);
+                    finish_llm_call(timing, events, provider, model, fallback, &message.usage);
                 }
             }
             rpi_ai::AssistantMessageEvent::Error { error, .. } => {
                 if timing.has_open_call() {
                     let fallback = estimate_assistant_tokens(&error);
-                    finish_llm_call(timing, events, provider, model, fallback);
+                    finish_llm_call(timing, events, provider, model, fallback, &error.usage);
                 }
                 let message = error
                     .error_message
@@ -2263,15 +2334,26 @@ fn handle_agent_event(
             // An abort can end the run without a terminal AssistantMessageEvent.
             // Fold any remaining marks once so the run total is not lost.
             if timing.has_open_call() {
-                finish_llm_call(timing, events, provider, model, 0);
+                finish_llm_call(
+                    timing,
+                    events,
+                    provider,
+                    model,
+                    0,
+                    &rpi_ai::types::Usage::zero(),
+                );
             }
             let usage = timing.run_tokens();
             let tokens = (usage.total > 0).then_some(usage);
             let _ = events.send(ChatEvent::Done {
                 duration_ms: Some(run_started.elapsed().as_millis() as u64),
                 input_tokens: tokens.map(|value| value.input),
-                cache_read_tokens: None,
-                cache_write_tokens: None,
+                cache_read_tokens: tokens
+                    .filter(|value| value.cache_read > 0)
+                    .map(|value| value.cache_read),
+                cache_write_tokens: tokens
+                    .filter(|value| value.cache_write > 0)
+                    .map(|value| value.cache_write),
                 total_tokens: tokens.map(|value| value.total),
                 output_tokens: tokens.map(|value| value.output),
                 provider: Some(provider.to_string()),
@@ -2444,7 +2526,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn time_context_injects_once_before_the_last_user_message() {
+    async fn time_context_freezes_the_reminder_after_the_last_user_message() {
+        fn reminder_text(message: &Message) -> &str {
+            match message {
+                Message::User(user) => match &user.content {
+                    UserContent::Text(text) => text,
+                    UserContent::Blocks(_) => panic!("expected text reminder"),
+                },
+                other => panic!("expected a user reminder, got {other:?}"),
+            }
+        }
+
         let (tx, mut rx) = broadcast::channel(8);
         let convert = time_context_convert(tx);
         let messages = vec![
@@ -2453,13 +2545,10 @@ mod tests {
         ];
         let converted = convert(messages.clone()).await;
         assert_eq!(converted.len(), 3);
-        let reminder = match &converted[1] {
-            Message::User(user) => match &user.content {
-                UserContent::Text(text) => text.clone(),
-                UserContent::Blocks(_) => panic!("expected text reminder"),
-            },
-            other => panic!("expected a user reminder, got {other:?}"),
-        };
+        // The reminder is appended after the newest user message, not before it.
+        assert!(matches!(converted[0], Message::User(_)));
+        assert!(matches!(converted[1], Message::User(_)));
+        let reminder = reminder_text(&converted[2]).to_string();
         assert!(reminder.contains("<system-reminder>"));
         assert!(reminder.contains("Time sampled while preparing turn 2, step 1:"));
         assert!(reminder.contains("Current calendar day: "));
@@ -2472,7 +2561,6 @@ mod tests {
             zone == "UTC" || zone.contains('/'),
             "expected an IANA zone, got {zone}"
         );
-        assert!(matches!(converted[0], Message::User(_)));
         match rx.try_recv() {
             Ok(ChatEvent::ContextInject {
                 producer,
@@ -2487,10 +2575,49 @@ mod tests {
             other => panic!("expected ContextInject, got {other:?}"),
         }
 
-        // A second request within ten minutes neither injects nor announces.
-        let again = convert(messages).await;
-        assert_eq!(again.len(), 2);
+        // A second request within ten minutes replays the exact same bytes at
+        // the tail, even though another assistant step has landed. It neither
+        // regenerates the body nor announces it again.
+        let mut later = messages;
+        later.push(AgentMessage::Assistant(Box::new(
+            rpi_ai::types::AssistantMessage::empty(Api::OpenaiCompletions, "test", "test-model", 3),
+        )));
+        let again = convert(later).await;
+        assert_eq!(again.len(), 4);
+        assert_eq!(reminder_text(&again[3]), reminder);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn time_context_refreshes_only_after_the_interval() {
+        use chrono::TimeZone;
+
+        let start = Instant::now();
+        let messages = vec![AgentMessage::User(UserMessage::new(
+            UserContent::Text("hi".into()),
+            0,
+        ))];
+        let first_wall = Utc.with_ymd_and_hms(2026, 12, 8, 6, 3, 21).unwrap();
+        let later_wall = Utc.with_ymd_and_hms(2026, 12, 8, 6, 13, 22).unwrap();
+        let mut state = TimeContext::new(Duration::from_secs(10 * 60));
+
+        let (first, first_ms, refreshed) = state.reminder(&messages, start, first_wall);
+        assert!(refreshed);
+
+        let (same, same_ms, refreshed) = state.reminder(
+            &messages,
+            start + Duration::from_secs(10 * 60 - 1),
+            later_wall,
+        );
+        assert!(!refreshed);
+        assert_eq!(same, first);
+        assert_eq!(same_ms, first_ms);
+
+        let (fresh, _, refreshed) =
+            state.reminder(&messages, start + Duration::from_secs(10 * 60), later_wall);
+        assert!(refreshed);
+        assert_ne!(fresh, first);
+        assert!(fresh.contains("Time sampled while preparing turn 1, step 1:"));
     }
 
     #[test]
@@ -2575,7 +2702,7 @@ mod tests {
         // Decode stops at the last delta, not at some later Done/usage trailer.
         let (first_token_ms, decode_ms) = timing.done();
         assert_eq!((first_token_ms, decode_ms), (Some(100), Some(150)));
-        let usage = timing.finish_call(0);
+        let usage = timing.finish_call(0, &rpi_ai::types::Usage::zero());
         timing.fold_timing(first_token_ms, decode_ms);
         // Two CJK characters plus three ASCII characters: 2 + ceil(3 / 4).
         assert_eq!(usage, CallUsage::local(16_274, 3));
@@ -2595,11 +2722,17 @@ mod tests {
         timing.delta(start + Duration::from_millis(800), "b");
         let (first_token_ms, decode_ms) = timing.done();
         assert_eq!((first_token_ms, decode_ms), (Some(200), Some(600)));
-        assert_eq!(timing.finish_call(0), CallUsage::local(10, 1));
+        assert_eq!(
+            timing.finish_call(0, &rpi_ai::types::Usage::zero()),
+            CallUsage::local(10, 1)
+        );
         timing.fold_timing(first_token_ms, decode_ms);
         // A repeated Done must not count the same call twice.
         assert!(!timing.has_open_call());
-        assert_eq!(timing.finish_call(0), CallUsage::local(0, 0));
+        assert_eq!(
+            timing.finish_call(0, &rpi_ai::types::Usage::zero()),
+            CallUsage::local(0, 0)
+        );
 
         // The next LLM call in the same round has its own TurnStart.
         timing.turn_start(start + Duration::from_millis(2000));
@@ -2608,7 +2741,10 @@ mod tests {
         timing.delta(start + Duration::from_millis(2750), "c");
         let (first_token_ms, decode_ms) = timing.done();
         assert_eq!((first_token_ms, decode_ms), (Some(250), Some(500)));
-        assert_eq!(timing.finish_call(0), CallUsage::local(20, 1));
+        assert_eq!(
+            timing.finish_call(0, &rpi_ai::types::Usage::zero()),
+            CallUsage::local(20, 1)
+        );
         timing.fold_timing(first_token_ms, decode_ms);
 
         assert_eq!(timing.run_tokens(), CallUsage::local(30, 2));
@@ -2686,14 +2822,74 @@ mod tests {
             assistant(10, 2),
             assistant(20, 3),
         ];
-        stamp_run_usage(&mut messages, 1, CallUsage::local(300, 40));
+        stamp_run_usage(
+            &mut messages,
+            1,
+            CallUsage {
+                input: 300,
+                output: 40,
+                cache_read: 1_200,
+                cache_write: 0,
+                total: 1_540,
+            },
+        );
 
         let first = messages[1].as_assistant().unwrap();
         assert_eq!(first.usage.total_tokens, 0);
         let last = messages[2].as_assistant().unwrap();
         assert_eq!(last.usage.input, 300);
         assert_eq!(last.usage.output, 40);
-        assert_eq!(last.usage.total_tokens, 340);
+        assert_eq!(last.usage.cache_read, 1_200);
+        assert_eq!(last.usage.total_tokens, 1_540);
+    }
+
+    #[test]
+    fn provider_cache_is_merged_into_the_local_estimate() {
+        let mut provider = rpi_ai::types::Usage::zero();
+        provider.cache_read = 1_200;
+
+        let merged = CallUsage::local(3_000, 100).merge_provider(&provider);
+        // The local prompt already includes the cached prefix, so only the
+        // uncached remainder is billed as input.
+        assert_eq!(merged.input, 1_800);
+        assert_eq!(merged.cache_read, 1_200);
+        assert_eq!(merged.cache_write, 0);
+        assert_eq!(merged.total, 1_800 + 1_200 + 100);
+
+        // A provider-reported uncached input is already disjoint.
+        let mut provider = rpi_ai::types::Usage::zero();
+        provider.input = 50;
+        provider.cache_read = 40;
+        provider.cache_write = 10;
+        let merged = CallUsage::local(9_999, 5).merge_provider(&provider);
+        assert_eq!(merged.input, 50);
+        assert_eq!(merged.cache_read, 40);
+        assert_eq!(merged.cache_write, 10);
+        assert_eq!(merged.total, 50 + 40 + 10 + 5);
+    }
+
+    #[test]
+    fn zero_provider_usage_keeps_the_local_estimate_and_omits_cache() {
+        let merged = CallUsage::local(3_000, 100).merge_provider(&rpi_ai::types::Usage::zero());
+        assert_eq!(merged, CallUsage::local(3_000, 100));
+        assert_eq!(merged.cache_read, 0);
+        assert_eq!(merged.cache_write, 0);
+    }
+
+    #[test]
+    fn finish_call_folds_provider_cache_into_the_run() {
+        let start = Instant::now();
+        let mut timing = StreamTiming::new(start);
+        timing.record_input(3_000);
+        let mut provider = rpi_ai::types::Usage::zero();
+        provider.cache_read = 1_200;
+        let usage = timing.finish_call(100, &provider);
+        assert_eq!(usage.input, 1_800);
+        assert_eq!(usage.cache_read, 1_200);
+        assert_eq!(usage.output, 100);
+        assert_eq!(timing.run_tokens().cache_read, 1_200);
+        assert_eq!(timing.run_tokens().input, 1_800);
+        assert_eq!(timing.run_tokens().total, 1_800 + 1_200 + 100);
     }
 
     #[test]
