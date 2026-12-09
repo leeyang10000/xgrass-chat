@@ -1,18 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  deleteMentionAt,
   extractDraft,
-  insertMention,
   mentionQuery,
-  mentionToken,
-  pruneMentions,
-  stripMention,
+  stripMentionQuery,
 } from "./mentions.ts";
-import type { WorkspaceEntry, WorkspaceMention } from "./types.ts";
-
-const file: WorkspaceEntry = { path: "src/main.ts", kind: "file" };
-const dir: WorkspaceEntry = { path: "crates/xgrass-core", kind: "dir" };
+import type { WorkspaceMention } from "./types.ts";
 
 test("mentionQuery only opens after whitespace and stops at a space", () => {
   assert.deepEqual(mentionQuery("@src", 4), { start: 0, end: 4, query: "src" });
@@ -32,51 +25,32 @@ test("mentionQuery only opens after whitespace and stops at a space", () => {
   assert.equal(mentionQuery("", 0), null);
 });
 
-test("insertMention adds a trailing space and a dir slash", () => {
-  const range = mentionQuery("see @cr", 7);
-  assert.ok(range);
-  const inserted = insertMention("see @cr", range, dir);
-  assert.equal(inserted.text, "see @crates/xgrass-core/ ");
-  assert.equal(inserted.caret, inserted.text.length);
+test("stripMentionQuery clears the fragment without disturbing the sentence", () => {
+  const middle = mentionQuery("see @cr now", 7);
+  assert.ok(middle);
+  assert.deepEqual(stripMentionQuery("see @cr now", middle), {
+    text: "see now",
+    caret: 3,
+  });
 
-  const fileRange = mentionQuery("@src", 4);
-  assert.ok(fileRange);
-  assert.equal(insertMention("@src", fileRange, file).text, "@src/main.ts ");
+  const start = mentionQuery("@src", 4);
+  assert.ok(start);
+  assert.deepEqual(stripMentionQuery("@src", start), { text: "", caret: 0 });
+
+  const end = mentionQuery("look @src", 9);
+  assert.ok(end);
+  assert.deepEqual(stripMentionQuery("look @src", end), {
+    text: "look",
+    caret: 4,
+  });
 });
 
-test("tokens encode the file or directory kind", () => {
-  assert.equal(mentionToken(file), "@src/main.ts");
-  assert.equal(mentionToken(dir), "@crates/xgrass-core/");
-});
-
-test("extractDraft keeps the visible tokens and the structured references", () => {
+test("extractDraft sends every chip and the prompt text as-is", () => {
   const mentions: WorkspaceMention[] = [
     { path: "src/main.ts", kind: "file" },
     { path: "crates/xgrass-core", kind: "dir" },
   ];
-  const draft = "检查 @src/main.ts 和 @crates/xgrass-core/ 的实现";
-  const extracted = extractDraft(draft, mentions);
-  assert.equal(extracted.text, draft);
+  const extracted = extractDraft("  检查这两个文件的实现  ", mentions);
+  assert.equal(extracted.text, "检查这两个文件的实现");
   assert.deepEqual(extracted.mentions, mentions);
-});
-
-test("stale references are dropped after the token is edited away", () => {
-  const mentions: WorkspaceMention[] = [
-    { path: "src/main.ts", kind: "file" },
-  ];
-  assert.deepEqual(pruneMentions("no reference here", mentions), []);
-  assert.equal(pruneMentions("@src/main.ts please look", mentions).length, 1);
-  assert.equal(stripMention("@src/main.ts please look", mentions[0]), "please look");
-});
-
-test("Backspace removes a whole mention token", () => {
-  const text = "look @src/main.ts";
-  const deleted = deleteMentionAt(text, text.length);
-  assert.deepEqual(deleted, {
-    text: "look",
-    caret: 4,
-    token: "@src/main.ts",
-  });
-  assert.equal(deleteMentionAt("plain text", 10), null);
-  assert.equal(deleteMentionAt("look @", 6), null);
 });

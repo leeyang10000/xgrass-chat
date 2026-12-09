@@ -3,6 +3,7 @@ import {
   ArrowUp,
   FileText,
   Folder,
+  ListTodo,
   Maximize2,
   Mic,
   Minimize2,
@@ -11,7 +12,6 @@ import {
 } from "lucide-react";
 import type {
   ApprovalAsk,
-  PlanModeState,
   PlanReviewAsk,
   ProvidersPayload,
   QuestionAnswer,
@@ -26,24 +26,14 @@ import {
   slashQuery,
   type BuiltinSlashCommand,
 } from "../skills";
-import {
-  deleteMentionAt,
-  insertMention,
-  mentionQuery,
-  mentionToken,
-  pruneMentions,
-  stripMention,
-} from "../mentions";
+import { mentionQuery, stripMentionQuery } from "../mentions";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
 import { MentionMenu } from "./composer/MentionMenu";
-import { ModePicker } from "./composer/ModePicker";
 import { ModelPicker } from "./composer/ModelPicker";
-import { PermissionChip, type Permission } from "./composer/PermissionChip";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
-import { WorkdirChip } from "./composer/WorkdirChip";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
@@ -134,19 +124,22 @@ function appendDictation(base: string, text: string): string {
   return base + text;
 }
 
+/** Last path segment, for the chip label; the full path stays in `title`. */
+function baseName(path: string): string {
+  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
 export function Composer({
   running,
   value,
   files,
   mentions,
   queue,
-  workdir,
   providers,
   modelBusy,
   thinking,
   thinkingBusy,
-  permission,
-  permissionBusy,
   busySend,
   skills,
   onChange,
@@ -157,18 +150,14 @@ export function Composer({
   onQueueSend,
   onSend,
   onStop,
-  onWorkdirSave,
   onSelectModel,
   onThinkingChange,
-  onPermissionChange,
   focusSignal,
   approval,
   onAnswerApproval,
   question,
   onAnswerQuestion,
   onCancelQuestion,
-  mode,
-  onModeChange,
   planReview,
   onAnswerPlanReview,
 }: {
@@ -177,13 +166,10 @@ export function Composer({
   files: File[];
   mentions: WorkspaceMention[];
   queue: QueuedMessage[];
-  workdir: string;
   providers: ProvidersPayload | null;
   modelBusy: boolean;
   thinking: string;
   thinkingBusy: boolean;
-  permission: Permission;
-  permissionBusy: boolean;
   busySend: "queue" | "now";
   skills: SkillInfo[];
   onChange: (value: string) => void;
@@ -192,20 +178,17 @@ export function Composer({
   onQueueEdit: (id: string, text: string) => void;
   onQueueRemove: (id: string) => void;
   onQueueSend: (id: string) => void;
-  onSend: (alternate?: boolean) => void;
+  /** `command` overrides the visible draft, used by the /计划 chip. */
+  onSend: (alternate?: boolean, command?: string) => void;
   onStop: () => void;
-  onWorkdirSave: (workdir: string) => Promise<void>;
   onSelectModel: (provider: string, model: string) => Promise<boolean>;
   onThinkingChange: (thinking: string | null) => Promise<boolean>;
-  onPermissionChange: (permission: Permission) => Promise<boolean>;
   focusSignal: number;
   approval?: ApprovalAsk | null;
   onAnswerApproval: (allowed: boolean) => void;
   question?: QuestionAsk | null;
   onAnswerQuestion: (answers: QuestionAnswer[]) => void;
   onCancelQuestion: () => void;
-  mode: PlanModeState;
-  onModeChange: (active: boolean) => void;
   planReview?: PlanReviewAsk | null;
   onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
 }) {
@@ -223,7 +206,7 @@ export function Composer({
   const htmlDropAtRef = useRef(0);
 
   const [expanded, setExpanded] = useState(false);
-  const [workdirOpen, setWorkdirOpen] = useState(false);
+  const [planCommand, setPlanCommand] = useState(false);
   const [micSupported, setMicSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [dragDepth, setDragDepth] = useState(0);
@@ -368,7 +351,8 @@ export function Composer({
     };
   }, []);
 
-  const canSend = Boolean(value.trim()) || files.length > 0;
+  const canSend =
+    planCommand || Boolean(value.trim()) || files.length > 0 || mentions.length > 0;
   const blocked = Boolean(approval) || Boolean(question);
   const dragging = dragDepth > 0;
   blockedRef.current = blocked;
@@ -382,7 +366,7 @@ export function Composer({
   const mentionNeedle = activeMention?.query ?? null;
 
   const query =
-    slashClosed || blocked || mentionOpen ? null : slashQuery(value);
+    slashClosed || blocked || mentionOpen || planCommand ? null : slashQuery(value);
   const builtinCandidates =
     query === null ? [] : filterBuiltinCommands(query);
   const slashCandidates = query === null ? [] : filterSkills(skills, query);
@@ -438,18 +422,26 @@ export function Composer({
   };
 
   const chooseBuiltin = (command: BuiltinSlashCommand) => {
-    onChange(`/${command.name} `);
+    if (command.name === "plan") {
+      // Picking /plan enters the plan chip instead of typing a command; the
+      // textarea then edits only the task description.
+      setPlanCommand(true);
+      onChange("");
+      setCaret(0);
+    } else {
+      onChange(`/${command.name} `);
+      setCaret(command.name.length + 2);
+    }
     setSlashClosed(false);
     setSlashIndex(0);
-    setCaret(command.name.length + 2);
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
   const chooseMention = (entry: WorkspaceEntry) => {
     if (!activeMention) return;
-    const inserted = insertMention(value, activeMention, entry);
+    const stripped = stripMentionQuery(value, activeMention);
     const mention: WorkspaceMention = { path: entry.path, kind: entry.kind };
-    onChange(inserted.text);
+    onChange(stripped.text);
     onMentionsChange([
       ...mentions.filter(
         (item) => item.path !== mention.path || item.kind !== mention.kind,
@@ -458,15 +450,14 @@ export function Composer({
     ]);
     setMentionItems([]);
     setMentionIndex(0);
-    setCaret(inserted.caret);
+    setCaret(stripped.caret);
     requestAnimationFrame(() => {
-      textarea.current?.setSelectionRange(inserted.caret, inserted.caret);
+      textarea.current?.setSelectionRange(stripped.caret, stripped.caret);
       textarea.current?.focus({ preventScroll: true });
     });
   };
 
   const removeMention = (mention: WorkspaceMention) => {
-    onChange(stripMention(value, mention));
     onMentionsChange(
       mentions.filter(
         (item) => item.path !== mention.path || item.kind !== mention.kind,
@@ -531,7 +522,6 @@ export function Composer({
   const changeValue = (next: string) => {
     if (listening) dictationBase.current = next;
     onChange(next);
-    onMentionsChange(pruneMentions(next, mentions));
   };
 
   const submit = (alternate = false) => {
@@ -541,7 +531,13 @@ export function Composer({
       setListening(false);
     }
     if (!canSend) return;
-    onSend(alternate);
+    // The chip is a gesture: it sends `/plan <description>` through the same
+    // parseModeCommand path as a typed command, or just `/plan` when empty.
+    const command = planCommand
+      ? `/plan${value.trim() ? ` ${value.trim()}` : ""}`
+      : undefined;
+    setPlanCommand(false);
+    onSend(alternate, command);
   };
 
   const addFiles = (selected: FileList | File[] | null) => {
@@ -569,6 +565,18 @@ export function Composer({
 
   const pickFiles = () => picker.current?.click();
 
+  const startPlan = () => {
+    setPlanCommand(true);
+    setSlashClosed(true);
+    setMentionClosed(true);
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
+
+  const removePlan = () => {
+    setPlanCommand(false);
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
+
   const modelPicker = (
     <ModelPicker
       providers={providers}
@@ -580,10 +588,18 @@ export function Composer({
     />
   );
 
+  // The idle mic occupies the primary send seat; while a run is active it
+  // demotes to a secondary outlined button beside send/stop.
+  const micPrimary = !running && !canSend;
+  const micClass = listening
+    ? "composer-mic mic-listening"
+    : micPrimary
+      ? "send-button composer-mic"
+      : "composer-icon-button composer-mic mic-secondary";
   const micButton = (
     <button
       type="button"
-      className={`composer-icon-button${listening ? " mic-listening" : ""}`}
+      className={micClass}
       aria-label={listening ? t("composer.dictationStop") : t("composer.dictationStart")}
       title={
         micSupported
@@ -596,12 +612,17 @@ export function Composer({
       disabled={!micSupported}
       onClick={toggleDictation}
     >
-      <Mic size={17} strokeWidth={1.75} aria-hidden="true" />
+      <Mic
+        size={listening || micPrimary ? 18 : 16}
+        strokeWidth={1.75}
+        aria-hidden="true"
+      />
     </button>
   );
 
-  // While a run is active the button sends (using the busy preference) when
-  // there is something to send, and stops when the draft is empty.
+  // Idle empty: mic. Idle with a draft: send replaces mic.
+  // Running empty: mic stays and send becomes stop. Running with a draft:
+  // mic stays and the filled button is send (queue / send now).
   const showStop = running && !canSend;
   const sendTitle = running
     ? busySend === "now"
@@ -615,7 +636,6 @@ export function Composer({
       className={`send-button ${showStop ? "running" : ""}`}
       aria-label={showStop ? t("composer.stop") : t("composer.send")}
       title={showStop ? t("composer.stop") : sendTitle}
-      disabled={!running && !canSend}
       onClick={showStop ? onStop : () => submit(false)}
     >
       {showStop ? (
@@ -725,38 +745,6 @@ export function Composer({
           </div>
         ) : null}
 
-        {files.length > 0 && !blocked ? (
-          <Attachments files={files} onRemove={removeFile} />
-        ) : null}
-
-        {mentions.length > 0 && !blocked ? (
-          <div className="reference-list" aria-label={t("composer.references")}>
-            {mentions.map((mention) => (
-              <span
-                key={`${mention.kind}:${mention.path}`}
-                className="reference-chip"
-                title={mention.path}
-              >
-                {mention.kind === "dir" ? (
-                  <Folder size={12} strokeWidth={1.75} aria-hidden="true" />
-                ) : (
-                  <FileText size={12} strokeWidth={1.75} aria-hidden="true" />
-                )}
-                <span className="reference-path">{mention.path}</span>
-                <button
-                  type="button"
-                  className="reference-remove"
-                  aria-label={t("composer.removeReference", { path: mention.path })}
-                  title={t("common.remove")}
-                  onClick={() => removeMention(mention)}
-                >
-                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
-                </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
-
         {mentionOpen ? (
           <MentionMenu
             items={mentionItems}
@@ -828,12 +816,58 @@ export function Composer({
           ) : (
             <label className="input-wrap">
               <span className="sr-only">{t("composer.message")}</span>
+              {planCommand || files.length > 0 || mentions.length > 0 ? (
+                <span className="input-chips">
+                  {planCommand ? (
+                    <button
+                      type="button"
+                      className="composer-chip composer-chip-plan"
+                      title={t("composer.planRemove")}
+                      aria-label={t("composer.planRemove")}
+                      onClick={removePlan}
+                    >
+                      <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
+                      <span className="composer-chip-name">{t("composer.planChip")}</span>
+                    </button>
+                  ) : null}
+                  <Attachments files={files} onRemove={removeFile} />
+                  {mentions.map((mention) => (
+                    <span
+                      key={`${mention.kind}:${mention.path}`}
+                      className="composer-chip"
+                      title={mention.path}
+                    >
+                      {mention.kind === "dir" ? (
+                        <Folder size={12} strokeWidth={1.75} aria-hidden="true" />
+                      ) : (
+                        <FileText size={12} strokeWidth={1.75} aria-hidden="true" />
+                      )}
+                      <span className="composer-chip-name">
+                        {baseName(mention.path)}
+                      </span>
+                      <button
+                        type="button"
+                        className="composer-chip-remove"
+                        aria-label={t("composer.removeReference", { path: mention.path })}
+                        title={t("common.remove")}
+                        onClick={() => removeMention(mention)}
+                      >
+                        <X size={11} strokeWidth={2.2} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </span>
+              ) : null}
               <textarea
                 ref={textarea}
                 id="input"
                 rows={1}
                 value={value}
-                placeholder={t("composer.placeholder")}
+                placeholder={
+                  planCommand
+                    ? t("composer.planPlaceholder")
+                    : t("composer.placeholder")
+                }
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(event) => {
@@ -871,28 +905,25 @@ export function Composer({
                     !event.altKey
                   ) {
                     const node = event.currentTarget;
-                    if (node.selectionStart === node.selectionEnd) {
-                      const deleted = deleteMentionAt(
-                        value,
-                        node.selectionStart ?? value.length,
-                      );
-                      // Only a token the user picked is deleted whole; an
-                      // in-progress `@query` keeps normal character editing.
-                      if (
-                        deleted &&
-                        mentions.some(
-                          (mention) => mentionToken(mention) === deleted.token,
-                        )
-                      ) {
+                    // Chips live outside the draft, so Backspace at the very
+                    // start removes the last chip instead of one character.
+                    if (
+                      node.selectionStart === node.selectionEnd &&
+                      node.selectionStart === 0
+                    ) {
+                      if (planCommand && !value.trim()) {
                         event.preventDefault();
-                        changeValue(deleted.text);
-                        setCaret(deleted.caret);
-                        requestAnimationFrame(() => {
-                          textarea.current?.setSelectionRange(
-                            deleted.caret,
-                            deleted.caret,
-                          );
-                        });
+                        removePlan();
+                        return;
+                      }
+                      if (mentions.length > 0) {
+                        event.preventDefault();
+                        removeMention(mentions[mentions.length - 1]);
+                        return;
+                      }
+                      if (files.length > 0) {
+                        event.preventDefault();
+                        removeFile(files[files.length - 1]);
                         return;
                       }
                     }
@@ -988,30 +1019,16 @@ export function Composer({
 
         <div className="composer-toolbar">
           <div className="toolbar-left">
-            <AddMenu
-              onAddFiles={pickFiles}
-              onEditWorkdir={() => setWorkdirOpen(true)}
-              extra={
-                <WorkdirChip
-                  workdir={workdir}
-                  open={workdirOpen}
-                  onOpenChange={setWorkdirOpen}
-                  onSave={onWorkdirSave}
-                  chip={false}
-                />
-              }
-            />
-            <PermissionChip
-              value={permission}
-              busy={permissionBusy}
-              onChange={onPermissionChange}
-            />
+            <AddMenu onAddFiles={pickFiles} onAddPlan={startPlan} />
+            {modelPicker}
           </div>
           <div className="toolbar-right">
-            <ModePicker mode={mode} onChange={onModeChange} />
-            {modelPicker}
-            {micButton}
-            {approval || question ? null : sendButton}
+            {approval || question ? null : (
+              <>
+                {!canSend || running ? micButton : null}
+                {canSend || running ? sendButton : null}
+              </>
+            )}
           </div>
         </div>
       </div>

@@ -1,10 +1,22 @@
 import { useEffect, useState } from "react";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
-import type { SettingsView } from "../types";
+import type { Permission, SettingsView } from "../types";
 import { SettingsSwitch } from "./SettingsSwitch";
 
-/** General settings pane: workspace, busy sends, and desktop autostart. */
+const PERMISSIONS: Array<{ value: Permission; labelKey: string }> = [
+  { value: "read-only", labelKey: "permission.readOnly" },
+  { value: "workspace-write", labelKey: "permission.workspaceWrite" },
+  { value: "danger-full-access", labelKey: "permission.fullAccess" },
+];
+
+function normalizePermission(value: string | undefined): Permission {
+  return value === "read-only" || value === "danger-full-access"
+    ? value
+    : "workspace-write";
+}
+
+/** General settings pane: workspace, busy sends, autostart, and access mode. */
 export function GeneralSection({
   settings,
   onSaved,
@@ -24,6 +36,11 @@ export function GeneralSection({
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
   const [autostartError, setAutostartError] = useState("");
+  const [permission, setPermission] = useState<Permission>(
+    normalizePermission(settings.permission),
+  );
+  const [permissionSaving, setPermissionSaving] = useState(false);
+  const [permissionError, setPermissionError] = useState("");
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
@@ -35,6 +52,10 @@ export function GeneralSection({
   useEffect(() => {
     setBusySend(settings.busySend === "now" ? "now" : "queue");
   }, [settings.busySend]);
+
+  useEffect(() => {
+    setPermission(normalizePermission(settings.permission));
+  }, [settings.permission]);
 
   // The OS login item is the source of truth, so read it on mount instead of
   // storing a copy in the app database.
@@ -85,6 +106,25 @@ export function GeneralSection({
       setBusyError(errorText(saveError));
     } finally {
       setBusySaving(false);
+    }
+  };
+
+  const savePermission = async (next: Permission) => {
+    if (permissionSaving || next === permission) return;
+    const previous = permission;
+    setPermission(next);
+    setPermissionSaving(true);
+    setPermissionError("");
+    try {
+      const saved = await transport.applySettings({ permission: next });
+      const value = normalizePermission(saved.permission);
+      setPermission(value);
+      onSaved({ ...settings, permission: value });
+    } catch (saveError) {
+      setPermission(previous);
+      setPermissionError(errorText(saveError));
+    } finally {
+      setPermissionSaving(false);
     }
   };
 
@@ -174,6 +214,33 @@ export function GeneralSection({
           ) : null}
         </section>
       ) : null}
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.accessMode")}</h3>
+            <p className="settings-hint">{t("agent.accessModeHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("agent.accessMode")}
+            value={permission}
+            disabled={permissionSaving}
+            onChange={(event) =>
+              void savePermission(normalizePermission(event.target.value))
+            }
+          >
+            {PERMISSIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {t(option.labelKey)}
+              </option>
+            ))}
+          </select>
+        </div>
+        {permissionError ? (
+          <div className="settings-error">{permissionError}</div>
+        ) : null}
+      </section>
     </div>
   );
 }

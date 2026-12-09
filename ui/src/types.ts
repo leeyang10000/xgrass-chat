@@ -59,6 +59,9 @@ export interface PlanModeState {
   pending: boolean;
 }
 
+/** The agent's file-policy mode, persisted in settings. */
+export type Permission = "read-only" | "workspace-write" | "danger-full-access";
+
 export interface Meta {
   provider: string;
   model: string;

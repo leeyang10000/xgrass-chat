@@ -3,6 +3,16 @@ import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { Meta, SkillInfo } from "../types";
 
+/** `…/abc/SKILL.md` becomes `abc`, the row label for an unreadable skill. */
+function skillFolderName(filePath: string): string {
+  const parts = filePath.split(/[\\/]+/).filter(Boolean);
+  const last = parts[parts.length - 1] ?? filePath;
+  if (/^SKILL\.md$/i.test(last) && parts.length > 1) {
+    return parts[parts.length - 2];
+  }
+  return last;
+}
+
 /** Skills settings pane: list, create, toggle and open the skills folder. */
 export function SkillsSection() {
   const { t } = useLocale();
@@ -120,57 +130,62 @@ export function SkillsSection() {
         ) : null}
 
         <div className="settings-list settings-skills-list">
-          {skills.length === 0 ? (
+          {skills.length === 0 && diagnostics.length === 0 ? (
             <div className="settings-empty">{t("agent.skillsEmpty")}</div>
           ) : (
-            skills.map((skill) => {
-              const hidden = Boolean(skill.disableModelInvocation);
-              return (
-                <div className="settings-list-item" key={skill.name}>
-                  <div className="settings-list-main">
-                    <span className="settings-item-name">{skill.name}</span>
-                    <span className="settings-item-desc">{skill.description}</span>
-                    {skill.path ? (
-                      <span className="settings-item-path" title={skill.path}>
-                        {t("agent.skillPath")}: {skill.path}
+            <>
+              {skills.map((skill) => {
+                const hidden = Boolean(skill.disableModelInvocation);
+                return (
+                  <div className="settings-list-item" key={skill.name}>
+                    <div className="settings-list-main">
+                      <span className="settings-item-name">{skill.name}</span>
+                      <span className="settings-item-desc">{skill.description}</span>
+                      {skill.path ? (
+                        <span className="settings-item-path" title={skill.path}>
+                          {t("agent.skillPath")}: {skill.path}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="settings-list-actions">
+                      <span
+                        className={`settings-tag${hidden ? " settings-tag-muted" : ""}`}
+                      >
+                        {hidden ? t("agent.skillHidden") : t("agent.skillVisible")}
                       </span>
-                    ) : null}
+                      <button
+                        type="button"
+                        className="settings-mini"
+                        disabled={skillBusy}
+                        onClick={() => void toggleSkill(skill)}
+                      >
+                        {hidden ? t("agent.skillShow") : t("agent.skillHide")}
+                      </button>
+                    </div>
                   </div>
-                  <div className="settings-list-actions">
-                    <span
-                      className={`settings-tag${hidden ? " settings-tag-muted" : ""}`}
-                    >
-                      {hidden ? t("agent.skillHidden") : t("agent.skillVisible")}
+                );
+              })}
+              {diagnostics.map((diagnostic) => (
+                <div
+                  className="settings-list-item settings-diagnostic"
+                  key={`${diagnostic.path}:${diagnostic.message}`}
+                >
+                  <div className="settings-list-main">
+                    <span className="settings-item-name">
+                      {skillFolderName(diagnostic.path)}
+                      <span className="settings-tag settings-tag-muted">
+                        {t("agent.skillInvalid")}
+                      </span>
                     </span>
-                    <button
-                      type="button"
-                      className="settings-mini"
-                      disabled={skillBusy}
-                      onClick={() => void toggleSkill(skill)}
-                    >
-                      {hidden ? t("agent.skillShow") : t("agent.skillHide")}
-                    </button>
+                    <span className="settings-item-desc">{diagnostic.message}</span>
+                    <span className="settings-item-path" title={diagnostic.path}>
+                      {diagnostic.path}
+                    </span>
                   </div>
                 </div>
-              );
-            })
+              ))}
+            </>
           )}
-          {diagnostics.map((diagnostic) => (
-            <div
-              className="settings-list-item settings-diagnostic"
-              key={`${diagnostic.path}:${diagnostic.message}`}
-            >
-              <div className="settings-list-main">
-                <span className="settings-item-name">
-                  {t("agent.skillInvalid")}
-                </span>
-                <span className="settings-item-desc">{diagnostic.message}</span>
-                <span className="settings-item-path" title={diagnostic.path}>
-                  {diagnostic.path}
-                </span>
-              </div>
-            </div>
-          ))}
         </div>
       </section>
     </div>

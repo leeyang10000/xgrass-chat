@@ -3437,196 +3437,6 @@ button {
   box-shadow: var(--focus-ring);
 }
 
-.attachment-list {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: stretch;
-  gap: 10px;
-  padding: 0 2px 10px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.attachment-list::-webkit-scrollbar {
-  display: none;
-}
-
-.composer-stacked .attachment-list {
-  padding-right: 34px;
-}
-
-.attachment-thumb {
-  position: relative;
-  flex: none;
-  width: 64px;
-  height: 64px;
-  border: 0.5px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--bg-soft);
-  cursor: zoom-in;
-}
-
-.attachment-thumb-open {
-  display: block;
-  width: 100%;
-  height: 100%;
-  padding: 0;
-  overflow: hidden;
-  border: 0;
-  border-radius: inherit;
-  background: transparent;
-  cursor: zoom-in;
-}
-
-.attachment-thumb img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.attachment-thumb-remove,
-.attachment-remove {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: rgba(0, 0, 0, 0.55);
-  color: #ffffff;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.2s ease-in-out, background-color 100ms ease;
-}
-
-.attachment-thumb-remove:hover,
-.attachment-remove:hover {
-  background: rgba(0, 0, 0, 0.78);
-}
-
-.attachment-thumb-remove:focus-visible,
-.attachment-remove:focus-visible {
-  opacity: 1;
-}
-
-@media (hover: hover) {
-  .attachment-thumb:hover .attachment-thumb-remove,
-  .attachment-file:hover .attachment-remove {
-    opacity: 1;
-  }
-}
-
-/* Touch surfaces have no hover to reveal the control. */
-@media (hover: none), (pointer: coarse) {
-  .attachment-thumb-remove,
-  .attachment-remove {
-    opacity: 1;
-  }
-}
-
-.attachment-file {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  width: 240px;
-  height: 64px;
-  padding: 0 12px;
-  box-sizing: border-box;
-  border: 0.5px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--surface);
-  color: var(--secondary);
-  user-select: none;
-}
-
-.attachment-file-open {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  border-radius: inherit;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.attachment-file-open:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-.attachment-file-icon {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  color: var(--tertiary);
-}
-
-.attachment-file-body {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-width: 0;
-  padding: 8px 0;
-}
-
-.attachment-file-name {
-  overflow: hidden;
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 22px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: color 100ms ease;
-}
-
-.attachment-file-meta {
-  overflow: hidden;
-  color: var(--tertiary);
-  font-size: 12px;
-  line-height: 15px;
-  letter-spacing: 0.02em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.attachment-file:focus-within .attachment-file-name {
-  padding-right: 18px;
-}
-
-@media (hover: hover) {
-  .attachment-file:hover .attachment-file-name {
-    padding-right: 18px;
-  }
-}
-
-.attachment-remove {
-  top: 6px;
-  right: 6px;
-}
-
-.attachment-thumb-open:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
 
 /* ------------------------------------------------------- attachment preview */
 
@@ -4349,9 +4159,17 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .input-wrap {
-  display: block;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 3px 5px;
   min-width: 0;
   padding: 0 2px;
+}
+
+/* Chips flow on the same line as the text and wrap like inline tokens. */
+.input-chips {
+  display: contents;
 }
 
 #input {
@@ -4371,8 +4189,20 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   scrollbar-width: thin;
 }
 
+/* The text keeps a minimum width beside the chips and grows to fill. */
+.composer .input-wrap > #input {
+  flex: 1 1 150px;
+  width: auto;
+  min-width: 120px;
+}
+
 .composer-stacked #input {
-  padding: 4px 40px 4px 5px;
+  padding: 4px 8px 4px 5px;
+}
+
+/* Reserve the expand button's corner so chip names never sit under it. */
+.composer-stacked .input-wrap {
+  padding-right: 30px;
 }
 
 .composer-expanded #input {
@@ -4434,9 +4264,29 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .mic-listening {
-  background: color-mix(in srgb, var(--red) 12%, transparent);
-  color: var(--red);
+  width: 33px;
+  height: 33px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--red);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
   animation: mic-pulse 1.6s ease-in-out infinite;
+}
+
+.mic-listening:hover {
+  background: var(--red);
+}
+
+.mic-secondary {
+  border: 1px solid var(--border-strong);
+}
+
+.composer-mic.mic-listening svg {
+  width: 18px;
+  height: 18px;
 }
 
 @keyframes mic-pulse {
@@ -4539,7 +4389,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 .model-picker-wrap {
   position: relative;
   display: flex;
-  justify-content: flex-end;
+  justify-content: flex-start;
   min-width: 0;
 }
 
@@ -4643,7 +4493,44 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .add-menu {
   left: 0;
-  min-width: 176px;
+  min-width: 300px;
+  max-width: calc(100vw - 40px);
+}
+
+.add-menu-head {
+  padding: 4px 9px 5px;
+  color: var(--caption);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+.composer-menu-item.add-menu-item {
+  height: 38px;
+}
+
+.add-menu-name {
+  flex: none;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.add-menu-id {
+  flex: none;
+  color: var(--tertiary);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.add-menu-desc {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-menu-item {
@@ -4675,11 +4562,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 .composer-menu-item svg {
   flex: none;
   color: var(--tertiary);
-}
-
-.permission-menu {
-  left: 0;
-  min-width: 196px;
 }
 
 .composer-menu-check {
@@ -4766,7 +4648,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .model-picker {
-  right: 0;
+  left: 0;
   display: flex;
   flex-direction: column;
   width: 300px;
@@ -5305,12 +5187,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   .model-picker-trigger {
     max-width: 46vw;
   }
-  .mode-picker-label {
-    display: none;
-  }
-  .mode-picker-trigger {
-    padding: 0 6px;
-  }
   .user-stack {
     max-width: 88%;
   }
@@ -5557,6 +5433,39 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   border-color: color-mix(in srgb, var(--red) 32%, var(--border));
 }
 
+/* In-app confirmation above the settings dialog. */
+.settings-confirm-overlay {
+  z-index: 60;
+}
+
+.settings-confirm-card {
+  width: min(90vw, 24rem);
+  height: auto;
+  gap: 16px;
+  padding: 20px;
+}
+
+.settings-confirm-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.settings-confirm-actions {
+  margin-top: 0;
+}
+
+.settings-confirm-delete {
+  background: var(--red);
+  color: #fff;
+}
+
+.settings-confirm-delete:hover {
+  background: color-mix(in srgb, var(--red) 86%, #000);
+}
+
 .settings-notice {
   color: var(--secondary);
   font-size: 11.5px;
@@ -5770,55 +5679,105 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   white-space: nowrap;
 }
 
-.reference-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 0 12px 8px;
-}
-
-.reference-chip {
+/* Inline composer chips: /计划, pending files, and @ references. */
+.composer-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 280px;
-  height: 23px;
-  padding: 0 5px 0 7px;
-  border: 0.5px solid var(--blue-border);
+  gap: 4px;
+  max-width: 240px;
+  min-height: 23px;
+  padding: 1px 5px 1px 7px;
+  border: 0.5px solid var(--border-strong);
   border-radius: 7px;
-  background: var(--blue-soft);
+  background: var(--bg-soft);
   color: var(--text);
   font-size: 11px;
+  line-height: 1.2;
+  vertical-align: middle;
 }
 
-.reference-chip > svg {
+.composer-chip > svg,
+.composer-chip-open > svg {
   flex: none;
   color: var(--blue);
 }
 
-.reference-path {
+.composer-chip-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.composer-chip-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.reference-remove {
+.composer-chip-plan {
+  padding: 1px 8px;
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
+  color: var(--blue);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.composer-chip-plan:hover {
+  background: color-mix(in srgb, var(--blue) 16%, transparent);
+}
+
+.composer-chip-remove {
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  flex: none;
+  width: 15px;
+  height: 15px;
   padding: 0;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--tertiary);
   cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 110ms ease,
+    background-color 110ms ease,
+    color 110ms ease;
 }
 
-.reference-remove:hover {
+.composer-chip:hover .composer-chip-remove,
+.composer-chip:focus-within .composer-chip-remove {
+  opacity: 1;
+}
+
+.composer-chip-remove:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.composer-chip-plan:focus-visible,
+.composer-chip-open:focus-visible,
+.composer-chip-remove:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (hover: none) {
+  .composer-chip-remove {
+    opacity: 1;
+  }
 }
 
 .settings-check-inline {
@@ -5827,51 +5786,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   white-space: nowrap;
 }
 
-.mode-picker-wrap { position: relative; display: flex; }
-.mode-picker-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--secondary);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-  transition: background-color 110ms ease, color 110ms ease;
-}
-.mode-picker-trigger:hover { background: var(--hover); color: var(--text); }
-.mode-picker-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.mode-picker-trigger[data-active] { color: var(--amber); }
-.mode-picker-trigger[data-pending] { opacity: .75; }
-.mode-picker-label { white-space: nowrap; }
-.mode-picker-trigger svg { flex: none; }
-.mode-menu { right: 0; min-width: 220px; }
-.mode-menu-item {
-  display: grid;
-  grid-template-columns: 18px auto 1fr 16px;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.mode-menu-item:hover,
-.mode-menu-item-active { background: var(--hover); }
-.mode-menu-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.mode-menu-name { font-size: 12.5px; font-weight: 600; }
-.mode-menu-desc { color: var(--tertiary); font-size: 10.5px; text-align: right; }
-.mode-menu-item svg { color: var(--tertiary); }
-.mode-menu-item-active svg:last-child { color: var(--amber); }
 .plan-review-card { border: 1px solid var(--border, #333); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; background: var(--panel, #1c1c1c); }
 .plan-review-head { display: flex; align-items: center; gap: 8px; }
 .plan-review-eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: #e6a23c; }

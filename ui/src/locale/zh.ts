@@ -114,6 +114,8 @@ export const zh = {
   "agent.busySend.now": "立即发送",
   "agent.autostart": "开机启动",
   "agent.autostartHint": "登录系统后自动打开 Xgrass Chat。",
+  "agent.accessMode": "访问模式",
+  "agent.accessModeHint": "控制智能体可以读取和修改哪些文件，对之后运行立即生效。",
 
   "proxy.enabled": "启用代理",
   "proxy.enabledHint": "模型请求、联网搜索和模型列表共用这个代理；沙箱里的命令不经过它。",
@@ -272,6 +274,13 @@ export const zh = {
   "composer.note": "Xgrass 可能会出错，请核查重要信息。",
   "composer.add": "添加",
   "composer.addFiles": "添加文件",
+  "composer.menuFile": "文件",
+  "composer.menuFileHint": "图片或文档",
+  "composer.menuPlan": "计划",
+  "composer.menuPlanHint": "先列步骤再执行",
+  "composer.planChip": "/计划",
+  "composer.planPlaceholder": "描述你的任务以生成计划",
+  "composer.planRemove": "移除计划命令",
 
   "queue.title": "{count} 条排队消息",
   "queue.title.one": "{count} 条排队消息",

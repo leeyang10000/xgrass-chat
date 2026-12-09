@@ -1,17 +1,15 @@
-import { useCallback, useRef, useState, type ReactNode } from "react";
-import { File, Folder, Plus } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
+import { File, ListTodo, Plus } from "lucide-react";
 import { useLocale } from "../../lib/locale";
 import { useDismiss } from "./useDismiss";
 
-/** The composer's round + button and its little menu. */
+/** The composer's round + button and its file/plan menu. */
 export function AddMenu({
   onAddFiles,
-  onEditWorkdir,
-  extra,
+  onAddPlan,
 }: {
   onAddFiles: () => void;
-  onEditWorkdir?: () => void;
-  extra?: ReactNode;
+  onAddPlan: () => void;
 }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
@@ -35,10 +33,11 @@ export function AddMenu({
 
       {open ? (
         <div className="composer-pop add-menu" role="menu" aria-label={t("composer.add")}>
+          <div className="add-menu-head">{t("composer.add")}</div>
           <button
             type="button"
             role="menuitem"
-            className="composer-menu-item"
+            className="composer-menu-item add-menu-item"
             onMouseDown={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -48,30 +47,31 @@ export function AddMenu({
               onAddFiles();
             }}
           >
-            <File size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("composer.addFiles")}</span>
+            <File size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span className="add-menu-name">{t("composer.menuFile")}</span>
+            <span className="add-menu-id">file</span>
+            <span className="add-menu-desc">{t("composer.menuFileHint")}</span>
           </button>
-          {onEditWorkdir ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="composer-menu-item"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-              }}
-              onClick={() => {
-                close();
-                onEditWorkdir();
-              }}
-            >
-              <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("workdir.label")}</span>
-            </button>
-          ) : null}
+          <button
+            type="button"
+            role="menuitem"
+            className="composer-menu-item add-menu-item"
+            onMouseDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={() => {
+              close();
+              onAddPlan();
+            }}
+          >
+            <ListTodo size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span className="add-menu-name">{t("composer.menuPlan")}</span>
+            <span className="add-menu-id">plan</span>
+            <span className="add-menu-desc">{t("composer.menuPlanHint")}</span>
+          </button>
         </div>
       ) : null}
-      {extra}
     </div>
   );
 }

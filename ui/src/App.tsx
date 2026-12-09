@@ -20,11 +20,10 @@ import type {
   UserEntry,
   WorkspaceMention,
 } from "./types";
-import { extractDraft, pruneMentions } from "./mentions";
+import { extractDraft } from "./mentions";
 import { parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
-import type { Permission } from "./components/composer/PermissionChip";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
 import { ReminderRow, UserRow } from "./components/UserRow";
@@ -145,12 +144,6 @@ const dragRegion = transport.isTauri
   ? ({ "data-tauri-drag-region": true } as const)
   : {};
 
-function normalizePermission(value: string | undefined): Permission {
-  return value === "read-only" || value === "danger-full-access"
-    ? value
-    : "workspace-write";
-}
-
 type BusySend = "queue" | "now";
 
 function normalizeBusySend(value: string | undefined | null): BusySend {
@@ -186,10 +179,7 @@ export default function App() {
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalsOpen, setTerminalsOpen] = useState(false);
-  const [workdir, setWorkdir] = useState("");
   const [thinking, setThinking] = useState("off");
-  const [permission, setPermission] = useState<Permission>("workspace-write");
-  const [permissionBusy, setPermissionBusy] = useState(false);
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
@@ -243,9 +233,7 @@ export default function App() {
         transport.providers(),
         transport.meta(),
       ]);
-      setWorkdir(settings.workdir);
       setThinking(settings.thinking);
-      setPermission(normalizePermission(settings.permission));
       setBusySend(normalizeBusySend(settings.busySend));
       setSkills(meta.skills ?? []);
       if (settings.fontSize !== undefined && settings.fontSize !== null) {
@@ -975,8 +963,9 @@ export default function App() {
     launch(text, picked, { mentions: refs });
   };
 
-  const submit = (alternate = false) => {
-    const command = parseModeCommand(draft);
+  const submit = (alternate = false, override?: string) => {
+    const text = override ?? draft;
+    const command = parseModeCommand(text);
     if (command) {
       // `/plan`, `/plan off` and `/agent` are composer gestures, never user
       // messages. A body after `/plan` still goes out as this turn's prompt,
@@ -997,7 +986,7 @@ export default function App() {
       return;
     }
 
-    const extracted = extractDraft(draft, mentions);
+    const extracted = extractDraft(text, mentions);
     const picked = files;
     const pendingMode = modeRequestRef.current;
     if (pendingMode) {
@@ -1099,9 +1088,7 @@ export default function App() {
       }
       commitQueue(
         queueRef.current.map((item) =>
-          item.id === id
-            ? { ...item, text, mentions: pruneMentions(text, item.mentions) }
-            : item,
+          item.id === id ? { ...item, text } : item,
         ),
       );
     },
@@ -1145,11 +1132,6 @@ export default function App() {
     [beginImmediate, commitQueue, launch, running, scheduleTranscriptFollow],
   );
 
-  const saveWorkdir = useCallback(async (next: string) => {
-    const saved = await transport.applySettings({ workdir: next });
-    setWorkdir(saved.workdir);
-  }, []);
-
   const selectModel = useCallback(
     async (provider: string, model: string) => {
       if (modelBusy) return false;
@@ -1185,23 +1167,6 @@ export default function App() {
       }
     },
     [thinkingBusy],
-  );
-
-  const changePermission = useCallback(
-    async (next: Permission) => {
-      if (permissionBusy) return false;
-      setPermissionBusy(true);
-      try {
-        const saved = await transport.applySettings({ permission: next });
-        setPermission(normalizePermission(saved.permission));
-        return true;
-      } catch {
-        return false;
-      } finally {
-        setPermissionBusy(false);
-      }
-    },
-    [permissionBusy],
   );
 
   const handleScroll = () => {
@@ -1319,13 +1284,10 @@ export default function App() {
         files={files}
         mentions={mentions}
         queue={queue}
-        workdir={workdir}
         providers={providers}
         modelBusy={modelBusy}
         thinking={thinking}
         thinkingBusy={thinkingBusy}
-        permission={permission}
-        permissionBusy={permissionBusy}
         busySend={busySend}
         skills={skills}
         onChange={setDraft}
@@ -1336,16 +1298,12 @@ export default function App() {
         onQueueSend={sendQueued}
         onSend={submit}
         onStop={stop}
-        onWorkdirSave={saveWorkdir}
         onSelectModel={selectModel}
         onThinkingChange={changeThinking}
-        onPermissionChange={changePermission}
         focusSignal={focusSignal}
         approval={approval}
         onAnswerApproval={answerApproval}
         question={question}
-        mode={mode}
-        onModeChange={changeMode}
         planReview={planReview}
         onAnswerPlanReview={answerPlanReview}
         onAnswerQuestion={answerQuestion}

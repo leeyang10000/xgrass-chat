@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type {
@@ -92,6 +93,7 @@ export function McpSection() {
   const [draft, setDraft] = useState<McpDraft | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpError, setMcpError] = useState("");
+  const [pendingDelete, setPendingDelete] = useState<McpServerInfo | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -106,6 +108,20 @@ export function McpSection() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // The panel's own Escape handler closes the whole settings dialog, so the
+  // confirmation layer captures Escape first and only cancels itself.
+  useEffect(() => {
+    if (!pendingDelete) return;
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setPendingDelete(null);
+    };
+    document.addEventListener("keydown", handleKey, true);
+    return () => document.removeEventListener("keydown", handleKey, true);
+  }, [pendingDelete]);
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
@@ -123,7 +139,6 @@ export function McpSection() {
   };
 
   const deleteMcp = async (server: McpServerInfo) => {
-    if (!window.confirm(t("agent.mcpDeletePrompt", { name: server.name }))) return;
     setMcpBusy(true);
     setMcpError("");
     try {
@@ -134,6 +149,12 @@ export function McpSection() {
     } finally {
       setMcpBusy(false);
     }
+  };
+
+  const confirmDeleteMcp = () => {
+    const server = pendingDelete;
+    setPendingDelete(null);
+    if (server) void deleteMcp(server);
   };
 
   const saveMcp = async () => {
@@ -264,7 +285,7 @@ export function McpSection() {
                       type="button"
                       className="settings-mini settings-mini-danger"
                       disabled={mcpBusy}
-                      onClick={() => void deleteMcp(server)}
+                      onClick={() => setPendingDelete(server)}
                     >
                       {t("agent.mcpDelete")}
                     </button>
@@ -449,6 +470,48 @@ export function McpSection() {
           </div>
         ) : null}
       </section>
+
+      {pendingDelete
+        ? createPortal(
+            <div
+              className="dialog-overlay settings-confirm-overlay"
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) setPendingDelete(null);
+              }}
+            >
+              <div
+                className="dialog-card settings-confirm-card"
+                role="alertdialog"
+                aria-modal="true"
+                aria-label={t("agent.mcpDelete")}
+                onMouseDown={(event) => event.stopPropagation()}
+              >
+                <p className="settings-confirm-text">
+                  {t("agent.mcpDeletePrompt", { name: pendingDelete.name })}
+                </p>
+                <div className="settings-actions settings-confirm-actions">
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    autoFocus
+                    onClick={() => setPendingDelete(null)}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-save settings-confirm-delete"
+                    disabled={mcpBusy}
+                    onClick={confirmDeleteMcp}
+                  >
+                    {t("agent.mcpDelete")}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

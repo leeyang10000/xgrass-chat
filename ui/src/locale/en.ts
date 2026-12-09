@@ -113,6 +113,8 @@ export const en: Record<LocaleKey, string> = {
   "agent.busySend.now": "Send immediately",
   "agent.autostart": "Launch at login",
   "agent.autostartHint": "Open Xgrass Chat automatically after you sign in.",
+  "agent.accessMode": "Access mode",
+  "agent.accessModeHint": "Controls which files the agent may read and change. Applies to new runs immediately.",
 
   "proxy.enabled": "Use a proxy",
   "proxy.enabledHint": "Model requests, web search and the model list share this proxy; sandboxed commands do not use it.",
@@ -271,6 +273,13 @@ export const en: Record<LocaleKey, string> = {
   "composer.note": "Xgrass can make mistakes. Check important information.",
   "composer.add": "Add",
   "composer.addFiles": "Add files",
+  "composer.menuFile": "File",
+  "composer.menuFileHint": "Images or documents",
+  "composer.menuPlan": "Plan",
+  "composer.menuPlanHint": "Draft steps before acting",
+  "composer.planChip": "/plan",
+  "composer.planPlaceholder": "Describe your task to generate a plan",
+  "composer.planRemove": "Remove the plan command",
 
   "queue.title": "{count} queued messages",
   "queue.title.one": "{count} queued message",
