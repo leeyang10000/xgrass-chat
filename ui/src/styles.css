@@ -2876,6 +2876,30 @@ button {
   margin-top: 0;
 }
 
+.job-card .job-icon {
+  color: var(--secondary);
+  background: var(--bg-soft);
+  border-color: var(--border);
+}
+
+.job-card[data-status="completed"] .job-icon {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--green) 18%, transparent);
+}
+
+.job-card[data-status="failed"] .job-icon,
+.job-card[data-status="killed"] .job-icon {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--red) 18%, transparent);
+}
+
+.job-output {
+  max-height: 320px;
+  overflow: auto;
+}
+
 /* -------------------------------------------------------------- composer */
 
 .composer-wrap {

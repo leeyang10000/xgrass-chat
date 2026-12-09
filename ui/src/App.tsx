@@ -28,6 +28,7 @@ import type { Permission } from "./components/composer/PermissionChip";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
 import { ReminderRow, UserRow } from "./components/UserRow";
+import { JobCard } from "./components/JobCard";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { UserTerminalPanel } from "./components/UserTerminalPanel";
@@ -680,6 +681,47 @@ export default function App() {
           break;
         }
 
+        case "job":
+          setEntries((previous) => {
+            // A job notice is an injected user-role message in the log, so it
+            // splits assistant runs. Settle (or drop an empty) live row first
+            // and append the same `JobEntry` shape history replay builds.
+            const index = liveAssistantIndex(previous);
+            let next = previous;
+            if (index !== -1) {
+              const assistant = previous[index] as AssistantEntry;
+              const empty =
+                !assistantText(assistant).trim() &&
+                assistantSteps(assistant).length === 0;
+              if (empty) {
+                next = previous.filter((_, position) => position !== index);
+              } else {
+                next = [...previous];
+                next[index] = {
+                  ...assistant,
+                  live: false,
+                  finalized: true,
+                  durationMs: Math.max(1, Date.now() - assistant.startedAt),
+                  stopReason: assistant.error ? "error" : "stop",
+                };
+              }
+            }
+            return [
+              ...next,
+              {
+                kind: "job",
+                id: uid("job"),
+                jobId: event.job.jobId,
+                jobKind: event.job.kind || "",
+                label: event.job.label || "",
+                status: event.job.status || "",
+                output: event.job.output ?? undefined,
+                timestamp: Date.now(),
+              },
+            ];
+          });
+          break;
+
         case "schedule-created":
           setSchedules((previous) => mergeSchedule(previous, event.schedule));
           setEntries((previous) =>
@@ -1240,6 +1282,13 @@ export default function App() {
             }
             if (entry.kind === "reminder") {
               return <ReminderRow key={entry.id} entry={entry} />;
+            }
+            if (entry.kind === "job") {
+              return (
+                <div className="reminder-row" key={entry.id}>
+                  <JobCard entry={entry} />
+                </div>
+              );
             }
             const live = entry.live && !entry.finalized;
             return (

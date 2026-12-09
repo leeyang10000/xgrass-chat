@@ -53,7 +53,7 @@ struct UsageView {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "role", rename_all = "snake_case")]
+#[serde(tag = "role", rename_all = "snake_case", rename_all_fields = "camelCase")]
 enum TranscriptItem {
     User {
         text: String,
@@ -62,6 +62,19 @@ enum TranscriptItem {
         attachments: Vec<AttachmentRef>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reminder: Option<Value>,
+    },
+    /// A settled background job. Both the live `ChatEvent::Job` and this
+    /// replayed item feed the same `JobCard`, so a reload cannot lose the card.
+    Job {
+        job_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        job_kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        timestamp: i64,
     },
     Assistant {
         text: String,
@@ -109,6 +122,17 @@ pub fn build(
                 let Message::User { content, source, .. } = &message else {
                     continue;
                 };
+                if source.kind != "user" {
+                    // Injected notices are context for the model, not human
+                    // prompts. Only job notices get a transcript card; the other
+                    // notices (plan-mode, skill, …) stay out of the bubbles.
+                    if source.kind == "tool-jobs" || source.extra.contains_key("jobId") {
+                        if let Some(item) = job_item(content, source, event.time) {
+                            items.push(item);
+                        }
+                    }
+                    continue;
+                }
                 let (text, attachments) = split_attachments(content);
                 let mut reminder = parse_reminder(&text);
                 if let Some(value) = reminder.as_mut() {
@@ -124,7 +148,6 @@ pub fn build(
                     attachments,
                     reminder,
                 });
-                let _ = source;
             }
             "assistant/message" => {
                 let Some(value) = event.data.get("message") else {
@@ -370,6 +393,92 @@ fn strip_attachments_listing(text: &str) -> String {
         return text.to_string();
     }
     lines[..index].join("\n").trim_end().to_string()
+}
+
+struct ParsedJob {
+    job_id: String,
+    kind: Option<String>,
+    status: String,
+    output: Option<String>,
+}
+
+/// Recover a job card from the injected notice body when the persisted source
+/// has no structured fields (sessions written before they were stamped).
+fn parse_job_notice(text: &str) -> Option<ParsedJob> {
+    let rest = text.trim_start().strip_prefix("background job ")?;
+    let (job_id, rest) = rest.split_once(' ')?;
+    let job_id = job_id.trim();
+    if job_id.is_empty() {
+        return None;
+    }
+    let (kind, rest) = if let Some(after) = rest.trim_start().strip_prefix('(') {
+        let (kind, after) = after.split_once(')')?;
+        (Some(kind.trim().to_string()), after)
+    } else {
+        (None, rest)
+    };
+    let rest = rest.trim_start().strip_prefix("finished ")?;
+    let status_end = rest
+        .find(|c: char| !c.is_ascii_lowercase() && c != '_')
+        .unwrap_or(rest.len());
+    let status = rest[..status_end].trim();
+    if status.is_empty() {
+        return None;
+    }
+    let tail = rest[status_end..]
+        .trim_start_matches(|c: char| c == '.' || c == ' ')
+        .trim_start();
+    let output = tail
+        .strip_prefix("Output:")
+        .map(|value| {
+            value
+                .trim_start_matches(|c: char| c == ' ' || c == '\n' || c == '\r')
+                .to_string()
+        });
+    Some(ParsedJob {
+        job_id: job_id.to_string(),
+        kind,
+        status: status.to_string(),
+        output,
+    })
+}
+
+fn job_item(
+    content: &[ContentBlock],
+    source: &xgrass_harness::llm::MessageSource,
+    timestamp: i64,
+) -> Option<TranscriptItem> {
+    let text = content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = parse_job_notice(&text);
+    let extra = &source.extra;
+    let field = |key: &str| extra.get(key).and_then(Value::as_str);
+    let job_id = field("jobId")
+        .map(str::to_string)
+        .or_else(|| parsed.as_ref().map(|job| job.job_id.clone()))?;
+    let job_kind = field("jobKind")
+        .map(str::to_string)
+        .or_else(|| parsed.as_ref().and_then(|job| job.kind.clone()))
+        .unwrap_or_default();
+    let label = field("label").unwrap_or("").to_string();
+    let status = field("status")
+        .map(str::to_string)
+        .or_else(|| parsed.as_ref().map(|job| job.status.clone()))
+        .unwrap_or_default();
+    let output = field("output")
+        .map(str::to_string)
+        .or_else(|| parsed.as_ref().and_then(|job| job.output.clone()));
+    Some(TranscriptItem::Job {
+        job_id,
+        job_kind,
+        label,
+        status,
+        output,
+        timestamp,
+    })
 }
 
 fn attachment_ref(attachment: &xgrass_harness::llm::AttachmentRef) -> AttachmentRef {
@@ -697,5 +806,73 @@ mod tests {
         assert_eq!(message["reminder"]["title"], "喝水");
         assert_eq!(message["reminder"]["prompt"], "多喝水");
         assert_eq!(message["reminder"]["occurrenceAt"], 1_000i64);
+    }
+
+    #[test]
+    fn a_stamped_job_notice_replays_as_a_card() {
+        let mut source = xgrass_harness::llm::MessageSource::notice(
+            "tool-jobs",
+            "background job bash-1 (bash) finished completed",
+        );
+        source.extra.insert("jobId".into(), json!("bash-1"));
+        source.extra.insert("jobKind".into(), json!("bash"));
+        source.extra.insert("label".into(), json!("npm test"));
+        source.extra.insert("status".into(), json!("completed"));
+        source.extra.insert("output".into(), json!("all green"));
+        let message = Message::injected(
+            source,
+            vec![ContentBlock::text(
+                "background job bash-1 (bash) finished completed. Output:\nall green",
+            )],
+        );
+        let built = build(
+            &[event(
+                0,
+                "user/message",
+                serde_json::to_value(message).unwrap(),
+            )],
+            &[0],
+            &[],
+        );
+        let messages = built["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        let item = &messages[0];
+        assert_eq!(item["role"], "job");
+        assert_eq!(item["jobId"], "bash-1");
+        assert_eq!(item["jobKind"], "bash");
+        assert_eq!(item["label"], "npm test");
+        assert_eq!(item["status"], "completed");
+        assert_eq!(item["output"], "all green");
+        assert_eq!(item["timestamp"], 1_000i64);
+    }
+
+    #[test]
+    fn a_legacy_job_notice_body_still_replays_as_a_card() {
+        let message = Message::injected(
+            xgrass_harness::llm::MessageSource::notice(
+                "tool-jobs",
+                "background job bash-2 finished failed",
+            ),
+            vec![ContentBlock::text(
+                "background job bash-2 finished failed. Output:\nboom",
+            )],
+        );
+        let built = build(
+            &[event(
+                0,
+                "user/message",
+                serde_json::to_value(message).unwrap(),
+            )],
+            &[0],
+            &[],
+        );
+        let messages = built["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        let item = &messages[0];
+        assert_eq!(item["role"], "job");
+        assert_eq!(item["jobId"], "bash-2");
+        assert_eq!(item["status"], "failed");
+        assert_eq!(item["output"], "boom");
+        assert!(item.get("jobKind").is_none());
     }
 }

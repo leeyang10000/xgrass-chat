@@ -189,6 +189,20 @@ export function historyToEntries(payload: HistoryPayload): {
   let index = 0;
 
   for (const item of payload?.messages || []) {
+    if (item.role === "job") {
+      entries.push({
+        kind: "job",
+        id: `history-job-${index++}`,
+        jobId: item.jobId,
+        jobKind: item.jobKind || "",
+        label: item.label || "",
+        status: item.status || "",
+        output: item.output ?? undefined,
+        timestamp: item.timestamp,
+      });
+      continue;
+    }
+
     if (item.role === "user") {
       const reminder = item.reminder;
       if (reminder) {

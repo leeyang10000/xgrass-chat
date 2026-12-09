@@ -2167,20 +2167,30 @@ impl JobNotifier for UiJobNotifier {
                 notification.status.as_str()
             ),
         };
-        let _ = self.events.send(ChatEvent::Job {
-            job: json!({
-                "jobId": notification.job_id,
-                "kind": notification.kind,
-                "label": notification.label,
-                "status": notification.status.as_str(),
-                "cause": notification.cause.as_str(),
-                "detail": notification.detail,
-            }),
+        let job = json!({
+            "jobId": notification.job_id,
+            "kind": notification.kind,
+            "label": notification.label,
+            "status": notification.status.as_str(),
+            "cause": notification.cause.as_str(),
+            "detail": notification.detail,
+            "output": notification.inline_output,
         });
-        let message = Message::injected(
-            MessageSource::notice("tool-jobs", summary),
-            vec![ContentBlock::text(text)],
-        );
+        let _ = self.events.send(ChatEvent::Job { job: job.clone() });
+        // Persist the same structured fields on the injected message so replay
+        // rebuilds the job card from `source.extra`, not from English prose.
+        // `jobKind` avoids colliding with `MessageSource.kind`.
+        let mut source = MessageSource::notice("tool-jobs", summary);
+        if let Some(job) = job.as_object() {
+            for (key, value) in job {
+                let key = match key.as_str() {
+                    "kind" => "jobKind",
+                    other => other,
+                };
+                source.extra.insert(key.to_string(), value.clone());
+            }
+        }
+        let message = Message::injected(source, vec![ContentBlock::text(text)]);
         let _ = self.wakeup.send(message);
     }
 }

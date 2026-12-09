@@ -338,3 +338,33 @@ test("a user row separates assistant turns", () => {
     ["assistant", "user", "assistant"],
   );
 });
+
+test("a stored job becomes a card without a user bubble", () => {
+  const { entries } = historyToEntries({
+    messages: [
+      {
+        role: "job",
+        jobId: "bash-1",
+        jobKind: "bash",
+        label: "npm test",
+        status: "completed",
+        output: "all green",
+        timestamp: 42,
+      },
+    ],
+    schedules: [],
+  });
+
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["job"],
+  );
+  const entry = entries[0];
+  if (entry.kind !== "job") return;
+  assert.equal(entry.jobId, "bash-1");
+  assert.equal(entry.jobKind, "bash");
+  assert.equal(entry.label, "npm test");
+  assert.equal(entry.status, "completed");
+  assert.equal(entry.output, "all green");
+  assert.equal(entry.timestamp, 42);
+});

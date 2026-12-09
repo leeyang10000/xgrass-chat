@@ -286,6 +286,15 @@ export type HistoryItem =
       reminder?: ReminderRef | null;
     }
   | {
+      role: "job";
+      jobId: string;
+      jobKind?: string;
+      label?: string;
+      status?: string;
+      output?: string | null;
+      timestamp: number;
+    }
+  | {
       role: "assistant";
       text: string;
       thinking: string;
@@ -457,6 +466,7 @@ export interface JobView {
   status: string;
   cause?: string | null;
   detail?: string | null;
+  output?: string | null;
 }
 
 /** One pending sandbox escalation shown as a composer overlay. */
@@ -518,6 +528,18 @@ export interface ReminderEntry {
   prompt?: string;
 }
 
+/** A settled background job rendered as its own transcript card. */
+export interface JobEntry {
+  kind: "job";
+  id: string;
+  jobId: string;
+  jobKind: string;
+  label: string;
+  status: string;
+  output?: string;
+  timestamp: number;
+}
+
 /** A run of process rows: it ends as soon as the assistant starts replying. */
 export interface ProcessBlock {
   kind: "process";
@@ -550,4 +572,4 @@ export interface AssistantEntry {
   metrics?: AssistantMetrics;
 }
 
-export type Entry = UserEntry | ReminderEntry | AssistantEntry;
+export type Entry = UserEntry | ReminderEntry | JobEntry | AssistantEntry;

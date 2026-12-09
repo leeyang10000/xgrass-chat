@@ -522,4 +522,16 @@ export const en: Record<LocaleKey, string> = {
   "schedule.detailPrompt": "Prompt",
   "schedule.detailTimezone": "Time zone",
   "schedule.none": "None",
+
+  "job.status.running": "Running",
+  "job.status.stopping": "Stopping",
+  "job.status.completed": "Completed",
+  "job.status.failed": "Failed",
+  "job.status.killed": "Killed",
+  "job.detailStatus": "Status",
+  "job.detailId": "Job ID",
+  "job.detailKind": "Kind",
+  "job.detailTime": "Settled",
+  "job.detailOutput": "Output",
+  "job.noOutput": "No inline output. The model can read it with job_output if needed.",
 };
