@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod provider_catalog;
 pub mod reasoning;
 pub mod rrule;
+pub mod runtime;
 pub mod sandbox_host;
 pub mod schedule;
 pub mod settings;

@@ -1261,7 +1261,7 @@ mod tests {
             },
             pipeline,
             Arc::new(StdHostFs::new(&root)),
-            Arc::new(StdHostShell),
+            Arc::new(StdHostShell::default()),
             "You are a test.",
             sink,
         );
@@ -1461,7 +1461,7 @@ mod tests {
             },
             pipeline,
             Arc::new(StdHostFs::new(&root)),
-            Arc::new(StdHostShell),
+            Arc::new(StdHostShell::default()),
             "You are a test.",
             sink,
         );

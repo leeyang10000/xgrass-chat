@@ -193,7 +193,7 @@ impl SubagentBackend for ChatSubagentBackend {
             self.profile.clone(),
             pipeline,
             self.env.host.clone(),
-            Arc::new(StdHostShell) as Arc<dyn HostShell>,
+            Arc::new(StdHostShell::with_runtime(self.env.runtime.clone())) as Arc<dyn HostShell>,
             self.system_prompt.clone(),
             sink,
         );

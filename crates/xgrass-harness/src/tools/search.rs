@@ -347,7 +347,7 @@ mod tests {
             call_id: "c".into(),
             cwd: root.to_path_buf(),
             host: Arc::new(StdHostFs::new(root)),
-            shell: Arc::new(StdHostShell),
+            shell: Arc::new(StdHostShell::default()),
             cancel: None,
             plan_mode: false,
         }

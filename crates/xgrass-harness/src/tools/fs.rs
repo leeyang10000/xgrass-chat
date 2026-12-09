@@ -82,7 +82,7 @@ impl Tool for ReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "read",
-            "Read a UTF-8 text file and return line-numbered content.",
+            "Read a text file as line-numbered content. PDF, DOCX, XLSX and PPTX files are converted to text by the bundled Python runtime; use `read_image` for images.",
             json!({
                 "type": "object",
                 "properties": {
@@ -104,11 +104,19 @@ impl Tool for ReadTool {
         let limit = arg_u64(&args, "limit")
             .unwrap_or(READ_LINE_LIMIT as u64)
             .clamp(1, READ_LINE_LIMIT as u64) as usize;
-        let text = match ctx.host.read_text_file(path).await {
-            Ok(text) => text,
-            Err(error) => {
-                let code = map_file_code(&error, true);
-                return file_error("read", code, error);
+        let document = document_kind(path);
+        let text = if document.is_some() {
+            match read_document(ctx, path).await {
+                Ok(text) => text,
+                Err(outcome) => return outcome,
+            }
+        } else {
+            match ctx.host.read_text_file(path).await {
+                Ok(text) => text,
+                Err(error) => {
+                    let code = map_file_code(&error, true);
+                    return file_error("read", code, error);
+                }
             }
         };
         let lines: Vec<&str> = text.lines().collect();
@@ -169,6 +177,103 @@ fn truncate_line(line: &str) -> String {
     }
     let truncated: String = line.chars().take(READ_LINE_LIMIT).collect();
     format!("{truncated}... (line truncated to {READ_LINE_LIMIT} chars)")
+}
+
+/// Extensions the `read` tool converts with the bundled Python runtime.
+fn document_kind(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "pdf" => Some("PDF"),
+        "docx" => Some("DOCX"),
+        "xlsx" => Some("XLSX"),
+        "pptx" => Some("PPTX"),
+        _ => None,
+    }
+}
+
+const DOCUMENT_EXTRACT_SCRIPT: &str = include_str!("extract_document.py");
+const DOCUMENT_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Run the bundled Python extractor and return its UTF-8 text.
+async fn read_document(ctx: &ToolContext, path: &str) -> Result<String, ToolOutcome> {
+    let kind = document_kind(path).unwrap_or("document");
+    let Some(runtime) = ctx.host.runtime() else {
+        return Err(ToolOutcome::failure(
+            "read",
+            "RUNTIME_UNAVAILABLE",
+            format!(
+                "cannot extract {kind} text: the bundled Python runtime is not ready yet. \
+                 Finish the first-run runtime setup, or convert {path} to text."
+            ),
+        ));
+    };
+    let Some(python) = runtime.python.clone().filter(|python| python.is_file()) else {
+        return Err(ToolOutcome::failure(
+            "read",
+            "RUNTIME_UNAVAILABLE",
+            format!(
+                "cannot extract {kind} text: the bundled Python runtime is not ready yet. \
+                 Finish the first-run runtime setup, or convert {path} to text."
+            ),
+        ));
+    };
+    let absolute = ctx.host.absolute_path(path);
+    let mut command = tokio::process::Command::new(&python);
+    command
+        .arg("-c")
+        .arg(DOCUMENT_EXTRACT_SCRIPT)
+        .arg(&absolute)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH");
+    if let Some(venv) = &runtime.virtual_env {
+        command.env("VIRTUAL_ENV", venv);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let output = match tokio::time::timeout(DOCUMENT_EXTRACT_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Err(ToolOutcome::failure(
+                "read",
+                "DOCUMENT_EXTRACT_FAILED",
+                format!("cannot run the bundled Python for {path}: {error}"),
+            ))
+        }
+        Err(_) => {
+            return Err(ToolOutcome::failure(
+                "read",
+                "DOCUMENT_EXTRACT_FAILED",
+                format!(
+                    "extracting {path} exceeded {} seconds",
+                    DOCUMENT_EXTRACT_TIMEOUT.as_secs()
+                ),
+            ))
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() {
+            format!("python exited with {}", output.status)
+        } else {
+            detail.to_string()
+        };
+        return Err(ToolOutcome::failure(
+            "read",
+            "DOCUMENT_EXTRACT_FAILED",
+            format!("could not extract text from {path}: {detail}"),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// `write` tool.
@@ -649,7 +754,7 @@ mod tests {
             call_id: "c1".into(),
             cwd: root.to_path_buf(),
             host: Arc::new(StdHostFs::new(root)),
-            shell: Arc::new(StdHostShell),
+            shell: Arc::new(StdHostShell::default()),
             cancel: None,
             plan_mode: false,
         }
@@ -685,6 +790,32 @@ mod tests {
             .unwrap()
             .contains("End of file - total 3 lines"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_reports_a_missing_runtime_for_documents() {
+        let dir = root();
+        std::fs::write(dir.join("report.pdf"), b"%PDF-1.4\n").unwrap();
+        let outcome = ReadTool
+            .execute(&ctx(&dir), json!({ "file_path": "report.pdf" }))
+            .await;
+        let error = outcome.error.expect("documents need the runtime");
+        assert_eq!(error.code, "RUNTIME_UNAVAILABLE");
+        assert!(error
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("bundled Python runtime"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn document_extensions_are_recognised_case_insensitively() {
+        assert_eq!(document_kind("a.PDF"), Some("PDF"));
+        assert_eq!(document_kind("b.docx"), Some("DOCX"));
+        assert_eq!(document_kind("c.xlsx"), Some("XLSX"));
+        assert_eq!(document_kind("d.pptx"), Some("PPTX"));
+        assert!(document_kind("e.txt").is_none());
     }
 
     #[tokio::test]

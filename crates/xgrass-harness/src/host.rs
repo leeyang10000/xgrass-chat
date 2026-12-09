@@ -230,6 +230,10 @@ pub trait HostFs: Send + Sync {
     async fn list_dir(&self, path: &str) -> Result<Vec<String>, FileError>;
     /// Whether any file under `dir` ends with `suffix`.
     async fn has_file_with_suffix(&self, dir: &str, suffix: &str) -> Result<bool, FileError>;
+    /// The bundled Python/Node runtime, when this host has one attached.
+    fn runtime(&self) -> Option<Arc<RuntimePaths>> {
+        None
+    }
     /// Canonicalize a path.
     async fn canonical_path(&self, path: &str) -> Result<PathBuf, FileError>;
     /// Whether a path exists.
@@ -244,6 +248,55 @@ pub trait HostFs: Send + Sync {
     async fn create_temp_file(&self) -> Result<PathBuf, FileError>;
     /// Cleanup temporary entries created by this host.
     async fn cleanup(&self);
+}
+
+/// Binaries and environment the app-managed runtime adds to every shell.
+///
+/// The desktop app prepares Python (with document libraries) and Node under
+/// `data_dir/runtime` on first launch; shells and the `read` tool share this
+/// description so `python` / `node` / `uv` resolve without user setup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimePaths {
+    /// The venv interpreter, when a Python environment is available.
+    pub python: Option<PathBuf>,
+    /// Directories prepended to `PATH` (uv, venv scripts, Node).
+    pub bin_dirs: Vec<PathBuf>,
+    /// `VIRTUAL_ENV` for the managed Python environment.
+    pub virtual_env: Option<PathBuf>,
+}
+
+impl RuntimePaths {
+    /// Prepend the runtime directories to `PATH` and set `VIRTUAL_ENV`.
+    pub fn apply(&self, env: &mut std::collections::HashMap<String, String>) {
+        if !self.bin_dirs.is_empty() {
+            let existing = env
+                .get("PATH")
+                .or_else(|| env.get("Path"))
+                .cloned()
+                .unwrap_or_default();
+            let mut dirs: Vec<String> = self
+                .bin_dirs
+                .iter()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .collect();
+            dirs.extend(
+                std::env::split_paths(&existing)
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .filter(|dir| !dir.is_empty()),
+            );
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                let joined = joined.to_string_lossy().into_owned();
+                env.remove("Path");
+                env.insert("PATH".into(), joined);
+            }
+        }
+        if let Some(venv) = &self.virtual_env {
+            env.insert(
+                "VIRTUAL_ENV".into(),
+                venv.to_string_lossy().into_owned(),
+            );
+        }
+    }
 }
 
 /// Environment variables a child shell must never inherit from the host.
@@ -274,6 +327,7 @@ pub struct StdHostFs {
     cwd: PathBuf,
     temp_root: PathBuf,
     counter: AtomicU64,
+    runtime: Option<Arc<RuntimePaths>>,
 }
 
 impl StdHostFs {
@@ -289,7 +343,14 @@ impl StdHostFs {
             cwd,
             temp_root,
             counter: AtomicU64::new(0),
+            runtime: None,
         }
+    }
+
+    /// Attach the app-managed Python/Node runtime.
+    pub fn with_runtime(mut self, runtime: Arc<RuntimePaths>) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     fn temp_path(&self, suffix: &str) -> PathBuf {
@@ -308,6 +369,10 @@ impl HostFs for StdHostFs {
         let path = path.trim();
         let path = path.strip_prefix("file://").unwrap_or(path);
         PathBuf::from(path)
+    }
+
+    fn runtime(&self) -> Option<Arc<RuntimePaths>> {
+        self.runtime.clone()
     }
 
     async fn read_text_file(&self, path: &str) -> Result<String, FileError> {
@@ -491,9 +556,18 @@ impl HostFs for StdHostFs {
 
 /// The plain operating-system shell.
 #[derive(Default)]
-pub struct StdHostShell;
+pub struct StdHostShell {
+    runtime: Option<Arc<RuntimePaths>>,
+}
 
 impl StdHostShell {
+    /// Shell that exposes the app-managed Python/Node runtime on `PATH`.
+    pub fn with_runtime(runtime: Arc<RuntimePaths>) -> Self {
+        Self {
+            runtime: Some(runtime),
+        }
+    }
+
     fn default_shell() -> ShellOverride {
         if cfg!(windows) {
             ShellOverride {
@@ -520,24 +594,42 @@ impl HostShell for StdHostShell {
         use tokio::io::AsyncReadExt;
 
         let shell = options.shell.unwrap_or_else(Self::default_shell);
+        let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if options.inherit_env {
+            for (name, value) in std::env::vars_os() {
+                let name = name.to_string_lossy().into_owned();
+                if HOST_PRIVATE_ENV.contains(&name.as_str()) {
+                    continue;
+                }
+                env.insert(name, value.to_string_lossy().into_owned());
+            }
+        }
+        for (name, value) in &options.env {
+            if HOST_PRIVATE_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            env.insert(name.clone(), value.clone());
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.apply(&mut env);
+        }
+
         let mut process = tokio::process::Command::new(&shell.program);
         process
             .args(&shell.args)
             .arg(command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .env_clear();
         if let Some(cwd) = &options.cwd {
             process.current_dir(cwd);
         }
-        if !options.inherit_env {
-            process.env_clear();
+        for (name, value) in &env {
+            process.env(name, value);
         }
         for name in HOST_PRIVATE_ENV {
             process.env_remove(name);
-        }
-        for (key, value) in &options.env {
-            process.env(key, value);
         }
         // The desktop app has no console of its own, so a console-subsystem
         // shell (cmd.exe, bash.exe, pwsh.exe) would otherwise open a visible
@@ -668,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn shell_collects_output_and_strips_private_env() {
         let root = temp_dir();
-        let shell = StdHostShell;
+        let shell = StdHostShell::default();
         let command = if cfg!(windows) {
             "echo out & echo err 1>&2"
         } else {

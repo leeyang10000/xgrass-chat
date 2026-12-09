@@ -8,12 +8,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use xgrass_harness::host::{
     AppendFile, ExecutionError, ExecutionErrorCode, FileError, FileErrorCode, FileInfo, HostFs,
-    HostShell, ShellExecOptions, ShellOutput, ShellOverride, StdHostShell, HOST_PRIVATE_ENV,
+    HostShell, RuntimePaths, ShellExecOptions, ShellOutput, ShellOverride, StdHostShell,
+    HOST_PRIVATE_ENV,
 };
 use xgrass_sandbox::{CommandSpec, ExecError, ExecErrorKind, Sandbox};
 
@@ -26,6 +27,7 @@ pub struct SandboxedEnv {
     harness_temp: Mutex<HashSet<PathBuf>>,
     /// Approved tool-call ids; the set is cleared by `end_escalation`.
     escalations: Mutex<HashSet<String>>,
+    runtime: Option<Arc<RuntimePaths>>,
 }
 
 impl SandboxedEnv {
@@ -40,11 +42,19 @@ impl SandboxedEnv {
         Self {
             cwd,
             sandbox,
-            shell: StdHostShell,
+            shell: StdHostShell::default(),
             temp_root,
             harness_temp: Mutex::new(HashSet::new()),
             escalations: Mutex::new(HashSet::new()),
+            runtime: None,
         }
+    }
+
+    /// Expose the app-managed Python/Node runtime to shells and `read`.
+    pub fn with_runtime(mut self, runtime: Arc<RuntimePaths>) -> Self {
+        self.shell = StdHostShell::with_runtime(runtime.clone());
+        self.runtime = Some(runtime);
+        self
     }
 
     /// The underlying sandbox.
@@ -142,6 +152,10 @@ impl HostFs for SandboxedEnv {
             }
         }
         PathBuf::from(path)
+    }
+
+    fn runtime(&self) -> Option<Arc<RuntimePaths>> {
+        self.runtime.clone()
     }
 
     async fn read_text_file(&self, path: &str) -> Result<String, FileError> {
@@ -406,6 +420,9 @@ impl HostShell for SandboxedEnv {
                 continue;
             }
             child_env.insert(name, value);
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.apply(&mut child_env);
         }
 
         let spec = CommandSpec {

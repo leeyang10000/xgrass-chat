@@ -17,6 +17,26 @@ use xgrass_core::{
 
 struct AppState {
     service: Arc<ChatService>,
+    data_dir: std::path::PathBuf,
+}
+
+/// Append one tray diagnostic line. The GUI subsystem swallows stderr, so a
+/// tray failure has to leave a file behind to be diagnosable.
+fn tray_log(app: &tauri::AppHandle, message: &str) {
+    use std::io::Write as _;
+    let Some(state) = app.try_state::<AppState>() else {
+        eprintln!("tray: {message}");
+        return;
+    };
+    let path = state.data_dir.join("tray.log");
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{message}"));
+    if let Err(error) = result {
+        eprintln!("tray: {message} (log {}: {error})", path.display());
+    }
 }
 
 #[tauri::command]
@@ -491,13 +511,22 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示 Xgrass", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
-    // The notification area needs a small ICO; the application PNG is too large
-    // and often renders blank on Windows.
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.ico"))?;
+    // Prefer a small 32x32 PNG: `image-ico` still fails to decode some valid
+    // ICO files on Windows, while a PNG always yields usable RGBA pixels.
+    let icon = match tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png")) {
+        Ok(icon) => icon,
+        Err(png_error) => {
+            tray_log(
+                app,
+                &format!("tray.png decode failed ({png_error}); falling back to tray.ico"),
+            );
+            tauri::image::Image::from_bytes(include_bytes!("../icons/tray.ico"))?
+        }
+    };
 
     // Use a tray id distinct from the window label ("main"). Tauri indexes its
     // resource table by id, and a shared id lets the window evict the tray.
@@ -522,13 +551,17 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    // Explicit visibility: some notification-area states start hidden.
-    tray.set_visible(true)?;
+    // Explicit visibility: some notification-area states start hidden. A
+    // failure here must not throw away the tray that was just created.
+    if let Err(error) = tray.set_visible(true) {
+        tray_log(app, &format!("tray set_visible(true) failed: {error}"));
+    }
 
     // Keep the tray icon alive for the whole application lifetime. Tauri also
     // registers it in the resource table, but keeping the handle makes that
     // contract explicit.
     app.manage(tray);
+    tray_log(app, "tray created");
     Ok(())
 }
 
@@ -557,6 +590,7 @@ fn main() {
                 Ok::<_, String>(service)
             })?;
 
+            let data_dir = service.data_dir();
             let handle = app.handle().clone();
             let mut receiver = service.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -584,14 +618,10 @@ fn main() {
             }
             app.manage(AppState {
                 service: Arc::new(service),
+                data_dir,
             });
             if let Some(window) = app.get_webview_window("main") {
                 style_window(&window);
-            }
-            // A tray failure (for example a missing icon decoder) must not take
-            // down the whole app: the window still opens and stays usable.
-            if let Err(error) = setup_tray(app) {
-                eprintln!("failed to create tray icon: {error}");
             }
             Ok(())
         })
@@ -646,6 +676,16 @@ fn main() {
             chat_autostart_enabled,
             chat_set_autostart
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Xgrass Chat");
+        .build(tauri::generate_context!())
+        .expect("error while building Xgrass Chat")
+        .run(|app, event| {
+            // The notification area is only reliable once Tauri reports Ready;
+            // during `setup` the message-loop owner or window handle may not
+            // exist yet, which made the tray silently fail on Windows.
+            if let tauri::RunEvent::Ready = event {
+                if let Err(error) = setup_tray(app) {
+                    tray_log(app, &format!("failed to create tray icon: {error}"));
+                }
+            }
+        });
 }

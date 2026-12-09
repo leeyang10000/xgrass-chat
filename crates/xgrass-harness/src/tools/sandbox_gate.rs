@@ -201,7 +201,7 @@ mod tests {
             call_id: "call-1".into(),
             cwd: root.clone(),
             host: Arc::new(crate::host::StdHostFs::new(&root)),
-            shell: Arc::new(crate::host::StdHostShell),
+            shell: Arc::new(crate::host::StdHostShell::default()),
             cancel: None,
             plan_mode: false,
         }

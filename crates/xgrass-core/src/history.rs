@@ -348,7 +348,28 @@ fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
             _ => {}
         }
     }
-    (text, attachments)
+    (strip_attachments_listing(&text), attachments)
+}
+
+/// Drop the `[attachments]` path listing that older and current user messages
+/// carry for the model. The transcript shows file chips instead, sourced from
+/// the File/Image blocks, so the paths must not leak into the bubble.
+fn strip_attachments_listing(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(index) = lines
+        .iter()
+        .position(|line| line.trim() == "[attachments]")
+    else {
+        return text.to_string();
+    };
+    let listing = lines[index + 1..].iter().all(|line| {
+        let line = line.trim();
+        line.is_empty() || (line.starts_with("- ") && line.contains(" -> "))
+    });
+    if !listing {
+        return text.to_string();
+    }
+    lines[..index].join("\n").trim_end().to_string()
 }
 
 fn attachment_ref(attachment: &xgrass_harness::llm::AttachmentRef) -> AttachmentRef {
@@ -616,8 +637,54 @@ mod tests {
     }
 
     #[test]
-    fn build_fills_reminder_time_from_the_user_message() {
+    fn attachment_paths_are_hidden_but_chips_survive() {
+        let attachment = xgrass_harness::llm::AttachmentRef {
+            id: "a1".into(),
+            media_type: Some("application/pdf".into()),
+            bytes: Some(9),
+            path: Some("C:\\tmp\\report.pdf".into()),
+            width: None,
+            height: None,
+            data: None,
+            extra: [("name".to_string(), json!("report.pdf"))]
+                .into_iter()
+                .collect(),
+        };
+        let message = Message::injected(
+            xgrass_harness::llm::MessageSource::user(),
+            vec![
+                ContentBlock::text("看看这个\n[attachments]\n- report.pdf -> C:\\tmp\\report.pdf"),
+                ContentBlock::File { attachment },
+            ],
+        );
         let events = vec![event(
+            0,
+            "user/message",
+            serde_json::to_value(message).unwrap(),
+        )];
+        let built = build(&events, &[0], &[]);
+        let user = &built["messages"][0];
+        assert_eq!(user["text"], "看看这个");
+        assert_eq!(user["attachments"][0]["name"], "report.pdf");
+        assert_eq!(user["attachments"][0]["path"], "C:\\tmp\\report.pdf");
+    }
+
+    #[test]
+    fn a_user_authored_attachments_heading_is_preserved() {
+        let built = build(
+            &[event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("[attachments]\nkeep this")).unwrap(),
+            )],
+            &[0],
+            &[],
+        );
+        assert_eq!(built["messages"][0]["text"], "[attachments]\nkeep this");
+    }
+
+    #[test]
+    fn build_fills_reminder_time_from_the_user_message() {        let events = vec![event(
             0,
             "user/message",
             serde_json::to_value(Message::user(

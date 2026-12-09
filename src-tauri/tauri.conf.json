@@ -37,6 +37,11 @@
   "bundle": {
     "active": false,
     "targets": "all",
-    "icon": []
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png",
+      "icons/tray.ico",
+      "icons/tray.png"
+    ]
   }
 }
