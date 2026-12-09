@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde_json::{json, Map, Value};
 
+use crate::llm::sse::send_with_retry;
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -38,7 +39,13 @@ impl LlmAdapter for BedrockConverseAdapter {
         let base = route.base_url.trim_end_matches('/');
         let url = format!("{base}/model/{}/converse-stream", options.model);
         let body = build_body(&options, profile);
-        let mut request = reqwest::Client::new()
+        let client = crate::http::client().map_err(|error| {
+            LlmError::code(
+                codes::INVALID_REQUEST,
+                format!("provider \"{}\": {error}", route.id),
+            )
+        })?;
+        let mut request = client
             .post(&url)
             .header("content-type", "application/json")
             .header("accept", "application/vnd.amazon.eventstream")
@@ -50,31 +57,13 @@ impl LlmAdapter for BedrockConverseAdapter {
         for (name, value) in &route.headers {
             request = request.header(name.as_str(), value.as_str());
         }
-        let response = request.send().await.map_err(|error| {
-            LlmError::code(
-                codes::TRANSPORT,
-                format!("provider \"{}\": {error}", route.id),
-            )
-        })?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            let mut failure = crate::llm::LlmFailure::new(
-                codes::PROVIDER_HTTP,
-                format!(
-                    "provider \"{}\" returned HTTP {}{}",
-                    route.id,
-                    status.as_u16(),
-                    if text.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {text}")
-                    }
-                ),
-            );
-            failure.status = Some(status.as_u16());
-            return Err(LlmError::new(failure));
-        }
+        let response = send_with_retry(
+            request,
+            &route.id,
+            route.retry_mode.as_deref(),
+            options.cancel.as_ref(),
+        )
+        .await?;
         use futures::StreamExt;
         let inner = response
             .bytes_stream()

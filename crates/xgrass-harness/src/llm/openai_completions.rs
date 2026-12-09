@@ -9,6 +9,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
 
+use crate::llm::sse::send_with_retry;
 use crate::llm::{
     codes, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message, ModelProfile,
     ProviderRoute, StreamChunk, TokenUsage, ToolSchema,
@@ -34,7 +35,13 @@ impl LlmAdapter for OpenAiCompletionsAdapter {
             "{}/chat/completions",
             route.base_url.trim_end_matches('/')
         );
-        let mut request = reqwest::Client::new()
+        let client = crate::http::client().map_err(|error| {
+            LlmError::code(
+                codes::INVALID_REQUEST,
+                format!("provider \"{}\": {error}", route.id),
+            )
+        })?;
+        let mut request = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
@@ -50,7 +57,13 @@ impl LlmAdapter for OpenAiCompletionsAdapter {
             request = request.header("x-opencode-session", session_header);
         }
 
-        let response = request.send().await.map_err(transport_error)?;
+        let response = send_with_retry(
+            request,
+            &route.id,
+            route.retry_mode.as_deref(),
+            options.cancel.as_ref(),
+        )
+        .await?;
         finish_response(route, response, options.cancel)
     }
 }
@@ -65,7 +78,13 @@ pub(crate) async fn request_chat_stream(
     body: Option<Value>,
 ) -> Result<LlmStream, LlmError> {
     let body = body.unwrap_or_else(|| build_body(&options, profile));
-    let mut request = reqwest::Client::new()
+    let client = crate::http::client().map_err(|error| {
+        LlmError::code(
+            codes::INVALID_REQUEST,
+            format!("provider \"{}\": {error}", route.id),
+        )
+    })?;
+    let mut request = client
         .post(url)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "text/event-stream")
@@ -80,7 +99,13 @@ pub(crate) async fn request_chat_stream(
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
-    let response = request.send().await.map_err(transport_error)?;
+    let response = send_with_retry(
+        request,
+        &route.id,
+        route.retry_mode.as_deref(),
+        options.cancel.as_ref(),
+    )
+    .await?;
     finish_response(route, response, options.cancel)
 }
 
@@ -114,10 +139,6 @@ fn finish_response(
         done: false,
         cancel,
     }))
-}
-
-fn transport_error(error: reqwest::Error) -> LlmError {
-    LlmError::code(codes::TRANSPORT, error.to_string())
 }
 
 fn opencode_session_header(route: &ProviderRoute, options: &GenerateOptions) -> Option<String> {

@@ -35,6 +35,8 @@ pub struct ProviderRoute {
     pub api_key: String,
     /// Additional transport headers owned by the caller.
     pub headers: Vec<(String, String)>,
+    /// `normal` / `always`; absent keeps the default (transient errors only).
+    pub retry_mode: Option<String>,
 }
 
 /// Capability facts for one exact provider/model route.

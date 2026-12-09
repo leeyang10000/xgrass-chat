@@ -231,14 +231,9 @@ impl Freshness {
 }
 
 pub(crate) fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .connect_timeout(Duration::from_secs(10))
-        // Redirects are followed by hand so every hop passes the SSRF guard.
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("xgrass/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| format!("创建 HTTP 客户端失败：{error}"))
+    // The shared client carries the optional proxy. Its redirect policy is
+    // already `none`, so every hop still passes the SSRF guard by hand.
+    xgrass_harness::http::client().map_err(|error| format!("创建 HTTP 客户端失败：{error}"))
 }
 
 async fn search(

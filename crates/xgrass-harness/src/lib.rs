@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod host;
+pub mod http;
 pub mod jobs;
 pub mod llm;
 pub mod mcp;

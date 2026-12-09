@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { SettingsView } from "../types";
+import { SettingsSwitch } from "./SettingsSwitch";
 
 /** General settings pane: workspace, busy sends, and desktop autostart. */
 export function GeneralSection({
@@ -161,15 +162,12 @@ export function GeneralSection({
               <h3 className="settings-row-title">{t("agent.autostart")}</h3>
               <p className="settings-hint">{t("agent.autostartHint")}</p>
             </div>
-            <label className="settings-check">
-              <input
-                type="checkbox"
-                checked={autostart}
-                disabled={autostartSaving}
-                aria-label={t("agent.autostart")}
-                onChange={() => void saveAutostart(!autostart)}
-              />
-            </label>
+            <SettingsSwitch
+              checked={autostart}
+              disabled={autostartSaving}
+              label={t("agent.autostart")}
+              onChange={(next) => void saveAutostart(next)}
+            />
           </div>
           {autostartError ? (
             <div className="settings-error">{autostartError}</div>

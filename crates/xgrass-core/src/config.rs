@@ -80,6 +80,10 @@ pub struct Config {
     /// `speed` / `balanced` / `quality`.
     pub web_search_mode: String,
     pub web_search_api_key: Option<String>,
+    /// Saved proxy, or the process environment's default. `None` = direct.
+    pub http_proxy: Option<String>,
+    /// `normal` / `always`; absent keeps the default transient retries.
+    pub retry_mode: Option<String>,
 }
 
 impl Config {
@@ -136,6 +140,16 @@ impl Config {
             .or_else(|| std::env::var("XGRASS_PORT").ok())
             .and_then(|v| v.parse().ok())
             .unwrap_or(3000);
+        // The environment only supplies a default; a saved setting in SQLite
+        // replaces it (an explicitly saved empty value means direct).
+        let http_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+            .iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            });
 
         Ok(Self {
             provider,
@@ -152,6 +166,8 @@ impl Config {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            http_proxy,
+            retry_mode: None,
         })
     }
 
@@ -387,6 +403,8 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            http_proxy: None,
+            retry_mode: None,
         }
     }
 

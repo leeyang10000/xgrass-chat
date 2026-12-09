@@ -3,9 +3,11 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::Stream;
-use reqwest::Response;
+use reqwest::{RequestBuilder, Response, StatusCode};
+use tokio_util::sync::CancellationToken;
 
 use crate::llm::{codes, FinishReason, LlmError, LlmFailure, StreamChunk};
 
@@ -174,40 +176,250 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
     }
 }
 
+/// How many times one transport failure may be retried before the turn fails.
+const MAX_RETRIES: usize = 3;
+/// Delays after the first, second and third failure.
+const BACKOFF: [Duration; MAX_RETRIES] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryMode {
+    /// Only connection failures, timeouts, 5xx and 429 are retried.
+    Normal,
+    /// Every 4xx except 400/401/403 is retried as well.
+    Always,
+}
+
+impl RetryMode {
+    pub(crate) fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("always") => Self::Always,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Send one request, retrying the transport failures that a later attempt can
+/// plausibly survive. The caller's cancellation token stops both an in-flight
+/// attempt and the backoff sleep immediately.
+pub(crate) async fn send_with_retry(
+    request: RequestBuilder,
+    provider: &str,
+    retry_mode: Option<&str>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Response, LlmError> {
+    let mode = RetryMode::from_setting(retry_mode);
+    let mut retries = 0usize;
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(aborted());
+        }
+        let Some(attempt) = request.try_clone() else {
+            return Err(LlmError::code(
+                codes::INVALID_REQUEST,
+                format!("provider \"{provider}\": request body cannot be replayed"),
+            ));
+        };
+        let result = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(aborted()),
+                result = attempt.send() => result,
+            },
+            None => attempt.send().await,
+        };
+
+        match result {
+            Ok(response) if response.status().is_success() => return Ok(response),
+            Ok(response) => {
+                let status = response.status();
+                let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+                    .then(|| retry_after_ms(&response))
+                    .flatten();
+                let text = response.text().await.unwrap_or_default();
+                if !is_retryable_status(status, mode) || retries >= MAX_RETRIES {
+                    return Err(http_error(provider, status, retry_after, &text));
+                }
+                let delay = retry_after
+                    .map(Duration::from_millis)
+                    .unwrap_or_else(|| backoff(retries));
+                retries += 1;
+                sleep_or_cancel(delay, cancel).await?;
+            }
+            Err(error) => {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(aborted());
+                }
+                let transient = error.is_timeout() || error.is_connect();
+                if !transient || retries >= MAX_RETRIES {
+                    return Err(LlmError::code(
+                        codes::TRANSPORT,
+                        format!("provider \"{provider}\": {error}"),
+                    ));
+                }
+                let delay = backoff(retries);
+                retries += 1;
+                sleep_or_cancel(delay, cancel).await?;
+            }
+        }
+    }
+}
+
+fn backoff(retries: usize) -> Duration {
+    BACKOFF
+        .get(retries)
+        .copied()
+        .unwrap_or_else(|| *BACKOFF.last().expect("backoff table"))
+}
+
+fn is_retryable_status(status: StatusCode, mode: RetryMode) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+    {
+        return true;
+    }
+    // `always` covers the rest of the 4xx family, but a bad key or a
+    // malformed request will never succeed on a later attempt.
+    mode == RetryMode::Always
+        && status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+}
+
+fn retry_after_ms(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1_000))
+}
+
+fn http_error(
+    provider: &str,
+    status: StatusCode,
+    retry_after_ms: Option<u64>,
+    body: &str,
+) -> LlmError {
+    let mut text: String = body.trim().chars().take(500).collect();
+    if body.trim().chars().count() > 500 {
+        text.push('…');
+    }
+    let mut failure = LlmFailure::new(
+        codes::PROVIDER_HTTP,
+        format!(
+            "provider \"{provider}\" returned HTTP {}{}",
+            status.as_u16(),
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!(": {text}")
+            }
+        ),
+    );
+    failure.status = Some(status.as_u16());
+    failure.provider_retry_after_ms = retry_after_ms;
+    LlmError::new(failure)
+}
+
+fn aborted() -> LlmError {
+    LlmError::code(codes::ABORTED, "request aborted")
+}
+
+async fn sleep_or_cancel(
+    delay: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), LlmError> {
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(aborted()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
+}
+
 /// Send one JSON POST and return a successful response.
 pub(crate) async fn post_json(
-    client: &reqwest::Client,
     url: &str,
     body: &serde_json::Value,
     headers: Vec<(String, String)>,
     provider: &str,
+    retry_mode: Option<&str>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Response, LlmError> {
+    let client = crate::http::client().map_err(|error| {
+        LlmError::code(
+            codes::INVALID_REQUEST,
+            format!("provider \"{provider}\": {error}"),
+        )
+    })?;
     let mut request = client.post(url).json(body);
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    let response = request.send().await.map_err(|error| {
-        LlmError::code(codes::TRANSPORT, format!("provider \"{provider}\": {error}"))
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        let mut failure = LlmFailure::new(
-            codes::PROVIDER_HTTP,
-            format!(
-                "provider \"{provider}\" returned HTTP {}{}",
-                status.as_u16(),
-                if text.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {text}")
-                }
-            ),
-        );
-        failure.status = Some(status.as_u16());
-        return Err(LlmError::new(failure));
+    send_with_retry(request, provider, retry_mode, cancel).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_statuses_retry_in_the_default_mode() {
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::REQUEST_TIMEOUT,
+        ] {
+            assert!(is_retryable_status(status, RetryMode::Normal), "{status}");
+        }
+        // A bad key or malformed request fails immediately.
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(!is_retryable_status(status, RetryMode::Normal), "{status}");
+        }
     }
-    Ok(response)
+
+    #[test]
+    fn always_retries_non_auth_4xx() {
+        assert!(is_retryable_status(StatusCode::NOT_FOUND, RetryMode::Always));
+        assert!(is_retryable_status(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            RetryMode::Always
+        ));
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            assert!(!is_retryable_status(status, RetryMode::Always), "{status}");
+        }
+    }
+
+    #[test]
+    fn retry_mode_setting_falls_back_to_normal() {
+        assert_eq!(RetryMode::from_setting(None), RetryMode::Normal);
+        assert_eq!(RetryMode::from_setting(Some("")), RetryMode::Normal);
+        assert_eq!(RetryMode::from_setting(Some("normal")), RetryMode::Normal);
+        assert_eq!(RetryMode::from_setting(Some("always")), RetryMode::Always);
+    }
 }
 
 /// Map one provider wire stop reason to the neutral finish reason.

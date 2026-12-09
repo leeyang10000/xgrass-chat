@@ -179,6 +179,10 @@ pub struct Settings {
     /// Never persisted.
     #[serde(default)]
     pub web_search_clear_key: bool,
+    /// Optional outbound proxy (`http://` or `socks5://`). Absent means no
+    /// saved choice, so the process environment may supply a default; an
+    /// explicitly saved empty string means direct.
+    pub http_proxy: Option<String>,
 }
 
 impl Settings {
@@ -249,6 +253,12 @@ impl Settings {
         }
         if patch.web_search_clear_key || provider_off {
             self.web_search_api_key = None;
+        }
+
+        // Unlike ordinary string patches, an explicit blank proxy erases the
+        // saved value: the settings page's switch-off must mean direct.
+        if let Some(raw) = patch.http_proxy {
+            self.http_proxy = Some(raw.trim().to_string());
         }
     }
 
@@ -475,6 +485,15 @@ impl Settings {
                 .iter()
                 .find(|entry| entry.id == config.model)
                 .and_then(|entry| entry.reasoning_efforts.clone());
+            config.retry_mode = provider.retry_mode.clone();
+        } else {
+            config.retry_mode = None;
+        }
+        // A saved proxy wins over the environment default. `Some("")` is an
+        // explicit switch-off and therefore stays direct.
+        if let Some(value) = &self.http_proxy {
+            let value = value.trim();
+            config.http_proxy = (!value.is_empty()).then(|| value.to_string());
         }
         if let Some(value) = nonempty(&self.workdir) {
             config.workdir = normalize_or_create_dir(Path::new(&value))?;
@@ -584,6 +603,8 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            http_proxy: None,
+            retry_mode: None,
         }
     }
 
@@ -821,6 +842,56 @@ mod tests {
         });
         assert_eq!(settings.busy_send_name(), "now");
         assert_eq!(settings.font_size_px(), 16);
+    }
+
+    #[test]
+    fn proxy_setting_overrides_the_environment_and_blank_means_direct() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        config.http_proxy = Some("http://env.example:8080".into());
+
+        let mut settings = Settings::default();
+        settings.merge(Settings {
+            http_proxy: Some("  socks5://127.0.0.1:1080 ".into()),
+            ..Settings::default()
+        });
+        assert_eq!(
+            settings.http_proxy.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.http_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+
+        // The switch-off state is stored as an empty string and disables the
+        // environment default too.
+        settings.merge(Settings {
+            http_proxy: Some("   ".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.http_proxy.as_deref(), Some(""));
+        settings.apply_to(&mut config).unwrap();
+        assert!(config.http_proxy.is_none());
+    }
+
+    #[test]
+    fn provider_retry_mode_reaches_the_request_config() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "gw".into(),
+                display_name: "Gateway".into(),
+                base_url: "https://gw.example/v1".into(),
+                api_key: Some("sk-test".into()),
+                retry_mode: Some("always".into()),
+                ..Provider::default()
+            }],
+            active_provider: Some("gw".into()),
+            active_model: Some("m".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.retry_mode.as_deref(), Some("always"));
     }
 
     #[test]

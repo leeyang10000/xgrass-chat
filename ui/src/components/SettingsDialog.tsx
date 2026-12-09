@@ -5,6 +5,7 @@ import {
   Info,
   Monitor,
   Moon,
+  Network,
   Palette as PaletteIcon,
   Plug,
   SlidersHorizontal,
@@ -30,6 +31,7 @@ import { ModelsSection } from "./ModelsSection";
 import { GeneralSection } from "./GeneralSection";
 import { SkillsSection } from "./SkillsSection";
 import { McpSection } from "./McpSection";
+import { ProxySection } from "./ProxySection";
 
 const THEME_OPTIONS: Array<{
   id: ThemePreference;
@@ -45,6 +47,7 @@ type SettingsSection =
   | "appearance"
   | "model"
   | "general"
+  | "proxy"
   | "skills"
   | "mcp"
   | "about";
@@ -161,6 +164,15 @@ export function SettingsDialog({
             <button
               type="button"
               className="dialog-nav-item"
+              aria-current={section === "proxy" ? "page" : undefined}
+              onClick={() => setSection("proxy")}
+            >
+              <Network size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.proxy")}</span>
+            </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
               aria-current={section === "skills" ? "page" : undefined}
               onClick={() => setSection("skills")}
             >
@@ -201,6 +213,8 @@ export function SettingsDialog({
             ) : view && providers ? (
               section === "general" ? (
                 <GeneralSection settings={view} onSaved={setView} />
+              ) : section === "proxy" ? (
+                <ProxySection settings={view} onSaved={setView} />
               ) : (
                 <ModelsSection
                   payload={providers}

@@ -180,6 +180,12 @@ impl ChatService {
                 config = environment.clone();
             }
         }
+        // One client for every outbound request. A saved route that reqwest
+        // cannot parse must not stop the app from starting.
+        if let Err(error) = xgrass_harness::http::configure_proxy(config.http_proxy.as_deref()) {
+            warn!("http proxy: {error}; using a direct connection");
+            let _ = xgrass_harness::http::configure_proxy(None);
+        }
 
         let schedules = ScheduleStore::load(&db).map_err(|e| format!("load schedules: {e}"))?;
         let session_id = Arc::new(Mutex::new(db.meta_get("session_id").ok().flatten()));
@@ -298,6 +304,7 @@ impl ChatService {
             "webSearchProvider": stored.web_search_provider_name(),
             "webSearchMode": stored.web_search_mode_name(),
             "webSearchHasKey": stored.web_search_has_key(),
+            "httpProxy": stored.http_proxy,
             "hasApiKey": runtime.config.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()),
         })
     }
@@ -473,11 +480,12 @@ impl ChatService {
             validate_api_key(key)?;
         }
         let url = format!("{}/models", base_url.trim_end_matches('/'));
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
+        let client = xgrass_harness::http::client()
             .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
-        let mut request = client.get(&url).header("accept", "application/json");
+        let mut request = client
+            .get(&url)
+            .timeout(Duration::from_secs(30))
+            .header("accept", "application/json");
         if let Some(key) = key {
             request = request.bearer_auth(key);
         }
@@ -678,6 +686,11 @@ impl ChatService {
     async fn rebuild_with(&self, settings: Settings) -> Result<(), String> {
         let mut config = self.inner.environment.clone();
         settings.apply_to(&mut config)?;
+        // Validate before stopping the running turn; install the rebuilt
+        // client only after the new runtime exists.
+        let http_proxy = config.http_proxy.clone();
+        xgrass_harness::http::build(http_proxy.as_deref())
+            .map_err(|error| format!("代理设置无效：{error}"))?;
         // Keep the composer mode across a rebuild: only the first startup reads
         // it back from the JSONL log, otherwise a stale log entry would undo an
         // idle Plan/Agent switch.
@@ -721,6 +734,8 @@ impl ChatService {
             Some(plan_active),
         )
         .await?;
+        xgrass_harness::http::configure_proxy(http_proxy.as_deref())
+            .map_err(|error| format!("代理设置无效：{error}"))?;
         Settings::save(&self.inner.db, &settings)?;
         *self.inner.runtime.write().expect("runtime lock") = runtime;
         *self.inner.settings.write().expect("settings lock") = settings;
@@ -1877,6 +1892,7 @@ fn route_for(config: &Config) -> Result<ProviderRoute, String> {
             .and_then(sanitize_api_key)
             .unwrap_or_default(),
         headers: Vec::new(),
+        retry_mode: config.retry_mode.clone(),
     })
 }
 
@@ -2936,6 +2952,8 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: String::new(),
             web_search_api_key: None,
+            http_proxy: None,
+            retry_mode: None,
         }
     }
 

@@ -99,6 +99,9 @@ impl Db {
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
+                // An empty value is meaningful here: it records an explicit
+                // switch-off so the environment proxy does not come back.
+                "httpProxy" => settings.http_proxy = Some(value),
                 "activeProvider" => settings.active_provider = Some(value),
                 "activeModel" => settings.active_model = Some(value),
                 "providers" => match serde_json::from_str::<Vec<Provider>>(&value) {
@@ -128,6 +131,10 @@ impl Db {
         );
         push_field(&mut fields, "webSearchMode", &settings.web_search_mode);
         push_field(&mut fields, "webSearchApiKey", &settings.web_search_api_key);
+        // Keep an explicit blank so switching the proxy off stays off.
+        if let Some(value) = settings.http_proxy.as_deref() {
+            fields.push(("httpProxy", value.trim().to_string()));
+        }
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);
         if settings.providers.is_empty() {
@@ -372,16 +379,37 @@ mod tests {
             web_search_provider: Some("brave".into()),
             web_search_mode: Some("balanced".into()),
             web_search_api_key: Some("sk-search".into()),
+            http_proxy: Some("socks5://127.0.0.1:1080".into()),
             ..Settings::default()
         };
         db.save_settings(&settings).unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded.active_model.as_deref(), Some("deepseek-chat"));
+        assert_eq!(
+            loaded.http_proxy.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
         assert_eq!(loaded.providers.len(), 1);
         assert_eq!(loaded.providers[0].api_key.as_deref(), Some("sk-test"));
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.font_size_px(), 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicitly_empty_proxy_stays_disabled() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let settings = Settings {
+            http_proxy: Some(String::new()),
+            ..Settings::default()
+        };
+        db.save_settings(&settings).unwrap();
+        assert_eq!(
+            db.load_settings().unwrap().http_proxy.as_deref(),
+            Some("")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

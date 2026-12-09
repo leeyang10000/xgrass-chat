@@ -43,11 +43,12 @@ impl LlmAdapter for PiMessagesAdapter {
             headers.push((name.clone(), value.clone()));
         }
         let response = post_json(
-            &reqwest::Client::new(),
             &url,
             &body,
             headers,
             &route.id,
+            route.retry_mode.as_deref(),
+            options.cancel.as_ref(),
         )
         .await?;
         Ok(Box::pin(SseStream::new(

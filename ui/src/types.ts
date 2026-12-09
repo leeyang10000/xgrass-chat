@@ -85,6 +85,8 @@ export interface SettingsView {
   webSearchProvider?: string | null;
   webSearchMode?: string | null;
   webSearchHasKey: boolean;
+  /** Saved outbound proxy; empty means direct. */
+  httpProxy?: string | null;
   hasApiKey: boolean;
 }
 
@@ -98,6 +100,8 @@ export interface SettingsInput {
   webSearchMode?: string;
   webSearchApiKey?: string;
   webSearchClearKey?: boolean;
+  /** Empty clears the saved proxy and reconnects directly. */
+  httpProxy?: string;
 }
 
 export type ProviderSource = "builtin" | "catalog" | "custom";
