@@ -7,6 +7,7 @@ pub mod http;
 pub mod jobs;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_sse;
 pub mod plan_todo;
 pub mod pty;
 pub mod session;

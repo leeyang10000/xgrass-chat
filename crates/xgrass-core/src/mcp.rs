@@ -132,8 +132,21 @@ impl McpManager {
             Ok(Some((_, doc))) => {
                 if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
                     for (name, server) in map {
-                        let http = server.get("url").and_then(Value::as_str).is_some();
-                        let transport = if http { "http" } else { "stdio" };
+                        let transport = match server
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|kind| !kind.is_empty())
+                        {
+                            Some("sse") => "sse",
+                            Some("http" | "streamable-http" | "streamable_http" | "streamableHttp") => {
+                                "http"
+                            }
+                            Some("stdio") => "stdio",
+                            Some(_) => "stdio",
+                            None if server.get("url").and_then(Value::as_str).is_some() => "http",
+                            None => "stdio",
+                        };
                         let enabled = server
                             .get("enabled")
                             .and_then(Value::as_bool)
@@ -310,8 +323,8 @@ impl McpManager {
         let name = input.name.trim().to_string();
         validate_server_name(&name)?;
         let transport = input.transport.trim();
-        if transport != "stdio" && transport != "http" {
-            return Err("MCP 传输方式只能是 stdio 或 http".into());
+        if transport != "stdio" && transport != "http" && transport != "sse" {
+            return Err("MCP 传输方式只能是 stdio、http 或 sse".into());
         }
         let path = self.write_path();
         let mut doc = self.read_doc_for_write(&path)?;
@@ -328,6 +341,7 @@ impl McpManager {
             .unwrap_or_default();
         let mut entry = Map::new();
         entry.insert("enabled".into(), json!(input.enabled.unwrap_or(true)));
+        entry.insert("type".into(), json!(transport));
         if transport == "stdio" {
             let command = input.command.trim();
             if command.is_empty() {
@@ -374,7 +388,7 @@ impl McpManager {
             }
             let transport_key = matches!(
                 key.as_str(),
-                "command" | "args" | "env" | "cwd" | "url" | "headers"
+                "type" | "command" | "args" | "env" | "cwd" | "url" | "headers"
             );
             if transport_key {
                 continue;
@@ -818,6 +832,51 @@ mod tests {
         let meta = manager.meta();
         assert_eq!(meta["servers"][0]["headers"][0]["key"], "Authorization");
         assert_eq!(meta["servers"][0]["headers"][0]["hasValue"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_an_sse_server_writes_and_reads_the_explicit_type() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = McpManager::new(dir.clone());
+        manager
+            .save_server(McpServerInput {
+                name: "events".into(),
+                transport: "sse".into(),
+                enabled: Some(true),
+                command: String::new(),
+                args: vec![],
+                cwd: None,
+                env: vec![],
+                url: "https://example.test/sse".into(),
+                headers: vec![McpKeyValueInput {
+                    key: "Authorization".into(),
+                    value: "Bearer x".into(),
+                }],
+            })
+            .unwrap();
+        let path = dir.join(".xgrass-chat/mcp.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"type\": \"sse\""));
+        assert_eq!(manager.meta()["servers"][0]["transport"], "sse");
+        // Switching back to Streamable HTTP replaces the type, not just the url.
+        manager
+            .save_server(McpServerInput {
+                name: "events".into(),
+                transport: "http".into(),
+                enabled: Some(true),
+                command: String::new(),
+                args: vec![],
+                cwd: None,
+                env: vec![],
+                url: "https://example.test/mcp".into(),
+                headers: vec![],
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"type\": \"http\""));
+        assert_eq!(manager.meta()["servers"][0]["transport"], "http");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

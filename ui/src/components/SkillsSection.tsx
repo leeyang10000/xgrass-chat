@@ -11,6 +11,7 @@ export function SkillsSection() {
   const [skillName, setSkillName] = useState("");
   const [skillBusy, setSkillBusy] = useState(false);
   const [skillError, setSkillError] = useState("");
+  const [skillNotice, setSkillNotice] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -30,11 +31,17 @@ export function SkillsSection() {
     (value as Error)?.message || String(value);
 
   const createSkill = async () => {
-    if (skillBusy || !skillName.trim()) return;
+    if (skillBusy) return;
+    const name = skillName.trim();
+    if (!name) {
+      setSkillError(t("agent.skillNameRequired"));
+      return;
+    }
     setSkillBusy(true);
     setSkillError("");
+    setSkillNotice("");
     try {
-      const next = await transport.createSkill(skillName.trim());
+      const next = await transport.createSkill(name);
       setMeta(next);
       setSkillName("");
     } catch (createError) {
@@ -47,6 +54,7 @@ export function SkillsSection() {
   const toggleSkill = async (skill: SkillInfo) => {
     setSkillBusy(true);
     setSkillError("");
+    setSkillNotice("");
     try {
       setMeta(await transport.toggleSkill(skill.name, !skill.disableModelInvocation));
     } catch (toggleError) {
@@ -58,26 +66,64 @@ export function SkillsSection() {
 
   const openSkillsDir = async () => {
     setSkillError("");
+    setSkillNotice("");
     try {
-      await transport.openSkillsDir();
+      const result = await transport.openSkillsDir();
+      setSkillNotice(t("agent.skillOpened", { path: result.path }));
     } catch (openError) {
       setSkillError(errorText(openError));
     }
   };
 
   const skills = meta?.skills ?? [];
+  const diagnostics = meta?.skillDiagnostics ?? [];
 
   return (
-    <div className="settings-form">
-      <section className="settings-section">
+    <div className="settings-form settings-skills">
+      <section className="settings-section settings-skills-section">
         <h3 className="settings-section-title">{t("agent.skills")}</h3>
         <p className="settings-hint">{t("agent.skillsHint")}</p>
         {metaError ? <div className="settings-error">{metaError}</div> : null}
-        {skills.length === 0 ? (
-          <p className="settings-hint">{t("agent.skillsEmpty")}</p>
-        ) : (
-          <div className="settings-list">
-            {skills.map((skill) => {
+        <div className="settings-inline settings-skills-toolbar">
+          <input
+            value={skillName}
+            placeholder={t("agent.skillNewPlaceholder")}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => setSkillName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void createSkill();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="settings-save"
+            disabled={skillBusy}
+            onClick={() => void createSkill()}
+          >
+            {skillBusy ? t("agent.skillCreating") : t("agent.skillCreate")}
+          </button>
+          <button
+            type="button"
+            className="settings-cancel"
+            onClick={() => void openSkillsDir()}
+          >
+            {t("agent.skillOpenDir")}
+          </button>
+        </div>
+        {skillError ? <div className="settings-error">{skillError}</div> : null}
+        {skillNotice ? (
+          <div className="settings-notice">{skillNotice}</div>
+        ) : null}
+
+        <div className="settings-list settings-skills-list">
+          {skills.length === 0 ? (
+            <div className="settings-empty">{t("agent.skillsEmpty")}</div>
+          ) : (
+            skills.map((skill) => {
               const hidden = Boolean(skill.disableModelInvocation);
               return (
                 <div className="settings-list-item" key={skill.name}>
@@ -107,39 +153,24 @@ export function SkillsSection() {
                   </div>
                 </div>
               );
-            })}
-          </div>
-        )}
-        {skillError ? <div className="settings-error">{skillError}</div> : null}
-        <div className="settings-inline">
-          <input
-            value={skillName}
-            placeholder={t("agent.skillNewPlaceholder")}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setSkillName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void createSkill();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="settings-save"
-            disabled={skillBusy || !skillName.trim()}
-            onClick={() => void createSkill()}
-          >
-            {skillBusy ? t("agent.skillCreating") : t("agent.skillCreate")}
-          </button>
-          <button
-            type="button"
-            className="settings-cancel"
-            onClick={() => void openSkillsDir()}
-          >
-            {t("agent.skillOpenDir")}
-          </button>
+            })
+          )}
+          {diagnostics.map((diagnostic) => (
+            <div
+              className="settings-list-item settings-diagnostic"
+              key={`${diagnostic.path}:${diagnostic.message}`}
+            >
+              <div className="settings-list-main">
+                <span className="settings-item-name">
+                  {t("agent.skillInvalid")}
+                </span>
+                <span className="settings-item-desc">{diagnostic.message}</span>
+                <span className="settings-item-path" title={diagnostic.path}>
+                  {diagnostic.path}
+                </span>
+              </div>
+            </div>
+          ))}
         </div>
       </section>
     </div>

@@ -5517,6 +5517,52 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   box-shadow: var(--focus-ring);
 }
 
+/* Skills pane: keep a dedicated list region filling the settings panel. */
+.settings-skills {
+  height: 100%;
+  min-height: 0;
+}
+
+.settings-skills-section {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.settings-skills-toolbar {
+  flex: none;
+}
+
+.settings-skills-list {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.settings-empty {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  padding: 18px;
+  border: 0.5px dashed var(--border);
+  border-radius: 10px;
+  color: var(--tertiary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.settings-diagnostic {
+  border-color: color-mix(in srgb, var(--red) 32%, var(--border));
+}
+
+.settings-notice {
+  color: var(--secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
 .settings-textarea {
   width: 100%;
   min-height: 62px;

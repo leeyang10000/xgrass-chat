@@ -18,6 +18,7 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Map, Value};
 
 use crate::llm::ToolSchema;
+use crate::mcp_sse::SseClientTransport;
 use crate::tool::{DynamicTools, Tool, ToolContext, ToolOutcome, ToolPipeline};
 
 /// One configured MCP server.
@@ -37,6 +38,11 @@ pub enum McpTransport {
         cwd: Option<PathBuf>,
     },
     Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    /// Legacy HTTP+SSE (2024-11-05): `GET /sse` plus a POST message endpoint.
+    Sse {
         url: String,
         headers: BTreeMap<String, String>,
     },
@@ -90,46 +96,78 @@ pub fn parse_config_document(document: &Value) -> Vec<McpServerConfig> {
         if value.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
-        if let Some(url) = value.get("url").and_then(Value::as_str) {
-            if !url.trim().is_empty() {
+        let declared = value
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty());
+        let url = value
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        // An explicit `type` decides the transport; files without one keep the
+        // old "url means remote" inference.
+        let kind = match declared {
+            Some("sse") => "sse",
+            Some("http" | "streamable-http" | "streamable_http" | "streamableHttp") => "http",
+            Some("stdio") => "stdio",
+            Some(_) => continue,
+            None if url.is_some() => "http",
+            None => "stdio",
+        };
+        match kind {
+            "http" | "sse" => {
+                let Some(url) = url else {
+                    continue;
+                };
+                let transport = if kind == "sse" {
+                    McpTransport::Sse {
+                        url: url.to_string(),
+                        headers: string_map(value.get("headers")),
+                    }
+                } else {
+                    McpTransport::Http {
+                        url: url.to_string(),
+                        headers: string_map(value.get("headers")),
+                    }
+                };
                 configs.push(McpServerConfig {
                     name: name.clone(),
-                    transport: McpTransport::Http {
-                        url: url.trim().to_string(),
-                        headers: string_map(value.get("headers")),
+                    transport,
+                });
+            }
+            _ => {
+                let Some(command) = value.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                if command.trim().is_empty() {
+                    continue;
+                }
+                configs.push(McpServerConfig {
+                    name: name.clone(),
+                    transport: McpTransport::Stdio {
+                        command: command.trim().to_string(),
+                        args: value
+                            .get("args")
+                            .and_then(Value::as_array)
+                            .map(|args| {
+                                args.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        env: string_map(value.get("env")),
+                        cwd: value
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .filter(|cwd| !cwd.is_empty())
+                            .map(PathBuf::from),
                     },
                 });
-                continue;
             }
         }
-        let Some(command) = value.get("command").and_then(Value::as_str) else {
-            continue;
-        };
-        if command.trim().is_empty() {
-            continue;
-        }
-        configs.push(McpServerConfig {
-            name: name.clone(),
-            transport: McpTransport::Stdio {
-                command: command.trim().to_string(),
-                args: value
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .map(|args| {
-                        args.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                env: string_map(value.get("env")),
-                cwd: value
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .filter(|cwd| !cwd.is_empty())
-                    .map(PathBuf::from),
-            },
-        });
     }
     configs
 }
@@ -284,6 +322,14 @@ impl McpManager {
                     ().serve(transport)
                         .await
                         .map_err(|error| format!("connect MCP server {server:?}: {error}"))
+                }
+                McpTransport::Sse { url, headers } => {
+                    let transport = SseClientTransport::connect(url, headers)
+                        .await
+                        .map_err(|error| format!("connect MCP server {server:?}: {error}"))?;
+                    ().serve(transport)
+                        .await
+                        .map_err(|error| format!("initialize MCP server {server:?}: {error}"))
                 }
             }
         })
@@ -731,19 +777,26 @@ mod tests {
             "mcpServers": {
                 "local": { "command": "node", "args": ["s.js"], "env": { "A": "b" } },
                 "remote": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer x" } },
+                "sse": { "type": "sse", "url": "https://example.test/sse" },
+                "explicit": { "type": "stdio", "command": "node", "args": ["e.js"] },
                 "off": { "command": "x", "enabled": false }
             }
         });
         let configs = parse_config_document(&document);
-        assert_eq!(configs.len(), 2);
+        assert_eq!(configs.len(), 4);
         assert!(configs.iter().any(|config| matches!(
             &config.transport,
             McpTransport::Stdio { command, .. } if command == "node"
         )));
         assert!(configs.iter().any(|config| matches!(
             &config.transport,
-            McpTransport::Http { url, .. } if url.contains("example.test")
+            McpTransport::Http { url, .. } if url.contains("example.test/mcp")
         )));
+        assert!(configs.iter().any(|config| matches!(
+            &config.transport,
+            McpTransport::Sse { url, .. } if url.contains("example.test/sse")
+        )));
+        assert!(configs.iter().any(|config| config.name == "explicit"));
     }
 
     #[test]

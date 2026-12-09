@@ -5,6 +5,11 @@ export interface SkillInfo {
   disableModelInvocation?: boolean;
 }
 
+export interface SkillDiagnostic {
+  path: string;
+  message: string;
+}
+
 /** One env/header pair as the settings list sees it (secrets stay hidden). */
 export interface McpKeyValueInfo {
   key: string;
@@ -39,7 +44,7 @@ export interface McpKeyValueInput {
 
 export interface McpServerInput {
   name: string;
-  transport: "stdio" | "http";
+  transport: "stdio" | "http" | "sse";
   enabled?: boolean;
   command?: string;
   args?: string[];
@@ -64,6 +69,7 @@ export interface Meta {
   permission: string;
   schedules: number;
   skills?: SkillInfo[];
+  skillDiagnostics?: SkillDiagnostic[];
   mcp?: McpPayload;
   mode?: PlanModeState;
 }

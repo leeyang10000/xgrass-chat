@@ -12,7 +12,7 @@ import type {
 type McpDraft = {
   original?: string;
   name: string;
-  transport: "stdio" | "http";
+  transport: "stdio" | "http" | "sse";
   enabled: boolean;
   command: string;
   args: string;
@@ -54,7 +54,12 @@ function draftFrom(server: McpServerInfo): McpDraft {
   return {
     original: server.name,
     name: server.name,
-    transport: server.transport === "http" ? "http" : "stdio",
+    transport:
+      server.transport === "sse"
+        ? "sse"
+        : server.transport === "http"
+          ? "http"
+          : "stdio",
     enabled: server.enabled,
     command: server.command ?? "",
     args: (server.args ?? []).join("\n"),
@@ -142,7 +147,7 @@ export function McpSection() {
       setMcpError(t("agent.mcpCommand"));
       return;
     }
-    if (draft.transport === "http" && !draft.url.trim()) {
+    if (draft.transport !== "stdio" && !draft.url.trim()) {
       setMcpError(t("agent.mcpUrl"));
       return;
     }
@@ -207,9 +212,11 @@ export function McpSection() {
                     <span className="settings-item-name">
                       {server.name}
                       <span className="settings-tag">
-                        {server.transport === "http"
-                          ? t("agent.mcpHttp")
-                          : t("agent.mcpStdio")}
+                        {server.transport === "sse"
+                          ? t("agent.mcpSse")
+                          : server.transport === "http"
+                            ? t("agent.mcpHttp")
+                            : t("agent.mcpStdio")}
                       </span>
                     </span>
                     <span className="settings-item-desc">
@@ -221,9 +228,9 @@ export function McpSection() {
                     </span>
                     {server.error ? null : (
                       <span className="settings-item-path">
-                        {server.transport === "http"
-                          ? server.url
-                          : [server.command, ...(server.args ?? [])].join(" ")}
+                        {server.transport === "stdio"
+                          ? [server.command, ...(server.args ?? [])].join(" ")
+                          : server.url}
                       </span>
                     )}
                   </div>
@@ -310,12 +317,18 @@ export function McpSection() {
                 onChange={(event) =>
                   setDraft({
                     ...draft,
-                    transport: event.target.value === "http" ? "http" : "stdio",
+                    transport:
+                      event.target.value === "sse"
+                        ? "sse"
+                        : event.target.value === "http"
+                          ? "http"
+                          : "stdio",
                   })
                 }
               >
                 <option value="stdio">{t("agent.mcpStdio")}</option>
                 <option value="http">{t("agent.mcpHttp")}</option>
+                <option value="sse">{t("agent.mcpSse")}</option>
               </select>
             </label>
 
@@ -397,6 +410,9 @@ export function McpSection() {
                   />
                 </label>
                 <p className="settings-hint">{t("agent.mcpSecretHint")}</p>
+                {draft.transport === "sse" ? (
+                  <p className="settings-hint">{t("agent.mcpSseHint")}</p>
+                ) : null}
               </>
             )}
 

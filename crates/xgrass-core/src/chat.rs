@@ -280,6 +280,10 @@ impl ChatService {
                 "path": skill.file_path.to_string_lossy(),
                 "disableModelInvocation": skill.disable_model_invocation,
             })).collect::<Vec<_>>(),
+            "skillDiagnostics": runtime.skills.diagnostics.iter().map(|diagnostic| json!({
+                "path": diagnostic.path.to_string_lossy(),
+                "message": diagnostic.message,
+            })).collect::<Vec<_>>(),
             "mcp": runtime.mcp_ui.meta(),
             "mode": mode_view(runtime.plan.projection()),
         })
@@ -406,22 +410,7 @@ impl ChatService {
         let dir = crate::skills::workspace_dir(&config);
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("创建 {} 失败：{error}", dir.display()))?;
-        let mut command = if cfg!(windows) {
-            let mut command = std::process::Command::new("explorer.exe");
-            command.arg(&dir);
-            command
-        } else if cfg!(target_os = "macos") {
-            let mut command = std::process::Command::new("open");
-            command.arg(&dir);
-            command
-        } else {
-            let mut command = std::process::Command::new("xdg-open");
-            command.arg(&dir);
-            command
-        };
-        command
-            .spawn()
-            .map_err(|error| format!("打开 {} 失败：{error}", dir.display()))?;
+        open_in_file_manager(&dir)?;
         Ok(json!({ "path": dir }))
     }
 
@@ -1460,6 +1449,60 @@ pub(crate) struct PipelineEnv {
     pub(crate) questions: QuestionRegistry,
     pub(crate) plan_reviews: PlanReviewRegistry,
     pub(crate) ui_terminals: Arc<UserTerminalPanel>,
+}
+
+/// Open a directory in the platform file manager. Windows uses
+/// `ShellExecuteW` because a GUI-subsystem process can spawn `explorer.exe`
+/// successfully without a window ever appearing.
+fn open_in_file_manager(dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        fn wide(value: &OsStr) -> Vec<u16> {
+            value.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        let operation = wide(OsStr::new("open"));
+        let path = wide(dir.as_os_str());
+        // SW_SHOWNORMAL
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        let code = result as isize;
+        if code <= 32 {
+            return Err(format!(
+                "打开 {} 失败（ShellExecuteW 返回 {code}）",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("打开 {} 失败：{error}", dir.display()))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("打开 {} 失败：{error}", dir.display()))
+    }
 }
 
 fn build_pipeline_from(runtime: &Runtime, inner: &Inner) -> ToolPipeline {
