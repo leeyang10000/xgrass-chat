@@ -2737,6 +2737,31 @@ button {
   overflow-wrap: anywhere;
 }
 
+/* ----------------------------------------------------------- card rows */
+
+.card-row {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.card-row-start {
+  align-items: flex-start;
+}
+
+.card-row-start > .schedule-card {
+  width: 100%;
+}
+
+.card-row-stretch {
+  align-items: stretch;
+}
+
+.card-row-end {
+  align-items: flex-end;
+}
+
 /* ---------------------------------------------------------- schedule card */
 
 .schedule-card {
@@ -2838,9 +2863,11 @@ button {
   display: flex;
   align-items: center;
   gap: 10px;
+  box-sizing: border-box;
   width: 100%;
+  height: 60px;
   margin-top: 8px;
-  padding: 10px 12px;
+  padding: 8px 12px;
   border: 0.5px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
@@ -2863,8 +2890,8 @@ button {
 
 .plan-file-icon {
   flex: none;
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   border-radius: 10px;
   display: grid;
   place-items: center;
@@ -2979,8 +3006,9 @@ button {
 /* ------------------------------------------------------- question result */
 
 .question-result-card {
+  width: 100%;
+  max-width: min(70%, 560px);
   margin-top: 8px;
-  max-width: 560px;
   padding: 10px 12px;
   border: 0.5px solid var(--border);
   border-radius: 14px;

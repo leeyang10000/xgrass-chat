@@ -28,7 +28,7 @@ export function PlanFileCard({
         onClick={() => setOpen(true)}
       >
         <span className="plan-file-icon" aria-hidden="true">
-          <FileText size={18} strokeWidth={1.7} />
+          <FileText size={20} strokeWidth={1.7} />
         </span>
         <span className="plan-file-body">
           <span className="plan-file-title">{title}</span>

@@ -148,17 +148,34 @@ export const AssistantView = memo(function AssistantView({
     (last, block, index) => (block.kind === "process" ? index : last),
     -1,
   );
-  const cards = [
-    ...entry.cards.map((schedule) => (
-      <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
-    )),
-    ...entry.planCards.map((plan) => (
-      <PlanFileCard key={plan.id} card={plan} />
-    )),
-    ...entry.questions.map((result) => (
-      <QuestionResultCard key={result.id} result={result} />
-    )),
-  ];
+  // One alignment row per card kind: schedules stay left, plan files stretch
+  // across the column like a DSH file row, and answered questions sit right
+  // with the user bubbles.
+  const cards = (
+    <>
+      {entry.cards.length > 0 ? (
+        <div className="card-row card-row-start">
+          {entry.cards.map((schedule) => (
+            <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
+          ))}
+        </div>
+      ) : null}
+      {entry.planCards.length > 0 ? (
+        <div className="card-row card-row-stretch">
+          {entry.planCards.map((plan) => (
+            <PlanFileCard key={plan.id} card={plan} />
+          ))}
+        </div>
+      ) : null}
+      {entry.questions.length > 0 ? (
+        <div className="card-row card-row-end">
+          {entry.questions.map((result) => (
+            <QuestionResultCard key={result.id} result={result} />
+          ))}
+        </div>
+      ) : null}
+    </>
+  );
 
   // The latest completed turn stays open; sending the next message folds it.
   useEffect(() => {
