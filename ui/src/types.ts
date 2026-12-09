@@ -437,6 +437,8 @@ export interface ToolStep {
   kind: "tool";
   id: string;
   name: string;
+  /** Human title for rows that do not map to a built-in tool (background jobs). */
+  title?: string;
   args: Record<string, unknown>;
   content: string;
   isError: boolean;
@@ -570,18 +572,6 @@ export interface ReminderEntry {
   prompt?: string;
 }
 
-/** A settled background job rendered as its own transcript card. */
-export interface JobEntry {
-  kind: "job";
-  id: string;
-  jobId: string;
-  jobKind: string;
-  label: string;
-  status: string;
-  output?: string;
-  timestamp: number;
-}
-
 /** A run of process rows: it ends as soon as the assistant starts replying. */
 export interface ProcessBlock {
   kind: "process";
@@ -618,4 +608,4 @@ export interface AssistantEntry {
   metrics?: AssistantMetrics;
 }
 
-export type Entry = UserEntry | ReminderEntry | JobEntry | AssistantEntry;
+export type Entry = UserEntry | ReminderEntry | AssistantEntry;

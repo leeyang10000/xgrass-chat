@@ -8,6 +8,7 @@ import type {
   AssistantEntry,
   Entry,
   InjectStep,
+  JobView,
   PlanCard,
   ProcessBlock,
   QuestionResult,
@@ -166,6 +167,26 @@ export function finishThinking(assistant: AssistantEntry): AssistantEntry {
 /** Add a context injection row to the current process group. */
 export function pushInject(assistant: AssistantEntry, step: InjectStep): AssistantEntry {
   return withProcess(assistant, (steps) => [...steps, step]);
+}
+
+/**
+ * One settled background job as a normal process tool row. The job kind picks
+ * the terminal body (`bash` / `pwsh` …); the label is the row title and the
+ * inline output is the expandable content.
+ */
+export function jobToolStep(job: JobView): ToolStep {
+  const status = job.status || "";
+  const label = (job.label || "").trim();
+  return {
+    kind: "tool",
+    id: job.jobId,
+    name: job.kind || "job",
+    title: label || job.jobId,
+    args: {},
+    content: job.output ?? "",
+    isError: status === "failed" || status === "killed",
+    running: false,
+  };
 }
 
 /** Append a tool row to the current process group unless it is already there. */

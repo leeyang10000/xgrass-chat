@@ -549,18 +549,6 @@ export const zh = {
   "schedule.detailPrompt": "任务",
   "schedule.detailTimezone": "时区",
   "schedule.none": "无",
-
-  "job.status.running": "运行中",
-  "job.status.stopping": "停止中",
-  "job.status.completed": "已完成",
-  "job.status.failed": "失败",
-  "job.status.killed": "已终止",
-  "job.detailStatus": "状态",
-  "job.detailId": "任务 ID",
-  "job.detailKind": "类型",
-  "job.detailTime": "结算时间",
-  "job.detailOutput": "输出",
-  "job.noOutput": "没有内联输出，模型可按需用 job_output 读取。",
 } as const;
 
 export type LocaleKey = keyof typeof zh;

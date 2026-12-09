@@ -417,7 +417,7 @@ const ToolRow = memo(function ToolRow({
       leadingClassName={css.leading}
       titleClassName={css.title}
       icon={<Icon name={iconForTool(step.name)} />}
-      title={presentation.title}
+      title={step.title || presentation.title}
       running={step.running}
       state={step.isError ? "error" : step.running ? "running" : "done"}
       open={open}

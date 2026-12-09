@@ -19,6 +19,7 @@ import type {
 } from "./types";
 import { answersSkipped, questionTitle } from "./question.ts";
 import { planCardFromTool } from "./plan.ts";
+import { jobToolStep, startTool } from "./turns.ts";
 
 type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
 
@@ -288,16 +289,37 @@ export function historyToEntries(payload: HistoryPayload): {
 
   for (const item of payload?.messages || []) {
     if (item.role === "job") {
-      entries.push({
-        kind: "job",
-        id: `history-job-${index++}`,
+      const step = jobToolStep({
         jobId: item.jobId,
-        jobKind: item.jobKind || "",
+        kind: item.jobKind || "",
         label: item.label || "",
         status: item.status || "",
-        output: item.output ?? undefined,
-        timestamp: item.timestamp,
+        output: item.output ?? null,
       });
+      const previous = entries[entries.length - 1];
+      if (previous && previous.kind === "assistant") {
+        entries[entries.length - 1] = startTool(previous, step);
+      } else {
+        // A job notice can open a transcript on its own (or follow the user
+        // row). Give it a process-only assistant row so the following run
+        // merges into the same turn.
+        const entryIndex = index++;
+        entries.push({
+          kind: "assistant",
+          id: `history-assistant-${entryIndex}`,
+          blocks: [
+            { kind: "process", id: `history-job-${entryIndex}`, steps: [step] },
+          ],
+          cards: [],
+          planCards: [],
+          questions: [],
+          live: false,
+          startedAt: item.timestamp,
+          durationMs: 0,
+          stopReason: "stop",
+          finalized: true,
+        });
+      }
       continue;
     }
 

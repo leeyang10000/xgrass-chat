@@ -536,9 +536,10 @@ test("a cancelled question still renders a skipped card", () => {
   assert.deepEqual(entry.questions[0]?.answers, []);
 });
 
-test("a stored job becomes a card without a user bubble", () => {
+test("a stored job becomes a bash tool step in the process", () => {
   const { entries } = historyToEntries({
     messages: [
+      assistant({ text: "跑测试", timestamp: 1 }),
       {
         role: "job",
         jobId: "bash-1",
@@ -554,14 +555,57 @@ test("a stored job becomes a card without a user bubble", () => {
 
   assert.deepEqual(
     entries.map((entry) => entry.kind),
-    ["job"],
+    ["assistant"],
   );
   const entry = entries[0];
-  if (entry.kind !== "job") return;
-  assert.equal(entry.jobId, "bash-1");
-  assert.equal(entry.jobKind, "bash");
-  assert.equal(entry.label, "npm test");
-  assert.equal(entry.status, "completed");
-  assert.equal(entry.output, "all green");
-  assert.equal(entry.timestamp, 42);
+  if (entry.kind !== "assistant") return;
+  const block = entry.blocks[entry.blocks.length - 1];
+  assert.equal(block.kind, "process");
+  if (block.kind !== "process") return;
+  const step = block.steps[0];
+  assert.equal(step.kind, "tool");
+  if (step.kind !== "tool") return;
+  assert.equal(step.name, "bash");
+  assert.equal(step.id, "bash-1");
+  assert.equal(step.title, "npm test");
+  assert.equal(step.content, "all green");
+  assert.equal(step.running, false);
+  assert.equal(step.isError, false);
+});
+
+test("a job without a stored assistant opens a process-only row", () => {
+  const { entries } = historyToEntries({
+    messages: [
+      {
+        role: "job",
+        jobId: "bash-1",
+        jobKind: "bash",
+        label: "npm test",
+        status: "failed",
+        output: "boom",
+        timestamp: 42,
+      },
+      assistant({ text: "任务失败", timestamp: 43 }),
+    ],
+    schedules: [],
+  });
+
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["assistant"],
+  );
+  const entry = entries[0];
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(
+    entry.blocks.map((block) => block.kind),
+    ["process", "text"],
+  );
+  const block = entry.blocks[0];
+  assert.equal(block.kind, "process");
+  if (block.kind !== "process") return;
+  const step = block.steps[0];
+  assert.equal(step.kind, "tool");
+  if (step.kind !== "tool") return;
+  assert.equal(step.isError, true);
+  assert.equal(step.content, "boom");
 });
