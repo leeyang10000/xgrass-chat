@@ -18,25 +18,55 @@ use xgrass_core::{
 struct AppState {
     service: Arc<ChatService>,
     data_dir: std::path::PathBuf,
+    /// Keep the Tauri tray handle for the whole process lifetime. Tauri's
+    /// resource table holds a clone too, but an explicit slot documents the
+    /// lifetime and survives manager bookkeeping mistakes.
+    tray: std::sync::Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
 /// Append one tray diagnostic line. The GUI subsystem swallows stderr, so a
-/// tray failure has to leave a file behind to be diagnosable.
-fn tray_log(app: &tauri::AppHandle, message: &str) {
+/// tray failure has to leave a file behind to be diagnosable. Logging must not
+/// depend on `AppState`: startup failures happen before it is managed, so also
+/// write next to the executable (`target/debug/tray.log` in a debug build).
+fn write_tray_log(extra_dir: Option<&std::path::Path>, message: &str) {
     use std::io::Write as _;
-    let Some(state) = app.try_state::<AppState>() else {
-        eprintln!("tray: {message}");
-        return;
-    };
-    let path = state.data_dir.join("tray.log");
-    let result = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut file| writeln!(file, "{message}"));
-    if let Err(error) = result {
-        eprintln!("tray: {message} (log {}: {error})", path.display());
+
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let line = format!("{stamp} {message}");
+
+    let mut paths = Vec::new();
+    if let Some(dir) = extra_dir {
+        paths.push(dir.join("tray.log"));
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let path = dir.join("tray.log");
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+
+    let mut wrote = false;
+    for path in &paths {
+        let result = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{line}"));
+        match result {
+            Ok(()) => wrote = true,
+            Err(error) => eprintln!("tray: {line} (log {}: {error})", path.display()),
+        }
+    }
+    if !wrote {
+        eprintln!("tray: {line}");
+    }
+}
+
+fn tray_log(app: &tauri::AppHandle, message: &str) {
+    let extra = app.try_state::<AppState>().map(|state| state.data_dir.clone());
+    write_tray_log(extra.as_deref(), message);
 }
 
 #[tauri::command]
@@ -511,7 +541,448 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+/// Windows fallback that registers a notification-area icon directly on the
+/// main window HWND. `tray-icon` (and therefore `TrayIconBuilder`) creates its
+/// own hidden window and can fail `Shell_NotifyIconW(NIM_ADD)` without
+/// surfacing an error, which left the app with no tray icon at all.
+#[cfg(windows)]
+mod windows_tray {
+    use std::sync::{Mutex, OnceLock};
+
+    use tauri::Manager;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        GetLastError, SetLastError, HWND, LPARAM, LRESULT, POINT, WIN32_ERROR, WPARAM,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON,
+        NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW,
+        NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, PostMessageW, RegisterClassExW,
+        SetForegroundWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, HICON, HWND_MESSAGE,
+        LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP, WS_EX_TOOLWINDOW,
+    };
+
+    const TRAY_ID: u32 = 0x5847;
+    const TRAY_MESSAGE: u32 = WM_APP + 0x5847;
+    const SUBCLASS_ID: usize = 0x5848;
+    const HOST_CLASS: &str = "XgrassTrayHost\0";
+
+    /// Handle values are stored as `usize` so the static state is `Send`; the
+    /// real handles are only touched on the main (UI) thread.
+    struct NativeTray {
+        hwnd: usize,
+        icon: usize,
+        id: u32,
+        host_owned: bool,
+        subclassed: bool,
+    }
+
+    static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+    static CURRENT: Mutex<Option<NativeTray>> = Mutex::new(None);
+
+    pub fn is_installed() -> bool {
+        CURRENT.lock().map(|state| state.is_some()).unwrap_or(false)
+    }
+
+    fn icon_from_resource(bytes: &[u8], width: i32, height: i32) -> Option<HICON> {
+        unsafe {
+            CreateIconFromResourceEx(bytes, true, 0x0003_0000, width, height, LR_DEFAULTCOLOR)
+        }
+        .ok()
+    }
+
+    /// Parse the embedded ICO container and turn its 32x32 PNG entry into an
+    /// `HICON`. Loading from a file would depend on a writable directory.
+    fn icon_from_ico(bytes: &[u8]) -> Option<HICON> {
+        if bytes.len() < 6
+            || u16::from_le_bytes([bytes[0], bytes[1]]) != 0
+            || u16::from_le_bytes([bytes[2], bytes[3]]) != 1
+        {
+            return None;
+        }
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        let mut best: Option<(i32, usize, usize)> = None;
+        for index in 0..count {
+            let entry = 6 + index * 16;
+            if entry + 16 > bytes.len() {
+                break;
+            }
+            let width = bytes[entry] as i32;
+            let height = bytes[entry + 1] as i32;
+            let size = u32::from_le_bytes([
+                bytes[entry + 8],
+                bytes[entry + 9],
+                bytes[entry + 10],
+                bytes[entry + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                bytes[entry + 12],
+                bytes[entry + 13],
+                bytes[entry + 14],
+                bytes[entry + 15],
+            ]) as usize;
+            if size == 0 || offset + size > bytes.len() {
+                continue;
+            }
+            let distance = (width - 32).abs() + (height - 32).abs();
+            if best
+                .map(|(current, _, _)| distance < current)
+                .unwrap_or(true)
+            {
+                best = Some((distance, offset, size));
+            }
+        }
+        let (_, offset, size) = best?;
+        icon_from_resource(&bytes[offset..offset + size], 32, 32)
+    }
+
+    fn load_icon() -> Result<HICON, String> {
+        icon_from_ico(include_bytes!("../icons/tray.ico"))
+            .or_else(|| icon_from_resource(include_bytes!("../icons/tray.png"), 32, 32))
+            .ok_or_else(|| "could not build an HICON from tray.ico / tray.png".to_string())
+    }
+
+    fn handle_tray_event(hwnd: HWND, event: u32) -> bool {
+        match event {
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => {
+                if let Some(app) = APP.get() {
+                    super::show_main_window(app);
+                }
+                true
+            }
+            WM_RBUTTONUP | WM_CONTEXTMENU => {
+                unsafe { open_menu(hwnd) };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    unsafe extern "system" fn tray_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _subclass_id: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        if message == TRAY_MESSAGE {
+            let event = (lparam.0 as u32) & 0xFFFF;
+            if handle_tray_event(hwnd, event) {
+                return LRESULT(0);
+            }
+        }
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn host_wnd_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == TRAY_MESSAGE {
+            let event = (lparam.0 as u32) & 0xFFFF;
+            if handle_tray_event(hwnd, event) {
+                return LRESULT(0);
+            }
+        }
+        if message == WM_DESTROY {
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    unsafe fn open_menu(hwnd: HWND) {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let show_label: Vec<u16> = "显示 Xgrass\0".encode_utf16().collect();
+        let quit_label: Vec<u16> = "退出\0".encode_utf16().collect();
+        let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(show_label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(quit_label.as_ptr()));
+
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+
+        match command.0 as u32 {
+            1 => {
+                if let Some(app) = APP.get() {
+                    super::show_main_window(app);
+                }
+            }
+            2 => {
+                if let Some(app) = APP.get() {
+                    app.exit(0);
+                }
+            }
+            _ => {}
+        }
+        // Required so a second click dismisses the popup menu cleanly.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+
+    fn create_host_window() -> Result<HWND, String> {
+        let class: Vec<u16> = HOST_CLASS.encode_utf16().collect();
+        let instance = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
+        let wnd = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(host_wnd_proc),
+            hInstance: instance.into(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        // Already-registered is fine on Ready retries.
+        let _ = unsafe { RegisterClassExW(&wnd) };
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(instance.into()),
+                None,
+            )
+        }
+        .map_err(|error| format!("CreateWindowExW(tray host): {error}"))
+    }
+
+    fn notify_add(hwnd: HWND, icon: HICON) -> Result<(), String> {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY_MESSAGE,
+            hIcon: icon,
+            ..Default::default()
+        };
+        for (slot, value) in data.szTip.iter_mut().zip("Xgrass Chat".encode_utf16()) {
+            *slot = value;
+        }
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                let code = GetLastError().0;
+                return Err(notify_error(code));
+            }
+            let version = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ID,
+                Anonymous: NOTIFYICONDATAW_0 {
+                    uVersion: NOTIFYICON_VERSION_4,
+                },
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &version);
+        }
+        Ok(())
+    }
+
+    fn notify_error(code: u32) -> String {
+        let hint = if code == 5 {
+            " (ERROR_ACCESS_DENIED: Explorer rejects Shell_NotifyIcon from a lower-integrity \
+             process. The workspace sandbox labels the project Low so sandboxed tools can \
+             write; the host exe under target/ must not inherit that label.)"
+        } else {
+            ""
+        };
+        format!("Shell_NotifyIconW(NIM_ADD) failed: Win32 {code}{hint}")
+    }
+
+    pub fn install(app: &tauri::AppHandle) -> Result<(), String> {
+        let _ = APP.set(app.clone());
+        if is_installed() {
+            return Ok(());
+        }
+
+        let icon = load_icon()?;
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| "main window is not available".to_string())?;
+        let main_hwnd = window.hwnd().map_err(|error| error.to_string())?;
+
+        let mut subclassed = false;
+        unsafe {
+            if SetWindowSubclass(main_hwnd, Some(tray_proc), SUBCLASS_ID, 0).as_bool() {
+                subclassed = true;
+            }
+        }
+
+        match notify_add(main_hwnd, icon) {
+            Ok(()) => {
+                if let Ok(mut current) = CURRENT.lock() {
+                    *current = Some(NativeTray {
+                        hwnd: main_hwnd.0 as usize,
+                        icon: icon.0 as usize,
+                        id: TRAY_ID,
+                        host_owned: false,
+                        subclassed,
+                    });
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                if subclassed {
+                    unsafe {
+                        let _ = RemoveWindowSubclass(main_hwnd, Some(tray_proc), SUBCLASS_ID);
+                    }
+                }
+                super::tray_log(
+                    app,
+                    &format!("native tray on main HWND failed ({error}); trying a host window"),
+                );
+            }
+        }
+
+        let host = match create_host_window() {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = notify_add(host, icon) {
+            unsafe {
+                let _ = DestroyWindow(host);
+                let _ = DestroyIcon(icon);
+            }
+            return Err(error);
+        }
+        if let Ok(mut current) = CURRENT.lock() {
+            *current = Some(NativeTray {
+                hwnd: host.0 as usize,
+                icon: icon.0 as usize,
+                id: TRAY_ID,
+                host_owned: true,
+                subclassed: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn remove() {
+        let state = CURRENT.lock().ok().and_then(|mut current| current.take());
+        let Some(state) = state else {
+            return;
+        };
+        unsafe {
+            let hwnd = HWND(state.hwnd as *mut core::ffi::c_void);
+            let data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: state.id,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let _ = DestroyIcon(HICON(state.icon as *mut core::ffi::c_void));
+            if state.subclassed {
+                let _ = RemoveWindowSubclass(hwnd, Some(tray_proc), SUBCLASS_ID);
+            }
+            if state.host_owned {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn process_integrity_name() -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = Default::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return "unknown (OpenProcessToken)".into();
+        }
+        let mut size = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut size);
+        if size == 0 {
+            let _ = CloseHandle(token);
+            return "unknown (size)".into();
+        }
+        let mut buffer = vec![0u8; size as usize];
+        if GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            size,
+            &mut size,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(token);
+            return "unknown (GetTokenInformation)".into();
+        }
+        let _ = CloseHandle(token);
+        let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            return "unknown (empty sid)".into();
+        }
+        let rid = *GetSidSubAuthority(sid, u32::from(count) - 1);
+        match rid {
+            0x1000 => "Low".into(),
+            0x2000 => "Medium".into(),
+            0x2100 => "Medium+".into(),
+            0x3000 => "High".into(),
+            0x4000 => "System".into(),
+            other => format!("0x{other:x}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn protect_host_integrity(app: &tauri::AppHandle) {
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".into());
+    tray_log(
+        app,
+        &format!(
+            "protect_host_integrity: process={} exe={}",
+            process_integrity_name(),
+            exe
+        ),
+    );
+}
+
+fn build_tauri_tray(app: &tauri::AppHandle) -> tauri::Result<tauri::tray::TrayIcon> {
     let show = MenuItem::with_id(app, "show", "显示 Xgrass", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
@@ -530,7 +1001,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     // Use a tray id distinct from the window label ("main"). Tauri indexes its
     // resource table by id, and a shared id lets the window evict the tray.
-    let tray = TrayIconBuilder::with_id("tray")
+    TrayIconBuilder::with_id("tray")
         .icon(icon)
         .tooltip("Xgrass Chat")
         .menu(&menu)
@@ -550,19 +1021,159 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         })
-        .build(app)?;
+        .build(app)
+}
+
+fn store_tray(app: &tauri::AppHandle, tray: tauri::tray::TrayIcon) {
+    if let Some(state) = app.try_state::<AppState>() {
+        match state.tray.lock() {
+            Ok(mut slot) => {
+                *slot = Some(tray);
+                tray_log(app, "tray handle stored in AppState");
+                return;
+            }
+            Err(error) => tray_log(app, &format!("tray mutex poisoned: {error}")),
+        }
+    }
+    // Dropping the handle is safe: Tauri's resource table still owns a clone.
+    tray_log(
+        app,
+        "AppState unavailable; Tauri resource table keeps the tray alive",
+    );
+}
+
+#[cfg(windows)]
+fn use_native_fallback(
+    app: &tauri::AppHandle,
+    original: Option<tauri::Error>,
+) -> Result<(), String> {
+    match windows_tray::install(app) {
+        Ok(()) => {
+            tray_log(
+                app,
+                "native fallback tray registered with Shell_NotifyIconW",
+            );
+            Ok(())
+        }
+        Err(error) => {
+            tray_log(app, &format!("native fallback tray failed: {error}"));
+            match original {
+                Some(original) => Err(format!("{original}; native fallback: {error}")),
+                None => Err(error),
+            }
+        }
+    }
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    tray_log(
+        app,
+        &format!("setup_tray: start integrity={}", process_integrity_name()),
+    );
+    #[cfg(not(windows))]
+    tray_log(app, "setup_tray: start");
+
+    // The native fallback is idempotent and must win over creating a second
+    // Tauri tray on the next `Ready` pass.
+    #[cfg(windows)]
+    if windows_tray::is_installed() {
+        tray_log(app, "setup_tray: native fallback already active");
+        return Ok(());
+    }
+
+    if let Some(existing) = app.tray_by_id("tray") {
+        tray_log(app, "setup_tray: Tauri tray already exists");
+        if let Err(error) = existing.set_visible(true) {
+            tray_log(
+                app,
+                &format!("existing tray set_visible(true) failed: {error}"),
+            );
+        }
+        #[cfg(windows)]
+        log_tray_rect(app, "existing Tauri tray", existing.rect());
+        store_tray(app, existing);
+        return Ok(());
+    }
+
+    let tray = match build_tauri_tray(app) {
+        Ok(tray) => tray,
+        Err(error) => {
+            tray_log(app, &format!("Tauri tray build failed: {error}"));
+            #[cfg(windows)]
+            return use_native_fallback(app, Some(error));
+            #[cfg(not(windows))]
+            return Err(error.to_string());
+        }
+    };
+    tray_log(app, "Tauri tray built");
+
     // Explicit visibility: some notification-area states start hidden. A
     // failure here must not throw away the tray that was just created.
     if let Err(error) = tray.set_visible(true) {
         tray_log(app, &format!("tray set_visible(true) failed: {error}"));
     }
 
-    // Keep the tray icon alive for the whole application lifetime. Tauri also
-    // registers it in the resource table, but keeping the handle makes that
-    // contract explicit.
-    app.manage(tray);
-    tray_log(app, "tray created");
-    Ok(())
+    #[cfg(windows)]
+    {
+        let registered = log_tray_rect(app, "Tauri tray", tray.rect());
+        if !registered {
+            // `rect()` is None both when Explorer has not laid the icon out
+            // yet and when NIM_ADD silently failed. Try the native path
+            // without dropping the Tauri handle first; only remove it if the
+            // native ADD actually succeeds (otherwise we would have no icon).
+            match windows_tray::install(app) {
+                Ok(()) => {
+                    tray_log(
+                        app,
+                        "native fallback tray registered with Shell_NotifyIconW",
+                    );
+                    drop(tray);
+                    let _ = app.remove_tray_by_id("tray");
+                    return Ok(());
+                }
+                Err(error) => {
+                    tray_log(
+                        app,
+                        &format!("native fallback tray failed: {error}; keeping Tauri tray"),
+                    );
+                }
+            }
+        }
+        store_tray(app, tray);
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
+        store_tray(app, tray);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn log_tray_rect(
+    app: &tauri::AppHandle,
+    label: &str,
+    rect: tauri::Result<Option<tauri::Rect>>,
+) -> bool {
+    match rect {
+        Ok(Some(rect)) => {
+            tray_log(app, &format!("{label} registered at {:?}", rect.position));
+            true
+        }
+        Ok(None) => {
+            tray_log(
+                app,
+                &format!("{label} has no notification-area rect yet"),
+            );
+            false
+        }
+        Err(error) => {
+            tray_log(app, &format!("{label} rect probe failed: {error}"));
+            false
+        }
+    }
 }
 
 fn main() {
@@ -619,9 +1230,20 @@ fn main() {
             app.manage(AppState {
                 service: Arc::new(service),
                 data_dir,
+                tray: std::sync::Mutex::new(None),
             });
+            #[cfg(windows)]
+            protect_host_integrity(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 style_window(&window);
+            }
+            // Try during setup, when the main HWND already exists, so a tray is
+            // present even if the later `Ready` pass cannot create one.
+            if let Err(error) = setup_tray(app.handle()) {
+                tray_log(
+                    app.handle(),
+                    &format!("setup_tray during setup failed: {error}"),
+                );
             }
             Ok(())
         })
@@ -678,14 +1300,20 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xgrass Chat")
-        .run(|app, event| {
+        .run(|app, event| match event {
             // The notification area is only reliable once Tauri reports Ready;
             // during `setup` the message-loop owner or window handle may not
-            // exist yet, which made the tray silently fail on Windows.
-            if let tauri::RunEvent::Ready = event {
+            // exist yet, which made the tray silently fail on Windows. Calling
+            // the same idempotent function in both places covers either order.
+            tauri::RunEvent::Ready => {
                 if let Err(error) = setup_tray(app) {
                     tray_log(app, &format!("failed to create tray icon: {error}"));
                 }
             }
+            tauri::RunEvent::Exit => {
+                #[cfg(windows)]
+                windows_tray::remove();
+            }
+            _ => {}
         });
 }

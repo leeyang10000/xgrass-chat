@@ -61,6 +61,10 @@ const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
 const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
 const SE_GROUP_INTEGRITY: u32 = 0x20;
 const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 1;
+/// Keep cargo's output tree at Medium so the host exe is not inherited down to
+/// Low when `grant_write` stamps a Low label on the workspace. A Low host
+/// cannot register a notification-area icon (UIPI blocks Explorer).
+const PROTECTED_SACL_SECURITY_INFORMATION: u32 = 0x4000_0000;
 const FILE_DELETE_CHILD: u32 = 0x40;
 const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 const STANDARD_RIGHTS_WRITE: u32 = 0x0002_0000;
@@ -233,6 +237,14 @@ impl WindowsSandbox {
         if mode == SandboxMode::WorkspaceWrite {
             let sid = Sid::from_string(&workspace_write_sid(workspace))?;
             grant_write(workspace, &sid, &low, &world)?;
+            // `grant_write` propagates an inheritable Low label. Cargo writes
+            // the host exe under `workspace/target`; block that inheritance so
+            // the host keeps the user's integrity (Explorer rejects tray icons
+            // from a lower IL — Medium cannot notify a High explorer).
+            let cargo_target = workspace.join("target");
+            if cargo_target.exists() {
+                let _ = protect_from_inherited_low(&cargo_target);
+            }
             workspace_sid = Some(sid);
 
             if let Some(temp) = temp {
@@ -1066,7 +1078,11 @@ fn revoke_write(path: &Path, sid: &Sid) -> Result<(), String> {
 }
 
 fn build_low_label_acl(low: &Sid) -> Result<*mut ACL, String> {
-    let sid_length = unsafe { GetLengthSid(low.raw()) };
+    build_mandatory_label_acl(low)
+}
+
+fn build_mandatory_label_acl(sid: &Sid) -> Result<*mut ACL, String> {
+    let sid_length = unsafe { GetLengthSid(sid.raw()) };
     if sid_length == 0 {
         return Err(win_fail("GetLengthSid"));
     }
@@ -1085,7 +1101,7 @@ fn build_low_label_acl(low: &Sid) -> Result<*mut ACL, String> {
             ACL_REVISION,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
-            low.raw(),
+            sid.raw(),
         )
     } == 0
     {
@@ -1095,6 +1111,44 @@ fn build_low_label_acl(low: &Sid) -> Result<*mut ACL, String> {
         return Err(win_fail("AddMandatoryAce"));
     }
     Ok(acl)
+}
+
+fn empty_acl() -> Result<*mut ACL, String> {
+    let acl_length = 64usize;
+    let ptr = local_alloc(acl_length)?;
+    if unsafe { InitializeAcl(ptr as *mut ACL, acl_length as u32, ACL_REVISION) } == 0 {
+        unsafe {
+            LocalFree(ptr as HLOCAL);
+        }
+        return Err(win_fail("InitializeAcl"));
+    }
+    Ok(ptr as *mut ACL)
+}
+
+fn protect_from_inherited_low(path: &Path) -> Result<(), String> {
+    // Empty protected SACL: do not inherit the workspace Low label, and do
+    // not stamp Medium either. The host must match Explorer's IL (High on an
+    // elevated desktop, Medium under UAC).
+    let label_acl = Acl(empty_acl()?);
+    let wide = wide_os(path.as_os_str());
+    let applied = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            label_acl.0,
+        )
+    };
+    if applied != 0 {
+        return Err(format!(
+            "windows-acl: protect from inherited low {}: {applied}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn explicit_access(

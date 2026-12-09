@@ -1,0 +1,5 @@
+# Path is relative to the workspace root. Explorer refuses tray icons from a
+# lower integrity level; the runner lifts the host exe so `cargo run` /
+# `tauri dev` match an elevated desktop.
+[target.x86_64-pc-windows-msvc]
+runner = "src-tauri/windows/run-host.cmd"
