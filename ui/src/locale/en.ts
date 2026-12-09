@@ -284,6 +284,8 @@ export const en: Record<LocaleKey, string> = {
   "plan.open": "Open",
   "plan.viewFull": "View full plan",
   "plan.copyPath": "Copy path",
+  "plan.review": "Plan review",
+  "plan.reviewClose": "Close plan review",
   "plan.revise": "Request changes",
   "plan.approve": "Approve & execute",
   "plan.exit": "Exit Plan mode",

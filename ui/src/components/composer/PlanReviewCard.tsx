@@ -18,13 +18,12 @@ export function PlanReviewCard({
   const { t } = useLocale();
   return (
     <div className="plan-review-card" role="dialog" aria-label={ask.title}>
-      <div className="plan-review-head">
-        <span className="plan-review-eyebrow">Plan</span>
-        <span className="plan-review-title">{ask.title}</span>
+      <div className="plan-review-strip">
+        <span className="approval-badge">{t("plan.review")}</span>
         <button
           type="button"
-          className="question-close"
-          aria-label="Close plan review"
+          className="question-close plan-review-close"
+          aria-label={t("plan.reviewClose")}
           onClick={() => onAnswer(false)}
         >
           <X size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -35,10 +34,10 @@ export function PlanReviewCard({
         actionLabel={t("plan.viewFull")}
       />
       <div className="plan-review-actions">
-        <button type="button" className="plan-review-revise" onClick={() => onAnswer(false, "")}>
+        <button type="button" className="approval-deny" onClick={() => onAnswer(false, "")}>
           {t("plan.revise")}
         </button>
-        <button type="button" className="plan-review-approve" onClick={() => onAnswer(true)}>
+        <button type="button" className="approval-allow" onClick={() => onAnswer(true)}>
           {t("plan.approve")}
         </button>
       </div>

@@ -285,6 +285,8 @@ export const zh = {
   "plan.open": "打开",
   "plan.viewFull": "查看全文",
   "plan.copyPath": "复制路径",
+  "plan.review": "计划",
+  "plan.reviewClose": "关闭计划审核",
   "plan.revise": "要求修改",
   "plan.approve": "同意执行",
   "plan.exit": "退出计划模式",

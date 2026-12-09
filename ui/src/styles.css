@@ -3371,6 +3371,40 @@ button {
   box-shadow: var(--focus-ring);
 }
 
+/* Composer plan review: replaces the input row while `exit_plan_mode` waits.
+   Shares the approval card's theme tokens so it fits every palette; the title
+   lives on the file card below, the strip stays a single badge. */
+.plan-review-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 2px 2px 4px;
+  outline: none;
+}
+
+.plan-review-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.plan-review-close {
+  margin-left: auto;
+}
+
+.plan-review-card .plan-file-card {
+  margin-top: 0;
+  background: var(--bg-soft);
+}
+
+.plan-review-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* Composer question card: replaces the input row while `ask_user_question`
    waits. One numbered question at a time; the model gets the answers back as
    the blocked tool's result. */
@@ -6197,18 +6231,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   font-size: 11px;
   white-space: nowrap;
 }
-
-.plan-review-card { border: 1px solid var(--border, #333); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; background: var(--panel, #1c1c1c); }
-.plan-review-card .plan-file-card { margin-top: 0; background: var(--bg-soft); }
-.plan-review-head { display: flex; align-items: center; gap: 8px; }
-.plan-review-eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: #e6a23c; }
-.plan-review-title { font-weight: 600; flex: 1; }
-.plan-review-body { max-height: 320px; overflow: auto; }
-.plan-review-feedback { width: 100%; resize: vertical; }
-.plan-review-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.plan-review-approve { background: #e6a23c; color: #111; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
-.plan-review-revise { background: transparent; border: 1px solid var(--border, #333); color: inherit; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
-
 
 /* ------------------------------------------------------- user terminals */
 
