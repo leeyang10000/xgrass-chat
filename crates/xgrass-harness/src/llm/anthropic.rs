@@ -37,10 +37,7 @@ impl LlmAdapter for AnthropicMessagesAdapter {
         let mut headers = vec![
             ("content-type".to_string(), "application/json".to_string()),
             ("accept".to_string(), "text/event-stream".to_string()),
-            (
-                "anthropic-version".to_string(),
-                "2023-06-01".to_string(),
-            ),
+            ("anthropic-version".to_string(), "2023-06-01".to_string()),
         ];
         if !route.api_key.is_empty() {
             headers.push((
@@ -83,7 +80,11 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> Value {
                 push_message(&mut messages, "user", project_user_content(content));
             }
             Message::Assistant { content, .. } => {
-                push_message(&mut messages, "assistant", project_assistant_content(content));
+                push_message(
+                    &mut messages,
+                    "assistant",
+                    project_assistant_content(content),
+                );
             }
             Message::Tool {
                 content,
@@ -346,7 +347,10 @@ impl SseParser for AnthropicParser {
                 let delta = value.get("delta").cloned().unwrap_or(Value::Null);
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
-                        let text = delta.get("text").and_then(Value::as_str).unwrap_or_default();
+                        let text = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         if let Some(Block::Text(current)) = self.blocks.get_mut(&index) {
                             current.push_str(text);
                         }
@@ -373,7 +377,8 @@ impl SseParser for AnthropicParser {
                             .get("partial_json")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        if let Some(Block::Tool { id, arguments, .. }) = self.blocks.get_mut(&index) {
+                        if let Some(Block::Tool { id, arguments, .. }) = self.blocks.get_mut(&index)
+                        {
                             arguments.push_str(partial);
                             out.push(StreamChunk::ToolCallDelta {
                                 index,
@@ -455,9 +460,7 @@ impl SseParser for AnthropicParser {
             });
         }
         out.push(StreamChunk::Finish {
-            reason: forced.unwrap_or_else(|| {
-                stop_reason(self.finish_reason.as_deref(), false)
-            }),
+            reason: forced.unwrap_or_else(|| stop_reason(self.finish_reason.as_deref(), false)),
             replay_state: None,
         });
     }
@@ -475,10 +478,7 @@ impl AnthropicParser {
         if let Some(output) = usage.get("output_tokens").and_then(Value::as_u64) {
             self.usage.output_tokens = output;
         }
-        if let Some(cache_read) = usage
-            .get("cache_read_input_tokens")
-            .and_then(Value::as_u64)
-        {
+        if let Some(cache_read) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
             self.usage.cache_read_tokens = (cache_read != 0).then_some(cache_read);
         }
         if let Some(cache_write) = usage

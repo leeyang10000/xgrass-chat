@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { FileCode2, FileImage, FileText, Music, Video, X } from "lucide-react";
+import { Check, Copy, FileCode2, FileImage, FileText, Music, Video, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
+import { useClipboardCopy } from "../lib/useClipboardCopy";
 import {
   grammarLoadCount,
   highlightToHtml,
   subscribeGrammarLoaded,
 } from "../markdown/highlight";
 import { transport } from "../transport";
+import { Markdown } from "./Markdown";
 import { DocxPreview } from "./preview/DocxPreview";
 import { PdfPreview } from "./preview/PdfPreview";
 import { SlidesPreview } from "./preview/SlidesPreview";
@@ -134,23 +136,40 @@ function SourceGlyph({ kind }: { kind: PreviewKind }) {
   return <FileText size={34} strokeWidth={1.6} aria-hidden="true" />;
 }
 
-function TextPreview({ name, bytes }: { name: string; bytes: ArrayBuffer }) {
+function TextPreview({
+  name,
+  bytes,
+  text: provided,
+}: {
+  name: string;
+  bytes?: ArrayBuffer;
+  text?: string;
+}) {
   const { t } = useLocale();
   const loaded = useSyncExternalStore(subscribeGrammarLoaded, grammarLoadCount, grammarLoadCount);
   const text = useMemo(() => {
-    const decoded = new TextDecoder("utf-8").decode(bytes);
+    const decoded = provided ?? new TextDecoder("utf-8").decode(bytes);
     return decoded.length > TEXT_MAX_CHARS
       ? `${decoded.slice(0, TEXT_MAX_CHARS)}\n\n…`
       : decoded;
-  }, [bytes]);
+  }, [bytes, provided]);
+  const extension = extensionOf(name);
+  const markdown = extension === "md" || extension === "markdown";
   const html = useMemo(
-    () => highlightToHtml(text, extensionOf(name)),
+    () => (markdown ? undefined : highlightToHtml(text, extension)),
     // `loaded` re-runs this once a lazy grammar registers.
-    [text, name, loaded],
+    [text, extension, markdown, loaded],
   );
 
   if (text.length === 0) {
     return <div className="attachment-preview-note">{t("attachment.empty")}</div>;
+  }
+  if (markdown) {
+    return (
+      <div className="attachment-preview-markdown">
+        <Markdown text={stripFrontmatter(text)} />
+      </div>
+    );
   }
   if (html !== undefined) {
     return (
@@ -162,6 +181,13 @@ function TextPreview({ name, bytes }: { name: string; bytes: ArrayBuffer }) {
     );
   }
   return <pre className="attachment-preview-text">{text}</pre>;
+}
+
+/** Hide a leading YAML block; plan files store `name` / `overview` there. */
+function stripFrontmatter(text: string): string {
+  if (!text.startsWith("---")) return text;
+  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(text);
+  return match ? text.slice(match[0].length) : text;
 }
 
 /**
@@ -176,6 +202,7 @@ export function FilePreview({
   file,
   path,
   mime,
+  content,
   onClose,
 }: {
   name: string;
@@ -184,9 +211,12 @@ export function FilePreview({
   file?: File;
   path?: string;
   mime?: string;
+  /** Embedded text for a card whose file is no longer on disk. */
+  content?: string;
   onClose: () => void;
 }) {
   const { t } = useLocale();
+  const { copied, onCopy } = useClipboardCopy(path ?? "");
   const kind = previewKind(name, mime ?? file?.type ?? "");
   const [mediaUrl, setMediaUrl] = useState("");
   const [bytes, setBytes] = useState<ArrayBuffer | null>(null);
@@ -195,6 +225,7 @@ export function FilePreview({
   const restoreRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const embedded = kind === "text" && content !== undefined && !path && !file && !src;
 
   useEffect(() => {
     restoreRef.current =
@@ -241,6 +272,7 @@ export function FilePreview({
     let cancelled = false;
     setBytes(null);
     setError("");
+    if (embedded) return;
     if (size !== undefined && size > PREVIEW_MAX_BYTES) {
       setError(t("attachment.tooLarge", { size: formatBytes(PREVIEW_MAX_BYTES) }));
       return;
@@ -258,11 +290,21 @@ export function FilePreview({
     return () => {
       cancelled = true;
     };
-  }, [kind, file, path, src, size, t]);
+  }, [kind, file, path, src, size, t, embedded]);
 
   const body = (() => {
     if (needsBytes(kind)) {
-      if (error) return <div className="attachment-preview-note">{error}</div>;
+      if (kind === "text" && embedded) {
+        return <TextPreview name={name} text={content} />;
+      }
+      if (error) {
+        // A plan's file may have been removed after the session was recorded;
+        // the embedded markdown still opens instead of showing a dead card.
+        if (kind === "text" && content !== undefined) {
+          return <TextPreview name={name} text={content} />;
+        }
+        return <div className="attachment-preview-note">{error}</div>;
+      }
       if (!bytes) return <div className="attachment-preview-note">{t("attachment.loading")}</div>;
       if (kind === "pdf") return <PdfPreview bytes={bytes} />;
       if (kind === "docx") return <DocxPreview bytes={bytes} />;
@@ -318,6 +360,22 @@ export function FilePreview({
             {name}
           </span>
           {size ? <span className="attachment-preview-size">{formatBytes(size)}</span> : null}
+          {path ? (
+            <button
+              type="button"
+              className="attachment-preview-copy"
+              aria-label={copied ? t("common.copied") : t("plan.copyPath")}
+              title={copied ? t("common.copied") : t("plan.copyPath")}
+              onClick={onCopy}
+            >
+              {copied ? (
+                <Check size={14} strokeWidth={1.9} aria-hidden="true" />
+              ) : (
+                <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
+              )}
+              <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
+            </button>
+          ) : null}
           <button
             ref={closeRef}
             type="button"

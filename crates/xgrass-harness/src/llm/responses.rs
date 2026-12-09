@@ -70,7 +70,10 @@ impl LlmAdapter for ResponsesAdapter {
             ));
         }
         if self.kind == ResponsesKind::Codex {
-            headers.push(("OpenAI-Beta".to_string(), "responses=experimental".to_string()));
+            headers.push((
+                "OpenAI-Beta".to_string(),
+                "responses=experimental".to_string(),
+            ));
         }
         for (name, value) in &route.headers {
             headers.push((name.clone(), value.clone()));
@@ -100,13 +103,11 @@ fn resolve_url(kind: &ResponsesKind, base_url: &str) -> String {
             let base = if base.contains("/openai/v1") {
                 base.to_string()
             } else if let Ok(mut url) = reqwest::Url::parse(base) {
-                let azure_host = url
-                    .host_str()
-                    .is_some_and(|host| {
-                        host.ends_with(".openai.azure.com")
-                            || host.ends_with(".cognitiveservices.azure.com")
-                            || host.ends_with(".ai.azure.com")
-                    });
+                let azure_host = url.host_str().is_some_and(|host| {
+                    host.ends_with(".openai.azure.com")
+                        || host.ends_with(".cognitiveservices.azure.com")
+                        || host.ends_with(".ai.azure.com")
+                });
                 if azure_host {
                     url.set_path("/openai/v1");
                 }
@@ -317,7 +318,12 @@ impl SseParser for ResponsesParser {
                 let message = value
                     .get("error")
                     .and_then(|error| error.get("message"))
-                    .or_else(|| value.get("response").and_then(|r| r.get("error")).and_then(|e| e.get("message")))
+                    .or_else(|| {
+                        value
+                            .get("response")
+                            .and_then(|r| r.get("error"))
+                            .and_then(|e| e.get("message"))
+                    })
                     .and_then(Value::as_str)
                     .unwrap_or("Responses stream error");
                 self.finish_reason = Some(FinishReason::Error {
@@ -416,10 +422,7 @@ impl SseParser for ResponsesParser {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if let Some(Block::Tool {
-                    id, arguments, ..
-                }) = self.blocks.get_mut(&index)
-                {
+                if let Some(Block::Tool { id, arguments, .. }) = self.blocks.get_mut(&index) {
                     arguments.push_str(delta);
                     out.push(StreamChunk::ToolCallDelta {
                         index,
@@ -495,9 +498,7 @@ impl SseParser for ResponsesParser {
             } else if self.incomplete_reason.as_deref() == Some("max_output_tokens") {
                 FinishReason::MaxTokens
             } else {
-                self.finish_reason
-                    .clone()
-                    .unwrap_or(FinishReason::Stop)
+                self.finish_reason.clone().unwrap_or(FinishReason::Stop)
             }
         });
         out.push(StreamChunk::Finish {

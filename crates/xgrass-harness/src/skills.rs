@@ -143,7 +143,11 @@ fn collect_skill_files(dir: &Path, files: &mut Vec<PathBuf>) {
         if !file_type.is_file() {
             continue;
         }
-        if entry.file_name().to_string_lossy().eq_ignore_ascii_case("SKILL.md") {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("SKILL.md")
+        {
             files.push(entry.path().to_path_buf());
         }
     }
@@ -214,8 +218,8 @@ pub fn parse_skill_source(path: &Path, raw: &str) -> Result<Skill, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    let disable_model_invocation = parse_optional_bool(object, "disable-model-invocation")?
-        .unwrap_or(false);
+    let disable_model_invocation =
+        parse_optional_bool(object, "disable-model-invocation")?.unwrap_or(false);
     let user_invocable = parse_optional_bool(object, "user-invocable")?.unwrap_or(true);
     let metadata = match object.get("metadata") {
         None | Some(Value::Null) => BTreeMap::new(),

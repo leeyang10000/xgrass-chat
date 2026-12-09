@@ -126,7 +126,11 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
             if self.done {
                 return Poll::Ready(None);
             }
-            if self.cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
                 self.abort();
                 continue;
             }
@@ -399,7 +403,10 @@ mod tests {
 
     #[test]
     fn always_retries_non_auth_4xx() {
-        assert!(is_retryable_status(StatusCode::NOT_FOUND, RetryMode::Always));
+        assert!(is_retryable_status(
+            StatusCode::NOT_FOUND,
+            RetryMode::Always
+        ));
         assert!(is_retryable_status(
             StatusCode::UNPROCESSABLE_ENTITY,
             RetryMode::Always

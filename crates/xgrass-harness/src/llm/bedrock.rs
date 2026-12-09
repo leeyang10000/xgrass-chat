@@ -193,11 +193,12 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> Value {
 /// they send nothing rather than a guess.
 fn reasoning_fields(model_id: &str, effort: &str) -> Option<Value> {
     let id = model_id.to_ascii_lowercase();
-    let candidates = [
-        id.clone(),
-        id.replace(&[' ', '_', '.', ':'][..], "-"),
-    ];
-    let has = |needle: &str| candidates.iter().any(|candidate| candidate.contains(needle));
+    let candidates = [id.clone(), id.replace(&[' ', '_', '.', ':'][..], "-")];
+    let has = |needle: &str| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.contains(needle))
+    };
     if has("gpt-oss") {
         return Some(json!({ "reasoning_effort": gpt_oss_effort(effort) }));
     }
@@ -400,7 +401,11 @@ impl BedrockParser {
                         index,
                         text: text.to_string(),
                     });
-                } else if let Some(text) = delta.get("reasoningContent").and_then(|value| value.get("text")).and_then(Value::as_str) {
+                } else if let Some(text) = delta
+                    .get("reasoningContent")
+                    .and_then(|value| value.get("text"))
+                    .and_then(Value::as_str)
+                {
                     if !self.blocks.contains_key(&index) {
                         self.add_block(index, Block::Reasoning(String::new()), out);
                     }
@@ -413,7 +418,8 @@ impl BedrockParser {
                     });
                 } else if let Some(tool_use) = delta.get("toolUse") {
                     if let Some(input) = tool_use.get("input").and_then(Value::as_str) {
-                        if let Some(Block::Tool { id, arguments, .. }) = self.blocks.get_mut(&index) {
+                        if let Some(Block::Tool { id, arguments, .. }) = self.blocks.get_mut(&index)
+                        {
                             arguments.push_str(input);
                             out.push(StreamChunk::ToolCallDelta {
                                 index,
@@ -464,9 +470,7 @@ impl BedrockParser {
                     self.usage = TokenUsage {
                         input_tokens: input,
                         output_tokens: output,
-                        total_tokens: usage
-                            .get("totalTokens")
-                            .and_then(Value::as_u64),
+                        total_tokens: usage.get("totalTokens").and_then(Value::as_u64),
                         cache_read_tokens: (cache_read != 0).then_some(cache_read),
                         cache_write_tokens: (cache_write != 0).then_some(cache_write),
                         reasoning_tokens: None,
@@ -474,7 +478,9 @@ impl BedrockParser {
                     self.has_usage = true;
                 }
             }
-            "internalServerException" | "validationException" | "throttlingException"
+            "internalServerException"
+            | "validationException"
+            | "throttlingException"
             | "modelStreamErrorException" => {
                 let message = payload
                     .get("message")
@@ -581,8 +587,7 @@ impl BedrockStream {
                 break;
             }
             let frame = self.buffer.drain(0..total).collect::<Vec<u8>>();
-            let headers_len =
-                u32::from_be_bytes(frame[4..8].try_into().unwrap()) as usize;
+            let headers_len = u32::from_be_bytes(frame[4..8].try_into().unwrap()) as usize;
             let headers_end = 12 + headers_len;
             if headers_end + 4 > frame.len() {
                 return Err(LlmError::code(
@@ -631,8 +636,7 @@ fn parse_event_type(headers: &[u8]) -> Option<String> {
         if offset + 2 > headers.len() {
             return None;
         }
-        let value_len =
-            u16::from_be_bytes([headers[offset], headers[offset + 1]]) as usize;
+        let value_len = u16::from_be_bytes([headers[offset], headers[offset + 1]]) as usize;
         offset += 2;
         if offset + value_len > headers.len() {
             return None;
@@ -658,7 +662,11 @@ impl Stream for BedrockStream {
             if self.done {
                 return Poll::Ready(None);
             }
-            if self.cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
                 let mut out = Vec::new();
                 self.parser.finish(
                     &mut out,

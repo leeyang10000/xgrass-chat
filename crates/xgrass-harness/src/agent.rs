@@ -31,15 +31,11 @@ pub enum TurnEndReason {
     /// The turn completed normally.
     Completed,
     /// A cancellation interrupted the turn.
-    Aborted {
-        reason: CancelCause,
-    },
+    Aborted { reason: CancelCause },
     /// Pre-step rejected the turn.
     Blocked,
     /// The turn failed.
-    Error {
-        error: LlmFailure,
-    },
+    Error { error: LlmFailure },
     /// At least one step reached its output ceiling.
     MaxTokens,
     /// A crash/orphan closer.
@@ -254,18 +250,11 @@ impl AgentLoop {
         self.send(message, mode);
     }
 
-    /// Attach the Plan-mode state machine. The last logged `plan/mode` is the
-    /// baseline for this run, so an idle switch made between runs still writes
-    /// the mode and its narration at the next step boundary.
+    /// Attach the Plan-mode state machine. The runtime's in-memory mode is the
+    /// baseline, so a fresh startup (Agent) ignores stale `plan/mode` entries in
+    /// the session log.
     pub fn set_plan_mode(&mut self, plan: Arc<crate::plan_todo::PlanMode>) {
-        self.last_plan_active = self
-            .session
-            .events()
-            .iter()
-            .rev()
-            .find(|event| event.kind == "plan/mode")
-            .and_then(|event| event.data.get("active").and_then(|value| value.as_bool()))
-            .unwrap_or(false);
+        self.last_plan_active = plan.active();
         self.plan = Some(plan);
     }
 
@@ -379,7 +368,8 @@ impl AgentLoop {
             self.append("turn/start", json!({ "turn": turn }), false)?;
             self.emit(AgentEvent::TurnStart { turn });
             let reason = self.run_turn(turn).await;
-            let reason_value = serde_json::to_value(&reason).unwrap_or_else(|_| json!({ "kind": "error" }));
+            let reason_value =
+                serde_json::to_value(&reason).unwrap_or_else(|_| json!({ "kind": "error" }));
             self.append(
                 "turn/end",
                 json!({ "turn": turn, "reason": reason_value }),
@@ -409,7 +399,8 @@ impl AgentLoop {
         loop {
             step += 1;
             self.step = step;
-            self.append("step/start", json!({ "turn": turn, "step": step }), false).ok();
+            self.append("step/start", json!({ "turn": turn, "step": step }), false)
+                .ok();
             self.emit(AgentEvent::StepStart { turn, step });
             if step == 1 {
                 self.admit_user_messages(turn, step, &first);
@@ -418,7 +409,8 @@ impl AgentLoop {
                 pending.clear();
             }
             let result = self.step(turn, step).await;
-            self.append("step/end", json!({ "turn": turn, "step": step }), false).ok();
+            self.append("step/end", json!({ "turn": turn, "step": step }), false)
+                .ok();
             self.emit(AgentEvent::StepEnd { turn, step });
             match result {
                 Ok(StepResult::MaxTokens) => {
@@ -476,7 +468,9 @@ impl AgentLoop {
         for message in messages {
             let _ = (turn, step);
             if let Ok(value) = serde_json::to_value(message) {
-                let _ = self.session.append_surface("user/message", value, SurfaceOp::Append);
+                let _ = self
+                    .session
+                    .append_surface("user/message", value, SurfaceOp::Append);
             }
         }
     }
@@ -681,11 +675,8 @@ impl AgentLoop {
         match &reason {
             FinishReason::Error { failure } | FinishReason::Aborted { failure } => {
                 if interrupted && !content.is_empty() {
-                    let message = Message::assistant(
-                        content,
-                        self.route.id.clone(),
-                        self.profile.id.clone(),
-                    );
+                    let message =
+                        Message::assistant(content, self.route.id.clone(), self.profile.id.clone());
                     let mut data = json!({
                         "turn": turn,
                         "step": step,
@@ -704,13 +695,7 @@ impl AgentLoop {
                         true,
                     )?;
                 }
-                self.append_timing(
-                    turn,
-                    step,
-                    first_token_ms,
-                    decode_ms,
-                    duration_ms,
-                )?;
+                self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
                 return Err(LlmError::new(failure.clone()));
             }
             _ => {}
@@ -899,13 +884,9 @@ impl AgentLoop {
     }
 
     fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
-        let prompt = if self
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.active())
-        {
+        let prompt = if self.plan.as_ref().is_some_and(|plan| plan.active()) {
             format!(
-                "{}\n\n{}\n\nPlan mode is active. Follow the plan-mode instructions.",
+                "{}\n\n{}",
                 self.system_prompt,
                 crate::plan_todo::plan_policy_section()
             )
@@ -1016,12 +997,7 @@ impl AgentLoop {
             .map_err(session_error)
     }
 
-    fn append_surface(
-        &mut self,
-        kind: &str,
-        data: Value,
-        op: SurfaceOp,
-    ) -> Result<u64, LlmError> {
+    fn append_surface(&mut self, kind: &str, data: Value, op: SurfaceOp) -> Result<u64, LlmError> {
         self.session
             .append_surface(kind, data, op)
             .map_err(session_error)
@@ -1045,10 +1021,7 @@ struct BlockAccum {
     block: Option<ContentBlock>,
 }
 
-fn assemble_blocks(
-    blocks: &mut BTreeMap<u32, BlockAccum>,
-    order: &[u32],
-) -> Vec<ContentBlock> {
+fn assemble_blocks(blocks: &mut BTreeMap<u32, BlockAccum>, order: &[u32]) -> Vec<ContentBlock> {
     let mut content = Vec::new();
     for index in order {
         let Some(accum) = blocks.remove(index) else {
@@ -1378,8 +1351,7 @@ mod tests {
         }
 
         async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
-            self.active
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.active.store(true, std::sync::atomic::Ordering::SeqCst);
             ToolOutcome::success("flipped")
         }
     }
@@ -1476,10 +1448,7 @@ mod tests {
                     && event.data["message"]["content"][0]["type"] == "tool-addition"
             })
             .expect("tool-addition developer message");
-        assert_eq!(
-            addition.data["message"]["content"][0]["toolName"],
-            "late"
-        );
+        assert_eq!(addition.data["message"]["content"][0]["toolName"], "late");
         let last_header = agent
             .session()
             .events()

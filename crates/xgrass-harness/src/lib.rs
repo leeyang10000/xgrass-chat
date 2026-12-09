@@ -17,28 +17,21 @@ pub mod tool;
 pub mod tools;
 
 pub use agent::{
-    AgentEvent, AgentLoop, CancelCause, EventSink, SendMode, TurnEndReason, turn_end_reason_value,
+    turn_end_reason_value, AgentEvent, AgentLoop, CancelCause, EventSink, SendMode, TurnEndReason,
 };
 pub use host::{
     AppendFile, ExecutionError, ExecutionErrorCode, FileContent, FileError, FileErrorCode,
     FileInfo, HostFs, HostShell, ShellExecOptions, ShellOutput, ShellOverride, StdHostFs,
     StdHostShell,
 };
+pub use jobs::{
+    register_job_tools, Job, JobCause, JobCompletion, JobKillTool, JobListTool, JobNotification,
+    JobNotifier, JobOutputTool, JobRegistry, JobStatus,
+};
 pub use llm::{
     AssistantStreamRecord, AttachmentRef, ContentBlock, FinishReason, GenerateOptions, LlmAdapter,
     LlmCallConfig, LlmError, LlmFailure, LlmRuntime, LlmStream, Message, MessageSource,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage, ToolHistory, ToolSchema,
-};
-pub use session::{
-    AppendOptions, Compression, Session, SessionError, SessionEvent, SessionHeader,
-    SessionStoreConfig, SurfaceOp, SESSION_FORMAT_VERSION,
-};
-pub use tool::{
-    Tool, ToolCallRequest, ToolContext, ToolErrorInfo, ToolGate, ToolOutcome, ToolPipeline,
-};
-pub use jobs::{
-    register_job_tools, Job, JobCause, JobCompletion, JobListTool, JobNotification, JobNotifier,
-    JobOutputTool, JobKillTool, JobRegistry, JobStatus,
 };
 pub use mcp::{McpEvent, McpEventSink, McpManager, McpServerConfig, McpTransport};
 pub use plan_todo::{
@@ -50,15 +43,24 @@ pub use pty::{
     register_terminal_tools, register_user_terminal_tools, PtyManager, PtySession, TerminalPage,
     UserTerminalPanel,
 };
-pub use skills::{format_skill_invocation, format_skills_for_system_prompt, Skill, SkillCatalog, SkillTool};
+pub use session::{
+    AppendOptions, Compression, Session, SessionError, SessionEvent, SessionHeader,
+    SessionStoreConfig, SurfaceOp, SESSION_FORMAT_VERSION,
+};
+pub use skills::{
+    format_skill_invocation, format_skills_for_system_prompt, Skill, SkillCatalog, SkillTool,
+};
 pub use subagent::{
-    agent_message, register_subagent_tools, subagent_settled_notice, ListAgentsTool,
-    InterruptAgentTool, SendMessageTool, SubagentBackend, SubagentForkTool, SubagentInfo,
+    agent_message, register_subagent_tools, subagent_settled_notice, InterruptAgentTool,
+    ListAgentsTool, SendMessageTool, SubagentBackend, SubagentForkTool, SubagentInfo,
     SubagentManager, SubagentSpec, SubagentStatus, SubagentTool, WaitAgentTool,
 };
-pub use tools::sandbox_gate::{SandboxApproval, SandboxEscalationGate, SandboxEscalationRequest};
+pub use tool::{
+    Tool, ToolCallRequest, ToolContext, ToolErrorInfo, ToolGate, ToolOutcome, ToolPipeline,
+};
 pub use tools::product::{
     AskUserQuestionTool, QuestionAsker, ScheduleBackend, ScheduleCreateTool, ScheduleEditTool,
     ScheduleListTool, ScheduleViewTool, WebBackend, WebFetchTool, WebSearchTool,
 };
+pub use tools::sandbox_gate::{SandboxApproval, SandboxEscalationGate, SandboxEscalationRequest};
 pub use tools::{builtin_pipeline, register_builtin_tools, BuiltinToolOptions};

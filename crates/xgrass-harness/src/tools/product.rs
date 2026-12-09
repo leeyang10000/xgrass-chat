@@ -87,10 +87,7 @@ impl Tool for AskUserQuestionTool {
         }
         for question in questions {
             if question.get("id").and_then(Value::as_str).is_none()
-                || question
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .is_none()
+                || question.get("question").and_then(Value::as_str).is_none()
             {
                 return ToolOutcome::failure(
                     "ask_user_question",
@@ -250,7 +247,10 @@ impl Tool for ScheduleListTool {
         let active = args.get("active").and_then(Value::as_bool);
         let limit = args.get("limit").and_then(Value::as_u64);
         let offset = args.get("offset").and_then(Value::as_u64);
-        schedule_result("schedule_list", self.backend.list(active, limit, offset).await)
+        schedule_result(
+            "schedule_list",
+            self.backend.list(active, limit, offset).await,
+        )
     }
 }
 
@@ -384,9 +384,9 @@ impl Tool for WebSearchTool {
             );
         }
         match self.backend.search(queries).await {
-            Ok(value) => ToolOutcome::success(
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            ),
+            Ok(value) => {
+                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+            }
             Err(message) => ToolOutcome::failure("web_search", "WEB_SEARCH_FAILED", message),
         }
     }
@@ -447,17 +447,34 @@ mod tests {
     struct NoSchedule;
     #[async_trait]
     impl ScheduleBackend for NoSchedule {
-        async fn list(&self, _: Option<bool>, _: Option<u64>, _: Option<u64>) -> Result<Value, String> { Ok(json!([])) }
-        async fn view(&self, id: &str) -> Result<Value, String> { Ok(json!({"id": id})) }
-        async fn create(&self, args: Value) -> Result<Value, String> { Ok(args) }
-        async fn edit(&self, args: Value) -> Result<Value, String> { Ok(args) }
+        async fn list(
+            &self,
+            _: Option<bool>,
+            _: Option<u64>,
+            _: Option<u64>,
+        ) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+        async fn view(&self, id: &str) -> Result<Value, String> {
+            Ok(json!({"id": id}))
+        }
+        async fn create(&self, args: Value) -> Result<Value, String> {
+            Ok(args)
+        }
+        async fn edit(&self, args: Value) -> Result<Value, String> {
+            Ok(args)
+        }
     }
 
     struct NoWeb;
     #[async_trait]
     impl WebBackend for NoWeb {
-        async fn search(&self, queries: Vec<String>) -> Result<Value, String> { Ok(json!(queries)) }
-        async fn fetch(&self, url: &str) -> Result<String, String> { Ok(url.into()) }
+        async fn search(&self, queries: Vec<String>) -> Result<Value, String> {
+            Ok(json!(queries))
+        }
+        async fn fetch(&self, url: &str) -> Result<String, String> {
+            Ok(url.into())
+        }
     }
 
     #[tokio::test]
@@ -474,9 +491,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_requires_the_contract_fields() {
         let tool = ScheduleCreateTool::new(Arc::new(NoSchedule));
-        let outcome = tool
-            .execute(&ctx(), json!({ "title": "t" }))
-            .await;
+        let outcome = tool.execute(&ctx(), json!({ "title": "t" })).await;
         assert_eq!(outcome.error.unwrap().code, "INVALID_ARGUMENTS");
     }
 
@@ -492,9 +507,7 @@ mod tests {
     #[tokio::test]
     async fn web_search_accepts_one_to_ten_queries() {
         let tool = WebSearchTool::new(Arc::new(NoWeb));
-        let outcome = tool
-            .execute(&ctx(), json!({ "queries": ["a", "b"] }))
-            .await;
+        let outcome = tool.execute(&ctx(), json!({ "queries": ["a", "b"] })).await;
         assert!(outcome.content[0].as_text().unwrap().contains("\"a\""));
         let outcome = tool.execute(&ctx(), json!({ "queries": [] })).await;
         assert_eq!(outcome.error.unwrap().code, "INVALID_ARGUMENTS");

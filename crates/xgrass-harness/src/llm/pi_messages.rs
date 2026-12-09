@@ -378,17 +378,9 @@ impl SseParser for PiParser {
             "done" | "error" => {
                 if let Some(usage) = value.get("usage") {
                     self.usage = TokenUsage {
-                        input_tokens: usage
-                            .get("input")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        output_tokens: usage
-                            .get("output")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                        total_tokens: usage
-                            .get("totalTokens")
-                            .and_then(Value::as_u64),
+                        input_tokens: usage.get("input").and_then(Value::as_u64).unwrap_or(0),
+                        output_tokens: usage.get("output").and_then(Value::as_u64).unwrap_or(0),
+                        total_tokens: usage.get("totalTokens").and_then(Value::as_u64),
                         cache_read_tokens: usage
                             .get("cacheRead")
                             .and_then(Value::as_u64)
@@ -397,9 +389,7 @@ impl SseParser for PiParser {
                             .get("cacheWrite")
                             .and_then(Value::as_u64)
                             .filter(|value| *value != 0),
-                        reasoning_tokens: usage
-                            .get("reasoning")
-                            .and_then(Value::as_u64),
+                        reasoning_tokens: usage.get("reasoning").and_then(Value::as_u64),
                     };
                     self.has_usage = true;
                 }

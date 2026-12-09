@@ -181,10 +181,7 @@ fn truncate_line(line: &str) -> String {
 
 /// Extensions the `read` tool converts with the bundled Python runtime.
 fn document_kind(path: &str) -> Option<&'static str> {
-    let extension = Path::new(path)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase();
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "pdf" => Some("PDF"),
         "docx" => Some("DOCX"),
@@ -356,7 +353,11 @@ impl Tool for EditTool {
         };
         let replace_all = arg_bool(&args, "replace_all");
         if old.is_empty() {
-            return ToolOutcome::failure("edit", "INVALID_ARGUMENTS", "old_string must not be empty");
+            return ToolOutcome::failure(
+                "edit",
+                "INVALID_ARGUMENTS",
+                "old_string must not be empty",
+            );
         }
         let text = match ctx.host.read_text_file(path).await {
             Ok(text) => text,
@@ -377,7 +378,9 @@ impl Tool for EditTool {
             return ToolOutcome::failure(
                 "edit",
                 "EDIT_MULTIPLE_MATCHES",
-                format!("old_string appears {count} times in {path}; add context or set replace_all"),
+                format!(
+                    "old_string appears {count} times in {path}; add context or set replace_all"
+                ),
             );
         }
         let updated = if replace_all {
@@ -761,10 +764,7 @@ mod tests {
     }
 
     fn root() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "xgrass-fs-tools-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("xgrass-fs-tools-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -320,6 +320,94 @@ test("a settled subagent restores its delegation card", () => {
   assert.equal(step.subagent?.tools[0]?.name, "read");
 });
 
+test("a stored plan file restores its transcript card with path and title", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "plan-1",
+            name: "exit_plan_mode",
+            args: { plan: "# Ship the release\n\nTag and publish." },
+            content: JSON.stringify({ approved: true }),
+            details: {
+              title: "Ship the release",
+              path: "D:/Projects/app/.xgrass-chat/plans/ship-the-release.md",
+              plan: "# Ship the release\n\nTag and publish.",
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.planCards.length, 1);
+  assert.equal(entry.planCards[0]?.title, "Ship the release");
+  assert.equal(
+    entry.planCards[0]?.path,
+    "D:/Projects/app/.xgrass-chat/plans/ship-the-release.md",
+  );
+  assert.match(entry.planCards[0]?.plan ?? "", /# Ship the release/);
+});
+
+test("an old plan payload without a path still keeps its card and body", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "plan-old",
+            name: "exit_plan_mode",
+            args: { plan: "# Legacy plan\n\nUse the old flow." },
+            content: JSON.stringify({ approved: false }),
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.planCards[0]?.title, "Legacy plan");
+  assert.equal(entry.planCards[0]?.path, undefined);
+  assert.match(entry.planCards[0]?.plan ?? "", /Use the old flow/);
+});
+
+test("a revised plan card replaces the previous round", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "plan-1",
+            name: "exit_plan_mode",
+            args: { plan: "# First\n\nOne." },
+            details: { title: "First", path: "/plans/first.md", plan: "# First\n\nOne." },
+          },
+        ],
+      }),
+      assistant({
+        tools: [
+          {
+            id: "plan-2",
+            name: "exit_plan_mode",
+            args: { plan: "# Second\n\nTwo." },
+            details: { title: "Second", path: "/plans/second.md", plan: "# Second\n\nTwo." },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.planCards.length, 1);
+  assert.equal(entry.planCards[0]?.title, "Second");
+  assert.equal(entry.planCards[0]?.path, "/plans/second.md");
+});
+
 test("a user row separates assistant turns", () => {
   const { entries } = historyToEntries(
     payload([

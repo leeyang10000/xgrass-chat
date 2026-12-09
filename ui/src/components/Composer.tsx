@@ -160,6 +160,8 @@ export function Composer({
   onCancelQuestion,
   planReview,
   onAnswerPlanReview,
+  planActive,
+  onExitPlan,
 }: {
   running: boolean;
   value: string;
@@ -191,6 +193,10 @@ export function Composer({
   onCancelQuestion: () => void;
   planReview?: PlanReviewAsk | null;
   onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
+  /** The backend Plan mode is on, so the composer shows its plan chip. */
+  planActive: boolean;
+  /** Leave Plan mode from the chip's hover ×. */
+  onExitPlan: () => void;
 }) {
   const { t } = useLocale();
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -533,9 +539,13 @@ export function Composer({
     if (!canSend) return;
     // The chip is a gesture: it sends `/plan <description>` through the same
     // parseModeCommand path as a typed command, or just `/plan` when empty.
-    const command = planCommand
-      ? `/plan${value.trim() ? ` ${value.trim()}` : ""}`
-      : undefined;
+    // While Plan is already active the next message is a revision note, so it
+    // goes through the same path and keeps the bubble's plan chip.
+    const body = value.trim();
+    const command =
+      planCommand || (planActive && body)
+        ? `/plan${body ? ` ${body}` : ""}`
+        : undefined;
     setPlanCommand(false);
     onSend(alternate, command);
   };
@@ -816,9 +826,9 @@ export function Composer({
           ) : (
             <label className="input-wrap">
               <span className="sr-only">{t("composer.message")}</span>
-              {planCommand || files.length > 0 || mentions.length > 0 ? (
+              {(planCommand && !planActive) || files.length > 0 || mentions.length > 0 ? (
                 <span className="input-chips">
-                  {planCommand ? (
+                  {planCommand && !planActive ? (
                     <button
                       type="button"
                       className="composer-chip composer-chip-plan"
@@ -864,7 +874,7 @@ export function Composer({
                 rows={1}
                 value={value}
                 placeholder={
-                  planCommand
+                  planCommand || planActive
                     ? t("composer.planPlaceholder")
                     : t("composer.placeholder")
                 }
@@ -1020,6 +1030,21 @@ export function Composer({
         <div className="composer-toolbar">
           <div className="toolbar-left">
             <AddMenu onAddFiles={pickFiles} onAddPlan={startPlan} />
+            {planActive ? (
+              <span className="composer-chip composer-chip-plan composer-plan-mode">
+                <button
+                  type="button"
+                  className="composer-chip-remove plan-mode-close"
+                  aria-label={t("plan.exit")}
+                  title={t("plan.exit")}
+                  onClick={onExitPlan}
+                >
+                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+                <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
+                <span className="composer-chip-name">{t("plan.modeChip")}</span>
+              </span>
+            ) : null}
             {modelPicker}
           </div>
           <div className="toolbar-right">

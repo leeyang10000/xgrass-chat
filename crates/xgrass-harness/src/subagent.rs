@@ -154,12 +154,7 @@ fn schema_subagent(name: &str, description: &str, description_arg: &str) -> Tool
     )
 }
 
-async fn spawn(
-    manager: &SubagentManager,
-    args: &Value,
-    tool: &str,
-    fork: bool,
-) -> ToolOutcome {
+async fn spawn(manager: &SubagentManager, args: &Value, tool: &str, fork: bool) -> ToolOutcome {
     let Some(description) = args.get("description").and_then(Value::as_str) else {
         return ToolOutcome::failure(tool, "INVALID_ARGUMENTS", "missing description");
     };
@@ -406,9 +401,9 @@ impl Tool for WaitAgentTool {
             .wait(&root, Duration::from_millis(timeout))
             .await
         {
-            Ok(Some(value)) => ToolOutcome::success(
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            ),
+            Ok(Some(value)) => {
+                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+            }
             Ok(None) => ToolOutcome::success("{}"),
             Err(message) => ToolOutcome::failure("wait_agent", "SUBAGENT_FAILED", message),
         }
@@ -536,7 +531,13 @@ mod tests {
         }
 
         async fn send(&self, name: &str, _message: &str) -> Result<String, String> {
-            if self.agents.lock().unwrap().iter().any(|agent| agent.name == name) {
+            if self
+                .agents
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|agent| agent.name == name)
+            {
                 Ok("m1".into())
             } else {
                 Err("no such agent".into())
@@ -577,7 +578,10 @@ mod tests {
         let manager = Arc::new(SubagentManager::new(backend.clone()));
         let tool = SubagentTool::new(manager.clone());
         let outcome = tool
-            .execute(&context(), json!({ "description": "review code", "prompt": "go" }))
+            .execute(
+                &context(),
+                json!({ "description": "review code", "prompt": "go" }),
+            )
             .await;
         assert!(outcome.content[0].as_text().unwrap().contains("agent-1"));
         let meta = outcome.meta.expect("subagent meta");

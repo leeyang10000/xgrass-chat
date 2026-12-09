@@ -282,6 +282,16 @@ export const zh = {
   "composer.planPlaceholder": "描述你的任务以生成计划",
   "composer.planRemove": "移除计划命令",
 
+  "plan.titleFallback": "计划",
+  "plan.cardMeta": "计划 · Markdown",
+  "plan.open": "打开",
+  "plan.viewFull": "查看全文",
+  "plan.copyPath": "复制路径",
+  "plan.revise": "要求修改",
+  "plan.approve": "同意执行",
+  "plan.exit": "退出计划模式",
+  "plan.modeChip": "计划",
+
   "queue.title": "{count} 条排队消息",
   "queue.title.one": "{count} 条排队消息",
   "queue.title.other": "{count} 条排队消息",

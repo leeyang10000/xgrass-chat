@@ -160,7 +160,11 @@ impl OutputRing {
     fn read_from(&self, cursor: usize) -> (String, usize, bool) {
         let actual = cursor.saturating_sub(self.dropped);
         if actual >= self.text.len() {
-            return (String::new(), cursor.max(self.dropped + self.text.len()), false);
+            return (
+                String::new(),
+                cursor.max(self.dropped + self.text.len()),
+                false,
+            );
         }
         let lossy = cursor < self.dropped;
         let text = self.text[actual..].to_string();
@@ -221,10 +225,7 @@ impl Job {
 
     /// Append live output.
     pub fn append_output(&self, chunk: &str) {
-        self.output
-            .lock()
-            .expect("job output lock")
-            .append(chunk);
+        self.output.lock().expect("job output lock").append(chunk);
     }
 
     /// Current status.
@@ -334,7 +335,8 @@ impl Job {
         {
             if let Some(notifier) = &self.notifier {
                 let (text, lossy) = self.read_new_output();
-                let detail = lossy.then(|| "output was truncated before the first read".to_string());
+                let detail =
+                    lossy.then(|| "output was truncated before the first read".to_string());
                 let inline_output = (text.len() <= INLINE_OUTPUT_BYTES).then_some(text);
                 let notification = JobNotification {
                     job_id: self.id.clone(),
@@ -406,10 +408,7 @@ impl JobRegistry {
             work_job.settle(completion);
         });
         *job.task.lock().expect("job task lock") = Some(handle);
-        self.jobs
-            .lock()
-            .expect("jobs lock")
-            .insert(id, job.clone());
+        self.jobs.lock().expect("jobs lock").insert(id, job.clone());
         job
     }
 
@@ -420,14 +419,17 @@ impl JobRegistry {
 
     /// All jobs, ordered by id.
     pub fn list(&self) -> Vec<Arc<Job>> {
-        self.jobs.lock().expect("jobs lock").values().cloned().collect()
+        self.jobs
+            .lock()
+            .expect("jobs lock")
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Stop one job. The first settlement still wins.
     pub fn kill(&self, id: &str, by_model: bool) -> Result<Arc<Job>, String> {
-        let job = self
-            .get(id)
-            .ok_or_else(|| format!("unknown job {id:?}"))?;
+        let job = self.get(id).ok_or_else(|| format!("unknown job {id:?}"))?;
         if job.is_terminal() {
             return Ok(job);
         }
@@ -502,7 +504,12 @@ impl Tool for JobListTool {
     }
 
     async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
-        let jobs: Vec<Value> = self.registry.list().iter().map(|job| job.snapshot()).collect();
+        let jobs: Vec<Value> = self
+            .registry
+            .list()
+            .iter()
+            .map(|job| job.snapshot())
+            .collect();
         ToolOutcome::success(
             serde_json::to_string_pretty(&json!({ "jobs": jobs })).unwrap_or_default(),
         )
@@ -688,9 +695,13 @@ mod tests {
         });
         job.wait().await;
         let tool = JobOutputTool::new(registry.clone());
-        let first = tool.execute(&context(), json!({ "job_id": job.id() })).await;
+        let first = tool
+            .execute(&context(), json!({ "job_id": job.id() }))
+            .await;
         assert!(first.content[0].as_text().unwrap().contains("one"));
-        let second = tool.execute(&context(), json!({ "job_id": job.id() })).await;
+        let second = tool
+            .execute(&context(), json!({ "job_id": job.id() }))
+            .await;
         assert!(!second.content[0].as_text().unwrap().contains("one"));
     }
 

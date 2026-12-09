@@ -185,10 +185,7 @@ fn build_body(options: &GenerateOptions, _profile: &ModelProfile) -> Value {
     let mut body = Map::new();
     body.insert("contents".into(), Value::Array(contents));
     if !system_parts.is_empty() {
-        body.insert(
-            "systemInstruction".into(),
-            json!({ "parts": system_parts }),
-        );
+        body.insert("systemInstruction".into(), json!({ "parts": system_parts }));
     }
     if !options.tools.is_empty() {
         body.insert(
@@ -328,9 +325,7 @@ impl SseParser for GoogleParser {
                 .get("candidatesTokenCount")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let thoughts = usage
-                .get("thoughtsTokenCount")
-                .and_then(Value::as_u64);
+            let thoughts = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
             self.usage = TokenUsage {
                 input_tokens: prompt.saturating_sub(cached),
                 output_tokens: output,
@@ -369,7 +364,10 @@ impl SseParser for GoogleParser {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let args = function_call.get("args").cloned().unwrap_or_else(|| json!({}));
+                let args = function_call
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
                 self.tool_calls += 1;
                 let id = format!("call_{}", self.tool_calls);
@@ -523,7 +521,10 @@ mod tests {
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "prompt");
         assert_eq!(body["contents"][0]["role"], "user");
         assert_eq!(body["contents"][1]["role"], "model");
-        assert_eq!(body["contents"][1]["parts"][0]["functionCall"]["name"], "read");
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["name"],
+            "read"
+        );
         assert_eq!(
             body["contents"][2]["parts"][0]["functionResponse"]["name"],
             "read"

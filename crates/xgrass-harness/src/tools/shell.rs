@@ -175,10 +175,7 @@ async fn run_shell(
     };
 
     if let Some(registry) = jobs {
-        let label = format!(
-            "{}: {command}",
-            description.unwrap_or("shell command")
-        );
+        let label = format!("{}: {command}", description.unwrap_or("shell command"));
         let shell_handle = ctx.shell.clone();
         let shell_override = shell.clone();
         let command = command.to_string();
@@ -433,8 +430,7 @@ pub fn resolve_pwsh() -> PathBuf {
     }
     if cfg!(windows) {
         if let Some(root) = std::env::var_os("SystemRoot") {
-            let path = PathBuf::from(root)
-                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let path = PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
             if path.is_file() {
                 return path;
             }
@@ -474,10 +470,7 @@ mod tests {
         assert!(text.contains("hello"), "{text}");
         assert!(text.contains("[exit code: 0]"), "{text}");
         let outcome = BashTool::new(None)
-            .execute(
-                &ctx,
-                json!({ "description": "fail", "command": "exit 3" }),
-            )
+            .execute(&ctx, json!({ "description": "fail", "command": "exit 3" }))
             .await;
         assert!(outcome.is_error);
         assert_eq!(outcome.error.unwrap().code, "EXIT_CODE");

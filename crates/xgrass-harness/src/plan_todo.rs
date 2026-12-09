@@ -8,6 +8,7 @@
 //! protocol instead of DSH's whole-table `{content,status}` replacement.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -97,12 +98,7 @@ impl PlanMode {
             return None;
         }
         self.active.store(wanted_active, Ordering::SeqCst);
-        if let Some(callback) = self
-            .on_change
-            .lock()
-            .expect("plan on_change lock")
-            .as_ref()
-        {
+        if let Some(callback) = self.on_change.lock().expect("plan on_change lock").as_ref() {
             callback(wanted_active);
         }
         Some(wanted_active)
@@ -116,12 +112,7 @@ impl PlanMode {
             ComposerMode::Agent
         };
         if self.active.swap(active, Ordering::SeqCst) != active {
-            if let Some(callback) = self
-                .on_change
-                .lock()
-                .expect("plan on_change lock")
-                .as_ref()
-            {
+            if let Some(callback) = self.on_change.lock().expect("plan on_change lock").as_ref() {
                 callback(active);
             }
         }
@@ -234,7 +225,7 @@ pub enum PlanReviewOutcome {
 /// UI seam for the plan review card.
 #[async_trait]
 pub trait PlanReviewer: Send + Sync {
-    async fn review(&self, plan: &str, title: &str) -> PlanReviewOutcome;
+    async fn review(&self, plan: &str, title: &str, path: Option<&str>) -> PlanReviewOutcome;
 }
 
 /// Parse the first markdown heading; the card title uses it.
@@ -242,6 +233,99 @@ pub fn first_heading(plan: &str) -> Option<String> {
     let regex = Regex::new(r"^#{1,6}\s+(.+?)\s*$").expect("valid heading regex");
     plan.lines()
         .find_map(|line| regex.captures(line).map(|captures| captures[1].to_string()))
+}
+
+/// Filesystem slug for a plan title. Letters, digits and CJK characters stay;
+/// every other run becomes a single dash.
+fn plan_slug(title: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in title.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(ch);
+        } else {
+            pending_dash = true;
+        }
+    }
+    let slug: String = slug.chars().take(60).collect();
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "plan".into()
+    } else {
+        slug
+    }
+}
+
+/// One-line summary for the Cursor-style YAML frontmatter.
+fn plan_overview(plan: &str) -> String {
+    for line in plan.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line == "---" {
+            continue;
+        }
+        let summary = line
+            .trim_start_matches(|ch: char| matches!(ch, '-' | '*' | '>' | ' '))
+            .trim();
+        if !summary.is_empty() {
+            return summary.chars().take(160).collect();
+        }
+    }
+    first_heading(plan).unwrap_or_else(|| "Plan".into())
+}
+
+fn yaml_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Render the markdown stored on disk: Cursor-style frontmatter plus the plan
+/// body, which itself starts with the heading from `first_heading`.
+fn plan_file_contents(title: &str, plan: &str) -> String {
+    let mut body = plan.trim_end_matches('\n').to_string();
+    body.push('\n');
+    format!(
+        "---\nname: {}\noverview: {}\n---\n\n{}",
+        yaml_quote(title),
+        yaml_quote(&plan_overview(plan)),
+        body
+    )
+}
+
+/// Write the plan under `<cwd>/.xgrass-chat/plans/`. Reusing the same heading
+/// overwrites that file (a revision); a different plan with the same slug gets
+/// a numeric suffix instead.
+fn write_plan_file(cwd: &Path, title: &str, plan: &str) -> Result<PathBuf, String> {
+    let dir = cwd.join(".xgrass-chat").join("plans");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    let base = plan_slug(title);
+    let contents = plan_file_contents(title, plan);
+    for suffix in 1..=1000 {
+        let name = if suffix == 1 {
+            format!("{base}.md")
+        } else {
+            format!("{base}-{suffix}.md")
+        };
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(existing) => {
+                if first_heading(&existing).as_deref() == Some(title) {
+                    std::fs::write(&path, contents)
+                        .map_err(|error| format!("write {}: {error}", path.display()))?;
+                    return Ok(path);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&path, contents)
+                    .map_err(|error| format!("write {}: {error}", path.display()))?;
+                return Ok(path);
+            }
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        }
+    }
+    Err("could not find a free plan file name".into())
 }
 
 /// The plan policy section appended to the system prompt while active.
@@ -289,13 +373,9 @@ impl Tool for ExitPlanModeTool {
         )
     }
 
-    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
         let Some(plan) = args.get("plan").and_then(Value::as_str) else {
-            return ToolOutcome::failure(
-                "exit_plan_mode",
-                "INVALID_ARGUMENTS",
-                "missing plan",
-            );
+            return ToolOutcome::failure("exit_plan_mode", "INVALID_ARGUMENTS", "missing plan");
         };
         let Some(title) = first_heading(plan) else {
             return ToolOutcome::failure(
@@ -304,10 +384,25 @@ impl Tool for ExitPlanModeTool {
                 "plan must start with a markdown heading",
             );
         };
-        match self.reviewer.review(plan, &title).await {
+        // Plan mode has no `write`, so the tool itself persists the markdown
+        // before asking for review; the JSONL result then carries the path so a
+        // refreshed transcript can reopen the same file.
+        let path = match write_plan_file(&ctx.cwd, &title, plan) {
+            Ok(path) => path,
+            Err(message) => {
+                return ToolOutcome::failure("exit_plan_mode", "PLAN_WRITE_FAILED", message)
+            }
+        };
+        let path = path.to_string_lossy().into_owned();
+        let meta = json!({ "title": title, "path": path, "plan": plan });
+        match self
+            .reviewer
+            .review(plan, &title, Some(path.as_str()))
+            .await
+        {
             PlanReviewOutcome::Approved => {
                 self.plan.set_active(false);
-                ToolOutcome::success(json!({ "approved": true }).to_string())
+                ToolOutcome::success(json!({ "approved": true }).to_string()).with_meta(meta)
             }
             PlanReviewOutcome::Revise { feedback } => {
                 let mut outcome = ToolOutcome::failure(
@@ -315,12 +410,15 @@ impl Tool for ExitPlanModeTool {
                     "PLAN_REVISION_REQUESTED",
                     format!("The user asked for revisions:\n{feedback}"),
                 );
-                outcome.meta = Some(json!({ "title": title, "plan": plan }));
+                outcome.meta = Some(meta);
+                // Hand the turn back to the user: the next composer message is
+                // the revision note, so the model must not auto-revise now.
+                outcome.conclude_turn = true;
                 outcome
             }
             PlanReviewOutcome::Closed => {
-                let mut outcome =
-                    ToolOutcome::success(json!({ "approved": false }).to_string());
+                let mut outcome = ToolOutcome::success(json!({ "approved": false }).to_string());
+                outcome.meta = Some(meta);
                 outcome.conclude_turn = true;
                 outcome
             }
@@ -574,13 +672,20 @@ mod tests {
             codes::PLAN_MODE_DENIED
         );
         armed.store(true, Ordering::SeqCst);
-        gate.before(&context(), &call, &mut json!({})).await.unwrap();
+        gate.before(&context(), &call, &mut json!({}))
+            .await
+            .unwrap();
     }
 
     struct Approve;
     #[async_trait]
     impl PlanReviewer for Approve {
-        async fn review(&self, _plan: &str, _title: &str) -> PlanReviewOutcome {
+        async fn review(
+            &self,
+            _plan: &str,
+            _title: &str,
+            _path: Option<&str>,
+        ) -> PlanReviewOutcome {
             PlanReviewOutcome::Approved
         }
     }
@@ -588,15 +693,29 @@ mod tests {
     struct Revise;
     #[async_trait]
     impl PlanReviewer for Revise {
-        async fn review(&self, _plan: &str, _title: &str) -> PlanReviewOutcome {
+        async fn review(
+            &self,
+            _plan: &str,
+            _title: &str,
+            _path: Option<&str>,
+        ) -> PlanReviewOutcome {
             PlanReviewOutcome::Revise {
                 feedback: "add tests".into(),
             }
         }
     }
 
+    fn scratch_dir() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-plan-scratch-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
     fn context() -> ToolContext {
-        let root = std::env::temp_dir();
+        let root = scratch_dir();
         ToolContext {
             call_id: "c".into(),
             cwd: root.clone(),
@@ -655,26 +774,82 @@ mod tests {
 
     #[test]
     fn headings_title_the_plan_card() {
-        assert_eq!(first_heading("# Fix the bug\nbody"), Some("Fix the bug".into()));
+        assert_eq!(
+            first_heading("# Fix the bug\nbody"),
+            Some("Fix the bug".into())
+        );
         assert_eq!(first_heading("no heading"), None);
     }
 
     #[tokio::test]
     async fn approval_leaves_plan_mode_and_revision_returns_feedback() {
+        let ctx = context();
         let plan = Arc::new(PlanMode::new(true));
         let tool = ExitPlanModeTool::new(plan.clone(), Arc::new(Approve));
-        let outcome = tool
-            .execute(&context(), json!({ "plan": "# Plan\nDo it" }))
-            .await;
+        let outcome = tool.execute(&ctx, json!({ "plan": "# Plan\nDo it" })).await;
         assert!(outcome.error.is_none());
         assert!(!plan.active());
 
         let plan = Arc::new(PlanMode::new(true));
         let tool = ExitPlanModeTool::new(plan, Arc::new(Revise));
-        let outcome = tool
-            .execute(&context(), json!({ "plan": "# Plan\nDo it" }))
-            .await;
+        let outcome = tool.execute(&ctx, json!({ "plan": "# Plan\nDo it" })).await;
         assert_eq!(outcome.error.unwrap().code, "PLAN_REVISION_REQUESTED");
+        assert!(
+            outcome.conclude_turn,
+            "revision hands the turn back to the user"
+        );
+        let _ = std::fs::remove_dir_all(&ctx.cwd);
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_writes_the_markdown_and_reports_its_path() {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-plan-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = ToolContext {
+            call_id: "c".into(),
+            cwd: root.clone(),
+            host: Arc::new(crate::host::StdHostFs::new(&root)),
+            shell: Arc::new(crate::host::StdHostShell::default()),
+            cancel: None,
+            plan_mode: true,
+        };
+        let plan = Arc::new(PlanMode::new(true));
+        let tool = ExitPlanModeTool::new(plan, Arc::new(Approve));
+        let outcome = tool
+            .execute(
+                &ctx,
+                json!({ "plan": "# Fix the login flow\n\nAdd a regression test." }),
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        let meta = outcome.meta.expect("plan meta");
+        assert_eq!(meta["title"], "Fix the login flow");
+        let path = PathBuf::from(meta["path"].as_str().expect("plan path"));
+        let plans = root.join(".xgrass-chat").join("plans");
+        assert_eq!(path.parent(), Some(plans.as_path()));
+        let written = std::fs::read_to_string(&path).expect("plan file");
+        assert!(written.contains("name: \"Fix the login flow\""));
+        assert!(written.contains("# Fix the login flow"));
+        assert!(written.contains("Add a regression test."));
+
+        // The same heading is a revision and overwrites instead of suffixing.
+        let tool = ExitPlanModeTool::new(Arc::new(PlanMode::new(true)), Arc::new(Approve));
+        let revised = tool
+            .execute(
+                &ctx,
+                json!({ "plan": "# Fix the login flow\n\nUse a different test." }),
+            )
+            .await;
+        let revised_path = PathBuf::from(revised.meta.unwrap()["path"].as_str().unwrap());
+        assert_eq!(revised_path, path);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Use a different test."));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

@@ -109,7 +109,12 @@ impl Tool for GlobTool {
                 .collect::<Vec<_>>()
                 .join("\n");
             if let Ok(path) = ctx.host.create_temp_file().await {
-                if ctx.host.write_file(&path.to_string_lossy(), full.as_bytes()).await.is_ok() {
+                if ctx
+                    .host
+                    .write_file(&path.to_string_lossy(), full.as_bytes())
+                    .await
+                    .is_ok()
+                {
                     text.push_str(&format!(
                         "\n\n... showing {GLOB_MAX_RESULTS} of {total} matches. Full list: {}",
                         display(ctx.host.as_ref(), &path)
@@ -251,11 +256,7 @@ impl Tool for GrepTool {
 /// Pick at most `limit` results spread across the base's top-level entries.
 /// Matches are already mtime-ordered within each group; round-robin keeps the
 /// sample representative instead of letting one directory dominate.
-fn sample_across_top_level(
-    matches: &[(PathBuf, i64)],
-    base: &Path,
-    limit: usize,
-) -> Vec<usize> {
+fn sample_across_top_level(matches: &[(PathBuf, i64)], base: &Path, limit: usize) -> Vec<usize> {
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, (path, _)) in matches.iter().enumerate() {
         let relative = path.strip_prefix(base).unwrap_or(path);
@@ -413,7 +414,10 @@ mod tests {
         assert!(!text.contains("b.js"), "{text}");
         assert!(text.contains("1: alpha"), "{text}");
         let outcome = GrepTool
-            .execute(&context(&dir), json!({ "pattern": "alpha", "include": "!*.ts" }))
+            .execute(
+                &context(&dir),
+                json!({ "pattern": "alpha", "include": "!*.ts" }),
+            )
             .await;
         assert_eq!(outcome.error.unwrap().code, "INVALID_PATTERN");
         let _ = std::fs::remove_dir_all(&dir);

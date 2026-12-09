@@ -236,7 +236,9 @@ impl PtySession {
         writer
             .write_all(text.as_bytes())
             .map_err(|error| format!("write terminal: {error}"))?;
-        writer.flush().map_err(|error| format!("flush terminal: {error}"))?;
+        writer
+            .flush()
+            .map_err(|error| format!("flush terminal: {error}"))?;
         Ok(())
     }
 
@@ -283,10 +285,7 @@ impl PtySession {
 
     /// Read the newest `count` lines.
     pub fn tail(&self, count: usize) -> String {
-        self.output
-            .lock()
-            .expect("pty output lock")
-            .tail(count)
+        self.output.lock().expect("pty output lock").tail(count)
     }
 
     /// Send one text and wait for output silence.
@@ -323,11 +322,7 @@ impl PtySession {
         }
         self.write_text(&payload)?;
         let started = Instant::now();
-        let mut last_write = self
-            .output
-            .lock()
-            .expect("pty output lock")
-            .last_write_ms();
+        let mut last_write = self.output.lock().expect("pty output lock").last_write_ms();
         loop {
             if !self.is_alive() {
                 return Ok(("session_exit".into(), self.tail(500)));
@@ -337,11 +332,7 @@ impl PtySession {
             }
             tokio::time::sleep(Duration::from_millis(PROBE_INTERVAL_MS)).await;
             let now = now_ms();
-            let current = self
-                .output
-                .lock()
-                .expect("pty output lock")
-                .last_write_ms();
+            let current = self.output.lock().expect("pty output lock").last_write_ms();
             if current != last_write {
                 last_write = current;
             } else if now - last_write >= IDLE_SILENCE_MS as i64 {
@@ -486,7 +477,11 @@ impl PtyManager {
 
     /// Find one session.
     pub fn get(&self, id: &str) -> Option<Arc<PtySession>> {
-        self.sessions.lock().expect("pty sessions lock").get(id).cloned()
+        self.sessions
+            .lock()
+            .expect("pty sessions lock")
+            .get(id)
+            .cloned()
     }
 
     /// Every session.
@@ -522,7 +517,11 @@ fn spawn_reader(session: Arc<PtySession>, mut reader: Box<dyn Read + Send>) {
                         .append(&buffer[..n]);
                     let text = decoder.push(&buffer[..n]);
                     if !text.is_empty() {
-                        session.output.lock().expect("pty output lock").append(&text);
+                        session
+                            .output
+                            .lock()
+                            .expect("pty output lock")
+                            .append(&text);
                         session.emit("data", json!({ "data": text }));
                     }
                 }
@@ -530,7 +529,11 @@ fn spawn_reader(session: Arc<PtySession>, mut reader: Box<dyn Read + Send>) {
         }
         let tail = decoder.finish();
         if !tail.is_empty() {
-            session.output.lock().expect("pty output lock").append(&tail);
+            session
+                .output
+                .lock()
+                .expect("pty output lock")
+                .append(&tail);
             session.emit("data", json!({ "data": tail }));
         }
         session.alive.store(false, Ordering::SeqCst);
@@ -823,8 +826,7 @@ impl Tool for TerminalListTool {
             .map(|session| session.snapshot())
             .collect();
         ToolOutcome::success(
-            serde_json::to_string_pretty(&json!({ "sessions": sessions }))
-                .unwrap_or_default(),
+            serde_json::to_string_pretty(&json!({ "sessions": sessions })).unwrap_or_default(),
         )
     }
 }
@@ -910,10 +912,7 @@ impl Tool for TerminalSendTool {
                 format!("unknown terminal {id:?}"),
             );
         };
-        let submit = args
-            .get("submit")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(true);
         if args
             .get("run_in_background")
             .and_then(Value::as_bool)
@@ -927,27 +926,31 @@ impl Tool for TerminalSendTool {
                 );
             };
             let text = text.to_string();
-            let job = jobs.start("pty-send", &format!("send to {}", session.title()), move |job| {
-                let session = session.clone();
-                let job_out = job.clone();
-                async move {
-                    match session
-                        .send_and_wait(&text, submit, Duration::from_millis(DEFAULT_TIMEOUT_MS))
-                        .await
-                    {
-                        Ok((reason, output)) => {
-                            job_out.append_output(&format!("[{reason}]\n{output}"));
-                            JobCompletion {
-                                status: JobStatus::Completed,
-                                cause: crate::jobs::JobCause::Producer,
-                                exit_code: None,
-                                output_tail: String::new(),
+            let job = jobs.start(
+                "pty-send",
+                &format!("send to {}", session.title()),
+                move |job| {
+                    let session = session.clone();
+                    let job_out = job.clone();
+                    async move {
+                        match session
+                            .send_and_wait(&text, submit, Duration::from_millis(DEFAULT_TIMEOUT_MS))
+                            .await
+                        {
+                            Ok((reason, output)) => {
+                                job_out.append_output(&format!("[{reason}]\n{output}"));
+                                JobCompletion {
+                                    status: JobStatus::Completed,
+                                    cause: crate::jobs::JobCause::Producer,
+                                    exit_code: None,
+                                    output_tail: String::new(),
+                                }
                             }
+                            Err(message) => JobCompletion::failed(message),
                         }
-                        Err(message) => JobCompletion::failed(message),
                     }
-                }
-            });
+                },
+            );
             return ToolOutcome::success(
                 serde_json::to_string_pretty(&json!({ "kind": "background", "jobId": job.id() }))
                     .unwrap_or_default(),

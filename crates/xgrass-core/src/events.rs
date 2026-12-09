@@ -132,6 +132,9 @@ pub enum ChatEvent {
         request_id: String,
         plan: String,
         title: String,
+        /// Workspace `.md` file the tool wrote under `.xgrass-chat/plans/`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     Mode {
         active: bool,

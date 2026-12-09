@@ -35,6 +35,7 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { UserTerminalPanel } from "./components/UserTerminalPanel";
 import { Icon } from "./icons";
 import {
+  addPlanCard,
   addQuestionResult,
   appendText,
   appendThinking,
@@ -57,6 +58,7 @@ import {
   withLatestAssistant,
   withLiveAssistant,
 } from "./turns";
+import { planCardFromDetails } from "./plan";
 
 function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
   const index = assistant.cards.findIndex((value) => value.id === schedule.id);
@@ -256,6 +258,7 @@ export default function App() {
       setThinking(settings.thinking);
       setBusySend(normalizeBusySend(settings.busySend));
       setSkills(meta.skills ?? []);
+      if (meta.mode) setMode(meta.mode);
       if (settings.fontSize !== undefined && settings.fontSize !== null) {
         saveChatFontSize(settings.fontSize);
       }
@@ -634,6 +637,7 @@ export default function App() {
               requestId: event.request_id,
               plan: event.plan,
               title: event.title,
+              path: event.path,
             },
           ]);
           break;
@@ -686,6 +690,7 @@ export default function App() {
 
         case "tool-end": {
           const schedule = scheduleFromDetails(event.details, event.tool_name);
+          const planCard = planCardFromDetails(event.details, event.tool_call_id);
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
               const next = updateTool(assistant, event.tool_call_id, (step) => ({
@@ -695,7 +700,8 @@ export default function App() {
                 running: false,
                 details: event.details || step.details,
               }));
-              return schedule ? addCard(next, schedule) : next;
+              const withSchedule = schedule ? addCard(next, schedule) : next;
+              return planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
             }),
           );
           break;
@@ -1062,6 +1068,13 @@ export default function App() {
       const request = planReview;
       if (!request) return;
       setPlanReviewQueue((queue) => queue.slice(1));
+      // Approving ends Plan immediately; revising or closing keeps the current
+      // mode so the composer can show its plan chip and the next message stays
+      // in Plan.
+      setMode((current) => ({
+        active: approved ? false : current.active,
+        pending: false,
+      }));
       transport.answerPlanReview(request.requestId, approved, feedback).catch(() => {
         setPlanReviewQueue((queue) => [request, ...queue]);
       });
@@ -1354,6 +1367,8 @@ export default function App() {
         question={question}
         planReview={planReview}
         onAnswerPlanReview={answerPlanReview}
+        planActive={mode.active}
+        onExitPlan={() => void changeMode(false)}
         onAnswerQuestion={answerQuestion}
         onCancelQuestion={cancelQuestion}
       />

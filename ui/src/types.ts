@@ -252,6 +252,10 @@ export interface HistoryTool {
     schedules?: ScheduleRecord[];
     todos?: TodoItem[];
     subagent?: SubagentTrace;
+    /** Plan markdown persisted beside `exit_plan_mode`. */
+    title?: string;
+    path?: string;
+    plan?: string;
   } | null;
 }
 
@@ -385,6 +389,7 @@ export type ChatEvent =
       request_id: string;
       plan: string;
       title: string;
+      path?: string;
     }
   | { type: "mode"; active: boolean; pending: boolean }
   | { type: "todo"; todos: TodoItem[] }
@@ -520,6 +525,18 @@ export interface PlanReviewAsk {
   requestId: string;
   plan: string;
   title: string;
+  /** Workspace file written under `.xgrass-chat/plans/`. */
+  path?: string;
+}
+
+/** One persisted plan file shown as a transcript card. */
+export interface PlanCard {
+  id: string;
+  title: string;
+  /** Absolute `.md` path; absent in very old transcripts. */
+  path?: string;
+  /** Embedded markdown, used when the file is no longer available. */
+  plan?: string;
 }
 
 /** One settled `ask_user_question` result shown as its own transcript card. */
@@ -587,6 +604,8 @@ export interface AssistantEntry {
   id: string;
   blocks: TurnBlock[];
   cards: ScheduleRecord[];
+  /** Persisted `exit_plan_mode` markdown files, newest revision only. */
+  planCards: PlanCard[];
   /** Answered/skipped `ask_user_question` cards, in tool order. */
   questions: QuestionResult[];
   live: boolean;

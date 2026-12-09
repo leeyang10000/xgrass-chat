@@ -2832,6 +2832,91 @@ button {
   background: var(--blue-soft);
 }
 
+/* ------------------------------------------------------------- plan file */
+
+.plan-file-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.02);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.plan-file-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow);
+}
+
+.plan-file-card:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.plan-file-icon {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: var(--blue);
+  background: var(--blue-soft);
+  border: 0.5px solid color-mix(in srgb, var(--blue) 14%, transparent);
+}
+
+.plan-file-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.plan-file-title {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-file-meta {
+  color: var(--tertiary);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-file-open {
+  flex: none;
+  height: 27px;
+  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 999px;
+  color: var(--secondary);
+  font-size: 11.5px;
+  transition: border-color 100ms ease, color 100ms ease, background 100ms ease;
+}
+
+.plan-file-card:hover .plan-file-open {
+  border-color: var(--blue-border);
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+
 .schedule-detail {
   margin-top: 10px;
   padding-top: 10px;
@@ -3606,6 +3691,37 @@ button {
   font-size: 11px;
 }
 
+.attachment-preview-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 24px;
+  margin-left: auto;
+  padding: 0 8px;
+  border: 0.5px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--tertiary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.attachment-preview-copy:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--hover);
+}
+
+.attachment-preview-copy:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.attachment-preview-copy + .attachment-preview-close {
+  margin-left: 0;
+}
+
 .attachment-preview-close {
   display: grid;
   place-items: center;
@@ -3737,6 +3853,7 @@ audio.attachment-preview-media {
 }
 
 .attachment-preview-text,
+.attachment-preview-markdown,
 .attachment-preview-shiki,
 .attachment-preview-docx,
 .attachment-preview-sheet,
@@ -3744,6 +3861,15 @@ audio.attachment-preview-media {
 .attachment-preview-pdf {
   flex: 1;
   min-height: 0;
+}
+
+.attachment-preview-markdown {
+  padding: 18px 22px 26px;
+  overflow: auto;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.65;
+  user-select: text;
 }
 
 .attachment-preview-pdf {
@@ -5949,6 +6075,22 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   background: color-mix(in srgb, var(--blue) 16%, transparent);
 }
 
+/* Active Plan mode in the toolbar: the × only appears on hover and exits,
+   while the rest of the chip is inert so a stray click cannot leave Plan. */
+.composer-plan-mode {
+  cursor: default;
+  gap: 3px;
+}
+
+.composer-plan-mode .composer-chip-remove {
+  margin-right: 1px;
+}
+
+.composer-plan-mode .composer-chip-remove:hover {
+  background: color-mix(in srgb, var(--blue) 18%, transparent);
+  color: var(--blue);
+}
+
 .composer-chip-remove {
   display: grid;
   place-items: center;
@@ -5998,6 +6140,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .plan-review-card { border: 1px solid var(--border, #333); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; background: var(--panel, #1c1c1c); }
+.plan-review-card .plan-file-card { margin-top: 0; background: var(--bg-soft); }
 .plan-review-head { display: flex; align-items: center; gap: 8px; }
 .plan-review-eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: #e6a23c; }
 .plan-review-title { font-weight: 600; flex: 1; }

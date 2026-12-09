@@ -16,6 +16,7 @@ import { assistantSteps, assistantText } from "../turns";
 import { Markdown } from "./Markdown";
 import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
+import { PlanFileCard } from "./PlanFileCard";
 import {
   MessageActions,
   ProcessGroupHeader,
@@ -150,6 +151,9 @@ export const AssistantView = memo(function AssistantView({
   const cards = [
     ...entry.cards.map((schedule) => (
       <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
+    )),
+    ...entry.planCards.map((plan) => (
+      <PlanFileCard key={plan.id} card={plan} />
     )),
     ...entry.questions.map((result) => (
       <QuestionResultCard key={result.id} result={result} />

@@ -31,10 +31,7 @@ impl LlmAdapter for OpenAiCompletionsAdapter {
         profile: &ModelProfile,
         options: GenerateOptions,
     ) -> Result<LlmStream, LlmError> {
-        let url = format!(
-            "{}/chat/completions",
-            route.base_url.trim_end_matches('/')
-        );
+        let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
         let client = crate::http::client().map_err(|error| {
             LlmError::code(
                 codes::INVALID_REQUEST,
@@ -214,7 +211,9 @@ fn project_tool(tool: &ToolSchema) -> Value {
 fn project_message(message: &Message) -> Vec<Value> {
     match message {
         Message::System { content, .. } | Message::Developer { content, .. } => {
-            vec![json!({ "role": "system", "content": crate::llm::extract_text_content(content, "\n") })]
+            vec![
+                json!({ "role": "system", "content": crate::llm::extract_text_content(content, "\n") }),
+            ]
         }
         Message::User { content, .. } => {
             let only_text = content
@@ -588,7 +587,11 @@ impl Stream for OpenAiChunkStream {
             if self.done {
                 return Poll::Ready(None);
             }
-            if self.cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
                 let mut out = Vec::new();
                 self.parser.finish(
                     &mut out,
@@ -734,11 +737,12 @@ mod tests {
             .iter()
             .find_map(|chunk| match chunk {
                 StreamChunk::BlockEnd {
-                    block: crate::llm::ContentBlock::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    },
+                    block:
+                        crate::llm::ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        },
                     ..
                 } => Some((id.clone(), name.clone(), arguments.clone())),
                 _ => None,

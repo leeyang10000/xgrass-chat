@@ -8,6 +8,7 @@ import type {
   AssistantEntry,
   Entry,
   InjectStep,
+  PlanCard,
   ProcessBlock,
   QuestionResult,
   Step,
@@ -30,6 +31,7 @@ export function newAssistant(): AssistantEntry {
     id: uid("assistant"),
     blocks: [],
     cards: [],
+    planCards: [],
     questions: [],
     live: true,
     startedAt: Date.now(),
@@ -45,6 +47,16 @@ export function addQuestionResult(
 ): AssistantEntry {
   if (assistant.questions.some((value) => value.id === question.id)) return assistant;
   return { ...assistant, questions: [...assistant.questions, question] };
+}
+
+/**
+ * Keep the newest plan file card. A revised `exit_plan_mode` replaces the card
+ * from the previous round instead of stacking two plans.
+ */
+export function addPlanCard(assistant: AssistantEntry, card: PlanCard): AssistantEntry {
+  const last = assistant.planCards[assistant.planCards.length - 1];
+  if (last?.id === card.id) return assistant;
+  return { ...assistant, planCards: [card] };
 }
 
 /** The process steps of every group, in transcript order. */

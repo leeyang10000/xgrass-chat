@@ -281,6 +281,16 @@ export const en: Record<LocaleKey, string> = {
   "composer.planPlaceholder": "Describe your task to generate a plan",
   "composer.planRemove": "Remove the plan command",
 
+  "plan.titleFallback": "Plan",
+  "plan.cardMeta": "Plan · Markdown",
+  "plan.open": "Open",
+  "plan.viewFull": "View full plan",
+  "plan.copyPath": "Copy path",
+  "plan.revise": "Request changes",
+  "plan.approve": "Approve & execute",
+  "plan.exit": "Exit Plan mode",
+  "plan.modeChip": "Plan",
+
   "queue.title": "{count} queued messages",
   "queue.title.one": "{count} queued message",
   "queue.title.other": "{count} queued messages",

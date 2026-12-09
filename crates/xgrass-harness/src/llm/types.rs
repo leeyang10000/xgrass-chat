@@ -48,16 +48,16 @@ pub struct ContextSnapshotSection {
 
 /// Exact model-facing content block, tagged by `type`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ContentBlock {
     /// Plain text visible to the end user.
-    Text {
-        text: String,
-    },
+    Text { text: String },
     /// Reasoning content, distinct from visible text.
-    Reasoning {
-        text: String,
-    },
+    Reasoning { text: String },
     /// A durable image reference.
     Image {
         attachment: AttachmentRef,
@@ -65,9 +65,7 @@ pub enum ContentBlock {
         offloaded: Option<bool>,
     },
     /// A durable verbatim file reference.
-    File {
-        attachment: AttachmentRef,
-    },
+    File { attachment: AttachmentRef },
     /// A tool invocation requested by the model. `arguments` is the raw JSON
     /// string the model produced, never a parsed value.
     ToolCall {
@@ -76,13 +74,9 @@ pub enum ContentBlock {
         arguments: String,
     },
     /// Activates one tool declared with `deferLoading` by a historical header.
-    ToolAddition {
-        tool_name: String,
-    },
+    ToolAddition { tool_name: String },
     /// Records the dynamic removal of one session-local tool.
-    ToolRemoval {
-        tool_name: String,
-    },
+    ToolRemoval { tool_name: String },
 }
 
 impl ContentBlock {
@@ -470,23 +464,18 @@ pub mod block_type {
 
 /// Raw streaming protocol emitted by adapters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum StreamChunk {
     /// Opening marker for one content block.
-    BlockStart {
-        index: u32,
-        block_type: String,
-    },
+    BlockStart { index: u32, block_type: String },
     /// Incremental visible text.
-    TextDelta {
-        index: u32,
-        text: String,
-    },
+    TextDelta { index: u32, text: String },
     /// Incremental reasoning text.
-    ReasoningDelta {
-        index: u32,
-        text: String,
-    },
+    ReasoningDelta { index: u32, text: String },
     /// Incremental tool-call arguments.
     ToolCallDelta {
         index: u32,
@@ -496,14 +485,9 @@ pub enum StreamChunk {
         arguments_delta: String,
     },
     /// Closing marker carrying the assembled block.
-    BlockEnd {
-        index: u32,
-        block: ContentBlock,
-    },
+    BlockEnd { index: u32, block: ContentBlock },
     /// Adapter-reported usage, emitted before the terminal finish.
-    Usage {
-        usage: TokenUsage,
-    },
+    Usage { usage: TokenUsage },
     /// Terminal finish. Nothing may follow it.
     Finish {
         reason: FinishReason,
@@ -624,7 +608,11 @@ impl GenerateOptions {
 /// their original timestamps; this is the `chunk` arm of DSH's
 /// `AssistantStreamRecord` and round-trips losslessly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum AssistantStreamRecord {
     /// One raw timed stream chunk.
     Chunk { time: i64, chunk: StreamChunk },

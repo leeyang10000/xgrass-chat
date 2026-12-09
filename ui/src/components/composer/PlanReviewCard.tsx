@@ -1,12 +1,12 @@
-import { useState } from "react";
 import { X } from "lucide-react";
 import type { PlanReviewAsk } from "../../types";
-import { Markdown } from "../Markdown";
+import { useLocale } from "../../lib/locale";
+import { PlanFileCard } from "../PlanFileCard";
 
 /**
  * Plan review card emitted by `exit_plan_mode`. Approving ends Plan mode and
- * starts execution; requesting changes returns feedback to the model; closing
- * returns the turn to the user without another model call.
+ * starts execution; requesting changes returns the turn to the user, whose next
+ * composer message becomes the revision note; closing also returns the turn.
  */
 export function PlanReviewCard({
   ask,
@@ -15,7 +15,7 @@ export function PlanReviewCard({
   ask: PlanReviewAsk;
   onAnswer: (approved: boolean, feedback?: string) => void;
 }) {
-  const [feedback, setFeedback] = useState("");
+  const { t } = useLocale();
   return (
     <div className="plan-review-card" role="dialog" aria-label={ask.title}>
       <div className="plan-review-head">
@@ -30,22 +30,16 @@ export function PlanReviewCard({
           <X size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
-      <div className="plan-review-body">
-        <Markdown text={ask.plan} />
-      </div>
-      <textarea
-        className="plan-review-feedback"
-        rows={2}
-        value={feedback}
-        placeholder="Optional feedback for the next planning round"
-        onChange={(event) => setFeedback(event.target.value)}
+      <PlanFileCard
+        card={{ id: "review", title: ask.title, path: ask.path, plan: ask.plan }}
+        actionLabel={t("plan.viewFull")}
       />
       <div className="plan-review-actions">
-        <button type="button" className="plan-review-revise" onClick={() => onAnswer(false, feedback)}>
-          Keep planning
+        <button type="button" className="plan-review-revise" onClick={() => onAnswer(false, "")}>
+          {t("plan.revise")}
         </button>
         <button type="button" className="plan-review-approve" onClick={() => onAnswer(true)}>
-          Approve &amp; execute
+          {t("plan.approve")}
         </button>
       </div>
     </div>

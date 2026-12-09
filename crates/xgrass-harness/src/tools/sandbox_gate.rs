@@ -58,7 +58,6 @@ impl SandboxEscalationGate {
             granted: Mutex::new(HashSet::new()),
         }
     }
-
 }
 
 #[async_trait]
@@ -137,12 +136,7 @@ impl ToolGate for SandboxEscalationGate {
         call: &ToolCallRequest,
         outcome: ToolOutcome,
     ) -> ToolOutcome {
-        if self
-            .granted
-            .lock()
-            .expect("granted lock")
-            .remove(&call.id)
-        {
+        if self.granted.lock().expect("granted lock").remove(&call.id) {
             self.approval.end_escalation(&call.id);
         }
         outcome
@@ -219,7 +213,9 @@ mod tests {
             "sandbox_permissions": "danger-full-access",
             "justification": "need to install a system package"
         });
-        gate.before(&context(), &call("bash"), &mut args).await.unwrap();
+        gate.before(&context(), &call("bash"), &mut args)
+            .await
+            .unwrap();
         assert!(args.get("sandbox_permissions").is_none());
         assert!(args.get("justification").is_none());
         assert_eq!(approval.begun.load(Ordering::SeqCst), 1);
@@ -237,7 +233,9 @@ mod tests {
         });
         let gate = SandboxEscalationGate::new(approval);
         let mut args = serde_json::json!({ "sandbox_permissions": "read-only" });
-        gate.before(&context(), &call("bash"), &mut args).await.unwrap();
+        gate.before(&context(), &call("bash"), &mut args)
+            .await
+            .unwrap();
         let mut args = serde_json::json!({ "justification": "why" });
         let outcome = gate
             .before(&context(), &call("bash"), &mut args)

@@ -177,7 +177,9 @@ fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
         .and_then(Value::as_object)
         .map(|map| {
             map.iter()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_owned()))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -248,7 +250,10 @@ impl McpManager {
 
     /// Configured server names.
     pub fn server_names(&self) -> Vec<String> {
-        self.configs.iter().map(|config| config.name.clone()).collect()
+        self.configs
+            .iter()
+            .map(|config| config.name.clone())
+            .collect()
     }
 
     /// Build the provider that makes load/call tools appear in a pipeline.
@@ -356,7 +361,10 @@ impl McpManager {
                 .await
                 .map_err(|error| format!("list tools for {server:?}: {error}"))?
         };
-        let remote: Vec<RemoteTool> = tools.iter().map(|tool| convert_tool(server, tool)).collect();
+        let remote: Vec<RemoteTool> = tools
+            .iter()
+            .map(|tool| convert_tool(server, tool))
+            .collect();
         let names = remote
             .iter()
             .map(|tool| tool.schema.name.clone())
@@ -372,7 +380,12 @@ impl McpManager {
         Ok(names)
     }
 
-    pub async fn call_tool(&self, server: &str, tool: &str, arguments: Value) -> Result<String, String> {
+    pub async fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
         self.ensure_connected(server).await?;
         let arguments: Option<Map<String, Value>> = match arguments {
             Value::Object(map) => Some(map),
@@ -409,7 +422,8 @@ impl McpManager {
         }
         if let Some(structured) = result.structured_content {
             text.push(
-                serde_json::to_string_pretty(&structured).unwrap_or_else(|_| structured.to_string()),
+                serde_json::to_string_pretty(&structured)
+                    .unwrap_or_else(|_| structured.to_string()),
             );
         }
         if result.is_error == Some(true) {
@@ -582,10 +596,7 @@ impl Tool for McpLoadToolsTool {
         match self.manager.load_tools(&self.server).await {
             Ok(names) => {
                 if names.is_empty() {
-                    ToolOutcome::success(format!(
-                        "MCP server \"{}\" exposes no tools",
-                        self.server
-                    ))
+                    ToolOutcome::success(format!("MCP server \"{}\" exposes no tools", self.server))
                 } else {
                     ToolOutcome::success(format!(
                         "Loaded {} tools from MCP server \"{}\":\n{}",
@@ -623,11 +634,7 @@ impl Tool for McpCallTool {
             .await
         {
             Ok(text) => ToolOutcome::success(text),
-            Err(message) => ToolOutcome::failure(
-                &self.schema.name,
-                "MCP_CALL_FAILED",
-                message,
-            ),
+            Err(message) => ToolOutcome::failure(&self.schema.name, "MCP_CALL_FAILED", message),
         }
     }
 }
@@ -682,12 +689,16 @@ impl Tool for ListMcpResourcesTool {
 
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
         let Some(server) = args.get("server").and_then(Value::as_str) else {
-            return ToolOutcome::failure("list_mcp_resources", "INVALID_ARGUMENTS", "missing server");
+            return ToolOutcome::failure(
+                "list_mcp_resources",
+                "INVALID_ARGUMENTS",
+                "missing server",
+            );
         };
         match self.manager.list_resources(server).await {
-            Ok(value) => ToolOutcome::success(
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            ),
+            Ok(value) => {
+                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+            }
             Err(message) => ToolOutcome::failure("list_mcp_resources", "MCP_FAILED", message),
         }
     }
@@ -719,9 +730,9 @@ impl Tool for ListMcpResourceTemplatesTool {
             );
         };
         match self.manager.list_resource_templates(server).await {
-            Ok(value) => ToolOutcome::success(
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            ),
+            Ok(value) => {
+                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+            }
             Err(message) => {
                 ToolOutcome::failure("list_mcp_resource_templates", "MCP_FAILED", message)
             }
@@ -748,7 +759,11 @@ impl Tool for ReadMcpResourceTool {
 
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
         let Some(server) = args.get("server").and_then(Value::as_str) else {
-            return ToolOutcome::failure("read_mcp_resource", "INVALID_ARGUMENTS", "missing server");
+            return ToolOutcome::failure(
+                "read_mcp_resource",
+                "INVALID_ARGUMENTS",
+                "missing server",
+            );
         };
         let Some(uri) = args.get("uri").and_then(Value::as_str) else {
             return ToolOutcome::failure("read_mcp_resource", "INVALID_ARGUMENTS", "missing uri");
@@ -803,9 +818,13 @@ mod tests {
     fn config_search_ignores_retired_paths() {
         let workdir = Path::new("D:/work");
         let paths = config_paths(workdir, None);
-        assert!(paths.iter().any(|path| path.ends_with(".xgrass-chat/mcp.json")));
+        assert!(paths
+            .iter()
+            .any(|path| path.ends_with(".xgrass-chat/mcp.json")));
         assert!(paths.iter().any(|path| path.ends_with(".mcp.json")));
-        assert!(!paths.iter().any(|path| path.to_string_lossy().contains(".rpi")));
+        assert!(!paths
+            .iter()
+            .any(|path| path.to_string_lossy().contains(".rpi")));
     }
 
     #[test]

@@ -11,9 +11,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::host::{HostFs, HostShell};
-use crate::llm::{
-    codes, ContentBlock, LlmError, Message, MessageSource, ToolSchema,
-};
+use crate::llm::{codes, ContentBlock, LlmError, Message, MessageSource, ToolSchema};
 
 /// Internal failure identity plus an optional user-facing reason.
 #[derive(Clone, Debug, PartialEq)]
@@ -284,9 +282,7 @@ fn parse_arguments(raw: &str) -> Result<Value, String> {
     if raw.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
-    serde_json::from_str(raw).map_err(|error| {
-        format!("tool arguments are not valid JSON: {error}")
-    })
+    serde_json::from_str(raw).map_err(|error| format!("tool arguments are not valid JSON: {error}"))
 }
 
 /// Convert a tool outcome into the model-facing tool result message.
@@ -299,12 +295,7 @@ pub fn tool_result_message(call_id: &str, outcome: &ToolOutcome) -> Message {
 }
 
 /// Convert a tool outcome into a `tool/result` event payload.
-pub fn tool_result_event_data(
-    turn: u64,
-    step: u64,
-    call_id: &str,
-    outcome: &ToolOutcome,
-) -> Value {
+pub fn tool_result_event_data(turn: u64, step: u64, call_id: &str, outcome: &ToolOutcome) -> Value {
     let message = tool_result_message(call_id, outcome);
     let mut data = serde_json::json!({
         "turn": turn,

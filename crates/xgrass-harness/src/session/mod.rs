@@ -310,10 +310,9 @@ impl SurfaceOp {
     fn to_wire(&self) -> Value {
         match self {
             Self::Append => json!("append"),
-            Self::Replace {
-                start_seq,
-                end_seq,
-            } => json!({ "op": "replace", "startSeq": start_seq, "endSeq": end_seq }),
+            Self::Replace { start_seq, end_seq } => {
+                json!({ "op": "replace", "startSeq": start_seq, "endSeq": end_seq })
+            }
         }
     }
 }
@@ -375,10 +374,7 @@ pub struct Session {
 
 impl Session {
     /// Create a new session and publish its header frame.
-    pub fn create(
-        config: SessionStoreConfig,
-        header: SessionHeader,
-    ) -> Result<Self, SessionError> {
+    pub fn create(config: SessionStoreConfig, header: SessionHeader) -> Result<Self, SessionError> {
         let dir = session_dir(&config.root, header.cwd.as_deref(), &header.id);
         std::fs::create_dir_all(&dir).map_err(|error| io_at(&dir, error))?;
         let (lease, claim) = acquire_lease(&dir.join(LEASE_FILENAME), &header.id)?;
@@ -466,12 +462,7 @@ impl Session {
                 continue;
             }
             let candidate = entry.path().join(&encoded);
-            let cwd = project_cwd_from_key(
-                entry
-                    .file_name()
-                    .to_str()
-                    .unwrap_or_default(),
-            );
+            let cwd = project_cwd_from_key(entry.file_name().to_str().unwrap_or_default());
             let path = candidate.join(format!(
                 "{}{}",
                 session_format_log_filename(SESSION_FORMAT_VERSION),
@@ -548,8 +539,8 @@ impl Session {
         }
         self.events.push(event.clone());
         self.next_seq += 1;
-        let line = serde_json::to_vec(&event)
-            .map_err(|error| SessionError::Format(error.to_string()))?;
+        let line =
+            serde_json::to_vec(&event).map_err(|error| SessionError::Format(error.to_string()))?;
         if let Err(error) = self.persist_line(&line) {
             self.events.pop();
             self.next_seq = seq;
@@ -740,17 +731,10 @@ fn acquire_lease(lease_path: &Path, id: &str) -> Result<(File, InProcessLease), 
     }
 }
 
-fn apply_surface_to(
-    surface: &mut Vec<u64>,
-    seq: u64,
-    op: &SurfaceOp,
-) -> Result<(), SessionError> {
+fn apply_surface_to(surface: &mut Vec<u64>, seq: u64, op: &SurfaceOp) -> Result<(), SessionError> {
     match op {
         SurfaceOp::Append => surface.push(seq),
-        SurfaceOp::Replace {
-            start_seq,
-            end_seq,
-        } => {
+        SurfaceOp::Replace { start_seq, end_seq } => {
             let Some(start) = surface.iter().position(|value| value == start_seq) else {
                 return Err(SessionError::Format(format!(
                     "surface replace start {start_seq} is not a surface node"
@@ -847,9 +831,7 @@ fn decode_surface_op(value: &Value) -> Result<SurfaceOp, SessionError> {
         Value::Object(object) => {
             let op = object.get("op").and_then(Value::as_str).unwrap_or("");
             if op != "replace" {
-                return Err(SessionError::Format(format!(
-                    "unknown surface op {op:?}"
-                )));
+                return Err(SessionError::Format(format!("unknown surface op {op:?}")));
             }
             let start_seq = object
                 .get("startSeq")
@@ -859,10 +841,7 @@ fn decode_surface_op(value: &Value) -> Result<SurfaceOp, SessionError> {
                 .get("endSeq")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| SessionError::Format("surface replace lacks endSeq".into()))?;
-            Ok(SurfaceOp::Replace {
-                start_seq,
-                end_seq,
-            })
+            Ok(SurfaceOp::Replace { start_seq, end_seq })
         }
         _ => Err(SessionError::Format("invalid surface op".into())),
     }
@@ -990,8 +969,9 @@ fn scan_zstd_frames(buffer: &[u8]) -> Result<ZstdScan, SessionError> {
                     _torn_start: Some(start),
                 });
             }
-            let block_header =
-                buffer[offset] as usize | ((buffer[offset + 1] as usize) << 8) | ((buffer[offset + 2] as usize) << 16);
+            let block_header = buffer[offset] as usize
+                | ((buffer[offset + 1] as usize) << 8)
+                | ((buffer[offset + 2] as usize) << 16);
             offset += 3;
             let last_block = block_header & 1 != 0;
             let block_type = (block_header >> 1) & 0x03;
@@ -1084,13 +1064,11 @@ mod tests {
     use crate::llm::{ContentBlock, Message};
 
     fn writable_temp_root() -> PathBuf {
-        let mut roots = vec![
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("target")
-                .join("session-tests"),
-        ];
+        let mut roots = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("session-tests")];
         roots.push(std::env::temp_dir());
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             roots.push(PathBuf::from(local).join("xgrass-chat").join("test-tmp"));
@@ -1109,7 +1087,10 @@ mod tests {
                 Err(error) => errors.push(format!("{}: {error}", root.display())),
             }
         }
-        panic!("no writable directory for session tests: {}", errors.join("; "));
+        panic!(
+            "no writable directory for session tests: {}",
+            errors.join("; ")
+        );
     }
 
     fn temp_root(name: &str) -> PathBuf {
@@ -1126,7 +1107,10 @@ mod tests {
     fn segment_and_project_keys_are_safe() {
         assert_eq!(encode_segment("a/b"), "a~002Fb");
         assert_eq!(encode_segment(".."), "~002E~002E");
-        assert_eq!(project_key("D:\\Projects\\xgrass-chat"), "--D-Projects-xgrass-chat--");
+        assert_eq!(
+            project_key("D:\\Projects\\xgrass-chat"),
+            "--D-Projects-xgrass-chat--"
+        );
         assert_eq!(project_key("D:/a//b"), "--D-a-b--");
     }
 
@@ -1148,7 +1132,11 @@ mod tests {
             )
             .unwrap();
         session
-            .append("turn/end", json!({ "turn": 1, "reason": { "kind": "completed" } }), AppendOptions::default())
+            .append(
+                "turn/end",
+                json!({ "turn": 1, "reason": { "kind": "completed" } }),
+                AppendOptions::default(),
+            )
             .unwrap();
         let derived = session.derive_messages();
         assert_eq!(derived.len(), 1);
@@ -1164,8 +1152,7 @@ mod tests {
     fn surface_replace_shadows_its_sources() {
         let root = temp_root("replace");
         let config = SessionStoreConfig::new(&root);
-        let mut session =
-            Session::create(config, SessionHeader::new("sess-2", None)).unwrap();
+        let mut session = Session::create(config, SessionHeader::new("sess-2", None)).unwrap();
         let first = session
             .append_surface(
                 "user/message",
@@ -1202,13 +1189,9 @@ mod tests {
     fn assistant_usage_is_aggregated_by_route() {
         let root = temp_root("usage");
         let config = SessionStoreConfig::new(&root);
-        let mut session =
-            Session::create(config, SessionHeader::new("sess-3", None)).unwrap();
-        let message = Message::assistant(
-            vec![ContentBlock::text("hi")],
-            "deepseek",
-            "deepseek-chat",
-        );
+        let mut session = Session::create(config, SessionHeader::new("sess-3", None)).unwrap();
+        let message =
+            Message::assistant(vec![ContentBlock::text("hi")], "deepseek", "deepseek-chat");
         session
             .append(
                 "assistant/message",
@@ -1245,8 +1228,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(LEASE_FILENAME), b"").unwrap();
         let config = SessionStoreConfig::new(&root);
-        let session =
-            Session::create(config, SessionHeader::new("sess-empty", None)).unwrap();
+        let session = Session::create(config, SessionHeader::new("sess-empty", None)).unwrap();
         assert!(session.path().exists());
         drop(session);
     }

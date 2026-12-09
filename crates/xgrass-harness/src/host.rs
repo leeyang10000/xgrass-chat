@@ -207,7 +207,11 @@ pub trait HostFs: Send + Sync {
     /// Read a whole text file.
     async fn read_text_file(&self, path: &str) -> Result<String, FileError>;
     /// Read a text file no larger than `max_bytes`.
-    async fn read_text_file_bounded(&self, path: &str, max_bytes: usize) -> Result<String, FileError>;
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String, FileError>;
     /// Read text lines.
     async fn read_text_lines(&self, path: &str) -> Result<Vec<String>, FileError>;
     /// Read raw bytes.
@@ -291,10 +295,7 @@ impl RuntimePaths {
             }
         }
         if let Some(venv) = &self.virtual_env {
-            env.insert(
-                "VIRTUAL_ENV".into(),
-                venv.to_string_lossy().into_owned(),
-            );
+            env.insert("VIRTUAL_ENV".into(), venv.to_string_lossy().into_owned());
         }
     }
 }
@@ -355,7 +356,8 @@ impl StdHostFs {
 
     fn temp_path(&self, suffix: &str) -> PathBuf {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        self.temp_root.join(format!("{}-{n}{suffix}", uuid::Uuid::new_v4()))
+        self.temp_root
+            .join(format!("{}-{n}{suffix}", uuid::Uuid::new_v4()))
     }
 }
 
@@ -746,11 +748,17 @@ mod tests {
         let host = StdHostFs::new(&root);
         host.write_file("a/b.txt", b"one\ntwo").await.unwrap();
         assert_eq!(host.read_text_file("a/b.txt").await.unwrap(), "one\ntwo");
-        assert_eq!(host.read_text_lines("a/b.txt").await.unwrap(), vec!["one", "two"]);
+        assert_eq!(
+            host.read_text_lines("a/b.txt").await.unwrap(),
+            vec!["one", "two"]
+        );
         assert_eq!(host.list_dir("a").await.unwrap(), vec!["b.txt"]);
         assert!(host.exists("a/b.txt").await);
         host.append_file("a/b.txt", b"\nthree").await.unwrap();
-        assert_eq!(host.read_text_file("a/b.txt").await.unwrap(), "one\ntwo\nthree");
+        assert_eq!(
+            host.read_text_file("a/b.txt").await.unwrap(),
+            "one\ntwo\nthree"
+        );
         host.remove("a").await.unwrap();
         assert!(!host.exists("a/b.txt").await);
         host.cleanup().await;

@@ -11,6 +11,7 @@
 //! <workdir>/.xgrass-chat/
 //!   skills/                       # SKILL.md files
 //!   mcp.json
+//!   plans/                        # approved / revised plan markdown
 //!   uploads/                      # attachment copies
 //! ```
 
