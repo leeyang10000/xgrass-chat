@@ -1,6 +1,7 @@
 //! Built-in harness tools.
 
 pub mod fs;
+pub mod present;
 pub mod product;
 pub mod sandbox_gate;
 pub mod search;
@@ -39,6 +40,7 @@ pub fn register_builtin_tools(pipeline: &mut ToolPipeline, options: BuiltinToolO
     pipeline.register(Arc::new(fs::WriteTool));
     pipeline.register(Arc::new(fs::EditTool));
     pipeline.register(Arc::new(fs::ApplyPatchTool));
+    pipeline.register(Arc::new(present::PresentTool));
     pipeline.register(Arc::new(search::GlobTool));
     pipeline.register(Arc::new(search::GrepTool));
     pipeline.register(Arc::new(shell::BashTool::new(options.jobs.clone())));

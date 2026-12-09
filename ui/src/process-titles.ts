@@ -13,6 +13,7 @@ export type ProcessKind =
   | "readImage"
   | "write"
   | "edit"
+  | "present"
   | "search"
   | "commands"
   | "code"
@@ -31,6 +32,7 @@ const DONE: Record<ProcessKind, string> = {
   readImage: "process.done.readImage",
   write: "process.done.write",
   edit: "process.done.edit",
+  present: "process.done.present",
   search: "process.done.search",
   commands: "process.done.commands",
   code: "process.done.code",
@@ -50,6 +52,7 @@ const LIVE: Record<ProcessKind, string> = {
   readImage: "process.live.readImage",
   write: "process.live.write",
   edit: "process.live.edit",
+  present: "process.live.present",
   search: "process.live.search",
   commands: "process.live.commands",
   code: "process.live.code",
@@ -67,6 +70,7 @@ const ORDER: ProcessKind[] = [
   "commands",
   "edit",
   "write",
+  "present",
   "read",
   "readImage",
   "search",
@@ -90,6 +94,7 @@ export function processKind(step: Step): ProcessKind {
   if (name === "grep" || name === "glob" || name.endsWith("_inspect")) return "search";
   if (name === "write") return "write";
   if (name === "edit" || name === "apply_patch") return "edit";
+  if (name === "present") return "present";
   if (
     name === "bash" ||
     name === "powershell" ||
@@ -223,6 +228,7 @@ const COUNT_BUCKET: Record<ProcessKind, CountBucket | null> = {
   readImage: "reads",
   write: "edits",
   edit: "edits",
+  present: "tools",
   search: "tools",
   commands: "commands",
   code: "tools",

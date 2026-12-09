@@ -256,6 +256,8 @@ export interface HistoryTool {
     title?: string;
     path?: string;
     plan?: string;
+    /** Files declared by `present` for this turn. */
+    files?: PresentedFile[];
   } | null;
 }
 
@@ -541,6 +543,14 @@ export interface PlanCard {
   plan?: string;
 }
 
+/** One file declared by `present`; the turn tail shows it as a card. */
+export interface PresentedFile {
+  /** Absolute path of the existing file. */
+  path: string;
+  /** Short user-facing label shown under the file name. */
+  description?: string;
+}
+
 /** One settled `ask_user_question` result shown as its own transcript card. */
 export interface QuestionResult {
   id: string;
@@ -596,6 +606,8 @@ export interface AssistantEntry {
   cards: ScheduleRecord[];
   /** Persisted `exit_plan_mode` markdown files, newest revision only. */
   planCards: PlanCard[];
+  /** Files declared by `present`, in declaration order with later paths winning. */
+  presented: PresentedFile[];
   /** Answered/skipped `ask_user_question` cards, in tool order. */
   questions: QuestionResult[];
   live: boolean;

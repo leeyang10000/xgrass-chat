@@ -2944,6 +2944,61 @@ button {
   background: var(--blue-soft);
 }
 
+/* -------------------------------------------------------- presented files */
+
+.presented-files {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  margin-top: 8px;
+}
+
+.presented-files-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.presented-files-grid[data-single="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.presented-files .plan-file-card {
+  min-width: 0;
+  margin-top: 0;
+}
+
+.presented-files-toggle {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tertiary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.presented-files-toggle:hover {
+  background: var(--hover);
+  color: var(--secondary);
+}
+
+@media (max-width: 720px) {
+  .presented-files-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .schedule-detail {
   margin-top: 10px;
   padding-top: 10px;

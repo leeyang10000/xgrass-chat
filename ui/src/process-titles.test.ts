@@ -116,6 +116,13 @@ test("processKind maps inject and shell tools", () => {
   assert.equal(processKind(tool("skill")), "tools");
 });
 
+test("present reads as a delivery in process titles", () => {
+  assert.equal(processKind(tool("present")), "present");
+  assert.equal(groupTitle([tool("present")], t), "已交付文件");
+  assert.equal(liveGroupTitle([tool("present", true)], t), "正在交付");
+  assert.equal(groupTitle([tool("present")], en), "Delivered files");
+});
+
 test("settled activity is the ranked first kind", () => {
   assert.equal(groupActivity([thinking(), tool("bash")], false), "commands");
   assert.equal(groupActivity([thinking()], true), "thinking");

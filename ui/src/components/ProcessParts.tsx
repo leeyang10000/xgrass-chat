@@ -43,6 +43,7 @@ const PROCESS_ICON: Record<ProcessKind, IconName> = {
   readImage: "read",
   write: "edit",
   edit: "edit",
+  present: "list",
   search: "wrench",
   commands: "terminal",
   code: "terminal",

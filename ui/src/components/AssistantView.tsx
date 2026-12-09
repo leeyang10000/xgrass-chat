@@ -17,6 +17,7 @@ import { Markdown } from "./Markdown";
 import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
+import { PresentedFiles } from "./PresentedFiles";
 import {
   MessageActions,
   ProcessGroupHeader,
@@ -252,6 +253,12 @@ export const AssistantView = memo(function AssistantView({
       )}
 
       {lastProcessIndex === -1 ? cards : null}
+
+      {entry.presented.length > 0 ? (
+        <div className="card-row card-row-stretch">
+          <PresentedFiles files={entry.presented} />
+        </div>
+      ) : null}
 
       {aborted ? (
         <div className="stopped-note">

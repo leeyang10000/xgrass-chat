@@ -1,5 +1,6 @@
 import type { IconName } from "./icons";
 import type { Translator } from "./locale/translate";
+import { fileBasename } from "./present";
 
 export function toDate(value: number | string | null | undefined): Date {
   if (typeof value === "number") return new Date(value);
@@ -143,6 +144,21 @@ export function toolPresentation(
       return { title: toolTitle(running, "tool.write", t), summary: shortText(path) };
     case "edit":
       return { title: toolTitle(running, "tool.edit", t), summary: shortText(path) };
+    case "present": {
+      const files = Array.isArray(value.files) ? value.files : [];
+      const names = files
+        .map((file) =>
+          file && typeof file === "object"
+            ? (file as { path?: unknown }).path
+            : undefined,
+        )
+        .filter((name): name is string => typeof name === "string" && name !== "")
+        .map(fileBasename);
+      return {
+        title: toolTitle(running, "tool.present", t),
+        summary: shortText(names.join(", ") || firstLine(resultText)),
+      };
+    }
     case "ask_user_question": {
       const questions = Array.isArray(value.questions) ? value.questions : [];
       const first = questions[0] as
@@ -244,6 +260,8 @@ export function iconForTool(name: string): IconName {
     case "write":
     case "edit":
       return "edit";
+    case "present":
+      return "list";
     case "ask_user_question":
       return "help";
     case "schedule_create":

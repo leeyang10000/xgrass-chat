@@ -6,6 +6,7 @@ import type {
   HistoryPayload,
   HistoryTool,
   PlanCard,
+  PresentedFile,
   ProcessBlock,
   QuestionAnswer,
   QuestionResult,
@@ -19,6 +20,7 @@ import type {
 } from "./types";
 import { answersSkipped, questionTitle } from "./question.ts";
 import { planCardFromTool } from "./plan.ts";
+import { mergePresentedFiles, presentedFromTool } from "./present.ts";
 import { jobToolStep, startTool } from "./turns.ts";
 
 type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
@@ -216,11 +218,13 @@ function messageBlocks(
   blocks: TurnBlock[];
   cards: ScheduleRecord[];
   planCards: PlanCard[];
+  presented: PresentedFile[];
   questions: QuestionResult[];
 } {
   const blocks: TurnBlock[] = [];
   const cards: ScheduleRecord[] = [];
   const planCards: PlanCard[] = [];
+  let presented: PresentedFile[] = [];
   const questions: QuestionResult[] = [];
   const steps: Step[] = [];
   const base = `history-${entryIndex}`;
@@ -245,6 +249,10 @@ function messageBlocks(
       // A revision makes the newer card authoritative.
       planCards.splice(0, planCards.length, planCard);
     }
+    const files = presentedFromTool(tool);
+    if (files.length > 0) {
+      presented = mergePresentedFiles(presented, files);
+    }
     const question = questionFromTool(tool, item.timestamp);
     if (question && !questions.some((value) => value.id === question.id)) {
       questions.push(question);
@@ -258,7 +266,7 @@ function messageBlocks(
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards, planCards, questions };
+  return { blocks, cards, planCards, presented, questions };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -312,6 +320,7 @@ export function historyToEntries(payload: HistoryPayload): {
           ],
           cards: [],
           planCards: [],
+          presented: [],
           questions: [],
           live: false,
           startedAt: item.timestamp,
@@ -367,7 +376,7 @@ export function historyToEntries(payload: HistoryPayload): {
     }
 
     const entryIndex = index++;
-    const { blocks, cards, planCards, questions } = messageBlocks(item, entryIndex);
+    const { blocks, cards, planCards, presented, questions } = messageBlocks(item, entryIndex);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
     const usage = item.usage;
@@ -396,6 +405,7 @@ export function historyToEntries(payload: HistoryPayload): {
           ),
         ],
         planCards: planCards.length > 0 ? planCards : previous.planCards,
+        presented: mergePresentedFiles(previous.presented, presented),
         questions: [
           ...previous.questions,
           ...questions.filter(
@@ -416,6 +426,7 @@ export function historyToEntries(payload: HistoryPayload): {
       blocks,
       cards,
       planCards,
+      presented,
       questions,
       live: false,
       startedAt: item.timestamp,

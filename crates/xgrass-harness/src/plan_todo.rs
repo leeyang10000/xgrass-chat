@@ -123,6 +123,7 @@ impl PlanMode {
 pub const PLAN_READ_ONLY_TOOLS: &[&str] = &[
     "read",
     "read_image",
+    "present",
     "glob",
     "grep",
     "web_search",

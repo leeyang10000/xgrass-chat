@@ -1,0 +1,49 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  fileBasename,
+  mergePresentedFiles,
+  presentedFromDetails,
+  presentedTypeLabel,
+} from "./present.ts";
+import type { PresentedFile } from "./types";
+
+test("presented files keep declaration order and later paths win", () => {
+  const current: PresentedFile[] = [
+    { path: "C:/out/report.md", description: "Draft" },
+    { path: "C:/out/chart.png" },
+  ];
+  const merged = mergePresentedFiles(current, [
+    { path: "C:/out/notes.txt", description: "Notes" },
+    { path: "C:/out/report.md", description: "Final report" },
+  ]);
+  assert.deepEqual(merged, [
+    { path: "C:/out/report.md", description: "Final report" },
+    { path: "C:/out/chart.png" },
+    { path: "C:/out/notes.txt", description: "Notes" },
+  ]);
+  assert.equal(mergePresentedFiles(current, []), current);
+});
+
+test("tool metadata accepts only non-empty path entries", () => {
+  assert.deepEqual(
+    presentedFromDetails({
+      files: [
+        { path: " C:/out/report.docx ", description: " Final deliverable " },
+        { path: "  " },
+        { description: "no path" },
+        "nope",
+      ],
+    }),
+    [{ path: "C:/out/report.docx", description: "Final deliverable" }],
+  );
+  assert.deepEqual(presentedFromDetails(null), []);
+});
+
+test("names and type labels use Windows and POSIX paths", () => {
+  assert.equal(fileBasename("C:\\out\\deck.pptx"), "deck.pptx");
+  assert.equal(fileBasename("/tmp/weather.py"), "weather.py");
+  assert.equal(presentedTypeLabel("C:/out/deck.pptx", "File"), "PowerPoint");
+  assert.equal(presentedTypeLabel("C:/out/model.xyz", "File"), "XYZ");
+  assert.equal(presentedTypeLabel("C:/out/LICENSE", "File"), "File");
+});

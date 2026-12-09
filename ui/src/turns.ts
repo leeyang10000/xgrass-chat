@@ -10,6 +10,7 @@ import type {
   InjectStep,
   JobView,
   PlanCard,
+  PresentedFile,
   ProcessBlock,
   QuestionResult,
   Step,
@@ -17,6 +18,7 @@ import type {
   TodoItem,
   TurnBlock,
 } from "./types.ts";
+import { mergePresentedFiles } from "./present.ts";
 
 let count = 0;
 
@@ -33,6 +35,7 @@ export function newAssistant(): AssistantEntry {
     blocks: [],
     cards: [],
     planCards: [],
+    presented: [],
     questions: [],
     live: true,
     startedAt: Date.now(),
@@ -58,6 +61,16 @@ export function addPlanCard(assistant: AssistantEntry, card: PlanCard): Assistan
   const last = assistant.planCards[assistant.planCards.length - 1];
   if (last?.id === card.id) return assistant;
   return { ...assistant, planCards: [card] };
+}
+
+/** Register files declared by `present` on the turn that owns the tool call. */
+export function addPresentedFiles(
+  assistant: AssistantEntry,
+  files: PresentedFile[],
+): AssistantEntry {
+  if (files.length === 0) return assistant;
+  const presented = mergePresentedFiles(assistant.presented, files);
+  return presented === assistant.presented ? assistant : { ...assistant, presented };
 }
 
 /** The process steps of every group, in transcript order. */

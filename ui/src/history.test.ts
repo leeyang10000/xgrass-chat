@@ -320,6 +320,77 @@ test("a settled subagent restores its delegation card", () => {
   assert.equal(step.subagent?.tools[0]?.name, "read");
 });
 
+test("a present tool restores its path and description in the turn", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "p1",
+            name: "present",
+            args: { files: [{ path: "C:/out/report.md" }] },
+            content: "Presented C:/out/report.md",
+            details: {
+              files: [
+                { path: "C:/out/report.md", description: "Final report" },
+                { path: "C:/out/deck.pptx", description: "Slide deck" },
+              ],
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(entry.presented, [
+    { path: "C:/out/report.md", description: "Final report" },
+    { path: "C:/out/deck.pptx", description: "Slide deck" },
+  ]);
+});
+
+test("a later present call overrides the same path and keeps turn order", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "p1",
+            name: "present",
+            args: {},
+            details: {
+              files: [
+                { path: "C:/out/a.md", description: "First" },
+                { path: "C:/out/b.md", description: "Second" },
+              ],
+            },
+          },
+        ],
+      }),
+      assistant({
+        tools: [
+          {
+            id: "p2",
+            name: "present",
+            args: {},
+            details: {
+              files: [{ path: "C:/out/a.md", description: "Revised" }],
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(entry.presented, [
+    { path: "C:/out/a.md", description: "Revised" },
+    { path: "C:/out/b.md", description: "Second" },
+  ]);
+});
+
 test("a stored plan file restores its transcript card with path and title", () => {
   const { entries } = historyToEntries(
     payload([

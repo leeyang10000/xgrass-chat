@@ -35,6 +35,7 @@ import { UserTerminalPanel } from "./components/UserTerminalPanel";
 import { Icon } from "./icons";
 import {
   addPlanCard,
+  addPresentedFiles,
   addQuestionResult,
   appendText,
   appendThinking,
@@ -59,6 +60,7 @@ import {
   withLiveAssistant,
 } from "./turns";
 import { planCardFromDetails } from "./plan";
+import { presentedFromDetails } from "./present";
 
 function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
   const index = assistant.cards.findIndex((value) => value.id === schedule.id);
@@ -691,6 +693,10 @@ export default function App() {
         case "tool-end": {
           const schedule = scheduleFromDetails(event.details, event.tool_name);
           const planCard = planCardFromDetails(event.details, event.tool_call_id);
+          const presented =
+            event.tool_name === "present"
+              ? presentedFromDetails(event.details)
+              : [];
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
               const next = updateTool(assistant, event.tool_call_id, (step) => ({
@@ -701,7 +707,10 @@ export default function App() {
                 details: event.details || step.details,
               }));
               const withSchedule = schedule ? addCard(next, schedule) : next;
-              return planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
+              const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
+              return presented.length > 0
+                ? addPresentedFiles(withPlan, presented)
+                : withPlan;
             }),
           );
           break;
