@@ -17,6 +17,8 @@ export interface QueuedMessage {
   text: string;
   files: File[];
   mentions: WorkspaceMention[];
+  /** Composed with the `/计划` chip. */
+  plan?: boolean;
   createdAt: number;
 }
 

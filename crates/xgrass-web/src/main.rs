@@ -125,6 +125,9 @@ struct ChatRequest {
     /// Abort the active run and start this message as a fresh turn.
     #[serde(default)]
     now: bool,
+    /// The message was composed with the `/计划` chip.
+    #[serde(default)]
+    plan: bool,
 }
 
 async fn chat(
@@ -134,12 +137,20 @@ async fn chat(
     let result = if request.now {
         state
             .service
-            .send_user_message_now(request.text, request.attachments, request.mentions)
+            .send_user_message_now(
+                request.text,
+                request.attachments,
+                request.mentions,
+                request.plan,
+            )
             .await
     } else {
-        state
-            .service
-            .send_user_message(request.text, request.attachments, request.mentions)
+        state.service.send_user_message(
+            request.text,
+            request.attachments,
+            request.mentions,
+            request.plan,
+        )
     };
     match result {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
@@ -156,7 +167,7 @@ async fn steer(
 ) -> impl IntoResponse {
     match state
         .service
-        .steer_user_message(request.text, request.attachments, request.mentions)
+        .steer_user_message(request.text, request.attachments, request.mentions, request.plan)
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (

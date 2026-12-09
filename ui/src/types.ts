@@ -293,6 +293,8 @@ export type HistoryItem =
       timestamp: number;
       attachments?: AttachmentRef[];
       reminder?: ReminderRef | null;
+      /** The message was composed with the `/计划` chip. */
+      plan?: boolean;
     }
   | {
       role: "job";
@@ -520,6 +522,18 @@ export interface PlanReviewAsk {
   title: string;
 }
 
+/** One settled `ask_user_question` result shown as its own transcript card. */
+export interface QuestionResult {
+  id: string;
+  /** Short heading (`header`) when the question declared one. */
+  title: string;
+  questions: QuestionSpec[];
+  answers: QuestionAnswer[];
+  /** Every question was left empty, so the card reads `已跳过`. */
+  skipped: boolean;
+  timestamp: number;
+}
+
 export interface UserEntry {
   kind: "user";
   id: string;
@@ -527,6 +541,8 @@ export interface UserEntry {
   timestamp: number;
   attachments?: AttachmentRef[];
   queued?: boolean;
+  /** Composed with the `/计划` chip; rendered as a chip inside the bubble. */
+  plan?: boolean;
 }
 
 export interface ReminderEntry {
@@ -571,6 +587,8 @@ export interface AssistantEntry {
   id: string;
   blocks: TurnBlock[];
   cards: ScheduleRecord[];
+  /** Answered/skipped `ask_user_question` cards, in tool order. */
+  questions: QuestionResult[];
   live: boolean;
   startedAt: number;
   durationMs?: number;

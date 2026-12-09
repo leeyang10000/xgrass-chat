@@ -14,6 +14,7 @@ import { processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
 import { Markdown } from "./Markdown";
+import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
 import {
   MessageActions,
@@ -146,9 +147,14 @@ export const AssistantView = memo(function AssistantView({
     (last, block, index) => (block.kind === "process" ? index : last),
     -1,
   );
-  const cards = entry.cards.map((schedule) => (
-    <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
-  ));
+  const cards = [
+    ...entry.cards.map((schedule) => (
+      <ScheduleCard key={schedule.id} schedule={schedule} tone="created" />
+    )),
+    ...entry.questions.map((result) => (
+      <QuestionResultCard key={result.id} result={result} />
+    )),
+  ];
 
   // The latest completed turn stays open; sending the next message folds it.
   useEffect(() => {

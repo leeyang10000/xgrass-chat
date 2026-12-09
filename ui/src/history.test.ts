@@ -339,6 +339,115 @@ test("a user row separates assistant turns", () => {
   );
 });
 
+test("a user row restores the plan chip flag", () => {
+  const { entries } = historyToEntries(
+    payload([
+      {
+        role: "user",
+        text: "整理发布步骤",
+        timestamp: 9,
+        plan: true,
+      },
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "user");
+  if (entry.kind !== "user") return;
+  assert.equal(entry.plan, true);
+});
+
+test("an answered question becomes its own card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        timestamp: 77,
+        tools: [
+          {
+            id: "q1",
+            name: "ask_user_question",
+            args: {
+              questions: [
+                {
+                  id: "confirm",
+                  header: "确认",
+                  question: "确认「富士达」？",
+                  options: [{ label: "是" }],
+                },
+              ],
+            },
+            content: JSON.stringify({
+              answers: [{ id: "confirm", selected: ["是"] }],
+            }),
+          },
+        ],
+      }),
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.questions.length, 1);
+  const card = entry.questions[0];
+  assert.equal(card.id, "q1");
+  assert.equal(card.title, "确认");
+  assert.equal(card.questions[0]?.question, "确认「富士达」？");
+  assert.deepEqual(card.answers, [{ id: "confirm", selected: ["是"] }]);
+  assert.equal(card.skipped, false);
+  assert.equal(card.timestamp, 77);
+});
+
+test("a skipped question card survives a reload", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "q1",
+            name: "ask_user_question",
+            args: {
+              questions: [{ id: "confirm", question: "继续吗？" }],
+            },
+            content: JSON.stringify({ answers: [{ id: "confirm", selected: [] }] }),
+          },
+        ],
+      }),
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.questions[0]?.skipped, true);
+});
+
+test("a cancelled question still renders a skipped card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "q1",
+            name: "ask_user_question",
+            args: {
+              questions: [{ id: "confirm", question: "继续吗？" }],
+            },
+            content: "question was cancelled",
+            isError: true,
+          },
+        ],
+      }),
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.questions[0]?.skipped, true);
+  assert.deepEqual(entry.questions[0]?.answers, []);
+});
+
 test("a stored job becomes a card without a user bubble", () => {
   const { entries } = historyToEntries({
     messages: [

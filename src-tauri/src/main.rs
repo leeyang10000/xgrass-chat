@@ -76,16 +76,20 @@ async fn chat_send(
     attachments: Option<Vec<AttachmentInput>>,
     mentions: Option<Vec<WorkspaceMention>>,
     now: Option<bool>,
+    plan: Option<bool>,
 ) -> Result<(), String> {
     let attachments = attachments.unwrap_or_default();
     let mentions = mentions.unwrap_or_default();
+    let plan = plan.unwrap_or(false);
     if now.unwrap_or(false) {
         state
             .service
-            .send_user_message_now(text, attachments, mentions)
+            .send_user_message_now(text, attachments, mentions, plan)
             .await
     } else {
-        state.service.send_user_message(text, attachments, mentions)
+        state
+            .service
+            .send_user_message(text, attachments, mentions, plan)
     }
 }
 
@@ -136,11 +140,13 @@ fn chat_steer(
     text: String,
     attachments: Option<Vec<AttachmentInput>>,
     mentions: Option<Vec<WorkspaceMention>>,
+    plan: Option<bool>,
 ) -> Result<(), String> {
     state.service.steer_user_message(
         text,
         attachments.unwrap_or_default(),
         mentions.unwrap_or_default(),
+        plan.unwrap_or(false),
     )
 }
 

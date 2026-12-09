@@ -82,15 +82,16 @@ export const transport = {
     files: File[] = [],
     mentions: WorkspaceMention[] = [],
     now = false,
+    plan = false,
   ): Promise<void> {
     const attachments = await toAttachmentInputs(files);
     if (isTauri) {
-      await invoke("chat_send", { text, attachments, mentions, now });
+      await invoke("chat_send", { text, attachments, mentions, now, plan });
       return;
     }
     const data = await request<{ ok?: boolean; error?: string }>("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, attachments, mentions, now }),
+      body: JSON.stringify({ text, attachments, mentions, now, plan }),
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
@@ -100,15 +101,16 @@ export const transport = {
     text: string,
     files: File[] = [],
     mentions: WorkspaceMention[] = [],
+    plan = false,
   ): Promise<void> {
     const attachments = await toAttachmentInputs(files);
     if (isTauri) {
-      await invoke("chat_steer", { text, attachments, mentions });
+      await invoke("chat_steer", { text, attachments, mentions, plan });
       return;
     }
     const data = await request<{ ok?: boolean; error?: string }>("/api/steer", {
       method: "POST",
-      body: JSON.stringify({ text, attachments, mentions }),
+      body: JSON.stringify({ text, attachments, mentions, plan }),
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },

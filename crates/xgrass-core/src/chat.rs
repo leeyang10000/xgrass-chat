@@ -776,7 +776,7 @@ impl ChatService {
     }
 
     pub fn send_user_text(&self, text: impl Into<String>) -> Result<(), String> {
-        self.send_user_message(text, Vec::new(), Vec::new())
+        self.send_user_message(text, Vec::new(), Vec::new(), false)
     }
 
     pub async fn send_user_message_now(
@@ -784,6 +784,7 @@ impl ChatService {
         text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
         mentions: Vec<WorkspaceMention>,
+        plan: bool,
     ) -> Result<(), String> {
         let text = text.into();
         if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
@@ -799,7 +800,7 @@ impl ChatService {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        self.send_user_message(text, attachments, mentions)
+        self.send_user_message(text, attachments, mentions, plan)
     }
 
     pub fn send_user_message(
@@ -807,6 +808,7 @@ impl ChatService {
         text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
         mentions: Vec<WorkspaceMention>,
+        plan: bool,
     ) -> Result<(), String> {
         let text = text.into();
         if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
@@ -814,7 +816,7 @@ impl ChatService {
         }
         let runtime = self.inner.runtime.read().expect("runtime lock");
         ensure_provider_configured(&runtime.config)?;
-        let message = build_user_message(&runtime.config, &text, &attachments, &mentions)?;
+        let message = build_user_message(&runtime.config, &text, &attachments, &mentions, plan)?;
         // `/name` gestures are expanded only from user-authored text and are
         // appended after the prompt so the model reads them last.
         let mut messages = vec![message];
@@ -834,6 +836,7 @@ impl ChatService {
         text: impl Into<String>,
         attachments: Vec<AttachmentInput>,
         mentions: Vec<WorkspaceMention>,
+        plan: bool,
     ) -> Result<(), String> {
         let text = text.into();
         if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
@@ -844,7 +847,7 @@ impl ChatService {
         }
         let runtime = self.inner.runtime.read().expect("runtime lock");
         ensure_provider_configured(&runtime.config)?;
-        let message = build_user_message(&runtime.config, &text, &attachments, &mentions)?;
+        let message = build_user_message(&runtime.config, &text, &attachments, &mentions, plan)?;
         drop(runtime);
         self.reset_wake_budget();
         self.inner
@@ -2701,9 +2704,15 @@ fn build_user_message(
     text: &str,
     attachments: &[AttachmentInput],
     mentions: &[WorkspaceMention],
+    plan: bool,
 ) -> Result<Message, String> {
+    let mut source = MessageSource::user();
+    if plan {
+        // Persisted so a reload can draw the `/计划` chip inside the bubble.
+        source.extra.insert("plan".to_string(), Value::Bool(true));
+    }
     if attachments.is_empty() && mentions.is_empty() {
-        return Ok(Message::user(text));
+        return Ok(Message::injected(source, vec![ContentBlock::text(text)]));
     }
     let mut parts: Vec<String> = Vec::new();
     if !text.trim().is_empty() {
@@ -2759,7 +2768,7 @@ fn build_user_message(
     let combined = parts.join("\n");
     let mut content = vec![ContentBlock::text(combined)];
     content.extend(blocks);
-    Ok(Message::injected(MessageSource::user(), content))
+    Ok(Message::injected(source, content))
 }
 
 /// `[references]` plus inline contents for small UTF-8 files and a short
@@ -3042,6 +3051,7 @@ mod tests {
                     kind: "dir".into(),
                 },
             ],
+            false,
         )
         .unwrap();
         let text = message.content()[0].as_text().unwrap();
@@ -3076,6 +3086,7 @@ mod tests {
                 },
             ],
             &[],
+            false,
         )
         .unwrap();
 

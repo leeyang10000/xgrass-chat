@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 use crate::schedule::ScheduleRecord;
 use xgrass_harness::llm::{ContentBlock, Message};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolItem {
@@ -62,6 +66,9 @@ enum TranscriptItem {
         attachments: Vec<AttachmentRef>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reminder: Option<Value>,
+        /// Composed with the `/计划` chip; older sessions have no flag.
+        #[serde(default, skip_serializing_if = "is_false")]
+        plan: bool,
     },
     /// A settled background job. Both the live `ChatEvent::Job` and this
     /// replayed item feed the same `JobCard`, so a reload cannot lose the card.
@@ -147,6 +154,11 @@ pub fn build(
                     timestamp: event.time,
                     attachments,
                     reminder,
+                    plan: source
+                        .extra
+                        .get("plan")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 });
             }
             "assistant/message" => {
@@ -790,6 +802,28 @@ mod tests {
             &[],
         );
         assert_eq!(built["messages"][0]["text"], "[attachments]\nkeep this");
+    }
+
+    #[test]
+    fn a_plan_message_keeps_its_plan_flag() {
+        let mut source = xgrass_harness::llm::MessageSource::user();
+        source.extra.insert("plan".to_string(), json!(true));
+        let built = build(
+            &[event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::injected(
+                    source,
+                    vec![ContentBlock::text("整理发布步骤")],
+                ))
+                .unwrap(),
+            )],
+            &[0],
+            &[],
+        );
+        let user = &built["messages"][0];
+        assert_eq!(user["plan"], true);
+        assert_eq!(user["text"], "整理发布步骤");
     }
 
     #[test]

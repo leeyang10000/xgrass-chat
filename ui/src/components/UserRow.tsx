@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FileCode2, FileImage, FileText } from "lucide-react";
+import { FileCode2, FileImage, FileText, ListTodo } from "lucide-react";
 import type { AttachmentRef, ReminderEntry, UserEntry } from "../types";
 import { formatTime } from "../format";
 import { Icon } from "../icons";
@@ -115,7 +115,19 @@ export function UserRow({
             ))}
           </div>
         ) : null}
-        {entry.text.trim() ? <div className="user-bubble">{entry.text}</div> : null}
+        {entry.text.trim() || entry.plan ? (
+          <div className={`user-bubble${entry.plan ? " user-bubble-plan" : ""}`}>
+            {entry.plan ? (
+              <span className="composer-chip composer-chip-plan user-plan-chip">
+                <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
+                <span className="composer-chip-name">{t("composer.planChip")}</span>
+              </span>
+            ) : null}
+            {entry.text.trim() ? (
+              <span className="user-bubble-text">{entry.text}</span>
+            ) : null}
+          </div>
+        ) : null}
         <div className={`user-meta ${latest ? "is-latest" : ""}`}>
           <span className="user-meta-time">{formatTime(entry.timestamp)}</span>
           {entry.text.trim() ? (

@@ -354,6 +354,8 @@ export const en: Record<LocaleKey, string> = {
   "question.next": "Next question",
   "question.skip": "Skip",
   "question.submit": "Submit",
+  "question.resultTitle": "Question",
+  "question.resultSkipped": "Skipped",
 
   "user.queued": "Queued",
 

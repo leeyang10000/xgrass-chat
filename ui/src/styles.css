@@ -1866,6 +1866,10 @@ button {
 }
 
 .user-bubble {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   max-width: 100%;
   padding: 10px 16px;
   border-radius: 19px;
@@ -1877,6 +1881,17 @@ button {
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
+}
+
+.user-bubble-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.user-plan-chip {
+  flex: none;
+  font-size: 11px;
 }
 
 .user-attachments {
@@ -2874,6 +2889,110 @@ button {
 .reminder-row .schedule-card {
   width: 100%;
   margin-top: 0;
+}
+
+/* ------------------------------------------------------- question result */
+
+.question-result-card {
+  margin-top: 8px;
+  max-width: 560px;
+  padding: 10px 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.02);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.question-result-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow);
+}
+
+.question-result-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.question-result-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 0.5px solid color-mix(in srgb, var(--blue) 14%, transparent);
+  border-radius: 10px;
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.question-result-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.question-result-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-result-title {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.question-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.question-result-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.question-result-question {
+  color: var(--tertiary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.question-result-answer {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.question-result-answer[data-skipped="true"] {
+  color: var(--tertiary);
+  font-style: italic;
+  font-weight: 400;
+}
+
+.question-result-time {
+  flex: none;
+  padding-top: 1px;
+  color: var(--tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .job-card .job-icon {
@@ -4161,7 +4280,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 .input-wrap {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   gap: 3px 5px;
   min-width: 0;
   padding: 0 2px;
@@ -4170,6 +4289,98 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 /* Chips flow on the same line as the text and wrap like inline tokens. */
 .input-chips {
   display: contents;
+}
+
+/* Images keep the thumbnail rail above the chip row. */
+.attachment-list {
+  display: flex;
+  flex: 0 0 100%;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+  padding: 0 2px 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.attachment-list::-webkit-scrollbar {
+  display: none;
+}
+
+.composer-stacked .attachment-list {
+  padding-right: 34px;
+}
+
+/* Image attachments keep a thumbnail tile; only other files become chips. */
+.attachment-thumb {
+  position: relative;
+  flex: none;
+  width: 64px;
+  height: 64px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-soft);
+  cursor: zoom-in;
+}
+
+.attachment-thumb-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.attachment-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.attachment-thumb-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #ffffff;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 110ms ease, background-color 100ms ease;
+}
+
+.attachment-thumb-remove:hover {
+  background: rgba(0, 0, 0, 0.78);
+}
+
+.attachment-thumb:hover .attachment-thumb-remove,
+.attachment-thumb:focus-within .attachment-thumb-remove,
+.attachment-thumb-remove:focus-visible {
+  opacity: 1;
+}
+
+.attachment-thumb-open:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (hover: none) {
+  .attachment-thumb-remove {
+    opacity: 1;
+  }
 }
 
 #input {

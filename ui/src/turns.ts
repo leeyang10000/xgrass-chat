@@ -9,6 +9,7 @@ import type {
   Entry,
   InjectStep,
   ProcessBlock,
+  QuestionResult,
   Step,
   ToolStep,
   TodoItem,
@@ -29,11 +30,21 @@ export function newAssistant(): AssistantEntry {
     id: uid("assistant"),
     blocks: [],
     cards: [],
+    questions: [],
     live: true,
     startedAt: Date.now(),
     finalized: false,
     turnCount: 0,
   };
+}
+
+/** Attach one settled question card to the row that owns the tool call. */
+export function addQuestionResult(
+  assistant: AssistantEntry,
+  question: QuestionResult,
+): AssistantEntry {
+  if (assistant.questions.some((value) => value.id === question.id)) return assistant;
+  return { ...assistant, questions: [...assistant.questions, question] };
 }
 
 /** The process steps of every group, in transcript order. */

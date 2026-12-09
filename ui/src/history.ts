@@ -6,6 +6,9 @@ import type {
   HistoryPayload,
   HistoryTool,
   ProcessBlock,
+  QuestionAnswer,
+  QuestionResult,
+  QuestionSpec,
   ScheduleRecord,
   Step,
   SubagentTrace,
@@ -13,6 +16,7 @@ import type {
   TodoItem,
   TurnBlock,
 } from "./types";
+import { answersSkipped, questionTitle } from "./question.ts";
 
 type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
 
@@ -121,6 +125,82 @@ function subagentFromDetails(
   };
 }
 
+function questionSpecs(value: unknown): QuestionSpec[] {
+  if (!Array.isArray(value)) return [];
+  const specs: QuestionSpec[] = [];
+  value.forEach((raw, index) => {
+    if (!raw || typeof raw !== "object") return;
+    const record = raw as Record<string, unknown>;
+    if (typeof record.question !== "string") return;
+    const options = Array.isArray(record.options)
+      ? record.options.flatMap((option) => {
+          if (!option || typeof option !== "object") return [];
+          const entry = option as Record<string, unknown>;
+          if (typeof entry.label !== "string") return [];
+          return [
+            {
+              label: entry.label,
+              description:
+                typeof entry.description === "string" ? entry.description : undefined,
+            },
+          ];
+        })
+      : [];
+    specs.push({
+      id:
+        typeof record.id === "string" && record.id.trim()
+          ? record.id
+          : `q${index + 1}`,
+      question: record.question,
+      header: typeof record.header === "string" ? record.header : "",
+      options,
+      multi_select: Boolean(record.multi_select),
+    });
+  });
+  return specs;
+}
+
+function questionAnswers(value: unknown): QuestionAnswer[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((raw) => {
+    if (!raw || typeof raw !== "object") return [];
+    const record = raw as Record<string, unknown>;
+    if (typeof record.id !== "string") return [];
+    const selected = Array.isArray(record.selected)
+      ? record.selected.filter((item): item is string => typeof item === "string")
+      : [];
+    return [{ id: record.id, selected }];
+  });
+}
+
+/**
+ * Rebuild an answered or skipped `ask_user_question` from its tool record:
+ * the call args carry the questions and the pretty-JSON result carries the
+ * answers. Cancelled calls have no answers and read as skipped.
+ */
+function questionFromTool(tool: HistoryTool, timestamp: number): QuestionResult | null {
+  if (tool.name !== "ask_user_question") return null;
+  const questions = questionSpecs(tool.args?.questions);
+  if (questions.length === 0) return null;
+  let answers: QuestionAnswer[] = [];
+  if (tool.content) {
+    try {
+      const parsed = JSON.parse(tool.content) as { answers?: unknown };
+      answers = questionAnswers(parsed?.answers);
+    } catch {
+      // A cancelled call reports plain text; the card still says skipped.
+    }
+  }
+  return {
+    id: tool.id,
+    title: questionTitle(questions),
+    questions,
+    answers,
+    skipped: answersSkipped(answers),
+    timestamp,
+  };
+}
+
 /**
  * One stored assistant message is one thinking/tool run followed by its reply.
  * Grouping keeps consecutive messages in one turn, but never reorders their
@@ -129,9 +209,10 @@ function subagentFromDetails(
 function messageBlocks(
   item: AssistantItem,
   entryIndex: number,
-): { blocks: TurnBlock[]; cards: ScheduleRecord[] } {
+): { blocks: TurnBlock[]; cards: ScheduleRecord[]; questions: QuestionResult[] } {
   const blocks: TurnBlock[] = [];
   const cards: ScheduleRecord[] = [];
+  const questions: QuestionResult[] = [];
   const steps: Step[] = [];
   const base = `history-${entryIndex}`;
 
@@ -150,6 +231,10 @@ function messageBlocks(
     if (schedule && !cards.some((value) => value.id === schedule.id)) {
       cards.push(schedule);
     }
+    const question = questionFromTool(tool, item.timestamp);
+    if (question && !questions.some((value) => value.id === question.id)) {
+      questions.push(question);
+    }
   }
 
   if (steps.length > 0) {
@@ -159,7 +244,7 @@ function messageBlocks(
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards };
+  return { blocks, cards, questions };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -240,13 +325,14 @@ export function historyToEntries(payload: HistoryPayload): {
           text: item.text || "",
           timestamp: item.timestamp,
           attachments: item.attachments?.length ? item.attachments : undefined,
+          plan: Boolean(item.plan),
         });
       }
       continue;
     }
 
     const entryIndex = index++;
-    const { blocks, cards } = messageBlocks(item, entryIndex);
+    const { blocks, cards, questions } = messageBlocks(item, entryIndex);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
     const usage = item.usage;
@@ -274,6 +360,12 @@ export function historyToEntries(payload: HistoryPayload): {
             (card) => !previous.cards.some((value) => value.id === card.id),
           ),
         ],
+        questions: [
+          ...previous.questions,
+          ...questions.filter(
+            (question) => !previous.questions.some((value) => value.id === question.id),
+          ),
+        ],
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
         durationMs: durationMs || previous.durationMs,
@@ -287,6 +379,7 @@ export function historyToEntries(payload: HistoryPayload): {
       id: `history-assistant-${entryIndex}`,
       blocks,
       cards,
+      questions,
       live: false,
       startedAt: item.timestamp,
       durationMs,

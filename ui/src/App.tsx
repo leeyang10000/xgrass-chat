@@ -15,12 +15,14 @@ import type {
   ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
+  QuestionResult,
   ScheduleRecord,
   SkillInfo,
   UserEntry,
   WorkspaceMention,
 } from "./types";
 import { extractDraft } from "./mentions";
+import { answersSkipped, questionTitle } from "./question";
 import { parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
@@ -33,6 +35,7 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { UserTerminalPanel } from "./components/UserTerminalPanel";
 import { Icon } from "./icons";
 import {
+  addQuestionResult,
   appendText,
   appendThinking,
   applyContextUsage,
@@ -74,6 +77,21 @@ function scheduleFromDetails(
   const schedules = details.schedules as ScheduleRecord[] | undefined;
   if (schedules && schedules.length === 1) return schedules[0];
   return null;
+}
+
+/** Build the transcript card for one answered (or skipped) question card. */
+function questionResult(
+  request: QuestionAsk,
+  answers: QuestionAnswer[],
+): QuestionResult {
+  return {
+    id: `question-${request.requestId}`,
+    title: questionTitle(request.questions),
+    questions: request.questions,
+    answers,
+    skipped: answersSkipped(answers),
+    timestamp: Date.now(),
+  };
 }
 
 /** Apply a subagent event to the assistant row that owns its delegation card. */
@@ -122,7 +140,7 @@ function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
 function userEntry(
   text: string,
   picked: File[],
-  options: { id?: string; timestamp?: number; queued?: boolean } = {},
+  options: { id?: string; timestamp?: number; queued?: boolean; plan?: boolean } = {},
 ): UserEntry {
   return {
     kind: "user",
@@ -131,6 +149,7 @@ function userEntry(
     timestamp: options.timestamp ?? Date.now(),
     attachments: attachmentRefs(picked),
     queued: options.queued,
+    plan: options.plan,
   };
 }
 
@@ -224,6 +243,7 @@ export default function App() {
     files: File[];
     mentions: WorkspaceMention[];
     entry: UserEntry;
+    plan: boolean;
   } | null>(null);
 
   const loadComposerMeta = useCallback(async () => {
@@ -333,10 +353,12 @@ export default function App() {
         now?: boolean;
         keepDraft?: boolean;
         mentions?: WorkspaceMention[];
+        plan?: boolean;
       } = {},
     ) => {
       const refs = options.mentions ?? [];
-      const entry: UserEntry = options.entry ?? userEntry(text, picked);
+      const plan = options.plan ?? options.entry?.plan ?? false;
+      const entry: UserEntry = options.entry ?? userEntry(text, picked, { plan });
       // Paint the turn immediately so a send failure has a row to land on. An
       // immediate send already painted the user row while aborting; reuse it by
       // id instead of appending a duplicate bubble.
@@ -356,7 +378,7 @@ export default function App() {
       abortedRef.current = false;
       setRunning(true);
       setNow(Date.now());
-      transport.send(text, picked, refs, options.now).catch((error) => {
+      transport.send(text, picked, refs, options.now, plan).catch((error) => {
         if (!options.keepDraft) {
           setFiles((current) => (current.length ? current : picked));
         }
@@ -387,13 +409,14 @@ export default function App() {
       picked: File[],
       entry: UserEntry,
       refs: WorkspaceMention[],
+      plan = false,
     ) => {
       // Commit every delta already received before the new row is inserted, so
       // the interrupted reply keeps everything it has shown instead of losing
       // the last buffered frame to the abort.
       flushDeltas();
       setEntries((previous) => [...previous, entry]);
-      pendingImmediateRef.current = { text, files: picked, mentions: refs, entry };
+      pendingImmediateRef.current = { text, files: picked, mentions: refs, entry, plan };
       abortedRef.current = true;
       setApprovalQueue([]);
       setQuestionQueue([]);
@@ -408,6 +431,7 @@ export default function App() {
           entry: pending.entry,
           now: true,
           mentions: pending.mentions,
+          plan: pending.plan,
         });
       });
     },
@@ -423,10 +447,12 @@ export default function App() {
       entry: userEntry(next.text, next.files, {
         id: next.id,
         timestamp: next.createdAt,
+        plan: next.plan,
       }),
       keepDraft: true,
       now: true,
       mentions: next.mentions,
+      plan: next.plan,
     });
   }, [commitQueue, launch]);
 
@@ -447,6 +473,7 @@ export default function App() {
         userEntry(message.text, message.files, {
           id: message.id,
           timestamp: message.createdAt,
+          plan: message.plan,
         }),
       ),
     ]);
@@ -457,7 +484,12 @@ export default function App() {
       const failed: QueuedMessage[] = [];
       for (const message of pending) {
         try {
-          await transport.steer(message.text, message.files, message.mentions);
+          await transport.steer(
+            message.text,
+            message.files,
+            message.mentions,
+            message.plan,
+          );
         } catch {
           failed.push(message);
         }
@@ -801,6 +833,7 @@ export default function App() {
                 entry: pending.entry,
                 now: true,
                 mentions: pending.mentions,
+                plan: pending.plan,
               });
             } else if (!abortedRef.current && queueRef.current.length > 0) {
               // A manual stop keeps the queue parked until the user resumes it.
@@ -897,6 +930,7 @@ export default function App() {
     text: string,
     picked: File[],
     refs: WorkspaceMention[],
+    plan = false,
   ) => {
     commitQueue([
       ...queueRef.current,
@@ -905,6 +939,7 @@ export default function App() {
         text,
         files: picked,
         mentions: refs,
+        plan,
         createdAt: Date.now(),
       },
     ]);
@@ -919,6 +954,7 @@ export default function App() {
     picked: File[],
     refs: WorkspaceMention[],
     alternate: boolean,
+    plan = false,
   ) => {
     if (!text && picked.length === 0 && refs.length === 0) {
       // Enter on an empty composer resumes a parked queue after a stop.
@@ -929,7 +965,7 @@ export default function App() {
       // Cmd/Ctrl+Enter interjects the whole queue (plus the current draft)
       // instead of waiting for the live run to finish.
       if (text || picked.length > 0 || refs.length > 0) {
-        enqueue(text, picked, refs);
+        enqueue(text, picked, refs, plan);
       }
       interjectQueue();
       return;
@@ -941,26 +977,26 @@ export default function App() {
       if (mode === "now") {
         // Another immediate message is already waiting for the aborted run.
         if (pendingImmediateRef.current) {
-          enqueue(text, picked, refs);
+          enqueue(text, picked, refs, plan);
           return;
         }
         // Paint the message right away; it is handed to the backend once the
         // aborted turn reports `done`, so it starts a fresh run instead of
         // becoming a follow-up.
-        const entry = userEntry(text, picked);
+        const entry = userEntry(text, picked, { plan });
         setDraft("");
         setFiles([]);
         setMentions([]);
         followRef.current = true;
         setShowBack(false);
         scheduleTranscriptFollow();
-        beginImmediate(text, picked, entry, refs);
+        beginImmediate(text, picked, entry, refs, plan);
         return;
       }
-      enqueue(text, picked, refs);
+      enqueue(text, picked, refs, plan);
       return;
     }
-    launch(text, picked, { mentions: refs });
+    launch(text, picked, { mentions: refs, plan });
   };
 
   const submit = (alternate = false, override?: string) => {
@@ -981,7 +1017,7 @@ export default function App() {
       void (async () => {
         await changeMode(command.active);
         const extracted = extractDraft(command.text, mentions);
-        deliver(extracted.text, picked, extracted.mentions, alternate);
+        deliver(extracted.text, picked, extracted.mentions, alternate, command.active);
       })();
       return;
     }
@@ -1058,6 +1094,11 @@ export default function App() {
         queue.filter((item) => item.requestId !== request.requestId),
       );
       setFocusSignal((value) => value + 1);
+      setEntries((previous) =>
+        withLatestAssistant(previous, (assistant) =>
+          addQuestionResult(assistant, questionResult(request, answers)),
+        ),
+      );
       transport.answerQuestion(request.requestId, answers).catch(() => {
         // The run may have been aborted; nothing else to announce.
       });
@@ -1073,6 +1114,11 @@ export default function App() {
       queue.filter((item) => item.requestId !== request.requestId),
     );
     setFocusSignal((value) => value + 1);
+    setEntries((previous) =>
+      withLatestAssistant(previous, (assistant) =>
+        addQuestionResult(assistant, questionResult(request, [])),
+      ),
+    );
     transport.cancelQuestion(request.requestId).catch(() => {
       // The run may have been aborted; nothing else to announce.
     });
@@ -1115,19 +1161,21 @@ export default function App() {
       const entry = userEntry(message.text, message.files, {
         id: message.id,
         timestamp: message.createdAt,
+        plan: message.plan,
       });
       if (!running) {
         launch(message.text, message.files, {
           entry,
           keepDraft: true,
           mentions: message.mentions,
+          plan: message.plan,
         });
         return;
       }
       followRef.current = true;
       setShowBack(false);
       scheduleTranscriptFollow();
-      beginImmediate(message.text, message.files, entry, message.mentions);
+      beginImmediate(message.text, message.files, entry, message.mentions, message.plan);
     },
     [beginImmediate, commitQueue, launch, running, scheduleTranscriptFollow],
   );

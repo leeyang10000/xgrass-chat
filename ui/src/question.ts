@@ -19,6 +19,16 @@ export function emptyDrafts(questions: QuestionSpec[]): Record<string, QuestionD
   );
 }
 
+/** The card heading is the first question's short `header`, when it has one. */
+export function questionTitle(questions: QuestionSpec[]): string {
+  return questions[0]?.header?.trim() || "";
+}
+
+/** A result counts as skipped when no question carries any selected answer. */
+export function answersSkipped(answers: QuestionAnswer[]): boolean {
+  return answers.every((answer) => answer.selected.length === 0);
+}
+
 /** Turn one card's drafts into the payload the blocked tool call expects. */
 export function answersFor(
   questions: QuestionSpec[],

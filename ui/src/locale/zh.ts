@@ -355,6 +355,8 @@ export const zh = {
   "question.next": "下一题",
   "question.skip": "跳过",
   "question.submit": "提交",
+  "question.resultTitle": "提问",
+  "question.resultSkipped": "已跳过",
 
   "user.queued": "已排队",
 
