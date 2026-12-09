@@ -277,9 +277,7 @@ export const en: Record<LocaleKey, string> = {
   "composer.menuFileHint": "Images or documents",
   "composer.menuPlan": "Plan",
   "composer.menuPlanHint": "Draft steps before acting",
-  "composer.planChip": "/plan",
   "composer.planPlaceholder": "Describe your task to generate a plan",
-  "composer.planRemove": "Remove the plan command",
 
   "plan.titleFallback": "Plan",
   "plan.cardMeta": "Plan · Markdown",

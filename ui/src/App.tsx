@@ -1368,6 +1368,7 @@ export default function App() {
         planReview={planReview}
         onAnswerPlanReview={answerPlanReview}
         planActive={mode.active}
+        onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
         onAnswerQuestion={answerQuestion}
         onCancelQuestion={cancelQuestion}

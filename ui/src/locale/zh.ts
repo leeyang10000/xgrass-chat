@@ -278,9 +278,7 @@ export const zh = {
   "composer.menuFileHint": "图片或文档",
   "composer.menuPlan": "计划",
   "composer.menuPlanHint": "先列步骤再执行",
-  "composer.planChip": "/计划",
   "composer.planPlaceholder": "描述你的任务以生成计划",
-  "composer.planRemove": "移除计划命令",
 
   "plan.titleFallback": "计划",
   "plan.cardMeta": "计划 · Markdown",

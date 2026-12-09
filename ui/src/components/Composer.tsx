@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  CircleX,
   FileText,
   Folder,
   ListTodo,
@@ -161,6 +162,7 @@ export function Composer({
   planReview,
   onAnswerPlanReview,
   planActive,
+  onEnterPlan,
   onExitPlan,
 }: {
   running: boolean;
@@ -180,7 +182,7 @@ export function Composer({
   onQueueEdit: (id: string, text: string) => void;
   onQueueRemove: (id: string) => void;
   onQueueSend: (id: string) => void;
-  /** `command` overrides the visible draft, used by the /计划 chip. */
+  /** `command` overrides the visible draft, used to wrap a Plan-mode message. */
   onSend: (alternate?: boolean, command?: string) => void;
   onStop: () => void;
   onSelectModel: (provider: string, model: string) => Promise<boolean>;
@@ -195,7 +197,9 @@ export function Composer({
   onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
   /** The backend Plan mode is on, so the composer shows its plan chip. */
   planActive: boolean;
-  /** Leave Plan mode from the chip's hover ×. */
+  /** Enter Plan mode immediately, from the + menu or the /plan command. */
+  onEnterPlan: () => void;
+  /** Leave Plan mode by clicking the toolbar chip. */
   onExitPlan: () => void;
 }) {
   const { t } = useLocale();
@@ -212,7 +216,6 @@ export function Composer({
   const htmlDropAtRef = useRef(0);
 
   const [expanded, setExpanded] = useState(false);
-  const [planCommand, setPlanCommand] = useState(false);
   const [micSupported, setMicSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [dragDepth, setDragDepth] = useState(0);
@@ -357,8 +360,7 @@ export function Composer({
     };
   }, []);
 
-  const canSend =
-    planCommand || Boolean(value.trim()) || files.length > 0 || mentions.length > 0;
+  const canSend = Boolean(value.trim()) || files.length > 0 || mentions.length > 0;
   const blocked = Boolean(approval) || Boolean(question);
   const dragging = dragDepth > 0;
   blockedRef.current = blocked;
@@ -372,7 +374,7 @@ export function Composer({
   const mentionNeedle = activeMention?.query ?? null;
 
   const query =
-    slashClosed || blocked || mentionOpen || planCommand ? null : slashQuery(value);
+    slashClosed || blocked || mentionOpen ? null : slashQuery(value);
   const builtinCandidates =
     query === null ? [] : filterBuiltinCommands(query);
   const slashCandidates = query === null ? [] : filterSkills(skills, query);
@@ -429,9 +431,9 @@ export function Composer({
 
   const chooseBuiltin = (command: BuiltinSlashCommand) => {
     if (command.name === "plan") {
-      // Picking /plan enters the plan chip instead of typing a command; the
-      // textarea then edits only the task description.
-      setPlanCommand(true);
+      // Picking /plan enters Plan immediately; the textarea then edits only
+      // the task description.
+      onEnterPlan();
       onChange("");
       setCaret(0);
     } else {
@@ -537,16 +539,10 @@ export function Composer({
       setListening(false);
     }
     if (!canSend) return;
-    // The chip is a gesture: it sends `/plan <description>` through the same
-    // parseModeCommand path as a typed command, or just `/plan` when empty.
-    // While Plan is already active the next message is a revision note, so it
-    // goes through the same path and keeps the bubble's plan chip.
+    // While Plan is active the message goes through the same `/plan <body>`
+    // command path as a typed command, so the bubble keeps its plan chip.
     const body = value.trim();
-    const command =
-      planCommand || (planActive && body)
-        ? `/plan${body ? ` ${body}` : ""}`
-        : undefined;
-    setPlanCommand(false);
+    const command = planActive && body ? `/plan ${body}` : undefined;
     onSend(alternate, command);
   };
 
@@ -576,16 +572,31 @@ export function Composer({
   const pickFiles = () => picker.current?.click();
 
   const startPlan = () => {
-    setPlanCommand(true);
+    onEnterPlan();
     setSlashClosed(true);
     setMentionClosed(true);
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
-  const removePlan = () => {
-    setPlanCommand(false);
-    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
-  };
+  const planChip = (
+    <button
+      type="button"
+      className="composer-chip composer-chip-plan composer-plan-chip"
+      aria-label={t("plan.exit")}
+      title={t("plan.exit")}
+      onClick={onExitPlan}
+    >
+      <span className="composer-plan-glyph" aria-hidden="true">
+        <ListTodo
+          className="composer-plan-rest"
+          size={14}
+          strokeWidth={1.9}
+        />
+        <CircleX className="composer-plan-close" size={14} strokeWidth={2} />
+      </span>
+      <span className="composer-chip-name">{t("plan.modeChip")}</span>
+    </button>
+  );
 
   const modelPicker = (
     <ModelPicker
@@ -826,20 +837,8 @@ export function Composer({
           ) : (
             <label className="input-wrap">
               <span className="sr-only">{t("composer.message")}</span>
-              {(planCommand && !planActive) || files.length > 0 || mentions.length > 0 ? (
+              {files.length > 0 || mentions.length > 0 ? (
                 <span className="input-chips">
-                  {planCommand && !planActive ? (
-                    <button
-                      type="button"
-                      className="composer-chip composer-chip-plan"
-                      title={t("composer.planRemove")}
-                      aria-label={t("composer.planRemove")}
-                      onClick={removePlan}
-                    >
-                      <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
-                      <span className="composer-chip-name">{t("composer.planChip")}</span>
-                    </button>
-                  ) : null}
                   <Attachments files={files} onRemove={removeFile} />
                   {mentions.map((mention) => (
                     <span
@@ -874,7 +873,7 @@ export function Composer({
                 rows={1}
                 value={value}
                 placeholder={
-                  planCommand || planActive
+                  planActive
                     ? t("composer.planPlaceholder")
                     : t("composer.placeholder")
                 }
@@ -921,11 +920,6 @@ export function Composer({
                       node.selectionStart === node.selectionEnd &&
                       node.selectionStart === 0
                     ) {
-                      if (planCommand && !value.trim()) {
-                        event.preventDefault();
-                        removePlan();
-                        return;
-                      }
                       if (mentions.length > 0) {
                         event.preventDefault();
                         removeMention(mentions[mentions.length - 1]);
@@ -1030,22 +1024,8 @@ export function Composer({
         <div className="composer-toolbar">
           <div className="toolbar-left">
             <AddMenu onAddFiles={pickFiles} onAddPlan={startPlan} />
-            {planActive ? (
-              <span className="composer-chip composer-chip-plan composer-plan-mode">
-                <button
-                  type="button"
-                  className="composer-chip-remove plan-mode-close"
-                  aria-label={t("plan.exit")}
-                  title={t("plan.exit")}
-                  onClick={onExitPlan}
-                >
-                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
-                </button>
-                <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
-                <span className="composer-chip-name">{t("plan.modeChip")}</span>
-              </span>
-            ) : null}
             {modelPicker}
+            {planActive ? planChip : null}
           </div>
           <div className="toolbar-right">
             {approval || question ? null : (

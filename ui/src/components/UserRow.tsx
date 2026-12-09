@@ -120,7 +120,7 @@ export function UserRow({
             {entry.plan ? (
               <span className="composer-chip composer-chip-plan user-plan-chip">
                 <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
-                <span className="composer-chip-name">{t("composer.planChip")}</span>
+                <span className="composer-chip-name">{t("plan.modeChip")}</span>
               </span>
             ) : null}
             {entry.text.trim() ? (

@@ -4724,10 +4724,9 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   transition: transform 110ms ease, opacity 110ms ease, background 110ms ease;
 }
 
-.send-button:hover {
-  transform: translateY(-1px);
-}
-
+/* No hover lift: moving the circle under a pointer resting on its edge made
+   hover toggle on/off and the button visibly jitter. Press still gives
+   feedback through :active. */
 .send-button:active {
   transform: translateY(0) scale(0.97);
 }
@@ -6044,7 +6043,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   white-space: nowrap;
 }
 
-/* Inline composer chips: /计划, pending files, and @ references. */
+/* Inline composer chips: pending files and @ references. */
 .composer-chip {
   display: inline-flex;
   align-items: center;
@@ -6103,20 +6102,52 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   background: color-mix(in srgb, var(--blue) 16%, transparent);
 }
 
-/* Active Plan mode in the toolbar: the × only appears on hover and exits,
-   while the rest of the chip is inert so a stray click cannot leave Plan. */
-.composer-plan-mode {
-  cursor: default;
-  gap: 3px;
+/* Active Plan mode in the toolbar: one 14px glyph slot holds the plan icon at
+   rest and a circled close on hover/focus, marking the click as "leave Plan". */
+.composer-plan-chip {
+  gap: 4px;
 }
 
-.composer-plan-mode .composer-chip-remove {
-  margin-right: 1px;
+.composer-plan-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
 }
 
-.composer-plan-mode .composer-chip-remove:hover {
-  background: color-mix(in srgb, var(--blue) 18%, transparent);
-  color: var(--blue);
+.composer-plan-close {
+  display: none;
+}
+
+.composer-plan-chip:focus-visible .composer-plan-rest {
+  display: none;
+}
+
+.composer-plan-chip:focus-visible .composer-plan-close {
+  display: block;
+}
+
+@media (hover: hover) {
+  .composer-plan-chip:hover .composer-plan-rest {
+    display: none;
+  }
+
+  .composer-plan-chip:hover .composer-plan-close {
+    display: block;
+  }
+}
+
+/* Touch screens have no hover, so show the exit glyph to keep Plan closable. */
+@media (hover: none) {
+  .composer-plan-rest {
+    display: none;
+  }
+
+  .composer-plan-close {
+    display: block;
+  }
 }
 
 .composer-chip-remove {
