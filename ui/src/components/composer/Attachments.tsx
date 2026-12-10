@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FileCode2, FileImage, FileText, X } from "lucide-react";
 import { useLocale } from "../../lib/locale";
-import { FilePreview, extensionOf, isImageFile } from "../FilePreview";
+import { extensionOf, isImageFile } from "../../preview";
+import { FilePreview } from "../FilePreview";
 import { ImageLightbox } from "../ImageLightbox";
 
 /** The code extensions that earn a code glyph instead of a generic file one. */
@@ -19,6 +20,40 @@ function FileGlyph({ file, size = 12 }: { file: File; size?: number }) {
   return <FileText size={size} strokeWidth={1.7} aria-hidden="true" />;
 }
 
+/** One blob URL per File, so StrictMode's double render never creates two. */
+const thumbUrlCache = new WeakMap<File, string>();
+/** Mount count per URL; StrictMode cleans up before setting up again. */
+const liveThumbUrls = new Map<string, number>();
+
+/** Blob URL that is stable for the lifetime of `file` instead of per render. */
+function useStableThumbUrl(file: File): string {
+  const url = useMemo(() => {
+    const cached = thumbUrlCache.get(file);
+    if (cached !== undefined) return cached;
+    const created = URL.createObjectURL(file);
+    thumbUrlCache.set(file, created);
+    return created;
+  }, [file]);
+
+  useEffect(() => {
+    liveThumbUrls.set(url, (liveThumbUrls.get(url) ?? 0) + 1);
+    return () => {
+      const remaining = (liveThumbUrls.get(url) ?? 1) - 1;
+      if (remaining > 0) liveThumbUrls.set(url, remaining);
+      else liveThumbUrls.delete(url);
+      // Revoke only if no instance re-claimed the URL in the same commit
+      // (StrictMode) and none still mounts it.
+      queueMicrotask(() => {
+        if ((liveThumbUrls.get(url) ?? 0) > 0) return;
+        thumbUrlCache.delete(file);
+        URL.revokeObjectURL(url);
+      });
+    };
+  }, [file, url]);
+
+  return url;
+}
+
 /** One image tile with a translucent remove button over its top-right corner. */
 function ImageAttachment({
   file,
@@ -30,13 +65,7 @@ function ImageAttachment({
   onRemove: (file: File) => void;
 }) {
   const { t } = useLocale();
-  const [url, setUrl] = useState("");
-
-  useEffect(() => {
-    const next = URL.createObjectURL(file);
-    setUrl(next);
-    return () => URL.revokeObjectURL(next);
-  }, [file]);
+  const url = useStableThumbUrl(file);
 
   return (
     <div className="attachment-thumb">
@@ -45,10 +74,9 @@ function ImageAttachment({
         className="attachment-thumb-open"
         title={t("attachment.previewName", { name: file.name })}
         aria-label={t("attachment.previewName", { name: file.name })}
-        disabled={!url}
-        onClick={() => url && onPreview(file, url)}
+        onClick={() => onPreview(file, url)}
       >
-        {url ? <img src={url} alt={file.name} /> : null}
+        <img src={url} alt={file.name} />
       </button>
       <button
         type="button"

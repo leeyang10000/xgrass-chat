@@ -4,9 +4,10 @@
  * cache frozen blocks as React elements.
  *
  * External links reject executable and embedded-document protocols; the
- * Markdown host opens `http(s)` in the system browser. Images require
- * absolute HTTP(S), and raw HTML renders as literal
- * text (no HTML enters the DOM). KaTeX runs without trusted commands.
+ * Markdown host opens `http(s)` in the system browser. Images accept absolute
+ * HTTP(S) plus absolute local image paths served through the attachment
+ * route; raw HTML renders as literal text (no HTML enters the DOM). KaTeX
+ * runs without trusted commands.
  */
 
 import { Fragment, createElement } from "react";
@@ -14,6 +15,7 @@ import type { Key, ReactNode } from "react";
 import clsx from "clsx";
 import type * as Md from "mdast";
 import { normalizeUri } from "micromark-util-sanitize-uri";
+import { imageSrc } from "./image-src";
 import { FenceCodeBlock, FenceMathBlock } from "./FenceBlocks";
 import { renderTexToReact } from "./katex";
 import type {} from "./math";
@@ -63,16 +65,6 @@ function sanitizeUrl(url: string): string {
     // Relative and otherwise unparsable destinations are disallowed alongside
     // disallowed protocols; new URL() has no other failure mode for strings.
     return "";
-  }
-}
-
-function remoteImageUrl(url: string): string | undefined {
-  try {
-    const protocol = new URL(url).protocol;
-    return protocol === "http:" || protocol === "https:" ? url : undefined;
-  } catch {
-    // Same single failure mode as above: not an absolute URL.
-    return undefined;
   }
 }
 
@@ -499,7 +491,7 @@ function inlineCodeHttpUrl(value: string): string | undefined {
 }
 
 function renderImage(url: string, alt: string, key: Key): ReactNode {
-  const src = remoteImageUrl(sanitizeUrl(normalizeUri(url)));
+  const src = imageSrc(url);
   if (src === undefined) return <span key={key} className={css.imageAlt}>{alt}</span>;
   return (
     <img

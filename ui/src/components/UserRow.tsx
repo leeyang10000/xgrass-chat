@@ -6,27 +6,20 @@ import { Icon } from "../icons";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
+import { extensionOf, hasImageExtension } from "../preview";
 import { FilePreview, formatBytes } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
 import { ScheduleCard } from "./ScheduleCard";
 
-const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"]);
 const CODE_EXTENSIONS = new Set([
   "ts", "tsx", "js", "jsx", "rs", "py", "go", "java", "c", "cc", "cpp", "h", "hpp",
   "cs", "rb", "php", "swift", "kt", "sh", "ps1", "css", "scss", "html", "json",
   "toml", "yaml", "yml", "md",
 ]);
 
-function extensionOf(name: string): string {
-  const index = name.lastIndexOf(".");
-  if (index <= 0 || index === name.length - 1) return "";
-  return name.slice(index + 1).toLowerCase();
-}
-
 function AttachmentIcon({ name }: { name: string }) {
-  const extension = extensionOf(name);
-  if (IMAGE_EXTENSIONS.has(extension)) return <FileImage size={22} strokeWidth={1.6} />;
-  if (CODE_EXTENSIONS.has(extension)) return <FileCode2 size={22} strokeWidth={1.6} />;
+  if (hasImageExtension(name)) return <FileImage size={22} strokeWidth={1.6} />;
+  if (CODE_EXTENSIONS.has(extensionOf(name))) return <FileCode2 size={22} strokeWidth={1.6} />;
   return <FileText size={22} strokeWidth={1.6} />;
 }
 
@@ -50,7 +43,7 @@ function AttachmentTile({
   const src =
     attachment.previewUrl ||
     (attachment.path ? transport.attachmentSrc(attachment.path) : "");
-  if (IMAGE_EXTENSIONS.has(extension) && src && !failed) {
+  if (hasImageExtension(attachment.name) && src && !failed) {
     return (
       <button
         type="button"

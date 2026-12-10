@@ -1,4 +1,5 @@
 import type { HistoryTool, PresentedFile } from "./types";
+import { IMAGE_EXTENSIONS } from "./preview.ts";
 
 /**
  * Keep declaration order, but a later declaration of the same path replaces
@@ -112,15 +113,6 @@ const TYPE_LABELS: Record<string, string> = {
   xls: "Excel",
   pptx: "PowerPoint",
   ppt: "PowerPoint",
-  png: "Image",
-  jpg: "Image",
-  jpeg: "Image",
-  gif: "Image",
-  webp: "Image",
-  svg: "Image",
-  bmp: "Image",
-  avif: "Image",
-  ico: "Image",
   mp3: "Audio",
   wav: "Audio",
   ogg: "Audio",
@@ -150,6 +142,8 @@ const TYPE_LABELS: Record<string, string> = {
   sql: "SQL",
   ipynb: "Notebook",
 };
+
+for (const extension of IMAGE_EXTENSIONS) TYPE_LABELS[extension] = "Image";
 
 /** Friendly type name for the card's second line. */
 export function presentedTypeLabel(path: string, fallback: string): string {

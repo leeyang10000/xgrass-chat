@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy, FileCode2, FileImage, FileText, Music, Video, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
@@ -8,6 +8,7 @@ import {
   highlightToHtml,
   subscribeGrammarLoaded,
 } from "../markdown/highlight";
+import { extensionOf, mimeForExtension, previewKind, type PreviewKind } from "../preview";
 import { transport } from "../transport";
 import { Markdown } from "./Markdown";
 import { DocxPreview } from "./preview/DocxPreview";
@@ -15,46 +16,14 @@ import { PdfPreview } from "./preview/PdfPreview";
 import { SlidesPreview } from "./preview/SlidesPreview";
 import { SpreadsheetPreview } from "./preview/SpreadsheetPreview";
 
+export { isImageFile } from "../preview";
+export { extensionOf, previewKind };
+export type { PreviewKind };
+
 /** Largest file the byte routes and parsers accept. */
 export const PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 /** Code/text previews stop at this many characters. */
 const TEXT_MAX_CHARS = 40_000;
-
-const IMAGE_EXTENSIONS = new Set([
-  "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico",
-]);
-const AUDIO_EXTENSIONS = new Set([
-  "mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "weba", "mid", "midi",
-]);
-const VIDEO_EXTENSIONS = new Set([
-  "mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "3gp",
-]);
-const TEXT_EXTENSIONS = new Set([
-  "txt", "text", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "xml",
-  "csv", "tsv", "log", "ini", "conf", "cfg", "env", "html", "htm", "css",
-  "scss", "less", "js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte",
-  "py", "rs", "go", "java", "kt", "kts", "c", "cc", "cpp", "h", "hpp",
-  "cs", "rb", "php", "swift", "sh", "bash", "zsh", "ps1", "bat", "sql",
-  "r", "lua", "pl", "pm", "dart", "scala", "clj", "ex", "exs", "hs", "fs",
-  "vb", "graphql", "gql", "proto", "hcl", "tf", "nix", "gradle", "makefile", "mk",
-]);
-
-export type PreviewKind =
-  | "audio"
-  | "video"
-  | "pdf"
-  | "docx"
-  | "xlsx"
-  | "pptx"
-  | "text"
-  | "image"
-  | "file";
-
-export function extensionOf(name: string): string {
-  const index = name.lastIndexOf(".");
-  if (index <= 0 || index === name.length - 1) return "";
-  return name.slice(index + 1).toLowerCase();
-}
 
 export function formatBytes(size: number): string {
   if (!Number.isFinite(size) || size <= 0) return "0 B";
@@ -67,46 +36,6 @@ export function formatBytes(size: number): string {
   }
   const digits = value >= 10 || unit === 0 ? 0 : 1;
   return `${value.toFixed(digits)} ${units[unit]}`;
-}
-
-export function isImageFile(file: File): boolean {
-  return file.type.startsWith("image/") || IMAGE_EXTENSIONS.has(extensionOf(file.name));
-}
-
-/** Resolve the preview renderer from the extension, falling back to MIME. */
-export function previewKind(name: string, mime = ""): PreviewKind {
-  const extension = extensionOf(name);
-  if (IMAGE_EXTENSIONS.has(extension) || mime.startsWith("image/")) return "image";
-  if (AUDIO_EXTENSIONS.has(extension) || mime.startsWith("audio/")) return "audio";
-  if (VIDEO_EXTENSIONS.has(extension) || mime.startsWith("video/")) return "video";
-  if (extension === "pdf" || mime === "application/pdf") return "pdf";
-  if (
-    extension === "docx" ||
-    mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-  ) {
-    return "docx";
-  }
-  if (
-    extension === "xlsx" ||
-    mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-  ) {
-    return "xlsx";
-  }
-  if (
-    extension === "pptx" ||
-    mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-  ) {
-    return "pptx";
-  }
-  if (
-    TEXT_EXTENSIONS.has(extension) ||
-    mime.startsWith("text/") ||
-    mime.includes("json") ||
-    mime.includes("xml")
-  ) {
-    return "text";
-  }
-  return "file";
 }
 
 function needsBytes(kind: PreviewKind): boolean {
@@ -191,9 +120,85 @@ function stripFrontmatter(text: string): string {
 }
 
 /**
- * One overlay for every non-image attachment. The same component renders a
- * composer's pending `File` (bytes and object URLs live in this process) and a
- * transcript chip opened from history (`path` served by the shell).
+ * Stream an image/audio/video source. `file` and `src` load directly; a
+ * historical `path` goes through the asset protocol and, if that URL fails to
+ * load, is retried as bytes over the same IPC route PDF previews use. That
+ * covers asset-scope rejections and workspaces outside `$HOME`.
+ */
+function useMediaSource({
+  active,
+  file,
+  src,
+  path,
+  mime,
+  name,
+}: {
+  active: boolean;
+  file?: File;
+  src?: string;
+  path?: string;
+  mime?: string;
+  name: string;
+}): { src: string; onError: () => void } {
+  const [fileUrl, setFileUrl] = useState("");
+  const [fallback, setFallback] = useState("");
+  const attempted = useRef(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    attempted.current = false;
+    setFallback("");
+  }, [file, src, path]);
+
+  useEffect(() => {
+    if (!active || !file) {
+      setFileUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setFileUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [active, file]);
+
+  // Paths resolve during render, so a path-only image never paints the file
+  // placeholder for a frame while an effect catches up.
+  const direct = file ? fileUrl : src || (path ? transport.attachmentSrc(path) : "");
+
+  useEffect(() => {
+    if (!fallback) return;
+    return () => URL.revokeObjectURL(fallback);
+  }, [fallback]);
+
+  const onError = useCallback(() => {
+    if (!path || attempted.current || fallback) return;
+    attempted.current = true;
+    void transport
+      .attachmentBytes(path)
+      .then((bytes) => {
+        if (!mounted.current) return;
+        const type = mime || mimeForExtension(name);
+        const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        setFallback(URL.createObjectURL(new Blob([view], type ? { type } : undefined)));
+      })
+      .catch(() => {
+        // Keep the media element's own error state; the card still shows the file.
+      });
+  }, [fallback, mime, name, path]);
+
+  return { src: fallback || direct, onError };
+}
+
+/**
+ * Overlay for an attachment or presented file. A pending composer `File`
+ * (bytes and object URLs live in this process) and a transcript chip opened
+ * from history (`path` served by the shell) share the same viewers.
  */
 export function FilePreview({
   name,
@@ -218,7 +223,14 @@ export function FilePreview({
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(path ?? "");
   const kind = previewKind(name, mime ?? file?.type ?? "");
-  const [mediaUrl, setMediaUrl] = useState("");
+  const media = useMediaSource({
+    active: kind === "image" || kind === "audio" || kind === "video",
+    file,
+    src,
+    path,
+    mime,
+    name,
+  });
   const [bytes, setBytes] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -255,17 +267,6 @@ export function FilePreview({
       document.body.style.overflow = previous;
     };
   }, []);
-
-  // Audio and video stream straight from a URL; only those two need one.
-  useEffect(() => {
-    if (kind !== "audio" && kind !== "video") return;
-    if (file) {
-      const url = URL.createObjectURL(file);
-      setMediaUrl(url);
-      return () => URL.revokeObjectURL(url);
-    }
-    setMediaUrl(src || (path ? transport.attachmentSrc(path) : ""));
-  }, [kind, file, src, path]);
 
   useEffect(() => {
     if (!needsBytes(kind)) return;
@@ -313,21 +314,40 @@ export function FilePreview({
       return <TextPreview name={name} bytes={bytes} />;
     }
     if (kind === "audio") {
-      return mediaUrl ? (
-        <audio className="attachment-preview-media" src={mediaUrl} controls preload="metadata" />
+      return media.src ? (
+        <audio
+          className="attachment-preview-media"
+          src={media.src}
+          controls
+          preload="metadata"
+          onError={media.onError}
+        />
       ) : (
         <div className="attachment-preview-note">{t("attachment.noSource")}</div>
       );
     }
     if (kind === "video") {
-      return mediaUrl ? (
-        <video className="attachment-preview-media" src={mediaUrl} controls preload="metadata" />
+      return media.src ? (
+        <video
+          className="attachment-preview-media"
+          src={media.src}
+          controls
+          preload="metadata"
+          onError={media.onError}
+        />
       ) : (
         <div className="attachment-preview-note">{t("attachment.noSource")}</div>
       );
     }
-    if (kind === "image" && (mediaUrl || src)) {
-      return <img className="attachment-preview-image" src={mediaUrl || src} alt={name} />;
+    if (kind === "image" && media.src) {
+      return (
+        <img
+          className="attachment-preview-image"
+          src={media.src}
+          alt={name}
+          onError={media.onError}
+        />
+      );
     }
     return (
       <div className="attachment-preview-file">

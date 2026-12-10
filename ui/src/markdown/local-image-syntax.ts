@@ -1,24 +1,6 @@
 /** Recover standalone local image references with bare spaces without changing code or source offsets. */
 import type { Root, RootContent, PhrasingContent } from "mdast";
-
-const IMAGE_EXTENSIONS = new Set([
-  "avif",
-  "bmp",
-  "gif",
-  "ico",
-  "jpeg",
-  "jpg",
-  "png",
-  "svg",
-  "webp",
-]);
-
-function isImagePath(path: string): boolean {
-  const clean = path.split(/[?#]/u)[0] ?? "";
-  const dot = clean.lastIndexOf(".");
-  if (dot === -1) return false;
-  return IMAGE_EXTENSIONS.has(clean.slice(dot + 1).toLowerCase());
-}
+import { hasImageExtension } from "../preview.ts";
 
 /**
  * Recover only unambiguous, unescaped image-only paragraphs containing a local path with spaces.
@@ -38,7 +20,7 @@ export function recoverLocalImages(root: Root, source: string): Root {
         const pattern =
           /^!\[([^\]\n]*)\]\(((?:\/(?!\/)|\.{1,2}\/|[a-z]:[\\/])[^\n<>()[\]"']+\.[a-z\d]+)\)$/iu;
         const match = pattern.exec(child.value) as [string, string, string] | null;
-        if (match !== null && match[2].includes(" ") && isImagePath(match[2])) {
+        if (match !== null && match[2].includes(" ") && hasImageExtension(match[2])) {
           node.children = [
             { type: "image", alt: match[1], url: match[2], position: child.position },
           ];

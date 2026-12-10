@@ -44,6 +44,9 @@ test("names and type labels use Windows and POSIX paths", () => {
   assert.equal(fileBasename("C:\\out\\deck.pptx"), "deck.pptx");
   assert.equal(fileBasename("/tmp/weather.py"), "weather.py");
   assert.equal(presentedTypeLabel("C:/out/deck.pptx", "File"), "PowerPoint");
+  assert.equal(presentedTypeLabel("C:/out/chart.png", "File"), "Image");
+  assert.equal(presentedTypeLabel("C:/out/icon.ico", "File"), "Image");
+  assert.equal(presentedTypeLabel("/tmp/photo.webp", "File"), "Image");
   assert.equal(presentedTypeLabel("C:/out/model.xyz", "File"), "XYZ");
   assert.equal(presentedTypeLabel("C:/out/LICENSE", "File"), "File");
 });

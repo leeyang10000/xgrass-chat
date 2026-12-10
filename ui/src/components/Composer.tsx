@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   CircleX,
@@ -234,7 +234,9 @@ export function Composer({
     };
   }, []);
 
-  useEffect(() => {
+  // Set the height before paint so a keystroke never collapses and regrows the
+  // box, which would flash the thumbnail row sharing the composer's wrap.
+  useLayoutEffect(() => {
     const node = textarea.current;
     if (!node) return;
     node.style.height = "auto";
