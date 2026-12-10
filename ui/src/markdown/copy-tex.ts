@@ -1,3 +1,5 @@
+import { stripCitationLinks } from '../citations'
+
 /** Clipboard projection that copies rendered KaTeX formulas as their TeX source. */
 
 /** The whole formula around a node, including the display wrapper that marks display math. */
@@ -49,5 +51,28 @@ export function copyKatexAsTex(event: ClipboardEvent, root: HTMLElement): void {
   } finally {
     container.remove()
   }
+  event.preventDefault()
+}
+
+/**
+ * Copy the current Markdown selection: formulas as TeX, citation links as the
+ * claim text only. A copy that already has neither stays with the browser.
+ */
+export function copyMarkdownSelection(event: ClipboardEvent, root: HTMLElement): void {
+  copyKatexAsTex(event, root)
+  const data = event.clipboardData
+  if (data === null) return
+  let plain = data.getData('text/plain')
+  if (!plain) {
+    const selection = root.ownerDocument.getSelection()
+    if (selection === null || selection.rangeCount !== 1 || selection.isCollapsed) return
+    if (!root.contains(selection.getRangeAt(0).commonAncestorContainer)) return
+    plain = selection.toString()
+  }
+  const stripped = stripCitationLinks(plain)
+  if (stripped === plain) return
+  data.setData('text/plain', stripped)
+  const html = data.getData('text/html')
+  if (html) data.setData('text/html', stripCitationLinks(html))
   event.preventDefault()
 }

@@ -243,10 +243,12 @@ impl Db {
         let mut todos = Vec::new();
         for row in rows {
             match row {
-                Ok(text) => match serde_json::from_str::<xgrass_harness::plan_todo::TodoItem>(&text) {
-                    Ok(item) => todos.push(item),
-                    Err(error) => warn!("skip invalid todo row: {error}"),
-                },
+                Ok(text) => {
+                    match serde_json::from_str::<xgrass_harness::plan_todo::TodoItem>(&text) {
+                        Ok(item) => todos.push(item),
+                        Err(error) => warn!("skip invalid todo row: {error}"),
+                    }
+                }
                 Err(error) => warn!("read todo row: {error}"),
             }
         }
@@ -254,10 +256,7 @@ impl Db {
     }
 
     /// Replace the persisted checklist with `todos`.
-    pub fn save_todos(
-        &self,
-        todos: &[xgrass_harness::plan_todo::TodoItem],
-    ) -> Result<(), String> {
+    pub fn save_todos(&self, todos: &[xgrass_harness::plan_todo::TodoItem]) -> Result<(), String> {
         let mut conn = self.conn.lock().expect("database lock");
         let transaction = conn
             .transaction()
@@ -270,8 +269,8 @@ impl Db {
                 .prepare("INSERT INTO todos (id, data) VALUES (?1, ?2)")
                 .map_err(|e| format!("prepare todo insert: {e}"))?;
             for item in todos {
-                let text = serde_json::to_string(item)
-                    .map_err(|e| format!("serialize todo: {e}"))?;
+                let text =
+                    serde_json::to_string(item).map_err(|e| format!("serialize todo: {e}"))?;
                 statement
                     .execute(params![item.id, text])
                     .map_err(|e| format!("insert todo: {e}"))?;
@@ -406,10 +405,7 @@ mod tests {
             ..Settings::default()
         };
         db.save_settings(&settings).unwrap();
-        assert_eq!(
-            db.load_settings().unwrap().http_proxy.as_deref(),
-            Some("")
-        );
+        assert_eq!(db.load_settings().unwrap().http_proxy.as_deref(), Some(""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

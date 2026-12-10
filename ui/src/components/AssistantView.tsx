@@ -7,12 +7,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { AssistantEntry, ProcessBlock } from "../types";
+import type { AssistantEntry, Citation, ProcessBlock } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
 import { processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
+import { hasCitationMarks, stripCitationLinks } from "../citations";
+import { CitationFooter } from "./CitationChip";
 import { Markdown } from "./Markdown";
 import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
@@ -33,9 +35,17 @@ const EMPTY_EDGES = { up: false, down: false };
  * Markdown so a burst of deltas grows a few characters per frame instead of
  * landing whole. The ledger still holds the full `text` for copy and usage.
  */
-function ReplyMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+function ReplyMarkdown({
+  text,
+  streaming,
+  citations,
+}: {
+  text: string;
+  streaming: boolean;
+  citations: readonly Citation[];
+}) {
   const shown = useDrainedText(text, streaming, { mode: "pace" });
-  return <Markdown text={shown} streaming={streaming} />;
+  return <Markdown text={shown} streaming={streaming} citations={citations} />;
 }
 
 /** The capped process body with top/bottom fades while it can scroll. */
@@ -247,10 +257,17 @@ export const AssistantView = memo(function AssistantView({
             <ReplyMarkdown
               text={block.text}
               streaming={live && index === blocks.length - 1}
+              citations={entry.citations}
             />
           </div>
         ),
       )}
+
+      {!live && entry.citations.length > 0 && !hasCitationMarks(text) ? (
+        <div className="assistant-content">
+          <CitationFooter citations={entry.citations} />
+        </div>
+      ) : null}
 
       {lastProcessIndex === -1 ? cards : null}
 
@@ -285,7 +302,7 @@ export const AssistantView = memo(function AssistantView({
 
       {!live ? (
         <MessageActions
-          text={text}
+          text={stripCitationLinks(text)}
           timestamp={entry.startedAt}
           metrics={entry.metrics}
           durationMs={entry.durationMs}

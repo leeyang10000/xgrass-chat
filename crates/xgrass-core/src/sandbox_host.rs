@@ -287,11 +287,7 @@ impl HostFs for SandboxedEnv {
         let dir = self.absolute_path(dir);
         let entries = std::fs::read_dir(&dir).map_err(|error| FileError::io(error, &dir))?;
         for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(suffix)
-            {
+            if entry.file_name().to_string_lossy().ends_with(suffix) {
                 return Ok(true);
             }
         }
@@ -304,8 +300,8 @@ impl HostFs for SandboxedEnv {
             Ok(path) => Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                    let parent =
-                        std::fs::canonicalize(parent).map_err(|error| FileError::io(error, parent))?;
+                    let parent = std::fs::canonicalize(parent)
+                        .map_err(|error| FileError::io(error, parent))?;
                     Ok(parent.join(name))
                 } else {
                     Err(FileError::io(error, path))
@@ -352,9 +348,7 @@ impl HostFs for SandboxedEnv {
     async fn create_temp_file(&self) -> Result<PathBuf, FileError> {
         std::fs::create_dir_all(&self.temp_root)
             .map_err(|error| FileError::io(error, &self.temp_root))?;
-        let path = self
-            .temp_root
-            .join(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let path = self.temp_root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
         std::fs::File::create(&path).map_err(|error| FileError::io(error, path.clone()))?;
         self.register_harness_temp(&path);
         Ok(path)
@@ -666,7 +660,11 @@ mod tests {
             .await
             .unwrap();
         std::env::remove_var("XGRASS_SESSION_ID");
-        assert!(!output.stdout.contains("hidden"), "stdout={:?}", output.stdout);
+        assert!(
+            !output.stdout.contains("hidden"),
+            "stdout={:?}",
+            output.stdout
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

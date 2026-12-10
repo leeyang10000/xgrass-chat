@@ -107,7 +107,9 @@ impl ChatSubagentBackend {
             .lock()
             .expect("children lock")
             .values()
-            .filter(|child| *child.status.lock().expect("subagent status lock") == SubagentStatus::Running)
+            .filter(|child| {
+                *child.status.lock().expect("subagent status lock") == SubagentStatus::Running
+            })
             .count()
     }
 
@@ -171,8 +173,8 @@ impl SubagentBackend for ChatSubagentBackend {
         header.origin = Some("subagent".into());
         header.delegation_depth = spec.depth;
         header.is_seeded = spec.fork;
-        let mut session =
-            Session::create(self.session_store.clone(), header).map_err(|error| error.to_string())?;
+        let mut session = Session::create(self.session_store.clone(), header)
+            .map_err(|error| error.to_string())?;
         self.seed_fork(&mut session, spec.fork);
 
         let status = Arc::new(Mutex::new(SubagentStatus::Running));
@@ -279,11 +281,7 @@ impl SubagentBackend for ChatSubagentBackend {
             .values()
             .map(|child| SubagentInfo {
                 name: child.name.clone(),
-                status: child
-                    .status
-                    .lock()
-                    .expect("subagent status lock")
-                    .clone(),
+                status: child.status.lock().expect("subagent status lock").clone(),
                 description: Some(child.description.clone()),
             })
             .collect()
@@ -300,8 +298,8 @@ impl SubagentBackend for ChatSubagentBackend {
         if child.interrupted.load(Ordering::SeqCst) {
             return Err(format!("subagent {name:?} was interrupted"));
         }
-        let running = *child.status.lock().expect("subagent status lock")
-            == SubagentStatus::Running;
+        let running =
+            *child.status.lock().expect("subagent status lock") == SubagentStatus::Running;
         let delivered = agent_message("lead", message);
         let id = delivered.id().to_string();
         let mode = if running {
@@ -331,12 +329,7 @@ impl SubagentBackend for ChatSubagentBackend {
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(value) = self
-                .root_inbox
-                .lock()
-                .expect("root inbox lock")
-                .pop_front()
-            {
+            if let Some(value) = self.root_inbox.lock().expect("root inbox lock").pop_front() {
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
                 return Ok(Some(value));
             }
@@ -459,11 +452,7 @@ struct SettleTarget {
 }
 
 impl SettleTarget {
-    async fn deliver(
-        &self,
-        agent: &AgentLoop,
-        last_reason: &Arc<Mutex<Option<String>>>,
-    ) {
+    async fn deliver(&self, agent: &AgentLoop, last_reason: &Arc<Mutex<Option<String>>>) {
         let reason = last_reason
             .lock()
             .expect("subagent reason lock")
@@ -476,22 +465,18 @@ impl SettleTarget {
         // The parent owns the session lease while it runs, so queue this
         // log-only event; `ChatService::flush_pending_log` writes it on the
         // next turn boundary.
-        self.pending_log
-            .lock()
-            .expect("pending log lock")
-            .push((
-                "subagent/settled".into(),
-                json!({
-                    "name": self.name.clone(),
-                    "childId": self.child_id.clone(),
-                    "status": "inactive",
-                    "reason": reason.clone(),
-                    "text": text,
-                    "tools": child_tool_names(agent),
-                }),
-            ));
-        let notice =
-            subagent_settled_notice(&self.name, &reason, closing.as_deref(), None, None);
+        self.pending_log.lock().expect("pending log lock").push((
+            "subagent/settled".into(),
+            json!({
+                "name": self.name.clone(),
+                "childId": self.child_id.clone(),
+                "status": "inactive",
+                "reason": reason.clone(),
+                "text": text,
+                "tools": child_tool_names(agent),
+            }),
+        ));
+        let notice = subagent_settled_notice(&self.name, &reason, closing.as_deref(), None, None);
         let _ = self.events.send(ChatEvent::SubagentSettled {
             agent: json!({
                 "name": self.name,

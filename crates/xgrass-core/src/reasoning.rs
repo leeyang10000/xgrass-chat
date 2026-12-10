@@ -88,14 +88,17 @@ impl ResolvedReasoning {
 }
 
 fn wire_for(efforts: &[ReasoningEffort], id: &str) -> Option<String> {
-    efforts.iter().find(|effort| effort.id == id).and_then(|effort| {
-        // Off with no wire is the protocol's own off state: nothing travels.
-        if effort.id == "off" {
-            effort.wire.clone()
-        } else {
-            effort.wire.clone().or_else(|| Some(effort.id.clone()))
-        }
-    })
+    efforts
+        .iter()
+        .find(|effort| effort.id == id)
+        .and_then(|effort| {
+            // Off with no wire is the protocol's own off state: nothing travels.
+            if effort.id == "off" {
+                effort.wire.clone()
+            } else {
+                effort.wire.clone().or_else(|| Some(effort.id.clone()))
+            }
+        })
 }
 
 fn catalog_efforts(reasoning: &provider_catalog::CatalogReasoning) -> Vec<ReasoningEffort> {
@@ -272,9 +275,7 @@ pub fn resolve(
         }
     };
 
-    let wire = selected
-        .as_deref()
-        .and_then(|id| wire_for(&efforts, id));
+    let wire = selected.as_deref().and_then(|id| wire_for(&efforts, id));
 
     Ok(ResolvedReasoning {
         efforts,
@@ -293,13 +294,18 @@ mod tests {
         let resolved = resolve("amazon-bedrock", "amazon.nova-lite-v1:0", None, None).unwrap();
         assert!(!resolved.has_reasoning());
         assert!(resolved.selected.is_none());
-        assert!(resolve("amazon-bedrock", "amazon.nova-lite-v1:0", None, Some(ThinkingLevel::High)).is_err());
+        assert!(resolve(
+            "amazon-bedrock",
+            "amazon.nova-lite-v1:0",
+            None,
+            Some(ThinkingLevel::High)
+        )
+        .is_err());
     }
 
     #[test]
     fn catalog_off_is_the_implied_default() {
-        let resolved =
-            resolve("amazon-bedrock", "anthropic.claude-haiku-5-5", None, None).unwrap();
+        let resolved = resolve("amazon-bedrock", "anthropic.claude-haiku-5-5", None, None).unwrap();
         assert!(resolved.has_reasoning());
         assert_eq!(resolved.default_effort.as_deref(), Some("off"));
         assert_eq!(resolved.selected.as_deref(), Some("off"));
@@ -317,7 +323,12 @@ mod tests {
 
     #[test]
     fn an_unknown_requested_level_is_refused() {
-        let error = resolve("anthropic", "claude-fable-5", None, Some(ThinkingLevel::Max));
+        let error = resolve(
+            "anthropic",
+            "claude-fable-5",
+            None,
+            Some(ThinkingLevel::Max),
+        );
         // claude-fable-5 maps max explicitly, so it is offered.
         assert!(error.is_ok());
         let error = resolve(
@@ -349,7 +360,10 @@ mod tests {
 
     #[test]
     fn declared_off_without_a_wire_sends_nothing() {
-        let dict = BTreeMap::from([("off".to_string(), None), ("high".to_string(), Some("high".to_string()))]);
+        let dict = BTreeMap::from([
+            ("off".to_string(), None),
+            ("high".to_string(), Some("high".to_string())),
+        ]);
         let resolved = resolve(
             "custom",
             "think",

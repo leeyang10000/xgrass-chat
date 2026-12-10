@@ -350,6 +350,64 @@ test("a present tool restores its path and description in the turn", () => {
   ]);
 });
 
+test("web_search details restore numbered citations on the turn", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "w1",
+            name: "web_search",
+            args: { query: "rust" },
+            details: {
+              citations: [
+                {
+                  index: 1,
+                  kind: "web",
+                  title: "Rust",
+                  url: "https://www.rust-lang.org/",
+                  snippet: "A language.",
+                  host: "rust-lang.org",
+                },
+                {
+                  index: 2,
+                  kind: "web",
+                  title: "Book",
+                  url: "https://doc.rust-lang.org/book/",
+                  host: "doc.rust-lang.org",
+                },
+              ],
+            },
+          },
+          {
+            id: "w2",
+            name: "web_fetch",
+            args: { url: "https://www.rust-lang.org/" },
+            details: {
+              citations: [
+                {
+                  index: 1,
+                  kind: "web",
+                  title: "Rust",
+                  url: "https://www.rust-lang.org/",
+                  host: "rust-lang.org",
+                },
+              ],
+            },
+          },
+        ],
+        text: "Rust is fast [claim](cite:1).",
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.citations.length, 2);
+  assert.equal(entry.citations[0].url, "https://www.rust-lang.org/");
+  assert.equal(entry.citations[1].index, 2);
+});
+
 test("a later present call overrides the same path and keeps turn order", () => {
   const { entries } = historyToEntries(
     payload([

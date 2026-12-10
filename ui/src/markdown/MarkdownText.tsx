@@ -9,7 +9,8 @@
 import { memo, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import clsx from "clsx";
-import { copyKatexAsTex } from "./copy-tex";
+import { copyMarkdownSelection } from "./copy-tex";
+import { sanitizeStreamingCitations } from "../citations";
 import { IncrementalMarkdownParser } from "./incremental";
 import { parseGfm, parseGfmWithMath } from "./parse";
 import {
@@ -24,6 +25,7 @@ import type {
   MarkdownRenderContext,
   ReferenceTargets,
 } from "./render";
+import type { Citation } from "../types";
 import "katex/dist/katex.min.css";
 import "./tokens.css";
 import css from "./MarkdownText.module.css";
@@ -35,6 +37,7 @@ function renderSettled(
   text: string,
   labels: MarkdownLabels,
   omitHtml: boolean,
+  citations: readonly Citation[] | undefined,
 ): ReactNode[] {
   const root = parseGfmWithMath(text);
   const targets = createReferenceTargets();
@@ -43,6 +46,7 @@ function renderSettled(
     streaming: false,
     labels,
     omitHtml,
+    citations,
     targets,
     footnoteOrder: [],
     footnoteCounts: new Map(),
@@ -80,6 +84,7 @@ class StreamingRenderer {
   constructor(
     private readonly labels: MarkdownLabels,
     readonly omitHtml: boolean,
+    readonly citations: readonly Citation[] | undefined,
   ) {}
 
   /**
@@ -87,8 +92,9 @@ class StreamingRenderer {
    * may re-execute the calling render freely.
    */
   render(text: string): ReactNode[] {
-    if (text === this.lastText) return this.lastRendered;
-    const { frozen, tail, generation } = this.parser.update(text);
+    const safe = sanitizeStreamingCitations(text, true);
+    if (safe === this.lastText) return this.lastRendered;
+    const { frozen, tail, generation } = this.parser.update(safe);
     if (generation !== this.generation) {
       this.generation = generation;
       this.frozenCount = 0;
@@ -115,6 +121,7 @@ class StreamingRenderer {
         streaming: true,
         labels: this.labels,
         omitHtml: this.omitHtml,
+        citations: this.citations,
         targets: frameTargets,
         footnoteOrder: this.frozenFootnoteOrder,
         footnoteCounts: this.frozenFootnoteCounts,
@@ -131,6 +138,7 @@ class StreamingRenderer {
       streaming: true,
       labels: this.labels,
       omitHtml: this.omitHtml,
+      citations: this.citations,
       targets: frameTargets,
       footnoteOrder: [...this.frozenFootnoteOrder],
       footnoteCounts: new Map(this.frozenFootnoteCounts),
@@ -142,7 +150,7 @@ class StreamingRenderer {
     }
     const section = renderFootnoteSection(tailContext);
     if (section !== null) children.push("\n", section);
-    this.lastText = text;
+    this.lastText = safe;
     this.lastRendered = children;
     return this.lastRendered;
   }
@@ -160,6 +168,7 @@ export const MarkdownText = memo(function MarkdownText({
   labels,
   variant = "body",
   omitHtml = false,
+  citations,
   onImageClick,
 }: {
   text: string;
@@ -167,31 +176,35 @@ export const MarkdownText = memo(function MarkdownText({
   labels: MarkdownLabels;
   variant?: "body" | "compact";
   omitHtml?: boolean;
+  citations?: readonly Citation[];
   onImageClick?: (src: string, alt: string) => void;
 }) {
   const streamRef = useRef<StreamingRenderer | null>(null);
   const streamLabelsRef = useRef<MarkdownLabels>(labels);
+  const streamCitationsRef = useRef<readonly Citation[] | undefined>(citations);
   const children = useMemo(() => {
     if (!streaming) {
       streamRef.current = null;
-      return renderSettled(text, labels, omitHtml);
+      return renderSettled(text, labels, omitHtml, citations);
     }
     if (
       streamRef.current === null ||
       streamLabelsRef.current !== labels ||
-      streamRef.current.omitHtml !== omitHtml
+      streamRef.current.omitHtml !== omitHtml ||
+      streamCitationsRef.current !== citations
     ) {
-      streamRef.current = new StreamingRenderer(labels, omitHtml);
+      streamRef.current = new StreamingRenderer(labels, omitHtml, citations);
       streamLabelsRef.current = labels;
+      streamCitationsRef.current = citations;
     }
     return streamRef.current.render(text);
-  }, [text, streaming, labels, omitHtml]);
+  }, [text, streaming, labels, omitHtml, citations]);
   return (
     <div
       className={clsx("markdown", css.markdown, variant === "compact" && css.compact)}
       data-markdown-variant={variant === "compact" ? variant : undefined}
       onCopy={(event) => {
-        copyKatexAsTex(event.nativeEvent, event.currentTarget);
+        copyMarkdownSelection(event.nativeEvent, event.currentTarget);
       }}
       onClick={(event) => {
         if (!onImageClick) return;

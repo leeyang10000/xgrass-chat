@@ -37,6 +37,7 @@ export function newAssistant(): AssistantEntry {
     planCards: [],
     presented: [],
     questions: [],
+    citations: [],
     live: true,
     startedAt: Date.now(),
     finalized: false,

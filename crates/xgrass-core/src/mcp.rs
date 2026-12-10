@@ -139,9 +139,9 @@ impl McpManager {
                             .filter(|kind| !kind.is_empty())
                         {
                             Some("sse") => "sse",
-                            Some("http" | "streamable-http" | "streamable_http" | "streamableHttp") => {
-                                "http"
-                            }
+                            Some(
+                                "http" | "streamable-http" | "streamable_http" | "streamableHttp",
+                            ) => "http",
                             Some("stdio") => "stdio",
                             Some(_) => "stdio",
                             None if server.get("url").and_then(Value::as_str).is_some() => "http",
@@ -608,7 +608,9 @@ fn normalized_config_path(path: &Path) -> Option<PathBuf> {
 }
 
 fn project_config_path(workdir: &Path) -> PathBuf {
-    workdir.join(crate::config::XGRASS_DIR_NAME).join("mcp.json")
+    workdir
+        .join(crate::config::XGRASS_DIR_NAME)
+        .join("mcp.json")
 }
 
 fn resolve_config_path(workdir: &Path) -> Option<PathBuf> {
@@ -699,7 +701,10 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let manager = McpManager::new(dir.clone());
-        let error = manager.list(json!({ "server": "missing" })).await.unwrap_err();
+        let error = manager
+            .list(json!({ "server": "missing" }))
+            .await
+            .unwrap_err();
         assert!(error.contains("unknown MCP server"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1049,7 +1054,10 @@ rl.on('line', (line) => {
             }))
             .await
             .unwrap();
-        assert_eq!(result["content"][0]["text"], serde_json::json!("echo:hello"));
+        assert_eq!(
+            result["content"][0]["text"],
+            serde_json::json!("echo:hello")
+        );
 
         drop(manager);
         let _ = std::fs::remove_dir_all(&dir);

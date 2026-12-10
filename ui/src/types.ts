@@ -258,6 +258,8 @@ export interface HistoryTool {
     plan?: string;
     /** Files declared by `present` for this turn. */
     files?: PresentedFile[];
+    /** Web sources registered by `web_search` / `web_fetch`. */
+    citations?: Citation[];
   } | null;
 }
 
@@ -290,6 +292,17 @@ export interface AssistantMetrics {
   model?: string;
   firstTokenMs?: number;
   decodeMs?: number;
+}
+
+/** One numbered web source cited by an assistant turn. */
+export interface Citation {
+  index: number;
+  kind: string;
+  title?: string;
+  url?: string;
+  snippet?: string;
+  published?: string;
+  host?: string;
 }
 
 export type HistoryItem =
@@ -610,6 +623,8 @@ export interface AssistantEntry {
   presented: PresentedFile[];
   /** Answered/skipped `ask_user_question` cards, in tool order. */
   questions: QuestionResult[];
+  /** Web sources gathered this turn, numbered from 1 and deduped by URL. */
+  citations: Citation[];
   live: boolean;
   startedAt: number;
   durationMs?: number;

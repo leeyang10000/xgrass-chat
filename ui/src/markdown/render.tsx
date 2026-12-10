@@ -17,6 +17,9 @@ import { FenceCodeBlock, FenceMathBlock } from "./FenceBlocks";
 import { renderTexToReact } from "./katex";
 import type {} from "./math";
 import type { PositionedBlock } from "./incremental";
+import { citationIndices } from "../citations";
+import type { Citation } from "../types";
+import { CitationChip } from "../components/CitationChip";
 import css from "./MarkdownText.module.css";
 
 /** Copy-button labels forwarded to fence code blocks. */
@@ -119,6 +122,8 @@ export interface MarkdownRenderContext {
   readonly omitHtml: boolean;
   /** Inside an anchor's children: interactive mentions must not nest there. */
   readonly inLink?: boolean;
+  /** Web sources this turn can cite from `cite:n` links. */
+  readonly citations?: readonly Citation[];
   /** Reference targets visible to this pass. */
   readonly targets: ReferenceTargets;
   /** Footnote identifiers in first-reference order; a footnote's number is its 1-based index here. */
@@ -246,6 +251,7 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
         node.url,
         renderChildren(node.children, { ...context, inLink: true }),
         key,
+        context,
         !anchorWrapsOnlyImages(node.children),
       );
     case "linkReference":
@@ -416,7 +422,26 @@ function renderSafeLink(href: string, children: ReactNode[], key: Key, glyph = f
   );
 }
 
-function renderAnchor(url: string, children: ReactNode[], key: Key, glyph = true): ReactNode {
+function renderAnchor(
+  url: string,
+  children: ReactNode[],
+  key: Key,
+  context: MarkdownRenderContext,
+  glyph = true,
+): ReactNode {
+  const indices = citationIndices(url);
+  if (indices !== null) {
+    const citations = context.citations;
+    if (citations === undefined || citations.length === 0) {
+      return <Fragment key={key}>{children}</Fragment>;
+    }
+    return (
+      <Fragment key={key}>
+        {children}
+        <CitationChip indices={indices} citations={citations} />
+      </Fragment>
+    );
+  }
   return renderSafeLink(normalizeUri(url), children, key, glyph);
 }
 
@@ -473,7 +498,7 @@ function renderLinkReference(
     );
   }
   const rendered = renderChildren(node.children, { ...context, inLink: true });
-  return renderAnchor(definition.url, rendered, key, !anchorWrapsOnlyImages(node.children));
+  return renderAnchor(definition.url, rendered, key, context, !anchorWrapsOnlyImages(node.children));
 }
 
 function renderImageReference(

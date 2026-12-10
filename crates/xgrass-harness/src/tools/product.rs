@@ -315,13 +315,21 @@ impl Tool for ScheduleEditTool {
     }
 }
 
+/// One fetched page and the citation entry it registered, when new.
+pub struct FetchedPage {
+    /// Page text for the model.
+    pub text: String,
+    /// Catalogue entry for the UI, when the page was registered this turn.
+    pub citation: Option<Value>,
+}
+
 /// Web search and fetch behind the two web tools.
 #[async_trait]
 pub trait WebBackend: Send + Sync {
     /// Search one or more queries and return a merged result payload.
     async fn search(&self, queries: Vec<String>) -> Result<Value, String>;
-    /// Fetch one URL as decoded text.
-    async fn fetch(&self, url: &str) -> Result<String, String>;
+    /// Fetch one URL as decoded text plus its citation entry.
+    async fn fetch(&self, url: &str) -> Result<FetchedPage, String>;
 }
 
 /// `web_search` tool.
@@ -350,7 +358,7 @@ impl Tool for WebSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "web_search",
-            "Search the web for current information. Returns an optional summary answer and a list of source URLs.",
+            "Search the web for current information. Returns an optional summary answer and numbered `[n]` sources; cite a claim with `[claim](cite:1)` using those numbers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -385,7 +393,17 @@ impl Tool for WebSearchTool {
         }
         match self.backend.search(queries).await {
             Ok(value) => {
-                ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+                let content =
+                    ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default());
+                let citations = value
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .filter(|results| !results.is_empty())
+                    .cloned();
+                match citations {
+                    Some(citations) => content.with_meta(json!({ "citations": citations })),
+                    None => content,
+                }
             }
             Err(message) => ToolOutcome::failure("web_search", "WEB_SEARCH_FAILED", message),
         }
@@ -397,7 +415,7 @@ impl Tool for WebFetchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "web_fetch",
-            "Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
+            "Fetch the content of a specific HTTP(S) URL and return it decoded to text. Cite the page with `[claim](cite:n)` using the number in the result.",
             json!({
                 "type": "object",
                 "properties": {
@@ -413,7 +431,13 @@ impl Tool for WebFetchTool {
             return ToolOutcome::failure("web_fetch", "INVALID_ARGUMENTS", "missing url");
         };
         match self.backend.fetch(url).await {
-            Ok(text) => ToolOutcome::success(text),
+            Ok(page) => {
+                let content = ToolOutcome::success(page.text);
+                match page.citation {
+                    Some(citation) => content.with_meta(json!({ "citations": [citation] })),
+                    None => content,
+                }
+            }
             Err(message) => ToolOutcome::failure("web_fetch", "WEB_FETCH_FAILED", message),
         }
     }
@@ -472,8 +496,11 @@ mod tests {
         async fn search(&self, queries: Vec<String>) -> Result<Value, String> {
             Ok(json!(queries))
         }
-        async fn fetch(&self, url: &str) -> Result<String, String> {
-            Ok(url.into())
+        async fn fetch(&self, url: &str) -> Result<FetchedPage, String> {
+            Ok(FetchedPage {
+                text: url.into(),
+                citation: None,
+            })
         }
     }
 
@@ -511,5 +538,53 @@ mod tests {
         assert!(outcome.content[0].as_text().unwrap().contains("\"a\""));
         let outcome = tool.execute(&ctx(), json!({ "queries": [] })).await;
         assert_eq!(outcome.error.unwrap().code, "INVALID_ARGUMENTS");
+    }
+
+    struct CitedWeb;
+    #[async_trait]
+    impl WebBackend for CitedWeb {
+        async fn search(&self, _queries: Vec<String>) -> Result<Value, String> {
+            Ok(json!({
+                "summary": "[1] A\nhttps://a.test",
+                "results": [{
+                    "index": 1,
+                    "kind": "web",
+                    "title": "A",
+                    "url": "https://a.test",
+                    "snippet": "s",
+                    "published": "",
+                    "host": "a.test"
+                }]
+            }))
+        }
+        async fn fetch(&self, _url: &str) -> Result<FetchedPage, String> {
+            Ok(FetchedPage {
+                text: "page".into(),
+                citation: Some(json!({
+                    "index": 2,
+                    "kind": "web",
+                    "title": "B",
+                    "url": "https://b.test",
+                    "host": "b.test"
+                })),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn web_tools_forward_citations_as_meta() {
+        let web = Arc::new(CitedWeb);
+        let search = WebSearchTool::new(web.clone());
+        let outcome = search
+            .execute(&ctx(), json!({ "queries": ["a"] }))
+            .await;
+        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 1);
+        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["host"], "a.test");
+
+        let fetch = WebFetchTool::new(web);
+        let outcome = fetch
+            .execute(&ctx(), json!({ "url": "https://b.test" }))
+            .await;
+        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 2);
     }
 }

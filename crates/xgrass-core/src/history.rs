@@ -57,7 +57,11 @@ struct UsageView {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "role", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "role",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 enum TranscriptItem {
     User {
         text: String,
@@ -126,7 +130,10 @@ pub fn build(
                 let Ok(message) = serde_json::from_value::<Message>(event.data.clone()) else {
                     continue;
                 };
-                let Message::User { content, source, .. } = &message else {
+                let Message::User {
+                    content, source, ..
+                } = &message
+                else {
                     continue;
                 };
                 if source.kind != "user" {
@@ -168,7 +175,10 @@ pub fn build(
                 let Ok(message) = serde_json::from_value::<Message>(value.clone()) else {
                     continue;
                 };
-                let Message::Assistant { content, source, .. } = &message else {
+                let Message::Assistant {
+                    content, source, ..
+                } = &message
+                else {
                     continue;
                 };
                 let mut text = String::new();
@@ -197,18 +207,17 @@ pub fn build(
                     .data
                     .get("usage")
                     .and_then(|usage| {
-                        serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone()).ok()
+                        serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone())
+                            .ok()
                     })
                     .map(|usage| {
-                        let total = usage.total_tokens.unwrap_or_else(|| {
-                            usage.billed_input() + usage.output_tokens
-                        });
+                        let total = usage
+                            .total_tokens
+                            .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
                         UsageView {
                             input_tokens: usage.input_tokens,
                             cache_read_tokens: usage.cache_read_tokens.filter(|value| *value > 0),
-                            cache_write_tokens: usage
-                                .cache_write_tokens
-                                .filter(|value| *value > 0),
+                            cache_write_tokens: usage.cache_write_tokens.filter(|value| *value > 0),
                             total_tokens: total,
                             output_tokens: usage.output_tokens,
                             provider: source.provider.clone(),
@@ -223,8 +232,7 @@ pub fn build(
                 let mut usage = usage;
                 if let Some(timing) = timings.get(&(turn, step)) {
                     if let Some(usage) = usage.as_mut() {
-                        usage.first_token_ms =
-                            timing.get("firstTokenMs").and_then(Value::as_u64);
+                        usage.first_token_ms = timing.get("firstTokenMs").and_then(Value::as_u64);
                         usage.decode_ms = timing.get("decodeMs").and_then(Value::as_u64);
                         usage.duration_ms = timing.get("durationMs").and_then(Value::as_u64);
                     }
@@ -391,10 +399,7 @@ fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
 /// the File/Image blocks, so the paths must not leak into the bubble.
 fn strip_attachments_listing(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let Some(index) = lines
-        .iter()
-        .position(|line| line.trim() == "[attachments]")
-    else {
+    let Some(index) = lines.iter().position(|line| line.trim() == "[attachments]") else {
         return text.to_string();
     };
     let listing = lines[index + 1..].iter().all(|line| {
@@ -440,13 +445,11 @@ fn parse_job_notice(text: &str) -> Option<ParsedJob> {
     let tail = rest[status_end..]
         .trim_start_matches(|c: char| c == '.' || c == ' ')
         .trim_start();
-    let output = tail
-        .strip_prefix("Output:")
-        .map(|value| {
-            value
-                .trim_start_matches(|c: char| c == ' ' || c == '\n' || c == '\r')
-                .to_string()
-        });
+    let output = tail.strip_prefix("Output:").map(|value| {
+        value
+            .trim_start_matches(|c: char| c == ' ' || c == '\n' || c == '\r')
+            .to_string()
+    });
     Some(ParsedJob {
         job_id: job_id.to_string(),
         kind,
@@ -624,8 +627,7 @@ mod tests {
         assert_eq!(current["prompt"], "check in");
         assert_eq!(current["occurrenceAt"], 1_700_000_000_000i64);
 
-        let legacy =
-            parse_reminder("[SCHEDULE REMINDER]\n<title>喝水</title>\n该喝水了").unwrap();
+        let legacy = parse_reminder("[SCHEDULE REMINDER]\n<title>喝水</title>\n该喝水了").unwrap();
         assert_eq!(legacy["title"], "喝水");
         assert_eq!(legacy["prompt"], "该喝水了");
         assert!(legacy.get("scheduleId").is_none());
@@ -827,7 +829,8 @@ mod tests {
     }
 
     #[test]
-    fn build_fills_reminder_time_from_the_user_message() {        let events = vec![event(
+    fn build_fills_reminder_time_from_the_user_message() {
+        let events = vec![event(
             0,
             "user/message",
             serde_json::to_value(Message::user(

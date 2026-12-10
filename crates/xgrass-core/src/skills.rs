@@ -201,7 +201,9 @@ mod tests {
         std::fs::create_dir_all(dir.join(".claude/skills/b")).unwrap();
         let config = config_for(&dir);
         let dirs = dirs(&config);
-        assert!(!dirs.iter().any(|path| path.to_string_lossy().contains(".rpi")));
+        assert!(!dirs
+            .iter()
+            .any(|path| path.to_string_lossy().contains(".rpi")));
         assert!(!dirs
             .iter()
             .any(|path| path.to_string_lossy().contains(".claude")));

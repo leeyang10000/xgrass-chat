@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useState } from "react";
 import { MarkdownText, type MarkdownLabels } from "../markdown/MarkdownText";
 import { useLocale } from "../lib/locale";
+import type { Citation } from "../types";
 import { ImageLightbox } from "./ImageLightbox";
 
 /**
@@ -12,10 +13,12 @@ export const Markdown = memo(function Markdown({
   text,
   variant = "default",
   streaming = false,
+  citations,
 }: {
   text: string;
   variant?: "default" | "compact";
   streaming?: boolean;
+  citations?: readonly Citation[];
 }) {
   const { t } = useLocale();
   const [preview, setPreview] = useState<{ src: string; alt: string } | null>(null);
@@ -44,6 +47,7 @@ export const Markdown = memo(function Markdown({
         labels={labels}
         streaming={streaming}
         variant={variant === "compact" ? "compact" : "body"}
+        citations={citations}
         onImageClick={openImage}
       />
       {preview ? (

@@ -326,10 +326,7 @@ pub fn xgrass_home() -> Result<PathBuf, String> {
 /// exists. In that case keep using it so existing sessions keep their files.
 fn default_workdir_for(data_dir: &Path) -> PathBuf {
     let workspace = data_dir.join("workspace");
-    let legacy = data_dir
-        .join("agents")
-        .join(AGENT_NAME)
-        .join("workspace");
+    let legacy = data_dir.join("agents").join(AGENT_NAME).join("workspace");
     if !workspace.exists() && legacy.exists() {
         legacy
     } else {
@@ -412,10 +409,7 @@ mod tests {
     #[test]
     fn a_clean_data_dir_uses_the_branded_workspace() {
         let data_dir = temp_dir();
-        assert_eq!(
-            default_workdir_for(&data_dir),
-            data_dir.join("workspace")
-        );
+        assert_eq!(default_workdir_for(&data_dir), data_dir.join("workspace"));
     }
 
     #[test]

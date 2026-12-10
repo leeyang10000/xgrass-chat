@@ -192,7 +192,8 @@ fn lock_is_stale(path: &Path) -> bool {
         .is_some_and(|age| age > STALE_AFTER)
 }
 
-fn install_uv(layout: &RuntimeLayout) -> Result<PathBuf, String> {    let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
+fn install_uv(layout: &RuntimeLayout) -> Result<PathBuf, String> {
+    let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
         ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         ("macos", "x86_64") => "x86_64-apple-darwin",
@@ -202,9 +203,8 @@ fn install_uv(layout: &RuntimeLayout) -> Result<PathBuf, String> {    let triple
         (os, arch) => return Err(format!("unsupported platform for uv: {os}/{arch}")),
     };
     let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
-    let url = format!(
-        "https://github.com/astral-sh/uv/releases/latest/download/uv-{triple}.{extension}"
-    );
+    let url =
+        format!("https://github.com/astral-sh/uv/releases/latest/download/uv-{triple}.{extension}");
     fs::create_dir_all(&layout.uv_dir)
         .map_err(|error| format!("create {}: {error}", layout.uv_dir.display()))?;
     let archive = layout.root.join(format!("uv-download.{extension}"));
@@ -249,10 +249,7 @@ fn ensure_python(layout: &RuntimeLayout, uv: &Path) -> Result<(), String> {
         )?;
     }
     if !python.is_file() {
-        return Err(format!(
-            "venv interpreter missing at {}",
-            python.display()
-        ));
+        return Err(format!("venv interpreter missing at {}", python.display()));
     }
     let python_arg = python.to_string_lossy().into_owned();
     let mut args: Vec<&str> = vec!["pip", "install", "--python", python_arg.as_str()];
@@ -305,9 +302,10 @@ fn latest_node_lts() -> Result<String, String> {
                 if lts.is_empty() {
                     return None;
                 }
-                release.get("version")?.as_str().map(|version| {
-                    version.trim_start_matches('v').to_string()
-                })
+                release
+                    .get("version")?
+                    .as_str()
+                    .map(|version| version.trim_start_matches('v').to_string())
             })
         })
         .ok_or_else(|| "Node release index has no LTS entry".to_string())
@@ -377,8 +375,9 @@ fn flatten_single_dir(dir: &Path) -> Result<(), String> {
         if target.exists() {
             continue;
         }
-        fs::rename(&child, &target)
-            .map_err(|error| format!("move {} to {}: {error}", child.display(), target.display()))?;
+        fs::rename(&child, &target).map_err(|error| {
+            format!("move {} to {}: {error}", child.display(), target.display())
+        })?;
     }
     let _ = fs::remove_dir(inner);
     Ok(())
@@ -451,7 +450,13 @@ fn extract(archive: &Path, destination: &Path) -> Result<(), String> {
         );
         let mut fallback = Command::new("powershell.exe");
         fallback
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
         use std::os::windows::process::CommandExt;
@@ -527,7 +532,10 @@ mod tests {
         assert_eq!(paths.python.as_deref(), Some(layout.python().as_path()));
         assert!(paths.bin_dirs.contains(&layout.uv_dir));
         assert!(paths.bin_dirs.contains(&layout.venv_bin_dir()));
-        assert_eq!(paths.virtual_env.as_deref(), Some(layout.venv_dir.as_path()));
+        assert_eq!(
+            paths.virtual_env.as_deref(),
+            Some(layout.venv_dir.as_path())
+        );
         assert!(!layout.is_ready());
         fs::create_dir_all(&layout.root).unwrap();
         fs::write(layout.marker(), RUNTIME_VERSION).unwrap();

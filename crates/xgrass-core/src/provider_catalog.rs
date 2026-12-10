@@ -203,10 +203,7 @@ mod tests {
         let reasoning = entry.reasoning.as_ref().expect("reasoning");
         assert!(reasoning.efforts.iter().any(|effort| effort.id == "xhigh"));
         assert!(reasoning.efforts.iter().any(|effort| effort.id == "max"));
-        assert!(reasoning
-            .efforts
-            .iter()
-            .all(|effort| effort.id != "off"));
+        assert!(reasoning.efforts.iter().all(|effort| effort.id != "off"));
         assert!(reasoning.default_effort.is_none());
 
         let entry = model("amazon-bedrock", "amazon.nova-lite-v1:0").expect("catalog");

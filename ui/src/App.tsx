@@ -61,6 +61,7 @@ import {
 } from "./turns";
 import { planCardFromDetails } from "./plan";
 import { presentedFromDetails } from "./present";
+import { citationsFromDetails, mergeCitations } from "./citations";
 
 function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
   const index = assistant.cards.findIndex((value) => value.id === schedule.id);
@@ -697,6 +698,7 @@ export default function App() {
             event.tool_name === "present"
               ? presentedFromDetails(event.details)
               : [];
+          const citations = citationsFromDetails(event.details);
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
               const next = updateTool(assistant, event.tool_call_id, (step) => ({
@@ -708,9 +710,15 @@ export default function App() {
               }));
               const withSchedule = schedule ? addCard(next, schedule) : next;
               const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
-              return presented.length > 0
-                ? addPresentedFiles(withPlan, presented)
-                : withPlan;
+              const withFiles =
+                presented.length > 0
+                  ? addPresentedFiles(withPlan, presented)
+                  : withPlan;
+              if (citations.length === 0) return withFiles;
+              const merged = mergeCitations(withFiles.citations, citations);
+              return merged === withFiles.citations
+                ? withFiles
+                : { ...withFiles, citations: merged };
             }),
           );
           break;

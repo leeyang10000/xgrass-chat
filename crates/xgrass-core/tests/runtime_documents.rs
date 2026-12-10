@@ -93,7 +93,11 @@ async fn read_extracts_pdf_docx_xlsx_and_pptx() {
     .await
     .expect("runtime install task");
     let python = layout.python();
-    assert!(python.is_file(), "venv python missing at {}", python.display());
+    assert!(
+        python.is_file(),
+        "venv python missing at {}",
+        python.display()
+    );
 
     let docs = test_dir("docs");
     generate_fixtures(&python, &docs);
@@ -109,9 +113,7 @@ async fn read_extracts_pdf_docx_xlsx_and_pptx() {
         ("sample.xlsx", "Hello XLSX"),
         ("sample.pptx", "Hello PPTX"),
     ] {
-        let outcome = ReadTool
-            .execute(&ctx, json!({ "file_path": file }))
-            .await;
+        let outcome = ReadTool.execute(&ctx, json!({ "file_path": file })).await;
         assert!(outcome.error.is_none(), "{file}: {:?}", outcome.error);
         let text = outcome.content[0].as_text().unwrap_or_default();
         assert!(

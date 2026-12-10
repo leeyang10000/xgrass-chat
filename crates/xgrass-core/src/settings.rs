@@ -640,7 +640,8 @@ mod tests {
     }
 
     #[test]
-    fn saved_provider_overrides_the_environment() {        let dir = temp_dir();
+    fn saved_provider_overrides_the_environment() {
+        let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
         let settings = Settings {
@@ -860,7 +861,10 @@ mod tests {
             Some("socks5://127.0.0.1:1080")
         );
         settings.apply_to(&mut config).unwrap();
-        assert_eq!(config.http_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(
+            config.http_proxy.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
 
         // The switch-off state is stored as an empty string and disables the
         // environment default too.

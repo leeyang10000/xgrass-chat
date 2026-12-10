@@ -1,6 +1,7 @@
 import type {
   AssistantEntry,
   AssistantMetrics,
+  Citation,
   Entry,
   HistoryItem,
   HistoryPayload,
@@ -19,6 +20,7 @@ import type {
   TurnBlock,
 } from "./types";
 import { answersSkipped, questionTitle } from "./question.ts";
+import { citationsFromDetails, mergeCitations } from "./citations.ts";
 import { planCardFromTool } from "./plan.ts";
 import { mergePresentedFiles, presentedFromTool } from "./present.ts";
 import { jobToolStep, startTool } from "./turns.ts";
@@ -220,12 +222,14 @@ function messageBlocks(
   planCards: PlanCard[];
   presented: PresentedFile[];
   questions: QuestionResult[];
+  citations: Citation[];
 } {
   const blocks: TurnBlock[] = [];
   const cards: ScheduleRecord[] = [];
   const planCards: PlanCard[] = [];
   let presented: PresentedFile[] = [];
   const questions: QuestionResult[] = [];
+  let citations: Citation[] = [];
   const steps: Step[] = [];
   const base = `history-${entryIndex}`;
 
@@ -253,6 +257,7 @@ function messageBlocks(
     if (files.length > 0) {
       presented = mergePresentedFiles(presented, files);
     }
+    citations = mergeCitations(citations, citationsFromDetails(tool.details));
     const question = questionFromTool(tool, item.timestamp);
     if (question && !questions.some((value) => value.id === question.id)) {
       questions.push(question);
@@ -266,7 +271,7 @@ function messageBlocks(
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards, planCards, presented, questions };
+  return { blocks, cards, planCards, presented, questions, citations };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -322,6 +327,7 @@ export function historyToEntries(payload: HistoryPayload): {
           planCards: [],
           presented: [],
           questions: [],
+          citations: [],
           live: false,
           startedAt: item.timestamp,
           durationMs: 0,
@@ -376,7 +382,10 @@ export function historyToEntries(payload: HistoryPayload): {
     }
 
     const entryIndex = index++;
-    const { blocks, cards, planCards, presented, questions } = messageBlocks(item, entryIndex);
+    const { blocks, cards, planCards, presented, questions, citations } = messageBlocks(
+      item,
+      entryIndex,
+    );
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
     const usage = item.usage;
@@ -412,6 +421,7 @@ export function historyToEntries(payload: HistoryPayload): {
             (question) => !previous.questions.some((value) => value.id === question.id),
           ),
         ],
+        citations: mergeCitations(previous.citations, citations),
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
         durationMs: durationMs || previous.durationMs,
@@ -428,6 +438,7 @@ export function historyToEntries(payload: HistoryPayload): {
       planCards,
       presented,
       questions,
+      citations,
       live: false,
       startedAt: item.timestamp,
       durationMs,

@@ -1,12 +1,13 @@
 //! Web search and page fetching for the agent.
 //!
 //! This is a compact subset of ai-mate's web module: one `web_search` and one
-//! `web_fetch` tool, four search backends, three search modes and a simple
-//! SSRF guard. The research loop, circuit breaker and citation catalogue are
-//! intentionally left out.
+//! `web_fetch` tool, four search backends, three search modes, a simple SSRF
+//! guard and a per-turn citation catalogue. The research loop and circuit
+//! breaker are intentionally left out.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::{stream, StreamExt};
@@ -57,6 +58,93 @@ struct Hit {
     body: String,
 }
 
+/// One numbered web source in the turn's citation catalogue.
+#[derive(Debug, Clone)]
+pub(crate) struct Citation {
+    index: usize,
+    title: String,
+    url: String,
+    snippet: String,
+    published: String,
+    host: String,
+}
+
+impl Citation {
+    fn to_json(&self) -> Value {
+        json!({
+            "index": self.index,
+            "kind": "web",
+            "title": self.title,
+            "url": self.url,
+            "snippet": self.snippet,
+            "published": self.published,
+            "host": self.host,
+        })
+    }
+}
+
+/// Web sources gathered across one turn. Numbers start at 1, and a URL that
+/// was already registered keeps its first number.
+#[derive(Debug, Default)]
+pub(crate) struct CitationCatalog {
+    entries: Vec<Citation>,
+}
+
+impl CitationCatalog {
+    fn register(&mut self, title: &str, url: &str, snippet: &str, published: &str) -> usize {
+        let key = citation_url_key(url);
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|entry| citation_url_key(&entry.url) == key)
+        {
+            return existing.index;
+        }
+        let index = self.entries.len() + 1;
+        self.entries.push(Citation {
+            index,
+            title: title.to_string(),
+            url: url.to_string(),
+            snippet: snippet.to_string(),
+            published: published.to_string(),
+            host: host_from_url(url),
+        });
+        index
+    }
+
+    fn entry(&self, index: usize) -> Option<&Citation> {
+        self.entries.iter().find(|entry| entry.index == index)
+    }
+}
+
+/// Same page under a different fragment or letter case keeps one number.
+fn citation_url_key(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_hash = trimmed
+        .split_once('#')
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    without_hash.to_ascii_lowercase()
+}
+
+fn host_from_url(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .map(|host| {
+            host.to_ascii_lowercase()
+                .trim_start_matches("www.")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Backend hits for one query, plus the providers that answered.
+struct SearchOutcome {
+    hits: Vec<Hit>,
+    providers: Vec<Provider>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Provider {
     Bocha,
@@ -72,15 +160,6 @@ impl Provider {
             Self::Brave => "Brave",
             Self::DeepSeek => "DeepSeek",
             Self::DuckDuckGo => "DuckDuckGo",
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Bocha => "bocha",
-            Self::Brave => "brave",
-            Self::DeepSeek => "deepseek",
-            Self::DuckDuckGo => "duckduckgo",
         }
     }
 
@@ -118,7 +197,6 @@ impl SearchMode {
             Self::Quality => Duration::from_secs(45),
         }
     }
-
 
     fn scrape_limit(self) -> usize {
         match self {
@@ -244,7 +322,7 @@ async fn search(
     mode: SearchMode,
     freshness: Option<Freshness>,
     signal: &CancellationToken,
-) -> Result<(String, Value), String> {
+) -> Result<SearchOutcome, String> {
     let (chain, missing) = backend_chain(config);
     let mut errors: Vec<String> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
@@ -319,26 +397,10 @@ async fn search(
         scrape_hits(client, &mut hits, mode, signal).await;
     }
 
-    let source = used
-        .iter()
-        .map(|provider| provider.label())
-        .collect::<Vec<_>>()
-        .join(" + ");
-    let text = format_hits(&hits, &source);
-    let details = json!({
-        "query": query,
-        "providers": used.iter().map(|provider| provider.as_str()).collect::<Vec<_>>(),
-        "results": hits
-            .iter()
-            .map(|hit| json!({
-                "title": hit.title,
-                "url": hit.url,
-                "snippet": hit.snippet,
-                "published": hit.published,
-            }))
-            .collect::<Vec<_>>(),
-    });
-    Ok((text, details))
+    Ok(SearchOutcome {
+        hits,
+        providers: used,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -813,7 +875,10 @@ fn unwrap_ddg_href(href: &str) -> Option<String> {
 
 fn merge_hits(out: &mut Vec<Hit>, incoming: Vec<Hit>) {
     for hit in incoming {
-        if out.iter().any(|existing| existing.url == hit.url) {
+        if out
+            .iter()
+            .any(|existing| citation_url_key(&existing.url) == citation_url_key(&hit.url))
+        {
             continue;
         }
         out.push(hit);
@@ -854,19 +919,20 @@ async fn scrape_hits(
             continue;
         };
         hits[index].body = match result {
-            Ok((_, text)) => clip_text(&text, 4_000, "（正文已截断）"),
+            Ok((_, _, text)) => clip_text(&text, 4_000, "（正文已截断）"),
             Err(error) => format!("（正文抓取失败：{error}）"),
         };
     }
 }
 
-fn format_hits(hits: &[Hit], source: &str) -> String {
+fn format_hits(hits: &[Hit], indices: &[usize], source: &str) -> String {
     let mut out = String::from(SEARCH_PREFIX);
     if !source.is_empty() {
         out.push_str(&format!("来源：{source}\n"));
     }
-    for (index, hit) in hits.iter().enumerate() {
-        out.push_str(&format!("\n[{}] {}\n{}\n", index + 1, hit.title, hit.url));
+    for (position, hit) in hits.iter().enumerate() {
+        let index = indices.get(position).copied().unwrap_or(position + 1);
+        out.push_str(&format!("\n[{index}] {}\n{}\n", hit.title, hit.url));
         if !hit.snippet.is_empty() {
             out.push_str(&hit.snippet);
             out.push('\n');
@@ -883,7 +949,6 @@ fn format_hits(hits: &[Hit], source: &str) -> String {
     out
 }
 
-
 // ---------------------------------------------------------------------------
 // web_fetch
 // ---------------------------------------------------------------------------
@@ -892,7 +957,7 @@ pub(crate) async fn fetch_text(
     client: &reqwest::Client,
     raw: &str,
     signal: &CancellationToken,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let deadline = std::time::Instant::now() + FETCH_TIMEOUT;
     let (response, final_url) = follow(client, raw, signal, deadline).await?;
     let status = response.status();
@@ -913,10 +978,15 @@ pub(crate) async fn fetch_text(
         return Err("这个地址不是文本页面".into());
     }
     let decoded = String::from_utf8_lossy(&bytes).into_owned();
-    let plain = if content_type.to_ascii_lowercase().contains("html")
+    let is_html = content_type.to_ascii_lowercase().contains("html")
         || decoded.trim_start().starts_with("<!")
-        || decoded.to_ascii_lowercase().contains("<html")
-    {
+        || decoded.to_ascii_lowercase().contains("<html");
+    let title = if is_html {
+        html_title(&decoded)
+    } else {
+        String::new()
+    };
+    let plain = if is_html {
         html_to_text(&decoded)
     } else {
         squash(&decoded)
@@ -924,7 +994,7 @@ pub(crate) async fn fetch_text(
     if plain.trim().is_empty() {
         return Err("页面没有可读文本".into());
     }
-    Ok((final_url, plain))
+    Ok((final_url, title, plain))
 }
 
 async fn follow(
@@ -1110,6 +1180,22 @@ fn is_text_content(content_type: &str) -> bool {
 // ---------------------------------------------------------------------------
 // HTML helpers (no scraper dependency)
 // ---------------------------------------------------------------------------
+
+/// The page's `<title>` text when the document carries one.
+fn html_title(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let Some(open) = lower.find("<title") else {
+        return String::new();
+    };
+    let Some(tag_end) = lower[open..].find('>') else {
+        return String::new();
+    };
+    let start = open + tag_end + 1;
+    let Some(end) = lower[start..].find("</title") else {
+        return String::new();
+    };
+    clip(&decode_entities(&html[start..start + end]), 200)
+}
 
 fn html_to_text(html: &str) -> String {
     let stripped = strip_blocks(html);
@@ -1339,57 +1425,108 @@ fn encode_component(value: &str) -> String {
     out
 }
 
-/// Harness-facing search: merge 1–10 queries into one result payload.
-pub(crate) async fn run_search(config: &Config, queries: &[String]) -> Result<Value, String> {
-    let web = WebConfig::from_config(config)
-        .ok_or_else(|| "web search is not configured".to_string())?;
+/// Harness-facing search: merge 1–10 queries into one cited result payload.
+pub(crate) async fn run_search(
+    config: &Config,
+    queries: &[String],
+    catalog: &Mutex<CitationCatalog>,
+) -> Result<Value, String> {
+    let web =
+        WebConfig::from_config(config).ok_or_else(|| "web search is not configured".to_string())?;
     let client = client()?;
     let signal = CancellationToken::new();
-    let mut summaries = Vec::new();
-    let mut results: Vec<Value> = Vec::new();
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut providers: Vec<Provider> = Vec::new();
     for query in queries {
-        let (text, details) = search(
-            &web,
-            &client,
-            query,
-            MAX_RESULTS,
-            web.mode,
-            None,
-            &signal,
-        )
-        .await?;
-        summaries.push(text);
-        if let Some(found) = details.get("results").and_then(Value::as_array) {
-            results.extend(found.iter().cloned());
+        let outcome = search(&web, &client, query, MAX_RESULTS, web.mode, None, &signal).await?;
+        for provider in outcome.providers {
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
         }
+        merge_hits(&mut hits, outcome.hits);
     }
-    let mut seen = std::collections::HashSet::new();
-    results.retain(|item| {
-        item.get("url")
-            .and_then(Value::as_str)
-            .map(|url| seen.insert(url.to_string()))
-            .unwrap_or(true)
-    });
+    if hits.is_empty() {
+        return Err("搜索没有返回结果".to_string());
+    }
+    let source = providers
+        .iter()
+        .map(|provider| provider.label())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let mut catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
+    let indices = hits
+        .iter()
+        .map(|hit| catalog.register(&hit.title, &hit.url, &hit.snippet, &hit.published))
+        .collect::<Vec<_>>();
+    let results = hits
+        .iter()
+        .zip(&indices)
+        .map(|(hit, index)| {
+            catalog
+                .entry(*index)
+                .map(Citation::to_json)
+                .unwrap_or_else(|| {
+                    json!({
+                        "index": index,
+                        "kind": "web",
+                        "title": hit.title,
+                        "url": hit.url,
+                        "snippet": hit.snippet,
+                        "published": hit.published,
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    let summary = format_hits(&hits, &indices, &source);
     Ok(json!({
-        "summary": summaries.join("\n\n"),
+        "summary": summary,
         "results": results,
     }))
 }
 
+/// One fetched page: model-facing text plus its catalogue entry, when new.
+pub(crate) struct FetchedPage {
+    pub text: String,
+    pub citation: Option<Value>,
+}
+
 /// Harness-facing fetch: one URL decoded to readable text.
-pub(crate) async fn run_fetch(config: &Config, url: &str) -> Result<String, String> {
+pub(crate) async fn run_fetch(
+    config: &Config,
+    url: &str,
+    catalog: &Mutex<CitationCatalog>,
+) -> Result<FetchedPage, String> {
     if !enabled(config) {
         return Err("web fetch is not configured".to_string());
     }
     let client = client()?;
     let signal = CancellationToken::new();
-    let (final_url, body) = fetch_text(&client, url, &signal).await?;
+    let (final_url, title, body) = fetch_text(&client, url, &signal).await?;
+    let citation = {
+        let mut catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
+        let title = if title.is_empty() {
+            final_url.clone()
+        } else {
+            title
+        };
+        let index = catalog.register(&title, &final_url, "", "");
+        catalog.entry(index).map(Citation::to_json)
+    };
     let mut text = String::from(FETCH_PREFIX);
+    if let Some(citation) = &citation {
+        let label = citation
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&final_url);
+        let index = citation.get("index").and_then(Value::as_u64).unwrap_or(0);
+        text.push_str(&format!("[{index}] {label}\n{final_url}\n\n"));
+    }
     if final_url != url {
         text.push_str(&format!("Final URL: {final_url}\n\n"));
     }
     text.push_str(&body);
-    Ok(text)
+    Ok(FetchedPage { text, citation })
 }
 
 #[cfg(test)]
@@ -1461,8 +1598,24 @@ mod tests {
         let html = "<p>你好，世界</p>";
         assert_eq!(html_to_text(html), "你好，世界");
     }
+
+    #[test]
+    fn citation_catalogue_numbers_by_url() {
+        let mut catalog = CitationCatalog::default();
+        assert_eq!(catalog.register("A", "https://www.a.test/x", "s", ""), 1);
+        assert_eq!(catalog.register("B", "https://b.test", "", ""), 2);
+        // A URL that is already known keeps its first number, including a
+        // different fragment or letter case.
+        assert_eq!(
+            catalog.register("A again", "https://WWW.a.test/x#frag", "", ""),
+            1
+        );
+        assert_eq!(catalog.entry(1).unwrap().host, "a.test");
+    }
+
+    #[test]
+    fn page_title_is_extracted_from_html() {
+        let html = "<html><head><title>Example &amp; Page</title></head><body>x</body></html>";
+        assert_eq!(html_title(html), "Example & Page");
+    }
 }
-
-
-
-
