@@ -43,7 +43,13 @@ where
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // A sandbox runner (`sandbox-exec`, `bwrap`, `landlock-run`) forks the real
+    // command, which in turn may fork grandchildren. Put the runner in its own
+    // process group so a kill can reach the entire tree.
+    #[cfg(unix)]
+    command.process_group(0);
     if spec.inherit_env {
         for (key, value) in &spec.env {
             command.env(key, value);
@@ -58,6 +64,7 @@ where
     let mut child = command
         .spawn()
         .map_err(|e| ExecError::spawn(format!("spawn {}: {e}", program.display())))?;
+    let pid = child.id();
     let mut stdout = child
         .stdout
         .take()
@@ -110,6 +117,7 @@ where
         let code = tokio::select! {
             status = child.wait() => status.ok().and_then(|status| status.code()).unwrap_or(-1),
             _ = wait_kill.cancelled() => {
+                signal_process_group(pid);
                 let _ = child.start_kill();
                 child
                     .wait()
@@ -245,6 +253,20 @@ where
     }
     Ok(output)
 }
+
+#[cfg(unix)]
+fn signal_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // The runner is spawned as its own group leader (`process_group(0)`),
+        // so a negative pid targets the sandbox, the command, and descendants.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(_pid: Option<u32>) {}
 
 fn failed_runner(program: &Path, exit_code: i32, stderr: &str) -> bool {
     if exit_code == 0 {
@@ -488,6 +510,60 @@ mod tests {
         assert!(args.windows(2).any(|window| window == ["--ro", "/"]));
         assert!(args.windows(2).any(|window| window == ["--rw", "/dev/null"]));
         assert_eq!(args.iter().filter(|arg| *arg == "--rw").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_a_confined_command_returns_quickly() {
+        use crate::error::ExecErrorKind;
+
+        let workspace = std::env::temp_dir().join(format!(
+            "xgrass-sandbox-abort-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let command = CommandSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 30".into()],
+            cwd: workspace.clone(),
+            env: HashMap::new(),
+            inherit_env: true,
+            msys: false,
+        };
+        // Skip platforms without a usable runner (for example Linux without
+        // bwrap/landlock-run); the point is the abort path, not availability.
+        if wrap(SandboxMode::ReadOnly, &workspace, None, &command).is_err() {
+            let _ = std::fs::remove_dir_all(&workspace);
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let started = Instant::now();
+        let mut on_stdout = |_: &str| {};
+        let mut on_stderr = |_: &str| {};
+        let error = exec(
+            SandboxMode::ReadOnly,
+            &workspace,
+            None,
+            command,
+            None,
+            Some(&cancel),
+            &mut on_stdout,
+            &mut on_stderr,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, ExecErrorKind::Aborted);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "abort took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]

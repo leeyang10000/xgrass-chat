@@ -633,6 +633,12 @@ impl HostShell for StdHostShell {
         for name in HOST_PRIVATE_ENV {
             process.env_remove(name);
         }
+        // Reap the direct child if this future is dropped.
+        process.kill_on_drop(true);
+        // Put the child in its own process group so a kill can reach the whole
+        // tree (`bash -c "sleep 480; ssh ..."`), not just the shell itself.
+        #[cfg(unix)]
+        process.process_group(0);
         // The desktop app has no console of its own, so a console-subsystem
         // shell (cmd.exe, bash.exe, pwsh.exe) would otherwise open a visible
         // window for every command.
@@ -688,45 +694,94 @@ impl HostShell for StdHostShell {
             buffer
         });
 
-        let wait = async {
-            let status = child.wait().await.map_err(|error| {
-                ExecutionError::new(ExecutionErrorCode::SpawnError, error.to_string())
-            })?;
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
-            Ok::<_, ExecutionError>((status, stdout, stderr))
+        let pid = child.id();
+        let timeout_future = async {
+            match options.timeout {
+                Some(timeout) => tokio::time::sleep(timeout).await,
+                None => std::future::pending().await,
+            }
+        };
+        let cancel_future = async {
+            match &options.cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(timeout_future);
+        tokio::pin!(cancel_future);
+
+        enum WaitEnd {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            Aborted,
+            TimedOut,
+        }
+
+        // Wait for the process to exit, an abort, or the timeout — whichever
+        // comes first. Observing cancel even when a timeout is configured is
+        // what lets Stop return immediately instead of waiting for the
+        // deadline.
+        let end = tokio::select! {
+            status = child.wait() => WaitEnd::Exited(status),
+            _ = &mut cancel_future => WaitEnd::Aborted,
+            _ = &mut timeout_future => WaitEnd::TimedOut,
         };
 
-        let result = if let Some(timeout) = options.timeout {
-            match tokio::time::timeout(timeout, wait).await {
-                Ok(result) => result,
-                Err(_) => {
-                    let _ = child.start_kill();
-                    return Err(ExecutionError::new(
-                        ExecutionErrorCode::Timeout,
-                        format!("command exceeded {} ms", timeout.as_millis()),
-                    ));
-                }
+        let status = match end {
+            WaitEnd::Exited(status) => status.map_err(|error| {
+                ExecutionError::new(ExecutionErrorCode::SpawnError, error.to_string())
+            })?,
+            WaitEnd::Aborted => {
+                kill_process_tree(&mut child, pid).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(ExecutionError::new(
+                    ExecutionErrorCode::Aborted,
+                    "command aborted",
+                ));
             }
-        } else if let Some(cancel) = options.cancel {
-            tokio::select! {
-                result = wait => result,
-                _ = cancel.cancelled() => {
-                    let _ = child.start_kill();
-                    return Err(ExecutionError::new(ExecutionErrorCode::Aborted, "command aborted"));
-                }
+            WaitEnd::TimedOut => {
+                kill_process_tree(&mut child, pid).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                let timeout = options.timeout.unwrap_or_default();
+                return Err(ExecutionError::new(
+                    ExecutionErrorCode::Timeout,
+                    format!("command exceeded {} ms", timeout.as_millis()),
+                ));
             }
-        } else {
-            wait.await
-        }?;
+        };
+
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
 
         Ok(ShellOutput {
-            stdout: String::from_utf8_lossy(&result.1).into_owned(),
-            stderr: String::from_utf8_lossy(&result.2).into_owned(),
-            exit_code: result.0.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code: status.code().unwrap_or(1),
         })
     }
 }
+
+/// Kill the child's process group, then the child itself, and reap it.
+async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    signal_process_group(pid);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // The child is spawned as its own group leader (`process_group(0)`),
+        // so a negative pid targets the whole tree.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(_pid: Option<u32>) {}
 
 #[cfg(test)]
 mod tests {
@@ -789,5 +844,66 @@ mod tests {
         assert!(output.stderr.contains("err"));
         assert_eq!(output.exit_code, 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_aborts_a_long_command_quickly() {
+        let shell = StdHostShell::default();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = shell
+            .exec(
+                "sleep 30",
+                ShellExecOptions {
+                    inherit_env: false,
+                    cancel: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ExecutionErrorCode::Aborted);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "abort took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_wins_over_a_configured_timeout() {
+        let shell = StdHostShell::default();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = shell
+            .exec(
+                "sleep 30",
+                ShellExecOptions {
+                    inherit_env: false,
+                    timeout: Some(std::time::Duration::from_secs(30)),
+                    cancel: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ExecutionErrorCode::Aborted);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "abort took {:?}",
+            started.elapsed()
+        );
     }
 }

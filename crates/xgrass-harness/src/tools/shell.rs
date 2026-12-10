@@ -180,7 +180,7 @@ async fn run_shell(
         let shell_override = shell.clone();
         let command = command.to_string();
         let job_cwd = cwd.clone();
-        let job = registry.start(name, &label, move |job| {
+        let job = registry.start_with_cancel(name, &label, ctx.cancel.clone(), move |job| {
             let out_job = job.clone();
             let err_job = job.clone();
             let shell_handle = shell_handle.clone();
@@ -242,7 +242,25 @@ async fn run_shell(
             );
         }
 
-        job.wait_timeout(Duration::from_millis(timeout_ms)).await;
+        let cancel = ctx.cancel.clone();
+        let cancelled = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        tokio::select! {
+            _ = job.wait_timeout(Duration::from_millis(timeout_ms)) => {}
+            _ = &mut cancelled => {
+                // Stop (or a model switch) must unblock this tool now, not
+                // after the timeout. Kill the job's process tree and return.
+                job.mark_awaited();
+                let _ = registry.kill(job.id(), false);
+                job.wait_timeout(Duration::from_millis(500)).await;
+                return ToolOutcome::failure(name, "ABORTED", "command aborted");
+            }
+        }
         if !job.is_terminal() {
             let output = job.peek_tail(MAX_OUTPUT_BYTES);
             job.consume_all();
@@ -474,6 +492,46 @@ mod tests {
             .await;
         assert!(outcome.is_error);
         assert_eq!(outcome.error.unwrap().code, "EXIT_CODE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_a_foreground_job_is_fast_and_reports_aborted() {
+        if resolve_bash().is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("xgrass-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = crate::jobs::JobRegistry::new(None);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let ctx = ToolContext {
+            call_id: "c".into(),
+            cwd: root.clone(),
+            host: Arc::new(StdHostFs::new(&root)),
+            shell: Arc::new(StdHostShell::default()),
+            cancel: Some(cancel),
+            plan_mode: false,
+        };
+        let started = std::time::Instant::now();
+        let outcome = BashTool::new(Some(registry))
+            .execute(
+                &ctx,
+                json!({ "description": "wait forever", "command": "sleep 30" }),
+            )
+            .await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.error.unwrap().code, "ABORTED");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "abort took {:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

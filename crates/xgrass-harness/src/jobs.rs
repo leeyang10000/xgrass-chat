@@ -379,6 +379,23 @@ impl JobRegistry {
         F: FnOnce(Arc<Job>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = JobCompletion> + Send,
     {
+        self.start_with_cancel(kind, label, None, work)
+    }
+
+    /// Start a job whose cancel token is a child of `parent` when supplied
+    /// (and of the registry shutdown token otherwise). A parent abort then
+    /// cancels the work even before a waiter arms its own select.
+    pub fn start_with_cancel<F, Fut>(
+        self: &Arc<Self>,
+        kind: &str,
+        label: &str,
+        parent: Option<tokio_util::sync::CancellationToken>,
+        work: F,
+    ) -> Arc<Job>
+    where
+        F: FnOnce(Arc<Job>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = JobCompletion> + Send,
+    {
         let id = format!("{kind}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let (done, _) = tokio::sync::watch::channel(false);
         let job = Arc::new(Job {
@@ -394,7 +411,9 @@ impl JobRegistry {
             }),
             output: Mutex::new(OutputRing::new()),
             consumed: Mutex::new(0),
-            cancel: self.shutdown.child_token(),
+            cancel: parent
+                .unwrap_or_else(|| self.shutdown.clone())
+                .child_token(),
             done,
             awaited: AtomicBool::new(false),
             killed_by_model: AtomicBool::new(false),
@@ -534,7 +553,7 @@ impl Tool for JobOutputTool {
         )
     }
 
-    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
         let Some(id) = args.get("job_id").and_then(Value::as_str) else {
             return ToolOutcome::failure("job_output", "INVALID_ARGUMENTS", "missing job_id");
         };
@@ -551,7 +570,23 @@ impl Tool for JobOutputTool {
                 .and_then(Value::as_u64)
                 .unwrap_or(30_000)
                 .clamp(1, 600_000);
-            job.wait_timeout(Duration::from_millis(timeout)).await;
+            let cancel = ctx.cancel.clone();
+            let cancelled = async {
+                match &cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(cancelled);
+            tokio::select! {
+                _ = job.wait_timeout(Duration::from_millis(timeout)) => {}
+                _ = &mut cancelled => {
+                    job.mark_awaited();
+                    let _ = self.registry.kill(job.id(), false);
+                    job.wait_timeout(Duration::from_millis(500)).await;
+                    return ToolOutcome::failure("job_output", "ABORTED", "command aborted");
+                }
+            }
         }
         job.mark_awaited();
         let (text, lossy) = job.read_new_output();
@@ -703,6 +738,42 @@ mod tests {
             .execute(&context(), json!({ "job_id": job.id() }))
             .await;
         assert!(!second.content[0].as_text().unwrap().contains("one"));
+    }
+
+    #[tokio::test]
+    async fn job_output_wait_stops_on_cancel() {
+        let registry = JobRegistry::new(None);
+        let job = registry.start("bash", "sleep", |job| async move {
+            let cancel = job.cancel_token();
+            tokio::select! {
+                _ = cancel.cancelled() => JobCompletion::killed(),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => JobCompletion::completed(0, ""),
+            }
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let mut ctx = context();
+        ctx.cancel = Some(cancel);
+        let started = std::time::Instant::now();
+        let outcome = JobOutputTool::new(registry.clone())
+            .execute(
+                &ctx,
+                json!({ "job_id": job.id(), "wait": true, "timeout_ms": 30_000 }),
+            )
+            .await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.error.unwrap().code, "ABORTED");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "abort took {:?}",
+            started.elapsed()
+        );
+        job.wait().await;
+        assert_eq!(job.status(), JobStatus::Killed);
     }
 
     #[tokio::test]

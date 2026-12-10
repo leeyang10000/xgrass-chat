@@ -5778,6 +5778,7 @@ dependencies = [
  "futures",
  "globset",
  "ignore",
+ "libc",
  "portable-pty",
  "regex",
  "reqwest 0.12.28",
@@ -5800,6 +5801,7 @@ version = "0.1.0"
 dependencies = [
  "codepage",
  "encoding_rs",
+ "libc",
  "sha2 0.10.9",
  "tokio",
  "tokio-util",

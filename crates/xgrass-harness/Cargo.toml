@@ -27,3 +27,6 @@ yaml_serde.workspace = true
 rmcp = { version = "2.2", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 portable-pty = "0.9"
 xgrass-sandbox.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

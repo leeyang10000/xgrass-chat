@@ -43,3 +43,4 @@ base64 = "0.22"
 sha2 = "0.10"
 zstd = "0.13"
 windows-sys = { version = "0.59", default-features = false }
+libc = "0.2"
