@@ -209,31 +209,31 @@
   overscroll-behavior-x: contain;
 }
 
-/* Hover-capable inputs reveal a wide table's bar on hover or keyboard focus.
-   Other inputs keep native horizontal scrolling. Chromium never repaints state-conditioned
-   scrollbar STYLES (neither hover-conditioned `::-webkit-scrollbar*` rules
-   nor a :hover `scrollbar-color` change reaches the painted bar), so the
-   toggle is `overflow-x` itself — a layout change repaints reliably. The
-   resting padding matches the themed bar's height on the WebKit scrollbar
-   path. There, `scroll` reserves that height even when the table fits.
-   Other engines and overlay scrollbars may reserve a different height.
-   Wheel and trackpad scrolling need the pointer over the table, which is
-   already the hover that re-enables scrolling. */
-.tableScroll:global(.md-table-wide):focus-visible {
-  overflow-x: scroll;
-  padding-bottom: 0;
+/* Wide tables (the renderer's `md-table-wide` hook) always scroll horizontally
+   when their content overflows, and never flip `overflow-x` on hover/focus:
+   `scroll` reserves the bar's height even when the table fits, and the table
+   layout dumps that extra height into the last row, so the table visibly
+   stretches on hover. `auto` shows the bar only when needed and otherwise
+   leaves layout untouched. The bar is kept thin (scrollbar-width / the WebKit
+   pseudo-elements) so the reserved height stays near the themed
+   `--dsh-scrollbar-width`; Chromium never repaints state-conditioned scrollbar
+   styles, so these rules live outside `:hover`. */
+.tableScroll:global(.md-table-wide) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-border-l2, var(--border)) transparent;
 }
 
-@media (hover: hover) {
-  .tableScroll:global(.md-table-wide) {
-    overflow-x: hidden;
-    padding-bottom: var(--dsh-scrollbar-width, 5px);
-  }
+.tableScroll:global(.md-table-wide)::-webkit-scrollbar {
+  height: 5px;
+}
 
-  .tableScroll:global(.md-table-wide):hover {
-    overflow-x: scroll;
-    padding-bottom: 0;
-  }
+.tableScroll:global(.md-table-wide)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tableScroll:global(.md-table-wide)::-webkit-scrollbar-thumb {
+  background: var(--dsw-alias-border-l2, var(--border));
+  border-radius: 999px;
 }
 
 /* Chromium keyboard-focuses scrollable containers by default; the ring uses
