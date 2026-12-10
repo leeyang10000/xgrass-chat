@@ -121,6 +121,27 @@ export const transport = {
     return invoke("chat_read_file", { path });
   },
 
+  /**
+   * Open an `http(s)` link in the system browser. The web shell keeps the
+   * in-browser tab because there is no external browser to hand off to.
+   */
+  async openUrl(url: string): Promise<void> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("链接无效");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("只支持 http 和 https 链接");
+    }
+    if (isTauri) {
+      await invoke("chat_open_url", { url: parsed.href });
+      return;
+    }
+    window.open(parsed.href, "_blank", "noopener,noreferrer");
+  },
+
   /** A URL the webview can load for an attachment path from history. */
   attachmentSrc(path: string): string {
     if (!path) return "";

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Globe } from "lucide-react";
 import {
   citationHost,
   citationLabel,
   citationTitle,
+  groupCitationsByHost,
 } from "../citations";
+import { transport } from "../transport";
 import type { Citation } from "../types";
 import css from "./CitationChip.module.css";
 
@@ -13,7 +16,16 @@ const VIEWPORT_PAD = 8;
 
 function Favicon({ citation, className }: { citation: Citation; className: string }) {
   const domain = citationHost(citation);
-  if (!domain) return null;
+  const [failed, setFailed] = useState(false);
+  if (!domain || failed) {
+    // Keep the logo slot: a missing or blocked favicon gets a globe instead of
+    // collapsing the chip.
+    return (
+      <span className={`${className} ${css.faviconFallback}`} aria-hidden="true">
+        <Globe size={12} strokeWidth={1.75} />
+      </span>
+    );
+  }
   return (
     <img
       src={`https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(domain)}`}
@@ -21,9 +33,7 @@ function Favicon({ citation, className }: { citation: Citation; className: strin
       className={className}
       loading="lazy"
       referrerPolicy="no-referrer"
-      onError={(event) => {
-        event.currentTarget.style.display = "none";
-      }}
+      onError={() => setFailed(true)}
     />
   );
 }
@@ -36,18 +46,19 @@ function CitationRow({
   onPicked: () => void;
 }) {
   const title = citationTitle(citation);
-  const meta = [citationHost(citation), citation.published?.trim()]
+  const host = citationHost(citation);
+  const meta = [host && host !== title ? host : "", citation.published?.trim()]
     .filter(Boolean)
     .join(" · ");
   const open = () => {
     onPicked();
-    if (citation.url) window.open(citation.url, "_blank", "noopener,noreferrer");
+    if (citation.url) void transport.openUrl(citation.url).catch(() => {});
   };
   return (
     <button
       type="button"
       className={css.row}
-      title={title || citation.url || ""}
+      title={title || ""}
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -200,9 +211,11 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
   }, [open]);
 
   if (entries.length === 0) return null;
-  const first = entries[0];
+  const groups = groupCitationsByHost(entries);
+  const first = groups[0]?.[0];
+  if (!first) return null;
   const label = citationLabel(first);
-  const extra = entries.length - 1;
+  const extra = groups.length - 1;
 
   return (
     <>
@@ -215,8 +228,8 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
         <button
           type="button"
           className={css.chip}
-          title={entries
-            .map((citation) => citationTitle(citation))
+          title={groups
+            .map((group) => citationTitle(group[0]))
             .join("\n")}
           onClick={(event) => {
             event.preventDefault();
@@ -271,31 +284,4 @@ export function CitationChip({
     .filter((citation): citation is Citation => Boolean(citation))
     .sort((left, right) => left.index - right.index);
   return <CitationChipEntries entries={entries} />;
-}
-
-/** Group the footer chips by site so one site with several pages is one chip. */
-function groupCitations(citations: readonly Citation[]) {
-  const groups = new Map<string, Citation[]>();
-  for (const citation of citations) {
-    const key = `web:${citationHost(citation) || citation.index}`;
-    const entries = groups.get(key);
-    if (entries) entries.push(citation);
-    else groups.set(key, [citation]);
-  }
-  return Array.from(groups, ([key, entries]) => ({
-    key,
-    entries: entries.slice().sort((left, right) => left.index - right.index),
-  }));
-}
-
-/** Fallback list under a reply that marked none of its claims. */
-export function CitationFooter({ citations }: { citations: readonly Citation[] }) {
-  if (citations.length === 0) return null;
-  return (
-    <span className={css.footer}>
-      {groupCitations(citations).map((group) => (
-        <CitationChipEntries key={group.key} entries={group.entries} />
-      ))}
-    </span>
-  );
 }

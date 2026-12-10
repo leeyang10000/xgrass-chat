@@ -13,8 +13,7 @@ import { useLocale } from "../lib/locale";
 import { processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
-import { hasCitationMarks, stripCitationLinks } from "../citations";
-import { CitationFooter } from "./CitationChip";
+import { stripCitationLinks } from "../citations";
 import { Markdown } from "./Markdown";
 import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
@@ -262,12 +261,6 @@ export const AssistantView = memo(function AssistantView({
           </div>
         ),
       )}
-
-      {!live && entry.citations.length > 0 && !hasCitationMarks(text) ? (
-        <div className="assistant-content">
-          <CitationFooter citations={entry.citations} />
-        </div>
-      ) : null}
 
       {lastProcessIndex === -1 ? cards : null}
 

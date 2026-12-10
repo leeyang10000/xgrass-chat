@@ -101,9 +101,21 @@ impl CitationCatalog {
             return existing.index;
         }
         let index = self.entries.len() + 1;
+        let title = title.trim();
+        // A missing page title stays empty; never copy the URL into the
+        // chip text (the UI shows the host instead).
+        let title = if title.is_empty()
+            || title.eq_ignore_ascii_case(url.trim())
+            || title.to_ascii_lowercase().starts_with("http://")
+            || title.to_ascii_lowercase().starts_with("https://")
+        {
+            String::new()
+        } else {
+            title.to_string()
+        };
         self.entries.push(Citation {
             index,
-            title: title.to_string(),
+            title,
             url: url.to_string(),
             snippet: snippet.to_string(),
             published: published.to_string(),
@@ -1505,11 +1517,6 @@ pub(crate) async fn run_fetch(
     let (final_url, title, body) = fetch_text(&client, url, &signal).await?;
     let citation = {
         let mut catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
-        let title = if title.is_empty() {
-            final_url.clone()
-        } else {
-            title
-        };
         let index = catalog.register(&title, &final_url, "", "");
         catalog.entry(index).map(Citation::to_json)
     };
@@ -1518,7 +1525,9 @@ pub(crate) async fn run_fetch(
         let label = citation
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or(&final_url);
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(final_url.as_str());
         let index = citation.get("index").and_then(Value::as_u64).unwrap_or(0);
         text.push_str(&format!("[{index}] {label}\n{final_url}\n\n"));
     }
@@ -1611,6 +1620,22 @@ mod tests {
             1
         );
         assert_eq!(catalog.entry(1).unwrap().host, "a.test");
+        assert_eq!(
+            catalog.register("", "https://api.binance.com/ticker", "", ""),
+            3
+        );
+        assert_eq!(catalog.entry(3).unwrap().title, "");
+        assert_eq!(catalog.entry(3).unwrap().host, "api.binance.com");
+        assert_eq!(
+            catalog.register(
+                "https://api.binance.com/klines",
+                "https://api.binance.com/klines",
+                "",
+                "",
+            ),
+            4
+        );
+        assert_eq!(catalog.entry(4).unwrap().title, "");
     }
 
     #[test]

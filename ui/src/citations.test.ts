@@ -3,12 +3,16 @@ import test from "node:test";
 import {
   citationHost,
   citationIndices,
+  citationLabel,
+  citationNumberIndices,
+  citationTitle,
   citationUrlKey,
   citationsFromDetails,
   citationsFromTools,
-  hasCitationMarks,
+  groupCitationsByHost,
   mergeCitations,
   sanitizeStreamingCitations,
+  splitCitationText,
   stripCitationLinks,
 } from "./citations.ts";
 import type { Citation, HistoryTool } from "./types.ts";
@@ -25,10 +29,24 @@ test("citationIndices parses write-only numbers", () => {
   assert.equal(citationIndices(undefined), null);
 });
 
-test("citation marks and copy projections", () => {
+test("citationNumberIndices parses bare reference labels", () => {
+  assert.deepEqual(citationNumberIndices("1"), [1]);
+  assert.deepEqual(citationNumberIndices("1,3"), [1, 3]);
+  assert.deepEqual(citationNumberIndices("1, 3,3"), [1, 3]);
+  assert.equal(citationNumberIndices("coin gecko"), null);
+  assert.equal(citationNumberIndices("0"), null);
+  assert.equal(citationNumberIndices(undefined), null);
+});
+
+test("copy projections drop cite links and bare markers", () => {
   const text = "第一条[来源](cite:1)，第二条[来源](cite:1,2)。";
-  assert.equal(hasCitationMarks(text), true);
   assert.equal(stripCitationLinks(text), "第一条来源，第二条来源。");
+  assert.equal(stripCitationLinks("市值 $47,602 [1]。"), "市值 $47,602 。");
+  assert.equal(stripCitationLinks("两个来源 [1,3] 支持。"), "两个来源  支持。");
+  assert.equal(
+    stripCitationLinks("见[官网](https://example.com/a)与[CoinGecko][2]。"),
+    "见[官网](https://example.com/a)与CoinGecko。",
+  );
   assert.equal(sanitizeStreamingCitations("正文[正在写](cite:1,", true), "正文正在写");
   assert.equal(sanitizeStreamingCitations(text, false), text);
 });
@@ -86,6 +104,109 @@ test("history tools rebuild the turn catalogue", () => {
 test("citationHost prefers the stored host and strips www", () => {
   assert.equal(citationHost(citation(1, "https://www.a.test/x", "www.a.test")), "a.test");
   assert.equal(citationHost(citation(2, "https://www.b.test/x")), "b.test");
+});
+
+test("citationLabel is always the host", () => {
+  assert.equal(citationLabel(citation(1, "https://www.a.test/x", "www.a.test")), "a.test");
+  assert.equal(
+    citationLabel({ index: 2, kind: "web", url: "https://b.test/page", host: "b.test" }),
+    "b.test",
+  );
+  assert.equal(
+    citationLabel({ index: 3, kind: "web", url: "", host: "c.test" }),
+    "c.test",
+  );
+  assert.equal(
+    citationLabel({
+      index: 4,
+      kind: "web",
+      title: "Bitcoin Price | CoinGecko",
+      url: "https://www.coingecko.com/btc",
+    }),
+    "coingecko.com",
+  );
+  assert.equal(
+    citationLabel({
+      index: 5,
+      kind: "web",
+      title: "https://api.binance.com/api/v3/ticker",
+      url: "https://api.binance.com/api/v3/ticker",
+    }),
+    "api.binance.com",
+  );
+});
+
+test("citationTitle never shows a URL", () => {
+  assert.equal(
+    citationTitle({
+      index: 1,
+      kind: "web",
+      title: "Bitcoin Price | CoinGecko",
+      url: "https://www.coingecko.com/btc",
+    }),
+    "Bitcoin Price | CoinGecko",
+  );
+  assert.equal(
+    citationTitle({
+      index: 2,
+      kind: "web",
+      title: "https://api.binance.com/api/v3/ticker",
+      url: "https://api.binance.com/api/v3/ticker",
+      host: "api.binance.com",
+    }),
+    "api.binance.com",
+  );
+  assert.equal(
+    citationTitle({
+      index: 3,
+      kind: "web",
+      url: "https://api.binance.com/api/v3/ticker",
+      host: "api.binance.com",
+    }),
+    "api.binance.com",
+  );
+});
+
+test("groupCitationsByHost merges one host and counts other sites", () => {
+  const entries = [
+    citation(1, "https://api.binance.com/api/v3/ticker", "api.binance.com"),
+    citation(2, "https://api.binance.com/api/v3/klines", "api.binance.com"),
+    citation(3, "https://api.coingecko.com/api/v3/coins", "api.coingecko.com"),
+  ];
+  const groups = groupCitationsByHost(entries);
+  assert.deepEqual(
+    groups.map((group) => group.map((entry) => entry.index)),
+    [[1, 2], [3]],
+  );
+  assert.equal(groups.length - 1, 1);
+});
+
+test("splitCitationText turns bare [n] marks into chips", () => {
+  const catalog = [
+    citation(1, "https://a.test"),
+    citation(3, "https://c.test"),
+  ];
+  assert.deepEqual(splitCitationText("市值 $47,602 [1]。", catalog), [
+    { kind: "text", value: "市值 $47,602 " },
+    { kind: "cite", indices: [1] },
+    { kind: "text", value: "。" },
+  ]);
+  assert.deepEqual(splitCitationText("两者 [1,3] 一致。", catalog), [
+    { kind: "text", value: "两者 " },
+    { kind: "cite", indices: [1, 3] },
+    { kind: "text", value: " 一致。" },
+  ]);
+  assert.deepEqual(splitCitationText("见[CoinGecko][1]即可。", catalog), [
+    { kind: "text", value: "见" },
+    { kind: "cite", indices: [1], label: "CoinGecko" },
+    { kind: "text", value: "即可。" },
+  ]);
+  assert.deepEqual(splitCitationText("arr[1] stays", catalog), [
+    { kind: "text", value: "arr[1] stays" },
+  ]);
+  assert.deepEqual(splitCitationText("未知 [9]。", catalog), [
+    { kind: "text", value: "未知 [9]。" },
+  ]);
 });
 
 test("citationUrlKey ignores fragment and letter case", () => {

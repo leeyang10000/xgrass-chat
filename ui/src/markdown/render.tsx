@@ -3,8 +3,9 @@
  * remark-rehype pipeline with one switch over parsed nodes so streaming can
  * cache frozen blocks as React elements.
  *
- * External links reject executable and embedded-document protocols and open in
- * a new tab; images require absolute HTTP(S), and raw HTML renders as literal
+ * External links reject executable and embedded-document protocols; the
+ * Markdown host opens `http(s)` in the system browser. Images require
+ * absolute HTTP(S), and raw HTML renders as literal
  * text (no HTML enters the DOM). KaTeX runs without trusted commands.
  */
 
@@ -17,7 +18,11 @@ import { FenceCodeBlock, FenceMathBlock } from "./FenceBlocks";
 import { renderTexToReact } from "./katex";
 import type {} from "./math";
 import type { PositionedBlock } from "./incremental";
-import { citationIndices } from "../citations";
+import {
+  citationIndices,
+  citationNumberIndices,
+  splitCitationText,
+} from "../citations";
 import type { Citation } from "../types";
 import { CitationChip } from "../components/CitationChip";
 import css from "./MarkdownText.module.css";
@@ -192,7 +197,7 @@ function renderChildren(
 function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderContext): ReactNode {
   switch (node.type) {
     case "text":
-      return node.value;
+      return renderCitedText(node.value, key, context);
     case "paragraph":
       return <p key={key}>{renderChildren(node.children, context)}</p>;
     case "heading":
@@ -416,9 +421,43 @@ function renderSafeLink(href: string, children: ReactNode[], key: Key, glyph = f
   const safeHref = sanitizeUrl(href);
   if (safeHref === "") return <Fragment key={key}>{children}</Fragment>;
   return (
-    <a key={key} href={safeHref} target="_blank" rel="noreferrer noopener">
+    <a
+      key={key}
+      href={safeHref}
+      target="_blank"
+      rel="noreferrer noopener"
+      onClick={(event) => {
+        if (!/^https?:\/\//i.test(safeHref)) return;
+        event.preventDefault();
+      }}
+    >
       {children}
     </a>
+  );
+}
+
+function renderCitedText(
+  value: string,
+  key: Key,
+  context: MarkdownRenderContext,
+): ReactNode {
+  const citations = context.citations;
+  if (citations === undefined || citations.length === 0) return value;
+  const parts = splitCitationText(value, citations);
+  if (parts.length === 1 && parts[0].kind === "text") return value;
+  return (
+    <Fragment key={key}>
+      {parts.map((part, index) =>
+        part.kind === "text" ? (
+          <Fragment key={`text-${index}`}>{part.value}</Fragment>
+        ) : (
+          <Fragment key={`cite-${index}`}>
+            {part.label}
+            <CitationChip indices={part.indices} citations={citations} />
+          </Fragment>
+        ),
+      )}
+    </Fragment>
   );
 }
 
@@ -489,6 +528,26 @@ function renderLinkReference(
 ): ReactNode {
   const definition = context.targets.definitions.get(node.identifier.toUpperCase());
   if (definition === undefined) {
+    const indices = citationNumberIndices(node.identifier);
+    const citations = context.citations;
+    if (indices !== null && citations !== undefined && citations.length > 0) {
+      // Only the numbers in this turn's catalogue become chips, so an unrelated
+      // `[1]` footnote or `arr[1]` stays literal.
+      const known = indices.filter((index) =>
+        citations.some((citation) => citation.index === index),
+      );
+      if (known.length > 0) {
+        // `[1]` / `[1,3]` show the chip alone; `[CoinGecko][1]` keeps its label.
+        const label =
+          node.referenceType === "full" ? renderChildren(node.children, context) : null;
+        return (
+          <Fragment key={key}>
+            {label}
+            <CitationChip indices={known} citations={citations} />
+          </Fragment>
+        );
+      }
+    }
     return (
       <Fragment key={key}>
         {"["}

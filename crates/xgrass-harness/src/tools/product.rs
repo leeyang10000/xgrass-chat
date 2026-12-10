@@ -358,7 +358,7 @@ impl Tool for WebSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "web_search",
-            "Search the web for current information. Returns an optional summary answer and numbered `[n]` sources; cite a claim with `[claim](cite:1)` using those numbers.",
+            "Search the web for current information. Returns an optional summary answer and numbered `[n]` sources; mark a claim beside it as `claim [1]` or `[claim](cite:1)`, and `[1,3]` when several sources support it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -415,7 +415,7 @@ impl Tool for WebFetchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "web_fetch",
-            "Fetch the content of a specific HTTP(S) URL and return it decoded to text. Cite the page with `[claim](cite:n)` using the number in the result.",
+            "Fetch the content of a specific HTTP(S) URL and return it decoded to text. Mark a claim beside it with the result's `[n]`, e.g. `claim [1]` or `[claim](cite:1)`.",
             json!({
                 "type": "object",
                 "properties": {

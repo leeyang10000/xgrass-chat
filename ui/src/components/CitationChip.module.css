@@ -2,25 +2,26 @@
 
 .chipWrap {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   position: relative;
-  vertical-align: baseline;
+  vertical-align: middle;
 }
 
 .chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  max-width: 200px;
-  margin: 0 2px;
-  padding: 0 5px;
+  gap: 5px;
+  max-width: 220px;
+  margin: 0 3px;
+  padding: 2px 8px 2px 5px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 999px;
   background: var(--bg-soft);
-  color: var(--secondary);
+  color: var(--text);
   font: inherit;
-  font-size: 11px;
-  line-height: 17px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
   vertical-align: baseline;
   cursor: pointer;
   user-select: none;
@@ -43,19 +44,31 @@
 
 .favicon {
   flex: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+.faviconFallback {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--hover);
+  color: var(--tertiary);
 }
 
 .label {
   overflow: hidden;
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .extra {
   flex: none;
+  font-weight: 500;
   color: var(--tertiary);
 }
 
@@ -149,13 +162,4 @@
   font-size: 11px;
   line-height: 16px;
   color: var(--secondary);
-}
-
-.footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  width: 100%;
-  row-gap: 3px;
-  margin-top: 6px;
 }

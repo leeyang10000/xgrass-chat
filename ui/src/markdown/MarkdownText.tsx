@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import clsx from "clsx";
 import { copyMarkdownSelection } from "./copy-tex";
 import { sanitizeStreamingCitations } from "../citations";
+import { transport } from "../transport";
 import { IncrementalMarkdownParser } from "./incremental";
 import { parseGfm, parseGfmWithMath } from "./parse";
 import {
@@ -207,11 +208,24 @@ export const MarkdownText = memo(function MarkdownText({
         copyMarkdownSelection(event.nativeEvent, event.currentTarget);
       }}
       onClick={(event) => {
-        if (!onImageClick) return;
         const target = event.target;
-        if (!(target instanceof HTMLImageElement)) return;
+        const anchor =
+          target instanceof Element ? target.closest("a[href]") : null;
+        const href =
+          anchor instanceof HTMLAnchorElement
+            ? anchor.getAttribute("href") ?? ""
+            : "";
+        const external = /^https?:\/\//i.test(href);
+        if (target instanceof HTMLImageElement && onImageClick) {
+          event.preventDefault();
+          onImageClick(target.currentSrc || target.src, target.alt);
+          return;
+        }
+        if (!external) return;
+        // Webview `target=_blank` keeps the page inside the app; hand external
+        // destinations to the OS browser instead.
         event.preventDefault();
-        onImageClick(target.currentSrc || target.src, target.alt);
+        void transport.openUrl(href).catch(() => {});
       }}
     >
       {children}

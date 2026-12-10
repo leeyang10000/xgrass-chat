@@ -409,6 +409,12 @@ fn chat_open_skills_dir(state: State<'_, AppState>) -> Result<Value, String> {
     state.service.open_skills_dir()
 }
 
+/// Open a citation or body link in the system browser.
+#[tauri::command]
+fn chat_open_url(state: State<'_, AppState>, url: String) -> Result<Value, String> {
+    state.service.open_url(&url)
+}
+
 #[tauri::command]
 fn chat_appearance(
     state: State<'_, AppState>,
@@ -1300,6 +1306,7 @@ fn main() {
             chat_create_skill,
             chat_toggle_skill,
             chat_open_skills_dir,
+            chat_open_url,
             chat_appearance,
             chat_autostart_enabled,
             chat_set_autostart
