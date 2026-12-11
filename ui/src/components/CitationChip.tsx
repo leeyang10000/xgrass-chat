@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Globe } from "lucide-react";
+import { FileText, Globe } from "lucide-react";
 import {
   citationHost,
   citationLabel,
   citationTitle,
   groupCitationsByHost,
 } from "../citations";
+import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { Citation } from "../types";
+import { KbPageModal } from "./KbPageModal";
 import css from "./CitationChip.module.css";
 
 const PANEL_GAP = 6;
@@ -17,6 +19,13 @@ const VIEWPORT_PAD = 8;
 function Favicon({ citation, className }: { citation: Citation; className: string }) {
   const domain = citationHost(citation);
   const [failed, setFailed] = useState(false);
+  if (citation.kind === "kb") {
+    return (
+      <span className={`${className} ${css.faviconFallback}`} aria-hidden="true">
+        <FileText size={12} strokeWidth={1.75} />
+      </span>
+    );
+  }
   if (!domain || failed) {
     // Keep the logo slot: a missing or blocked favicon gets a globe instead of
     // collapsing the chip.
@@ -41,17 +50,32 @@ function Favicon({ citation, className }: { citation: Citation; className: strin
 function CitationRow({
   citation,
   onPicked,
+  onOpenKb,
 }: {
   citation: Citation;
   onPicked: () => void;
+  onOpenKb: (citation: Citation) => void;
 }) {
+  const { t } = useLocale();
+  const isKb = citation.kind === "kb";
   const title = citationTitle(citation);
   const host = citationHost(citation);
-  const meta = [host && host !== title ? host : "", citation.published?.trim()]
+  const meta = (
+    isKb
+      ? [
+          (citation.filename || "").trim(),
+          citation.pageNo ? t("citation.page", { n: citation.pageNo }) : "",
+        ]
+      : [host && host !== title ? host : "", citation.published?.trim()]
+  )
     .filter(Boolean)
     .join(" · ");
   const open = () => {
     onPicked();
+    if (isKb && citation.docId && citation.pageNo) {
+      onOpenKb(citation);
+      return;
+    }
     if (citation.url) void transport.openUrl(citation.url).catch(() => {});
   };
   return (
@@ -116,6 +140,7 @@ function chipInViewport(chip: HTMLElement) {
 
 function CitationChipEntries({ entries }: { entries: Citation[] }) {
   const [open, setOpen] = useState(false);
+  const [reader, setReader] = useState<Citation | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const chipRef = useRef<HTMLSpanElement>(null);
   const panelRef = useRef<HTMLSpanElement>(null);
@@ -257,6 +282,7 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
                     key={`${citation.kind}-${citation.index}`}
                     citation={citation}
                     onPicked={() => setOpen(false)}
+                    onOpenKb={setReader}
                   />
                 ))}
               </span>
@@ -264,6 +290,14 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
             document.body,
           )
         : null}
+      {reader?.docId && reader.pageNo ? (
+        <KbPageModal
+          docId={reader.docId}
+          page={reader.pageNo}
+          snippet={reader.snippet}
+          onClose={() => setReader(null)}
+        />
+      ) : null}
     </>
   );
 }

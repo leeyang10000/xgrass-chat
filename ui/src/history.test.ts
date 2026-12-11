@@ -408,6 +408,44 @@ test("web_search details restore numbered citations on the turn", () => {
   assert.equal(entry.citations[1].index, 2);
 });
 
+test("search_documents details restore knowledge-base chips on the turn", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "k1",
+            name: "search_documents",
+            args: { query: "manual" },
+            details: {
+              citations: [
+                {
+                  index: 1,
+                  kind: "kb",
+                  title: "manual.pdf",
+                  filename: "manual.pdf",
+                  docId: "kb-1",
+                  pageNo: 3,
+                  titlePath: ["Chapter 1", "Overview"],
+                  snippet: "Install steps.",
+                },
+              ],
+            },
+          },
+        ],
+        text: "Install it first [1].",
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.citations.length, 1);
+  assert.equal(entry.citations[0].kind, "kb");
+  assert.equal(entry.citations[0].docId, "kb-1");
+  assert.equal(entry.citations[0].pageNo, 3);
+});
+
 test("a later present call overrides the same path and keeps turn order", () => {
   const { entries } = historyToEntries(
     payload([

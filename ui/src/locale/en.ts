@@ -106,6 +106,10 @@ export const en: Record<LocaleKey, string> = {
   "context.system": "System prompt",
   "context.tools": "Tool definitions",
   "context.messages": "Conversation",
+  "citation.reader": "Knowledge base page",
+  "citation.page": "p. {n}",
+  "citation.loading": "Loading page…",
+  "citation.loadFailed": "Could not load this page",
 
   "settings.title": "Settings",
   "settings.close": "Close settings",

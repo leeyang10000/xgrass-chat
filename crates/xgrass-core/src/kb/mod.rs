@@ -30,6 +30,8 @@ use xgrass_harness::llm::{
 use xgrass_harness::tool::ToolContext;
 use xgrass_harness::tools::kb::{KbBackend, KbError};
 
+use crate::web::{Citation, CitationCatalog};
+
 pub use extract::{DocKind, ExtractedDocument, KbExtractor, OutlineNode, PythonExtractor};
 
 use synonyms::Lexicon;
@@ -136,6 +138,8 @@ pub struct KbConfig {
     pub profile: ModelProfile,
     /// Overridable extraction seam (tests use a fake).
     pub extractor: Arc<dyn KbExtractor>,
+    /// Citation catalogue shared with the web tools for this turn.
+    pub citations: Arc<Mutex<CitationCatalog>>,
 }
 
 /// Knowledge-base store and search backend.
@@ -148,6 +152,7 @@ pub struct KbService {
     profile: ModelProfile,
     runtime: Arc<RuntimePaths>,
     extractor: Arc<dyn KbExtractor>,
+    citations: Arc<Mutex<CitationCatalog>>,
 }
 
 impl KbService {
@@ -206,6 +211,7 @@ impl KbService {
             profile: config.profile,
             runtime: config.runtime,
             extractor: config.extractor,
+            citations: config.citations,
         })
     }
 
@@ -314,14 +320,19 @@ impl KbService {
             .iter()
             .map(|document| (document.id.as_str(), document))
             .collect();
+        let mut catalog = self
+            .citations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut cited: Vec<usize> = Vec::new();
         let mut grouped: BTreeMap<String, (f64, Vec<Value>)> = BTreeMap::new();
         let mut rank: Vec<(String, f64)> = Vec::new();
         for row in rows {
             let (doc_id, page_no, title, excerpt, score) =
                 row.map_err(|error| KbError::new("SEARCH_FAILED", error.to_string()))?;
-            if !by_id.contains_key(doc_id.as_str()) {
+            let Some(document) = by_id.get(doc_id.as_str()) else {
                 continue;
-            }
+            };
             let entry = grouped.entry(doc_id.clone()).or_insert_with(|| {
                 rank.push((doc_id.clone(), score));
                 (score, Vec::new())
@@ -330,10 +341,16 @@ impl KbService {
                 entry.0 = score;
             }
             if entry.1.len() < 5 {
+                let snippet = synonyms::human_snippet(&excerpt, query);
+                let title_path = vec![title.clone()];
                 entry.1.push(json!({
                     "page": page_no,
+                    "pageNo": page_no,
                     "title": title,
-                    "snippet": synonyms::human_snippet(&excerpt, query),
+                    "filename": document.name,
+                    "docId": doc_id,
+                    "titlePath": title_path,
+                    "snippet": snippet,
                 }));
             }
         }
@@ -343,19 +360,60 @@ impl KbService {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let total = rank.len();
-        let documents: Vec<Value> = rank
+        let window: Vec<String> = rank
             .into_iter()
             .skip(offset)
             .take(limit)
-            .filter_map(|(doc_id, _)| {
+            .map(|(doc_id, _)| doc_id)
+            .collect();
+        let documents: Vec<Value> = window
+            .iter()
+            .filter_map(|doc_id| {
                 let document = by_id.get(doc_id.as_str())?;
-                let (_, matches) = grouped.get(&doc_id)?;
+                let (_, matches) = grouped.get(doc_id)?;
+                let mut matches = matches.clone();
+                for entry in &mut matches {
+                    let Some(object) = entry.as_object_mut() else {
+                        continue;
+                    };
+                    let page_no = object
+                        .get("pageNo")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as u32;
+                    let title = object
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let title_path = vec![title];
+                    let snippet = object
+                        .get("snippet")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let index = catalog.register_kb(
+                        doc_id.as_str(),
+                        page_no,
+                        &document.name,
+                        &title_path,
+                        &snippet,
+                    );
+                    if !cited.contains(&index) {
+                        cited.push(index);
+                    }
+                    object.insert("index".into(), json!(index));
+                    object.insert("kind".into(), json!("kb"));
+                }
                 let mut item = document_listing(document);
                 if let Some(object) = item.as_object_mut() {
-                    object.insert("matches".into(), Value::Array(matches.clone()));
+                    object.insert("matches".into(), Value::Array(matches));
                 }
                 Some(item)
             })
+            .collect();
+        let citations: Vec<Value> = cited
+            .iter()
+            .filter_map(|index| catalog.entry(*index).map(Citation::to_json))
             .collect();
         let has_more = !documents.is_empty() && offset + documents.len() < total;
         Ok(json!({
@@ -363,6 +421,7 @@ impl KbService {
             "mode": "keyword",
             "query": query,
             "documents": documents,
+            "citations": citations,
             "total": total,
             "next_offset": has_more.then_some(offset + documents.len()),
             "has_more": has_more,
@@ -714,6 +773,7 @@ impl KbService {
         };
         let pages: Vec<Page> =
             read_json(&self.document_path(&document.id, "pages.json"))?.unwrap_or_default();
+        let tree: Option<TreeNode> = read_json(&self.document_path(&document.id, "tree.json"))?;
         let max_page = pages.len() as u32;
         if max_page == 0 {
             return Err(KbError::new(
@@ -737,6 +797,11 @@ impl KbService {
             )));
         }
         let by_page: HashMap<u32, &Page> = pages.iter().map(|page| (page.page, page)).collect();
+        let mut catalog = self
+            .citations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut cited: Vec<usize> = Vec::new();
         let mut content = Vec::new();
         let mut included = Vec::new();
         let mut remaining = Vec::new();
@@ -748,13 +813,36 @@ impl KbService {
                 .unwrap_or("Page content not available");
             let size = text.chars().count() + 40;
             if content.is_empty() || budget >= size {
-                content.push(json!({ "page": page, "text": text }));
+                let title_path = tree
+                    .as_ref()
+                    .map(|tree| title_path_for_page(tree, *page))
+                    .unwrap_or_default();
+                let snippet: String = text.chars().take(400).collect();
+                let index =
+                    catalog.register_kb(&document.id, *page, &document.name, &title_path, &snippet);
+                if !cited.contains(&index) {
+                    cited.push(index);
+                }
+                content.push(json!({
+                    "page": page,
+                    "pageNo": page,
+                    "index": index,
+                    "kind": "kb",
+                    "filename": document.name,
+                    "docId": document.id,
+                    "titlePath": title_path,
+                    "text": text,
+                }));
                 included.push(*page);
                 budget = budget.saturating_sub(size);
             } else {
                 remaining.push(*page);
             }
         }
+        let citations: Vec<Value> = cited
+            .iter()
+            .filter_map(|index| catalog.entry(*index).map(Citation::to_json))
+            .collect();
         let mut options: Vec<String> = Vec::new();
         if !remaining.is_empty() {
             options.push(format!(
@@ -788,6 +876,7 @@ impl KbService {
             "requested_pages": format_page_spec(&requested),
             "returned_pages": format_page_spec(&included),
             "content": content,
+            "citations": citations,
             "next_steps": next_steps(summary, options),
         }))
     }
@@ -1159,6 +1248,43 @@ impl KbBackend for KbService {
     async fn remove_documents(&self, doc_names: &[String]) -> Result<Value, KbError> {
         KbService::remove_documents(self, doc_names)
     }
+}
+
+// ---------------------------------------------------------------------------
+// citation reader
+
+/// One page of an indexed document, for the citation reader. The id comes from
+/// a citation entry, not user input, but it is still restricted to the shape
+/// generated by `index_document`.
+pub fn page_peek(data_dir: &Path, doc_id: &str, page_no: u32) -> Result<Value, KbError> {
+    let id = doc_id.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(KbError::invalid("invalid document id"));
+    }
+    let dir = data_dir.join("kb").join("docs").join(id);
+    let document: DocumentRecord = read_json(&dir.join("doc.json"))?
+        .ok_or_else(|| KbError::new("NOT_FOUND", format!("document {id} not found")))?;
+    let pages: Vec<Page> = read_json(&dir.join("pages.json"))?.unwrap_or_default();
+    let target = pages
+        .iter()
+        .find(|page| page.page == page_no)
+        .ok_or_else(|| KbError::new("NOT_FOUND", format!("page {page_no} not found")))?;
+    let tree: Option<TreeNode> = read_json(&dir.join("tree.json"))?;
+    let title_path = tree
+        .as_ref()
+        .map(|tree| title_path_for_page(tree, page_no))
+        .unwrap_or_default();
+    Ok(json!({
+        "filename": document.name,
+        "page": target.page,
+        "pageCount": pages.len(),
+        "titlePath": title_path,
+        "text": target.text,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1598,6 +1724,32 @@ fn own_pages(node: &TreeNode) -> Vec<u32> {
     (start..=end)
         .filter(|page| !covered[(page - start) as usize])
         .collect()
+}
+
+/// Breadcrumb for one page: ancestor titles from the root's children down to
+/// the deepest section that covers it. The root only carries the document
+/// name, so it is omitted when a section matched.
+fn title_path_for_page(tree: &TreeNode, page: u32) -> Vec<String> {
+    fn walk(node: &TreeNode, page: u32, path: &mut Vec<String>) -> bool {
+        if page < node.start_index || page > node.end_index {
+            return false;
+        }
+        path.push(node.title.clone());
+        for child in &node.nodes {
+            if walk(child, page, path) {
+                return true;
+            }
+        }
+        true
+    }
+    let mut path = Vec::new();
+    walk(tree, page, &mut path);
+    if path.len() > 1 {
+        path.remove(0);
+    } else {
+        path.clear();
+    }
+    path
 }
 
 fn page_labels(
@@ -2315,6 +2467,7 @@ mod tests {
             route: route(),
             profile: profile(),
             extractor,
+            citations: Arc::new(Mutex::new(CitationCatalog::default())),
         })
         .unwrap()
     }
@@ -2504,12 +2657,31 @@ mod tests {
             "# One\nfirst\n\n# Two\nsecond\n\n# Three\nthird\n",
         );
         let kb = markdown_service(&root);
-        kb.index_document(&context(&root), json!({ "path": "pages.md" }))
+        let outcome = kb
+            .index_document(&context(&root), json!({ "path": "pages.md" }))
             .await
             .unwrap();
+        let doc_id = outcome["id"].as_str().unwrap();
         let content = kb.page_content("pages.md", "1-2").unwrap();
         assert_eq!(content["content"].as_array().unwrap().len(), 2);
         assert_eq!(content["returned_pages"], "1-2");
+        assert_eq!(content["content"][0]["index"], 1);
+        assert_eq!(content["citations"][0]["kind"], "kb");
+        assert_eq!(content["citations"][0]["docId"], doc_id);
+        assert_eq!(content["citations"][0]["pageNo"], 1);
+        let peek = page_peek(&root, doc_id, 1).unwrap();
+        assert_eq!(peek["filename"], "pages.md");
+        assert_eq!(peek["page"], 1);
+        assert!(peek["text"].as_str().unwrap().contains("first"));
+        assert_eq!(peek["titlePath"], json!(["One"]));
+        assert_eq!(page_peek(&root, doc_id, 99).unwrap_err().code, "NOT_FOUND");
+        assert_eq!(
+            page_peek(&root, "../kb", 1).unwrap_err().code,
+            "INVALID_INPUT"
+        );
+        // Reading the same page again reuses its number.
+        let again = kb.page_content("pages.md", "1").unwrap();
+        assert_eq!(again["content"][0]["index"], 1);
         let content = kb.page_content("pages.md", "3,99").unwrap();
         assert_eq!(content["content"].as_array().unwrap().len(), 1);
         assert!(content["next_steps"]["options"][0]
@@ -2624,6 +2796,9 @@ mod tests {
         let document = &result["documents"][0];
         assert_eq!(document["name"], "repair.md");
         assert!(!document["matches"].as_array().unwrap().is_empty());
+        assert_eq!(document["matches"][0]["index"], 1);
+        assert_eq!(result["citations"][0]["kind"], "kb");
+        assert_eq!(result["citations"][0]["filename"], "repair.md");
         let snippet = document["matches"][0]["snippet"].as_str().unwrap();
         assert!(snippet.contains("维修"), "{snippet}");
 

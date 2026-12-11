@@ -294,7 +294,7 @@ export interface AssistantMetrics {
   decodeMs?: number;
 }
 
-/** One numbered web source cited by an assistant turn. */
+/** One numbered source cited by an assistant turn (web page or KB page). */
 export interface Citation {
   index: number;
   kind: string;
@@ -303,6 +303,22 @@ export interface Citation {
   snippet?: string;
   published?: string;
   host?: string;
+  /** Knowledge-base document name shown on the chip. */
+  filename?: string;
+  /** Knowledge-base document id used to open the page reader. */
+  docId?: string;
+  pageNo?: number;
+  /** Section breadcrumb from the document root to the page's section. */
+  titlePath?: string[];
+}
+
+/** One knowledge-base page returned for the citation reader. */
+export interface KbPage {
+  filename: string;
+  page: number;
+  pageCount?: number;
+  titlePath?: string[];
+  text: string;
 }
 
 export type HistoryItem =

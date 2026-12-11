@@ -58,22 +58,40 @@ struct Hit {
     body: String,
 }
 
-/// One numbered web source in the turn's citation catalogue.
+/// One numbered source in the turn's citation catalogue. Web entries key on
+/// their URL; knowledge-base entries key on document plus page.
 #[derive(Debug, Clone)]
 pub(crate) struct Citation {
     index: usize,
+    kind: &'static str,
     title: String,
     url: String,
     snippet: String,
     published: String,
     host: String,
+    filename: String,
+    doc_id: String,
+    page_no: Option<u32>,
+    title_path: Vec<String>,
 }
 
 impl Citation {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
+        if self.kind == "kb" {
+            return json!({
+                "index": self.index,
+                "kind": self.kind,
+                "title": self.title,
+                "snippet": self.snippet,
+                "filename": self.filename,
+                "docId": self.doc_id,
+                "pageNo": self.page_no,
+                "titlePath": self.title_path,
+            });
+        }
         json!({
             "index": self.index,
-            "kind": "web",
+            "kind": self.kind,
             "title": self.title,
             "url": self.url,
             "snippet": self.snippet,
@@ -83,10 +101,11 @@ impl Citation {
     }
 }
 
-/// Web sources gathered across one turn. Numbers start at 1, and a URL that
-/// was already registered keeps its first number.
+/// Sources gathered across one turn. Numbers start at 1, and a source that was
+/// already registered keeps its first number. Web and knowledge-base entries
+/// share one sequence.
 #[derive(Debug, Default)]
-pub(crate) struct CitationCatalog {
+pub struct CitationCatalog {
     entries: Vec<Citation>,
 }
 
@@ -96,7 +115,7 @@ impl CitationCatalog {
         if let Some(existing) = self
             .entries
             .iter()
-            .find(|entry| citation_url_key(&entry.url) == key)
+            .find(|entry| entry.kind == "web" && citation_url_key(&entry.url) == key)
         {
             return existing.index;
         }
@@ -115,16 +134,53 @@ impl CitationCatalog {
         };
         self.entries.push(Citation {
             index,
+            kind: "web",
             title,
             url: url.to_string(),
             snippet: snippet.to_string(),
             published: published.to_string(),
             host: host_from_url(url),
+            filename: String::new(),
+            doc_id: String::new(),
+            page_no: None,
+            title_path: Vec::new(),
         });
         index
     }
 
-    fn entry(&self, index: usize) -> Option<&Citation> {
+    /// Register one knowledge-base page. A page already cited in this turn
+    /// keeps its first number, even when a later tool reads it again.
+    pub(crate) fn register_kb(
+        &mut self,
+        doc_id: &str,
+        page_no: u32,
+        filename: &str,
+        title_path: &[String],
+        snippet: &str,
+    ) -> usize {
+        if let Some(existing) = self.entries.iter().find(|entry| {
+            entry.kind == "kb" && entry.doc_id == doc_id && entry.page_no == Some(page_no)
+        }) {
+            return existing.index;
+        }
+        let index = self.entries.len() + 1;
+        self.entries.push(Citation {
+            index,
+            kind: "kb",
+            title: filename.to_string(),
+            url: String::new(),
+            snippet: snippet.to_string(),
+            published: String::new(),
+            host: String::new(),
+            filename: filename.to_string(),
+            doc_id: doc_id.to_string(),
+            page_no: Some(page_no),
+            title_path: title_path.to_vec(),
+        });
+        index
+    }
+
+    pub(crate) fn entry(&self, index: usize) -> Option<&Citation> {
         self.entries.iter().find(|entry| entry.index == index)
     }
 }
@@ -1636,6 +1692,34 @@ mod tests {
             4
         );
         assert_eq!(catalog.entry(4).unwrap().title, "");
+    }
+
+    #[test]
+    fn citation_catalogue_shares_numbers_between_web_and_kb() {
+        let mut catalog = CitationCatalog::default();
+        assert_eq!(catalog.register("Page", "https://a.test/x", "s", "2026"), 1);
+        let path = vec!["Chapter 1".to_string(), "Overview".to_string()];
+        assert_eq!(
+            catalog.register_kb("kb-1", 3, "manual.pdf", &path, "page text"),
+            2
+        );
+        // The same page read again keeps its number.
+        assert_eq!(
+            catalog.register_kb("kb-1", 3, "manual.pdf", &path, "page text"),
+            2
+        );
+        assert_eq!(catalog.register("Other", "https://b.test", "", ""), 3);
+        assert_eq!(
+            catalog.register_kb("kb-1", 4, "manual.pdf", &path, "more"),
+            4
+        );
+        let kb = catalog.entry(2).unwrap().to_json();
+        assert_eq!(kb["kind"], "kb");
+        assert_eq!(kb["docId"], "kb-1");
+        assert_eq!(kb["pageNo"], 3);
+        assert_eq!(kb["filename"], "manual.pdf");
+        assert_eq!(kb["titlePath"], json!(["Chapter 1", "Overview"]));
+        assert!(kb.get("url").is_none());
     }
 
     #[test]

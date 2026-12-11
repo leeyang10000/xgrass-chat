@@ -65,6 +65,21 @@ fn success(value: Value) -> ToolOutcome {
     ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
 }
 
+/// A KB result whose pages carry `index` also carries the same entries as
+/// presentation metadata, so live chips and history replay see them.
+fn citable_success(value: Value) -> ToolOutcome {
+    let citations = value
+        .get("citations")
+        .and_then(Value::as_array)
+        .filter(|citations| !citations.is_empty())
+        .cloned();
+    let content = success(value);
+    match citations {
+        Some(citations) => content.with_meta(json!({ "citations": citations })),
+        None => content,
+    }
+}
+
 fn failure(tool: &str, error: KbError) -> ToolOutcome {
     let envelope = json!({
         "error": error.message,
@@ -215,7 +230,7 @@ impl Tool for SearchDocumentsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "search_documents",
-            "Search the knowledge base. Default mode keyword runs SQLite FTS over page text with HowNet/WordNet synonym expansion and returns matching documents with {page, snippet}. Use metadata mode when the user filters or aggregates typed fields (year, company, form type); call get_metadata_schema first to see declared fields. group_by aggregates with $count, $sum, and $avg.",
+            "Search the knowledge base. Default mode keyword runs SQLite FTS over page text with HowNet/WordNet synonym expansion and returns matching documents with {page, snippet}. Each match carries an `index`; mark a claim beside it as `claim [n]` or `[claim](cite:n)`. Use metadata mode when the user filters or aggregates typed fields (year, company, form type); call get_metadata_schema first to see declared fields. group_by aggregates with $count, $sum, and $avg.",
             json!({
                 "type": "object",
                 "properties": {
@@ -246,7 +261,7 @@ impl Tool for SearchDocumentsTool {
 
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
         match self.backend.search(args).await {
-            Ok(value) => success(value),
+            Ok(value) => citable_success(value),
             Err(error) => failure("search_documents", error),
         }
     }
@@ -374,7 +389,7 @@ impl Tool for GetPageContentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "get_page_content",
-            "Extract page text from an indexed document. Use tight, targeted page ranges, never the whole document at once. For large documents call get_document_structure first to locate sections.",
+            "Extract page text from an indexed document. Use tight, targeted page ranges, never the whole document at once. For large documents call get_document_structure first to locate sections. Each returned page carries an `index`; mark a claim beside it as `claim [n]` or `[claim](cite:n)`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -396,7 +411,7 @@ impl Tool for GetPageContentTool {
             Err(error) => return failure("get_page_content", error),
         };
         match self.backend.page_content(name, pages).await {
-            Ok(value) => success(value),
+            Ok(value) => citable_success(value),
             Err(error) => failure("get_page_content", error),
         }
     }
@@ -528,7 +543,11 @@ mod tests {
             Ok(json!({ "success": true, "offset": offset, "limit": limit }))
         }
         async fn search(&self, args: Value) -> Result<Value, KbError> {
-            Ok(json!({ "success": true, "args": args }))
+            Ok(json!({
+                "success": true,
+                "args": args,
+                "citations": [{ "index": 2, "kind": "kb", "docId": "kb-1", "pageNo": 3, "filename": "manual.pdf" }]
+            }))
         }
         async fn metadata_schema(&self) -> Result<Value, KbError> {
             Ok(json!({ "success": true, "fields": {} }))
@@ -543,7 +562,12 @@ mod tests {
             Ok(json!({ "success": true, "name": doc_name, "part": part }))
         }
         async fn page_content(&self, doc_name: &str, pages: &str) -> Result<Value, KbError> {
-            Ok(json!({ "success": true, "name": doc_name, "pages": pages }))
+            Ok(json!({
+                "success": true,
+                "name": doc_name,
+                "pages": pages,
+                "citations": [{ "index": 4, "kind": "kb", "docId": "kb-1", "pageNo": 3, "filename": "manual.pdf" }]
+            }))
         }
         async fn index_document(&self, _ctx: &ToolContext, args: Value) -> Result<Value, KbError> {
             Ok(json!({ "success": true, "args": args }))
@@ -574,6 +598,28 @@ mod tests {
             .execute(&context(), json!({ "query": "firmware" }))
             .await;
         assert!(outcome.content[0].as_text().unwrap().contains("firmware"));
+    }
+
+    #[tokio::test]
+    async fn citable_tools_forward_kb_citations_as_meta() {
+        let backend: Arc<dyn KbBackend> = Arc::new(EchoBackend);
+        let search = SearchDocumentsTool::new(backend.clone());
+        let outcome = search
+            .execute(&context(), json!({ "query": "firmware" }))
+            .await;
+        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 2);
+        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["kind"], "kb");
+        assert!(search.schema().description.contains("cite:n"));
+
+        let page = GetPageContentTool::new(backend);
+        let outcome = page
+            .execute(
+                &context(),
+                json!({ "doc_name": "manual.pdf", "pages": "3" }),
+            )
+            .await;
+        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 4);
+        assert!(page.schema().description.contains("cite:n"));
     }
 
     #[tokio::test]

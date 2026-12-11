@@ -110,6 +110,19 @@ export function citationUrlKey(url: string | undefined): string {
   return withoutHash.toLowerCase();
 }
 
+/**
+ * Identity of one source within a turn: a KB page by document and page, a web
+ * page by URL. Empty means the entry carries no usable identity.
+ */
+export function citationKey(citation: Citation): string {
+  if (citation.kind === "kb") {
+    const document = (citation.docId || citation.filename || "").trim();
+    if (!document) return "";
+    return `kb:${document}:${citation.pageNo ?? 0}`;
+  }
+  return citationUrlKey(citation.url);
+}
+
 function asCitation(entry: unknown): Citation | null {
   if (!entry || typeof entry !== "object") return null;
   const value = entry as Record<string, unknown>;
@@ -129,6 +142,13 @@ function asCitation(entry: unknown): Citation | null {
     }
     return undefined;
   };
+  const pageNo = Number(value.pageNo);
+  const titlePath = Array.isArray(value.titlePath)
+    ? value.titlePath
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : undefined;
   return {
     index,
     kind,
@@ -137,6 +157,10 @@ function asCitation(entry: unknown): Citation | null {
     snippet: text("snippet"),
     published: text("published"),
     host: text("host"),
+    filename: text("filename"),
+    docId: text("docId"),
+    pageNo: Number.isFinite(pageNo) && pageNo > 0 ? pageNo : undefined,
+    titlePath,
   };
 }
 
@@ -158,24 +182,22 @@ export function citationsFromDetails(
 }
 
 /**
- * Append new sources to a turn's table. A repeated URL keeps the number it was
- * first given, so later tool results cannot renumber earlier citations.
+ * Append new sources to a turn's table. A repeated source keeps the number it
+ * was first given, so later tool results cannot renumber earlier citations.
  */
 export function mergeCitations(current: Citation[], incoming: Citation[]): Citation[] {
   if (incoming.length === 0) return current;
   const byIndex = new Map(current.map((citation) => [citation.index, citation]));
-  const urls = new Set(
-    current.map((citation) => citationUrlKey(citation.url)).filter(Boolean),
-  );
+  const keys = new Set(current.map(citationKey).filter(Boolean));
   const next = [...current];
   let changed = false;
   for (const citation of incoming) {
     if (byIndex.has(citation.index)) continue;
-    const key = citationUrlKey(citation.url);
-    if (key && urls.has(key)) continue;
+    const key = citationKey(citation);
+    if (key && keys.has(key)) continue;
     next.push(citation);
     byIndex.set(citation.index, citation);
-    if (key) urls.add(key);
+    if (key) keys.add(key);
     changed = true;
   }
   next.sort((left, right) => left.index - right.index);
@@ -209,6 +231,7 @@ function hostFromUrl(url: string): string | undefined {
 
 /** Host for a chip label, with the common `www.` prefix removed. */
 export function citationHost(citation: Citation): string {
+  if (citation.kind === "kb") return "";
   const host = (citation.host || "").trim();
   if (host) return host.replace(/^www\./i, "");
   const fromUrl = hostFromUrl(citation.url || "");
@@ -219,33 +242,91 @@ export function citationHost(citation: Citation): string {
   return fromTitle ?? (isUrlLike(title) ? "" : title);
 }
 
-/** Short chip label: always the site host, never a full URL. */
+/** Short chip label: the KB filename, otherwise always the site host. */
 export function citationLabel(citation: Citation): string {
+  if (citation.kind === "kb") {
+    return (citation.filename || citation.title || "").trim();
+  }
   return citationHost(citation);
 }
 
-/** Group sources by host so one chip stands for each site. */
+/** Group sources so one chip stands for each site or KB document. */
 export function groupCitationsByHost(citations: readonly Citation[]): Citation[][] {
   const groups: Citation[][] = [];
-  const byHost = new Map<string, Citation[]>();
+  const byKey = new Map<string, Citation[]>();
   for (const citation of citations) {
-    const host = citationHost(citation);
-    const key = host ? host.toLowerCase() : `#${citation.index}`;
-    const existing = byHost.get(key);
+    const key =
+      citation.kind === "kb"
+        ? `kb:${String(
+            citation.docId || citation.filename || citation.index,
+          ).toLowerCase()}`
+        : `web:${citationHost(citation).toLowerCase()}`;
+    const existing = byKey.get(key);
     if (existing) {
       existing.push(citation);
       continue;
     }
     const group = [citation];
-    byHost.set(key, group);
+    byKey.set(key, group);
     groups.push(group);
   }
   return groups;
 }
 
-/** Popup title: the page title unless it is a URL, otherwise the site host. */
+/** Popup title: the section leaf for a KB page, else the page title or host. */
 export function citationTitle(citation: Citation): string {
+  if (citation.kind === "kb") {
+    const leaf = [...(citation.titlePath ?? [])]
+      .reverse()
+      .map((part) => part.trim())
+      .find(Boolean);
+    if (leaf) return leaf;
+    const title = (citation.title || "").trim();
+    if (title && !isUrlLike(title)) return title;
+    return (citation.filename || "").trim();
+  }
   const title = (citation.title || "").trim();
   if (title && !isUrlLike(title)) return title;
   return citationHost(citation);
+}
+
+const MIN_SNIPPET_MATCH = 6;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Find the first run of page text that matches a citation snippet. Snippets
+ * collapse whitespace and may carry ellipses, so try each segment with its
+ * whitespace treated as a flexible run before falling back to a short head.
+ */
+export function snippetRange(
+  text: string,
+  snippet: string | undefined,
+): { start: number; end: number } | null {
+  const raw = (snippet ?? "").trim();
+  if (!raw || !text) return null;
+  const segments = raw
+    .split(/[…\u2026]+/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length >= MIN_SNIPPET_MATCH);
+  for (const segment of segments) {
+    const candidates = [segment, segment.slice(0, 80), segment.slice(0, 40)];
+    for (const candidate of candidates) {
+      if (candidate.length < MIN_SNIPPET_MATCH) continue;
+      const pattern = candidate
+        .split(/\s+/)
+        .filter(Boolean)
+        .map(escapeRegExp)
+        .join("\\s+");
+      try {
+        const match = new RegExp(pattern).exec(text);
+        if (match) return { start: match.index, end: match.index + match[0].length };
+      } catch {
+        // An unusable pattern just falls through to the next candidate.
+      }
+    }
+  }
+  return null;
 }

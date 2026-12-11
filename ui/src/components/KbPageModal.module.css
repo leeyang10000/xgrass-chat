@@ -1,0 +1,152 @@
+/* Read-only knowledge-base page reader opened from a citation chip. */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgb(0 0 0 / 32%);
+}
+
+.modal {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  max-height: min(78vh, 820px);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+
+.header {
+  display: flex;
+  flex: none;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.headerIcon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--tertiary);
+}
+
+.heading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.title {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meta {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--tertiary);
+}
+
+.pageTag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--secondary);
+}
+
+.section {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tertiary);
+  cursor: pointer;
+}
+
+.close:hover,
+.close:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.close:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid
+    var(--dsw-focus-ring-color, var(--blue));
+  outline-offset: 1px;
+}
+
+.body {
+  flex: 1;
+  padding: 16px 20px 24px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.text {
+  margin: 0;
+  font: 400 13px/1.75 var(--sans);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.hit {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--blue) 22%, transparent);
+  color: inherit;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 32%, transparent);
+}
+
+.loading,
+.error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--tertiary);
+}
+
+.error {
+  color: var(--red, #c2410c);
+}
+
+@media (max-width: 560px) {
+  .backdrop {
+    padding: 10px;
+  }
+
+  .modal {
+    max-height: 88vh;
+  }
+}

@@ -80,6 +80,7 @@ async fn main() {
         .route("/api/user-terminals/close", post(user_terminal_close))
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
+        .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
@@ -327,6 +328,23 @@ async fn answer_question(
 
 async fn history(State(state): State<AppState>) -> Json<Value> {
     Json(state.service.history())
+}
+
+#[derive(Debug, Deserialize)]
+struct KbPageQuery {
+    #[serde(rename = "docId")]
+    doc_id: String,
+    page: u32,
+}
+
+async fn kb_page(
+    State(state): State<AppState>,
+    Query(query): Query<KbPageQuery>,
+) -> impl IntoResponse {
+    match state.service.kb_page(&query.doc_id, query.page) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
 }
 
 #[derive(Debug, Deserialize)]

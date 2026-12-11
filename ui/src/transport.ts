@@ -6,6 +6,7 @@ import type {
   ChatEvent,
   EnvStatus,
   HistoryPayload,
+  KbPage,
   McpServerInput,
   Meta,
   PlanModeState,
@@ -344,6 +345,14 @@ export const transport = {
 
   async history(): Promise<HistoryPayload> {    if (isTauri) return invoke<HistoryPayload>("chat_history");
     return request<HistoryPayload>("/api/history");
+  },
+
+  /** One knowledge-base page for the citation reader. */
+  async kbPage(input: { docId: string; page: number }): Promise<KbPage> {
+    if (isTauri) return invoke<KbPage>("chat_kb_page", input);
+    return request<KbPage>(
+      `/api/kb/page?docId=${encodeURIComponent(input.docId)}&page=${input.page}`,
+    );
   },
 
   async meta(): Promise<Meta> {

@@ -107,6 +107,10 @@ export const zh = {
   "context.system": "系统提示词",
   "context.tools": "工具定义",
   "context.messages": "对话消息",
+  "citation.reader": "知识库页面",
+  "citation.page": "第 {n} 页",
+  "citation.loading": "正在加载页面…",
+  "citation.loadFailed": "无法加载此页面",
 
   "settings.title": "设置",
   "settings.close": "关闭设置",

@@ -12,6 +12,7 @@ import {
   groupCitationsByHost,
   mergeCitations,
   sanitizeStreamingCitations,
+  snippetRange,
   splitCitationText,
   stripCitationLinks,
 } from "./citations.ts";
@@ -211,4 +212,76 @@ test("splitCitationText turns bare [n] marks into chips", () => {
 
 test("citationUrlKey ignores fragment and letter case", () => {
   assert.equal(citationUrlKey("https://A.test/x#frag"), "https://a.test/x");
+});
+
+function kbCitation(
+  index: number,
+  docId: string,
+  pageNo: number,
+  titlePath: string[],
+): Citation {
+  return {
+    index,
+    kind: "kb",
+    title: "manual.pdf",
+    filename: "manual.pdf",
+    docId,
+    pageNo,
+    titlePath,
+    snippet: "page text",
+  };
+}
+
+test("knowledge-base citations keep their fields and label by filename", () => {
+  const citations = citationsFromDetails({
+    citations: [
+      {
+        index: 2,
+        kind: "kb",
+        title: "manual.pdf",
+        filename: "manual.pdf",
+        docId: "kb-1",
+        pageNo: 3,
+        titlePath: ["Chapter 1", "Overview"],
+        snippet: "page text",
+      },
+    ],
+  });
+  assert.equal(citations.length, 1);
+  assert.equal(citations[0].docId, "kb-1");
+  assert.equal(citations[0].pageNo, 3);
+  assert.deepEqual(citations[0].titlePath, ["Chapter 1", "Overview"]);
+  assert.equal(citationLabel(citations[0]), "manual.pdf");
+  assert.equal(citationTitle(citations[0]), "Overview");
+  assert.equal(citationHost(citations[0]), "");
+});
+
+test("mergeCitations dedupes KB pages by document and page", () => {
+  const first = [kbCitation(1, "kb-1", 3, ["One"])];
+  const merged = mergeCitations(first, [
+    kbCitation(2, "kb-1", 4, ["Two"]),
+    kbCitation(3, "kb-1", 3, ["One"]),
+    kbCitation(4, "kb-2", 3, ["Other"]),
+  ]);
+  assert.deepEqual(merged.map((entry) => entry.index), [1, 2, 4]);
+});
+
+test("groupCitationsByHost groups KB chips by document", () => {
+  const groups = groupCitationsByHost([
+    kbCitation(1, "kb-1", 3, ["One"]),
+    kbCitation(2, "kb-1", 4, ["Two"]),
+    kbCitation(3, "kb-2", 1, ["Other"]),
+  ]);
+  assert.deepEqual(
+    groups.map((group) => group.map((entry) => entry.index)),
+    [[1, 2], [3]],
+  );
+});
+
+test("snippetRange finds a page run with flexible whitespace", () => {
+  const text = "First line\nInstall  the   agent before use.";
+  const range = snippetRange(text, "…Install the agent…");
+  assert.ok(range);
+  assert.equal(text.slice(range.start, range.end), "Install  the   agent");
+  assert.equal(snippetRange(text, "missing text that is not there"), null);
 });
