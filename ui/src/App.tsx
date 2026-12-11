@@ -17,6 +17,7 @@ import type {
   QuestionAsk,
   QuestionResult,
   ScheduleRecord,
+  SessionStats,
   SkillInfo,
   UserEntry,
   WorkspaceMention,
@@ -62,6 +63,12 @@ import {
 import { planCardFromDetails } from "./plan";
 import { presentedFromDetails } from "./present";
 import { citationsFromDetails, mergeCitations } from "./citations";
+import {
+  EMPTY_SESSION_STATS,
+  foldDoneStats,
+  foldSessionStats,
+  hasTokenUsage,
+} from "./session-stats";
 
 function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
   const index = assistant.cards.findIndex((value) => value.id === schedule.id);
@@ -192,6 +199,7 @@ export default function App() {
   const { t } = useLocale();
   const [entries, setEntries] = useState<Entry[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [sessionStats, setSessionStats] = useState<SessionStats>(EMPTY_SESSION_STATS);
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
@@ -239,6 +247,9 @@ export default function App() {
   );
   const frameRef = useRef<number | null>(null);
   const abortedRef = useRef(false);
+  // A `done` carries run totals only as a fallback; once a usage `context`
+  // note was folded, adding those totals again would double-bill the session.
+  const runUsageSeenRef = useRef(false);
   const answeredApprovalRef = useRef<string | null>(null);
   const answeredQuestionRef = useRef<string | null>(null);
   // A busy "send now" message waits for the aborted run's `done` event so the
@@ -539,6 +550,8 @@ export default function App() {
           setApprovalQueue([]);
           setQuestionQueue([]);
           abortedRef.current = false;
+          runUsageSeenRef.current = false;
+          setSessionStats((stats) => foldSessionStats(stats, event));
           setEntries((previous) => {
             // An interjected message sits below the still-live row. Settle that
             // row and open a fresh assistant under the new messages instead of
@@ -566,6 +579,10 @@ export default function App() {
             };
             return [...next, startTurn(newAssistant())];
           });
+          break;
+
+        case "step-start":
+          setSessionStats((stats) => foldSessionStats(stats, event));
           break;
 
         case "thinking-start":
@@ -791,6 +808,9 @@ export default function App() {
           break;
 
         case "done":
+          setSessionStats((stats) =>
+            foldDoneStats(stats, event, runUsageSeenRef.current),
+          );
           setEntries((previous) =>
             withLiveAssistant(
               previous,
@@ -838,6 +858,8 @@ export default function App() {
           break;
 
         case "context":
+          if (hasTokenUsage(event)) runUsageSeenRef.current = true;
+          setSessionStats((stats) => foldSessionStats(stats, event));
           // Usage can arrive after `done` already settled the row, so target
           // the newest assistant instead of only the live one. A late note
           // never opens a new turn. Once the row is settled with metrics
@@ -880,6 +902,8 @@ export default function App() {
         const converted = historyToEntries(history);
         setEntries(converted.entries);
         setSchedules(converted.schedules);
+        setSessionStats(converted.stats);
+        runUsageSeenRef.current = false;
         setLoaded(true);
         const unsubscribe = await transport.subscribe(handleEvent);
         if (cancelled) {
@@ -1333,6 +1357,7 @@ export default function App() {
         thinkingBusy={thinkingBusy}
         busySend={busySend}
         skills={skills}
+        stats={sessionStats}
         onChange={setDraft}
         onFilesChange={setFiles}
         onMentionsChange={setMentions}

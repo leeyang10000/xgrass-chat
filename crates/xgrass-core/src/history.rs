@@ -56,6 +56,34 @@ struct UsageView {
     duration_ms: Option<u64>,
 }
 
+/// Whole-log totals for the composer footer: turn/step counts, summed timing
+/// and billing buckets, plus the last occupancy sample.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionStatsView {
+    turns: u64,
+    steps: u64,
+    llm_ms: u64,
+    ttft_ms: u64,
+    ttft_steps: u64,
+    decode_ms: u64,
+    decode_tokens: u64,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pressure_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "role",
@@ -106,6 +134,7 @@ pub fn build(
     surface: &[u64],
     schedules: &[ScheduleRecord],
 ) -> Value {
+    let stats = session_stats(events);
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut last_assistant: Option<usize> = None;
     let mut timings: std::collections::BTreeMap<(u64, u64), Value> =
@@ -312,7 +341,87 @@ pub fn build(
     json!({
         "messages": items,
         "schedules": schedules,
+        "stats": stats,
     })
+}
+
+/// Fold the whole event log into the footer's session totals. Unlike the
+/// transcript, this ignores the replay surface: paging and compaction must not
+/// change a session-wide reading.
+fn session_stats(events: &[xgrass_harness::session::SessionEvent]) -> SessionStatsView {
+    let mut stats = SessionStatsView::default();
+    let mut turns = std::collections::BTreeSet::new();
+    let mut output_by_step = std::collections::BTreeMap::new();
+    for event in events {
+        match event.kind.as_str() {
+            "turn/start" => {
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                    turns.insert(turn);
+                }
+            }
+            "step/start" => {
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                    turns.insert(turn);
+                }
+                stats.steps += 1;
+            }
+            "assistant/message" => {
+                let Some(usage) = event.data.get("usage").and_then(|usage| {
+                    serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone()).ok()
+                }) else {
+                    continue;
+                };
+                stats.input_tokens += usage.input_tokens;
+                stats.cache_read_tokens += usage.cache_read_tokens.unwrap_or(0);
+                stats.cache_write_tokens += usage.cache_write_tokens.unwrap_or(0);
+                stats.output_tokens += usage.output_tokens;
+                stats.pressure_tokens = Some(usage.billed_input());
+                if let (Some(turn), Some(step)) = (
+                    event.data.get("turn").and_then(Value::as_u64),
+                    event.data.get("step").and_then(Value::as_u64),
+                ) {
+                    output_by_step.insert((turn, step), usage.output_tokens);
+                }
+            }
+            "xgrass/timing" => {
+                if let Some(first_token_ms) = event.data.get("firstTokenMs").and_then(Value::as_u64)
+                {
+                    stats.ttft_ms += first_token_ms;
+                    stats.ttft_steps += 1;
+                }
+                if let Some(duration_ms) = event.data.get("durationMs").and_then(Value::as_u64) {
+                    stats.llm_ms += duration_ms;
+                }
+                if let Some(decode_ms) = event.data.get("decodeMs").and_then(Value::as_u64) {
+                    stats.decode_ms += decode_ms;
+                    if let (Some(turn), Some(step)) = (
+                        event.data.get("turn").and_then(Value::as_u64),
+                        event.data.get("step").and_then(Value::as_u64),
+                    ) {
+                        stats.decode_tokens +=
+                            output_by_step.get(&(turn, step)).copied().unwrap_or(0);
+                    }
+                }
+            }
+            "request/context" => {
+                if let Some(window) = event.data.get("contextWindow").and_then(Value::as_u64) {
+                    stats.context_window = Some(window);
+                }
+                if let Some(tokens) = event.data.get("systemTokens").and_then(Value::as_u64) {
+                    stats.system_tokens = Some(tokens);
+                }
+                if let Some(tokens) = event.data.get("toolsTokens").and_then(Value::as_u64) {
+                    stats.tools_tokens = Some(tokens);
+                }
+                if let Some(tokens) = event.data.get("messageTokens").and_then(Value::as_u64) {
+                    stats.message_tokens = Some(tokens);
+                }
+            }
+            _ => {}
+        }
+    }
+    stats.turns = turns.len() as u64;
+    stats
 }
 
 fn merge_subagent_settled(items: &mut [TranscriptItem], data: &Value) {
@@ -911,5 +1020,92 @@ mod tests {
         assert_eq!(item["status"], "failed");
         assert_eq!(item["output"], "boom");
         assert!(item.get("jobKind").is_none());
+    }
+
+    #[test]
+    fn stats_fold_usage_timing_and_occupancy() {
+        let usage = |input: u64, cache_read: u64, cache_write: u64, output: u64| {
+            json!({
+                "inputTokens": input,
+                "outputTokens": output,
+                "cacheReadTokens": cache_read,
+                "cacheWriteTokens": cache_write,
+            })
+        };
+        let events = vec![
+            event(0, "turn/start", json!({ "turn": 1 })),
+            event(1, "step/start", json!({ "turn": 1, "step": 1 })),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "message": Message::assistant(vec![ContentBlock::text("one")], "p", "m"),
+                    "usage": usage(100, 50, 10, 20),
+                }),
+            ),
+            event(
+                3,
+                "xgrass/timing",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "firstTokenMs": 120,
+                    "decodeMs": 500,
+                    "durationMs": 900,
+                }),
+            ),
+            event(4, "step/start", json!({ "turn": 2, "step": 1 })),
+            event(
+                5,
+                "assistant/message",
+                json!({
+                    "turn": 2,
+                    "step": 1,
+                    "message": Message::assistant(vec![ContentBlock::text("two")], "p", "m"),
+                    "usage": usage(30, 70, 0, 40),
+                }),
+            ),
+            event(
+                6,
+                "xgrass/timing",
+                json!({
+                    "turn": 2,
+                    "step": 1,
+                    "firstTokenMs": 80,
+                    "decodeMs": 250,
+                    "durationMs": 400,
+                }),
+            ),
+            event(
+                7,
+                "request/context",
+                json!({
+                    "contextWindow": 128000,
+                    "systemTokens": 1600,
+                    "toolsTokens": 8200,
+                    "messageTokens": 7700,
+                }),
+            ),
+        ];
+        let built = build(&events, &[2, 5], &[]);
+        let stats = &built["stats"];
+        assert_eq!(stats["turns"], 2);
+        assert_eq!(stats["steps"], 2);
+        assert_eq!(stats["inputTokens"], 130);
+        assert_eq!(stats["cacheReadTokens"], 120);
+        assert_eq!(stats["cacheWriteTokens"], 10);
+        assert_eq!(stats["outputTokens"], 60);
+        assert_eq!(stats["pressureTokens"], 100);
+        assert_eq!(stats["contextWindow"], 128000);
+        assert_eq!(stats["systemTokens"], 1600);
+        assert_eq!(stats["toolsTokens"], 8200);
+        assert_eq!(stats["messageTokens"], 7700);
+        assert_eq!(stats["llmMs"], 1300);
+        assert_eq!(stats["ttftMs"], 200);
+        assert_eq!(stats["ttftSteps"], 2);
+        assert_eq!(stats["decodeMs"], 750);
+        assert_eq!(stats["decodeTokens"], 60);
     }
 }

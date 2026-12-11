@@ -99,6 +99,22 @@ pub enum ChatEvent {
         first_token_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decode_ms: Option<u64>,
+        /// Wall time of this model call, for the session activity panel.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        /// The route's maximum context, so the footer can show occupancy.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
+        /// Billed prompt size of this call: uncached + cache read + cache write.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pressure_tokens: Option<u64>,
+        /// Heuristic composition of the last request, for the occupancy panel.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tools_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_tokens: Option<u64>,
     },
     /// A real, model-facing context injection. `producer` names the source
     /// (for example `time-context`), `form` tells the UI how to render the
@@ -164,6 +180,12 @@ pub enum ChatEvent {
     TurnStart {
         turn: u64,
     },
+    /// One model call started inside a turn. The footer counts steps from it
+    /// and reveals its readings once the first step exists.
+    StepStart {
+        turn: u64,
+        step: u64,
+    },
     TurnEnd {
         turn: u64,
         duration_ms: u64,
@@ -201,6 +223,19 @@ pub enum ChatEvent {
         first_token_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decode_ms: Option<u64>,
+        /// The route's maximum context, so a refresh or a dropped `context`
+        /// note still shows occupancy.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
+        /// Billed prompt size of the last call, paired with `context_window`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pressure_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tools_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_tokens: Option<u64>,
     },
     Error {
         message: String,

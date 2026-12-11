@@ -22,6 +22,13 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "agent.mcp"), "MCP servers");
   assert.equal(translate("en", "composer.skillUserOnly"), "User only");
   assert.equal(translate("zh", "tool.skill", { name: "review" }), "加载技能 review");
+  assert.equal(translate("zh", "stats.counts", { turns: 4, steps: 9 }), "4 轮 9 步");
+  assert.equal(translate("zh", "stats.tokPerSecond", { tps: 89 }), "89 tok/s");
+  assert.equal(translate("zh", "stats.cacheHit", { percent: 92 }), "缓存命中 92%");
+  assert.equal(translate("zh", "context.used", { percent: 2 }), "上下文已用 2%");
+  assert.equal(translate("zh", "context.system"), "系统提示词");
+  assert.equal(translate("zh", "context.tools"), "工具定义");
+  assert.equal(translate("zh", "context.messages"), "对话消息");
 });
 
 test("unknown locales fall back to Chinese", () => {

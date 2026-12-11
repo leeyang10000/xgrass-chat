@@ -13,6 +13,7 @@ import type {
   QuestionResult,
   QuestionSpec,
   ScheduleRecord,
+  SessionStats,
   Step,
   SubagentTrace,
   TextBlock,
@@ -24,6 +25,7 @@ import { citationsFromDetails, mergeCitations } from "./citations.ts";
 import { planCardFromTool } from "./plan.ts";
 import { mergePresentedFiles, presentedFromTool } from "./present.ts";
 import { jobToolStep, startTool } from "./turns.ts";
+import { normalizeSessionStats } from "./session-stats.ts";
 
 type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
 
@@ -295,8 +297,10 @@ function toolStep(tool: HistoryTool): Step {
 export function historyToEntries(payload: HistoryPayload): {
   entries: Entry[];
   schedules: ScheduleRecord[];
+  stats: SessionStats;
 } {
   const schedules = Array.isArray(payload?.schedules) ? payload.schedules : [];
+  const stats = normalizeSessionStats(payload?.stats);
   const entries: Entry[] = [];
   let index = 0;
 
@@ -450,5 +454,5 @@ export function historyToEntries(payload: HistoryPayload): {
     entries.push(assistant);
   }
 
-  return { entries, schedules };
+  return { entries, schedules, stats };
 }

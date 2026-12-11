@@ -7,6 +7,7 @@ import {
   Copy,
   Database,
   FileText,
+  Gauge,
   History,
   List,
   Pencil,
@@ -32,6 +33,7 @@ export type IconName =
   | "alert"
   | "settings"
   | "help"
+  | "gauge"
   | "database";
 
 const ICONS: Record<IconName, LucideIcon> = {
@@ -49,6 +51,7 @@ const ICONS: Record<IconName, LucideIcon> = {
   alert: TriangleAlert,
   settings: Settings,
   help: CircleHelp,
+  gauge: Gauge,
   database: Database,
 };
 

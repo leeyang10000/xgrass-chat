@@ -338,6 +338,39 @@ export type HistoryItem =
 export interface HistoryPayload {
   messages: HistoryItem[];
   schedules: ScheduleRecord[];
+  /** Whole-log footer totals folded from the JSONL replay. */
+  stats?: SessionStats | null;
+}
+
+/**
+ * Session-wide readings for the composer footer. Timing is summed over the
+ * steps that reported it; occupancy is the most recent billed prompt sample.
+ */
+export interface SessionStats {
+  turns: number;
+  steps: number;
+  /** Summed model-call wall time. */
+  llmMs: number;
+  /** Summed first-token latency over `ttftSteps`. */
+  ttftMs: number;
+  ttftSteps: number;
+  decodeMs: number;
+  decodeTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  /** Billed prompt size of the last call: uncached + cache read + cache write. */
+  pressureTokens?: number;
+  contextWindow?: number;
+  /** Heuristic composition of the last request, last-wins like occupancy. */
+  systemTokens?: number;
+  toolsTokens?: number;
+  messageTokens?: number;
+  /** Fold cursor: turn most recently counted, so a step cannot count it twice. */
+  lastTurn?: number;
+  /** Fold cursor: output of the latest usage note, paired with the timing note. */
+  lastOutputTokens?: number;
 }
 
 export type ChatEvent =
@@ -378,6 +411,12 @@ export type ChatEvent =
       model?: string;
       first_token_ms?: number;
       decode_ms?: number;
+      duration_ms?: number;
+      context_window?: number;
+      pressure_tokens?: number;
+      system_tokens?: number;
+      tools_tokens?: number;
+      message_tokens?: number;
     }
   | {
       type: "context-inject";
@@ -414,6 +453,7 @@ export type ChatEvent =
   | { type: "subagent-settled"; agent: Record<string, unknown> }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
+  | { type: "step-start"; turn: number; step: number }
   | { type: "turn-end"; turn: number; duration_ms: number }
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
@@ -429,6 +469,11 @@ export type ChatEvent =
       model?: string;
       first_token_ms?: number;
       decode_ms?: number;
+      context_window?: number;
+      pressure_tokens?: number;
+      system_tokens?: number;
+      tools_tokens?: number;
+      message_tokens?: number;
     }
   | { type: "error"; message: string; log_path?: string };
 

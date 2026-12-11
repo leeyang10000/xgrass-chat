@@ -1267,6 +1267,7 @@ impl ChatService {
         let state = Arc::new(RunState::new(
             runtime.config.provider.clone(),
             runtime.config.model.clone(),
+            runtime.profile.context_window,
         ));
         let events = self.inner.events.clone();
         let sink_state = state.clone();
@@ -1308,6 +1309,7 @@ impl ChatService {
         }
         let totals = state.usage.lock().expect("usage lock").clone();
         let timing = state.timing.lock().expect("timing lock").clone();
+        let (system_tokens, tools_tokens, message_tokens) = state.breakdown_fields();
         self.emit(ChatEvent::Done {
             duration_ms: Some(run_started.elapsed().as_millis() as u64),
             input_tokens: Some(totals.input_tokens),
@@ -1319,6 +1321,11 @@ impl ChatService {
             model: Some(runtime.config.model),
             first_token_ms: timing.first_token_ms,
             decode_ms: timing.decode_ms,
+            context_window: runtime.profile.context_window,
+            pressure_tokens: *state.pressure_tokens.lock().expect("pressure lock"),
+            system_tokens,
+            tools_tokens,
+            message_tokens,
         });
     }
 
@@ -1363,6 +1370,11 @@ impl ChatService {
             model,
             first_token_ms: None,
             decode_ms: None,
+            context_window: None,
+            pressure_tokens: None,
+            system_tokens: None,
+            tools_tokens: None,
+            message_tokens: None,
         });
     }
 
@@ -1703,6 +1715,11 @@ struct RunState {
     thinking: AtomicBool,
     usage: Mutex<TokenUsage>,
     timing: Mutex<TimingView>,
+    /// Billed prompt size of the most recent usage note.
+    pressure_tokens: Mutex<Option<u64>>,
+    /// Heuristic composition of the last request, last-wins.
+    breakdown: Mutex<Option<(u64, u64, u64)>>,
+    context_window: Option<u64>,
     provider: String,
     model: String,
 }
@@ -1714,13 +1731,23 @@ struct TimingView {
 }
 
 impl RunState {
-    fn new(provider: String, model: String) -> Self {
+    fn new(provider: String, model: String, context_window: Option<u64>) -> Self {
         Self {
             thinking: AtomicBool::new(false),
             usage: Mutex::new(TokenUsage::zero()),
             timing: Mutex::new(TimingView::default()),
+            pressure_tokens: Mutex::new(None),
+            breakdown: Mutex::new(None),
+            context_window,
             provider,
             model,
+        }
+    }
+
+    fn breakdown_fields(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        match *self.breakdown.lock().expect("breakdown lock") {
+            Some((system, tools, messages)) => (Some(system), Some(tools), Some(messages)),
+            None => (None, None, None),
         }
     }
 }
@@ -1765,6 +1792,9 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
         }
         AgentEvent::Usage { usage } => {
             state.usage.lock().expect("usage lock").add_assign(&usage);
+            let pressure = usage.billed_input();
+            *state.pressure_tokens.lock().expect("pressure lock") = Some(pressure);
+            let (system_tokens, tools_tokens, message_tokens) = state.breakdown_fields();
             let _ = events.send(ChatEvent::Context {
                 input_tokens: Some(usage.input_tokens),
                 cache_read_tokens: usage.cache_read_tokens,
@@ -1775,6 +1805,12 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
                 model: Some(state.model.clone()),
                 first_token_ms: None,
                 decode_ms: None,
+                duration_ms: None,
+                context_window: state.context_window,
+                pressure_tokens: Some(pressure),
+                system_tokens,
+                tools_tokens,
+                message_tokens,
             });
         }
         AgentEvent::ToolStart {
@@ -1821,11 +1857,59 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
         AgentEvent::Timing {
             first_token_ms,
             decode_ms,
+            duration_ms,
             ..
         } => {
-            let mut timing = state.timing.lock().expect("timing lock");
-            timing.first_token_ms = first_token_ms.or(timing.first_token_ms);
-            timing.decode_ms = decode_ms.or(timing.decode_ms);
+            {
+                let mut timing = state.timing.lock().expect("timing lock");
+                timing.first_token_ms = first_token_ms.or(timing.first_token_ms);
+                timing.decode_ms = decode_ms.or(timing.decode_ms);
+            }
+            // Emit the timing immediately so the footer can show tok/s while
+            // the call is still settling; `Done` is only the run fallback.
+            let (system_tokens, tools_tokens, message_tokens) = state.breakdown_fields();
+            let _ = events.send(ChatEvent::Context {
+                input_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: None,
+                output_tokens: None,
+                provider: Some(state.provider.clone()),
+                model: Some(state.model.clone()),
+                first_token_ms,
+                decode_ms,
+                duration_ms: Some(duration_ms),
+                context_window: state.context_window,
+                pressure_tokens: *state.pressure_tokens.lock().expect("pressure lock"),
+                system_tokens,
+                tools_tokens,
+                message_tokens,
+            });
+        }
+        AgentEvent::ContextBreakdown {
+            system_tokens,
+            tools_tokens,
+            message_tokens,
+        } => {
+            *state.breakdown.lock().expect("breakdown lock") =
+                Some((system_tokens, tools_tokens, message_tokens));
+            let _ = events.send(ChatEvent::Context {
+                input_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: None,
+                output_tokens: None,
+                provider: Some(state.provider.clone()),
+                model: Some(state.model.clone()),
+                first_token_ms: None,
+                decode_ms: None,
+                duration_ms: None,
+                context_window: state.context_window,
+                pressure_tokens: *state.pressure_tokens.lock().expect("pressure lock"),
+                system_tokens: Some(system_tokens),
+                tools_tokens: Some(tools_tokens),
+                message_tokens: Some(message_tokens),
+            });
         }
         AgentEvent::Mode { active, pending } => {
             let _ = events.send(ChatEvent::Mode { active, pending });
@@ -1836,7 +1920,10 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
                 log_path: None,
             });
         }
-        AgentEvent::StepStart { .. } | AgentEvent::StepEnd { .. } => {}
+        AgentEvent::StepStart { turn, step } => {
+            let _ = events.send(ChatEvent::StepStart { turn, step });
+        }
+        AgentEvent::StepEnd { .. } => {}
     }
 }
 

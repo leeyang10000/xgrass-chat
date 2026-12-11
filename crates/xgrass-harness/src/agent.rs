@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{HostFs, HostShell};
+use crate::llm::estimate::{estimate_message, estimate_system_prompt, estimate_tools};
 use crate::llm::{
     AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, LlmError,
     LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -108,6 +109,13 @@ pub enum AgentEvent {
         first_token_ms: Option<u64>,
         decode_ms: Option<u64>,
         duration_ms: u64,
+    },
+    /// Heuristic composition of the request that just went out, for the
+    /// occupancy panel. Not billed tokens.
+    ContextBreakdown {
+        system_tokens: u64,
+        tools_tokens: u64,
+        message_tokens: u64,
     },
     Mode {
         active: bool,
@@ -883,8 +891,8 @@ impl AgentLoop {
         Ok(())
     }
 
-    fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
-        let prompt = if self.plan.as_ref().is_some_and(|plan| plan.active()) {
+    fn effective_system_prompt(&self) -> String {
+        if self.plan.as_ref().is_some_and(|plan| plan.active()) {
             format!(
                 "{}\n\n{}",
                 self.system_prompt,
@@ -892,7 +900,11 @@ impl AgentLoop {
             )
         } else {
             self.system_prompt.clone()
-        };
+        }
+    }
+
+    fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
+        let prompt = self.effective_system_prompt();
         if !self.system_prompt_logged || prompt != self.last_system_prompt {
             let message = Message::system(prompt.clone());
             if let Ok(value) = serde_json::to_value(&message) {
@@ -938,16 +950,33 @@ impl AgentLoop {
     }
 
     fn log_request_context(&mut self, turn: u64, step: u64) -> Result<(), LlmError> {
+        let system_tokens = estimate_system_prompt(&self.last_system_prompt);
+        let tools_tokens = estimate_tools(&self.pipeline.schemas());
+        let message_tokens: u64 = self
+            .session
+            .derive_messages()
+            .iter()
+            .filter(|message| message.role() != "system")
+            .map(estimate_message)
+            .sum();
         let mut data = json!({
             "provider": self.route.id,
             "model": self.profile.id,
             "turn": turn,
             "step": step,
+            "systemTokens": system_tokens,
+            "toolsTokens": tools_tokens,
+            "messageTokens": message_tokens,
         });
         if let Some(window) = self.profile.context_window {
             data["contextWindow"] = json!(window);
         }
         self.append("request/context", data, false)?;
+        self.emit(AgentEvent::ContextBreakdown {
+            system_tokens,
+            tools_tokens,
+            message_tokens,
+        });
         Ok(())
     }
 
@@ -1273,6 +1302,18 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, AgentEvent::Timing { .. })));
+        let request = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| event.kind == "request/context")
+            .unwrap();
+        assert!(request.data["systemTokens"].as_u64().unwrap() > 0);
+        assert!(request.data["toolsTokens"].as_u64().is_some());
+        assert!(request.data["messageTokens"].as_u64().unwrap() > 0);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ContextBreakdown { .. })));
     }
 
     #[tokio::test]

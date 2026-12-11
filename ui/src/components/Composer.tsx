@@ -18,6 +18,7 @@ import type {
   QuestionAnswer,
   QuestionAsk,
   SkillInfo,
+  SessionStats,
   WorkspaceEntry,
   WorkspaceMention,
 } from "../types";
@@ -36,6 +37,7 @@ import { ModelPicker } from "./composer/ModelPicker";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
+import { ComposerStats } from "./ComposerStats";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 
@@ -143,6 +145,7 @@ export function Composer({
   thinkingBusy,
   busySend,
   skills,
+  stats,
   onChange,
   onFilesChange,
   onMentionsChange,
@@ -176,6 +179,7 @@ export function Composer({
   thinkingBusy: boolean;
   busySend: "queue" | "now";
   skills: SkillInfo[];
+  stats: SessionStats;
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
   onMentionsChange: (mentions: WorkspaceMention[]) => void;
@@ -1040,13 +1044,14 @@ export function Composer({
         </div>
       </div>
 
-      <div className="composer-note">
-        {queue.length > 0
-          ? running
-            ? t("queue.interjectHint")
-            : t("queue.resumeHint")
-          : t("composer.note")}
+      <div className="composer-dock">
+        <ComposerStats stats={stats} />
       </div>
+      {queue.length > 0 ? (
+        <div className="composer-dock-caption">
+          {running ? t("queue.interjectHint") : t("queue.resumeHint")}
+        </div>
+      ) : null}
 
       <input
         ref={picker}

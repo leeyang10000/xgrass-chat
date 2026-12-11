@@ -1,0 +1,268 @@
+/* Centered composer stats dock and its portaled drill-down panels. The dock
+   itself lives in styles.css so it can reserve height even when empty. */
+
+.root {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--caption);
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.pill > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.pill[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--secondary);
+}
+
+@media (hover: hover) {
+  .pill:hover {
+    background: var(--hover);
+    color: var(--secondary);
+  }
+}
+
+.label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sep {
+  margin: 0 4px;
+  color: var(--tertiary);
+}
+
+.ring {
+  flex: none;
+}
+
+.ringTrack,
+.ringFill {
+  fill: none;
+  stroke-width: 2;
+}
+
+.ringTrack {
+  stroke: color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.ringFill {
+  stroke: currentColor;
+  stroke-linecap: round;
+  transition: stroke-dasharray 180ms ease;
+}
+
+.panel {
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: min(240px, calc(100vw - 24px));
+  max-width: min(340px, calc(100vw - 24px));
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--composer-shadow);
+  color: var(--secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  cursor: default;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  animation: composer-stats-pop-in 110ms ease both;
+}
+
+@keyframes composer-stats-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.titleLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.titleLabel svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--tertiary);
+}
+
+.titleValue {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rule {
+  margin-bottom: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.details {
+  display: grid;
+  grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+  color: var(--tertiary);
+}
+
+.details dt,
+.details dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.details dd {
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.panelContext {
+  min-width: min(268px, calc(100vw - 24px));
+}
+
+.contextHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.contextLead {
+  min-width: 0;
+}
+
+.contextHeadline {
+  color: var(--secondary);
+  font-weight: 500;
+}
+
+.contextPercent {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.contextFigures {
+  margin-left: auto;
+  color: var(--tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.contextBar {
+  display: flex;
+  height: 4px;
+  margin: 0 0 12px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--caption) 18%, transparent);
+}
+
+.contextSeg {
+  display: block;
+  height: 100%;
+  flex: none;
+}
+
+.segSystem {
+  background: #8e95a3;
+}
+
+.segTools {
+  background: #8b7cf6;
+}
+
+.segMessages {
+  background: #4d8ef7;
+}
+
+.segFill {
+  background: var(--caption);
+}
+
+.contextRows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.contextRows dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  color: var(--secondary);
+}
+
+.contextRows dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--tertiary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.contextSwatch {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}

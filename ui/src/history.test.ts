@@ -738,3 +738,40 @@ test("a job without a stored assistant opens a process-only row", () => {
   assert.equal(step.isError, true);
   assert.equal(step.content, "boom");
 });
+
+test("replayed session stats reach the footer", () => {
+  const { stats } = historyToEntries({
+    messages: [],
+    schedules: [],
+    stats: {
+      turns: 2,
+      steps: 3,
+      llmMs: 1300,
+      ttftMs: 200,
+      ttftSteps: 2,
+      decodeMs: 750,
+      decodeTokens: 60,
+      inputTokens: 130,
+      cacheReadTokens: 120,
+      cacheWriteTokens: 10,
+      outputTokens: 60,
+      pressureTokens: 2560,
+      contextWindow: 128000,
+      systemTokens: 1600,
+      toolsTokens: 8200,
+      messageTokens: 7700,
+    },
+  });
+
+  assert.equal(stats.turns, 2);
+  assert.equal(stats.steps, 3);
+  assert.equal(stats.decodeTokens, 60);
+  assert.equal(stats.pressureTokens, 2560);
+  assert.equal(stats.contextWindow, 128000);
+  assert.equal(stats.systemTokens, 1600);
+  assert.equal(stats.toolsTokens, 8200);
+  assert.equal(stats.messageTokens, 7700);
+  // A reloaded session keeps the same turn cursor, so a reconnect mid-turn
+  // does not count that turn twice.
+  assert.equal(stats.lastTurn, 2);
+});

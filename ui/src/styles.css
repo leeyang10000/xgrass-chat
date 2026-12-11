@@ -5278,9 +5278,21 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   flex: none;
 }
 
-.composer-note {
+/* Reserved-height stats row under the composer card: keep the transcript from
+   jumping when an empty session has no readings yet. */
+.composer-dock {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   max-width: 780px;
+  min-height: 22px;
   margin: 7px auto 0;
+  user-select: none;
+}
+
+.composer-dock-caption {
+  max-width: 780px;
+  margin: 3px auto 0;
   text-align: center;
   color: var(--caption);
   font-size: 10.5px;
