@@ -798,6 +798,9 @@ test("replayed session stats reach the footer", () => {
       systemTokens: 1600,
       toolsTokens: 8200,
       messageTokens: 7700,
+      skillsTokens: 240,
+      mcpTokens: 510,
+      subagentTokens: 330,
     },
   });
 
@@ -809,6 +812,9 @@ test("replayed session stats reach the footer", () => {
   assert.equal(stats.systemTokens, 1600);
   assert.equal(stats.toolsTokens, 8200);
   assert.equal(stats.messageTokens, 7700);
+  assert.equal(stats.skillsTokens, 240);
+  assert.equal(stats.mcpTokens, 510);
+  assert.equal(stats.subagentTokens, 330);
   // A reloaded session keeps the same turn cursor, so a reconnect mid-turn
   // does not count that turn twice.
   assert.equal(stats.lastTurn, 2);

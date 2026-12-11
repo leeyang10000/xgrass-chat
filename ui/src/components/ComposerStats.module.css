@@ -227,8 +227,20 @@
   background: #8b7cf6;
 }
 
-.segMessages {
+.segSkills {
+  background: #d4a017;
+}
+
+.segMcp {
+  background: #c44ec8;
+}
+
+.segSubagent {
   background: #4d8ef7;
+}
+
+.segMessages {
+  background: #e8590c;
 }
 
 .segFill {

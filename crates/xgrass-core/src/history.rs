@@ -82,6 +82,12 @@ struct SessionStatsView {
     tools_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subagent_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -415,6 +421,15 @@ fn session_stats(events: &[xgrass_harness::session::SessionEvent]) -> SessionSta
                 }
                 if let Some(tokens) = event.data.get("messageTokens").and_then(Value::as_u64) {
                     stats.message_tokens = Some(tokens);
+                }
+                if let Some(tokens) = event.data.get("skillsTokens").and_then(Value::as_u64) {
+                    stats.skills_tokens = Some(tokens);
+                }
+                if let Some(tokens) = event.data.get("mcpTokens").and_then(Value::as_u64) {
+                    stats.mcp_tokens = Some(tokens);
+                }
+                if let Some(tokens) = event.data.get("subagentTokens").and_then(Value::as_u64) {
+                    stats.subagent_tokens = Some(tokens);
                 }
             }
             _ => {}
@@ -1023,6 +1038,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_context_rows_without_optional_categories_still_load() {
+        let events = vec![event(
+            0,
+            "request/context",
+            json!({
+                "contextWindow": 128000,
+                "systemTokens": 1600,
+                "toolsTokens": 8200,
+                "messageTokens": 7700,
+            }),
+        )];
+        let built = build(&events, &[], &[]);
+        let stats = &built["stats"];
+        assert_eq!(stats["systemTokens"], 1600);
+        assert_eq!(stats["toolsTokens"], 8200);
+        assert_eq!(stats["messageTokens"], 7700);
+        assert!(stats.get("skillsTokens").is_none());
+        assert!(stats.get("mcpTokens").is_none());
+        assert!(stats.get("subagentTokens").is_none());
+    }
+
+    #[test]
     fn stats_fold_usage_timing_and_occupancy() {
         let usage = |input: u64, cache_read: u64, cache_write: u64, output: u64| {
             json!({
@@ -1086,6 +1123,9 @@ mod tests {
                     "systemTokens": 1600,
                     "toolsTokens": 8200,
                     "messageTokens": 7700,
+                    "skillsTokens": 240,
+                    "mcpTokens": 510,
+                    "subagentTokens": 330,
                 }),
             ),
         ];
@@ -1102,6 +1142,9 @@ mod tests {
         assert_eq!(stats["systemTokens"], 1600);
         assert_eq!(stats["toolsTokens"], 8200);
         assert_eq!(stats["messageTokens"], 7700);
+        assert_eq!(stats["skillsTokens"], 240);
+        assert_eq!(stats["mcpTokens"], 510);
+        assert_eq!(stats["subagentTokens"], 330);
         assert_eq!(stats["llmMs"], 1300);
         assert_eq!(stats["ttftMs"], 200);
         assert_eq!(stats["ttftSteps"], 2);

@@ -115,6 +115,12 @@ pub enum ChatEvent {
         tools_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skills_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subagent_tokens: Option<u64>,
     },
     /// A real, model-facing context injection. `producer` names the source
     /// (for example `time-context`), `form` tells the UI how to render the
@@ -236,6 +242,12 @@ pub enum ChatEvent {
         tools_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skills_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_tokens: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subagent_tokens: Option<u64>,
     },
     Error {
         message: String,

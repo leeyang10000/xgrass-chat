@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -18,14 +19,15 @@ import {
 } from "../metrics";
 import {
   hasActivityStats,
-  hasContextBreakdown,
   hasUsageStats,
   statsBilledInput,
+  statsContextRows,
   statsContextSegments,
   statsFirstTokenMs,
   statsOccupancyPercent,
   statsTokensPerSecond,
   statsTotalTokens,
+  type ContextBarKey,
   type ContextSegmentKey,
 } from "../session-stats";
 import type { SessionStats } from "../types";
@@ -72,11 +74,23 @@ function splitContextUsed(occupancy: number, used: string) {
   };
 }
 
-const SEGMENT_CLASS: Record<ContextSegmentKey, string> = {
+const SEGMENT_CLASS: Record<ContextBarKey, string> = {
   system: css.segSystem,
   tools: css.segTools,
+  skills: css.segSkills,
+  mcp: css.segMcp,
+  subagent: css.segSubagent,
   messages: css.segMessages,
   fill: css.segFill,
+};
+
+const SEGMENT_LABEL: Record<ContextSegmentKey, string> = {
+  system: "context.system",
+  tools: "context.tools",
+  skills: "context.skills",
+  mcp: "context.mcp",
+  subagent: "context.subagents",
+  messages: "context.messages",
 };
 
 /**
@@ -197,7 +211,8 @@ export function ComposerStats({ stats }: { stats: SessionStats }) {
       : open === "usage"
         ? t("stats.usageTitle")
         : usedLabel;
-  const breakdown = hasContextBreakdown(stats);
+  const contextRows = statsContextRows(stats);
+  const breakdown = contextRows.length > 0;
   const segments = occupancy === null ? [] : statsContextSegments(stats, occupancy);
 
   return (
@@ -311,21 +326,17 @@ export function ComposerStats({ stats }: { stats: SessionStats }) {
                   </div>
                   {breakdown ? (
                     <dl className={css.contextRows}>
-                      <dt>
-                        <span className={`${css.contextSwatch} ${css.segSystem}`} />
-                        {t("context.system")}
-                      </dt>
-                      <dd>~{formatCompactTokens(stats.systemTokens ?? 0)}</dd>
-                      <dt>
-                        <span className={`${css.contextSwatch} ${css.segTools}`} />
-                        {t("context.tools")}
-                      </dt>
-                      <dd>~{formatCompactTokens(stats.toolsTokens ?? 0)}</dd>
-                      <dt>
-                        <span className={`${css.contextSwatch} ${css.segMessages}`} />
-                        {t("context.messages")}
-                      </dt>
-                      <dd>~{formatCompactTokens(stats.messageTokens ?? 0)}</dd>
+                      {contextRows.map((row) => (
+                        <Fragment key={row.key}>
+                          <dt>
+                            <span
+                              className={`${css.contextSwatch} ${SEGMENT_CLASS[row.key]}`}
+                            />
+                            {t(SEGMENT_LABEL[row.key])}
+                          </dt>
+                          <dd>~{formatCompactTokens(row.tokens)}</dd>
+                        </Fragment>
+                      ))}
                     </dl>
                   ) : null}
                 </>

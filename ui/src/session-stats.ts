@@ -98,6 +98,12 @@ function foldContext(
   if (tools !== undefined) next.toolsTokens = tools;
   const messages = optionalNumber(event.message_tokens);
   if (messages !== undefined) next.messageTokens = messages;
+  const skills = optionalNumber(event.skills_tokens);
+  if (skills !== undefined) next.skillsTokens = skills;
+  const mcp = optionalNumber(event.mcp_tokens);
+  if (mcp !== undefined) next.mcpTokens = mcp;
+  const subagent = optionalNumber(event.subagent_tokens);
+  if (subagent !== undefined) next.subagentTokens = subagent;
   return next;
 }
 
@@ -179,11 +185,40 @@ export function hasContextBreakdown(stats: SessionStats): boolean {
   return (
     stats.systemTokens !== undefined ||
     stats.toolsTokens !== undefined ||
-    stats.messageTokens !== undefined
+    stats.messageTokens !== undefined ||
+    stats.skillsTokens !== undefined ||
+    stats.mcpTokens !== undefined ||
+    stats.subagentTokens !== undefined
   );
 }
 
-export type ContextSegmentKey = "system" | "tools" | "messages" | "fill";
+/** One non-empty composition row, in the order the panel lists it. */
+export type ContextSegmentKey =
+  | "system"
+  | "tools"
+  | "skills"
+  | "mcp"
+  | "subagent"
+  | "messages";
+export type ContextBarKey = ContextSegmentKey | "fill";
+
+export interface ContextRow {
+  key: ContextSegmentKey;
+  tokens: number;
+}
+
+/** Ordered non-empty rows shared by the occupancy bar and its legend. */
+export function statsContextRows(stats: SessionStats): ContextRow[] {
+  const rows: ContextRow[] = [
+    { key: "system", tokens: stats.systemTokens ?? 0 },
+    { key: "tools", tokens: stats.toolsTokens ?? 0 },
+    { key: "skills", tokens: stats.skillsTokens ?? 0 },
+    { key: "mcp", tokens: stats.mcpTokens ?? 0 },
+    { key: "subagent", tokens: stats.subagentTokens ?? 0 },
+    { key: "messages", tokens: stats.messageTokens ?? 0 },
+  ];
+  return rows.filter((row) => row.tokens > 0);
+}
 
 /**
  * Bar segments as a share of occupancy, matching DSH: each part is
@@ -192,22 +227,15 @@ export type ContextSegmentKey = "system" | "tools" | "messages" | "fill";
 export function statsContextSegments(
   stats: SessionStats,
   occupancy: number,
-): { key: ContextSegmentKey; width: number }[] {
+): { key: ContextBarKey; width: number }[] {
   if (occupancy <= 0) return [];
-  const system = stats.systemTokens ?? 0;
-  const tools = stats.toolsTokens ?? 0;
-  const messages = stats.messageTokens ?? 0;
-  const total = system + tools + messages;
+  const rows = statsContextRows(stats);
+  const total = rows.reduce((sum, row) => sum + row.tokens, 0);
   if (total <= 0) return [{ key: "fill", width: occupancy }];
-  const segments: { key: ContextSegmentKey; width: number }[] = [];
-  const push = (key: ContextSegmentKey, tokens: number) => {
-    if (tokens <= 0) return;
-    segments.push({ key, width: (occupancy * tokens) / total });
-  };
-  push("system", system);
-  push("tools", tools);
-  push("messages", messages);
-  return segments;
+  return rows.map((row) => ({
+    key: row.key,
+    width: (occupancy * row.tokens) / total,
+  }));
 }
 
 /** Accept whatever an older backend or a replay served, never NaN. */
@@ -232,6 +260,9 @@ export function normalizeSessionStats(value: unknown): SessionStats {
     systemTokens: optionalNumber(source.systemTokens),
     toolsTokens: optionalNumber(source.toolsTokens),
     messageTokens: optionalNumber(source.messageTokens),
+    skillsTokens: optionalNumber(source.skillsTokens),
+    mcpTokens: optionalNumber(source.mcpTokens),
+    subagentTokens: optionalNumber(source.subagentTokens),
     // Turns are numbered from 1 without gaps, so the last replayed turn is the
     // count. This keeps a reconnect mid-turn from counting that turn again.
     lastTurn: optionalNumber(source.lastTurn) ?? number("turns"),

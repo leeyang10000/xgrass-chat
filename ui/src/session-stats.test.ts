@@ -9,6 +9,7 @@ import {
   hasContextBreakdown,
   hasUsageStats,
   statsBilledInput,
+  statsContextRows,
   statsContextSegments,
   statsFirstTokenMs,
   statsOccupancyPercent,
@@ -158,7 +159,7 @@ test("occupancy rounds, caps at 100 and waits for both sides", () => {
   );
 });
 
-test("context breakdown last-wins and scales the occupancy bar", () => {
+test("context breakdown last-wins and lists every non-empty row", () => {
   const first = fold([
     {
       type: "context",
@@ -171,27 +172,45 @@ test("context breakdown last-wins and scales the occupancy bar", () => {
   assert.equal(first.systemTokens, 1600);
   assert.equal(first.toolsTokens, 8200);
   assert.equal(first.messageTokens, 100);
+  assert.deepEqual(
+    statsContextRows(first).map((row) => row.key),
+    ["system", "tools", "messages"],
+  );
 
   const next = foldSessionStats(first, {
     type: "context",
     system_tokens: 1700,
     tools_tokens: 8300,
     message_tokens: 7700,
+    skills_tokens: 240,
+    mcp_tokens: 510,
+    subagent_tokens: 330,
   });
   assert.equal(next.systemTokens, 1700);
   assert.equal(next.toolsTokens, 8300);
   assert.equal(next.messageTokens, 7700);
+  assert.equal(next.skillsTokens, 240);
+  assert.equal(next.mcpTokens, 510);
+  assert.equal(next.subagentTokens, 330);
 
   const occupancy = 51;
-  const total = 1700 + 8300 + 7700;
+  const total = 1700 + 8300 + 7700 + 240 + 510 + 330;
+  const rows = statsContextRows(next);
+  assert.deepEqual(
+    rows.map((row) => row.key),
+    ["system", "tools", "skills", "mcp", "subagent", "messages"],
+  );
   const segments = statsContextSegments(next, occupancy);
   assert.deepEqual(
     segments.map((segment) => segment.key),
-    ["system", "tools", "messages"],
+    ["system", "tools", "skills", "mcp", "subagent", "messages"],
   );
   assert.equal(segments[0]?.width, (occupancy * 1700) / total);
   assert.equal(segments[1]?.width, (occupancy * 8300) / total);
-  assert.equal(segments[2]?.width, (occupancy * 7700) / total);
+  assert.equal(segments[2]?.width, (occupancy * 240) / total);
+  assert.equal(segments[3]?.width, (occupancy * 510) / total);
+  assert.equal(segments[4]?.width, (occupancy * 330) / total);
+  assert.equal(segments[5]?.width, (occupancy * 7700) / total);
 
   assert.deepEqual(statsContextSegments(EMPTY_SESSION_STATS, 51), [
     { key: "fill", width: 51 },

@@ -383,6 +383,9 @@ export interface SessionStats {
   systemTokens?: number;
   toolsTokens?: number;
   messageTokens?: number;
+  skillsTokens?: number;
+  mcpTokens?: number;
+  subagentTokens?: number;
   /** Fold cursor: turn most recently counted, so a step cannot count it twice. */
   lastTurn?: number;
   /** Fold cursor: output of the latest usage note, paired with the timing note. */
@@ -433,6 +436,9 @@ export type ChatEvent =
       system_tokens?: number;
       tools_tokens?: number;
       message_tokens?: number;
+      skills_tokens?: number;
+      mcp_tokens?: number;
+      subagent_tokens?: number;
     }
   | {
       type: "context-inject";
@@ -490,6 +496,9 @@ export type ChatEvent =
       system_tokens?: number;
       tools_tokens?: number;
       message_tokens?: number;
+      skills_tokens?: number;
+      mcp_tokens?: number;
+      subagent_tokens?: number;
     }
   | { type: "error"; message: string; log_path?: string };
 

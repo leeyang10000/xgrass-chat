@@ -283,12 +283,18 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Format the `<available_skills>` catalog wrapped in a system reminder.
+/// Returns an empty string when nothing is model-invocable, so callers can
+/// skip the wrapper entirely.
 pub fn format_skills_for_system_prompt(skills: &[Skill]) -> String {
+    let invocable: Vec<&Skill> = skills
+        .iter()
+        .filter(|skill| !skill.disable_model_invocation)
+        .collect();
+    if invocable.is_empty() {
+        return String::new();
+    }
     let mut output = String::from("<system-reminder>\n<available_skills>\n");
-    for skill in skills {
-        if skill.disable_model_invocation {
-            continue;
-        }
+    for skill in invocable {
         let description: String = skill.description.chars().take(500).collect();
         output.push_str(&format!("- `{}`: {}\n", skill.name, description));
     }
@@ -501,5 +507,21 @@ mod tests {
         assert_eq!(skill_slash_names("/review please", &catalog).len(), 1);
         assert_eq!(skill_slash_names("path/to/review", &catalog).len(), 0);
         assert_eq!(skill_slash_names("/unknown", &catalog).len(), 0);
+    }
+
+    #[test]
+    fn an_empty_or_model_hidden_catalog_emits_no_wrapper() {
+        assert!(format_skills_for_system_prompt(&[]).is_empty());
+        let hidden = vec![Skill {
+            name: "review".into(),
+            description: "d".into(),
+            content: "c".into(),
+            file_path: PathBuf::from("x"),
+            when_to_use: None,
+            disable_model_invocation: true,
+            user_invocable: true,
+            metadata: BTreeMap::new(),
+        }];
+        assert!(format_skills_for_system_prompt(&hidden).is_empty());
     }
 }

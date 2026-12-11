@@ -28,6 +28,9 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "context.used", { percent: 2 }), "上下文已用 2%");
   assert.equal(translate("zh", "context.system"), "系统提示词");
   assert.equal(translate("zh", "context.tools"), "工具定义");
+  assert.equal(translate("zh", "context.skills"), "技能");
+  assert.equal(translate("zh", "context.mcp"), "MCP 与动态工具");
+  assert.equal(translate("zh", "context.subagents"), "子代理定义");
   assert.equal(translate("zh", "context.messages"), "对话消息");
 });
 

@@ -1,8 +1,8 @@
 //! Character-density token estimates for the context occupancy panel.
 //!
-//! These are not billed tokens. They only split the last request into the
-//! three composition rows DeepSeek Harness shows: system prompt, tool schemas,
-//! and conversation messages.
+//! These are not billed tokens. They split the last request into the
+//! composition rows Cursor shows: system prompt, tool schemas, skills, MCP
+//! tools, subagent definitions, and conversation messages.
 
 use super::types::{ContentBlock, Message, ToolSchema};
 
@@ -13,6 +13,55 @@ const BLOCK_OVERHEAD: u64 = 4;
 /// Per-message role overhead, matching DSH `ROLE_OVERHEAD`.
 const ROLE_OVERHEAD: u64 = 4;
 
+/// Rendered skills catalog wrapper written by `format_skills_for_system_prompt`.
+const SKILLS_TAG: &str = "<available_skills>";
+/// Closing tag of the `<system-reminder>` wrapper around the skills catalog.
+const SKILLS_WRAPPER_CLOSE: &str = "</system-reminder>";
+/// Suffix introducing the subagent paragraph in `build_runtime`.
+const SUBAGENT_MARKER: &str = "\n\ntool:subagent\n";
+/// Suffix introducing the Plan-mode policy section.
+const PLAN_MARKER: &str = "\n\n## Plan mode";
+
+/// MCP resource schemas that do not carry the `mcp__` prefix.
+const MCP_RESOURCE_TOOLS: [&str; 3] = [
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+];
+
+/// Subagent control schemas declared on the parent agent only.
+const SUBAGENT_TOOLS: [&str; 6] = [
+    "subagent",
+    "subagent_fork",
+    "list_agents",
+    "send_message",
+    "wait_agent",
+    "interrupt_agent",
+];
+
+/// Rendered system prompt split into the two rows that live inside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemPromptBreakdown {
+    /// Identity, workspace, permission, tool usage, runtime, knowledge base,
+    /// the jobs suffix, and the Plan-mode policy.
+    pub system_tokens: u64,
+    /// The `<available_skills>` catalog.
+    pub skills_tokens: u64,
+    /// The `tool:subagent` paragraph.
+    pub subagent_tokens: u64,
+}
+
+/// Tool schemas split by owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolBreakdown {
+    /// Ordinary tools (including `skill`).
+    pub tools_tokens: u64,
+    /// `mcp__*` and MCP resource tools.
+    pub mcp_tokens: u64,
+    /// Subagent control tools.
+    pub subagent_tokens: u64,
+}
+
 /// Ceil-divide a character count into estimated tokens.
 pub fn estimate_chars(len: usize) -> u64 {
     if len == 0 {
@@ -20,6 +69,11 @@ pub fn estimate_chars(len: usize) -> u64 {
     } else {
         ((len + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN) as u64
     }
+}
+
+/// Density of a rendered text span, without adding a role or block overhead.
+pub fn estimate_text(text: &str) -> u64 {
+    estimate_chars(text.trim().len())
 }
 
 /// System-prompt estimate: density of the rendered text plus one role.
@@ -39,6 +93,87 @@ pub fn estimate_tools(tools: &[ToolSchema]) -> u64 {
     }
     let json = serde_json::to_string(tools).unwrap_or_default();
     estimate_chars(json.len()) + BLOCK_OVERHEAD
+}
+
+fn is_mcp_tool(name: &str) -> bool {
+    name.starts_with("mcp__") || MCP_RESOURCE_TOOLS.contains(&name)
+}
+
+fn is_subagent_tool(name: &str) -> bool {
+    SUBAGENT_TOOLS.contains(&name)
+}
+
+/// Estimate the ordinary, MCP, and subagent tool schemas separately.
+///
+/// `estimate_tools` runs over each subset, so every non-empty group keeps the
+/// same JSON-density and per-block overhead as the old single blob.
+pub fn estimate_tool_breakdown(tools: &[ToolSchema]) -> ToolBreakdown {
+    let mut regular = Vec::new();
+    let mut mcp = Vec::new();
+    let mut subagent = Vec::new();
+    for tool in tools {
+        if is_mcp_tool(&tool.name) {
+            mcp.push(tool.clone());
+        } else if is_subagent_tool(&tool.name) {
+            subagent.push(tool.clone());
+        } else {
+            regular.push(tool.clone());
+        }
+    }
+    ToolBreakdown {
+        tools_tokens: estimate_tools(&regular),
+        mcp_tokens: estimate_tools(&mcp),
+        subagent_tokens: estimate_tools(&subagent),
+    }
+}
+
+/// Peel the skills catalog and subagent paragraph out of the rendered system
+/// prompt. Jobs and Plan-mode stay in the system row.
+pub fn estimate_system_prompt_breakdown(text: &str) -> SystemPromptBreakdown {
+    let mut remainder = text.to_string();
+    let skills_tokens = take_skills_section(&mut remainder);
+    let subagent_tokens = take_subagent_section(&mut remainder);
+    SystemPromptBreakdown {
+        system_tokens: estimate_system_prompt(&remainder),
+        skills_tokens,
+        subagent_tokens,
+    }
+}
+
+/// Remove the first `<system-reminder><available_skills>…</system-reminder>`
+/// wrapper (and the blank line before it) and return its estimated size.
+fn take_skills_section(text: &mut String) -> u64 {
+    let Some(available) = text.find(SKILLS_TAG) else {
+        return 0;
+    };
+    let Some(reminder) = text[..available].rfind("<system-reminder>") else {
+        return 0;
+    };
+    let Some(relative_close) = text[available..].find(SKILLS_WRAPPER_CLOSE) else {
+        return 0;
+    };
+    let start = text[..reminder]
+        .trim_end_matches(|c| c == '\n' || c == '\r')
+        .len();
+    let end = available + relative_close + SKILLS_WRAPPER_CLOSE.len();
+    let section = text[start..end].to_string();
+    text.replace_range(start..end, "");
+    estimate_text(&section)
+}
+
+/// Remove the `tool:subagent` paragraph and return its estimated size. The
+/// paragraph ends at the Plan-mode suffix when that is present.
+fn take_subagent_section(text: &mut String) -> u64 {
+    let Some(start) = text.find(SUBAGENT_MARKER) else {
+        return 0;
+    };
+    let end = text[start..]
+        .find(PLAN_MARKER)
+        .map(|offset| start + offset)
+        .unwrap_or(text.len());
+    let section = text[start..end].to_string();
+    text.replace_range(start..end, "");
+    estimate_text(&section)
 }
 
 fn estimate_attachment_name(attachment: &super::types::AttachmentRef) -> usize {
@@ -90,6 +225,11 @@ mod tests {
         assert_eq!(estimate_system_prompt(""), 0);
         assert_eq!(estimate_system_prompt("   "), 0);
         assert_eq!(estimate_tools(&[]), 0);
+        assert_eq!(
+            estimate_system_prompt_breakdown(""),
+            SystemPromptBreakdown::default()
+        );
+        assert_eq!(estimate_tool_breakdown(&[]), ToolBreakdown::default());
     }
 
     #[test]
@@ -105,5 +245,62 @@ mod tests {
         let tools = vec![ToolSchema::new("x", "d", json!({}))];
         let json = serde_json::to_string(&tools).unwrap();
         assert_eq!(estimate_tools(&tools), estimate_chars(json.len()) + 4);
+    }
+
+    #[test]
+    fn system_suffixes_are_peeled_from_the_base_prompt() {
+        let base = "You are a test.";
+        let skills = "\n\n<system-reminder>\n<available_skills>\n- `review`: Review code\n</available_skills>\n</system-reminder>".to_string();
+        let jobs = "\n\ntool:jobs\ntool:jobs\nTrack jobs.";
+        let subagent = "\n\ntool:subagent\nDelegate a task. You are the lead.";
+        let plan = "\n\n## Plan mode\nPlan mode is active.";
+        let prompt = format!("{base}{skills}{jobs}{subagent}{plan}");
+
+        let parts = estimate_system_prompt_breakdown(&prompt);
+        assert_eq!(parts.skills_tokens, estimate_text(&skills));
+        assert_eq!(parts.subagent_tokens, estimate_text(&subagent));
+        assert_eq!(
+            parts.system_tokens,
+            estimate_system_prompt(&format!("{base}{jobs}{plan}"))
+        );
+        assert!(parts.skills_tokens > 0);
+        assert!(parts.subagent_tokens > 0);
+    }
+
+    #[test]
+    fn a_prompt_without_suffixes_stays_one_system_row() {
+        let parts = estimate_system_prompt_breakdown("You are a test.");
+        assert_eq!(
+            parts.system_tokens,
+            estimate_system_prompt("You are a test.")
+        );
+        assert_eq!(parts.skills_tokens, 0);
+        assert_eq!(parts.subagent_tokens, 0);
+    }
+
+    #[test]
+    fn tool_names_split_into_regular_mcp_and_subagent_rows() {
+        let tools = vec![
+            ToolSchema::new("read", "read a file", json!({})),
+            ToolSchema::new("skill", "load a skill", json!({})),
+            ToolSchema::new("mcp__server__tool", "mcp tool", json!({})),
+            ToolSchema::new("read_mcp_resource", "mcp resource", json!({})),
+            ToolSchema::new("subagent", "spawn", json!({})),
+            ToolSchema::new("wait_agent", "wait", json!({})),
+        ];
+        let breakdown = estimate_tool_breakdown(&tools);
+        let regular = vec![tools[0].clone(), tools[1].clone()];
+        let mcp = vec![tools[2].clone(), tools[3].clone()];
+        let subagent = vec![tools[4].clone(), tools[5].clone()];
+        assert_eq!(breakdown.tools_tokens, estimate_tools(&regular));
+        assert_eq!(breakdown.mcp_tokens, estimate_tools(&mcp));
+        assert_eq!(breakdown.subagent_tokens, estimate_tools(&subagent));
+        // Each non-empty subset carries its own block overhead, so the rows
+        // can overshoot the single-blob estimate by two blocks and the
+        // per-subset ceiling can add at most two more tokens.
+        let sum = breakdown.tools_tokens + breakdown.mcp_tokens + breakdown.subagent_tokens;
+        let single = estimate_tools(&tools) + 2 * BLOCK_OVERHEAD;
+        assert!(sum >= single);
+        assert!(sum <= single + 2);
     }
 }

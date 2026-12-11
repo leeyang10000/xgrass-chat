@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{HostFs, HostShell};
-use crate::llm::estimate::{estimate_message, estimate_system_prompt, estimate_tools};
+use crate::llm::estimate::{
+    estimate_message, estimate_system_prompt_breakdown, estimate_tool_breakdown,
+};
 use crate::llm::{
     AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, LlmError,
     LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -116,6 +118,9 @@ pub enum AgentEvent {
         system_tokens: u64,
         tools_tokens: u64,
         message_tokens: u64,
+        skills_tokens: u64,
+        mcp_tokens: u64,
+        subagent_tokens: u64,
     },
     Mode {
         active: bool,
@@ -950,8 +955,8 @@ impl AgentLoop {
     }
 
     fn log_request_context(&mut self, turn: u64, step: u64) -> Result<(), LlmError> {
-        let system_tokens = estimate_system_prompt(&self.last_system_prompt);
-        let tools_tokens = estimate_tools(&self.pipeline.schemas());
+        let system = estimate_system_prompt_breakdown(&self.last_system_prompt);
+        let tools = estimate_tool_breakdown(&self.pipeline.schemas());
         let message_tokens: u64 = self
             .session
             .derive_messages()
@@ -959,23 +964,38 @@ impl AgentLoop {
             .filter(|message| message.role() != "system")
             .map(estimate_message)
             .sum();
+        let subagent_tokens = system.subagent_tokens + tools.subagent_tokens;
         let mut data = json!({
             "provider": self.route.id,
             "model": self.profile.id,
             "turn": turn,
             "step": step,
-            "systemTokens": system_tokens,
-            "toolsTokens": tools_tokens,
+            "systemTokens": system.system_tokens,
+            "toolsTokens": tools.tools_tokens,
             "messageTokens": message_tokens,
         });
+        // Optional rows stay out of old logs; a zero means the category has
+        // nothing to show and the UI hides it.
+        if system.skills_tokens > 0 {
+            data["skillsTokens"] = json!(system.skills_tokens);
+        }
+        if tools.mcp_tokens > 0 {
+            data["mcpTokens"] = json!(tools.mcp_tokens);
+        }
+        if subagent_tokens > 0 {
+            data["subagentTokens"] = json!(subagent_tokens);
+        }
         if let Some(window) = self.profile.context_window {
             data["contextWindow"] = json!(window);
         }
         self.append("request/context", data, false)?;
         self.emit(AgentEvent::ContextBreakdown {
-            system_tokens,
-            tools_tokens,
+            system_tokens: system.system_tokens,
+            tools_tokens: tools.tools_tokens,
             message_tokens,
+            skills_tokens: system.skills_tokens,
+            mcp_tokens: tools.mcp_tokens,
+            subagent_tokens,
         });
         Ok(())
     }
@@ -1311,6 +1331,35 @@ mod tests {
         assert!(request.data["systemTokens"].as_u64().unwrap() > 0);
         assert!(request.data["toolsTokens"].as_u64().is_some());
         assert!(request.data["messageTokens"].as_u64().unwrap() > 0);
+        // Optional rows stay out of the JSONL when their source is absent.
+        assert!(request.data.get("skillsTokens").is_none());
+        assert!(request.data.get("mcpTokens").is_none());
+        assert!(request.data.get("subagentTokens").is_none());
+        let breakdown = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ContextBreakdown {
+                    system_tokens,
+                    tools_tokens,
+                    message_tokens,
+                    skills_tokens,
+                    mcp_tokens,
+                    subagent_tokens,
+                } => Some((
+                    *system_tokens,
+                    *tools_tokens,
+                    *message_tokens,
+                    *skills_tokens,
+                    *mcp_tokens,
+                    *subagent_tokens,
+                )),
+                _ => None,
+            })
+            .expect("context breakdown event");
+        assert!(breakdown.0 > 0);
+        assert_eq!(breakdown.3, 0);
+        assert_eq!(breakdown.4, 0);
+        assert_eq!(breakdown.5, 0);
         assert!(events
             .iter()
             .any(|event| matches!(event, AgentEvent::ContextBreakdown { .. })));
