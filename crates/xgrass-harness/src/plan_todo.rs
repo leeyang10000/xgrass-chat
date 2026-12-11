@@ -128,6 +128,12 @@ pub const PLAN_READ_ONLY_TOOLS: &[&str] = &[
     "grep",
     "web_search",
     "web_fetch",
+    "browse_documents",
+    "search_documents",
+    "get_metadata_schema",
+    "get_document",
+    "get_document_structure",
+    "get_page_content",
     "ask_user_question",
     "todo_write",
     "exit_plan_mode",
@@ -758,6 +764,41 @@ mod tests {
         )
         .await
         .unwrap();
+        for allowed in [
+            "search_documents",
+            "browse_documents",
+            "get_metadata_schema",
+            "get_document",
+            "get_document_structure",
+            "get_page_content",
+        ] {
+            gate.before(
+                &context(),
+                &ToolCallRequest {
+                    id: "c".into(),
+                    name: allowed.into(),
+                    arguments: "{}".into(),
+                },
+                &mut json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        for denied in ["index_document", "set_metadata_schema", "remove_document"] {
+            let outcome = gate
+                .before(
+                    &context(),
+                    &ToolCallRequest {
+                        id: "c".into(),
+                        name: denied.into(),
+                        arguments: "{}".into(),
+                    },
+                    &mut json!({}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(outcome.error.unwrap().code, codes::PLAN_MODE_DENIED);
+        }
         let outcome = gate
             .before(
                 &context(),

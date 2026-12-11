@@ -41,6 +41,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 dirs = "7"
 base64 = "0.22"
 sha2 = "0.10"
+encoding_rs = "0.8"
 zstd = "0.13"
 windows-sys = { version = "0.59", default-features = false }
 libc = "0.2"

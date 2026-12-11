@@ -5748,6 +5748,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dirs 7.0.0",
+ "encoding_rs",
  "futures",
  "iana-time-zone",
  "ignore",

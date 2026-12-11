@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndReason};
 use xgrass_harness::host::{HostShell, StdHostShell};
-use xgrass_harness::llm::{ContentBlock, LlmRuntime, Message, ModelProfile, ProviderRoute};
+use xgrass_harness::llm::{ContentBlock, Message, ModelProfile, ProviderRoute};
 use xgrass_harness::plan_todo::PlanMode;
 use xgrass_harness::session::{
     read_session_events, Session, SessionHeader, SessionStoreConfig, SurfaceOp,
@@ -190,7 +190,7 @@ impl SubagentBackend for ChatSubagentBackend {
         let pipeline = assemble_pipeline(&self.env, Arc::new(PlanMode::new(false)), None, true);
         let mut agent = AgentLoop::new(
             session,
-            Arc::new(LlmRuntime::with_builtin_adapters()),
+            self.env.llm.clone(),
             self.route.clone(),
             self.profile.clone(),
             pipeline,

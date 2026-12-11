@@ -1,6 +1,7 @@
 //! Built-in harness tools.
 
 pub mod fs;
+pub mod kb;
 pub mod present;
 pub mod product;
 pub mod sandbox_gate;

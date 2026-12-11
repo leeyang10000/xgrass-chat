@@ -98,6 +98,7 @@ struct Runtime {
     config: Config,
     host: Arc<SandboxedEnv>,
     runtime: Arc<xgrass_harness::host::RuntimePaths>,
+    llm: Arc<xgrass_harness::llm::LlmRuntime>,
     mcp_ui: McpUi,
     mcp: Arc<HarnessMcp>,
     pty: Arc<PtyManager>,
@@ -1234,6 +1235,7 @@ impl ChatService {
                 config: runtime.config.clone(),
                 host: runtime.host.clone(),
                 runtime: runtime.runtime.clone(),
+                llm: runtime.llm.clone(),
                 route: runtime.route.clone(),
                 profile: runtime.profile.clone(),
                 reasoning: runtime.reasoning.clone(),
@@ -1273,7 +1275,7 @@ impl ChatService {
         });
         let mut agent = AgentLoop::new(
             session,
-            Arc::new(xgrass_harness::llm::LlmRuntime::with_builtin_adapters()),
+            runtime.llm.clone(),
             runtime.route.clone(),
             runtime.profile.clone(),
             runtime.pipeline,
@@ -1468,6 +1470,7 @@ struct Snapshot {
     config: Config,
     host: Arc<SandboxedEnv>,
     runtime: Arc<xgrass_harness::host::RuntimePaths>,
+    llm: Arc<xgrass_harness::llm::LlmRuntime>,
     route: ProviderRoute,
     profile: ModelProfile,
     reasoning: reasoning::ResolvedReasoning,
@@ -1484,6 +1487,9 @@ pub(crate) struct PipelineEnv {
     pub(crate) supports_images: bool,
     pub(crate) host: Arc<SandboxedEnv>,
     pub(crate) runtime: Arc<xgrass_harness::host::RuntimePaths>,
+    pub(crate) llm: Arc<xgrass_harness::llm::LlmRuntime>,
+    pub(crate) route: ProviderRoute,
+    pub(crate) profile: ModelProfile,
     pub(crate) mcp: Arc<HarnessMcp>,
     pub(crate) jobs: Arc<JobRegistryView>,
     pub(crate) pty: Arc<PtyManager>,
@@ -1568,6 +1574,9 @@ fn build_pipeline_from(runtime: &Runtime, inner: &Inner) -> ToolPipeline {
         supports_images: runtime.profile.supports_images,
         host: runtime.host.clone(),
         runtime: runtime.runtime.clone(),
+        llm: runtime.llm.clone(),
+        route: runtime.route.clone(),
+        profile: runtime.profile.clone(),
         mcp: runtime.mcp.clone(),
         jobs: runtime.jobs.clone(),
         pty: runtime.pty.clone(),
@@ -1637,6 +1646,17 @@ pub(crate) fn assemble_pipeline(
         pipeline.register(Arc::new(WebFetchTool::new(web)));
     }
     pipeline.register(Arc::new(TodoWriteTool::new(env.todos.clone())));
+    match crate::kb::KbService::new(crate::kb::KbConfig {
+        data_dir: env.config.data_dir.clone(),
+        runtime: env.runtime.clone(),
+        llm: env.llm.clone(),
+        route: env.route.clone(),
+        profile: env.profile.clone(),
+        extractor: Arc::new(crate::kb::PythonExtractor),
+    }) {
+        Ok(kb) => xgrass_harness::tools::kb::register_kb_tools(&mut pipeline, Arc::new(kb)),
+        Err(error) => warn!("knowledge base unavailable: {error}"),
+    }
     pipeline.register(Arc::new(ExitPlanModeTool::new(
         plan,
         Arc::new(UiPlanReviewer {
@@ -1911,6 +1931,7 @@ async fn build_runtime(
     let route = route_for(&config)?;
     let resolved_reasoning = resolve_config_reasoning(&config);
     let profile = profile_for(&config, &resolved_reasoning);
+    let llm = Arc::new(xgrass_harness::llm::LlmRuntime::with_builtin_adapters());
     let mut system_prompt = system_prompt(&config);
     let catalog = format_skills_for_system_prompt(&skills.skills);
     if !catalog.is_empty() {
@@ -1930,6 +1951,9 @@ async fn build_runtime(
         supports_images: profile.supports_images,
         host: host.clone(),
         runtime: runtime_paths.clone(),
+        llm: llm.clone(),
+        route: route.clone(),
+        profile: profile.clone(),
         mcp: mcp.clone(),
         jobs: jobs.clone(),
         pty: pty.clone(),
@@ -1959,6 +1983,7 @@ async fn build_runtime(
         config,
         host,
         runtime: runtime_paths,
+        llm,
         mcp_ui,
         mcp,
         pty,
@@ -2586,7 +2611,21 @@ under `{runtime}`; `PATH` already contains their binaries, so run `python`, `nod
 `npm` directly from bash or pwsh.\n- Installed Python packages: pypdf, python-docx, openpyxl, \
 python-pptx. Read attachments with `read` (it extracts PDF/DOCX/XLSX/PPTX text) and images \
 with `read_image`.\n- Never run `pip install`, `uv pip install`, `npm install`, or create another \
-virtual environment. If a package is genuinely missing, say so instead of installing it.\n",
+virtual environment. If a package is genuinely missing, say so instead of installing it.\n\
+\nKnowledge base:\n\
+- Long PDFs, reports, manuals, and other reference documents belong in the knowledge base \
+instead of being read end to end with `read`.\n\
+- First call `browse_documents` to see what is already indexed; `index_document` can add a \
+PDF, Markdown, text, DOCX, or PPTX file (optionally with metadata that matches the declared \
+schema).\n\
+- Search keywords with `search_documents` (synonyms are already expanded; rephrase and search \
+again if needed).\n\
+- For typed fields such as year, company, or form type, call `get_metadata_schema` first, then \
+use `search_documents` with `mode=\"metadata\"`; summarize with `group_by` plus `$count`, \
+`$sum`, or `$avg`.\n\
+- Open a document with `get_document`, explore large documents with `get_document_structure`, \
+and read only targeted pages with `get_page_content`. Never read a whole book-like PDF through \
+the filesystem tools.\n",
         runtime = config.data_dir.join("runtime").display(),
     )
 }
@@ -3182,6 +3221,13 @@ mod tests {
         assert!(prompt.contains("right beside the claim"));
         assert!(prompt.contains("Do not list the sources again"));
         assert!(prompt.contains("do not paste raw URLs"));
+        assert!(prompt.contains("browse_documents"));
+        assert!(prompt.contains("search_documents"));
+        assert!(prompt.contains("get_metadata_schema"));
+        assert!(prompt.contains("group_by"));
+        assert!(prompt.contains("$count"));
+        assert!(prompt.contains("get_page_content"));
+        assert!(prompt.contains("Never read a whole book-like PDF"));
     }
 
     #[test]

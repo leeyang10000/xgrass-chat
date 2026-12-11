@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod events;
 pub mod history;
+pub mod kb;
 pub mod mcp;
 pub mod provider_catalog;
 pub mod reasoning;
