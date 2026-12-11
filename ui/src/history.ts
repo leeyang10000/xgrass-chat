@@ -305,6 +305,17 @@ export function historyToEntries(payload: HistoryPayload): {
   let index = 0;
 
   for (const item of payload?.messages || []) {
+    if (item.role === "compact") {
+      entries.push({
+        kind: "compact",
+        id: `history-compact-${index++}`,
+        timestamp: item.timestamp,
+        count: item.count || 0,
+        summary: item.summary || "",
+      });
+      continue;
+    }
+
     if (item.role === "job") {
       const step = jobToolStep({
         jobId: item.jobId,

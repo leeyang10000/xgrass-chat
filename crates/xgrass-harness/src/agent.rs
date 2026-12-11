@@ -13,14 +13,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::compaction::{resolve_compact_spec, CompactionEngine};
 use crate::host::{HostFs, HostShell};
 use crate::llm::estimate::{
     estimate_message, estimate_system_prompt_breakdown, estimate_tool_breakdown,
 };
 use crate::llm::{
-    AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, LlmError,
-    LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
-    ToolHistory, ToolHistoryUpdate, ToolSchema,
+    codes, AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig,
+    LlmError, LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk,
+    TokenUsage, ToolHistory, ToolHistoryUpdate, ToolSchema,
 };
 use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
 use crate::tool::{
@@ -126,6 +127,18 @@ pub enum AgentEvent {
         active: bool,
         pending: bool,
     },
+    /// A compaction pass started (prune and/or checkpoint summarization).
+    CompactionStart {
+        turn: u64,
+        step: u64,
+    },
+    /// A compaction pass finished.
+    CompactionEnd {
+        turn: u64,
+        step: u64,
+        shadowed: usize,
+        summary: String,
+    },
     Error {
         message: String,
     },
@@ -201,6 +214,8 @@ pub struct AgentLoop {
     /// Developer-message additions folded into `ToolHistory.updates`.
     tool_updates: Vec<ToolHistoryUpdate>,
     tools_initialized: bool,
+    /// Billed prompt size of the latest completed request, when reported.
+    last_billed_input: Option<u64>,
 }
 
 impl AgentLoop {
@@ -250,6 +265,7 @@ impl AgentLoop {
             tool_known: BTreeMap::new(),
             tool_updates: Vec::new(),
             tools_initialized: false,
+            last_billed_input: None,
         }
     }
 
@@ -406,6 +422,9 @@ impl AgentLoop {
         if first.is_empty() && self.inbox.next_step.is_empty() {
             return TurnEndReason::Completed;
         }
+        // Log the system prompt before the first admitted user message so the
+        // surface starts with its protected `system/message` head.
+        self.ensure_system_prompt(turn, 0);
         let mut pending = Vec::new();
         let mut step = 0u64;
         let mut reason = TurnEndReason::Completed;
@@ -421,7 +440,7 @@ impl AgentLoop {
                 self.admit_user_messages(turn, step, &pending);
                 pending.clear();
             }
-            let result = self.step(turn, step).await;
+            let result = self.step_with_overflow_retry(turn, step).await;
             self.append("step/end", json!({ "turn": turn, "step": step }), false)
                 .ok();
             self.emit(AgentEvent::StepEnd { turn, step });
@@ -506,10 +525,11 @@ impl AgentLoop {
             }
         }
         self.ensure_system_prompt(turn, step);
+        let tools = self.pipeline.schemas();
+        self.compact_pressure(turn, step, &tools).await;
         self.log_request_header(turn, step)?;
         self.log_request_context(turn, step)?;
 
-        let tools = self.pipeline.schemas();
         self.track_tool_changes(turn, step, &tools)?;
         let messages = self.session.derive_messages();
         let mut options = GenerateOptions::new(self.route.id.clone(), self.profile.id.clone());
@@ -667,6 +687,7 @@ impl AgentLoop {
                 StreamChunk::Usage { usage: reported } => {
                     usage = reported.clone();
                     saw_usage = true;
+                    self.last_billed_input = Some(reported.billed_input());
                     self.emit(AgentEvent::Usage {
                         usage: reported.clone(),
                     });
@@ -910,7 +931,18 @@ impl AgentLoop {
 
     fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
         let prompt = self.effective_system_prompt();
-        if !self.system_prompt_logged || prompt != self.last_system_prompt {
+        if self.system_prompt_logged && prompt == self.last_system_prompt {
+            return;
+        }
+        // After a restart the in-memory flag is gone but the log already holds
+        // this prompt; re-logging it would append a duplicate at the tail.
+        let already_logged = !self.system_prompt_logged
+            && self
+                .session
+                .derive_messages()
+                .iter()
+                .any(|message| message.role() == "system" && message.text("\n") == prompt);
+        if !already_logged {
             let message = Message::system(prompt.clone());
             if let Ok(value) = serde_json::to_value(&message) {
                 let _ = self.session.append_surface(
@@ -919,9 +951,172 @@ impl AgentLoop {
                     SurfaceOp::Append,
                 );
             }
-            self.last_system_prompt = prompt;
-            self.system_prompt_logged = true;
         }
+        self.last_system_prompt = prompt;
+        self.system_prompt_logged = true;
+    }
+
+    /// Run one step, recovering once from a provider-confirmed context
+    /// overflow by compacting the surface and retrying the same step.
+    async fn step_with_overflow_retry(
+        &mut self,
+        turn: u64,
+        step: u64,
+    ) -> Result<StepResult, LlmError> {
+        let mut retries = 0u32;
+        loop {
+            match self.step(turn, step).await {
+                Err(error)
+                    if error.code_str() == codes::CONTEXT_WINDOW_EXCEEDED
+                        && retries < self.overflow_retry_limit() =>
+                {
+                    retries += 1;
+                    if self.compact_overflow(turn, step).await {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn overflow_retry_limit(&self) -> u32 {
+        self.profile
+            .context_window
+            .map(|window| {
+                resolve_compact_spec(window, self.profile.max_tokens).max_overflow_retries
+            })
+            .unwrap_or(0)
+    }
+
+    /// Prune and, when still over pressure, replace an older balanced span with
+    /// one checkpoint. Pressure failures are logged and never fail the turn;
+    /// the real request then runs and the overflow path stays as a fallback.
+    async fn compact_pressure(&mut self, turn: u64, step: u64, tools: &[ToolSchema]) {
+        let Some(window) = self.profile.context_window else {
+            return;
+        };
+        let spec = resolve_compact_spec(window, self.profile.max_tokens);
+        let heuristic =
+            crate::compaction::measure(&self.session, &self.last_system_prompt, tools).total_tokens;
+        let total = self
+            .last_billed_input
+            .map(|billed| billed.max(heuristic))
+            .unwrap_or(heuristic);
+        if total < spec.threshold_tokens {
+            return;
+        }
+        // The billed sample describes the pre-compaction surface; later steps
+        // must measure what actually remains.
+        self.last_billed_input = None;
+
+        self.emit(AgentEvent::CompactionStart { turn, step });
+        let runtime = self.runtime.clone();
+        let route = self.route.clone();
+        let profile = self.profile.clone();
+        let tool_history = ToolHistory {
+            tools: self.tool_baseline.clone(),
+            updates: self.tool_updates.clone(),
+        };
+        let outcome = {
+            let mut engine = CompactionEngine::new(
+                &mut self.session,
+                &runtime,
+                &route,
+                &profile,
+                self.last_system_prompt.clone(),
+                tools.to_vec(),
+                Some(tool_history),
+                self.cancel.clone(),
+                turn,
+                step,
+            );
+            engine.run_pressure(&spec, Some(total)).await
+        };
+        match outcome {
+            Ok(Some(outcome)) => self.emit(AgentEvent::CompactionEnd {
+                turn,
+                step,
+                shadowed: outcome.shadowed,
+                summary: outcome.summary,
+            }),
+            Ok(None) => self.emit(AgentEvent::CompactionEnd {
+                turn,
+                step,
+                shadowed: 0,
+                summary: String::new(),
+            }),
+            Err(error) => {
+                tracing::warn!("compaction: pressure pass failed: {error}");
+                self.emit(AgentEvent::CompactionEnd {
+                    turn,
+                    step,
+                    shadowed: 0,
+                    summary: String::new(),
+                });
+            }
+        }
+    }
+
+    /// Force one balanced compaction after an overflow. Returns whether the
+    /// surface actually shrank enough to justify retrying the request.
+    async fn compact_overflow(&mut self, turn: u64, step: u64) -> bool {
+        let Some(window) = self.profile.context_window else {
+            return false;
+        };
+        let spec = resolve_compact_spec(window, self.profile.max_tokens);
+        let tools = self.pipeline.schemas();
+        let before = crate::compaction::measure(&self.session, &self.last_system_prompt, &tools);
+        self.last_billed_input = None;
+        self.emit(AgentEvent::CompactionStart { turn, step });
+        let runtime = self.runtime.clone();
+        let route = self.route.clone();
+        let profile = self.profile.clone();
+        let tool_history = ToolHistory {
+            tools: self.tool_baseline.clone(),
+            updates: self.tool_updates.clone(),
+        };
+        let outcome = {
+            let mut engine = CompactionEngine::new(
+                &mut self.session,
+                &runtime,
+                &route,
+                &profile,
+                self.last_system_prompt.clone(),
+                tools.clone(),
+                Some(tool_history),
+                self.cancel.clone(),
+                turn,
+                step,
+            );
+            engine.run_overflow(&spec).await
+        };
+        let after = crate::compaction::measure(&self.session, &self.last_system_prompt, &tools);
+        match outcome {
+            Ok(Some(outcome)) => self.emit(AgentEvent::CompactionEnd {
+                turn,
+                step,
+                shadowed: outcome.shadowed,
+                summary: outcome.summary,
+            }),
+            Ok(None) => self.emit(AgentEvent::CompactionEnd {
+                turn,
+                step,
+                shadowed: 0,
+                summary: String::new(),
+            }),
+            Err(error) => {
+                tracing::warn!("compaction: overflow recovery failed: {error}");
+                self.emit(AgentEvent::CompactionEnd {
+                    turn,
+                    step,
+                    shadowed: 0,
+                    summary: String::new(),
+                });
+            }
+        }
+        after.total_tokens < before.total_tokens || after.nodes.len() < before.nodes.len()
     }
 
     fn log_request_header(&mut self, turn: u64, step: u64) -> Result<(), LlmError> {
@@ -1129,7 +1324,7 @@ mod tests {
     use crate::host::{StdHostFs, StdHostShell};
     use crate::llm::LlmAdapter;
     use crate::llm::ToolSchema;
-    use crate::session::{SessionHeader, SessionStoreConfig};
+    use crate::session::{SessionHeader, SessionStoreConfig, SurfaceOp};
     use crate::tool::{Tool, ToolOutcome};
     use async_trait::async_trait;
     use futures::stream;
@@ -1246,6 +1441,15 @@ mod tests {
         responses: Vec<Vec<StreamChunk>>,
         with_tool: bool,
     ) -> (AgentLoop, Arc<Mutex<Vec<AgentEvent>>>) {
+        setup_with_window(name, responses, with_tool, 1_000)
+    }
+
+    fn setup_with_window(
+        name: &str,
+        responses: Vec<Vec<StreamChunk>>,
+        with_tool: bool,
+        context_window: u64,
+    ) -> (AgentLoop, Arc<Mutex<Vec<AgentEvent>>>) {
         let root = std::env::temp_dir().join(format!(
             "xgrass-agent-{name}-{}-{}",
             std::process::id(),
@@ -1278,7 +1482,7 @@ mod tests {
             },
             ModelProfile {
                 id: "fake-model".into(),
-                context_window: Some(1000),
+                context_window: Some(context_window),
                 ..Default::default()
             },
             pipeline,
@@ -1398,6 +1602,175 @@ mod tests {
         assert_eq!(tool_result.data["message"]["content"][0]["text"], "HI");
         let derived = agent.session().derive_messages();
         assert_eq!(derived.last().unwrap().text(""), "done");
+    }
+
+    #[tokio::test]
+    async fn pressure_compaction_replaces_an_old_span_with_a_checkpoint() {
+        let (mut agent, events) = setup_with_window(
+            "compact",
+            vec![text_response("handoff summary"), text_response("done")],
+            false,
+            10_000,
+        );
+        let old_user = "u".repeat(4_000);
+        let old_answer = "a".repeat(4_000);
+        let new_user = "n".repeat(8_000);
+        {
+            let session = agent.session_mut();
+            let value = serde_json::to_value(Message::user(old_user)).unwrap();
+            session
+                .append_surface("user/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = json!({
+                "message": Message::assistant(
+                    vec![ContentBlock::text(old_answer)],
+                    "fake",
+                    "fake-model",
+                )
+            });
+            session
+                .append_surface("assistant/message", value, SurfaceOp::Append)
+                .unwrap();
+        }
+        agent.followup(Message::user(new_user));
+        agent.run().await.unwrap();
+
+        let kinds: Vec<&str> = agent
+            .session()
+            .events()
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert!(kinds.contains(&"compaction/start"));
+        assert!(kinds.contains(&"compaction/summary"));
+        assert!(kinds.contains(&"compaction/end"));
+
+        let derived = agent.session().derive_messages();
+        let checkpoint = derived
+            .iter()
+            .find(|message| message.source().kind == "compact-checkpoint")
+            .expect("checkpoint message");
+        assert!(checkpoint.text("\n").contains("handoff summary"));
+        assert_eq!(
+            derived.last().map(|message| message.text("")),
+            Some("done".into())
+        );
+        let settled = events.lock().unwrap();
+        assert!(settled.iter().any(
+            |event| matches!(event, AgentEvent::CompactionEnd { shadowed, .. } if *shadowed > 0)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_context_overflow_compacts_and_retries_the_step() {
+        struct OverflowAdapter {
+            calls: Mutex<u32>,
+        }
+        #[async_trait]
+        impl LlmAdapter for OverflowAdapter {
+            fn api(&self) -> &'static str {
+                "overflow-fake"
+            }
+            async fn stream(
+                &self,
+                _route: &ProviderRoute,
+                _profile: &ModelProfile,
+                _options: GenerateOptions,
+            ) -> Result<crate::llm::LlmStream, LlmError> {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    return Err(LlmError::code(
+                        codes::CONTEXT_WINDOW_EXCEEDED,
+                        "maximum context length exceeded",
+                    ));
+                }
+                if *calls == 2 {
+                    return Ok(Box::pin(stream::iter(
+                        text_response("overflow summary").into_iter().map(Ok),
+                    )));
+                }
+                Ok(Box::pin(stream::iter(
+                    text_response("recovered").into_iter().map(Ok),
+                )))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-agent-overflow-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = SessionStoreConfig::new(root.join("sessions"));
+        let session = Session::create(config, SessionHeader::new("s1", None)).unwrap();
+        let mut runtime = LlmRuntime::new();
+        runtime.register(Arc::new(OverflowAdapter {
+            calls: Mutex::new(0),
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let mut agent = AgentLoop::new(
+            session,
+            Arc::new(runtime),
+            ProviderRoute {
+                id: "overflow-fake".into(),
+                api: "overflow-fake".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            },
+            ModelProfile {
+                id: "fake-model".into(),
+                context_window: Some(100_000),
+                ..Default::default()
+            },
+            ToolPipeline::new(),
+            Arc::new(StdHostFs::new(&root)),
+            Arc::new(StdHostShell::default()),
+            "You are a test.",
+            sink,
+        );
+        {
+            let session = agent.session_mut();
+            let value = json!({ "message": Message::system("You are a test.") });
+            session
+                .append_surface("system/message", value, SurfaceOp::Append)
+                .unwrap();
+            let old_user = "u".repeat(4_000);
+            let value = serde_json::to_value(Message::user(old_user)).unwrap();
+            session
+                .append_surface("user/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = json!({
+                "message": Message::assistant(
+                    vec![ContentBlock::text("a".repeat(4_000))],
+                    "overflow-fake",
+                    "fake-model",
+                )
+            });
+            session
+                .append_surface("assistant/message", value, SurfaceOp::Append)
+                .unwrap();
+        }
+        agent.followup(Message::user("recover me"));
+        agent.run().await.unwrap();
+
+        let derived = agent.session().derive_messages();
+        assert_eq!(
+            derived.last().map(|message| message.text("")),
+            Some("recovered".into())
+        );
+        assert!(derived
+            .iter()
+            .any(|message| message.source().kind == "compact-checkpoint"));
+        assert!(agent
+            .session()
+            .events()
+            .iter()
+            .any(|event| event.kind == "compaction/summary"));
     }
 
     #[tokio::test]

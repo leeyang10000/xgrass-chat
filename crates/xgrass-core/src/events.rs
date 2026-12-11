@@ -192,6 +192,19 @@ pub enum ChatEvent {
         turn: u64,
         step: u64,
     },
+    /// One compaction pass started; the process row shows a live bar.
+    CompactionStart {
+        turn: u64,
+        step: u64,
+    },
+    /// One compaction pass settled. `shadowed` is the number of surface
+    /// messages replaced by the checkpoint (0 when pruning alone sufficed).
+    CompactionEnd {
+        turn: u64,
+        step: u64,
+        shadowed: usize,
+        summary: String,
+    },
     TurnEnd {
         turn: u64,
         duration_ms: u64,

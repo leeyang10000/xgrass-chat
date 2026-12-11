@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { Permission, SettingsView } from "../types";
@@ -41,6 +41,10 @@ export function GeneralSection({
   );
   const [permissionSaving, setPermissionSaving] = useState(false);
   const [permissionError, setPermissionError] = useState("");
+  const [contextK, setContextK] = useState(settings.contextSizeK ?? 128);
+  const [contextSaving, setContextSaving] = useState(false);
+  const [contextError, setContextError] = useState("");
+  const contextTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
@@ -56,6 +60,17 @@ export function GeneralSection({
   useEffect(() => {
     setPermission(normalizePermission(settings.permission));
   }, [settings.permission]);
+
+  useEffect(() => {
+    setContextK(settings.contextSizeK ?? 128);
+  }, [settings.contextSizeK]);
+
+  useEffect(
+    () => () => {
+      if (contextTimer.current) clearTimeout(contextTimer.current);
+    },
+    [],
+  );
 
   // The OS login item is the source of truth, so read it on mount instead of
   // storing a copy in the app database.
@@ -128,6 +143,31 @@ export function GeneralSection({
     }
   };
 
+  const saveContextSize = async (next: number) => {
+    setContextSaving(true);
+    setContextError("");
+    try {
+      const saved = await transport.applySettings({ contextSizeK: next });
+      const value = saved.contextSizeK ?? next;
+      setContextK(value);
+      onSaved({ ...settings, contextSizeK: value });
+    } catch (saveError) {
+      setContextError(errorText(saveError));
+    } finally {
+      setContextSaving(false);
+    }
+  };
+
+  // Debounce the drag so a slider gesture writes one setting, not one per step.
+  const pushContextSize = (next: number) => {
+    setContextK(next);
+    if (contextTimer.current) clearTimeout(contextTimer.current);
+    contextTimer.current = setTimeout(() => {
+      contextTimer.current = null;
+      void saveContextSize(next);
+    }, 300);
+  };
+
   const save = async () => {
     if (saving) return;
     setSaving(true);
@@ -193,6 +233,32 @@ export function GeneralSection({
           </select>
         </div>
         {busyError ? <div className="settings-error">{busyError}</div> : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.contextSize")}</h3>
+            <p className="settings-hint">{t("agent.contextSizeHint")}</p>
+          </div>
+          <div className="settings-slider-wrap">
+            <input
+              className="settings-slider"
+              type="range"
+              min={8}
+              max={1024}
+              step={8}
+              value={contextK}
+              aria-label={t("agent.contextSize")}
+              disabled={contextSaving}
+              onChange={(event) => pushContextSize(Number(event.target.value))}
+            />
+            <span className="settings-slider-value">{contextK}K</span>
+          </div>
+        </div>
+        {contextError ? (
+          <div className="settings-error">{contextError}</div>
+        ) : null}
       </section>
 
       {transport.isDesktop ? (

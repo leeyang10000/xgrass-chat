@@ -29,7 +29,7 @@ import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
-import { ReminderRow, UserRow } from "./components/UserRow";
+import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { UserTerminalPanel } from "./components/UserTerminalPanel";
@@ -583,6 +583,51 @@ export default function App() {
 
         case "step-start":
           setSessionStats((stats) => foldSessionStats(stats, event));
+          break;
+
+        case "compaction-start":
+          setEntries((previous) => {
+            if (previous.some((entry) => entry.kind === "compact" && entry.live)) {
+              return previous;
+            }
+            const compact = {
+              kind: "compact" as const,
+              id: uid("compact"),
+              timestamp: Date.now(),
+              count: 0,
+              summary: "",
+              live: true,
+            };
+            // Sit the fold in front of the live reply so the upcoming text
+            // stays in that row instead of spawning an empty bubble.
+            const liveIndex = liveAssistantIndex(previous);
+            if (liveIndex === -1) return [...previous, compact];
+            const next = [...previous];
+            next.splice(liveIndex, 0, compact);
+            return next;
+          });
+          break;
+
+        case "compaction-end":
+          setEntries((previous) => {
+            const next = [...previous];
+            for (let index = next.length - 1; index >= 0; index -= 1) {
+              const entry = next[index];
+              if (entry.kind !== "compact" || !entry.live) continue;
+              if (event.shadowed <= 0 && !event.summary) {
+                next.splice(index, 1);
+              } else {
+                next[index] = {
+                  ...entry,
+                  live: false,
+                  count: event.shadowed,
+                  summary: event.summary,
+                };
+              }
+              break;
+            }
+            return next;
+          });
           break;
 
         case "thinking-start":
@@ -1321,6 +1366,9 @@ export default function App() {
             }
             if (entry.kind === "reminder") {
               return <ReminderRow key={entry.id} entry={entry} />;
+            }
+            if (entry.kind === "compact") {
+              return <CompactRow key={entry.id} entry={entry} />;
             }
             const live = entry.live && !entry.finalized;
             return (

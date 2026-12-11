@@ -102,6 +102,11 @@ impl Db {
                 // An empty value is meaningful here: it records an explicit
                 // switch-off so the environment proxy does not come back.
                 "httpProxy" => settings.http_proxy = Some(value),
+                "contextSizeK" => {
+                    if let Ok(size) = value.trim().parse::<u32>() {
+                        settings.context_size_k = Some(size);
+                    }
+                }
                 "activeProvider" => settings.active_provider = Some(value),
                 "activeModel" => settings.active_model = Some(value),
                 "providers" => match serde_json::from_str::<Vec<Provider>>(&value) {
@@ -134,6 +139,9 @@ impl Db {
         // Keep an explicit blank so switching the proxy off stays off.
         if let Some(value) = settings.http_proxy.as_deref() {
             fields.push(("httpProxy", value.trim().to_string()));
+        }
+        if let Some(value) = settings.context_size_k {
+            fields.push(("contextSizeK", value.to_string()));
         }
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);
@@ -378,6 +386,7 @@ mod tests {
             web_search_provider: Some("brave".into()),
             web_search_mode: Some("balanced".into()),
             web_search_api_key: Some("sk-search".into()),
+            context_size_k: Some(64),
             http_proxy: Some("socks5://127.0.0.1:1080".into()),
             ..Settings::default()
         };
@@ -393,6 +402,7 @@ mod tests {
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.font_size_px(), 16);
+        assert_eq!(loaded.context_size_k(), 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -81,6 +81,9 @@ pub struct Config {
     /// `speed` / `balanced` / `quality`.
     pub web_search_mode: String,
     pub web_search_api_key: Option<String>,
+    /// User-selected context ceiling in K tokens. The effective window is the
+    /// smaller of this and the model's own catalog window.
+    pub context_size_k: u32,
     /// Saved proxy, or the process environment's default. `None` = direct.
     pub http_proxy: Option<String>,
     /// `normal` / `always`; absent keeps the default transient retries.
@@ -167,6 +170,7 @@ impl Config {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            context_size_k: 128,
             http_proxy,
             retry_mode: None,
         })
@@ -401,6 +405,7 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            context_size_k: 128,
             http_proxy: None,
             retry_mode: None,
         }

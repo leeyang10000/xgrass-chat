@@ -2,6 +2,7 @@
 //! sessions, and the turn/step loop, aligned with DeepSeek Harness.
 
 pub mod agent;
+pub mod compaction;
 pub mod host;
 pub mod http;
 pub mod jobs;

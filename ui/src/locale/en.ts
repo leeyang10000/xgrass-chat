@@ -48,6 +48,10 @@ export const en: Record<LocaleKey, string> = {
   "process.row.thinking": "Thinking",
   "process.row.thinkingDone": "Thought",
   "process.row.inject": "Context injection",
+  "process.row.compact": "Context compaction",
+  "process.live.compact": "Compacting context",
+  "history.compacted": "Compacted {count} messages",
+  "history.compactedEmpty": "Compacted history",
 
   "running.status": "{title}, {seconds}s ···",
 
@@ -140,6 +144,8 @@ export const en: Record<LocaleKey, string> = {
   "agent.autostartHint": "Open Xgrass Chat automatically after you sign in.",
   "agent.accessMode": "Access mode",
   "agent.accessModeHint": "Controls which files the agent may read and change. Applies to new runs immediately.",
+  "agent.contextSize": "Context size",
+  "agent.contextSizeHint": "The real ceiling is the smaller of the model window and this value. Older history is compacted automatically once it is exceeded.",
 
   "proxy.enabled": "Use a proxy",
   "proxy.enabledHint": "Model requests, web search and the model list share this proxy; sandboxed commands do not use it.",

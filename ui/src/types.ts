@@ -91,6 +91,8 @@ export interface SettingsView {
   locale?: string | null;
   busySend?: string | null;
   fontSize?: string | number | null;
+  /** Context ceiling in K tokens; the effective window is the smaller of this and the model's. */
+  contextSizeK?: number;
   webSearchProvider?: string | null;
   webSearchMode?: string | null;
   webSearchHasKey: boolean;
@@ -111,6 +113,8 @@ export interface SettingsInput {
   webSearchClearKey?: boolean;
   /** Empty clears the saved proxy and reconnects directly. */
   httpProxy?: string;
+  /** Context ceiling in K tokens (8–1024, step 8). */
+  contextSizeK?: number;
 }
 
 export type ProviderSource = "builtin" | "catalog" | "custom";
@@ -341,6 +345,12 @@ export type HistoryItem =
       timestamp: number;
     }
   | {
+      role: "compact";
+      timestamp: number;
+      count: number;
+      summary: string;
+    }
+  | {
       role: "assistant";
       text: string;
       thinking: string;
@@ -476,6 +486,14 @@ export type ChatEvent =
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
   | { type: "step-start"; turn: number; step: number }
+  | { type: "compaction-start"; turn: number; step: number }
+  | {
+      type: "compaction-end";
+      turn: number;
+      step: number;
+      shadowed: number;
+      summary: string;
+    }
   | { type: "turn-end"; turn: number; duration_ms: number }
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
@@ -665,6 +683,17 @@ export interface ReminderEntry {
   prompt?: string;
 }
 
+/** One folded context-compaction checkpoint. */
+export interface CompactEntry {
+  kind: "compact";
+  id: string;
+  timestamp: number;
+  /** Surface messages the checkpoint replaced (0 while still running). */
+  count: number;
+  summary: string;
+  live?: boolean;
+}
+
 /** A run of process rows: it ends as soon as the assistant starts replying. */
 export interface ProcessBlock {
   kind: "process";
@@ -705,4 +734,4 @@ export interface AssistantEntry {
   metrics?: AssistantMetrics;
 }
 
-export type Entry = UserEntry | ReminderEntry | AssistantEntry;
+export type Entry = UserEntry | ReminderEntry | CompactEntry | AssistantEntry;

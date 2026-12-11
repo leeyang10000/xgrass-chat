@@ -183,6 +183,8 @@ pub struct Settings {
     /// saved choice, so the process environment may supply a default; an
     /// explicitly saved empty string means direct.
     pub http_proxy: Option<String>,
+    /// User-selected context ceiling in K tokens (8–1024, step 8).
+    pub context_size_k: Option<u32>,
 }
 
 impl Settings {
@@ -260,6 +262,14 @@ impl Settings {
         if let Some(raw) = patch.http_proxy {
             self.http_proxy = Some(raw.trim().to_string());
         }
+        if let Some(value) = patch.context_size_k {
+            self.context_size_k = Some(normalize_context_size_k(value));
+        }
+    }
+
+    /// The effective context ceiling in K tokens, defaulting to 128.
+    pub fn context_size_k(&self) -> u32 {
+        normalize_context_size_k(self.context_size_k.unwrap_or(128))
     }
 
     /// The effective search provider name (`off` when disabled).
@@ -515,6 +525,7 @@ impl Settings {
         config.web_search_mode = self.web_search_mode_name().to_string();
         config.web_search_api_key =
             nonempty(&self.web_search_api_key).and_then(|key| sanitize_api_key(&key));
+        config.context_size_k = self.context_size_k();
         Ok(())
     }
 }
@@ -523,6 +534,12 @@ fn merge_field(target: &mut Option<String>, value: Option<String>) {
     if let Some(value) = nonempty(&value) {
         *target = Some(value);
     }
+}
+
+/// Clamp the context ceiling to the picker's 8–1024 K range and 8 K grid.
+fn normalize_context_size_k(value: u32) -> u32 {
+    let clamped = value.clamp(8, 1024);
+    ((clamped + 4) / 8 * 8).clamp(8, 1024)
 }
 
 /// The API-key environment names for a stored route. Rows written before the
@@ -603,6 +620,7 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            context_size_k: 128,
             http_proxy: None,
             retry_mode: None,
         }
@@ -819,6 +837,41 @@ mod tests {
         });
         assert_eq!(settings.permission.as_deref(), Some("read-only"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_size_merges_clamps_and_applies() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.context_size_k(), 128);
+
+        settings.merge(Settings {
+            context_size_k: Some(64),
+            ..Settings::default()
+        });
+        assert_eq!(settings.context_size_k(), 64);
+
+        // Below the picker floor and above its ceiling both clamp.
+        settings.merge(Settings {
+            context_size_k: Some(1),
+            ..Settings::default()
+        });
+        assert_eq!(settings.context_size_k(), 8);
+        settings.merge(Settings {
+            context_size_k: Some(5_000),
+            ..Settings::default()
+        });
+        assert_eq!(settings.context_size_k(), 1024);
+        // An in-between value snaps to the 8 K slider grid.
+        settings.merge(Settings {
+            context_size_k: Some(12),
+            ..Settings::default()
+        });
+        assert_eq!(settings.context_size_k(), 16);
+
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.context_size_k, 16);
     }
 
     #[test]

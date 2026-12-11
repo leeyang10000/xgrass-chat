@@ -819,3 +819,21 @@ test("replayed session stats reach the footer", () => {
   // does not count that turn twice.
   assert.equal(stats.lastTurn, 2);
 });
+
+test("a compact checkpoint becomes a folded transcript entry", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "before", timestamp: 1 },
+      { role: "compact", timestamp: 2, count: 9, summary: "earlier work" },
+      assistant({ text: "after", timestamp: 3 }),
+    ]),
+  );
+  assert.equal(entries[0]?.kind, "user");
+  const compact = entries[1];
+  assert.equal(compact?.kind, "compact");
+  if (compact?.kind !== "compact") throw new Error("not compact");
+  assert.equal(compact.count, 9);
+  assert.equal(compact.summary, "earlier work");
+  assert.equal(compact.timestamp, 2);
+  assert.equal(entries[2]?.kind, "assistant");
+});

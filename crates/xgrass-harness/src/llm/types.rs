@@ -673,6 +673,9 @@ pub mod codes {
     pub const TOOL_DENIED: &str = "TOOL_DENIED";
     /// Unknown or unsupported api value.
     pub const UNSUPPORTED_API: &str = "UNSUPPORTED_API";
+    /// The provider rejected the request because it exceeded the context
+    /// window. Recoverable by compacting the conversation.
+    pub const CONTEXT_WINDOW_EXCEEDED: &str = "CONTEXT_WINDOW_EXCEEDED";
 }
 
 /// JSON-schema for an empty object (`{}`), the common tool parameter shape.

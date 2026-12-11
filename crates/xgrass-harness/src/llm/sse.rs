@@ -315,8 +315,13 @@ fn http_error(
     if body.trim().chars().count() > 500 {
         text.push('…');
     }
+    let code = if is_context_window_error(status, body) {
+        codes::CONTEXT_WINDOW_EXCEEDED
+    } else {
+        codes::PROVIDER_HTTP
+    };
     let mut failure = LlmFailure::new(
-        codes::PROVIDER_HTTP,
+        code,
         format!(
             "provider \"{provider}\" returned HTTP {}{}",
             status.as_u16(),
@@ -330,6 +335,31 @@ fn http_error(
     failure.status = Some(status.as_u16());
     failure.provider_retry_after_ms = retry_after_ms;
     LlmError::new(failure)
+}
+
+/// Whether one rejected request means the prompt exceeded the model's context
+/// window. OpenAI, DeepSeek, Anthropic and Google spell this differently, so
+/// the body text decides, constrained to statuses a capacity error can use.
+pub(crate) fn is_context_window_error(status: StatusCode, body: &str) -> bool {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens",
+        "reduce the length",
+        "exceeds the maximum",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
 }
 
 fn aborted() -> LlmError {
@@ -378,6 +408,24 @@ pub(crate) async fn post_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_overflow_bodies_map_to_the_recovery_code() {
+        for body in [
+            "{\"error\":{\"code\":\"context_length_exceeded\"}}",
+            "This model's maximum context length is 128000 tokens",
+            "prompt is too long: 250000 tokens",
+        ] {
+            let error = http_error("p", StatusCode::BAD_REQUEST, None, body);
+            assert_eq!(error.code_str(), codes::CONTEXT_WINDOW_EXCEEDED);
+        }
+        let error = http_error("p", StatusCode::BAD_REQUEST, None, "invalid api key");
+        assert_eq!(error.code_str(), codes::PROVIDER_HTTP);
+        assert!(!is_context_window_error(
+            StatusCode::UNAUTHORIZED,
+            "context_length_exceeded"
+        ));
+    }
 
     #[test]
     fn transient_statuses_retry_in_the_default_mode() {

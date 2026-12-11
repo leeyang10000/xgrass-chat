@@ -172,6 +172,14 @@ export const PROVIDER_CATALOG: CatalogProvider[] = [
     models: BUILTIN_PROVIDER_MODELS["google"] ?? [],
   },
   {
+    id: "google-ai-ultra",
+    displayName: "google-ai-ultra",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    env: [],
+    baseUrlEnv: [],
+    models: BUILTIN_PROVIDER_MODELS["google-ai-ultra"] ?? [],
+  },
+  {
     id: "google-vertex",
     displayName: "Google Vertex AI",
     baseUrl: "",

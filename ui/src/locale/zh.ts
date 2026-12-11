@@ -49,6 +49,10 @@ export const zh = {
   "process.row.thinking": "思考中",
   "process.row.thinkingDone": "思考完成",
   "process.row.inject": "上下文注入",
+  "process.row.compact": "上下文压缩",
+  "process.live.compact": "正在压缩上下文",
+  "history.compacted": "已压缩 {count} 条历史",
+  "history.compactedEmpty": "已压缩历史",
 
   "running.status": "{title}，用时 {seconds}秒 ···",
 
@@ -141,6 +145,8 @@ export const zh = {
   "agent.autostartHint": "登录系统后自动打开 Xgrass Chat。",
   "agent.accessMode": "访问模式",
   "agent.accessModeHint": "控制智能体可以读取和修改哪些文件，对之后运行立即生效。",
+  "agent.contextSize": "上下文大小",
+  "agent.contextSizeHint": "实际上限取模型窗口与此值的较小者；超过后自动压缩较早的历史。",
 
   "proxy.enabled": "启用代理",
   "proxy.enabledHint": "模型请求、联网搜索和模型列表共用这个代理；沙箱里的命令不经过它。",

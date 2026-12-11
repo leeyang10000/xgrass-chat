@@ -121,6 +121,13 @@ enum TranscriptItem {
         output: Option<String>,
         timestamp: i64,
     },
+    /// One checkpoint that replaced an older span of the surface. The folded
+    /// row shows the count; expanding reveals the summary body.
+    Compact {
+        timestamp: i64,
+        count: usize,
+        summary: String,
+    },
     Assistant {
         text: String,
         thinking: String,
@@ -171,6 +178,24 @@ pub fn build(
                 else {
                     continue;
                 };
+                if source.kind == "compact-checkpoint" {
+                    let text = content
+                        .iter()
+                        .filter_map(ContentBlock::as_text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    items.push(TranscriptItem::Compact {
+                        timestamp: event.time,
+                        count: source
+                            .extra
+                            .get("compactedCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize,
+                        summary: xgrass_harness::compaction::summary_body(&text)
+                            .unwrap_or(text),
+                    });
+                    continue;
+                }
                 if source.kind != "user" {
                     // Injected notices are context for the model, not human
                     // prompts. Only job notices get a transcript card; the other
@@ -950,6 +975,30 @@ mod tests {
         let user = &built["messages"][0];
         assert_eq!(user["plan"], true);
         assert_eq!(user["text"], "整理发布步骤");
+    }
+
+    #[test]
+    fn a_compact_checkpoint_replays_as_a_folded_row() {
+        let mut source = xgrass_harness::llm::MessageSource::kind("compact-checkpoint");
+        source.extra.insert("compactedCount".into(), json!(7));
+        let message = Message::injected(
+            source,
+            xgrass_harness::compaction::summarizer::frame_summary("earlier work"),
+        );
+        let built = build(
+            &[event(
+                0,
+                "user/message",
+                serde_json::to_value(message).unwrap(),
+            )],
+            &[0],
+            &[],
+        );
+        let item = &built["messages"][0];
+        assert_eq!(item["role"], "compact");
+        assert_eq!(item["count"], 7);
+        assert_eq!(item["summary"], "earlier work");
+        assert_eq!(item["timestamp"], 1_000i64);
     }
 
     #[test]

@@ -64,6 +64,12 @@ pub struct CatalogModel {
     pub base_url: String,
     /// Wire protocol, such as `openai-completions` or `anthropic-messages`.
     pub api: String,
+    /// Adapter-owned maximum combined request + response context.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// Adapter-owned maximum output tokens.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
     /// Absent means the model offers no reasoning effort.
     #[serde(default)]
     pub reasoning: Option<CatalogReasoning>,
@@ -111,6 +117,16 @@ pub fn model_base_url(provider_id: &str, model_id: &str) -> Option<&'static str>
 /// The model's wire protocol from the catalog.
 pub fn model_api(provider_id: &str, model_id: &str) -> Option<&'static str> {
     model(provider_id, model_id).map(|entry| entry.api.as_str())
+}
+
+/// The model's maximum context window, when the catalog knows it.
+pub fn model_context_window(provider_id: &str, model_id: &str) -> Option<u64> {
+    model(provider_id, model_id).and_then(|entry| entry.context_window)
+}
+
+/// The model's maximum output tokens, when the catalog knows it.
+pub fn model_max_tokens(provider_id: &str, model_id: &str) -> Option<u64> {
+    model(provider_id, model_id).and_then(|entry| entry.max_tokens)
 }
 
 /// The model a freshly added catalog route should send.
@@ -190,6 +206,41 @@ mod tests {
         let model = default_model("opencode-go").expect("catalog");
         assert_eq!(model.api, "openai-completions");
         assert!(!model.base_url.trim().is_empty());
+    }
+
+    #[test]
+    fn catalog_models_carry_optional_capacity() {
+        let model: CatalogModel = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "name": "M",
+            "baseUrl": "https://example/v1",
+            "api": "openai-completions",
+            "contextWindow": 200000,
+            "maxTokens": 16000,
+        }))
+        .unwrap();
+        assert_eq!(model.context_window, Some(200_000));
+        assert_eq!(model.max_tokens, Some(16_000));
+
+        // Older generated snapshots omit both fields.
+        let model: CatalogModel = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "name": "M",
+            "baseUrl": "",
+            "api": "openai-completions",
+        }))
+        .unwrap();
+        assert!(model.context_window.is_none());
+        assert!(model.max_tokens.is_none());
+    }
+
+    #[test]
+    fn generated_models_include_pi_ai_capacity() {
+        let nova = model("amazon-bedrock", "amazon.nova-micro-v1:0").expect("catalog");
+        assert_eq!(nova.context_window, Some(128_000));
+        assert_eq!(nova.max_tokens, Some(10_000));
+        let flash = model("deepseek", "deepseek-flash").expect("catalog");
+        assert!(flash.context_window.unwrap_or(0) >= 128_000);
     }
 
     #[test]

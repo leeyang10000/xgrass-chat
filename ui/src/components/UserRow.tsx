@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FileCode2, FileImage, FileText, ListTodo } from "lucide-react";
-import type { AttachmentRef, ReminderEntry, UserEntry } from "../types";
+import type { AttachmentRef, CompactEntry, ReminderEntry, UserEntry } from "../types";
 import { formatTime } from "../format";
 import { Icon } from "../icons";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
@@ -154,6 +154,29 @@ export function UserRow({
       />
     ) : null}
     </>
+  );
+}
+
+/** One folded checkpoint row; the summary body stays behind the disclosure. */
+export function CompactRow({ entry }: { entry: CompactEntry }) {
+  const { t } = useLocale();
+  const label =
+    entry.count > 0
+      ? t("history.compacted", { count: entry.count })
+      : t("history.compactedEmpty");
+  return (
+    <div className="compact-row">
+      <details>
+        <summary>
+          <Icon name="context" size={14} />
+          <span>{label}</span>
+          {entry.live ? (
+            <span className="compact-live">{t("process.live.compact")}</span>
+          ) : null}
+        </summary>
+        <pre className="compact-summary">{entry.summary || "…"}</pre>
+      </details>
+    </div>
   );
 }
 

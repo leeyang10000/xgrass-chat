@@ -310,6 +310,7 @@ impl ChatService {
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
             "fontSize": stored.font_size_px(),
+            "contextSizeK": stored.context_size_k(),
             "webSearchProvider": stored.web_search_provider_name(),
             "webSearchMode": stored.web_search_mode_name(),
             "webSearchHasKey": stored.web_search_has_key(),
@@ -341,6 +342,7 @@ impl ChatService {
     }
 
     pub async fn apply_settings(&self, patch: Settings) -> Result<Value, String> {
+        let context_only = context_size_only(&patch);
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         let checking_thinking = patch
             .thinking
@@ -352,6 +354,47 @@ impl ChatService {
         settings.merge(patch);
         if checking_thinking {
             validate_thinking(&settings)?;
+        }
+        // The context slider is deliberately a hot patch: rebuilding the
+        // runtime would cancel the current turn on every drag.
+        if context_only {
+            Settings::save(&self.inner.db, &settings)?;
+            let window = {
+                let mut runtime = self.inner.runtime.write().expect("runtime lock");
+                runtime.config.context_size_k = settings.context_size_k();
+                let model_window = crate::provider_catalog::model_context_window(
+                    &runtime.config.provider,
+                    &runtime.config.model,
+                )
+                .unwrap_or(128_000);
+                let window = model_window
+                    .min(settings.context_size_k() as u64 * 1_000)
+                    .max(1);
+                runtime.profile.context_window = Some(window);
+                window
+            };
+            *self.inner.settings.write().expect("settings lock") = settings;
+            let _ = self.inner.events.send(ChatEvent::Context {
+                input_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                total_tokens: None,
+                output_tokens: None,
+                provider: None,
+                model: None,
+                first_token_ms: None,
+                decode_ms: None,
+                duration_ms: None,
+                context_window: Some(window),
+                pressure_tokens: None,
+                system_tokens: None,
+                tools_tokens: None,
+                message_tokens: None,
+                skills_tokens: None,
+                mcp_tokens: None,
+                subagent_tokens: None,
+            });
+            return Ok(self.settings());
         }
         let previous = self
             .inner
@@ -1779,6 +1822,22 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
         AgentEvent::TurnStart { turn } => {
             let _ = events.send(ChatEvent::TurnStart { turn });
         }
+        AgentEvent::CompactionStart { turn, step } => {
+            let _ = events.send(ChatEvent::CompactionStart { turn, step });
+        }
+        AgentEvent::CompactionEnd {
+            turn,
+            step,
+            shadowed,
+            summary,
+        } => {
+            let _ = events.send(ChatEvent::CompactionEnd {
+                turn,
+                step,
+                shadowed,
+                summary,
+            });
+        }
         AgentEvent::TurnEnd { turn, .. } => {
             let _ = events.send(ChatEvent::TurnEnd {
                 turn,
@@ -2157,10 +2216,18 @@ fn route_for(config: &Config) -> Result<ProviderRoute, String> {
 fn profile_for(config: &Config, reasoning: &reasoning::ResolvedReasoning) -> ModelProfile {
     let api = crate::provider_catalog::model_api(&config.provider, &config.model)
         .unwrap_or("openai-completions");
+    let model_window =
+        crate::provider_catalog::model_context_window(&config.provider, &config.model)
+            .unwrap_or(128_000);
+    let max_tokens =
+        crate::provider_catalog::model_max_tokens(&config.provider, &config.model).unwrap_or(8_192);
+    let window = model_window
+        .min(config.context_size_k as u64 * 1_000)
+        .max(1);
     ModelProfile {
         id: config.model.clone(),
-        context_window: Some(128_000),
-        max_tokens: Some(8_192),
+        context_window: Some(window),
+        max_tokens: Some(max_tokens.min(window)),
         supports_images: model_supports_images(&config.provider, &config.model, api),
         supports_reasoning: reasoning.has_reasoning(),
     }
@@ -2210,6 +2277,27 @@ fn active_override(
 
 /// Refuse a stored effort the active model does not offer. `select_model` and
 /// `save_provider` clear such a choice; this stops the API from storing one.
+/// Whether a settings patch only changes the context slider. Such a save is
+/// applied hot instead of rebuilding (and cancelling) the live runtime.
+fn context_size_only(patch: &Settings) -> bool {
+    if patch.context_size_k.is_none() {
+        return false;
+    }
+    let Some(object) = serde_json::to_value(patch)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+    else {
+        return false;
+    };
+    object.iter().all(|(key, value)| {
+        key == "contextSizeK"
+            || value.is_null()
+            || value == &Value::Bool(false)
+            || value.as_array().is_some_and(Vec::is_empty)
+            || value.as_str() == Some("")
+    })
+}
+
 fn validate_thinking(settings: &Settings) -> Result<(), String> {
     let Some(value) = settings
         .thinking
@@ -3231,9 +3319,41 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: String::new(),
             web_search_api_key: None,
+            context_size_k: 128,
             http_proxy: None,
             retry_mode: None,
         }
+    }
+
+    #[test]
+    fn the_effective_window_is_the_smaller_of_model_and_setting() {
+        let mut config = test_config(std::env::temp_dir());
+        config.provider = "custom-unknown".into();
+        config.model = "typed-model".into();
+        config.context_size_k = 64;
+        let reasoning = resolve_config_reasoning(&config);
+        let profile = profile_for(&config, &reasoning);
+        // No catalog row: the model window falls back to 128000.
+        assert_eq!(profile.context_window, Some(64_000));
+        assert_eq!(profile.max_tokens, Some(8_192));
+
+        config.context_size_k = 1024;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(128_000));
+
+        config.context_size_k = 8;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(8_000));
+    }
+
+    #[test]
+    fn a_slider_patch_is_context_size_only() {
+        let mut patch = Settings::default();
+        patch.context_size_k = Some(64);
+        assert!(context_size_only(&patch));
+        patch.workdir = Some("/tmp".into());
+        assert!(!context_size_only(&patch));
+        assert!(!context_size_only(&Settings::default()));
     }
 
     fn test_root(prefix: &str) -> PathBuf {

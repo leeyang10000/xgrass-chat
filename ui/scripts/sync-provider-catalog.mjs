@@ -232,6 +232,12 @@ function readPiAiModels(dataDir) {
           name: String(entry.name ?? "").trim() || id,
           baseUrl: String(entry.baseUrl ?? "").trim(),
           api: String(entry.api ?? "").trim(),
+          contextWindow: Number.isFinite(Number(entry.contextWindow))
+            ? Number(entry.contextWindow)
+            : undefined,
+          maxTokens: Number.isFinite(Number(entry.maxTokens))
+            ? Number(entry.maxTokens)
+            : undefined,
           reasoning: catalogReasoning(entry),
         });
       }
@@ -282,6 +288,13 @@ function formatStringArray(values, indent) {
   return `[\n${lines.join("\n")}\n${indent}]`;
 }
 
+function renderModelCapacity(model) {
+  const parts = [];
+  if (model.contextWindow !== undefined) parts.push(`contextWindow: ${model.contextWindow}`);
+  if (model.maxTokens !== undefined) parts.push(`maxTokens: ${model.maxTokens}`);
+  return parts.length === 0 ? "" : `, ${parts.join(", ")}`;
+}
+
 function renderReasoning(reasoning) {
   if (!reasoning) return "";
   const efforts = reasoning.efforts
@@ -302,7 +315,7 @@ function renderModelsFile(modelProviders) {
       (model) =>
         `    { id: ${quote(model.id)}, name: ${quote(model.name)}, baseUrl: ${quote(
           model.baseUrl,
-        )}, api: ${quote(model.api)}${renderReasoning(model.reasoning)} },`,
+        )}, api: ${quote(model.api)}${renderModelCapacity(model)}${renderReasoning(model.reasoning)} },`,
     );
     return `  ${quote(providerId)}: [\n${rows.join("\n")}\n  ],`;
   });
@@ -338,6 +351,10 @@ export interface CatalogModel {
   baseUrl: string;
   /** Wire protocol, such as \`openai-completions\` or \`anthropic-messages\`. */
   api: string;
+  /** Maximum combined request and response context, when known. */
+  contextWindow?: number;
+  /** Maximum output tokens, when known. */
+  maxTokens?: number;
   /** Absent means the model offers no reasoning effort. */
   reasoning?: CatalogReasoning;
 }

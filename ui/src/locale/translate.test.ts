@@ -32,6 +32,10 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "context.mcp"), "MCP 与动态工具");
   assert.equal(translate("zh", "context.subagents"), "子代理定义");
   assert.equal(translate("zh", "context.messages"), "对话消息");
+  assert.equal(translate("zh", "agent.contextSize"), "上下文大小");
+  assert.equal(translate("en", "agent.contextSize"), "Context size");
+  assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
+  assert.equal(translate("en", "process.live.compact"), "Compacting context");
 });
 
 test("unknown locales fall back to Chinese", () => {
