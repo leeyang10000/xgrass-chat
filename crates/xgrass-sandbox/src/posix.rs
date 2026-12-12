@@ -22,10 +22,11 @@ enum Event {
     Exit(i32),
 }
 
+/// Spawn one command under an already-wrapped argv. `program`/`args` are the
+/// runner invocation produced by [`wrap`]; `spec` contributes cwd and env.
 pub async fn exec<OnOut, OnErr>(
-    mode: SandboxMode,
-    workspace: &Path,
-    temp: Option<&Path>,
+    program: &Path,
+    args: &[String],
     spec: CommandSpec,
     timeout: Option<Duration>,
     cancel: Option<&CancellationToken>,
@@ -36,10 +37,9 @@ where
     OnOut: FnMut(&str) + Send,
     OnErr: FnMut(&str) + Send,
 {
-    let (program, args) = wrap(mode, workspace, temp, &spec)?;
-    let mut command = tokio::process::Command::new(&program);
+    let mut command = tokio::process::Command::new(program);
     command
-        .args(&args)
+        .args(args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -244,7 +244,7 @@ where
     if timed_out {
         return Err(ExecError::timeout());
     }
-    if failed_runner(&program, output.exit_code, &output.stderr) {
+    if failed_runner(program, output.exit_code, &output.stderr) {
         return Err(ExecError::runner_failed(format!(
             "sandbox runner {} failed: {}",
             program.display(),
@@ -286,7 +286,7 @@ fn failed_runner(program: &Path, exit_code: i32, stderr: &str) -> bool {
     }
 }
 
-fn wrap(
+pub(crate) fn wrap(
     mode: SandboxMode,
     workspace: &Path,
     temp: Option<&Path>,
@@ -455,6 +455,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[cfg(not(target_os = "macos"))]
     fn spec() -> CommandSpec {
         CommandSpec {
             program: PathBuf::from("/bin/echo"),
@@ -534,10 +535,10 @@ mod tests {
         };
         // Skip platforms without a usable runner (for example Linux without
         // bwrap/landlock-run); the point is the abort path, not availability.
-        if wrap(SandboxMode::ReadOnly, &workspace, None, &command).is_err() {
+        let Ok((program, args)) = wrap(SandboxMode::ReadOnly, &workspace, None, &command) else {
             let _ = std::fs::remove_dir_all(&workspace);
             return;
-        }
+        };
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         tokio::spawn(async move {
@@ -548,9 +549,8 @@ mod tests {
         let mut on_stdout = |_: &str| {};
         let mut on_stderr = |_: &str| {};
         let error = exec(
-            SandboxMode::ReadOnly,
-            &workspace,
-            None,
+            &program,
+            &args,
             command,
             None,
             Some(&cancel),

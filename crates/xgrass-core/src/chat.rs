@@ -1147,6 +1147,11 @@ impl ChatService {
         xgrass_harness::http::configure_proxy(http_proxy.as_deref())
             .map_err(|error| format!("代理设置无效：{error}"))?;
         Settings::save(&self.inner.db, &settings)?;
+        // Agent PTYs cannot change confinement while running, so none may
+        // outlive the access mode they were opened under. The user panel is a
+        // separate registry and keeps running.
+        let previous = self.inner.runtime.read().expect("runtime lock").pty.clone();
+        previous.shutdown();
         *self.inner.runtime.write().expect("runtime lock") = runtime;
         *self.inner.settings.write().expect("settings lock") = settings;
         Ok(())
@@ -3008,7 +3013,8 @@ async fn build_runtime(
     let runtime_paths =
         Arc::new(crate::runtime::RuntimeLayout::for_data_dir(&config.data_dir).paths());
     let host = Arc::new(
-        SandboxedEnv::new(config.workdir.clone(), sandbox).with_runtime(runtime_paths.clone()),
+        SandboxedEnv::new(config.workdir.clone(), sandbox.clone())
+            .with_runtime(runtime_paths.clone()),
     );
     let skills = xgrass_harness::skills::load_skills_from(crate::skills::dirs(&config));
     for diagnostic in &skills.diagnostics {
@@ -3045,7 +3051,7 @@ async fn build_runtime(
     });
     let jobs = xgrass_harness::jobs::JobRegistry::new(Some(notifier));
     let terminal_events = terminal_event_sink(events.clone());
-    let pty = Arc::new(PtyManager::with_events(terminal_events.clone()));
+    let pty = Arc::new(PtyManager::with_events(terminal_events.clone()).with_sandbox(sandbox));
     // Startup always begins in Agent. Plan is only on when this runtime is
     // rebuilt with the mode the user currently chose in memory; a stale
     // `plan/mode` entry in the session log is history, not startup state.

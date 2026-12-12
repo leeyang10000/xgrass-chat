@@ -19,6 +19,7 @@ use crate::jobs::{JobCompletion, JobRegistry, JobStatus};
 use crate::llm::ToolSchema;
 use crate::session::now_ms;
 use crate::tool::{Tool, ToolContext, ToolOutcome};
+use xgrass_sandbox::{CommandSpec, Sandbox};
 
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const DEFAULT_COLS: u16 = 160;
@@ -385,6 +386,9 @@ impl PtySession {
 pub struct PtyManager {
     sessions: Mutex<BTreeMap<String, Arc<PtySession>>>,
     events: Option<TerminalEventSink>,
+    /// Standing access mode for agent terminals. `None` (unit tests only) is
+    /// unconfined; the runtime always supplies the sandbox it built.
+    sandbox: Option<Sandbox>,
 }
 
 impl Default for PtyManager {
@@ -399,6 +403,7 @@ impl PtyManager {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
             events: None,
+            sandbox: None,
         }
     }
 
@@ -407,7 +412,15 @@ impl PtyManager {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
             events: Some(events),
+            sandbox: None,
         }
+    }
+
+    /// Confine agent terminals to the standing access mode. The user panel is
+    /// a separate registry and stays unconfined.
+    pub fn with_sandbox(mut self, sandbox: Sandbox) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 
     /// Open one persistent shell.
@@ -420,6 +433,7 @@ impl PtyManager {
         if kind != "shell" {
             return Err(format!("unsupported terminal type {kind:?}; use \"shell\""));
         }
+        let (program, args) = self.confined_shell_command(cwd)?;
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: DEFAULT_ROWS,
@@ -428,7 +442,6 @@ impl PtyManager {
                 pixel_height: 0,
             })
             .map_err(|error| format!("open PTY: {error}"))?;
-        let (program, args) = shell_command();
         let mut command = CommandBuilder::new(program);
         for arg in args {
             command.arg(arg);
@@ -473,6 +486,29 @@ impl PtyManager {
             .expect("pty sessions lock")
             .insert(session.id.clone(), session.clone());
         Ok(session)
+    }
+
+    /// The argv the PTY child runs. A confined sandbox wraps the interactive
+    /// shell in the same runner bash uses; a missing runner is a hard error so
+    /// a confined terminal never falls back to unconfined.
+    fn confined_shell_command(&self, cwd: &Path) -> Result<(PathBuf, Vec<String>), String> {
+        let (program, args) = shell_command();
+        let Some(sandbox) = self
+            .sandbox
+            .as_ref()
+            .filter(|sandbox| sandbox.is_confined())
+        else {
+            return Ok((PathBuf::from(program), args));
+        };
+        let spec = CommandSpec {
+            program: PathBuf::from(program),
+            args,
+            cwd: cwd.to_path_buf(),
+            env: Default::default(),
+            inherit_env: true,
+            msys: false,
+        };
+        sandbox.confine(&spec).map_err(|error| error.message)
     }
 
     /// Find one session.
@@ -1202,5 +1238,116 @@ mod tests {
         let status = session.close().unwrap();
         assert!(status == "closed" || status == "already-closing");
         manager.shutdown();
+    }
+
+    /// A user-writable directory outside the sandbox root and its temp
+    /// allowances, so an unconfined write would succeed there.
+    #[cfg(unix)]
+    fn outside_dir(base: &Path) -> Option<PathBuf> {
+        let candidate = base
+            .parent()?
+            .join(format!("xgrass-pty-outside-{}", uuid::Uuid::new_v4()));
+        if std::fs::create_dir_all(&candidate).is_err() {
+            return None;
+        }
+        let temp = xgrass_sandbox::canonical_key(&std::env::temp_dir());
+        let key = xgrass_sandbox::canonical_key(&candidate);
+        if xgrass_sandbox::is_path_under(&key, &temp) {
+            let _ = std::fs::remove_dir_all(&candidate);
+            return None;
+        }
+        Some(candidate)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_write_pty_writes_inside_and_is_denied_outside() {
+        use xgrass_sandbox::{Sandbox, SandboxMode};
+
+        let workspace =
+            std::env::temp_dir().join(format!("xgrass-pty-confined-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &workspace).unwrap();
+        let manager = PtyManager::new().with_sandbox(sandbox);
+        let session = match manager.open("shell", Some("confined"), &workspace) {
+            Ok(session) => session,
+            Err(message) => {
+                // No runner: the confined terminal must fail closed instead of
+                // opening an unconfined shell.
+                assert!(
+                    message.contains("SANDBOX_UNAVAILABLE"),
+                    "unexpected open error: {message}"
+                );
+                let _ = std::fs::remove_dir_all(&workspace);
+                return;
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let (_, output) = session
+            .send_and_wait("echo inside > inside.txt", true, Duration::from_secs(15))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("inside.txt"))
+                .unwrap_or_default()
+                .trim(),
+            "inside",
+            "output={output:?}"
+        );
+
+        if let Some(outside) = outside_dir(&workspace) {
+            let target = outside.join("denied.txt");
+            let (_, output) = session
+                .send_and_wait(
+                    &format!("echo outside > '{}'", target.display()),
+                    true,
+                    Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !target.exists(),
+                "write outside the workspace was allowed: output={output:?}"
+            );
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+
+        session.close().ok();
+        manager.shutdown();
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_access_pty_opens_without_a_runner() {
+        use xgrass_sandbox::{Sandbox, SandboxMode};
+
+        let workspace =
+            std::env::temp_dir().join(format!("xgrass-pty-full-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sandbox = Sandbox::new(SandboxMode::DangerFullAccess, &workspace).unwrap();
+        let manager = PtyManager::new().with_sandbox(sandbox);
+        let session = manager
+            .open("shell", Some("full"), &workspace)
+            .expect("full-access PTY should open");
+        assert!(session.is_alive());
+        session.close().ok();
+        manager.shutdown();
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_panel_stays_unconfined() {
+        let cwd = std::env::temp_dir();
+        let panel = UserTerminalPanel::new();
+        let session = panel
+            .create(Some("user"), &cwd)
+            .expect("user terminal should open");
+        assert!(session.is_alive());
+        assert!(session.is_user_owned());
+        session.close().ok();
+        panel.shutdown();
     }
 }
