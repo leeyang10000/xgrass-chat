@@ -137,11 +137,14 @@ export const AssistantView = memo(function AssistantView({
   now,
   latest,
   history,
+  embedded,
 }: {
   entry: AssistantEntry;
   now: number;
   latest?: boolean;
   history?: boolean;
+  /** Overlay previews drop the main-chat actions bar, which reserves height. */
+  embedded?: boolean;
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -387,7 +390,7 @@ export const AssistantView = memo(function AssistantView({
         <div className="turn-error">{t("turn.empty")}</div>
       ) : null}
 
-      {!live ? (
+      {!live && !embedded ? (
         <MessageActions
           text={stripCitationLinks(copyText)}
           timestamp={entry.startedAt}

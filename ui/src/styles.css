@@ -3224,7 +3224,7 @@ button {
 .task-preview-transcript {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -3241,8 +3241,15 @@ button {
   overflow-wrap: anywhere;
 }
 
+/* The overlay transcript is one compact flow: the flex gap, not the
+   main-chat turn margins, separates rows. */
 .task-preview-transcript .turn {
   max-width: 100%;
+  margin-top: 0;
+}
+
+.task-preview-transcript .turn + .turn {
+  margin-top: 0;
 }
 
 .task-preview-question {
