@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::send_with_retry;
+use crate::llm::sse::{send_with_retry, CancellationWaker};
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -75,7 +75,7 @@ impl LlmAdapter for BedrockConverseAdapter {
             buffer: Vec::new(),
             queue: VecDeque::new(),
             done: false,
-            cancel: options.cancel,
+            cancel: CancellationWaker::new(options.cancel),
         }))
     }
 }
@@ -566,7 +566,7 @@ struct BedrockStream {
     buffer: Vec<u8>,
     queue: VecDeque<StreamChunk>,
     done: bool,
-    cancel: Option<tokio_util::sync::CancellationToken>,
+    cancel: CancellationWaker,
 }
 
 impl BedrockStream {
@@ -662,11 +662,7 @@ impl Stream for BedrockStream {
             if self.done {
                 return Poll::Ready(None);
             }
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|token| token.is_cancelled())
-            {
+            if self.cancel.is_cancelled() {
                 let mut out = Vec::new();
                 self.parser.finish(
                     &mut out,
@@ -679,7 +675,12 @@ impl Stream for BedrockStream {
                 continue;
             }
             match self.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if self.cancel.poll_cancelled(cx) {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(None) => {
                     let mut out = Vec::new();
                     self.parser.finish(&mut out, None);

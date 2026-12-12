@@ -9,7 +9,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::send_with_retry;
+use crate::llm::sse::{send_with_retry, CancellationWaker};
 use crate::llm::{
     codes, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message, ModelProfile,
     ProviderRoute, StreamChunk, TokenUsage, ToolSchema,
@@ -134,7 +134,7 @@ fn finish_response(
         parser: Parser::default(),
         queue: VecDeque::new(),
         done: false,
-        cancel,
+        cancel: CancellationWaker::new(cancel),
     }))
 }
 
@@ -573,7 +573,7 @@ struct OpenAiChunkStream {
     parser: Parser,
     queue: VecDeque<StreamChunk>,
     done: bool,
-    cancel: Option<tokio_util::sync::CancellationToken>,
+    cancel: CancellationWaker,
 }
 
 impl Stream for OpenAiChunkStream {
@@ -587,11 +587,7 @@ impl Stream for OpenAiChunkStream {
             if self.done {
                 return Poll::Ready(None);
             }
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|token| token.is_cancelled())
-            {
+            if self.cancel.is_cancelled() {
                 let mut out = Vec::new();
                 self.parser.finish(
                     &mut out,
@@ -604,7 +600,12 @@ impl Stream for OpenAiChunkStream {
                 continue;
             }
             match self.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if self.cancel.poll_cancelled(cx) {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(None) => {
                     let mut out = Vec::new();
                     self.parser.finish(&mut out, None);

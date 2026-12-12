@@ -1,6 +1,7 @@
 //! Shared HTTP/SSE streaming plumbing for the provider adapters.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -25,6 +26,40 @@ pub(crate) trait SseParser: Send {
 
 type InnerStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>;
 
+/// Makes an HTTP-body stream notice cancellation even while the transport is
+/// idle. Polling the token's future registers the task, so a `Pending` body
+/// wakes on `cancel()` instead of waiting for the next byte.
+pub(crate) struct CancellationWaker {
+    token: Option<CancellationToken>,
+    wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl CancellationWaker {
+    pub(crate) fn new(token: Option<CancellationToken>) -> Self {
+        Self { token, wait: None }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    /// Whether the token has fired; otherwise registers `cx` for its wake-up.
+    pub(crate) fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(token) = self.token.as_ref() else {
+            return false;
+        };
+        if token.is_cancelled() {
+            return true;
+        }
+        let wait = self
+            .wait
+            .get_or_insert_with(|| Box::pin(token.clone().cancelled_owned()));
+        wait.as_mut().poll(cx).is_ready()
+    }
+}
+
 /// A stream over one SSE HTTP body, fed into a provider parser.
 pub(crate) struct SseStream<P> {
     inner: InnerStream,
@@ -32,7 +67,7 @@ pub(crate) struct SseStream<P> {
     queue: VecDeque<StreamChunk>,
     line: Vec<u8>,
     done: bool,
-    cancel: Option<tokio_util::sync::CancellationToken>,
+    cancel: CancellationWaker,
 }
 
 impl<P: SseParser> SseStream<P> {
@@ -53,7 +88,7 @@ impl<P: SseParser> SseStream<P> {
             queue: VecDeque::new(),
             line: Vec::new(),
             done: false,
-            cancel,
+            cancel: CancellationWaker::new(cancel),
         }
     }
 
@@ -126,16 +161,17 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
             if self.done {
                 return Poll::Ready(None);
             }
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(|token| token.is_cancelled())
-            {
+            if self.cancel.is_cancelled() {
                 self.abort();
                 continue;
             }
             match self.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if self.cancel.poll_cancelled(cx) {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(None) => {
                     if !self.line.is_empty() {
                         let line = std::mem::take(&mut self.line);

@@ -15,6 +15,7 @@ import {
   iconForTool,
   parseJsonResult,
   resultPreview,
+  sendSubagentInterrupt,
   stripAnsi,
   toolPresentation,
 } from "../format";
@@ -273,6 +274,13 @@ function SubagentTraceBody({ step }: { step: ToolStep }) {
   const { t } = useLocale();
   const trace = step.subagent;
   if (!trace) {
+    if (step.name === "send_subagent") {
+      if (sendSubagentInterrupt(step.args, step.content)) {
+        return <pre>{t("tool.interruptTask")}</pre>;
+      }
+      const message = stringArg(step.args, "message");
+      if (message !== "") return <pre>{message}</pre>;
+    }
     return <pre>{step.content}</pre>;
   }
   const running =
