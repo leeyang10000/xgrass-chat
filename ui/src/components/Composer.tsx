@@ -24,7 +24,6 @@ import type {
 } from "../types";
 import {
   filterBuiltinCommands,
-  filterSkills,
   isComposerCommand,
   slashQuery,
   type BuiltinSlashCommand,
@@ -368,7 +367,9 @@ export function Composer({
   }, []);
 
   const canSend = Boolean(value.trim()) || files.length > 0 || mentions.length > 0;
-  const blocked = Boolean(approval) || Boolean(question);
+  // A question card waits for an answer, but typing and sending still resolve
+  // it on the backend as `ignored`; only a sandbox approval blocks input.
+  const blocked = Boolean(approval);
   const dragging = dragDepth > 0;
   blockedRef.current = blocked;
 
@@ -384,7 +385,9 @@ export function Composer({
     slashClosed || blocked || mentionOpen ? null : slashQuery(value);
   const builtinCandidates =
     query === null ? [] : filterBuiltinCommands(query);
-  const slashCandidates = query === null ? [] : filterSkills(skills, query);
+  // The lead has no skill tool; `/name` is ordinary text, so the menu only
+  // lists built-in commands.
+  const slashCandidates: SkillInfo[] = [];
   const slashOpen = query !== null;
   const slashTotal = builtinCandidates.length + slashCandidates.length;
   const activeSlash = Math.min(slashIndex, Math.max(0, slashTotal - 1));
@@ -846,14 +849,16 @@ export function Composer({
             </div>
           ) : planReview ? (
             <PlanReviewCard ask={planReview} onAnswer={onAnswerPlanReview} />
-          ) : question ? (
-            <QuestionCard
-              ask={question}
-              onAnswer={onAnswerQuestion}
-              onCancel={onCancelQuestion}
-            />
           ) : (
-            <label className="input-wrap">
+            <>
+              {question ? (
+                <QuestionCard
+                  ask={question}
+                  onAnswer={onAnswerQuestion}
+                  onCancel={onCancelQuestion}
+                />
+              ) : null}
+              <label className="input-wrap">
               <span className="sr-only">{t("composer.message")}</span>
               {files.length > 0 || mentions.length > 0 ? (
                 <span className="input-chips">
@@ -1029,6 +1034,7 @@ export function Composer({
                 }}
               />
             </label>
+            </>
           )}
         </div>
 
@@ -1039,7 +1045,7 @@ export function Composer({
             {planActive ? planChip : null}
           </div>
           <div className="toolbar-right">
-            {approval || question ? null : (
+            {approval ? null : (
               <>
                 {!canSend || running ? micButton : null}
                 {canSend || running ? sendButton : null}

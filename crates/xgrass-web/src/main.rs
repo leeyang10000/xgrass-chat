@@ -81,6 +81,7 @@ async fn main() {
         .route("/api/user-terminals/close", post(user_terminal_close))
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
+        .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/meta", get(meta))
@@ -363,6 +364,13 @@ struct KbPageQuery {
     #[serde(rename = "docId")]
     doc_id: String,
     page: u32,
+}
+
+async fn task_preview(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
+    match state.service.task_preview(id) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
 }
 
 async fn kb_page(

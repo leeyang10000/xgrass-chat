@@ -14,6 +14,7 @@ import type {
   ProcessBlock,
   QuestionResult,
   Step,
+  TaskCard,
   ToolStep,
   TodoItem,
   TurnBlock,
@@ -35,6 +36,7 @@ export function newAssistant(): AssistantEntry {
     blocks: [],
     cards: [],
     planCards: [],
+    taskCards: [],
     presented: [],
     questions: [],
     citations: [],
@@ -62,6 +64,28 @@ export function addPlanCard(assistant: AssistantEntry, card: PlanCard): Assistan
   const last = assistant.planCards[assistant.planCards.length - 1];
   if (last?.id === card.id) return assistant;
   return { ...assistant, planCards: [card] };
+}
+
+/** Add or refresh one dispatched task card on the assistant turn. */
+export function addTaskCard(assistant: AssistantEntry, card: TaskCard): AssistantEntry {
+  const index = assistant.taskCards.findIndex((value) => value.taskId === card.taskId);
+  if (index === -1) return { ...assistant, taskCards: [...assistant.taskCards, card] };
+  const taskCards = [...assistant.taskCards];
+  taskCards[index] = { ...taskCards[index], ...card };
+  return { ...assistant, taskCards };
+}
+
+/** Apply a live status/summary update to one task card. */
+export function updateTaskCard(
+  assistant: AssistantEntry,
+  taskId: number,
+  patch: Partial<TaskCard>,
+): AssistantEntry {
+  const index = assistant.taskCards.findIndex((value) => value.taskId === taskId);
+  if (index === -1) return assistant;
+  const taskCards = [...assistant.taskCards];
+  taskCards[index] = { ...taskCards[index], ...patch };
+  return { ...assistant, taskCards };
 }
 
 /** Register files declared by `present` on the turn that owns the tool call. */
@@ -286,7 +310,10 @@ export function applySubagent(
     return updateLastToolStep(
       assistant,
       (step) =>
-        (step.name === "subagent" || step.name === "subagent_fork") &&
+        (step.name === "subagent" ||
+          step.name === "subagent_fork" ||
+          step.name === "dispatch_task" ||
+          step.name === "send_subagent") &&
         step.subagent === undefined,
       (step) => ({
         ...step,

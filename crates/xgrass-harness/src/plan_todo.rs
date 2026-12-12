@@ -138,7 +138,7 @@ pub const PLAN_READ_ONLY_TOOLS: &[&str] = &[
     "todo_write",
     "exit_plan_mode",
     "skill",
-    "list_agents",
+    "summary",
     "job_list",
     "job_output",
     "terminal_list",
@@ -208,6 +208,16 @@ impl ToolGate for PlanModeGate {
         // The memory tool bundles reads and writes; only its read actions are
         // safe in Plan mode.
         if call.name == "memory"
+            && matches!(
+                arguments.get("action").and_then(Value::as_str),
+                Some("list" | "get")
+            )
+        {
+            return Ok(());
+        }
+        // Coordinator reads are safe in Plan mode; dispatch, send and class
+        // mutation stay blocked until a plan is approved.
+        if matches!(call.name.as_str(), "agent_class" | "sub_agent")
             && matches!(
                 arguments.get("action").and_then(Value::as_str),
                 Some("list" | "get")
@@ -832,6 +842,51 @@ mod tests {
                         arguments: "{}".into(),
                     },
                     &mut json!({ "action": action }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(outcome.error.unwrap().code, codes::PLAN_MODE_DENIED);
+        }
+        for name in ["agent_class", "sub_agent"] {
+            for action in ["list", "get"] {
+                gate.before(
+                    &context(),
+                    &ToolCallRequest {
+                        id: "c".into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    },
+                    &mut json!({ "action": action }),
+                )
+                .await
+                .unwrap();
+            }
+            for action in ["create", "update", "delete"] {
+                let outcome = gate
+                    .before(
+                        &context(),
+                        &ToolCallRequest {
+                            id: "c".into(),
+                            name: name.into(),
+                            arguments: "{}".into(),
+                        },
+                        &mut json!({ "action": action }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(outcome.error.unwrap().code, codes::PLAN_MODE_DENIED);
+            }
+        }
+        for name in ["dispatch_task", "send_subagent"] {
+            let outcome = gate
+                .before(
+                    &context(),
+                    &ToolCallRequest {
+                        id: "c".into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    },
+                    &mut json!({}),
                 )
                 .await
                 .unwrap_err();

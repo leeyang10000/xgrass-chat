@@ -1,0 +1,346 @@
+//! Lead-only tools: class blueprints, worker instances and task dispatch.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::llm::ToolSchema;
+use crate::tool::{Tool, ToolContext, ToolOutcome};
+
+/// Persistence/orchestration seam the shell provides. The lead never touches
+/// SQLite or a child runtime directly; every action flows through this trait.
+#[async_trait]
+pub trait OrchestratorBackend: Send + Sync {
+    async fn list_classes(&self) -> Result<Value, String>;
+    async fn get_class(&self, id: i64) -> Result<Value, String>;
+    async fn create_class(&self, args: Value) -> Result<Value, String>;
+    async fn update_class(&self, id: i64, args: Value) -> Result<Value, String>;
+    async fn delete_class(&self, id: i64) -> Result<Value, String>;
+
+    async fn list_agents(&self) -> Result<Value, String>;
+    async fn get_agent(&self, id: i64) -> Result<Value, String>;
+    async fn create_agent(&self, class_id: i64, name: &str) -> Result<Value, String>;
+    async fn rename_agent(&self, id: i64, name: &str) -> Result<Value, String>;
+    async fn delete_agent(&self, id: i64) -> Result<Value, String>;
+
+    async fn dispatch_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String>;
+    async fn send_subagent(
+        &self,
+        sub_agent_id: i64,
+        message: &str,
+        mode: &str,
+    ) -> Result<Value, String>;
+}
+
+fn action<'a>(args: &'a Value, tool: &str) -> Result<&'a str, ToolOutcome> {
+    args.get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolOutcome::failure(tool, "INVALID_ARGUMENTS", "missing action"))
+}
+
+fn id_arg(args: &Value, tool: &str) -> Result<i64, ToolOutcome> {
+    args.get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ToolOutcome::failure(tool, "INVALID_ARGUMENTS", "missing numeric id"))
+}
+
+fn output(value: Value) -> ToolOutcome {
+    ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
+}
+
+/// `agent_class` CRUD over class blueprints.
+pub struct AgentClassTool {
+    backend: Arc<dyn OrchestratorBackend>,
+}
+
+impl AgentClassTool {
+    pub fn new(backend: Arc<dyn OrchestratorBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl Tool for AgentClassTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "agent_class",
+            "Manage worker class blueprints. A class snapshots the system prompt, MCP servers, tool allowlist and skills used when a sub-agent starts a task. Creating, updating or deleting a class journals the change.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "list", "get", "update", "delete"],
+                        "description": "create adds a class; list/get read; update changes only provided fields; delete fails while instances exist."
+                    },
+                    "id": { "type": "number", "description": "Class id for get, update and delete." },
+                    "name": { "type": "string", "description": "Class name; required for create." },
+                    "description": { "type": "string", "description": "Short human description." },
+                    "system_prompt": { "type": "string", "description": "Full worker system prompt for new tasks." },
+                    "mcp": { "type": "array", "items": { "type": "string" }, "description": "MCP server names this class may use." },
+                    "tools": { "type": "array", "items": { "type": "string" }, "description": "Static tool allowlist registered for the worker. summary, promote and ask_user_question are always available." },
+                    "skills": {
+                        "type": "array",
+                        "description": "Skills copied into the blueprint.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                },
+                "required": ["action"]
+            }),
+        )
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let result = match action(&args, "agent_class") {
+            Ok("list") => self.backend.list_classes().await.map(output),
+            Ok("get") => match id_arg(&args, "agent_class") {
+                Ok(id) => self.backend.get_class(id).await.map(output),
+                Err(outcome) => return outcome,
+            },
+            Ok("create") => self.backend.create_class(args).await.map(output),
+            Ok("update") => match id_arg(&args, "agent_class") {
+                Ok(id) => self.backend.update_class(id, args).await.map(output),
+                Err(outcome) => return outcome,
+            },
+            Ok("delete") => match id_arg(&args, "agent_class") {
+                Ok(id) => self.backend.delete_class(id).await.map(output),
+                Err(outcome) => return outcome,
+            },
+            Ok(other) => Err(format!("unknown action {other:?}")),
+            Err(outcome) => return outcome,
+        };
+        match result {
+            Ok(outcome) => outcome,
+            Err(message) => ToolOutcome::failure("agent_class", "CLASS_FAILED", message),
+        }
+    }
+}
+
+/// `sub_agent` instance CRUD.
+pub struct SubAgentTool {
+    backend: Arc<dyn OrchestratorBackend>,
+}
+
+impl SubAgentTool {
+    pub fn new(backend: Arc<dyn OrchestratorBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl Tool for SubAgentTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "sub_agent",
+            "Manage persistent sub-agent instances. An instance keeps its class and task history; dispatch_task gives it work. Names are unique and \"lead\" is reserved.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "list", "get", "update", "delete"],
+                        "description": "create instantiates a class; update renames; delete interrupts a working instance and keeps task history."
+                    },
+                    "id": { "type": "number", "description": "Instance id for get, update and delete." },
+                    "class_id": { "type": "number", "description": "Class id; required for create." },
+                    "name": { "type": "string", "description": "Unique instance name; required for create and update." }
+                },
+                "required": ["action"]
+            }),
+        )
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let result = match action(&args, "sub_agent") {
+            Ok("list") => self.backend.list_agents().await.map(output),
+            Ok("get") => match id_arg(&args, "sub_agent") {
+                Ok(id) => self.backend.get_agent(id).await.map(output),
+                Err(outcome) => return outcome,
+            },
+            Ok("create") => {
+                let Some(class_id) = args.get("class_id").and_then(Value::as_i64) else {
+                    return ToolOutcome::failure(
+                        "sub_agent",
+                        "INVALID_ARGUMENTS",
+                        "create requires class_id",
+                    );
+                };
+                let Some(name) = args.get("name").and_then(Value::as_str) else {
+                    return ToolOutcome::failure(
+                        "sub_agent",
+                        "INVALID_ARGUMENTS",
+                        "create requires name",
+                    );
+                };
+                self.backend.create_agent(class_id, name).await.map(output)
+            }
+            Ok("update") => {
+                let id = match id_arg(&args, "sub_agent") {
+                    Ok(id) => id,
+                    Err(outcome) => return outcome,
+                };
+                let Some(name) = args.get("name").and_then(Value::as_str) else {
+                    return ToolOutcome::failure(
+                        "sub_agent",
+                        "INVALID_ARGUMENTS",
+                        "update requires name",
+                    );
+                };
+                self.backend.rename_agent(id, name).await.map(output)
+            }
+            Ok("delete") => match id_arg(&args, "sub_agent") {
+                Ok(id) => self.backend.delete_agent(id).await.map(output),
+                Err(outcome) => return outcome,
+            },
+            Ok(other) => Err(format!("unknown action {other:?}")),
+            Err(outcome) => return outcome,
+        };
+        match result {
+            Ok(outcome) => outcome,
+            Err(message) => ToolOutcome::failure("sub_agent", "SUBAGENT_FAILED", message),
+        }
+    }
+}
+
+/// `dispatch_task`: enqueue work for one instance.
+pub struct DispatchTaskTool {
+    backend: Arc<dyn OrchestratorBackend>,
+}
+
+impl DispatchTaskTool {
+    pub fn new(backend: Arc<dyn OrchestratorBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl Tool for DispatchTaskTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "dispatch_task",
+            "Give a sub-agent one task. A sleeping instance starts it immediately; a working instance queues it FIFO behind the current task. Returns a task card the user can open.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sub_agent_id": { "type": "number", "description": "Target instance id." },
+                    "task": { "type": "string", "description": "Full task prompt for the worker." }
+                },
+                "required": ["sub_agent_id", "task"]
+            }),
+        )
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let Some(sub_agent_id) = args.get("sub_agent_id").and_then(Value::as_i64) else {
+            return ToolOutcome::failure(
+                "dispatch_task",
+                "INVALID_ARGUMENTS",
+                "missing sub_agent_id",
+            );
+        };
+        let Some(task) = args.get("task").and_then(Value::as_str) else {
+            return ToolOutcome::failure("dispatch_task", "INVALID_ARGUMENTS", "missing task");
+        };
+        match self.backend.dispatch_task(sub_agent_id, task).await {
+            Ok(value) => {
+                let card = value.get("taskCard").cloned();
+                let outcome = output(value);
+                match card {
+                    Some(card) => outcome.with_meta(json!({ "taskCard": card })),
+                    None => outcome,
+                }
+            }
+            Err(message) => ToolOutcome::failure("dispatch_task", "DISPATCH_FAILED", message),
+        }
+    }
+}
+
+/// `send_subagent`: inject a message into a live instance or start a task.
+pub struct SendSubagentTool {
+    backend: Arc<dyn OrchestratorBackend>,
+}
+
+impl SendSubagentTool {
+    pub fn new(backend: Arc<dyn OrchestratorBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl Tool for SendSubagentTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "send_subagent",
+            "Send a message to a sub-agent. With a live loop, queue waits for the next turn and now steers the next step. Without a live loop this becomes a fresh dispatched task.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sub_agent_id": { "type": "number", "description": "Target instance id." },
+                    "message": { "type": "string", "description": "Message text." },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["queue", "now"],
+                        "description": "queue (default) delivers at the next turn; now steers the next step."
+                    }
+                },
+                "required": ["sub_agent_id", "message"]
+            }),
+        )
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let Some(sub_agent_id) = args.get("sub_agent_id").and_then(Value::as_i64) else {
+            return ToolOutcome::failure(
+                "send_subagent",
+                "INVALID_ARGUMENTS",
+                "missing sub_agent_id",
+            );
+        };
+        let Some(message) = args.get("message").and_then(Value::as_str) else {
+            return ToolOutcome::failure("send_subagent", "INVALID_ARGUMENTS", "missing message");
+        };
+        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("queue");
+        if mode != "queue" && mode != "now" {
+            return ToolOutcome::failure(
+                "send_subagent",
+                "INVALID_ARGUMENTS",
+                "mode must be queue or now",
+            );
+        }
+        match self
+            .backend
+            .send_subagent(sub_agent_id, message, mode)
+            .await
+        {
+            Ok(value) => {
+                let card = value.get("taskCard").cloned();
+                let outcome = output(value);
+                match card {
+                    Some(card) => outcome.with_meta(json!({ "taskCard": card })),
+                    None => outcome,
+                }
+            }
+            Err(message) => ToolOutcome::failure("send_subagent", "SUBAGENT_FAILED", message),
+        }
+    }
+}
+
+/// Register the four lead orchestration tools.
+pub fn register_orchestrator_tools(
+    pipeline: &mut crate::tool::ToolPipeline,
+    backend: Arc<dyn OrchestratorBackend>,
+) {
+    pipeline.register(Arc::new(AgentClassTool::new(backend.clone())));
+    pipeline.register(Arc::new(SubAgentTool::new(backend.clone())));
+    pipeline.register(Arc::new(DispatchTaskTool::new(backend.clone())));
+    pipeline.register(Arc::new(SendSubagentTool::new(backend)));
+}

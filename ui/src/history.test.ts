@@ -320,6 +320,79 @@ test("a settled subagent restores its delegation card", () => {
   assert.equal(step.subagent?.tools[0]?.name, "read");
 });
 
+test("a child JSONL fixture renders user, tool and assistant rows", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "inspect the repo", timestamp: 1 },
+      assistant({
+        thinking: "check files",
+        tools: [
+          {
+            id: "read-1",
+            name: "read",
+            args: { path: "README.md" },
+            content: "contents",
+          },
+        ],
+        text: "The repo is fine.",
+        timestamp: 2,
+      }),
+    ]),
+  );
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0]?.kind, "user");
+  const reply = entries[1];
+  assert.equal(reply?.kind, "assistant");
+  if (reply?.kind !== "assistant") return;
+  assert.deepEqual(
+    reply.blocks.map((block) => block.kind),
+    ["process", "text"],
+  );
+  const process = reply.blocks[0];
+  assert.equal(process?.kind, "process");
+  if (process?.kind !== "process") return;
+  assert.equal(process.steps[0]?.kind, "thinking");
+  assert.equal(process.steps[1]?.kind, "tool");
+  assert.equal(reply.blocks[1]?.kind, "text");
+});
+
+test("dispatch_task replay builds a task card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "dispatch_task",
+            args: { sub_agent_id: 3, task: "audit the repo" },
+            content: "queued",
+            details: {
+              taskCard: {
+                taskId: 11,
+                sessionId: "child-1",
+                subAgentId: 3,
+                subAgentName: "agent-1",
+                classId: 2,
+                className: "worker",
+                task: "audit the repo",
+                status: "running",
+              },
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.taskCards.length, 1);
+  assert.equal(entry.taskCards[0]?.taskId, 11);
+  assert.equal(entry.taskCards[0]?.subAgentName, "agent-1");
+  assert.equal(entry.taskCards[0]?.task, "audit the repo");
+  assert.equal(entry.taskCards[0]?.status, "running");
+});
+
 test("a present tool restores its path and description in the turn", () => {
   const { entries } = historyToEntries(
     payload([

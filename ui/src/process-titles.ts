@@ -108,7 +108,16 @@ export function processKind(step: Step): ProcessKind {
   if (name === "run_code" || name === "cua_run_code") return "code";
   if (name === "web_search") return "webSearch";
   if (name === "web_fetch") return "webFetch";
-  if (name === "subagent" || name.startsWith("subagent_")) return "subagents";
+  if (
+    name === "subagent" ||
+    name.startsWith("subagent_") ||
+    name === "agent_class" ||
+    name === "sub_agent" ||
+    name === "dispatch_task" ||
+    name === "send_subagent"
+  ) {
+    return "subagents";
+  }
   if (
     name === "todo_write" ||
     name === "create_goal" ||

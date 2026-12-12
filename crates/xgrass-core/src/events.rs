@@ -179,6 +179,11 @@ pub enum ChatEvent {
     SubagentSettled {
         agent: Value,
     },
+    /// A worker published its task report. The lead chat only flips the task
+    /// card; an open TaskPreview appends the report. Never wakes the lead.
+    SubagentSummary {
+        agent: Value,
+    },
     McpToolsLoaded {
         server: String,
         tools: Vec<String>,

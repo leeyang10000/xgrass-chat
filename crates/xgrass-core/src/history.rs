@@ -626,6 +626,25 @@ fn merge_subagent_settled(items: &mut [TranscriptItem], data: &Value) {
             let Some(details) = tool.details.as_mut() else {
                 continue;
             };
+            if let Some(card) = details.get_mut("taskCard") {
+                let same_task = data
+                    .get("taskId")
+                    .and_then(Value::as_i64)
+                    .zip(card.get("taskId").and_then(Value::as_i64))
+                    .is_some_and(|(left, right)| left == right);
+                if same_task {
+                    let reason = data.get("reason").and_then(Value::as_str);
+                    let status = match reason {
+                        Some("completed") => "completed",
+                        Some("error" | "interrupted" | "aborted") => "failed",
+                        _ => data
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("sleeping"),
+                    };
+                    card["status"] = json!(status);
+                }
+            }
             let Some(subagent) = details.get_mut("subagent") else {
                 continue;
             };
@@ -1014,7 +1033,18 @@ mod tests {
                 "tool/result",
                 json!({
                     "message": Message::tool_result("c3", vec![ContentBlock::text("ok")], false),
-                    "meta": { "subagent": subagent },
+                    "meta": {
+                        "subagent": subagent,
+                        "taskCard": {
+                            "taskId": 12,
+                            "subAgentId": 3,
+                            "subAgentName": "agent-1",
+                            "classId": 2,
+                            "className": "worker",
+                            "task": "do work",
+                            "status": "running",
+                        },
+                    },
                 }),
             ),
             event(
@@ -1022,6 +1052,7 @@ mod tests {
                 "subagent/settled",
                 json!({
                     "name": "agent-1",
+                    "taskId": 12,
                     "status": "inactive",
                     "reason": "completed",
                     "text": "done",
@@ -1038,6 +1069,7 @@ mod tests {
         assert_eq!(tools[2]["details"]["subagent"]["text"], "done");
         assert_eq!(tools[2]["details"]["subagent"]["tools"][0]["name"], "read");
         assert_eq!(tools[2]["details"]["subagent"]["tools"][0]["done"], true);
+        assert_eq!(tools[2]["details"]["taskCard"]["status"], "completed");
     }
 
     #[test]

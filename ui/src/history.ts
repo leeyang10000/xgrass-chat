@@ -16,6 +16,7 @@ import type {
   SessionStats,
   Step,
   SubagentTrace,
+  TaskCard,
   TextBlock,
   TodoItem,
   TurnBlock,
@@ -134,6 +135,28 @@ function subagentFromDetails(
   };
 }
 
+export function taskCardFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): TaskCard | undefined {
+  const raw = details?.taskCard;
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.taskId !== "number" || typeof record.subAgentId !== "number") {
+    return undefined;
+  }
+  if (typeof record.subAgentName !== "string") return undefined;
+  return {
+    taskId: record.taskId,
+    sessionId: typeof record.sessionId === "string" ? record.sessionId : null,
+    subAgentId: record.subAgentId,
+    subAgentName: record.subAgentName,
+    classId: typeof record.classId === "number" ? record.classId : 0,
+    className: typeof record.className === "string" ? record.className : "",
+    task: typeof record.task === "string" ? record.task : "",
+    status: typeof record.status === "string" ? record.status : "pending",
+  };
+}
+
 function questionSpecs(value: unknown): QuestionSpec[] {
   if (!Array.isArray(value)) return [];
   const specs: QuestionSpec[] = [];
@@ -223,6 +246,7 @@ function messageBlocks(
   blocks: TurnBlock[];
   cards: ScheduleRecord[];
   planCards: PlanCard[];
+  taskCards: TaskCard[];
   presented: PresentedFile[];
   questions: QuestionResult[];
   citations: Citation[];
@@ -230,6 +254,7 @@ function messageBlocks(
   const blocks: TurnBlock[] = [];
   const cards: ScheduleRecord[] = [];
   const planCards: PlanCard[] = [];
+  const taskCards: TaskCard[] = [];
   let presented: PresentedFile[] = [];
   const questions: QuestionResult[] = [];
   let citations: Citation[] = [];
@@ -265,6 +290,13 @@ function messageBlocks(
     if (question && !questions.some((value) => value.id === question.id)) {
       questions.push(question);
     }
+    const taskCard = taskCardFromDetails(tool.details as
+      | Record<string, unknown>
+      | null
+      | undefined);
+    if (taskCard && !taskCards.some((value) => value.taskId === taskCard.taskId)) {
+      taskCards.push(taskCard);
+    }
   }
 
   if (steps.length > 0) {
@@ -274,7 +306,7 @@ function messageBlocks(
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards, planCards, presented, questions, citations };
+  return { blocks, cards, planCards, taskCards, presented, questions, citations };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -345,6 +377,7 @@ export function historyToEntries(
           ],
           cards: [],
           planCards: [],
+          taskCards: [],
           presented: [],
           questions: [],
           citations: [],
@@ -402,11 +435,8 @@ export function historyToEntries(
     }
 
     const entryIndex = index++;
-    const { blocks, cards, planCards, presented, questions, citations } = messageBlocks(
-      item,
-      entryIndex,
-      prefix,
-    );
+    const { blocks, cards, planCards, taskCards, presented, questions, citations } =
+      messageBlocks(item, entryIndex, prefix);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
     const usage = item.usage;
@@ -435,6 +465,12 @@ export function historyToEntries(
           ),
         ],
         planCards: planCards.length > 0 ? planCards : previous.planCards,
+        taskCards: [
+          ...previous.taskCards,
+          ...taskCards.filter(
+            (card) => !previous.taskCards.some((value) => value.taskId === card.taskId),
+          ),
+        ],
         presented: mergePresentedFiles(previous.presented, presented),
         questions: [
           ...previous.questions,
@@ -457,6 +493,7 @@ export function historyToEntries(
       blocks,
       cards,
       planCards,
+      taskCards,
       presented,
       questions,
       citations,

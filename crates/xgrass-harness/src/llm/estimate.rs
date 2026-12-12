@@ -17,8 +17,8 @@ const ROLE_OVERHEAD: u64 = 4;
 const SKILLS_TAG: &str = "<available_skills>";
 /// Closing tag of the `<system-reminder>` wrapper around the skills catalog.
 const SKILLS_WRAPPER_CLOSE: &str = "</system-reminder>";
-/// Suffix introducing the subagent paragraph in `build_runtime`.
-const SUBAGENT_MARKER: &str = "\n\ntool:subagent\n";
+/// Suffix introducing the lead orchestration paragraph in `build_runtime`.
+const SUBAGENT_MARKER: &str = "\n\ntool:orchestrator\n";
 /// Suffix introducing the Plan-mode policy section.
 const PLAN_MARKER: &str = "\n\n## Plan mode";
 
@@ -29,15 +29,8 @@ const MCP_RESOURCE_TOOLS: [&str; 3] = [
     "read_mcp_resource",
 ];
 
-/// Subagent control schemas declared on the parent agent only.
-const SUBAGENT_TOOLS: [&str; 6] = [
-    "subagent",
-    "subagent_fork",
-    "list_agents",
-    "send_message",
-    "wait_agent",
-    "interrupt_agent",
-];
+/// Lead orchestration schemas declared on the parent agent only.
+const SUBAGENT_TOOLS: [&str; 4] = ["agent_class", "sub_agent", "dispatch_task", "send_subagent"];
 
 /// Rendered system prompt split into the two rows that live inside it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -252,7 +245,7 @@ mod tests {
         let base = "You are a test.";
         let skills = "\n\n<system-reminder>\n<available_skills>\n- `review`: Review code\n</available_skills>\n</system-reminder>".to_string();
         let jobs = "\n\ntool:jobs\ntool:jobs\nTrack jobs.";
-        let subagent = "\n\ntool:subagent\nDelegate a task. You are the lead.";
+        let subagent = "\n\ntool:orchestrator\nDelegate a task. You are the lead.";
         let plan = "\n\n## Plan mode\nPlan mode is active.";
         let prompt = format!("{base}{skills}{jobs}{subagent}{plan}");
 
@@ -285,8 +278,8 @@ mod tests {
             ToolSchema::new("skill", "load a skill", json!({})),
             ToolSchema::new("mcp__server__tool", "mcp tool", json!({})),
             ToolSchema::new("read_mcp_resource", "mcp resource", json!({})),
-            ToolSchema::new("subagent", "spawn", json!({})),
-            ToolSchema::new("wait_agent", "wait", json!({})),
+            ToolSchema::new("dispatch_task", "dispatch", json!({})),
+            ToolSchema::new("send_subagent", "send", json!({})),
         ];
         let breakdown = estimate_tool_breakdown(&tools);
         let regular = vec![tools[0].clone(), tools[1].clone()];

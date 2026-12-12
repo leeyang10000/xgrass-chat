@@ -265,6 +265,8 @@ export interface HistoryTool {
     schedules?: ScheduleRecord[];
     todos?: TodoItem[];
     subagent?: SubagentTrace;
+    /** Task card created by `dispatch_task` / a new `send_subagent` task. */
+    taskCard?: TaskCard;
     /** Plan markdown persisted beside `exit_plan_mode`. */
     title?: string;
     path?: string;
@@ -500,6 +502,7 @@ export type ChatEvent =
   | { type: "terminal"; session_id: string; event: string; data: Record<string, unknown> }
   | { type: "subagent"; agent: Record<string, unknown> }
   | { type: "subagent-settled"; agent: Record<string, unknown> }
+  | { type: "subagent-summary"; agent: Record<string, unknown> }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
   | { type: "step-start"; turn: number; step: number }
@@ -661,6 +664,62 @@ export interface PlanCard {
   plan?: string;
 }
 
+/** One dispatched sub-agent task shown as a Plan-like transcript card. */
+export interface TaskCard {
+  taskId: number;
+  sessionId?: string | null;
+  subAgentId: number;
+  subAgentName: string;
+  classId: number;
+  className: string;
+  task: string;
+  /** `pending` | `running` | `waiting_user` | `completed` | `failed`. */
+  status: string;
+}
+
+/** One question a worker is currently blocked on. */
+export interface TaskPreviewQuestion {
+  requestId: string;
+  questions: QuestionSpec[];
+}
+
+/** On-demand payload for the task overlay. */
+export interface TaskPreviewPayload {
+  task: {
+    id: number;
+    classId: number;
+    subAgentId: number;
+    task: string;
+    status: string;
+    sessionId?: string | null;
+    createdAt: string;
+    updatedAt: string;
+  };
+  subAgent: {
+    id: number;
+    classId: number;
+    name: string;
+    status: string;
+    createdAt: string;
+    updatedAt: string;
+  };
+  class: {
+    id: number;
+    name: string;
+    description: string;
+    systemPrompt: string;
+    mcp: string[];
+    tools: string[];
+    skills: Array<{ name: string; description: string; content: string }>;
+    createdAt: string;
+    updatedAt: string;
+  };
+  messages: HistoryItem[];
+  /** Last summary recorded in the child JSONL, if the task already finished. */
+  summary?: { title?: string; summary?: string; files?: Array<Record<string, unknown>> } | null;
+  pendingQuestion?: TaskPreviewQuestion;
+}
+
 /** One file declared by `present`; the turn tail shows it as a card. */
 export interface PresentedFile {
   /** Absolute path of the existing file. */
@@ -737,6 +796,8 @@ export interface AssistantEntry {
   cards: ScheduleRecord[];
   /** Persisted `exit_plan_mode` markdown files, newest revision only. */
   planCards: PlanCard[];
+  /** Dispatched worker tasks, newest last. */
+  taskCards: TaskCard[];
   /** Files declared by `present`, in declaration order with later paths winning. */
   presented: PresentedFile[];
   /** Answered/skipped `ask_user_question` cards, in tool order. */

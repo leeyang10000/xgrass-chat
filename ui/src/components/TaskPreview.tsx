@@ -1,0 +1,442 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { X } from "lucide-react";
+import type {
+  ChatEvent,
+  Entry,
+  PresentedFile,
+  QuestionSpec,
+  TaskPreviewPayload,
+} from "../types";
+import { historyToEntries } from "../history";
+import { useLocale } from "../lib/locale";
+import { transport } from "../transport";
+import {
+  appendText,
+  appendThinking,
+  finishThinking,
+  startTool,
+  startTurn,
+  uid,
+  updateTool,
+  withLiveAssistant,
+} from "../turns";
+import { AssistantView } from "./AssistantView";
+import { Markdown } from "./Markdown";
+import { PresentedFiles } from "./PresentedFiles";
+
+function summaryFiles(value: unknown): PresentedFile[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((raw) => {
+    if (!raw || typeof raw !== "object") return [];
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.path !== "string") return [];
+    return [
+      {
+        path: entry.path,
+        description:
+          typeof entry.description === "string" ? entry.description : undefined,
+      },
+    ];
+  });
+}
+
+/**
+ * Full task view: sub-agent/class metadata, the task text and a narrow chat
+ * transcript of the child session. Opened from a TaskCard; it fetches the
+ * child JSONL once and then applies live child events while open.
+ */
+export function TaskPreview({
+  taskId,
+  onClose,
+}: {
+  taskId: number;
+  onClose: () => void;
+}) {
+  const { t } = useLocale();
+  const [payload, setPayload] = useState<TaskPreviewPayload | null>(null);
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [summary, setSummary] = useState<{
+    title: string;
+    text: string;
+    files: PresentedFile[];
+  } | null>(null);
+  const [error, setError] = useState("");
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const restoreRef = useRef<HTMLElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    restoreRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      restoreRef.current?.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    const apply = (event: ChatEvent) => {
+      if (cancelled) return;
+      if (
+        event.type === "subagent" ||
+        event.type === "subagent-settled" ||
+        event.type === "subagent-summary"
+      ) {
+        const id = event.agent.taskId;
+        if (typeof id !== "number" || id !== taskId) return;
+      }
+      if (event.type === "subagent-summary") {
+        const agent = event.agent;
+        setSummary({
+          title: typeof agent.title === "string" ? agent.title : "",
+          text: typeof agent.summary === "string" ? agent.summary : "",
+          files: summaryFiles(agent.files),
+        });
+        return;
+      }
+      if (event.type === "subagent-settled") {
+        const reason =
+          typeof event.agent.stopReason === "string" ? event.agent.stopReason : "";
+        setPayload((current) =>
+          current
+            ? {
+                ...current,
+                task: {
+                  ...current.task,
+                  status:
+                    reason === "completed" ? "completed" : reason ? "failed" : "sleeping",
+                },
+              }
+            : current,
+        );
+        setEntries((previous) =>
+          withLiveAssistant(
+            previous,
+            (assistant) => ({
+              ...assistant,
+              live: false,
+              finalized: true,
+              stopReason:
+                typeof event.agent.stopReason === "string"
+                  ? event.agent.stopReason
+                  : "stop",
+              durationMs: Math.max(1, Date.now() - assistant.startedAt),
+            }),
+            false,
+          ),
+        );
+        return;
+      }
+      if (event.type !== "subagent") return;
+      const agent = event.agent;
+      const kind = typeof agent.event === "string" ? agent.event : "";
+      if (!kind) return;
+      const turn = typeof agent.turn === "number" ? agent.turn : 0;
+      if (kind === "waiting-user") {
+        const questions = Array.isArray(agent.questions)
+          ? (agent.questions as QuestionSpec[])
+          : [];
+        setPayload((current) =>
+          current
+            ? {
+                ...current,
+                task: { ...current.task, status: "waiting_user" },
+                pendingQuestion: { requestId: "live", questions },
+              }
+            : current,
+        );
+      } else if (kind === "question-answered" || kind === "question-unanswered") {
+        setPayload((current) =>
+          current
+            ? {
+                ...current,
+                task: { ...current.task, status: "running" },
+                pendingQuestion: undefined,
+              }
+            : current,
+        );
+      }
+      setEntries((previous) => {
+        switch (kind) {
+          case "turn-start":
+            return withLiveAssistant(previous, (assistant) => startTurn(assistant));
+          case "text-delta": {
+            const delta = typeof agent.text === "string" ? agent.text : "";
+            if (!delta) return previous;
+            return withLiveAssistant(previous, (assistant) =>
+              appendText(finishThinking(assistant), delta),
+            );
+          }
+          case "reasoning-delta": {
+            const delta = typeof agent.text === "string" ? agent.text : "";
+            if (!delta) return previous;
+            return withLiveAssistant(previous, (assistant) =>
+              appendThinking(assistant, delta),
+            );
+          }
+          case "tool-start": {
+            const name = typeof agent.tool === "string" ? agent.tool : "tool";
+            const id =
+              typeof agent.toolCallId === "string" ? agent.toolCallId : uid("child-tool");
+            const args =
+              agent.args && typeof agent.args === "object"
+                ? (agent.args as Record<string, unknown>)
+                : {};
+            return withLiveAssistant(previous, (assistant) =>
+              startTool(finishThinking(assistant), {
+                kind: "tool",
+                id,
+                name,
+                args,
+                content: "",
+                isError: false,
+                running: true,
+                details: null,
+              }),
+            );
+          }
+          case "tool-end": {
+            const id = typeof agent.toolCallId === "string" ? agent.toolCallId : "";
+            if (!id) return previous;
+            const content = typeof agent.content === "string" ? agent.content : "";
+            const details =
+              agent.details && typeof agent.details === "object"
+                ? (agent.details as Record<string, unknown>)
+                : null;
+            return withLiveAssistant(previous, (assistant) =>
+              updateTool(assistant, id, (step) => ({
+                ...step,
+                content: content || step.content,
+                isError: Boolean(agent.isError),
+                running: false,
+                details: details || step.details,
+              })),
+            );
+          }
+          case "error": {
+            const message = typeof agent.message === "string" ? agent.message : "";
+            return withLiveAssistant(previous, (assistant) => ({
+              ...assistant,
+              error: message,
+            }));
+          }
+          case "turn-end": {
+            return withLiveAssistant(
+              previous,
+              (assistant) => ({
+                ...assistant,
+                live: false,
+                finalized: true,
+                stopReason:
+                  typeof agent.reason === "string" ? agent.reason : "stop",
+                durationMs: Math.max(1, Date.now() - assistant.startedAt),
+                turnCount: Math.max(1, turn),
+              }),
+              false,
+            );
+          }
+          default:
+            return previous;
+        }
+      });
+    };
+
+    void (async () => {
+      try {
+        const data = await transport.taskPreview(taskId);
+        if (cancelled) return;
+        setPayload(data);
+        if (data.summary && typeof data.summary.summary === "string") {
+          setSummary({
+            title:
+              typeof data.summary.title === "string" ? data.summary.title : "",
+            text: data.summary.summary,
+            files: summaryFiles(data.summary.files),
+          });
+        }
+        setEntries(
+          historyToEntries({ messages: data.messages, schedules: [] }).entries,
+        );
+        unlisten = await transport.subscribe(apply);
+        if (cancelled) {
+          unlisten();
+          unlisten = null;
+        }
+      } catch (reason) {
+        if (!cancelled) {
+          setError((reason as Error)?.message || String(reason));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [taskId]);
+
+  const task = payload?.task;
+  const subAgent = payload?.subAgent;
+  const klass = payload?.class;
+  const status = task?.status ?? "";
+  const pendingQuestion = payload?.pendingQuestion;
+
+  const transcript = useMemo(() => {
+    if (entries.length === 0) return null;
+    return entries.map((entry) => {
+      if (entry.kind === "user") {
+        return (
+          <div key={entry.id} className="task-preview-user">
+            {entry.text}
+          </div>
+        );
+      }
+      if (entry.kind === "assistant") {
+        return (
+          <AssistantView
+            key={entry.id}
+            entry={entry}
+            now={Date.now()}
+            history
+            latest={entry === entries[entries.length - 1]}
+          />
+        );
+      }
+      return null;
+    });
+  }, [entries]);
+
+  useEffect(() => {
+    const node = scrollRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [entries.length, summary, pendingQuestion]);
+
+  return createPortal(
+    <div
+      className="attachment-preview-overlay"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="attachment-preview-card task-preview-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("task.previewTitle", { id: taskId })}
+      >
+        <header className="attachment-preview-head">
+          <span className="attachment-preview-title">
+            {t("task.previewTitle", { id: taskId })}
+          </span>
+          <button
+            ref={closeRef}
+            type="button"
+            className="attachment-preview-close"
+            aria-label={t("common.close")}
+            title={t("common.close")}
+            onClick={onClose}
+          >
+            <X size={15} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </header>
+        <div className="attachment-preview-body task-preview-body" ref={scrollRef}>
+          {error ? <div className="attachment-preview-note">{error}</div> : null}
+          {!payload && !error ? (
+            <div className="attachment-preview-note">{t("task.loading")}</div>
+          ) : null}
+          {payload && task && subAgent && klass ? (
+            <>
+              <section className="task-preview-meta">
+                <div>
+                  <span className="task-preview-label">{t("task.subAgent")}</span>
+                  <span>
+                    #{subAgent.id} · {subAgent.name} · {subAgent.status}
+                  </span>
+                </div>
+                <div>
+                  <span className="task-preview-label">{t("task.class")}</span>
+                  <span>
+                    #{klass.id} · {klass.name}
+                    {klass.description ? ` · ${klass.description}` : ""}
+                  </span>
+                </div>
+                <div>
+                  <span className="task-preview-label">{t("task.status")}</span>
+                  <span>{status}</span>
+                </div>
+                <div>
+                  <span className="task-preview-label">{t("task.times")}</span>
+                  <span>
+                    {task.createdAt} → {task.updatedAt}
+                  </span>
+                </div>
+              </section>
+              <section className="task-preview-task">
+                <h4>{t("task.task")}</h4>
+                <div className="task-preview-task-text">{task.task}</div>
+              </section>
+              <section className="task-preview-chat">
+                <h4>{t("task.execution")}</h4>
+                <div className="task-preview-transcript">
+                  {transcript ?? (
+                    <div className="attachment-preview-note">
+                      {t("task.noTranscript")}
+                    </div>
+                  )}
+                  {pendingQuestion ? (
+                    <div className="task-preview-question">
+                      <span className="task-preview-question-head">
+                        {t("task.waitingUser")}
+                      </span>
+                      {pendingQuestion.questions.map((question) => (
+                        <div key={question.id}>
+                          {question.header ? (
+                            <strong>{question.header}: </strong>
+                          ) : null}
+                          {question.question}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {summary ? (
+                    <div className="task-preview-summary">
+                      {summary.title ? <h5>{summary.title}</h5> : null}
+                      <Markdown text={summary.text} />
+                      {summary.files.length > 0 ? (
+                        <div className="task-preview-files">
+                          <PresentedFiles files={summary.files} />
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}

@@ -53,18 +53,16 @@ pub use session::{
 pub use skills::{
     format_skill_invocation, format_skills_for_system_prompt, Skill, SkillCatalog, SkillTool,
 };
-pub use subagent::{
-    agent_message, register_subagent_tools, subagent_settled_notice, InterruptAgentTool,
-    ListAgentsTool, SendMessageTool, SubagentBackend, SubagentForkTool, SubagentInfo,
-    SubagentManager, SubagentSpec, SubagentStatus, SubagentTool, WaitAgentTool,
-};
+pub use subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus};
 pub use tool::{
     Tool, ToolCallRequest, ToolContext, ToolErrorInfo, ToolGate, ToolOutcome, ToolPipeline,
 };
 pub use tools::memory::{MemoryBackend, MemoryTool};
+pub use tools::orchestrator::{register_orchestrator_tools, OrchestratorBackend};
 pub use tools::product::{
     AskUserQuestionTool, QuestionAsker, ScheduleBackend, ScheduleCreateTool, ScheduleEditTool,
     ScheduleListTool, ScheduleViewTool, WebBackend, WebFetchTool, WebSearchTool,
 };
 pub use tools::sandbox_gate::{SandboxApproval, SandboxEscalationGate, SandboxEscalationRequest};
+pub use tools::worker::{PromoteBackend, PromoteTool, SummaryBackend, SummaryTool};
 pub use tools::{builtin_pipeline, register_builtin_tools, BuiltinToolOptions};
