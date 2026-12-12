@@ -12,7 +12,8 @@ import type {
   PlanCard,
   PresentedFile,
   ProcessBlock,
-  QuestionResult,
+  QuestionAnswer,
+  QuestionAsk,
   Step,
   TaskCard,
   ToolStep,
@@ -38,22 +39,12 @@ export function newAssistant(): AssistantEntry {
     planCards: [],
     taskCards: [],
     presented: [],
-    questions: [],
     citations: [],
     live: true,
     startedAt: Date.now(),
     finalized: false,
     turnCount: 0,
   };
-}
-
-/** Attach one settled question card to the row that owns the tool call. */
-export function addQuestionResult(
-  assistant: AssistantEntry,
-  question: QuestionResult,
-): AssistantEntry {
-  if (assistant.questions.some((value) => value.id === question.id)) return assistant;
-  return { ...assistant, questions: [...assistant.questions, question] };
 }
 
 /**
@@ -292,6 +283,46 @@ export function applyTodo(assistant: AssistantEntry, todos: TodoItem[]): Assista
     assistant,
     (step) => step.name === "todo_write",
     (step) => ({ ...step, todos }),
+  );
+}
+
+/**
+ * Bind a pending `question-ask` to the `ask_user_question` row that is
+ * currently blocked on it, so the settled Q&A lands in that process step.
+ * The live card itself is the composer overlay.
+ */
+export function bindQuestionAsk(
+  assistant: AssistantEntry,
+  ask: QuestionAsk,
+): AssistantEntry {
+  return updateLastToolStep(
+    assistant,
+    (step) => step.name === "ask_user_question" && step.running,
+    (step) => ({ ...step, ask }),
+  );
+}
+
+/**
+ * Settle the process row the moment the composer overlay is answered or
+ * cancelled, so the Q&A shows immediately instead of flashing the raw args
+ * until `tool-end`. A cancelled card keeps the same text the backend stores,
+ * which the settled renderer already reads as skipped.
+ */
+export function settleQuestionAsk(
+  assistant: AssistantEntry,
+  answers: QuestionAnswer[] | null,
+): AssistantEntry {
+  return updateLastToolStep(
+    assistant,
+    (step) => step.name === "ask_user_question" && step.running,
+    (step) => ({
+      ...step,
+      running: false,
+      ask: undefined,
+      isError: answers === null,
+      content:
+        answers === null ? "question was cancelled" : JSON.stringify({ answers }),
+    }),
   );
 }
 

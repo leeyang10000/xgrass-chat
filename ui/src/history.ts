@@ -9,9 +9,6 @@ import type {
   PlanCard,
   PresentedFile,
   ProcessBlock,
-  QuestionAnswer,
-  QuestionResult,
-  QuestionSpec,
   ScheduleRecord,
   SessionStats,
   Step,
@@ -21,7 +18,6 @@ import type {
   TodoItem,
   TurnBlock,
 } from "./types";
-import { answersSkipped, questionTitle } from "./question.ts";
 import { citationsFromDetails, mergeCitations } from "./citations.ts";
 import { planCardFromTool } from "./plan.ts";
 import { mergePresentedFiles, presentedFromTool } from "./present.ts";
@@ -157,90 +153,6 @@ export function taskCardFromDetails(
   };
 }
 
-function questionSpecs(value: unknown): QuestionSpec[] {
-  if (!Array.isArray(value)) return [];
-  const specs: QuestionSpec[] = [];
-  value.forEach((raw, index) => {
-    if (!raw || typeof raw !== "object") return;
-    const record = raw as Record<string, unknown>;
-    if (typeof record.question !== "string") return;
-    const options = Array.isArray(record.options)
-      ? record.options.flatMap((option) => {
-          if (!option || typeof option !== "object") return [];
-          const entry = option as Record<string, unknown>;
-          if (typeof entry.label !== "string") return [];
-          return [
-            {
-              label: entry.label,
-              description:
-                typeof entry.description === "string" ? entry.description : undefined,
-            },
-          ];
-        })
-      : [];
-    specs.push({
-      id:
-        typeof record.id === "string" && record.id.trim()
-          ? record.id
-          : `q${index + 1}`,
-      question: record.question,
-      header: typeof record.header === "string" ? record.header : "",
-      options,
-      multi_select: Boolean(record.multi_select),
-    });
-  });
-  return specs;
-}
-
-function questionAnswers(value: unknown): QuestionAnswer[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((raw) => {
-    if (!raw || typeof raw !== "object") return [];
-    const record = raw as Record<string, unknown>;
-    if (typeof record.id !== "string") return [];
-    const selected = Array.isArray(record.selected)
-      ? record.selected.filter((item): item is string => typeof item === "string")
-      : [];
-    return [{ id: record.id, selected }];
-  });
-}
-
-/**
- * Rebuild an answered or skipped `ask_user_question` from its tool record:
- * the call args carry the questions and the pretty-JSON result carries the
- * answers. A cancellation that had already shown a card still says skipped;
- * other failures never opened a card, so they stay plain tool steps.
- */
-function questionFromTool(tool: HistoryTool, timestamp: number): QuestionResult | null {
-  if (tool.name !== "ask_user_question") return null;
-  const questions = questionSpecs(tool.args?.questions);
-  if (questions.length === 0) return null;
-  let answers: QuestionAnswer[] = [];
-  let hasResult = false;
-  if (tool.content) {
-    try {
-      const parsed = JSON.parse(tool.content) as { answers?: unknown } | null;
-      if (parsed && typeof parsed === "object" && "answers" in parsed) {
-        answers = questionAnswers(parsed.answers);
-        hasResult = true;
-      }
-    } catch {
-      // A cancelled call reports plain text; the card still says skipped.
-    }
-  }
-  if (tool.isError && !hasResult && tool.content !== "question was cancelled") {
-    return null;
-  }
-  return {
-    id: tool.id,
-    title: questionTitle(questions),
-    questions,
-    answers,
-    skipped: answersSkipped(answers),
-    timestamp,
-  };
-}
-
 /**
  * One stored assistant message is one thinking/tool run followed by its reply.
  * Grouping keeps consecutive messages in one turn, but never reorders their
@@ -256,7 +168,6 @@ function messageBlocks(
   planCards: PlanCard[];
   taskCards: TaskCard[];
   presented: PresentedFile[];
-  questions: QuestionResult[];
   citations: Citation[];
 } {
   const blocks: TurnBlock[] = [];
@@ -264,7 +175,6 @@ function messageBlocks(
   const planCards: PlanCard[] = [];
   const taskCards: TaskCard[] = [];
   let presented: PresentedFile[] = [];
-  const questions: QuestionResult[] = [];
   let citations: Citation[] = [];
   const steps: Step[] = [];
   const base = `history-${prefix}${entryIndex}`;
@@ -294,10 +204,6 @@ function messageBlocks(
       presented = mergePresentedFiles(presented, files);
     }
     citations = mergeCitations(citations, citationsFromDetails(tool.details));
-    const question = questionFromTool(tool, item.timestamp);
-    if (question && !questions.some((value) => value.id === question.id)) {
-      questions.push(question);
-    }
     const taskCard = taskCardFromDetails(tool.details as
       | Record<string, unknown>
       | null
@@ -314,7 +220,7 @@ function messageBlocks(
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards, planCards, taskCards, presented, questions, citations };
+  return { blocks, cards, planCards, taskCards, presented, citations };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -387,7 +293,6 @@ export function historyToEntries(
           planCards: [],
           taskCards: [],
           presented: [],
-          questions: [],
           citations: [],
           live: false,
           startedAt: item.timestamp,
@@ -443,7 +348,7 @@ export function historyToEntries(
     }
 
     const entryIndex = index++;
-    const { blocks, cards, planCards, taskCards, presented, questions, citations } =
+    const { blocks, cards, planCards, taskCards, presented, citations } =
       messageBlocks(item, entryIndex, prefix);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
@@ -480,12 +385,6 @@ export function historyToEntries(
           ),
         ],
         presented: mergePresentedFiles(previous.presented, presented),
-        questions: [
-          ...previous.questions,
-          ...questions.filter(
-            (question) => !previous.questions.some((value) => value.id === question.id),
-          ),
-        ],
         citations: mergeCitations(previous.citations, citations),
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
@@ -503,7 +402,6 @@ export function historyToEntries(
       planCards,
       taskCards,
       presented,
-      questions,
       citations,
       live: false,
       startedAt: item.timestamp,

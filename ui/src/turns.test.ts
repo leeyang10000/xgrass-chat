@@ -7,7 +7,9 @@ import {
   applyDoneUsage,
   applySubagent,
   applyTodo,
+  bindQuestionAsk,
   newAssistant,
+  settleQuestionAsk,
   settleSubagent,
   updateTaskCard,
   withLatestAssistant,
@@ -298,6 +300,87 @@ test("worker text and tools never fold into the main dispatch row", () => {
   const settled = firstTool(assistant).subagent;
   assert.equal(settled?.status, "inactive");
   assert.equal(settled?.text, "Beijing is sunny");
+});
+
+test("a pending question binds to the running ask_user_question row", () => {
+  const assistant = assistantWith({
+    kind: "tool",
+    id: "q1",
+    name: "ask_user_question",
+    args: { questions: [{ id: "city", question: "查哪个城市？" }] },
+    content: "",
+    isError: false,
+    running: true,
+  });
+  const ask = {
+    requestId: "request-1",
+    questions: [{ id: "city", question: "查哪个城市？" }],
+  };
+  const next = bindQuestionAsk(assistant, ask);
+  assert.deepEqual(firstTool(next).ask, ask);
+});
+
+test("question binding ignores settled rows and other tools", () => {
+  const settled = assistantWith({
+    kind: "tool",
+    id: "q1",
+    name: "ask_user_question",
+    args: {},
+    content: "question was cancelled",
+    isError: true,
+    running: false,
+  });
+  const ask = { requestId: "request-1", questions: [] };
+  assert.equal(bindQuestionAsk(settled, ask), settled);
+
+  const read = assistantWith({
+    kind: "tool",
+    id: "r1",
+    name: "read",
+    args: {},
+    content: "",
+    isError: false,
+    running: true,
+  });
+  assert.equal(bindQuestionAsk(read, ask), read);
+});
+
+test("answering settles the inline row with the selected answers", () => {
+  let assistant = assistantWith({
+    kind: "tool",
+    id: "q1",
+    name: "ask_user_question",
+    args: { questions: [{ id: "city", question: "哪个城市？" }] },
+    content: "",
+    isError: false,
+    running: true,
+  });
+  assistant = bindQuestionAsk(assistant, {
+    requestId: "request-1",
+    questions: [{ id: "city", question: "哪个城市？" }],
+  });
+  const answers = [{ id: "city", selected: ["北京"] }];
+  const step = firstTool(settleQuestionAsk(assistant, answers));
+  assert.equal(step.running, false);
+  assert.equal(step.ask, undefined);
+  assert.equal(step.isError, false);
+  assert.deepEqual(JSON.parse(step.content), { answers });
+});
+
+test("cancelling settles the inline row as skipped", () => {
+  const assistant = assistantWith({
+    kind: "tool",
+    id: "q1",
+    name: "ask_user_question",
+    args: { questions: [{ id: "city", question: "哪个城市？" }] },
+    content: "",
+    isError: false,
+    running: true,
+  });
+  const step = firstTool(settleQuestionAsk(assistant, null));
+  assert.equal(step.running, false);
+  assert.equal(step.isError, true);
+  assert.equal(step.content, "question was cancelled");
 });
 
 test("a zero-token done still keeps route and timing", () => {

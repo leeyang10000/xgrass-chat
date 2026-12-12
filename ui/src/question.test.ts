@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answersFor, emptyDrafts, parseRecommendedLabel } from "./question.ts";
+import {
+  answersFor,
+  askUserQuestionView,
+  emptyDrafts,
+  parseRecommendedLabel,
+  questionFromTool,
+} from "./question.ts";
 import type { QuestionSpec } from "./types.ts";
 
 const city: QuestionSpec = {
@@ -49,4 +55,61 @@ test("a skipped question comes back with an empty selected list", () => {
   assert.deepEqual(answersFor([city], emptyDrafts([city])), [
     { id: "city", selected: [] },
   ]);
+});
+
+const ask = {
+  requestId: "request-1",
+  questions: [city],
+};
+
+test("a running bound row shows the pending question card", () => {
+  const view = askUserQuestionView(
+    {
+      id: "q1",
+      name: "ask_user_question",
+      args: { questions: [city] },
+      running: true,
+      ask,
+    },
+    ask,
+  );
+  assert.equal(view.kind, "pending");
+  if (view.kind !== "pending") return;
+  assert.equal(view.ask.requestId, "request-1");
+});
+
+test("a settled row shows the question and answers", () => {
+  const view = askUserQuestionView({
+    id: "q1",
+    name: "ask_user_question",
+    args: { questions: [city] },
+    content: JSON.stringify({ answers: [{ id: "city", selected: ["深圳"] }] }),
+    running: false,
+  });
+  assert.equal(view.kind, "result");
+  if (view.kind !== "result") return;
+  assert.equal(view.result.questions[0]?.question, "你想查哪个城市？");
+  assert.deepEqual(view.result.answers, [{ id: "city", selected: ["深圳"] }]);
+  assert.equal(view.result.skipped, false);
+});
+
+test("a failed ask that never opened stays a plain tool step", () => {
+  assert.equal(
+    askUserQuestionView({
+      id: "q1",
+      name: "ask_user_question",
+      args: { questions: [city] },
+      content: "NO_SUBAGENT_QUESTION",
+      isError: true,
+      running: false,
+    }).kind,
+    "none",
+  );
+  assert.equal(questionFromTool({
+    id: "q1",
+    name: "ask_user_question",
+    args: { questions: [city] },
+    content: "NO_SUBAGENT_QUESTION",
+    isError: true,
+  }, 0), null);
 });

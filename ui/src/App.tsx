@@ -15,7 +15,6 @@ import type {
   ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
-  QuestionResult,
   ScheduleRecord,
   SessionStats,
   SettingsView,
@@ -24,7 +23,6 @@ import type {
   WorkspaceMention,
 } from "./types";
 import { extractDraft } from "./mentions";
-import { answersSkipped, questionTitle } from "./question";
 import { parseCompactCommand, parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
@@ -52,7 +50,6 @@ import { Icon } from "./icons";
 import {
   addPlanCard,
   addPresentedFiles,
-  addQuestionResult,
   addTaskCard,
   appendText,
   appendThinking,
@@ -62,12 +59,14 @@ import {
   applyTodo,
   assistantSteps,
   assistantText,
+  bindQuestionAsk,
   finishThinking,
-  settleSubagent,
   jobToolStep,
   liveAssistantIndex,
   newAssistant,
   pushInject,
+  settleQuestionAsk,
+  settleSubagent,
   startThinking,
   startTool,
   startTurn,
@@ -106,21 +105,6 @@ function scheduleFromDetails(
   const schedules = details.schedules as ScheduleRecord[] | undefined;
   if (schedules && schedules.length === 1) return schedules[0];
   return null;
-}
-
-/** Build the transcript card for one answered (or skipped) question card. */
-function questionResult(
-  request: QuestionAsk,
-  answers: QuestionAnswer[],
-): QuestionResult {
-  return {
-    id: `question-${request.requestId}`,
-    title: questionTitle(request.questions),
-    questions: request.questions,
-    answers,
-    skipped: answersSkipped(answers),
-    timestamp: Date.now(),
-  };
 }
 
 /** Apply a live task update to whichever assistant turn owns that task card. */
@@ -823,22 +807,30 @@ export default function App() {
           ]);
           break;
 
-        case "question-ask":
+        case "question-ask": {
+          const ask: QuestionAsk = {
+            requestId: event.request_id,
+            questions: event.questions.map((item, itemIndex) => ({
+              id: item.id?.trim() || `q${itemIndex + 1}`,
+              question: item.question,
+              header: item.header ?? "",
+              options: item.options ?? [],
+              multi_select: Boolean(item.multi_select),
+            })),
+          };
           answeredQuestionRef.current = null;
-          setQuestionQueue((queue) => [
-            ...queue,
-            {
-              requestId: event.request_id,
-              questions: event.questions.map((item, itemIndex) => ({
-                id: item.id?.trim() || `q${itemIndex + 1}`,
-                question: item.question,
-                header: item.header ?? "",
-                options: item.options ?? [],
-                multi_select: Boolean(item.multi_select),
-              })),
-            },
-          ]);
+          setQuestionQueue((queue) => [...queue, ask]);
+          // Bind the running process row so the settled Q&A lands there
+          // after the composer overlay is answered.
+          setEntries((previous) =>
+            withLiveAssistant(
+              previous,
+              (assistant) => bindQuestionAsk(assistant, ask),
+              false,
+            ),
+          );
           break;
+        }
 
         case "tool-start":
           setEntries((previous) =>
@@ -886,6 +878,7 @@ export default function App() {
                 isError: Boolean(event.is_error),
                 running: false,
                 details: event.details || step.details,
+                ask: undefined,
               }));
               const withSchedule = schedule ? addCard(next, schedule) : next;
               const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
@@ -1374,7 +1367,7 @@ export default function App() {
       setFocusSignal((value) => value + 1);
       setEntries((previous) =>
         withLatestAssistant(previous, (assistant) =>
-          addQuestionResult(assistant, questionResult(request, answers)),
+          settleQuestionAsk(assistant, answers),
         ),
       );
       transport.answerQuestion(request.requestId, answers).catch(() => {
@@ -1394,7 +1387,7 @@ export default function App() {
     setFocusSignal((value) => value + 1);
     setEntries((previous) =>
       withLatestAssistant(previous, (assistant) =>
-        addQuestionResult(assistant, questionResult(request, [])),
+        settleQuestionAsk(assistant, null),
       ),
     );
     transport.cancelQuestion(request.requestId).catch(() => {
@@ -1679,14 +1672,14 @@ export default function App() {
         focusSignal={focusSignal}
         approval={approval}
         onAnswerApproval={answerApproval}
-        question={question}
         planReview={planReview}
         onAnswerPlanReview={answerPlanReview}
+        question={question}
+        onAnswerQuestion={answerQuestion}
+        onCancelQuestion={cancelQuestion}
         planActive={mode.active}
         onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
-        onAnswerQuestion={answerQuestion}
-        onCancelQuestion={cancelQuestion}
       />
 
       <UserTerminalPanel
