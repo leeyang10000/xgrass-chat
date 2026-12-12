@@ -4692,6 +4692,9 @@ fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::config::ThinkingLevel;
+    use xgrass_harness::llm::{
+        FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, StreamChunk,
+    };
     use xgrass_sandbox::SandboxMode;
 
     fn test_config(workdir: PathBuf) -> Config {
@@ -6193,6 +6196,199 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].1, SendMode::NextTurn);
         assert!(inbox[0].0.text("\n").contains("also check tomorrow"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Answers the first request with an `ask_user_question` tool call and then
+    /// parks forever: a worker stuck on a question the lead never answered.
+    struct AskThenParkAdapter {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for AskThenParkAdapter {
+        fn api(&self) -> &'static str {
+            "ask-then-park"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<LlmStream, LlmError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Ok(Box::pin(futures::stream::pending()));
+            }
+            let arguments = json!({
+                "questions": [{ "id": "q1", "question": "要继续吗？" }]
+            })
+            .to_string();
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(StreamChunk::BlockStart {
+                    index: 0,
+                    block_type: "tool-call".into(),
+                }),
+                Ok(StreamChunk::ToolCallDelta {
+                    index: 0,
+                    id: "ask-1".into(),
+                    name: Some("ask_user_question".into()),
+                    arguments_delta: arguments.clone(),
+                }),
+                Ok(StreamChunk::BlockEnd {
+                    index: 0,
+                    block: ContentBlock::ToolCall {
+                        id: "ask-1".into(),
+                        name: "ask_user_question".into(),
+                        arguments,
+                    },
+                }),
+                Ok(StreamChunk::Finish {
+                    reason: FinishReason::Stop,
+                    replay_state: None,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_steering_send_resumes_a_child_parked_on_a_question() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("run-child-resume").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+
+        let (env, route, profile, cwd, sessions) = {
+            let runtime = service.inner.runtime.read().unwrap();
+            let mut env = pipeline_env(&runtime, &service.inner);
+            let route = ProviderRoute {
+                id: "ask-then-park".into(),
+                api: "ask-then-park".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            };
+            let profile = ModelProfile {
+                id: "park-model".into(),
+                ..Default::default()
+            };
+            let mut llm = xgrass_harness::llm::LlmRuntime::new();
+            llm.register(Arc::new(AskThenParkAdapter {
+                calls: AtomicUsize::new(0),
+            }));
+            env.llm = Arc::new(llm);
+            env.route = route.clone();
+            env.profile = profile.clone();
+            let cwd = env.config.workdir.to_string_lossy().into_owned();
+            let sessions = SessionStoreConfig::new(env.config.data_dir.join("sessions"));
+            (env, route, profile, cwd, sessions)
+        };
+        let questions = QuestionBridge::default();
+        let runtime = Arc::new(crate::subagent_backend::SubAgentRuntime::new(
+            env,
+            route,
+            profile,
+            service.inner.classes.clone(),
+            service.inner.session_id.clone(),
+            service.inner.main_pool.clone(),
+            service.inner.main_pool_tx.clone(),
+            service.inner.after_dispatch_wait.clone(),
+            service.inner.interrupt_stop.clone(),
+            cwd.clone(),
+            sessions.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+            questions.clone(),
+        ));
+        runtime.attach();
+
+        let card = runtime.dispatch(sub.id, "查一下明天的安排").await.unwrap();
+        let task_id = card["taskId"].as_i64().expect("task id");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while questions.snapshot().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker never parked on its question");
+
+        let (old_token, _, _) = runtime.test_live_state(sub.id).expect("live child loop");
+        let started = Instant::now();
+        runtime
+            .send(sub.id, "不用问了，继续原来的任务", "now")
+            .await
+            .unwrap();
+        assert!(old_token.is_cancelled());
+
+        // The parked `run()` is dropped, the token is replaced and the
+        // follow-up leaves the external inbox for the child's next turn.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some((token, inbox, steering)) = runtime.test_live_state(sub.id) {
+                    if !token.is_cancelled() && inbox == 0 && !steering {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child did not resume after send");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // The follow-up is a real second turn in the child transcript.
+        let session_id = service
+            .inner
+            .classes
+            .get_task(task_id)
+            .unwrap()
+            .session_id
+            .expect("child session");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (_, events) = read_session_events(&sessions, Some(&cwd), &session_id).unwrap();
+                let followup = events
+                    .iter()
+                    .filter(|event| event.kind == "user/message")
+                    .any(|event| {
+                        serde_json::from_value::<Message>(event.data.clone())
+                            .map(|message| message.text("\n").contains("不用问了，继续原来的任务"))
+                            .unwrap_or(false)
+                    });
+                let turns = events
+                    .iter()
+                    .filter(|event| event.kind == "turn/start")
+                    .count();
+                if followup && turns >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("follow-up never became the next turn");
+
+        runtime.stop_subagent(sub.id);
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = service.inner.classes.get_task(task_id).unwrap().status;
+                if runtime.test_live_state(sub.id).is_none()
+                    && status != "running"
+                    && status != "waiting_user"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -876,17 +876,21 @@ impl AgentLoop {
                 cancel: Some(self.cancel.clone()),
                 plan_mode: false,
             };
-            let outcome = self
-                .pipeline
-                .execute(
-                    &ctx,
-                    &ToolCallRequest {
-                        id: call_id.clone(),
-                        name: name.clone(),
-                        arguments,
-                    },
-                )
-                .await;
+            let request = ToolCallRequest {
+                id: call_id.clone(),
+                name: name.clone(),
+                arguments,
+            };
+            // A tool may sit in an await the tool itself never cancels (an MCP
+            // round trip, a process that ignores the token). Race it with the
+            // turn token so cancel ends the step instead of waiting: the tool
+            // future is dropped and the child driver repairs the dangling call.
+            let cancel = self.cancel.clone();
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                outcome = self.pipeline.execute(&ctx, &request) => outcome,
+            };
             self.emit(AgentEvent::ToolEnd {
                 call_id: call_id.clone(),
                 name: name.clone(),
@@ -1925,6 +1929,58 @@ mod tests {
             .find(|event| event.kind == "turn/end")
             .expect("turn/end");
         assert_eq!(end.data["reason"]["kind"], "aborted");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_hung_tool_aborts_the_step_promptly() {
+        struct HangingTool;
+
+        #[async_trait]
+        impl Tool for HangingTool {
+            fn schema(&self) -> ToolSchema {
+                ToolSchema::new("hang", "Never finishes", json!({ "type": "object" }))
+            }
+
+            async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+                // Ignores `ctx.cancel` on purpose: only racing the tool future
+                // with the turn token can end this step.
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let (mut agent, _events) = setup(
+            "hung-tool",
+            vec![tool_response("c1", "hang", "{}"), text_response("after")],
+            false,
+        );
+        let mut pipeline = ToolPipeline::new();
+        pipeline.register(Arc::new(HangingTool));
+        agent.set_pipeline(pipeline);
+        let cancel = agent.cancel_token();
+        agent.followup(Message::user("run the tool"));
+        let started = Instant::now();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        agent.run().await.unwrap();
+        trigger.await.unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "aborted");
+        // The dropped tool future never produced a result.
+        assert!(!agent
+            .session()
+            .events()
+            .iter()
+            .any(|event| event.kind == "tool/result"));
     }
 
     #[tokio::test]
