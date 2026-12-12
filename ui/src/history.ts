@@ -131,10 +131,7 @@ function subagentFromDetails(
   };
 }
 
-export function taskCardFromDetails(
-  details: Record<string, unknown> | null | undefined,
-): TaskCard | undefined {
-  const raw = details?.taskCard;
+function taskCardFromRecord(raw: unknown): TaskCard | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
   if (typeof record.taskId !== "number" || typeof record.subAgentId !== "number") {
@@ -151,6 +148,26 @@ export function taskCardFromDetails(
     task: typeof record.task === "string" ? record.task : "",
     status: typeof record.status === "string" ? record.status : "pending",
   };
+}
+
+export function taskCardFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): TaskCard | undefined {
+  return taskCardFromRecord(details?.taskCard);
+}
+
+/** Every dispatch card on a result: the batch array, else the legacy singular. */
+export function taskCardsFromDetails(
+  details: Record<string, unknown> | null | undefined,
+): TaskCard[] {
+  const raw = details?.taskCards;
+  if (Array.isArray(raw) && raw.length > 0) {
+    return raw
+      .map(taskCardFromRecord)
+      .filter((card): card is TaskCard => Boolean(card));
+  }
+  const single = taskCardFromRecord(details?.taskCard);
+  return single ? [single] : [];
 }
 
 /**
@@ -204,12 +221,14 @@ function messageBlocks(
       presented = mergePresentedFiles(presented, files);
     }
     citations = mergeCitations(citations, citationsFromDetails(tool.details));
-    const taskCard = taskCardFromDetails(tool.details as
+    const dispatched = taskCardsFromDetails(tool.details as
       | Record<string, unknown>
       | null
       | undefined);
-    if (taskCard && !taskCards.some((value) => value.taskId === taskCard.taskId)) {
-      taskCards.push(taskCard);
+    for (const taskCard of dispatched) {
+      if (!taskCards.some((value) => value.taskId === taskCard.taskId)) {
+        taskCards.push(taskCard);
+      }
     }
   }
 

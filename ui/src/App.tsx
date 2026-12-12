@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
-import { historyToEntries, taskCardFromDetails } from "./history";
+import { historyToEntries, taskCardsFromDetails } from "./history";
 import type {
   ApprovalAsk,
   AssistantEntry,
@@ -795,6 +795,37 @@ export default function App() {
           break;
         }
 
+        case "subagent-report": {
+          const files = presentedFromDetails({ files: event.files });
+          setEntries((previous) => {
+            const withCard = updateTaskCardEntry(previous, event.task_id, {
+              status: "completed",
+            });
+            const live = liveAssistantIndex(withCard);
+            if (live !== -1) {
+              const next = [...withCard];
+              const assistant = next[live] as AssistantEntry;
+              const prefix = assistantText(assistant).trim() ? "\n\n" : "";
+              const withText = appendText(assistant, `${prefix}${event.summary}`);
+              next[live] = addPresentedFiles(withText, files);
+              return next;
+            }
+            // Continue / idle: the report is a settled reply of its own.
+            const report: AssistantEntry = {
+              ...newAssistant(),
+              live: false,
+              finalized: true,
+              stopReason: "stop",
+              durationMs: 0,
+              blocks: [
+                { kind: "text", id: uid("text"), text: event.summary },
+              ],
+            };
+            return [...withCard, addPresentedFiles(report, files)];
+          });
+          break;
+        }
+
         case "plan-review-ask":
           setPlanReviewQueue((queue) => [
             ...queue,
@@ -869,7 +900,7 @@ export default function App() {
               ? presentedFromDetails(event.details)
               : [];
           const citations = citationsFromDetails(event.details);
-          const taskCard = taskCardFromDetails(event.details);
+          const taskCards = taskCardsFromDetails(event.details);
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
               const next = updateTool(assistant, event.tool_call_id, (step) => ({
@@ -882,11 +913,11 @@ export default function App() {
               }));
               const withSchedule = schedule ? addCard(next, schedule) : next;
               const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
-              const withTask = taskCard ? addTaskCard(withPlan, taskCard) : withPlan;
+              const withTasks = taskCards.reduce(addTaskCard, withPlan);
               const withFiles =
                 presented.length > 0
-                  ? addPresentedFiles(withTask, presented)
-                  : withTask;
+                  ? addPresentedFiles(withTasks, presented)
+                  : withTasks;
               if (citations.length === 0) return withFiles;
               const merged = mergeCitations(withFiles.citations, citations);
               return merged === withFiles.citations

@@ -411,6 +411,80 @@ test("dispatch_task replay builds a task card", () => {
   assert.equal(entry.taskCards[0]?.status, "running");
 });
 
+test("a batched dispatch replays every task card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "dispatch_task",
+            args: { tasks: [] },
+            content: "queued",
+            details: {
+              taskCards: [
+                {
+                  taskId: 11,
+                  subAgentId: 3,
+                  subAgentName: "agent-1",
+                  classId: 2,
+                  className: "worker",
+                  task: "audit the repo",
+                  status: "running",
+                },
+                {
+                  taskId: 12,
+                  subAgentId: 4,
+                  subAgentName: "agent-2",
+                  classId: 2,
+                  className: "worker",
+                  task: "write the weekly report",
+                  status: "running",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(
+    entry.taskCards.map((card) => card.taskId),
+    [11, 12],
+  );
+});
+
+test("a persisted worker report restores the summary and file card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        text: "## 夜班结果\n\n全部完成。",
+        tools: [
+          {
+            id: "p1",
+            name: "present",
+            args: { files: [{ path: "/tmp/夜班.md" }] },
+            content: "Presented /tmp/夜班.md",
+            details: {
+              files: [{ path: "/tmp/夜班.md", description: "夜班安排" }],
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.blocks.some((block) => block.kind === "text" && block.text.includes("夜班结果")), true);
+  assert.deepEqual(entry.presented, [
+    { path: "/tmp/夜班.md", description: "夜班安排" },
+  ]);
+});
+
 test("a present tool restores its path and description in the turn", () => {
   const { entries } = historyToEntries(
     payload([

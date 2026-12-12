@@ -190,7 +190,10 @@ impl QuestionBridge {
     }
 }
 
-/// What a pooled sub-agent reminder is about.
+/// What a pooled sub-agent reminder is about. Completed and failed tasks no
+/// longer pool a reminder (their reports are written directly), but older
+/// sessions and future notice kinds still share this shape.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PoolNoticeKind {
     TaskDone,
@@ -296,10 +299,12 @@ fn render_pool_message(notices: &[PooledNotice]) -> Message {
     )
 }
 
-/// Log-only records produced outside the root agent that belong in the parent
-/// session. Reminders travel through the main message pool, not this log.
+/// Records produced outside the root agent that belong in the parent session.
+/// `Surface` appends a message the model and history both see (a worker report
+/// is an assistant reply plus its `present` result); `Log` stays replay-only.
 pub(crate) enum PendingRecord {
     Log(String, Value),
+    Surface(String, Value),
 }
 
 /// Background tasks queue records here; the root agent owns the session lease
@@ -346,6 +351,9 @@ struct Inner {
     main_pool: MainPool,
     main_pool_tx: mpsc::UnboundedSender<()>,
     main_pool_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
+    /// Live `afterDispatch == wait` flag. Read at dispatch so a settings change
+    /// applies without rebuilding the runtime.
+    after_dispatch_wait: Arc<AtomicBool>,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     plan_reviews: PlanReviewRegistry,
@@ -431,6 +439,8 @@ impl ChatService {
         )));
         let external = Arc::new(Mutex::new(Vec::new()));
         let pending_log: PendingLog = Arc::new(Mutex::new(Vec::new()));
+        let after_dispatch_wait =
+            Arc::new(AtomicBool::new(settings.after_dispatch_name() == "wait"));
         let runtime = build_runtime(
             config,
             db.clone(),
@@ -449,6 +459,7 @@ impl ChatService {
             subagent_questions.clone(),
             main_pool.clone(),
             main_pool_tx.clone(),
+            after_dispatch_wait.clone(),
             None,
         )
         .await?;
@@ -467,6 +478,7 @@ impl ChatService {
                 main_pool,
                 main_pool_tx,
                 main_pool_rx: Mutex::new(Some(main_pool_rx)),
+                after_dispatch_wait,
                 approvals,
                 questions,
                 plan_reviews,
@@ -548,6 +560,7 @@ impl ChatService {
             "palette": stored.palette,
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
+            "afterDispatch": stored.after_dispatch_name(),
             "fontSize": stored.font_size_px(),
             "transcriptView": stored.transcript_view_name(),
             "collapseTiming": stored.collapse_timing_name(),
@@ -567,6 +580,7 @@ impl ChatService {
         palette: Option<String>,
         locale: Option<String>,
         busy_send: Option<String>,
+        after_dispatch: Option<String>,
         font_size: Option<u32>,
         transcript_view: Option<String>,
         collapse_timing: Option<String>,
@@ -578,6 +592,7 @@ impl ChatService {
             palette,
             locale,
             busy_send,
+            after_dispatch,
             font_size: font_size.map(|size| size.to_string()),
             transcript_view,
             collapse_timing,
@@ -585,6 +600,9 @@ impl ChatService {
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
+        self.inner
+            .after_dispatch_wait
+            .store(settings.after_dispatch_name() == "wait", Ordering::SeqCst);
         *self.inner.settings.write().expect("settings lock") = settings;
         Ok(self.settings())
     }
@@ -1076,6 +1094,7 @@ impl ChatService {
             self.inner.subagent_questions.clone(),
             self.inner.main_pool.clone(),
             self.inner.main_pool_tx.clone(),
+            self.inner.after_dispatch_wait.clone(),
             Some(plan_active),
         )
         .await?;
@@ -1775,6 +1794,8 @@ impl ChatService {
             service.run_turn(messages).await;
             service.reset_cancel();
             service.inner.busy.store(false, Ordering::SeqCst);
+            // A wait-mode report can land just as the turn closes.
+            service.flush_pending_log_idle();
             // Reminders outrank stray external inputs; a turn that closed with
             // both waiting handles the pool first, then the oldest external one.
             service.try_drain_main_pool();
@@ -1820,6 +1841,9 @@ impl ChatService {
         tokio::spawn(async move {
             while rx.recv().await.is_some() {
                 service.try_drain_main_pool();
+                // Continue-mode worker reports wake this loop only to persist
+                // their assistant row; there is no pooled reminder to drain.
+                service.flush_pending_log_idle();
             }
         });
     }
@@ -1853,11 +1877,43 @@ impl ChatService {
             let mut queue = self.inner.pending_log.lock().expect("pending log lock");
             std::mem::take(&mut *queue)
         };
-        for PendingRecord::Log(kind, data) in pending {
-            if let Err(error) = session.append(kind, data, AppendOptions::default()) {
+        for record in pending {
+            let result = match record {
+                PendingRecord::Log(kind, data) => {
+                    session.append(kind, data, AppendOptions::default())
+                }
+                PendingRecord::Surface(kind, data) => {
+                    session.append_surface(kind, data, SurfaceOp::Append)
+                }
+            };
+            if let Err(error) = result {
                 warn!("pending session log event: {error}");
                 break;
             }
+        }
+    }
+
+    /// Flush background surface events (worker reports) while no turn owns the
+    /// session. Safe to call from the main-pool loop even when a turn is live.
+    fn flush_pending_log_idle(&self) {
+        if self.inner.busy.load(Ordering::SeqCst)
+            || self
+                .inner
+                .pending_log
+                .lock()
+                .expect("pending log lock")
+                .is_empty()
+        {
+            return;
+        }
+        let session_id = self.ensure_session_id();
+        let config = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            runtime.config.clone()
+        };
+        match self.open_session(&config, &session_id) {
+            Ok(mut session) => self.flush_pending_log(&mut session),
+            Err(error) => warn!("open session for pending report: {error}"),
         }
     }
 
@@ -2843,6 +2899,7 @@ async fn build_runtime(
     question_bridge: QuestionBridge,
     main_pool: MainPool,
     main_pool_tx: mpsc::UnboundedSender<()>,
+    after_dispatch_wait: Arc<AtomicBool>,
     initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -2949,6 +3006,7 @@ async fn build_runtime(
         session_id,
         main_pool,
         main_pool_tx,
+        after_dispatch_wait,
         config.workdir.to_string_lossy().into_owned(),
         SessionStoreConfig::new(config.data_dir.join("sessions")),
         pending_log,
@@ -3855,35 +3913,36 @@ fn main_system_prompt(config: &Config) -> String {
          file used as a note between tasks. A worker decides how to do the work.\n\
          - Unless the user explicitly asks for an openable document, spreadsheet, slide deck or \
          image, do not ask a worker to `write` or append a file just to store the answer. The \
-         answer belongs in `summary`; the user reads the task card. Do not dispatch a round just \
-         so that you can read a file afterwards.\n\
+         answer belongs in `summary`, and that summary appears in this chat. Do not dispatch a \
+         round just so that you can read a file afterwards.\n\
          - Anything that needs a command, a web page, a written file, or research goes to a worker \
          through `dispatch_task` (new work) or `send_subagent` (follow-ups). Do not explain what \
          you cannot run; dispatch the work and tell the user you are on it.\n\
          - Never tell the user you lack a shell, network access, file reading, a tool, or \
          permission; never mention a sandbox or a file policy; never ask the user to open or paste \
          a workspace file to see an answer; never dispatch another round just to copy file \
-         contents into a summary. The worker delivers the answer in the task card.\n\
+         contents into a summary. The worker's `summary` is delivered here as the reply.\n\
          - Use `memory` for lasting user facts and preferences.\n\
          - Use `date` for the current local time; do not guess the clock.\n\
          - Use `agent_class` to inspect or change reusable blueprints and `sub_agent` to manage \
          instances. Instances keep their class and task history between dispatches.\n\
-         - Use `dispatch_task` for new work. A task card appears in the transcript; open it to \
-         follow the worker's execution. Use `send_subagent` for follow-ups: queue waits for the \
-         next turn and now steers the next step.\n\
-         - After `dispatch_task` or `send_subagent` the worker runs on its own and the task card is \
-         the live view. Do not wait, poll, or keep thinking about it; end your turn. Put any \
-         acknowledgment in the same message as the tool call, not in a later one. After relaying a \
-         worker question with `ask_user_question`, stop as well: the answer already wakes the worker.\n\
+         - Use `dispatch_task` for new work. One call may list several tasks in `tasks`; they run \
+         in parallel on different instances (the same instance stays FIFO). A task card appears in \
+         the transcript for each. Use `send_subagent` for follow-ups: queue waits for the next turn \
+         and now steers the next step.\n\
+         - After `dispatch_task` or `send_subagent` the worker runs on its own. Do not wait, poll, \
+         or keep thinking about it; end your turn. Put any acknowledgment in the same message as \
+         the tool call, not in a later one. When the user chose to wait after dispatch, the tool \
+         result already carries each worker's summary after it finishes. After relaying a worker \
+         question with `ask_user_question`, stop as well: the answer already wakes the worker.\n\
          - Use `ask_user_question` yourself when you need a detail or decision only the user can \
          supply, such as which city to check; do not guess.\n\
          - When a sub-agent asks a question you receive a notice. Immediately call \
          `ask_user_question` with exactly the questions from that notice; never rewrite, merge or \
          answer them yourself.\n\
-         - Messages from sub-agents are reminders, not reports: they carry only ids, names and \
-         statuses, and several may arrive together after your current user turn. A done reminder \
-         is not the answer: point at the task card, or `read` an existing file and then write the \
-         answer in this chat. Never invent the report from the reminder.\n\
+         - A completed worker's `summary` is published in this chat as the reply, together with its \
+         presented files. Do not paraphrase, re-summarize or repeat it, and do not treat it as a \
+         prompt that needs an answer.\n\
          - Plan mode is a user-selected mode. It is on only when the \"## Plan mode\" section is \
          present. In Plan mode you may only list or get classes and sub-agents; dispatch, send and \
          class changes are blocked until the plan is approved.\n\
@@ -3940,10 +3999,9 @@ the filesystem tools.\n",
         "{base}\n\n## Finishing a task\n\
          - A task is complete only after you call `summary` and then `promote`. The runtime \
          refuses to mark the task completed until both calls succeed, so do not stop early.\n\
-         - `summary` is the report the user reads in the task preview. Write the complete result \
-         into its markdown body (numbers, comparisons, conclusions), not a pointer to a file. It \
-         never appears in the lead's chat, so do not rely on the lead to relay it and do not tell \
-         the lead to read a file.\n\
+         - `summary` is the report the user reads in the lead chat and the task preview. Write the \
+         complete result into its markdown body (numbers, comparisons, conclusions), not a pointer \
+         to a file. The lead does not need to relay it, so do not tell the lead to read a file.\n\
          - Do not `write` a markdown file just to keep a copy of the answer for the lead or the \
          user. Files are only for deliverables the user must open separately, as the tool section \
          describes.\n\
@@ -3968,8 +4026,8 @@ pub(crate) fn worker_delivery_rules() -> &'static str {
      - Do not `write` a markdown file just to keep a copy of an answer. `summary.files` and \
      `present` are only for deliverables the user must open on their own (Office documents, \
      spreadsheets, slide decks, images) or artifacts the preview cannot hold.\n\
-     - The lead cannot see your summary. Never ask the lead or the user to open a workspace file \
-     to read the result."
+     - The lead chat shows your `summary` and presented files directly. Never ask the lead or the \
+     user to open a workspace file to read the result."
 }
 
 fn ensure_provider_configured(config: &Config) -> Result<(), String> {
@@ -4925,7 +4983,10 @@ mod tests {
         assert!(prompt.contains("After relaying a worker question"));
         assert!(prompt.contains("Never tell the user you lack a shell"));
         assert!(prompt.contains("never ask the user to open or paste a workspace file"));
-        assert!(prompt.contains("point at the task card"));
+        assert!(prompt.contains("One call may list several tasks"));
+        assert!(prompt.contains("published in this chat as the reply"));
+        assert!(!prompt.contains("point at the task card"));
+        assert!(!prompt.contains("reminders, not reports"));
         assert!(prompt.contains("`read`"));
         assert!(prompt.contains("`read_image`"));
         assert!(prompt.contains("do not ask a worker to `write` or append a file just to store"));
@@ -4948,11 +5009,13 @@ mod tests {
         assert!(prompt.contains("Do not create a file just to hold an answer"));
         assert!(prompt.contains("Write the complete result"));
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
-        assert!(prompt.contains("never appears in the lead's chat"));
+        assert!(prompt.contains("the lead chat and the task preview"));
+        assert!(!prompt.contains("never appears in the lead's chat"));
         let rules = super::worker_delivery_rules();
         assert!(rules.contains("The answer the user sees is the `summary` markdown"));
         assert!(rules.contains("Do not `write` a markdown file just to keep a copy"));
-        assert!(rules.contains("Never ask the lead or the user to open a workspace file"));
+        assert!(rules.contains("The lead chat shows your `summary`"));
+        assert!(!rules.contains("The lead cannot see your summary"));
     }
 
     #[tokio::test]
@@ -5013,6 +5076,7 @@ mod tests {
             QuestionBridge::default(),
             Arc::new(Mutex::new(Vec::new())),
             mpsc::unbounded_channel().0,
+            Arc::new(AtomicBool::new(false)),
             None,
         )
         .await
@@ -5501,6 +5565,46 @@ mod tests {
         questions: Option<Vec<QuestionSpec>>,
     ) -> PooledNotice {
         PooledNotice::new(kind, 3, "agent-1", "sleeping", task, questions)
+    }
+
+    #[tokio::test]
+    async fn saving_after_dispatch_updates_the_live_wait_flag() {
+        let (service, root) = test_service("after-dispatch").await;
+        assert_eq!(service.settings()["afterDispatch"], "continue");
+        assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                Some("wait".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["afterDispatch"], "wait");
+        assert!(service.inner.after_dispatch_wait.load(Ordering::SeqCst));
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                Some("continue".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["afterDispatch"], "continue");
+        assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
