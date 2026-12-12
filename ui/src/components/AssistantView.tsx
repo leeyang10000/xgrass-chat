@@ -24,6 +24,7 @@ import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
 import { PresentedFiles } from "./PresentedFiles";
 import { TaskCard as TaskCardView } from "./TaskCard";
+import { TaskReportCard as TaskReportCardView } from "./TaskReportCard";
 import {
   MessageActions,
   ProcessGroupHeader,
@@ -157,6 +158,14 @@ export const AssistantView = memo(function AssistantView({
   const wasLive = useRef(live);
   const aborted = entry.stopReason === "aborted";
   const text = assistantText(entry);
+  const copyText = [
+    text,
+    ...entry.taskReports.map((report) =>
+      [report.title?.trim(), report.summary.trim()].filter(Boolean).join("\n\n"),
+    ),
+  ]
+    .filter((value) => value.trim())
+    .join("\n\n");
   const failed =
     !aborted &&
     (entry.stopReason === "error" ||
@@ -211,6 +220,16 @@ export const AssistantView = memo(function AssistantView({
         <div className="card-row card-row-stretch">
           {entry.taskCards.map((task) => (
             <TaskCardView key={`task-${task.taskId}`} card={task} />
+          ))}
+        </div>
+      ) : null}
+      {entry.taskReports.length > 0 ? (
+        <div className="card-row card-row-stretch">
+          {entry.taskReports.map((report) => (
+            <TaskReportCardView
+              key={`report-${report.taskId}`}
+              card={report}
+            />
           ))}
         </div>
       ) : null}
@@ -359,13 +378,18 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
-      {!live && !text.trim() && stepCount === 0 && !entry.error && !aborted ? (
+      {!live &&
+      !text.trim() &&
+      stepCount === 0 &&
+      entry.taskReports.length === 0 &&
+      !entry.error &&
+      !aborted ? (
         <div className="turn-error">{t("turn.empty")}</div>
       ) : null}
 
       {!live ? (
         <MessageActions
-          text={stripCitationLinks(text)}
+          text={stripCitationLinks(copyText)}
           timestamp={entry.startedAt}
           metrics={entry.metrics}
           durationMs={entry.durationMs}

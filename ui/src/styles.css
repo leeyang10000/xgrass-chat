@@ -3076,6 +3076,86 @@ button {
   }
 }
 
+/* --------------------------------------------------- task report card */
+
+.task-report-card {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 8px;
+  border: 0.5px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.02);
+  overflow: hidden;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.task-report-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--card-shadow);
+}
+
+.task-report-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+}
+
+.task-report-card[data-status="completed"] .plan-file-icon {
+  color: var(--green, #067647);
+  background: color-mix(in srgb, var(--green, #067647) 10%, transparent);
+}
+
+.task-report-card[data-status="failed"] .plan-file-icon {
+  color: var(--danger, #b42318);
+  background: color-mix(in srgb, var(--danger, #b42318) 10%, transparent);
+}
+
+.task-report-card .plan-file-meta[data-failed] {
+  color: var(--danger, #b42318);
+}
+
+.task-report-open {
+  background: transparent;
+  cursor: pointer;
+}
+
+.task-report-open:hover {
+  border-color: var(--blue-border);
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.task-report-body {
+  border-top: 0.5px solid var(--border);
+  padding: 12px 14px 14px;
+}
+
+.task-report-title {
+  margin-bottom: 8px;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 620;
+}
+
+.task-report-summary {
+  max-height: 360px;
+  overflow-y: auto;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.task-report-summary > :first-child {
+  margin-top: 0;
+}
+
+.task-report-summary > :last-child {
+  margin-bottom: 0;
+}
+
 .attachment-preview-card.task-preview-card {
   width: min(94vw, 920px);
   height: min(90vh, 880px);
