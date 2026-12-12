@@ -327,39 +327,21 @@ export function applySubagent(
     (step) => {
       const trace = step.subagent;
       if (!trace) return step;
-      let text = trace.text;
-      let tools = trace.tools;
-      let reason = trace.reason;
-      if (event === "text-delta" && typeof agent.text === "string") {
-        text += agent.text;
-      } else if (event === "tool-start" && typeof agent.tool === "string") {
-        tools = [...tools, { name: agent.tool, done: false }];
-      } else if (event === "tool-end" && typeof agent.tool === "string") {
-        const reversed = [...tools].reverse();
-        const offset = reversed.findIndex(
-          (tool) => tool.name === agent.tool && !tool.done,
-        );
-        if (offset === -1) {
-          tools = [...tools, { name: agent.tool, done: true }];
-        } else {
-          const target = tools.length - 1 - offset;
-          tools = tools.map((tool, index) =>
-            index === target ? { ...tool, done: true } : tool,
-          );
-        }
-      } else if (event === "error" && typeof agent.message === "string") {
-        text += `${text ? "\n" : ""}${agent.message}`;
-      } else if (event === "turn-end" && typeof agent.reason === "string") {
-        reason = agent.reason;
-      }
+      // The dispatch row only tracks coarse status. Worker text, reasoning and
+      // tool activity stay in TaskPreview (which subscribes to `subagent`
+      // itself) instead of folding into the main transcript.
+      const reason =
+        event === "turn-end" && typeof agent.reason === "string"
+          ? agent.reason
+          : trace.reason;
       return {
         ...step,
         subagent: {
           name,
           childId: trace.childId ?? childId,
           status,
-          text,
-          tools,
+          text: trace.text,
+          tools: trace.tools,
           reason,
         },
       };

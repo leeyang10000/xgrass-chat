@@ -208,20 +208,28 @@ function questionAnswers(value: unknown): QuestionAnswer[] {
 /**
  * Rebuild an answered or skipped `ask_user_question` from its tool record:
  * the call args carry the questions and the pretty-JSON result carries the
- * answers. Cancelled calls have no answers and read as skipped.
+ * answers. A cancellation that had already shown a card still says skipped;
+ * other failures never opened a card, so they stay plain tool steps.
  */
 function questionFromTool(tool: HistoryTool, timestamp: number): QuestionResult | null {
   if (tool.name !== "ask_user_question") return null;
   const questions = questionSpecs(tool.args?.questions);
   if (questions.length === 0) return null;
   let answers: QuestionAnswer[] = [];
+  let hasResult = false;
   if (tool.content) {
     try {
-      const parsed = JSON.parse(tool.content) as { answers?: unknown };
-      answers = questionAnswers(parsed?.answers);
+      const parsed = JSON.parse(tool.content) as { answers?: unknown } | null;
+      if (parsed && typeof parsed === "object" && "answers" in parsed) {
+        answers = questionAnswers(parsed.answers);
+        hasResult = true;
+      }
     } catch {
       // A cancelled call reports plain text; the card still says skipped.
     }
+  }
+  if (tool.isError && !hasResult && tool.content !== "question was cancelled") {
+    return null;
   }
   return {
     id: tool.id,

@@ -13,7 +13,7 @@ use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode};
@@ -1307,23 +1307,23 @@ impl ChatService {
     /// Wake the worker and release the composer card when the user keeps
     /// chatting instead of answering. `/name` stays literal text on the lead.
     fn resolve_ignored_question(&self) {
-        let Some(pending) = self.inner.subagent_questions.take() else {
-            return;
-        };
-        let sender = pending
-            .responder
-            .lock()
-            .expect("question responder lock")
-            .take();
-        if let Some(sender) = sender {
-            let _ = sender.send(WorkerQuestionOutcome {
-                answers: Vec::new(),
-                unanswered: true,
-                reason: Some("ignored".into()),
-            });
+        if let Some(pending) = self.inner.subagent_questions.take() {
+            let sender = pending
+                .responder
+                .lock()
+                .expect("question responder lock")
+                .take();
+            if let Some(sender) = sender {
+                let _ = sender.send(WorkerQuestionOutcome {
+                    answers: Vec::new(),
+                    unanswered: true,
+                    reason: Some("ignored".into()),
+                });
+            }
         }
-        // The main asker may still be waiting on its composer card; settle it
-        // so the lead turn can move on and pick up the queued message.
+        // The main asker may still be waiting on its composer card, whether it
+        // relays a worker question or the lead asked by itself; settle it so the
+        // lead turn can move on and pick up the queued message.
         let main_question = self
             .inner
             .questions
@@ -2265,6 +2265,9 @@ pub(crate) struct PipelineEnv {
     pub(crate) route: ProviderRoute,
     pub(crate) profile: ModelProfile,
     pub(crate) mcp: Arc<HarnessMcp>,
+    /// Main-session registry (its job notifier serves the lead). The lead has
+    /// no shell/job tools, so worker pipelines get a per-task registry instead.
+    #[allow(dead_code)]
     pub(crate) jobs: Arc<JobRegistryView>,
     pub(crate) pty: Arc<PtyManager>,
     pub(crate) todos: Arc<dyn TodoBackend>,
@@ -2408,6 +2411,7 @@ pub(crate) fn assemble_main_pipeline(
 /// registered; `ask_user_question`, `summary` and `promote` are mandatory.
 pub(crate) fn assemble_worker_pipeline(
     env: &PipelineEnv,
+    jobs: Arc<JobRegistryView>,
     class: &ClassRecord,
     asker: Arc<dyn QuestionAsker>,
     summary: Arc<dyn SummaryBackend>,
@@ -2416,7 +2420,7 @@ pub(crate) fn assemble_worker_pipeline(
     let mut pipeline = builtin_pipeline(BuiltinToolOptions {
         pwsh: cfg!(windows),
         read_image: env.supports_images,
-        jobs: Some(env.jobs.clone()),
+        jobs: Some(jobs.clone()),
     });
     pipeline.add_gate(Arc::new(SandboxEscalationGate::new(Arc::new(
         AutoDenyApproval {
@@ -2473,7 +2477,7 @@ pub(crate) fn assemble_worker_pipeline(
     xgrass_harness::mcp::register_resource_tools(&mut pipeline, env.mcp.clone());
     pipeline.add_dynamic(env.mcp.dynamic_provider_for(class.mcp.clone()));
     pipeline.add_gate(Arc::new(McpServerAllowlistGate::new(class.mcp.clone())));
-    register_terminal_tools(&mut pipeline, env.pty.clone(), Some(env.jobs.clone()));
+    register_terminal_tools(&mut pipeline, env.pty.clone(), Some(jobs));
     pipeline.register(Arc::new(SummaryTool::new(summary)));
     pipeline.register(Arc::new(PromoteTool::new(promote)));
 
@@ -3283,8 +3287,9 @@ impl SandboxApproval for UiSandboxApproval {
     }
 }
 
-/// How long a relayed worker question waits for the user before the worker is
-/// woken with `unanswered: timeout`.
+/// How long a composer question waits for the user. A relayed worker question
+/// is then woken with `unanswered: timeout`; a lead-originated card just
+/// returns that reason.
 const SUBAGENT_QUESTION_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct MainQuestionAsker {
@@ -3296,13 +3301,21 @@ struct MainQuestionAsker {
 
 #[async_trait]
 impl QuestionAsker for MainQuestionAsker {
-    async fn ask(&self, _questions: Value) -> Result<Value, String> {
-        // The lead may not invent a question: only a pending worker request can
-        // open a composer card, and its wording is enforced verbatim.
-        let pending = self
-            .bridge
-            .snapshot()
-            .ok_or_else(|| "NO_SUBAGENT_QUESTION".to_string())?;
+    async fn ask(&self, questions: Value) -> Result<Value, String> {
+        // A pending worker question is relayed verbatim. Without one the lead
+        // may ask the user directly; its own `questions` argument is the card.
+        let pending = self.bridge.snapshot();
+        let list = match &pending {
+            Some(pending) => pending.questions.clone(),
+            None => {
+                let list: Vec<QuestionSpec> = serde_json::from_value(questions)
+                    .map_err(|error| format!("invalid questions: {error}"))?;
+                if list.is_empty() {
+                    return Err("questions must be a non-empty array".into());
+                }
+                list
+            }
+        };
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.questions
@@ -3311,7 +3324,7 @@ impl QuestionAsker for MainQuestionAsker {
             .insert(request_id.clone(), tx);
         let _ = self.events.send(ChatEvent::QuestionAsk {
             request_id: request_id.clone(),
-            questions: pending.questions.clone(),
+            questions: list,
         });
         let reply = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(reply)) => reply,
@@ -3326,16 +3339,20 @@ impl QuestionAsker for MainQuestionAsker {
             }
         };
         let unanswered = reply.reason.as_deref() != Some("answered");
-        // A new user message may have settled the worker as `ignored` already;
-        // resolving is then a harmless no-op.
-        self.bridge.resolve(
-            &pending.request_id,
-            WorkerQuestionOutcome {
-                answers: reply.answers.clone(),
-                unanswered,
-                reason: reply.reason.clone(),
-            },
-        );
+        // Only a relayed worker question has a worker to wake. A lead-originated
+        // card just returns its answer.
+        if let Some(pending) = pending {
+            // A new user message may have settled the worker as `ignored`
+            // already; resolving is then a harmless no-op.
+            self.bridge.resolve(
+                &pending.request_id,
+                WorkerQuestionOutcome {
+                    answers: reply.answers.clone(),
+                    unanswered,
+                    reason: reply.reason.clone(),
+                },
+            );
+        }
         Ok(json!({
             "answers": reply.answers,
             "unanswered": unanswered,
@@ -3462,6 +3479,50 @@ impl PlanReviewer for UiPlanReviewer {
     }
 }
 
+/// Build the structured job view and the injected message the owning agent
+/// receives when a background job settles.
+fn job_notice(notification: &JobNotification) -> (Value, Message) {
+    let summary = format!(
+        "background job {} ({}) finished {}",
+        notification.job_id,
+        notification.kind,
+        notification.status.as_str()
+    );
+    let text = match &notification.inline_output {
+        Some(output) => format!("{summary}. Output:\n{output}"),
+        None => format!(
+            "background job {} ({}) finished {}. Read its output with job_output.",
+            notification.job_id,
+            notification.kind,
+            notification.status.as_str()
+        ),
+    };
+    let job = json!({
+        "jobId": notification.job_id,
+        "kind": notification.kind,
+        "label": notification.label,
+        "status": notification.status.as_str(),
+        "cause": notification.cause.as_str(),
+        "detail": notification.detail,
+        "output": notification.inline_output,
+    });
+    // Persist the same structured fields on the injected message so replay
+    // rebuilds the job card from `source.extra`, not from English prose.
+    // `jobKind` avoids colliding with `MessageSource.kind`.
+    let mut source = MessageSource::notice("tool-jobs", summary);
+    if let Some(job) = job.as_object() {
+        for (key, value) in job {
+            let key = match key.as_str() {
+                "kind" => "jobKind",
+                other => other,
+            };
+            source.extra.insert(key.to_string(), value.clone());
+        }
+    }
+    let message = Message::injected(source, vec![ContentBlock::text(text)]);
+    (job, message)
+}
+
 struct UiJobNotifier {
     events: broadcast::Sender<ChatEvent>,
     wakeup: mpsc::UnboundedSender<Message>,
@@ -3470,46 +3531,35 @@ struct UiJobNotifier {
 #[async_trait]
 impl JobNotifier for UiJobNotifier {
     async fn deliver(&self, notification: JobNotification) {
-        let summary = format!(
-            "background job {} ({}) finished {}",
-            notification.job_id,
-            notification.kind,
-            notification.status.as_str()
-        );
-        let text = match &notification.inline_output {
-            Some(output) => format!("{summary}. Output:\n{output}"),
-            None => format!(
-                "background job {} ({}) finished {}. Read its output with job_output.",
-                notification.job_id,
-                notification.kind,
-                notification.status.as_str()
-            ),
-        };
-        let job = json!({
-            "jobId": notification.job_id,
-            "kind": notification.kind,
-            "label": notification.label,
-            "status": notification.status.as_str(),
-            "cause": notification.cause.as_str(),
-            "detail": notification.detail,
-            "output": notification.inline_output,
-        });
-        let _ = self.events.send(ChatEvent::Job { job: job.clone() });
-        // Persist the same structured fields on the injected message so replay
-        // rebuilds the job card from `source.extra`, not from English prose.
-        // `jobKind` avoids colliding with `MessageSource.kind`.
-        let mut source = MessageSource::notice("tool-jobs", summary);
-        if let Some(job) = job.as_object() {
-            for (key, value) in job {
-                let key = match key.as_str() {
-                    "kind" => "jobKind",
-                    other => other,
-                };
-                source.extra.insert(key.to_string(), value.clone());
-            }
-        }
-        let message = Message::injected(source, vec![ContentBlock::text(text)]);
+        let (job, message) = job_notice(&notification);
+        let _ = self.events.send(ChatEvent::Job { job });
         let _ = self.wakeup.send(message);
+    }
+}
+
+/// Delivers one task's settled background jobs into that worker's own inbox.
+/// It never emits a main `ChatEvent::Job` and never wakes the lead; the child
+/// consumes the notice on its next turn.
+pub(crate) struct WorkerJobNotifier {
+    external: Arc<Mutex<Vec<(Message, SendMode)>>>,
+    notify: Arc<Notify>,
+}
+
+impl WorkerJobNotifier {
+    pub(crate) fn new(external: Arc<Mutex<Vec<(Message, SendMode)>>>, notify: Arc<Notify>) -> Self {
+        Self { external, notify }
+    }
+}
+
+#[async_trait]
+impl JobNotifier for WorkerJobNotifier {
+    async fn deliver(&self, notification: JobNotification) {
+        let (_, message) = job_notice(&notification);
+        self.external
+            .lock()
+            .expect("child external lock")
+            .push((message, SendMode::NextTurn));
+        self.notify.notify_one();
     }
 }
 
@@ -3797,6 +3847,8 @@ fn main_system_prompt(config: &Config) -> String {
          - Use `dispatch_task` for new work. A task card appears in the transcript; open it to \
          follow the worker's execution. Use `send_subagent` for follow-ups: queue waits for the \
          next turn and now steers the next step.\n\
+         - Use `ask_user_question` yourself when you need a detail or decision only the user can \
+         supply, such as which city to check; do not guess.\n\
          - When a sub-agent asks a question you receive a notice. Immediately call \
          `ask_user_question` with exactly the questions from that notice; never rewrite, merge or \
          answer them yourself.\n\
@@ -4799,6 +4851,8 @@ mod tests {
         assert!(prompt.contains("agent_class"));
         assert!(prompt.contains("sub_agent"));
         assert!(prompt.contains("ask_user_question"));
+        assert!(prompt.contains("Use `ask_user_question` yourself"));
+        assert!(prompt.contains("never rewrite, merge or answer them yourself"));
         assert!(prompt.contains("`date`"));
         assert!(prompt.contains("tool:orchestrator"));
         assert!(!prompt.contains("browse_documents"));
@@ -4988,6 +5042,7 @@ mod tests {
         let env = pipeline_env(&runtime, &service.inner);
         let pipeline = assemble_worker_pipeline(
             &env,
+            xgrass_harness::jobs::JobRegistry::new(None),
             &class,
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
@@ -5007,7 +5062,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_question_requires_a_pending_worker_request() {
+    async fn a_settled_worker_job_wakes_only_its_child_inbox() {
+        let external: Arc<Mutex<Vec<(Message, SendMode)>>> = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let notifier: Arc<dyn JobNotifier> =
+            Arc::new(WorkerJobNotifier::new(external.clone(), notify.clone()));
+        let jobs = xgrass_harness::jobs::JobRegistry::new(Some(notifier));
+        // Stands in for the main transcript channel: the worker notifier has no
+        // handle to it, so a settled job must never surface a `ChatEvent::Job`.
+        let (_main_events, mut main_rx) = broadcast::channel::<ChatEvent>(8);
+        jobs.start("bash", "weather fetch", |_job| async {
+            xgrass_harness::jobs::JobCompletion::completed(0, "Beijing: sunny")
+        });
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("worker job notifier should wake the child");
+
+        let queued = external.lock().unwrap();
+        assert_eq!(queued.len(), 1);
+        let (message, mode) = &queued[0];
+        assert_eq!(*mode, SendMode::NextTurn);
+        assert_eq!(message.source().kind, "tool-jobs");
+        assert_eq!(message.source().extra["jobId"], jobs.list()[0].id());
+        assert!(message.text("\n").contains("Beijing: sunny"));
+        drop(queued);
+
+        assert!(matches!(
+            main_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lead_question_opens_a_card_without_a_worker() {
+        let (events, mut event_rx) = broadcast::channel(8);
+        let bridge = QuestionBridge::default();
+        let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let asker = Arc::new(MainQuestionAsker {
+            events,
+            questions: registry.clone(),
+            bridge: bridge.clone(),
+            timeout: Duration::from_secs(5),
+        });
+        let task = tokio::spawn(async move {
+            asker
+                .ask(json!([{
+                    "id": "city",
+                    "question": "查哪个城市的天气？",
+                    "header": "选择城市",
+                    "options": [{ "label": "北京" }],
+                }]))
+                .await
+        });
+        let ChatEvent::QuestionAsk {
+            request_id,
+            questions,
+        } = event_rx.recv().await.unwrap()
+        else {
+            panic!("expected QuestionAsk");
+        };
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].question, "查哪个城市的天气？");
+        registry
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+            .unwrap()
+            .send(QuestionReply::answered(vec![QuestionAnswer {
+                id: "city".into(),
+                selected: vec!["北京".into()],
+            }]))
+            .unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result["unanswered"], false);
+        assert_eq!(result["answers"][0]["selected"][0], "北京");
+        assert!(bridge.snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_relayed_question_keeps_the_worker_wording() {
+        let (events, mut event_rx) = broadcast::channel(8);
+        let bridge = QuestionBridge::default();
+        let (worker_rx, _) = pending_question(&bridge);
+        let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let asker = Arc::new(MainQuestionAsker {
+            events,
+            questions: registry.clone(),
+            bridge,
+            timeout: Duration::from_secs(5),
+        });
+        let task = tokio::spawn(async move {
+            asker
+                .ask(json!([{ "id": "other", "question": "Lead wording" }]))
+                .await
+        });
+        let ChatEvent::QuestionAsk {
+            request_id,
+            questions,
+        } = event_rx.recv().await.unwrap()
+        else {
+            panic!("expected QuestionAsk");
+        };
+        assert_eq!(questions[0].question, "Which file?");
+        registry
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+            .unwrap()
+            .send(QuestionReply::unanswered("skipped"))
+            .unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result["reason"], "skipped");
+        assert_eq!(worker_rx.await.unwrap().reason.as_deref(), Some("skipped"));
+    }
+
+    #[tokio::test]
+    async fn a_lead_question_needs_a_valid_question_list() {
         let (events, _) = broadcast::channel(8);
         let asker = MainQuestionAsker {
             events,
@@ -5015,8 +5185,42 @@ mod tests {
             bridge: QuestionBridge::default(),
             timeout: Duration::from_millis(30),
         };
-        let error = asker.ask(json!({})).await.unwrap_err();
-        assert_eq!(error, "NO_SUBAGENT_QUESTION");
+        assert!(asker
+            .ask(json!({}))
+            .await
+            .unwrap_err()
+            .starts_with("invalid questions"));
+        assert_eq!(
+            asker.ask(json!([])).await.unwrap_err(),
+            "questions must be a non-empty array"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignoring_a_lead_question_settles_the_main_card() {
+        let (service, root) = test_service("lead-question-ignored").await;
+        let mut events = service.inner.events.subscribe();
+        let asker = Arc::new(MainQuestionAsker {
+            events: service.inner.events.clone(),
+            questions: service.inner.questions.clone(),
+            bridge: service.inner.subagent_questions.clone(),
+            timeout: Duration::from_secs(5),
+        });
+        let task = tokio::spawn(async move {
+            asker
+                .ask(json!([{ "id": "city", "question": "查哪个城市的天气？" }]))
+                .await
+        });
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event, ChatEvent::QuestionAsk { .. }));
+        // A new user message must settle a lead card even though no worker is
+        // waiting.
+        service.resolve_ignored_question();
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result["reason"], "ignored");
+        assert_eq!(result["unanswered"], true);
+        assert!(service.inner.questions.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn pending_question(

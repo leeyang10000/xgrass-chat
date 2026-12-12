@@ -726,6 +726,31 @@ test("an answered question becomes its own card", () => {
   assert.equal(card.timestamp, 77);
 });
 
+test("a failed ask that never opened a card stays a plain tool step", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "q1",
+            name: "ask_user_question",
+            args: {
+              questions: [{ id: "city", question: "查哪个城市的天气？" }],
+            },
+            content: "NO_SUBAGENT_QUESTION",
+            isError: true,
+          },
+        ],
+      }),
+    ]),
+  );
+
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.questions.length, 0);
+});
+
 test("a skipped question card survives a reload", () => {
   const { entries } = historyToEntries(
     payload([

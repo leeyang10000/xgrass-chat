@@ -20,6 +20,7 @@ use tracing::warn;
 
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndReason};
 use xgrass_harness::host::{HostShell, StdHostShell};
+use xgrass_harness::jobs::{JobNotifier, JobRegistry};
 use xgrass_harness::llm::{ContentBlock, Message, ModelProfile, ProviderRoute};
 use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig};
 use xgrass_harness::subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus};
@@ -31,7 +32,8 @@ use crate::agent_class::{
 };
 use crate::chat::{
     assemble_worker_pipeline, class_skill_catalog, KbCompactionArchiver, MainPool, PendingLog,
-    PendingRecord, PipelineEnv, PoolNoticeKind, PooledNotice, QuestionBridge, WorkerQuestionAsker,
+    PendingRecord, PipelineEnv, PoolNoticeKind, PooledNotice, QuestionBridge, WorkerJobNotifier,
+    WorkerQuestionAsker,
 };
 use crate::events::ChatEvent;
 
@@ -205,11 +207,22 @@ impl SubAgentRuntime {
                 task_id: task.id,
                 name: sub.name.clone(),
             });
-        let pipeline =
-            assemble_worker_pipeline(&self.env, &class, asker, task_tools.clone(), task_tools);
-
         let external: Arc<Mutex<Vec<(Message, SendMode)>>> = Arc::new(Mutex::new(Vec::new()));
         let notify = Arc::new(Notify::new());
+        // This task owns its jobs: a settled background job wakes only this
+        // child, never the lead or the main transcript.
+        let job_notifier: Arc<dyn JobNotifier> =
+            Arc::new(WorkerJobNotifier::new(external.clone(), notify.clone()));
+        let jobs = JobRegistry::new(Some(job_notifier));
+        let pipeline = assemble_worker_pipeline(
+            &self.env,
+            jobs,
+            &class,
+            asker,
+            task_tools.clone(),
+            task_tools,
+        );
+
         let cancel = CancellationToken::new();
         let handle = LiveHandle {
             sub_agent_id: sub.id,
