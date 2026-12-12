@@ -526,7 +526,13 @@ impl SubAgentRuntime {
                 outcome = "interrupted";
                 break;
             }
-            let result = agent.run().await;
+            // A step can be stuck in an await that its own cancel checks do
+            // not reach (a tool call, an MCP request, an adapter that ignores
+            // the token). Drop the whole `run()` on cancel so a steering send
+            // always gets the loop back instead of waiting for the model to
+            // finish the task on its own.
+            let token = handle.cancel_token();
+            let result = run_until_cancelled(&token, agent.run()).await;
             if handle.is_cancelled() {
                 if handle.resume_if_steering(&mut agent) {
                     continue;
@@ -534,6 +540,10 @@ impl SubAgentRuntime {
                 outcome = "interrupted";
                 break;
             }
+            // The cancel branch only fires together with `is_cancelled` above.
+            let Some(result) = result else {
+                continue;
+            };
             if let Err(error) = result {
                 warn!(
                     "worker task {} ended with an LLM error: {error}",
@@ -965,6 +975,23 @@ impl SubAgentRuntime {
         (external, cancel, steering)
     }
 
+    /// Test view of a live loop: the token it currently observes, how many
+    /// messages still wait in the external inbox, and the steering flag.
+    #[cfg(test)]
+    pub(crate) fn test_live_state(
+        &self,
+        sub_agent_id: i64,
+    ) -> Option<(CancellationToken, usize, bool)> {
+        let live = self.live.lock().ok()?;
+        let handle = live.get(&sub_agent_id)?;
+        let inbox = handle.external.lock().ok()?.len();
+        Some((
+            handle.cancel_token(),
+            inbox,
+            handle.steering.load(Ordering::SeqCst),
+        ))
+    }
+
     /// Interrupt every live worker. The stop button and `abort` use this same
     /// path, so the General setting applies to both.
     pub(crate) fn interrupt_all(&self) {
@@ -1232,6 +1259,21 @@ fn skill_from_value(value: &Value) -> Option<ClassSkill> {
             .unwrap_or_default()
             .to_string(),
     })
+}
+
+/// Await one `run()` but abandon it as soon as `token` is cancelled. A child
+/// step may be parked in an await its own selects cannot reach, so dropping the
+/// future is the only way to hand the loop back for a steering follow-up.
+/// `None` means the cancel won the race and the run was dropped.
+async fn run_until_cancelled<F, T>(token: &CancellationToken, run: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => None,
+        value = run => Some(value),
+    }
 }
 
 fn stop_reason(reason: &TurnEndReason) -> &'static str {
@@ -1618,6 +1660,22 @@ mod tests {
             });
         assert_eq!(repaired, Some(true));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stuck_run_is_dropped_as_soon_as_the_token_is_cancelled() {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        // The fake `run()` never resolves. Without the select, the child loop
+        // would stay parked here forever and never read its inbox.
+        let result = run_until_cancelled(&token, std::future::pending::<()>()).await;
+        assert!(result.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
