@@ -328,6 +328,31 @@ impl SubAgentRuntime {
     /// nudge the worker to finish the original task. No new task row and no
     /// second copy of the original instruction: the resumed log already has it.
     fn resume_task(self: &Arc<Self>, task: &TaskRecord, session_id: &str) -> Result<(), String> {
+        self.reopen_task(
+            task,
+            session_id,
+            "上次应用异常退出，任务被中断。请检查已完成的部分，从停下的地方继续完成原任务；完成后照常调用 `summary` 和 `promote`。",
+        )
+    }
+
+    /// Reopen an interrupted or waiting task because the user asked to
+    /// continue it. The user's message becomes the next-turn nudge; the task
+    /// id, child session and `tasks/{id}` directory all stay the same.
+    fn resume_interrupted(
+        self: &Arc<Self>,
+        task: &TaskRecord,
+        session_id: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        self.reopen_task(task, session_id, message)
+    }
+
+    fn reopen_task(
+        self: &Arc<Self>,
+        task: &TaskRecord,
+        session_id: &str,
+        nudge: &str,
+    ) -> Result<(), String> {
         let mut session = Session::open(self.session_store.clone(), Some(&self.cwd), session_id)
             .map_err(|error| format!("reopen task {} session {session_id}: {error}", task.id))?;
         repair_dangling_tool_calls(&mut session)?;
@@ -338,13 +363,7 @@ impl SubAgentRuntime {
             sub,
             class,
             session,
-            Some((
-                agent_message(
-                    "lead",
-                    "上次应用异常退出，任务被中断。请检查已完成的部分，从停下的地方继续完成原任务；完成后照常调用 `summary` 和 `promote`。",
-                ),
-                SendMode::NextTurn,
-            )),
+            Some((agent_message("lead", nudge), SendMode::NextTurn)),
         )
     }
 
@@ -974,22 +993,82 @@ impl SubAgentRuntime {
         wait_for_task_ids(ids, &self.finished, &self.done_notify).await;
     }
 
+    /// Deliver to a live loop, resume an interrupted task the user wants to
+    /// continue, or dispatch new work. A `task_id` targets one specific task;
+    /// omitting it resumes the instance's latest interrupted task.
     pub(crate) async fn deliver(
         self: &Arc<Self>,
         sub_agent_id: i64,
+        task_id: Option<i64>,
         message: &str,
         mode: &str,
     ) -> Result<Value, String> {
-        let live = self
+        let live_task = self
             .live
             .lock()
             .expect("live agents lock")
-            .contains_key(&sub_agent_id);
-        if live {
-            <Self as SubagentBackend>::send(self, sub_agent_id, message, mode).await
-        } else {
-            self.dispatch(sub_agent_id, message).await
+            .get(&sub_agent_id)
+            .map(|handle| handle.task_id.load(Ordering::SeqCst));
+        if let Some(live_task) = live_task {
+            // One loop per instance. Steering a different task would silently
+            // retarget the message into the running task, so refuse instead;
+            // the queued task starts when the live loop settles.
+            if let Some(target) = task_id {
+                if target != live_task {
+                    return Err(format!(
+                        "sub-agent {sub_agent_id} is already running task {live_task}; task {target} waits behind it"
+                    ));
+                }
+            }
+            return <Self as SubagentBackend>::send(self, sub_agent_id, message, mode).await;
         }
+
+        let target = match task_id {
+            Some(id) => {
+                let task = self.classes.get_task(id)?;
+                if task.sub_agent_id != sub_agent_id {
+                    return Err(format!(
+                        "task {id} belongs to sub-agent {}, not {sub_agent_id}",
+                        task.sub_agent_id
+                    ));
+                }
+                Some(task)
+            }
+            None => self.classes.latest_task_for_sub_agent(sub_agent_id)?,
+        };
+        if let Some(task) = target {
+            let resumable = matches!(task.status.as_str(), "interrupted" | "waiting_user");
+            if let Some(session_id) = task.session_id.as_deref() {
+                if resumable {
+                    return self.resume_delivery(&task, session_id, message, mode);
+                }
+            }
+        }
+        self.dispatch(sub_agent_id, message).await
+    }
+
+    /// Start a resumed task without creating a task card or a task row.
+    fn resume_delivery(
+        self: &Arc<Self>,
+        task: &TaskRecord,
+        session_id: &str,
+        message: &str,
+        mode: &str,
+    ) -> Result<Value, String> {
+        self.resume_interrupted(task, session_id, message)?;
+        // `start_child` already emitted the Subagent event that flips the
+        // existing card to running. No `taskCard` here: the resumed task must
+        // not look like a freshly dispatched one on a new transcript row.
+        let task = self.classes.get_task(task.id)?;
+        Ok(json!({
+            "subAgentId": task.sub_agent_id,
+            "delivered": true,
+            "resumed": true,
+            "mode": mode,
+            "taskId": task.id,
+            "status": task.status,
+            "message": message,
+        }))
     }
 
     /// The effective interrupt behavior, so the lead's tool result matches it.
@@ -2192,10 +2271,13 @@ impl OrchestratorBackend for Orchestrator {
     async fn send_subagent(
         &self,
         sub_agent_id: i64,
+        task_id: Option<i64>,
         message: &str,
         mode: &str,
     ) -> Result<Value, String> {
-        self.runtime.deliver(sub_agent_id, message, mode).await
+        self.runtime
+            .deliver(sub_agent_id, task_id, message, mode)
+            .await
     }
 
     async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {

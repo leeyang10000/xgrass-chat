@@ -4035,6 +4035,11 @@ fn main_system_prompt(config: &Config) -> String {
          - Use `date` for the current local time; do not guess the clock.\n\
          - Use `agent_class` to inspect or change reusable blueprints and `sub_agent` to manage \
          instances. Instances keep their class and task history between dispatches.\n\
+         - When the user asks to continue / 继续 an interrupted or waiting task, call \
+         `send_subagent` with that instance and its `task_id`. That reopens the same task, child \
+         session and `tasks/{{task_id}}` directory. Do not call `dispatch_task` for it: dispatch \
+         always creates a new task card. Omit `task_id` only when the instance's latest task is \
+         the interrupted one.\n\
          - Use `dispatch_task` for new work. One call may list several tasks in `tasks`; they run \
          in parallel on different instances (the same instance stays FIFO). A task card appears in \
          the transcript for each. Use `send_subagent` for follow-ups; the message is delivered \
@@ -5198,6 +5203,10 @@ mod tests {
         assert!(prompt.contains("never ask the user to open or paste a workspace file"));
         assert!(prompt.contains("Use `send_subagent` for follow-ups; the message is delivered"));
         assert!(prompt.contains("immediately"));
+        assert!(prompt.contains("continue / 继续 an interrupted or waiting task"));
+        assert!(prompt.contains("call `send_subagent` with that instance and its `task_id`"));
+        assert!(prompt.contains("Do not call `dispatch_task` for it"));
+        assert!(prompt.contains("Omit `task_id` only when the instance's latest task is"));
         assert!(prompt.contains("One call may list several tasks"));
         assert!(prompt.contains("published in this chat as the reply"));
         assert!(!prompt.contains("point at the task card"));
@@ -6400,6 +6409,303 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
+        .await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Parks every model call forever so a resumed worker stays live without
+    /// calling a real provider.
+    struct ParkWorkerAdapter;
+
+    #[async_trait]
+    impl LlmAdapter for ParkWorkerAdapter {
+        fn api(&self) -> &'static str {
+            "park-worker"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<LlmStream, LlmError> {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    /// A standalone worker runtime over the service's stores, wired to the
+    /// parking adapter. Tests call it directly instead of going through the
+    /// lead model.
+    fn test_worker_runtime(
+        service: &ChatService,
+    ) -> (
+        Arc<crate::subagent_backend::SubAgentRuntime>,
+        String,
+        SessionStoreConfig,
+    ) {
+        let (env, route, profile, cwd, sessions) = {
+            let runtime = service.inner.runtime.read().unwrap();
+            let mut env = pipeline_env(&runtime, &service.inner);
+            let route = ProviderRoute {
+                id: "park-worker".into(),
+                api: "park-worker".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            };
+            let profile = ModelProfile {
+                id: "park-worker".into(),
+                ..Default::default()
+            };
+            let mut llm = xgrass_harness::llm::LlmRuntime::new();
+            llm.register(Arc::new(ParkWorkerAdapter));
+            env.llm = Arc::new(llm);
+            env.route = route.clone();
+            env.profile = profile.clone();
+            let cwd = env.config.workdir.to_string_lossy().into_owned();
+            let sessions = SessionStoreConfig::new(env.config.data_dir.join("sessions"));
+            (env, route, profile, cwd, sessions)
+        };
+        let runtime = Arc::new(crate::subagent_backend::SubAgentRuntime::new(
+            env,
+            route,
+            profile,
+            service.inner.classes.clone(),
+            service.inner.session_id.clone(),
+            service.inner.main_pool.clone(),
+            service.inner.main_pool_tx.clone(),
+            service.inner.after_dispatch_wait.clone(),
+            service.inner.interrupt_stop.clone(),
+            cwd.clone(),
+            sessions.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+            QuestionBridge::default(),
+        ));
+        runtime.attach();
+        (runtime, cwd, sessions)
+    }
+
+    async fn wait_for_no_live(
+        runtime: &crate::subagent_backend::SubAgentRuntime,
+        classes: &crate::agent_class::ClassStore,
+        sub_agent_id: i64,
+        task_id: i64,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = classes.get_task(task_id).unwrap().status;
+                if runtime.test_live_state(sub_agent_id).is_none()
+                    && status != "running"
+                    && status != "waiting_user"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker did not settle");
+    }
+
+    #[tokio::test]
+    async fn a_send_after_interrupt_resumes_the_same_task_and_session() {
+        let (service, root) = test_service("resume-same-task").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, _, _) = test_worker_runtime(&service);
+
+        let card = runtime.dispatch(sub.id, "写周报").await.unwrap();
+        let task_id = card["taskId"].as_i64().expect("task id");
+        let session_id = service
+            .inner
+            .classes
+            .get_task(task_id)
+            .unwrap()
+            .session_id
+            .expect("child session");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.test_live_state(sub.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker never started");
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, task_id).await;
+
+        let result = runtime
+            .deliver(sub.id, None, "31 继续执行", "now")
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], task_id);
+        assert_eq!(result["resumed"], true);
+        assert_eq!(result["status"], "running");
+        assert!(result.get("taskCard").is_none());
+
+        let task = service.inner.classes.get_task(task_id).unwrap();
+        assert_eq!(task.status, "running");
+        assert_eq!(task.session_id.as_deref(), Some(session_id.as_str()));
+        // No second task row: the interrupted #31 is the one running again.
+        let tasks = service
+            .inner
+            .classes
+            .list_tasks(TaskFilter {
+                sub_agent_id: Some(sub.id),
+                ..TaskFilter::default()
+            })
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, task_id);
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, task_id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_send_after_completion_still_dispatches_a_new_task() {
+        let (service, root) = test_service("resume-after-complete").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, cwd, sessions) = test_worker_runtime(&service);
+
+        let completed = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "第一版周报")
+            .unwrap();
+        drop(
+            Session::create(sessions, SessionHeader::new("completed-session", Some(cwd))).unwrap(),
+        );
+        service
+            .inner
+            .classes
+            .set_task_session(completed.id, "completed-session")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(completed.id, "completed")
+            .unwrap();
+
+        let result = runtime
+            .deliver(sub.id, None, "再写一版", "now")
+            .await
+            .unwrap();
+        let new_id = result["taskId"].as_i64().expect("new task id");
+        assert_ne!(new_id, completed.id);
+        assert_eq!(result["resumed"], Value::Null);
+        let task = service.inner.classes.get_task(new_id).unwrap();
+        assert_eq!(task.status, "running");
+        assert_ne!(task.session_id.as_deref(), Some("completed-session"));
+        assert_eq!(
+            service.inner.classes.get_task(completed.id).unwrap().status,
+            "completed"
+        );
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, new_id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_task_id_targets_an_older_interrupted_task() {
+        let (service, root) = test_service("resume-task-id").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, cwd, sessions) = test_worker_runtime(&service);
+
+        let interrupted = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "没写完的周报")
+            .unwrap();
+        drop(
+            Session::create(
+                sessions,
+                SessionHeader::new("interrupted-session", Some(cwd)),
+            )
+            .unwrap(),
+        );
+        service
+            .inner
+            .classes
+            .set_task_session(interrupted.id, "interrupted-session")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(interrupted.id, "interrupted")
+            .unwrap();
+
+        let later = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "后来完成的任务")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(later.id, "completed")
+            .unwrap();
+
+        let result = runtime
+            .deliver(sub.id, Some(interrupted.id), "继续 #31", "now")
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], interrupted.id);
+        assert_eq!(result["resumed"], true);
+        let resumed = service.inner.classes.get_task(interrupted.id).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.session_id.as_deref(), Some("interrupted-session"));
+        assert_eq!(
+            service.inner.classes.get_task(later.id).unwrap().status,
+            "completed"
+        );
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .list_tasks(TaskFilter {
+                    sub_agent_id: Some(sub.id),
+                    ..TaskFilter::default()
+                })
+                .unwrap()
+                .len(),
+            2
+        );
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(
+            runtime.as_ref(),
+            &service.inner.classes,
+            sub.id,
+            interrupted.id,
+        )
         .await;
         let _ = std::fs::remove_dir_all(root);
     }

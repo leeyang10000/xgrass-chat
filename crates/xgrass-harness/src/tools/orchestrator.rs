@@ -34,9 +34,13 @@ pub trait OrchestratorBackend: Send + Sync {
     /// Create every task in one call, then start them together. The backend
     /// decides whether to wait for the reports based on the live setting.
     async fn dispatch_tasks(&self, tasks: Vec<DispatchTaskRequest>) -> Result<Value, String>;
+    /// `task_id` targets one interrupted task. Omitting it resumes the
+    /// instance's latest task when that task is interrupted or waiting;
+    /// otherwise new work is dispatched.
     async fn send_subagent(
         &self,
         sub_agent_id: i64,
+        task_id: Option<i64>,
         message: &str,
         mode: &str,
     ) -> Result<Value, String>;
@@ -340,7 +344,8 @@ impl Tool for DispatchTaskTool {
     }
 }
 
-/// `send_subagent`: inject a message into a live instance or start a task.
+/// `send_subagent`: inject a message into a live instance, resume an
+/// interrupted task, or start new work.
 pub struct SendSubagentTool {
     backend: Arc<dyn OrchestratorBackend>,
 }
@@ -356,11 +361,12 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a sub-agent or interrupt its current task. With a live loop the message is delivered immediately: a working worker picks it up at its next step, a sleeping one at its next turn. Without a live loop this becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately).",
+            "Send a message to a sub-agent, continue an interrupted task or interrupt its current task. With a live loop the message is delivered immediately: a working worker picks it up at its next step, a sleeping one at its next turn. With no live loop, an interrupted or waiting task is reopened on the same task id, child session and task directory; any other case becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately).",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
+                    "task_id": { "type": "number", "description": "Optional task id to continue. When the user asks to resume an interrupted task, pass its id. Omit it to resume the latest task when that task is interrupted or waiting; otherwise new work is dispatched." },
                     "action": {
                         "type": "string",
                         "enum": ["interrupt"],
@@ -397,11 +403,12 @@ impl Tool for SendSubagentTool {
         let Some(message) = args.get("message").and_then(Value::as_str) else {
             return ToolOutcome::failure("send_subagent", "INVALID_ARGUMENTS", "missing message");
         };
+        let task_id = args.get("task_id").and_then(Value::as_i64);
         // Delivery is always immediate; an older `mode` argument is ignored so
         // a stale prompt cannot turn it back into a queued message.
         match self
             .backend
-            .send_subagent(sub_agent_id, message, "now")
+            .send_subagent(sub_agent_id, task_id, message, "now")
             .await
         {
             Ok(value) => {
@@ -495,14 +502,17 @@ mod tests {
         async fn send_subagent(
             &self,
             sub_agent_id: i64,
+            task_id: Option<i64>,
             _message: &str,
             mode: &str,
         ) -> Result<Value, String> {
             Ok(json!({
                 "subAgentId": sub_agent_id,
                 "delivered": true,
+                "resumed": task_id.is_some(),
                 "mode": mode,
-                "taskCard": { "taskId": 7 },
+                "taskId": task_id.unwrap_or(7),
+                "taskCard": { "taskId": task_id.unwrap_or(7) },
             }))
         }
         async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {
@@ -575,6 +585,28 @@ mod tests {
             .await;
         assert!(!outcome.is_error);
         assert!(outcome.conclude_turn);
+    }
+
+    #[tokio::test]
+    async fn a_task_id_is_forwarded_for_continue() {
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+            .execute(
+                &ctx(),
+                json!({ "sub_agent_id": 1, "task_id": 31, "message": "继续" }),
+            )
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.conclude_turn);
+        let text = outcome
+            .content
+            .iter()
+            .filter_map(|block| block.as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["taskId"], 31);
+        assert_eq!(value["resumed"], true);
+        assert_eq!(outcome.meta.unwrap()["taskCard"]["taskId"], 31);
     }
 
     #[tokio::test]
