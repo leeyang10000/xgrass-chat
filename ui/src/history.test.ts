@@ -840,10 +840,14 @@ test("a compact checkpoint becomes a folded transcript entry", () => {
 
 test("an older page prepends in order without colliding ids", () => {
   const olderPage = historyToEntries(
-    payload([
-      { role: "user", text: "older prompt", timestamp: 1 },
-      assistant({ text: "older reply", timestamp: 2 }),
-    ]),
+    {
+      ...payload([
+        { role: "user", text: "older prompt", timestamp: 1 },
+        assistant({ text: "older reply", timestamp: 2 }),
+      ]),
+      hasMore: false,
+      beforeSeq: 1,
+    },
     "older-3",
   );
   const bootPage = historyToEntries(

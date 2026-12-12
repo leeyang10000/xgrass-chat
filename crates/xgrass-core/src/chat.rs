@@ -36,8 +36,8 @@ use xgrass_harness::pty::{
     TerminalEventSink, UserTerminalPanel,
 };
 use xgrass_harness::session::{
-    log_path, read_session_events, replay_surface, AppendOptions, Session, SessionHeader,
-    SessionStoreConfig, SurfaceOp,
+    log_path, read_session_events, AppendOptions, Session, SessionHeader, SessionStoreConfig,
+    SurfaceOp,
 };
 use xgrass_harness::skills::{
     format_skill_invocation, format_skills_for_system_prompt, skill_slash_names, SkillCatalog,
@@ -860,19 +860,10 @@ impl ChatService {
         let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
         let cwd = runtime.config.workdir.to_string_lossy().into_owned();
         // Read-only replay: history must not compete with the turn's write
-        // lease on Windows.
-        let (events, surface) = match read_session_events(&store, Some(&cwd), &id) {
-            Ok((_header, events)) => match replay_surface(&events) {
-                Ok(surface) => (events, surface),
-                Err(_) => {
-                    return json!({
-                        "messages": [],
-                        "schedules": schedules,
-                        "hasMore": false,
-                        "beforeSeq": null,
-                    })
-                }
-            },
+        // lease on Windows. Paging walks the raw log, so no replay surface is
+        // needed: compaction checkpoints are skipped when rounds are built.
+        let events = match read_session_events(&store, Some(&cwd), &id) {
+            Ok((_header, events)) => events,
             Err(_) => {
                 return json!({
                     "messages": [],
@@ -882,12 +873,12 @@ impl ChatService {
                 })
             }
         };
-        crate::history::build_latest(&events, &surface, &schedules)
+        crate::history::build_latest(&events, &schedules)
     }
 
-    /// Load the transcript segment just before an already-loaded checkpoint.
-    /// Rebuilds from the raw log because compaction replaced those surface
-    /// seqs; footer stats and schedules are intentionally not resent.
+    /// Load the conversation rounds just before an already-loaded page.
+    /// Rebuilds from the raw log because compaction replaced the live surface;
+    /// footer stats and schedules are intentionally not resent.
     pub fn history_older(&self, before_seq: u64) -> Value {
         let empty = json!({
             "messages": [],

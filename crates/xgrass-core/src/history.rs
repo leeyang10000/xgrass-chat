@@ -142,6 +142,11 @@ enum TranscriptItem {
     },
 }
 
+/// Rounds of chat per lazy-history page. A round is one human prompt plus the
+/// assistant/tool events that follow it, the same unit as the footer's “N 轮”.
+/// Compaction spans are not page cuts; the raw log still holds every original.
+const HISTORY_PAGE: usize = 10;
+
 /// One lazy-history slice: the raw seqs to render plus the cursor for the
 /// next older page.
 struct HistoryPage {
@@ -150,11 +155,28 @@ struct HistoryPage {
     before_seq: Option<u64>,
 }
 
+/// One conversation round. `user_seq` stays the human prompt even when a
+/// leading notice had to ride along before the first prompt in the log.
+struct Round {
+    user_seq: u64,
+    surface: Vec<u64>,
+}
+
 fn is_display_event(event: &xgrass_harness::session::SessionEvent) -> bool {
     matches!(
         event.kind.as_str(),
         "user/message" | "assistant/message" | "tool/result"
     )
+}
+
+fn is_human_user(event: &xgrass_harness::session::SessionEvent) -> bool {
+    event.kind == "user/message"
+        && event
+            .data
+            .get("source")
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str)
+            == Some("user")
 }
 
 fn is_checkpoint(event: &xgrass_harness::session::SessionEvent) -> bool {
@@ -167,66 +189,72 @@ fn is_checkpoint(event: &xgrass_harness::session::SessionEvent) -> bool {
             == Some("compact-checkpoint")
 }
 
-fn has_display_event_before(
-    events: &[xgrass_harness::session::SessionEvent],
-    boundary: u64,
-) -> bool {
-    events
-        .iter()
-        .any(|event| event.seq < boundary && is_display_event(event) && !is_checkpoint(event))
+/// Split the raw log into conversation rounds. A new round starts at each
+/// human prompt; everything after it (assistant replies, tool results, job
+/// notices) belongs to that round until the next prompt. Compaction
+/// checkpoints are skipped so a page is real chat, never a summary plus a
+/// reconstructed span.
+fn conversation_rounds(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Round> {
+    let mut rounds: Vec<Round> = Vec::new();
+    // Display events before the first human prompt (usually a job notice)
+    // stay with the first round instead of becoming an unpaged orphan.
+    let mut leading: Vec<u64> = Vec::new();
+    for event in events {
+        if !is_display_event(event) || is_checkpoint(event) {
+            continue;
+        }
+        if is_human_user(event) {
+            let mut surface = std::mem::take(&mut leading);
+            surface.push(event.seq);
+            rounds.push(Round {
+                user_seq: event.seq,
+                surface,
+            });
+        } else if let Some(round) = rounds.last_mut() {
+            round.surface.push(event.seq);
+        } else {
+            leading.push(event.seq);
+        }
+    }
+    if !leading.is_empty() {
+        let user_seq = leading[0];
+        rounds.push(Round {
+            user_seq,
+            surface: leading,
+        });
+    }
+    rounds
 }
 
-/// The boot slice: the newest compact row plus every surface item after it.
-/// A never-compacted session keeps the whole surface.
-fn latest_page(events: &[xgrass_harness::session::SessionEvent], surface: &[u64]) -> HistoryPage {
-    let last_checkpoint = events
-        .iter()
-        .filter(|event| is_checkpoint(event))
-        .map(|event| event.seq)
-        .max();
-    let Some(boundary) = last_checkpoint else {
-        return HistoryPage {
-            surface: surface.to_vec(),
-            has_more: false,
-            before_seq: None,
-        };
-    };
+fn page_from_rounds(rounds: &[Round], start: usize) -> HistoryPage {
+    let page = &rounds[start..];
     HistoryPage {
-        surface: surface
+        surface: page
             .iter()
-            .copied()
-            .filter(|seq| *seq >= boundary)
+            .flat_map(|round| round.surface.iter().copied())
             .collect(),
-        has_more: has_display_event_before(events, boundary),
-        before_seq: Some(boundary),
+        has_more: start > 0,
+        before_seq: page.first().map(|round| round.user_seq),
     }
 }
 
-/// The previous segment: original transcript events between the checkpoint
-/// before `before_seq` and `before_seq` itself. Earlier checkpoint rows stay
-/// out of the page; they only mark the next boundary.
+/// The boot slice: the last [`HISTORY_PAGE`] rounds of the original chat.
+fn latest_page(events: &[xgrass_harness::session::SessionEvent]) -> HistoryPage {
+    let rounds = conversation_rounds(events);
+    let start = rounds.len().saturating_sub(HISTORY_PAGE);
+    page_from_rounds(&rounds, start)
+}
+
+/// The page before `before_seq`: the [`HISTORY_PAGE`] rounds whose prompt is
+/// older than the cursor. Rounds stay intact so a tool result never lands on a
+/// different page from its call.
 fn older_page(events: &[xgrass_harness::session::SessionEvent], before_seq: u64) -> HistoryPage {
-    let previous = events
-        .iter()
-        .filter(|event| is_checkpoint(event) && event.seq < before_seq)
-        .map(|event| event.seq)
-        .max();
-    let surface: Vec<u64> = events
-        .iter()
-        .filter(|event| {
-            event.seq < before_seq
-                && previous.map_or(true, |lower| event.seq > lower)
-                && is_display_event(event)
-                && !is_checkpoint(event)
-        })
-        .map(|event| event.seq)
+    let rounds: Vec<Round> = conversation_rounds(events)
+        .into_iter()
+        .filter(|round| round.user_seq < before_seq)
         .collect();
-    let has_more = previous.is_some_and(|lower| has_display_event_before(events, lower));
-    HistoryPage {
-        surface,
-        before_seq: if has_more { previous } else { None },
-        has_more,
-    }
+    let start = rounds.len().saturating_sub(HISTORY_PAGE);
+    page_from_rounds(&rounds, start)
 }
 
 pub fn build(
@@ -242,13 +270,13 @@ pub fn build(
     })
 }
 
-/// Boot payload: the newest compact checkpoint and the tail after it.
+/// Boot payload: the last [`HISTORY_PAGE`] conversation rounds from the raw
+/// log. Footer stats still fold the whole log.
 pub fn build_latest(
     events: &[xgrass_harness::session::SessionEvent],
-    surface: &[u64],
     schedules: &[ScheduleRecord],
 ) -> Value {
-    let page = latest_page(events, surface);
+    let page = latest_page(events);
     let items = transcript_items(events, &page.surface);
     json!({
         "messages": items,
@@ -259,7 +287,7 @@ pub fn build_latest(
     })
 }
 
-/// One older segment rebuilt from the raw log, never from the current surface
+/// One older page rebuilt from the raw log, never from the current surface
 /// (compaction replacements already removed those seqs).
 pub fn build_older(events: &[xgrass_harness::session::SessionEvent], before_seq: u64) -> Value {
     let page = older_page(events, before_seq);
@@ -1142,8 +1170,62 @@ mod tests {
         assert_eq!(item["timestamp"], 1_000i64);
     }
 
+    /// Append one human round: prompt, assistant with a tool call, and the
+    /// tool result. `seq` stays dense so `events.get(seq)` replay indexing works.
+    fn push_round(events: &mut Vec<SessionEvent>, index: usize) {
+        let seq = events.len() as u64;
+        events.push(event(
+            seq,
+            "user/message",
+            serde_json::to_value(Message::user(format!("prompt {index}"))).unwrap(),
+        ));
+        let seq = events.len() as u64;
+        let call_id = format!("c{index}");
+        events.push(event(
+            seq,
+            "assistant/message",
+            json!({
+                "message": Message::assistant(
+                    vec![
+                        ContentBlock::text(format!("reply {index}")),
+                        tool_call(&call_id, "read", json!({ "path": format!("{index}.txt") })),
+                    ],
+                    "p",
+                    "m",
+                ),
+                "stopReason": "tool",
+            }),
+        ));
+        let seq = events.len() as u64;
+        events.push(event(
+            seq,
+            "tool/result",
+            json!({
+                "message": Message::tool_result(
+                    &call_id,
+                    vec![ContentBlock::text(format!("result {index}"))],
+                    false,
+                ),
+            }),
+        ));
+    }
+
+    fn push_checkpoint(events: &mut Vec<SessionEvent>, start: u64, end: u64, count: usize) {
+        let seq = events.len() as u64;
+        events.push(checkpoint_event(seq, start, end, count));
+    }
+
+    fn roles(payload: &Value) -> Vec<&str> {
+        payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["role"].as_str().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn history_boot_without_compaction_loads_everything() {
+    fn history_boot_without_compaction_loads_every_round() {
         let events = vec![
             event(
                 0,
@@ -1161,130 +1243,82 @@ mod tests {
                 json!({ "message": Message::assistant(vec![ContentBlock::text("r1")], "p", "m") }),
             ),
         ];
-        let built = build_latest(&events, &[0, 1, 2], &[]);
+        let built = build_latest(&events, &[]);
         assert_eq!(built["hasMore"], false);
-        assert!(built["beforeSeq"].is_null());
-        let roles: Vec<&str> = built["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(roles, vec!["user", "assistant"]);
+        assert_eq!(built["beforeSeq"], 1);
+        assert_eq!(roles(&built), vec!["user", "assistant"]);
     }
 
     #[test]
-    fn history_boot_with_one_checkpoint_loads_the_tail_then_the_originals() {
-        let events = vec![
-            event(
-                0,
-                "system/message",
-                json!({ "message": Message::system("prompt") }),
-            ),
-            event(
-                1,
-                "user/message",
-                serde_json::to_value(Message::user("first")).unwrap(),
-            ),
-            event(
-                2,
-                "assistant/message",
-                json!({ "message": Message::assistant(vec![ContentBlock::text("r1")], "p", "m") }),
-            ),
-            checkpoint_event(3, 1, 2, 2),
-            event(
-                4,
-                "user/message",
-                serde_json::to_value(Message::user("second")).unwrap(),
-            ),
-        ];
-        let built = build_latest(&events, &[0, 3, 4], &[]);
-        assert_eq!(built["hasMore"], true);
-        assert_eq!(built["beforeSeq"], 3);
-        let roles: Vec<&str> = built["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(roles, vec!["compact", "user"]);
+    fn history_boot_pages_ten_rounds_and_skips_checkpoints() {
+        let mut events = Vec::new();
+        push_round(&mut events, 0);
+        push_round(&mut events, 1);
+        // A checkpoint in the middle of a long session must not define a page
+        // cut and must not show up as a summary row.
+        push_checkpoint(&mut events, 1, 5, 6);
+        for index in 2..12 {
+            push_round(&mut events, index);
+        }
 
-        let older = build_older(&events, 3);
-        assert_eq!(older["hasMore"], false);
-        assert!(older["beforeSeq"].is_null());
-        let messages = older["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0]["text"], "first");
-        assert_eq!(messages[1]["role"], "assistant");
-    }
-
-    #[test]
-    fn history_pages_walk_back_through_two_checkpoints() {
-        let events = vec![
-            event(
-                0,
-                "system/message",
-                json!({ "message": Message::system("prompt") }),
-            ),
-            event(
-                1,
-                "user/message",
-                serde_json::to_value(Message::user("first")).unwrap(),
-            ),
-            event(
-                2,
-                "assistant/message",
-                json!({ "message": Message::assistant(vec![ContentBlock::text("r1")], "p", "m") }),
-            ),
-            checkpoint_event(3, 1, 2, 2),
-            event(
-                4,
-                "user/message",
-                serde_json::to_value(Message::user("second")).unwrap(),
-            ),
-            event(
-                5,
-                "assistant/message",
-                json!({ "message": Message::assistant(vec![ContentBlock::text("r2")], "p", "m") }),
-            ),
-            checkpoint_event(6, 3, 5, 4),
-            event(
-                7,
-                "user/message",
-                serde_json::to_value(Message::user("third")).unwrap(),
-            ),
-            event(
-                8,
-                "assistant/message",
-                json!({ "message": Message::assistant(vec![ContentBlock::text("r3")], "p", "m") }),
-            ),
-        ];
-        let latest = build_latest(&events, &[0, 6, 7, 8], &[]);
+        // Each round is 3 events; the checkpoint sits at seq 6, so round 2's
+        // prompt is seq 7. Rounds 2..12 are the last ten.
+        let latest = build_latest(&events, &[]);
         assert_eq!(latest["hasMore"], true);
-        assert_eq!(latest["beforeSeq"], 6);
-        let roles: Vec<&str> = latest["messages"]
+        assert_eq!(latest["beforeSeq"], 7);
+        assert_eq!(
+            roles(&latest),
+            std::iter::repeat(["user", "assistant"])
+                .take(10)
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        assert!(latest["messages"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|item| item["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(roles, vec!["compact", "user", "assistant"]);
+            .all(|item| item["role"] != "compact"));
 
-        let middle = build_older(&events, 6);
+        let older = build_older(&events, 7);
+        assert_eq!(older["hasMore"], false);
+        assert_eq!(older["beforeSeq"], 0);
+        let messages = older["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["text"], "prompt 0");
+        assert_eq!(messages[1]["text"], "reply 0");
+        // The tool result rides along with the assistant of the same round.
+        assert_eq!(messages[1]["tools"][0]["content"], "result 0");
+        assert_eq!(messages[2]["text"], "prompt 1");
+        assert_eq!(messages[3]["text"], "reply 1");
+    }
+
+    #[test]
+    fn history_pages_walk_back_ten_rounds_at_a_time() {
+        let mut events = Vec::new();
+        for index in 0..25 {
+            push_round(&mut events, index);
+        }
+
+        // 25 rounds page back as 10 newest, 10 middle, 5 oldest.
+        let latest = build_latest(&events, &[]);
+        assert_eq!(latest["hasMore"], true);
+        assert_eq!(latest["beforeSeq"], 45); // round 15's prompt
+        assert_eq!(latest["messages"].as_array().unwrap().len(), 20);
+
+        let middle = build_older(&events, 45);
         assert_eq!(middle["hasMore"], true);
-        assert_eq!(middle["beforeSeq"], 3);
+        assert_eq!(middle["beforeSeq"], 15); // round 5's prompt
         let messages = middle["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0]["text"], "second");
-        assert_eq!(messages[1]["text"], "r2");
+        assert_eq!(messages.len(), 20);
+        assert_eq!(messages[0]["text"], "prompt 5");
 
-        let oldest = build_older(&events, 3);
+        let oldest = build_older(&events, 15);
         assert_eq!(oldest["hasMore"], false);
-        assert!(oldest["beforeSeq"].is_null());
+        assert_eq!(oldest["beforeSeq"], 0);
         let messages = oldest["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0]["text"], "first");
-        assert_eq!(messages[1]["text"], "r1");
+        assert_eq!(messages.len(), 10);
+        assert_eq!(messages[0]["text"], "prompt 0");
+        assert_eq!(messages[9]["role"], "assistant");
     }
 
     #[test]
