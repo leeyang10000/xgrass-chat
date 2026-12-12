@@ -15,7 +15,8 @@ import { TaskPreview } from "./TaskPreview";
 export function TaskReportCard({ card }: { card: TaskReportCardModel }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
-  const title = card.task.trim() || `#${card.taskId}`;
+  const taskText = card.task.trim();
+  const title = taskText ? `#${card.taskId} ${taskText}` : `#${card.taskId}`;
   const summary = card.summary.trim();
   const heading = card.title?.trim() ?? "";
   const showHeading =
