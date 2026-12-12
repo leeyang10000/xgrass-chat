@@ -14,9 +14,9 @@ function optionsOf(question: QuestionSpec) {
 }
 
 /**
- * The composer's question card: one numbered question at a time, option
- * buttons plus a free-text answer, skip and submit. Closing cancels the
- * blocked `ask_user_question` tool call.
+ * The composer question overlay: one numbered question at a time, option
+ * buttons plus a free-text answer, skip and submit. It replaces the input
+ * row while `ask_user_question` is blocked; closing cancels the tool call.
  */
 export function QuestionCard({
   ask,
@@ -97,8 +97,7 @@ export function QuestionCard({
       ref={card}
       className="question-card"
       data-minimized={minimized || undefined}
-      role="dialog"
-      aria-modal="true"
+      role="group"
       aria-label={t("question.waiting")}
       tabIndex={0}
       onKeyDown={(event) => {

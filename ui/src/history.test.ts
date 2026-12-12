@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { historyToEntries } from "./history.ts";
-import type { HistoryItem, HistoryPayload } from "./types";
+import { questionFromTool } from "./question.ts";
+import type {
+  AssistantEntry,
+  HistoryItem,
+  HistoryPayload,
+  ToolStep,
+} from "./types";
 
 function assistant(overrides: Partial<Extract<HistoryItem, { role: "assistant" }>>) {
   return {
@@ -17,6 +23,18 @@ function assistant(overrides: Partial<Extract<HistoryItem, { role: "assistant" }
 
 function payload(messages: HistoryItem[]): HistoryPayload {
   return { messages, schedules: [] };
+}
+
+/** The `ask_user_question` step of the first process block on a turn. */
+function askStep(entry: AssistantEntry): ToolStep {
+  const block = entry.blocks.find((item) => item.kind === "process");
+  assert.ok(block && block.kind === "process");
+  const step = block.steps.find(
+    (item): item is ToolStep =>
+      item.kind === "tool" && item.name === "ask_user_question",
+  );
+  assert.ok(step);
+  return step;
 }
 
 test("consecutive stored messages keep their process and reply order", () => {
@@ -685,7 +703,7 @@ test("a user row restores the plan chip flag", () => {
   assert.equal(entry.plan, true);
 });
 
-test("an answered question becomes its own card", () => {
+test("an answered question stays inside its ask_user_question step", () => {
   const { entries } = historyToEntries(
     payload([
       assistant({
@@ -716,14 +734,19 @@ test("an answered question becomes its own card", () => {
   const entry = entries[0];
   assert.equal(entry.kind, "assistant");
   if (entry.kind !== "assistant") return;
-  assert.equal(entry.questions.length, 1);
-  const card = entry.questions[0];
-  assert.equal(card.id, "q1");
-  assert.equal(card.title, "确认");
-  assert.equal(card.questions[0]?.question, "确认「富士达」？");
-  assert.deepEqual(card.answers, [{ id: "confirm", selected: ["是"] }]);
-  assert.equal(card.skipped, false);
-  assert.equal(card.timestamp, 77);
+  assert.equal("questions" in entry, false);
+  const step = askStep(entry);
+  assert.equal(step.id, "q1");
+  assert.equal(step.running, false);
+  assert.equal(step.args.questions instanceof Array, true);
+  const result = questionFromTool(step, 77);
+  assert.ok(result);
+  assert.equal(result.id, "q1");
+  assert.equal(result.title, "确认");
+  assert.equal(result.questions[0]?.question, "确认「富士达」？");
+  assert.deepEqual(result.answers, [{ id: "confirm", selected: ["是"] }]);
+  assert.equal(result.skipped, false);
+  assert.equal(result.timestamp, 77);
 });
 
 test("a failed ask that never opened a card stays a plain tool step", () => {
@@ -748,10 +771,10 @@ test("a failed ask that never opened a card stays a plain tool step", () => {
   const entry = entries[0];
   assert.equal(entry.kind, "assistant");
   if (entry.kind !== "assistant") return;
-  assert.equal(entry.questions.length, 0);
+  assert.equal(questionFromTool(askStep(entry), 0), null);
 });
 
-test("a skipped question card survives a reload", () => {
+test("a skipped question stays inside its step across a reload", () => {
   const { entries } = historyToEntries(
     payload([
       assistant({
@@ -772,10 +795,10 @@ test("a skipped question card survives a reload", () => {
   const entry = entries[0];
   assert.equal(entry.kind, "assistant");
   if (entry.kind !== "assistant") return;
-  assert.equal(entry.questions[0]?.skipped, true);
+  assert.equal(questionFromTool(askStep(entry), 0)?.skipped, true);
 });
 
-test("a cancelled question still renders a skipped card", () => {
+test("a cancelled question still renders a skipped answer", () => {
   const { entries } = historyToEntries(
     payload([
       assistant({
@@ -797,9 +820,11 @@ test("a cancelled question still renders a skipped card", () => {
   const entry = entries[0];
   assert.equal(entry.kind, "assistant");
   if (entry.kind !== "assistant") return;
-  assert.equal(entry.questions[0]?.skipped, true);
-  assert.deepEqual(entry.questions[0]?.answers, []);
+  const result = questionFromTool(askStep(entry), 0);
+  assert.equal(result?.skipped, true);
+  assert.deepEqual(result?.answers, []);
 });
+
 
 test("a stored job becomes a bash tool step in the process", () => {
   const { entries } = historyToEntries({

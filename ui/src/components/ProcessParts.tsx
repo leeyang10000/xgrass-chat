@@ -39,6 +39,8 @@ import {
 import { DisclosureRow } from "./DisclosureRow";
 import { Markdown } from "./Markdown";
 import { TextShimmer } from "./TextShimmer";
+import { QuestionResultBody } from "./QuestionResultBody";
+import { askUserQuestionView } from "../question";
 import css from "./ProcessRow.module.css";
 
 const PROCESS_ICON: Record<ProcessKind, IconName> = {
@@ -359,6 +361,16 @@ function ToolBody({ step }: { step: ToolStep }) {
   const patch = stringArg(step.args, "patch", "diff");
   const command = stringArg(step.args, "command", "script");
 
+  if (name === "ask_user_question") {
+    const view = askUserQuestionView(step);
+    if (view.kind === "result") {
+      return <QuestionResultBody result={view.result} />;
+    }
+    if (step.running) {
+      return <div className="tool-caption">{t("question.waiting")}</div>;
+    }
+  }
+
   if (name === "todo_write") {
     return <TodoChecklist items={step.todos ?? argsTodoItems(step.args)} />;
   }
@@ -581,12 +593,15 @@ export function StepRows({ steps }: { steps: Step[] }) {
   return (
     <>
       {steps.map((step) => {
-        // Checklists and delegation activity are useful at rest, so they open
-        // by default while still allowing the user to fold them. Verbose also
-        // opens every tool row.
+        // Checklists and settled answers are useful at rest, so they open by
+        // default while still allowing the user to fold them. Verbose also
+        // opens every tool row. A still-running question stays collapsed;
+        // the live card is the composer overlay.
         const autoOpen =
           step.kind === "tool" &&
-          (policy.programCallsOpen || step.name === "todo_write");
+          (policy.programCallsOpen ||
+            step.name === "todo_write" ||
+            (step.name === "ask_user_question" && !step.running));
         const open = openRows[step.id] ?? autoOpen;
         if (step.kind === "thinking") {
           return (
@@ -596,7 +611,9 @@ export function StepRows({ steps }: { steps: Step[] }) {
         if (step.kind === "inject") {
           return <InjectRow key={step.id} step={step} open={open} onToggle={toggle} />;
         }
-        return <ToolRow key={step.id} step={step} open={open} onToggle={toggle} />;
+        return (
+          <ToolRow key={step.id} step={step} open={open} onToggle={toggle} />
+        );
       })}
     </>
   );

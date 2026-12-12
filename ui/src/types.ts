@@ -577,6 +577,8 @@ export interface ToolStep {
   todos?: TodoItem[];
   /** Delegated child activity for `subagent` / `subagent_fork`. */
   subagent?: SubagentTrace;
+  /** Bound `ask_user_question` while the composer overlay is waiting. */
+  ask?: QuestionAsk;
 }
 
 export interface ThinkingStep {
@@ -630,7 +632,7 @@ export interface QuestionOption {
   description?: string;
 }
 
-/** One question the model wants the user to answer in the composer. */
+/** One question the model wants the user to answer. */
 export interface QuestionSpec {
   id: string;
   question: string;
@@ -734,7 +736,7 @@ export interface PresentedFile {
   description?: string;
 }
 
-/** One settled `ask_user_question` result shown as its own transcript card. */
+/** One settled `ask_user_question` result shown inside its process tool row. */
 export interface QuestionResult {
   id: string;
   /** Short heading (`header`) when the question declared one. */
@@ -806,8 +808,6 @@ export interface AssistantEntry {
   taskCards: TaskCard[];
   /** Files declared by `present`, in declaration order with later paths winning. */
   presented: PresentedFile[];
-  /** Answered/skipped `ask_user_question` cards, in tool order. */
-  questions: QuestionResult[];
   /** Web sources gathered this turn, numbered from 1 and deduped by URL. */
   citations: Citation[];
   live: boolean;

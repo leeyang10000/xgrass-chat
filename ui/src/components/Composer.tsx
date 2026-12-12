@@ -159,11 +159,11 @@ export function Composer({
   focusSignal,
   approval,
   onAnswerApproval,
+  planReview,
+  onAnswerPlanReview,
   question,
   onAnswerQuestion,
   onCancelQuestion,
-  planReview,
-  onAnswerPlanReview,
   planActive,
   onEnterPlan,
   onExitPlan,
@@ -194,11 +194,11 @@ export function Composer({
   focusSignal: number;
   approval?: ApprovalAsk | null;
   onAnswerApproval: (allowed: boolean) => void;
+  planReview?: PlanReviewAsk | null;
+  onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
   question?: QuestionAsk | null;
   onAnswerQuestion: (answers: QuestionAnswer[]) => void;
   onCancelQuestion: () => void;
-  planReview?: PlanReviewAsk | null;
-  onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
   /** The backend Plan mode is on, so the composer shows its plan chip. */
   planActive: boolean;
   /** Enter Plan mode immediately, from the + menu or the /plan command. */
@@ -367,9 +367,8 @@ export function Composer({
   }, []);
 
   const canSend = Boolean(value.trim()) || files.length > 0 || mentions.length > 0;
-  // A question card waits for an answer, but typing and sending still resolve
-  // it on the backend as `ignored`; only a sandbox approval blocks input.
-  const blocked = Boolean(approval);
+  // A sandbox approval or the question overlay replaces the input row.
+  const blocked = Boolean(approval || question);
   const dragging = dragDepth > 0;
   blockedRef.current = blocked;
 
@@ -849,15 +848,14 @@ export function Composer({
             </div>
           ) : planReview ? (
             <PlanReviewCard ask={planReview} onAnswer={onAnswerPlanReview} />
+          ) : question ? (
+            <QuestionCard
+              ask={question}
+              onAnswer={onAnswerQuestion}
+              onCancel={onCancelQuestion}
+            />
           ) : (
             <>
-              {question ? (
-                <QuestionCard
-                  ask={question}
-                  onAnswer={onAnswerQuestion}
-                  onCancel={onCancelQuestion}
-                />
-              ) : null}
               <label className="input-wrap">
               <span className="sr-only">{t("composer.message")}</span>
               {files.length > 0 || mentions.length > 0 ? (
@@ -1045,7 +1043,7 @@ export function Composer({
             {planActive ? planChip : null}
           </div>
           <div className="toolbar-right">
-            {approval ? null : (
+            {approval || question ? null : (
               <>
                 {!canSend || running ? micButton : null}
                 {canSend || running ? sendButton : null}

@@ -7,7 +7,11 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { AssistantEntry, Citation, ProcessBlock } from "../types";
+import type {
+  AssistantEntry,
+  Citation,
+  ProcessBlock,
+} from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
@@ -16,7 +20,6 @@ import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
 import { stripCitationLinks } from "../citations";
 import { Markdown } from "./Markdown";
-import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
 import { PresentedFiles } from "./PresentedFiles";
@@ -186,8 +189,8 @@ export const AssistantView = memo(function AssistantView({
   const folded = policy.foldCompletedTurns && !live && !processOpen;
   const finalReplyOnly = folded && policy.foldedReplies === "final";
   // One alignment row per card kind: schedules stay left, plan files stretch
-  // across the column like a DSH file row, and answered questions sit right
-  // with the user bubbles.
+  // across the column like a DSH file row, and answered questions already live
+  // inside their `ask_user_question` process step.
   const cards = (
     <>
       {entry.cards.length > 0 ? (
@@ -208,13 +211,6 @@ export const AssistantView = memo(function AssistantView({
         <div className="card-row card-row-stretch">
           {entry.taskCards.map((task) => (
             <TaskCardView key={`task-${task.taskId}`} card={task} />
-          ))}
-        </div>
-      ) : null}
-      {entry.questions.length > 0 ? (
-        <div className="card-row card-row-end">
-          {entry.questions.map((result) => (
-            <QuestionResultCard key={result.id} result={result} />
           ))}
         </div>
       ) : null}
@@ -244,10 +240,19 @@ export const AssistantView = memo(function AssistantView({
     // settled, the current one stays live. Once folded, the group right under
     // "已完成" drops its head; groups behind a reply keep it to say what ran.
     const showHeader = grouped && (live || index > 0);
+    // Settled answers live inside the `ask_user_question` row, so a group
+    // that holds one opens by default instead of hiding them behind a
+    // collapsed header. The live card is the composer overlay.
+    const hasQuestion = block.steps.some(
+      (step) =>
+        step.kind === "tool" &&
+        step.name === "ask_user_question" &&
+        !step.running,
+    );
     // The headless settled group is the one directly under "已完成", so its
     // body is exactly what that row expands and folds.
     const open = showHeader
-      ? (groupOpen[block.id] ?? defaultGroupOpen)
+      ? (groupOpen[block.id] ?? (hasQuestion || defaultGroupOpen))
       : processOpen || !policy.foldCompletedTurns;
     const toggle = () =>
       setGroupOpen((current) => ({ ...current, [block.id]: !open }));
