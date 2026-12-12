@@ -469,6 +469,12 @@ export function continueLatestAssistant(
 ): Entry[] {
   const live = liveAssistantIndex(entries);
   const index = live !== -1 ? live : latestAssistantIndex(entries);
+  // A user row below the newest assistant means a new round is starting (a
+  // steering send): open a fresh assistant under it instead of reviving the
+  // settled one above it.
+  if (entries[entries.length - 1]?.kind === "user") {
+    return [...entries, mutate(newAssistant())];
+  }
   if (index === -1) return [...entries, mutate(newAssistant())];
   const next = [...entries];
   const assistant = next[index] as AssistantEntry;

@@ -183,6 +183,34 @@ export function TaskPreview({
       }
       setEntries((previous) => {
         switch (kind) {
+          case "message": {
+            // A message interrupts the live step: settle the round that was cut
+            // off, then show the message as its own user turn so the next turn
+            // opens a fresh reply below it.
+            const text = typeof agent.text === "string" ? agent.text : "";
+            if (!text) return previous;
+            const settled = withLatestAssistant(previous, (assistant) =>
+              assistant.live
+                ? {
+                    ...assistant,
+                    live: false,
+                    finalized: true,
+                    stopReason: "aborted",
+                    durationMs: Math.max(1, Date.now() - assistant.startedAt),
+                  }
+                : assistant,
+            );
+            return [
+              ...settled,
+              {
+                kind: "user",
+                id: uid("user"),
+                text,
+                timestamp: Date.now(),
+                attachments: [],
+              },
+            ];
+          }
           case "turn-start":
             return continueLatestAssistant(previous, (assistant) =>
               startContinuedTurn(assistant),

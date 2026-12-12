@@ -407,6 +407,35 @@ impl AgentLoop {
         self.cancel.cancel();
     }
 
+    /// Close a turn whose `run()` future was dropped mid-flight (a steering
+    /// send cancels the live step that way, so `run_turn` never reached its own
+    /// `turn/end`). Records the abort and emits `TurnEnd` so replay and live
+    /// views both see the cut-off round as finished. A no-op when no turn is open.
+    pub fn close_interrupted_turn(&mut self) {
+        let open = self
+            .session
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/start" || event.kind == "turn/end")
+            .is_some_and(|event| event.kind == "turn/start");
+        if !open {
+            return;
+        }
+        let turn = self.turn;
+        let reason = TurnEndReason::Aborted {
+            reason: CancelCause::User,
+        };
+        let reason_value =
+            serde_json::to_value(&reason).unwrap_or_else(|_| json!({ "kind": "error" }));
+        let _ = self.append(
+            "turn/end",
+            json!({ "turn": turn, "reason": reason_value }),
+            false,
+        );
+        self.emit(AgentEvent::TurnEnd { turn, reason });
+    }
+
     /// The cancellation token observed by adapters/tools.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
