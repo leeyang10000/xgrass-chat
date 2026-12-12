@@ -1495,17 +1495,16 @@ impl ChatService {
 
     pub fn abort(&self) {
         // Stopping a turn that is blocked on a relayed worker question must
-        // release the worker too, or both sides wait forever.
+        // release the worker too, or both sides wait forever. It gets an
+        // `ignored` answer and keeps running; it is not interrupted.
         self.resolve_ignored_question();
-        let (cancel, subagents) = {
-            let runtime = self.inner.runtime.read().expect("runtime lock");
-            let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
-            (cancel, runtime.subagents.clone())
-        };
+        let runtime = self.inner.runtime.read().expect("runtime lock");
+        let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
+        drop(runtime);
+        // Stop only the lead. Live workers keep their loops, task ids and
+        // `tasks/{id}/` directories; the lead stops one explicitly with
+        // `send_subagent` `action: "interrupt"`.
         cancel.cancel();
-        // The stop button applies the General interrupt setting to every live
-        // worker, the same path the lead's `send_subagent` interrupt uses.
-        subagents.interrupt_all();
     }
 
     /// Compact the current session on demand for `/compact`.
@@ -4048,6 +4047,8 @@ fn main_system_prompt(config: &Config) -> String {
          - To stop a running task, call `send_subagent` with `action: \"interrupt\"`; do not send \
          a plain \"please stop\" message. The General interrupt setting decides whether the worker \
          is asked to wrap up or stopped immediately.\n\
+         - The user's Stop cancels only your turn; live workers keep running. They stop only when \
+         you call `send_subagent` with `action: \"interrupt\"`.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own. Do not wait, poll, \
          or keep thinking about it; end your turn. Put any acknowledgment in the same message as \
          the tool call, not in a later one. When the user chose to wait after dispatch, the tool \
@@ -5194,6 +5195,8 @@ mod tests {
         assert!(prompt.contains("Use `ask_user_question` yourself"));
         assert!(prompt.contains("never rewrite, merge or answer them yourself"));
         assert!(prompt.contains("action: \"interrupt\""));
+        assert!(prompt.contains("The user's Stop cancels only your turn"));
+        assert!(prompt.contains("live workers keep running"));
         assert!(
             prompt.contains("After `dispatch_task` or `send_subagent` the worker runs on its own")
         );
@@ -6711,7 +6714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abort_interrupts_every_live_worker() {
+    async fn abort_leaves_live_workers_running() {
         let (service, root) = test_service("abort-workers").await;
         let class = service
             .inner
@@ -6738,14 +6741,26 @@ mod tests {
             .classes
             .create_task(class.id, second.id, "two")
             .unwrap();
+        let first_status = service
+            .inner
+            .classes
+            .get_task(first_task.id)
+            .unwrap()
+            .status;
+        let second_status = service
+            .inner
+            .classes
+            .get_task(second_task.id)
+            .unwrap()
+            .status;
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
         let (_, first_cancel, _) = runtime.install_test_live(first.id, "agent-1", first_task.id);
         let (_, second_cancel, _) = runtime.install_test_live(second.id, "agent-2", second_task.id);
 
         service.abort();
 
-        assert!(first_cancel.lock().unwrap().is_cancelled());
-        assert!(second_cancel.lock().unwrap().is_cancelled());
+        assert!(!first_cancel.lock().unwrap().is_cancelled());
+        assert!(!second_cancel.lock().unwrap().is_cancelled());
         assert_eq!(
             service
                 .inner
@@ -6753,7 +6768,7 @@ mod tests {
                 .get_task(first_task.id)
                 .unwrap()
                 .status,
-            "interrupted"
+            first_status
         );
         assert_eq!(
             service
@@ -6762,8 +6777,9 @@ mod tests {
                 .get_task(second_task.id)
                 .unwrap()
                 .status,
-            "interrupted"
+            second_status
         );
+        assert!(service.inner.runtime.read().unwrap().cancel.lock().unwrap().is_cancelled());
         let _ = std::fs::remove_dir_all(root);
     }
 

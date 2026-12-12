@@ -155,7 +155,7 @@ export const zh = {
   "agent.onCrashTasks.stop": "停止",
   "agent.onCrashTasks.continue": "继续",
   "agent.onInterrupt": "中断任务",
-  "agent.onInterruptHint": "主智能体或停止按钮中断任务时，是让子智能体收尾，还是立即停止。",
+  "agent.onInterruptHint": "主智能体中断任务时，是让子智能体收尾，还是立即停止。",
   "agent.onInterrupt.stop": "立即停止",
   "agent.onInterrupt.message": "告知停止",
   "agent.imageRead": "读取图片方式",
