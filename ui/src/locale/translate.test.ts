@@ -34,6 +34,11 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "context.messages"), "对话消息");
   assert.equal(translate("zh", "agent.contextSize"), "上下文大小");
   assert.equal(translate("en", "agent.contextSize"), "Context size");
+  assert.equal(translate("zh", "provider.contextWindow"), "最大上下文");
+  assert.equal(
+    translate("en", "provider.contextWindowDetected", { value: "262,144" }),
+    "Detected 262,144",
+  );
   assert.equal(translate("zh", "settings.transcript.title"), "工作步骤展示");
   assert.equal(translate("en", "settings.collapse.nextInput"), "On next message");
   assert.equal(translate("zh", "settings.foldedReplies.final"), "仅最终回答");

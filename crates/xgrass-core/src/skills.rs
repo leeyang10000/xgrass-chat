@@ -161,6 +161,8 @@ mod tests {
             thinking: crate::config::ThinkingLevel::Off,
             thinking_explicit: false,
             reasoning_efforts: None,
+            context_window: None,
+            detected_context_window: None,
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir: dir.clone(),
             data_dir: dir.join("data"),
@@ -168,7 +170,7 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
-            context_size_k: 128,
+            context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
         }

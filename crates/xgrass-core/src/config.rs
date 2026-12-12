@@ -68,6 +68,10 @@ pub struct Config {
     pub thinking_explicit: bool,
     /// The active model's stored `reasoningEfforts` override, when any.
     pub reasoning_efforts: Option<crate::reasoning::ModelReasoningEfforts>,
+    /// The active model's user-configured context window in tokens, when set.
+    pub context_window: Option<u64>,
+    /// The active model's last detected context window, when any.
+    pub detected_context_window: Option<u64>,
     /// DSH file/shell policy: `read-only`, `workspace-write` or
     /// `danger-full-access`. Defaults to workspace-write.
     pub permission: SandboxMode,
@@ -82,7 +86,8 @@ pub struct Config {
     pub web_search_mode: String,
     pub web_search_api_key: Option<String>,
     /// User-selected context ceiling in K tokens. The effective window is the
-    /// smaller of this and the model's own catalog window.
+    /// smaller of this and the model's window (configured, detected or
+    /// catalog, with a 262,144 default).
     pub context_size_k: u32,
     /// Saved proxy, or the process environment's default. `None` = direct.
     pub http_proxy: Option<String>,
@@ -163,6 +168,8 @@ impl Config {
             thinking: thinking.0,
             thinking_explicit: thinking.1,
             reasoning_efforts: None,
+            context_window: None,
+            detected_context_window: None,
             permission,
             workdir,
             data_dir,
@@ -170,7 +177,7 @@ impl Config {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
-            context_size_k: 128,
+            context_size_k: 262,
             http_proxy,
             retry_mode: None,
         })
@@ -398,6 +405,8 @@ mod tests {
             thinking: ThinkingLevel::Off,
             thinking_explicit: false,
             reasoning_efforts: None,
+            context_window: None,
+            detected_context_window: None,
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir,
             data_dir,
@@ -405,7 +414,7 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
-            context_size_k: 128,
+            context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
         }

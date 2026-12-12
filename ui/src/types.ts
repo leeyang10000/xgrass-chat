@@ -119,7 +119,7 @@ export interface SettingsInput {
   webSearchClearKey?: boolean;
   /** Empty clears the saved proxy and reconnects directly. */
   httpProxy?: string;
-  /** Context ceiling in K tokens (8–1024, step 8). */
+  /** Context ceiling in K tokens (8–1024, step 1). */
   contextSizeK?: number;
 }
 
@@ -136,6 +136,10 @@ export interface ProviderModel {
   id: string;
   name: string;
   reasoningEfforts?: ReasoningEfforts;
+  /** User-declared context window in tokens; wins over detected/catalog. */
+  contextWindow?: number;
+  /** Last probe (or catalog) window; shown in the editor. */
+  detectedContextWindow?: number;
 }
 
 /** One resolved picker level. */

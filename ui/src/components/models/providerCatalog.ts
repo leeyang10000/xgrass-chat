@@ -52,6 +52,9 @@ export function catalogModels(id: string): ProviderModel[] {
   return (catalogProvider(id)?.models ?? []).map((model) => ({
     id: model.id,
     name: model.name,
+    ...(model.contextWindow === undefined
+      ? {}
+      : { detectedContextWindow: model.contextWindow }),
   }));
 }
 
