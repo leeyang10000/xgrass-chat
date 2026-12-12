@@ -5,8 +5,10 @@ import {
   addTaskCard,
   applyContextUsage,
   applyDoneUsage,
+  applySubagent,
   applyTodo,
   newAssistant,
+  settleSubagent,
   updateTaskCard,
   withLatestAssistant,
 } from "./turns.ts";
@@ -234,6 +236,68 @@ test("a task update for an unknown task id is a no-op", () => {
   });
   const next = updateTaskCard(assistant, 99, { status: "completed" });
   assert.equal(next, assistant);
+});
+
+test("worker text and tools never fold into the main dispatch row", () => {
+  let assistant = assistantWith({
+    kind: "tool",
+    id: "t1",
+    name: "dispatch_task",
+    args: { sub_agent_id: 1, task: "check the weather" },
+    content: "queued",
+    isError: false,
+    running: false,
+  });
+  // The spawn descriptor binds the child to the delegation card.
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    childId: "child-1",
+    status: "working",
+  });
+  assert.equal(firstTool(assistant).subagent?.childId, "child-1");
+
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "working",
+    event: "text-delta",
+    text: "I fetched the weather",
+  });
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "working",
+    event: "tool-start",
+    tool: "bash",
+  });
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "working",
+    event: "tool-end",
+    tool: "bash",
+  });
+  const trace = firstTool(assistant).subagent;
+  assert.equal(trace?.text, "");
+  assert.deepEqual(trace?.tools, []);
+
+  // Turn end still updates the card's status and stop reason.
+  assistant = applySubagent(assistant, {
+    name: "agent-1",
+    status: "sleeping",
+    event: "turn-end",
+    reason: "completed",
+  });
+  const ended = firstTool(assistant).subagent;
+  assert.equal(ended?.status, "sleeping");
+  assert.equal(ended?.reason, "completed");
+
+  // Settlement keeps working and shows the closing message.
+  assistant = settleSubagent(assistant, {
+    name: "agent-1",
+    closingMessage: "Beijing is sunny",
+    stopReason: "completed",
+  });
+  const settled = firstTool(assistant).subagent;
+  assert.equal(settled?.status, "inactive");
+  assert.equal(settled?.text, "Beijing is sunny");
 });
 
 test("a zero-token done still keeps route and timing", () => {
