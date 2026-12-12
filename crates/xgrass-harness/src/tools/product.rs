@@ -97,9 +97,21 @@ impl Tool for AskUserQuestionTool {
             }
         }
         match self.asker.ask(Value::Array(questions.clone())).await {
-            Ok(answer) => ToolOutcome::success(
-                serde_json::to_string_pretty(&answer).unwrap_or_else(|_| "{}".into()),
-            ),
+            Ok(answer) => {
+                let relayed = answer
+                    .get("relayed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut outcome = ToolOutcome::success(
+                    serde_json::to_string_pretty(&answer).unwrap_or_else(|_| "{}".into()),
+                );
+                // A relayed worker question is already answered for the worker
+                // by the bridge; the lead must not start another model call.
+                // Lead-originated questions stay open so the lead can dispatch
+                // with the answer.
+                outcome.conclude_turn = relayed;
+                outcome
+            }
             Err(message) if message == "NO_SUBAGENT_QUESTION" => {
                 ToolOutcome::failure("ask_user_question", "NO_SUBAGENT_QUESTION", message)
             }
@@ -471,6 +483,14 @@ mod tests {
         }
     }
 
+    struct RelayedAsker;
+    #[async_trait]
+    impl QuestionAsker for RelayedAsker {
+        async fn ask(&self, _questions: Value) -> Result<Value, String> {
+            Ok(json!({ "answers": [], "unanswered": true, "relayed": true }))
+        }
+    }
+
     struct NoSchedule;
     #[async_trait]
     impl ScheduleBackend for NoSchedule {
@@ -516,6 +536,19 @@ mod tests {
             )
             .await;
         assert!(outcome.content[0].as_text().unwrap().contains("Continue?"));
+        assert!(!outcome.conclude_turn);
+    }
+
+    #[tokio::test]
+    async fn a_relayed_worker_question_ends_the_lead_turn() {
+        let outcome = AskUserQuestionTool::new(Arc::new(RelayedAsker))
+            .execute(
+                &ctx(),
+                json!({ "questions": [{ "id": "q", "question": "Which file?" }] }),
+            )
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.conclude_turn);
     }
 
     #[tokio::test]

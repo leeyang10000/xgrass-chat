@@ -253,11 +253,14 @@ impl Tool for DispatchTaskTool {
         match self.backend.dispatch_task(sub_agent_id, task).await {
             Ok(value) => {
                 let card = value.get("taskCard").cloned();
-                let outcome = output(value);
-                match card {
-                    Some(card) => outcome.with_meta(json!({ "taskCard": card })),
-                    None => outcome,
+                let mut outcome = output(value);
+                if let Some(card) = card {
+                    outcome = outcome.with_meta(json!({ "taskCard": card }));
                 }
+                // The worker now runs on its own. End the lead turn instead of
+                // starting another model call that keeps main busy.
+                outcome.conclude_turn = true;
+                outcome
             }
             Err(message) => ToolOutcome::failure("dispatch_task", "DISPATCH_FAILED", message),
         }
@@ -323,11 +326,14 @@ impl Tool for SendSubagentTool {
         {
             Ok(value) => {
                 let card = value.get("taskCard").cloned();
-                let outcome = output(value);
-                match card {
-                    Some(card) => outcome.with_meta(json!({ "taskCard": card })),
-                    None => outcome,
+                let mut outcome = output(value);
+                if let Some(card) = card {
+                    outcome = outcome.with_meta(json!({ "taskCard": card }));
                 }
+                // Delivery or a fresh task hands the turn to the worker; the
+                // lead has nothing left to do until it reports back.
+                outcome.conclude_turn = true;
+                outcome
             }
             Err(message) => ToolOutcome::failure("send_subagent", "SUBAGENT_FAILED", message),
         }
@@ -343,4 +349,117 @@ pub fn register_orchestrator_tools(
     pipeline.register(Arc::new(SubAgentTool::new(backend.clone())));
     pipeline.register(Arc::new(DispatchTaskTool::new(backend.clone())));
     pipeline.register(Arc::new(SendSubagentTool::new(backend)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{StdHostFs, StdHostShell};
+
+    struct StubBackend;
+
+    #[async_trait]
+    impl OrchestratorBackend for StubBackend {
+        async fn list_classes(&self) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+        async fn get_class(&self, id: i64) -> Result<Value, String> {
+            Ok(json!({ "id": id }))
+        }
+        async fn create_class(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        async fn update_class(&self, id: i64, _args: Value) -> Result<Value, String> {
+            Ok(json!({ "id": id }))
+        }
+        async fn delete_class(&self, id: i64) -> Result<Value, String> {
+            Ok(json!({ "id": id }))
+        }
+        async fn list_agents(&self) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+        async fn get_agent(&self, id: i64) -> Result<Value, String> {
+            Ok(json!({ "id": id }))
+        }
+        async fn create_agent(&self, class_id: i64, name: &str) -> Result<Value, String> {
+            Ok(json!({ "classId": class_id, "name": name }))
+        }
+        async fn rename_agent(&self, id: i64, name: &str) -> Result<Value, String> {
+            Ok(json!({ "id": id, "name": name }))
+        }
+        async fn delete_agent(&self, id: i64) -> Result<Value, String> {
+            Ok(json!({ "id": id }))
+        }
+        async fn dispatch_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String> {
+            Ok(json!({
+                "subAgentId": sub_agent_id,
+                "task": task,
+                "taskCard": { "taskId": 7 },
+            }))
+        }
+        async fn send_subagent(
+            &self,
+            sub_agent_id: i64,
+            _message: &str,
+            _mode: &str,
+        ) -> Result<Value, String> {
+            Ok(json!({
+                "subAgentId": sub_agent_id,
+                "delivered": true,
+                "taskCard": { "taskId": 7 },
+            }))
+        }
+    }
+
+    fn ctx() -> ToolContext {
+        let root = std::env::temp_dir();
+        ToolContext {
+            call_id: "c1".into(),
+            cwd: root.clone(),
+            host: Arc::new(StdHostFs::new(&root)),
+            shell: Arc::new(StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_dispatch_concludes_the_turn() {
+        let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
+            .execute(&ctx(), json!({ "sub_agent_id": 1, "task": "查天气" }))
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.conclude_turn);
+        assert_eq!(outcome.meta.unwrap()["taskCard"]["taskId"], 7);
+    }
+
+    #[tokio::test]
+    async fn successful_send_concludes_the_turn() {
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+            .execute(
+                &ctx(),
+                json!({ "sub_agent_id": 1, "message": "继续", "mode": "now" }),
+            )
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.conclude_turn);
+    }
+
+    #[tokio::test]
+    async fn argument_errors_keep_the_lead_turning() {
+        let dispatch = DispatchTaskTool::new(Arc::new(StubBackend))
+            .execute(&ctx(), json!({ "sub_agent_id": 1 }))
+            .await;
+        assert!(dispatch.is_error);
+        assert!(!dispatch.conclude_turn);
+
+        let bad_mode = SendSubagentTool::new(Arc::new(StubBackend))
+            .execute(
+                &ctx(),
+                json!({ "sub_agent_id": 1, "message": "hi", "mode": "later" }),
+            )
+            .await;
+        assert!(bad_mode.is_error);
+        assert!(!bad_mode.conclude_turn);
+    }
 }
