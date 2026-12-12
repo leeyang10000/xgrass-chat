@@ -935,22 +935,17 @@ export function Composer({
                     !event.altKey
                   ) {
                     const node = event.currentTarget;
-                    // Chips live outside the draft, so Backspace at the very
-                    // start removes the last chip instead of one character.
+                    // Mention chips live outside the draft, so Backspace at
+                    // the start removes the last reference. Attached images
+                    // stay until the chip close button is clicked.
                     if (
                       node.selectionStart === node.selectionEnd &&
-                      node.selectionStart === 0
+                      node.selectionStart === 0 &&
+                      mentions.length > 0
                     ) {
-                      if (mentions.length > 0) {
-                        event.preventDefault();
-                        removeMention(mentions[mentions.length - 1]);
-                        return;
-                      }
-                      if (files.length > 0) {
-                        event.preventDefault();
-                        removeFile(files[files.length - 1]);
-                        return;
-                      }
+                      event.preventDefault();
+                      removeMention(mentions[mentions.length - 1]);
+                      return;
                     }
                   }
                   if (mentionOpen) {
