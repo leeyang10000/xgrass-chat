@@ -93,3 +93,54 @@ test("memory and coordinator tools leave the default branch", () => {
     "向子智能体发送消息",
   );
 });
+
+test("an interrupt action presents as interrupting the task", () => {
+  const byArg = toolPresentation(
+    "send_subagent",
+    { sub_agent_id: 3, action: "interrupt" },
+    false,
+    "",
+    t,
+  );
+  assert.equal(byArg.title, "中断任务");
+  assert.equal(
+    toolPresentation(
+      "send_subagent",
+      { sub_agent_id: 3, action: "interrupt" },
+      true,
+      "",
+      t,
+    ).title,
+    "正在中断任务",
+  );
+
+  const byResult = toolPresentation(
+    "send_subagent",
+    { sub_agent_id: 3 },
+    false,
+    '{"subAgentId":3,"interrupted":true,"mode":"stop","live":false}',
+    t,
+  );
+  assert.equal(byResult.title, "中断任务");
+  assert.equal(
+    toolPresentation(
+      "send_subagent",
+      { sub_agent_id: 3 },
+      false,
+      '{"interrupted":true,"mode":"stop"}',
+      en,
+    ).title,
+    "Interrupted task",
+  );
+  // A normal message delivery keeps the sending title.
+  assert.equal(
+    toolPresentation(
+      "send_subagent",
+      { sub_agent_id: 3, message: "继续" },
+      false,
+      '{"delivered":true,"mode":"now"}',
+      t,
+    ).title,
+    "向子智能体发送消息",
+  );
+});

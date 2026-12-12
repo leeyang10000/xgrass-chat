@@ -424,9 +424,6 @@ impl AgentLoop {
             self.turn += 1;
             let turn = self.turn;
             self.step = 0;
-            if self.cancel.is_cancelled() {
-                self.cancel = CancellationToken::new();
-            }
             self.append("turn/start", json!({ "turn": turn }), false)?;
             self.emit(AgentEvent::TurnStart { turn });
             let reason = self.run_turn(turn).await;
@@ -441,10 +438,15 @@ impl AgentLoop {
                 turn,
                 reason: reason.clone(),
             });
-            if let TurnEndReason::Error { .. } = reason {
-                if self.inbox.is_empty() {
-                    break;
-                }
+            // A cancelled run ends here. The shell resets the token before it
+            // starts a new loop; keeping this loop alive would replace a token
+            // that an interrupt (or an abort) still holds, and the queued turn
+            // would keep running with nobody able to stop it.
+            if matches!(
+                reason,
+                TurnEndReason::Aborted { .. } | TurnEndReason::Error { .. }
+            ) {
+                break;
             }
         }
         Ok(())
@@ -1710,6 +1712,56 @@ mod tests {
         assert_eq!(tool_result.data["message"]["content"][0]["text"], "HI");
         let derived = agent.session().derive_messages();
         assert_eq!(derived.last().unwrap().text(""), "done");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_run_stops_instead_of_draining_the_next_turn() {
+        struct AbortTool;
+
+        #[async_trait]
+        impl Tool for AbortTool {
+            fn schema(&self) -> ToolSchema {
+                ToolSchema::new("abort", "Cancel the loop", json!({ "type": "object" }))
+            }
+
+            async fn execute(&self, ctx: &ToolContext, _args: Value) -> ToolOutcome {
+                if let Some(cancel) = &ctx.cancel {
+                    cancel.cancel();
+                }
+                ToolOutcome::success("cancelled")
+            }
+        }
+
+        let (mut agent, _events) = setup(
+            "abort",
+            vec![
+                tool_response("c1", "abort", "{}"),
+                text_response("this turn must not run"),
+            ],
+            false,
+        );
+        let mut pipeline = ToolPipeline::new();
+        pipeline.register(Arc::new(AbortTool));
+        agent.set_pipeline(pipeline);
+        agent.followup(Message::user("one"));
+        agent.followup(Message::user("two"));
+        agent.run().await.unwrap();
+
+        let turns = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "turn/start")
+            .count();
+        assert_eq!(turns, 1);
+        // The shared token the shell handed us is still cancelled: a new turn
+        // must not have replaced it mid-run.
+        assert!(agent.cancel.is_cancelled());
+        assert!(!agent
+            .session()
+            .derive_messages()
+            .iter()
+            .any(|message| message.text("").contains("must not run")));
     }
 
     #[tokio::test]

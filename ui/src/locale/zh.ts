@@ -648,6 +648,8 @@ export const zh = {
   "tool.dispatchTask.running": "正在分派任务",
   "tool.sendSubagent": "向子智能体发送消息",
   "tool.sendSubagent.running": "正在向子智能体发送消息",
+  "tool.interruptTask": "中断任务",
+  "tool.interruptTask.running": "正在中断任务",
   "tool.default": "工具调用",
   "tool.default.running": "正在调用工具",
 

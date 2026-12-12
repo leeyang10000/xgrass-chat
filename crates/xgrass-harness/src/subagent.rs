@@ -43,8 +43,10 @@ pub trait SubagentBackend: Send + Sync {
     /// Deliver a message to a live child (`queue` or `now`).
     async fn send(&self, sub_agent_id: i64, message: &str, mode: &str) -> Result<Value, String>;
 
-    /// Cancel a live child loop. Task history is kept.
-    async fn interrupt(&self, sub_agent_id: i64) -> Result<(), String>;
+    /// Interrupt a child loop. Task history is kept. The result reports
+    /// `live: true` when a loop was cancelled or nudged, and `live: false`
+    /// when the runtime had to settle the task row itself.
+    async fn interrupt(&self, sub_agent_id: i64) -> Result<Value, String>;
 
     /// Live loops only.
     async fn list_live(&self) -> Vec<LiveAgentInfo>;

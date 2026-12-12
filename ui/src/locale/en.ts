@@ -647,6 +647,8 @@ export const en: Record<LocaleKey, string> = {
   "tool.dispatchTask.running": "Dispatching task",
   "tool.sendSubagent": "Messaged sub-agent",
   "tool.sendSubagent.running": "Messaging sub-agent",
+  "tool.interruptTask": "Interrupted task",
+  "tool.interruptTask.running": "Interrupting task",
   "tool.default": "Tool call",
   "tool.default.running": "Calling tool",
 
