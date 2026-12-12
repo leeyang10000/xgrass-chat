@@ -60,6 +60,9 @@ export function GeneralSection({
   const [busySend, setBusySend] = useState<"queue" | "now">(
     settings.busySend === "now" ? "now" : "queue",
   );
+  const [afterDispatch, setAfterDispatch] = useState<"wait" | "continue">(
+    settings.afterDispatch === "wait" ? "wait" : "continue",
+  );
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     normalizeTranscriptView(settings.transcriptView),
   );
@@ -71,9 +74,11 @@ export function GeneralSection({
   );
   const [saving, setSaving] = useState(false);
   const [busySaving, setBusySaving] = useState(false);
+  const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [workdirError, setWorkdirError] = useState("");
   const [busyError, setBusyError] = useState("");
+  const [afterDispatchError, setAfterDispatchError] = useState("");
   const [transcriptError, setTranscriptError] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
@@ -98,6 +103,10 @@ export function GeneralSection({
   useEffect(() => {
     setBusySend(settings.busySend === "now" ? "now" : "queue");
   }, [settings.busySend]);
+
+  useEffect(() => {
+    setAfterDispatch(settings.afterDispatch === "wait" ? "wait" : "continue");
+  }, [settings.afterDispatch]);
 
   useEffect(() => {
     setTranscriptView(normalizeTranscriptView(settings.transcriptView));
@@ -169,6 +178,23 @@ export function GeneralSection({
       setBusyError(errorText(saveError));
     } finally {
       setBusySaving(false);
+    }
+  };
+
+  const saveAfterDispatch = async (next: "wait" | "continue") => {
+    if (afterDispatchSaving || next === afterDispatch) return;
+    const previous = afterDispatch;
+    setAfterDispatch(next);
+    setAfterDispatchSaving(true);
+    setAfterDispatchError("");
+    try {
+      const saved = await transport.saveAppearance({ afterDispatch: next });
+      onSaved({ ...settings, afterDispatch: saved.afterDispatch ?? next });
+    } catch (saveError) {
+      setAfterDispatch(previous);
+      setAfterDispatchError(errorText(saveError));
+    } finally {
+      setAfterDispatchSaving(false);
     }
   };
 
@@ -303,6 +329,30 @@ export function GeneralSection({
           </select>
         </div>
         {busyError ? <div className="settings-error">{busyError}</div> : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.afterDispatch")}</h3>
+            <p className="settings-hint">{t("agent.afterDispatchHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("agent.afterDispatch")}
+            value={afterDispatch}
+            disabled={afterDispatchSaving}
+            onChange={(event) =>
+              void saveAfterDispatch(event.target.value === "wait" ? "wait" : "continue")
+            }
+          >
+            <option value="continue">{t("agent.afterDispatch.continue")}</option>
+            <option value="wait">{t("agent.afterDispatch.wait")}</option>
+          </select>
+        </div>
+        {afterDispatchError ? (
+          <div className="settings-error">{afterDispatchError}</div>
+        ) : null}
       </section>
 
       <section className="settings-section">

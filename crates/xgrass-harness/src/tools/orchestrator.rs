@@ -8,6 +8,13 @@ use serde_json::{json, Value};
 use crate::llm::ToolSchema;
 use crate::tool::{Tool, ToolContext, ToolOutcome};
 
+/// One item in a `dispatch_task` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchTaskRequest {
+    pub sub_agent_id: i64,
+    pub task: String,
+}
+
 /// Persistence/orchestration seam the shell provides. The lead never touches
 /// SQLite or a child runtime directly; every action flows through this trait.
 #[async_trait]
@@ -24,7 +31,9 @@ pub trait OrchestratorBackend: Send + Sync {
     async fn rename_agent(&self, id: i64, name: &str) -> Result<Value, String>;
     async fn delete_agent(&self, id: i64) -> Result<Value, String>;
 
-    async fn dispatch_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String>;
+    /// Create every task in one call, then start them together. The backend
+    /// decides whether to wait for the reports based on the live setting.
+    async fn dispatch_tasks(&self, tasks: Vec<DispatchTaskRequest>) -> Result<Value, String>;
     async fn send_subagent(
         &self,
         sub_agent_id: i64,
@@ -211,7 +220,7 @@ impl Tool for SubAgentTool {
     }
 }
 
-/// `dispatch_task`: enqueue work for one instance.
+/// `dispatch_task`: enqueue one task or a batch of parallel tasks.
 pub struct DispatchTaskTool {
     backend: Arc<dyn OrchestratorBackend>,
 }
@@ -220,6 +229,50 @@ impl DispatchTaskTool {
     pub fn new(backend: Arc<dyn OrchestratorBackend>) -> Self {
         Self { backend }
     }
+
+    /// Accept the single-task shorthand or a `tasks` array. Every entry names
+    /// an instance and the user's goal for that instance.
+    fn requests(args: &Value) -> Result<Vec<DispatchTaskRequest>, String> {
+        if let Some(items) = args.get("tasks").and_then(Value::as_array) {
+            if items.is_empty() {
+                return Err("tasks must not be empty".into());
+            }
+            return items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let sub_agent_id = item
+                        .get("sub_agent_id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| format!("tasks[{index}] is missing sub_agent_id"))?;
+                    let task = item
+                        .get("task")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|task| !task.is_empty())
+                        .ok_or_else(|| format!("tasks[{index}] is missing task"))?;
+                    Ok(DispatchTaskRequest {
+                        sub_agent_id,
+                        task: task.to_string(),
+                    })
+                })
+                .collect();
+        }
+        let sub_agent_id = args
+            .get("sub_agent_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "missing sub_agent_id".to_string())?;
+        let task = args
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|task| !task.is_empty())
+            .ok_or_else(|| "missing task".to_string())?;
+        Ok(vec![DispatchTaskRequest {
+            sub_agent_id,
+            task: task.to_string(),
+        }])
+    }
 }
 
 #[async_trait]
@@ -227,38 +280,54 @@ impl Tool for DispatchTaskTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "dispatch_task",
-            "Give a sub-agent one task. A sleeping instance starts it immediately; a working instance queues it FIFO behind the current task. Returns a task card the user can open.",
+            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array; every task starts in parallel on different instances (the same instance stays FIFO). A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
             json!({
                 "type": "object",
                 "properties": {
-                    "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "task": { "type": "string", "description": "The user's goal for this task, in plain language. Describe what the user wants, not curl/python steps, workspace paths or a markdown file for notes." }
-                },
-                "required": ["sub_agent_id", "task"]
+                    "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
+                    "task": { "type": "string", "description": "The user's goal for a single task, in plain language. Describe what the user wants, not curl/python steps, workspace paths or a markdown file for notes." },
+                    "tasks": {
+                        "type": "array",
+                        "description": "Several parallel tasks. Use this instead of sub_agent_id/task when handing work to multiple instances or giving one instance more than one goal.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "sub_agent_id": { "type": "number", "description": "Target instance id." },
+                                "task": { "type": "string", "description": "The user's goal for this task, in plain language." }
+                            },
+                            "required": ["sub_agent_id", "task"]
+                        }
+                    }
+                }
             }),
         )
     }
 
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
-        let Some(sub_agent_id) = args.get("sub_agent_id").and_then(Value::as_i64) else {
-            return ToolOutcome::failure(
-                "dispatch_task",
-                "INVALID_ARGUMENTS",
-                "missing sub_agent_id",
-            );
+        let requests = match Self::requests(&args) {
+            Ok(requests) => requests,
+            Err(message) => {
+                return ToolOutcome::failure("dispatch_task", "INVALID_ARGUMENTS", message)
+            }
         };
-        let Some(task) = args.get("task").and_then(Value::as_str) else {
-            return ToolOutcome::failure("dispatch_task", "INVALID_ARGUMENTS", "missing task");
-        };
-        match self.backend.dispatch_task(sub_agent_id, task).await {
+        match self.backend.dispatch_tasks(requests).await {
             Ok(value) => {
-                let card = value.get("taskCard").cloned();
+                let cards = value
+                    .get("taskCards")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .or_else(|| value.get("taskCard").cloned().map(|card| vec![card]))
+                    .unwrap_or_default();
                 let mut outcome = output(value);
-                if let Some(card) = card {
-                    outcome = outcome.with_meta(json!({ "taskCard": card }));
+                if let Some(first) = cards.first().cloned() {
+                    // Keep the singular field for older UI builds.
+                    outcome = outcome.with_meta(json!({
+                        "taskCards": cards,
+                        "taskCard": first,
+                    }));
                 }
-                // The worker now runs on its own. End the lead turn instead of
-                // starting another model call that keeps main busy.
+                // The worker now runs on its own (or the wait already produced
+                // its report). Do not start another model call.
                 outcome.conclude_turn = true;
                 outcome
             }
@@ -390,11 +459,26 @@ mod tests {
         async fn delete_agent(&self, id: i64) -> Result<Value, String> {
             Ok(json!({ "id": id }))
         }
-        async fn dispatch_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String> {
+        async fn dispatch_tasks(&self, tasks: Vec<DispatchTaskRequest>) -> Result<Value, String> {
+            let cards: Vec<Value> = tasks
+                .iter()
+                .enumerate()
+                .map(|(index, request)| {
+                    json!({
+                        "taskId": 7 + index as i64,
+                        "subAgentId": request.sub_agent_id,
+                        "subAgentName": "agent-1",
+                        "classId": 1,
+                        "className": "worker",
+                        "task": request.task,
+                        "status": "running",
+                    })
+                })
+                .collect();
             Ok(json!({
-                "subAgentId": sub_agent_id,
-                "task": task,
-                "taskCard": { "taskId": 7 },
+                "tasks": cards,
+                "taskCards": cards,
+                "taskCard": cards.first().cloned(),
             }))
         }
         async fn send_subagent(
@@ -430,7 +514,39 @@ mod tests {
             .await;
         assert!(!outcome.is_error);
         assert!(outcome.conclude_turn);
-        assert_eq!(outcome.meta.unwrap()["taskCard"]["taskId"], 7);
+        let meta = outcome.meta.unwrap();
+        assert_eq!(meta["taskCard"]["taskId"], 7);
+        assert_eq!(meta["taskCards"][0]["taskId"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_batch_dispatch_returns_every_card() {
+        let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
+            .execute(
+                &ctx(),
+                json!({
+                    "tasks": [
+                        { "sub_agent_id": 1, "task": "查天气" },
+                        { "sub_agent_id": 2, "task": "写周报" }
+                    ]
+                }),
+            )
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.conclude_turn);
+        let meta = outcome.meta.unwrap();
+        assert_eq!(meta["taskCards"].as_array().unwrap().len(), 2);
+        assert_eq!(meta["taskCards"][1]["subAgentId"], 2);
+        assert_eq!(meta["taskCard"]["taskId"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_batch_item_without_a_task_is_rejected() {
+        let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
+            .execute(&ctx(), json!({ "tasks": [{ "sub_agent_id": 1 }] }))
+            .await;
+        assert!(outcome.is_error);
+        assert!(!outcome.conclude_turn);
     }
 
     #[tokio::test]

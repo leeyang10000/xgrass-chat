@@ -21,10 +21,10 @@ use tracing::warn;
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndReason};
 use xgrass_harness::host::{HostShell, StdHostShell};
 use xgrass_harness::jobs::{JobNotifier, JobRegistry};
-use xgrass_harness::llm::{ContentBlock, Message, ModelProfile, ProviderRoute};
+use xgrass_harness::llm::{ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute};
 use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig};
 use xgrass_harness::subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus};
-use xgrass_harness::tools::orchestrator::OrchestratorBackend;
+use xgrass_harness::tools::orchestrator::{DispatchTaskRequest, OrchestratorBackend};
 use xgrass_harness::tools::worker::{PromoteBackend, SummaryBackend};
 
 use crate::agent_class::{
@@ -32,8 +32,7 @@ use crate::agent_class::{
 };
 use crate::chat::{
     assemble_worker_pipeline, class_skill_catalog, KbCompactionArchiver, MainPool, PendingLog,
-    PendingRecord, PipelineEnv, PoolNoticeKind, PooledNotice, QuestionBridge, WorkerJobNotifier,
-    WorkerQuestionAsker,
+    PendingRecord, PipelineEnv, QuestionBridge, WorkerJobNotifier, WorkerQuestionAsker,
 };
 use crate::events::ChatEvent;
 
@@ -42,11 +41,20 @@ const MAX_CONCURRENCY: usize = 8;
 /// Hard stop for a model that keeps ending without the completion gate.
 const MAX_GATE_NUDGES: u32 = 4;
 
-/// Per-task completion flags shared with the worker tools.
+/// The user-facing report a worker recorded with `summary`.
+#[derive(Clone, Debug, Default)]
+struct WorkerReport {
+    title: String,
+    summary: String,
+    files: Vec<Value>,
+}
+
+/// Per-task completion flags and report shared with the worker tools.
 #[derive(Default)]
 struct RunProgress {
     summary_called: AtomicBool,
     promote_called: AtomicBool,
+    report: Mutex<Option<WorkerReport>>,
 }
 
 /// A task may only become `completed` when both completion tools succeeded.
@@ -85,11 +93,16 @@ pub struct SubAgentRuntime {
     parent_session: Arc<Mutex<Option<String>>>,
     main_pool: MainPool,
     main_pool_tx: mpsc::UnboundedSender<()>,
+    after_dispatch_wait: Arc<AtomicBool>,
     cwd: String,
     session_store: SessionStoreConfig,
     pending_log: PendingLog,
     questions: QuestionBridge,
     live: Mutex<HashMap<i64, LiveHandle>>,
+    /// Reports of finished tasks, keyed by task id, for a waiting dispatch.
+    finished: Mutex<HashMap<i64, Value>>,
+    /// Wakes waiters whenever any task settles.
+    done_notify: Notify,
     self_ref: Mutex<Weak<Self>>,
 }
 
@@ -103,6 +116,7 @@ impl SubAgentRuntime {
         parent_session: Arc<Mutex<Option<String>>>,
         main_pool: MainPool,
         main_pool_tx: mpsc::UnboundedSender<()>,
+        after_dispatch_wait: Arc<AtomicBool>,
         cwd: String,
         session_store: SessionStoreConfig,
         pending_log: PendingLog,
@@ -116,11 +130,14 @@ impl SubAgentRuntime {
             parent_session,
             main_pool,
             main_pool_tx,
+            after_dispatch_wait,
             cwd,
             session_store,
             pending_log,
             questions,
             live: Mutex::new(HashMap::new()),
+            finished: Mutex::new(HashMap::new()),
+            done_notify: Notify::new(),
             self_ref: Mutex::new(Weak::new()),
         }
     }
@@ -437,27 +454,62 @@ impl SubAgentRuntime {
                     "tools": tools,
                 }),
             ));
-        // The lead only receives a structured reminder in its message pool; the
-        // report body and artifacts stay in the child session / TaskPreview.
-        if let Ok(task) = self.classes.get_task(task_id) {
-            let kind = if outcome == "completed" {
-                PoolNoticeKind::TaskDone
-            } else {
-                PoolNoticeKind::TaskFailed
-            };
-            self.main_pool
-                .lock()
-                .expect("main pool lock")
-                .push(PooledNotice::new(
-                    kind,
-                    handle.sub_agent_id,
-                    handle.name.clone(),
-                    "sleeping",
-                    &task,
-                    None,
-                ));
+        let report = if outcome == "completed" {
+            take_report(&handle.progress, agent)
+        } else {
+            None
+        };
+        // Publish a completed report as an assistant reply on the lead
+        // transcript. The summary is the reply; summary.files plus the child's
+        // `present` results become this turn's presented files. No TaskDone
+        // reminder is pooled, so the lead model is not woken to paraphrase it.
+        if let Some(report) = &report {
+            let files = json!(report.files);
+            let _ = self.env.events.send(ChatEvent::SubagentReport {
+                summary: report.summary.clone(),
+                files: files.clone(),
+                task_id,
+            });
+            queue_parent_report(&self.pending_log, &report.summary, &report.files);
+            let _ = self.main_pool_tx.send(());
+        } else {
+            // Failures still skip the lead model: a short line is the reply.
+            let summary = format!("Task failed ({outcome}).");
+            let _ = self.env.events.send(ChatEvent::SubagentReport {
+                summary: summary.clone(),
+                files: json!([]),
+                task_id,
+            });
+            queue_parent_report(&self.pending_log, &summary, &[]);
             let _ = self.main_pool_tx.send(());
         }
+        let finished = report
+            .map(|report| {
+                json!({
+                    "taskId": task_id,
+                    "title": report.title,
+                    "summary": report.summary,
+                    "files": report.files,
+                    "status": "completed",
+                })
+            })
+            .unwrap_or_else(|| {
+                json!({
+                    "taskId": task_id,
+                    "status": task_status,
+                    "reason": outcome,
+                })
+            });
+        {
+            let mut reports = self.finished.lock().expect("finished tasks lock");
+            reports.insert(task_id, finished);
+            // Continue-mode sessions never read this map; keep it bounded.
+            if reports.len() > 128 {
+                let floor = reports.keys().max().copied().unwrap_or(task_id) - 128;
+                reports.retain(|id, _| *id >= floor);
+            }
+        }
+        self.done_notify.notify_waiters();
         // Release the slot only after statuses and events are settled, so a
         // concurrent dispatch queues behind this task instead of racing it.
         let mut live = self.live.lock().expect("live agents lock");
@@ -591,17 +643,79 @@ impl SubAgentRuntime {
         sub_agent_id: i64,
         task: &str,
     ) -> Result<Value, String> {
-        let sub = self.classes.get_sub_agent(sub_agent_id)?;
-        let class = self.classes.get_class(sub.class_id)?;
-        let created = self.classes.create_task(class.id, sub.id, task)?;
+        self.dispatch_batch(
+            vec![DispatchTaskRequest {
+                sub_agent_id,
+                task: task.to_string(),
+            }],
+            false,
+        )
+        .await
+    }
+
+    /// Create every task in one batch, then pump once so different instances
+    /// start together. When `wait` is set the call returns only after each task
+    /// in this batch settles, including its report.
+    pub(crate) async fn dispatch_batch(
+        self: &Arc<Self>,
+        requests: Vec<DispatchTaskRequest>,
+        wait: bool,
+    ) -> Result<Value, String> {
+        if requests.is_empty() {
+            return Err("dispatch needs at least one task".into());
+        }
+        let mut ids = Vec::with_capacity(requests.len());
+        for request in &requests {
+            let sub = self.classes.get_sub_agent(request.sub_agent_id)?;
+            let class = self.classes.get_class(sub.class_id)?;
+            let created = self.classes.create_task(class.id, sub.id, &request.task)?;
+            ids.push(created.id);
+        }
         self.pump()?;
-        let task = self.classes.get_task(created.id)?;
-        Ok(json!({
-            "taskId": task.id,
-            "status": task.status,
-            "queued": task.status == "pending",
-            "taskCard": self.task_card(&task, &sub, &class),
-        }))
+        if wait {
+            self.wait_for_tasks(&ids).await;
+        }
+        let mut cards = Vec::with_capacity(ids.len());
+        let mut reports = Vec::new();
+        for id in &ids {
+            let task = self.classes.get_task(*id)?;
+            let sub = self.classes.get_sub_agent(task.sub_agent_id)?;
+            let class = self.classes.get_class(task.class_id)?;
+            cards.push(self.task_card(&task, &sub, &class));
+            if wait {
+                if let Some(report) = self
+                    .finished
+                    .lock()
+                    .expect("finished tasks lock")
+                    .get(id)
+                    .cloned()
+                {
+                    reports.push(report);
+                }
+            }
+        }
+        let first = cards.first().cloned();
+        let mut value = json!({
+            "tasks": cards,
+            "taskCards": cards,
+            "waited": wait,
+        });
+        if let Some(first) = first {
+            value["taskCard"] = first.clone();
+            // Keep the single-task shorthand fields used by older callers.
+            value["taskId"] = first.get("taskId").cloned().unwrap_or(Value::Null);
+            value["status"] = first.get("status").cloned().unwrap_or(Value::Null);
+            value["queued"] = json!(first.get("status").and_then(Value::as_str) == Some("pending"));
+        }
+        if wait {
+            value["reports"] = Value::Array(reports);
+        }
+        Ok(value)
+    }
+
+    /// Sleep until every id in `ids` exists in `finished`.
+    async fn wait_for_tasks(&self, ids: &[i64]) {
+        wait_for_task_ids(ids, &self.finished, &self.done_notify).await;
     }
 
     pub(crate) async fn deliver(
@@ -647,9 +761,13 @@ impl SummaryBackend for WorkerTaskTools {
             return Ok(json!({ "recorded": false, "reason": "summary already recorded" }));
         }
         let files = files.as_array().cloned().unwrap_or_default();
-        // The report itself reaches the user through the overlay (task_preview
-        // reads the child JSONL / summary log). The lead only gets a short
-        // completion notice, so this event carries no main-chat rendering.
+        *self.progress.report.lock().expect("worker report lock") = Some(WorkerReport {
+            title: title.to_string(),
+            summary: summary.to_string(),
+            files: files.clone(),
+        });
+        // TaskPreview folds the report from this event; the lead transcript gets
+        // its copy once the task really completes (see `finish_task`).
         let _ = self.events.send(ChatEvent::SubagentSummary {
             agent: json!({
                 "name": self.name,
@@ -880,6 +998,143 @@ fn last_turn_failed(agent: &AgentLoop) -> bool {
         == Some("error")
 }
 
+/// Sleep until every id exists in `finished`. The `Notified` future is created
+/// before the check so a settlement between the check and the await is not lost.
+async fn wait_for_task_ids(ids: &[i64], finished: &Mutex<HashMap<i64, Value>>, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        let done = {
+            let finished = finished.lock().expect("finished tasks lock");
+            ids.iter().all(|id| finished.contains_key(id))
+        };
+        if done {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Take the recorded summary and merge the child's `present` deliverables.
+fn take_report(progress: &RunProgress, agent: &AgentLoop) -> Option<WorkerReport> {
+    let mut report = progress.report.lock().expect("worker report lock").take()?;
+    report.files = merge_files(report.files, child_presented_files(agent));
+    Some(report)
+}
+
+/// Deduplicate presented files by path; a later description wins.
+fn merge_files(base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
+    let mut files = base;
+    for file in extra {
+        let Some(path) = file.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        match files
+            .iter()
+            .position(|entry| entry.get("path").and_then(Value::as_str) == Some(path))
+        {
+            Some(index) => files[index] = file,
+            None => files.push(file),
+        }
+    }
+    files
+}
+
+/// Files declared by the child's `present` calls, in call order.
+fn child_presented_files(agent: &AgentLoop) -> Vec<Value> {
+    let mut calls = HashSet::new();
+    for event in agent.session().events() {
+        if event.kind != "assistant/message" {
+            continue;
+        }
+        let Some(value) = event.data.get("message") else {
+            continue;
+        };
+        let Ok(Message::Assistant { content, .. }) =
+            serde_json::from_value::<Message>(value.clone())
+        else {
+            continue;
+        };
+        for block in content {
+            if let ContentBlock::ToolCall { id, name, .. } = block {
+                if name == "present" {
+                    calls.insert(id);
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for event in agent.session().events() {
+        if event.kind != "tool/result" {
+            continue;
+        }
+        let Some(value) = event.data.get("message") else {
+            continue;
+        };
+        let Ok(Message::Tool { tool_call_id, .. }) =
+            serde_json::from_value::<Message>(value.clone())
+        else {
+            continue;
+        };
+        if !calls.contains(&tool_call_id) {
+            continue;
+        }
+        if let Some(list) = event
+            .data
+            .get("meta")
+            .and_then(|meta| meta.get("files"))
+            .and_then(Value::as_array)
+        {
+            files.extend(list.iter().cloned());
+        }
+    }
+    files
+}
+
+/// Queue the parent-session surface records for one report. History rebuilds
+/// the same assistant row and `present` card from these.
+fn queue_parent_report(pending_log: &PendingLog, summary: &str, files: &[Value]) {
+    let mut content = vec![ContentBlock::text(summary)];
+    let mut pending = pending_log.lock().expect("pending log lock");
+    let report_message = |content| Message::Assistant {
+        id: uuid::Uuid::new_v4().to_string(),
+        content,
+        // A worker report is not a model answer: compaction's answered-route
+        // probe must keep looking past it for a real provider/model.
+        source: MessageSource::kind("subagent-report"),
+    };
+    if files.is_empty() {
+        let message = report_message(content);
+        pending.push(PendingRecord::Surface(
+            "assistant/message".into(),
+            json!({ "message": message, "stopReason": "stop" }),
+        ));
+        return;
+    }
+    let call_id = format!("worker-report-{}", uuid::Uuid::new_v4());
+    content.push(ContentBlock::ToolCall {
+        id: call_id.clone(),
+        name: "present".into(),
+        arguments: serde_json::to_string(&json!({ "files": files })).unwrap_or_default(),
+    });
+    let message = report_message(content);
+    pending.push(PendingRecord::Surface(
+        "assistant/message".into(),
+        json!({ "message": message, "stopReason": "stop" }),
+    ));
+    let result = Message::tool_result(
+        &call_id,
+        vec![ContentBlock::text(format!(
+            "Presented {} file(s)",
+            files.len()
+        ))],
+        false,
+    );
+    pending.push(PendingRecord::Surface(
+        "tool/result".into(),
+        json!({ "message": result, "meta": { "files": files } }),
+    ));
+}
+
 /// Tool names the child invoked, in first-use order.
 fn child_tool_names(agent: &AgentLoop) -> Vec<String> {
     let mut names = Vec::new();
@@ -931,7 +1186,7 @@ mod tests {
         assert!(prompt.contains("Delivery rules:"));
         assert!(prompt.contains("The answer the user sees is the `summary` markdown"));
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
-        assert!(prompt.contains("Never ask the lead or the user to open a workspace file"));
+        assert!(prompt.contains("The lead chat shows your `summary`"));
         assert!(prompt.ends_with("## Skills\n"));
     }
 
@@ -961,14 +1216,21 @@ mod tests {
             .unwrap();
         assert!(progress.summary_called.load(Ordering::SeqCst));
         assert!(!progress.promote_called.load(Ordering::SeqCst));
-        // The report event only flips the TaskCard / feeds TaskPreview. It
-        // never writes a parent surface message or wakes the lead.
+        // `summary` only records the report. The lead transcript is written
+        // later from `finish_task`, after promote succeeds.
         let event = rx.recv().await.unwrap();
         let ChatEvent::SubagentSummary { agent } = event else {
             panic!("expected SubagentSummary");
         };
         assert_eq!(agent["taskId"], task.id);
         assert_eq!(agent["summary"], "All done");
+        let report = progress
+            .report
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured report");
+        assert_eq!(report.summary, "All done");
         assert_eq!(classes.get_task(task.id).unwrap().status, "pending");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1023,6 +1285,88 @@ mod tests {
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[1].sub_agent_id, sub.id);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_dispatch_joins_every_task_id() {
+        let finished: Mutex<HashMap<i64, Value>> = Mutex::new(HashMap::new());
+        let notify = Notify::new();
+
+        // Completing the first task is not enough to release the join.
+        finished.lock().unwrap().insert(1, json!({ "taskId": 1 }));
+        notify.notify_waiters();
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            wait_for_task_ids(&[1, 2], &finished, &notify),
+        )
+        .await;
+        assert!(joined.is_err());
+
+        finished.lock().unwrap().insert(2, json!({ "taskId": 2 }));
+        notify.notify_waiters();
+        wait_for_task_ids(&[1, 2], &finished, &notify).await;
+        assert_eq!(finished.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn report_files_dedupe_by_path_and_later_wins() {
+        let files = merge_files(
+            vec![
+                json!({ "path": "a.md", "description": "old" }),
+                json!({ "path": "b.xlsx" }),
+            ],
+            vec![
+                json!({ "path": "a.md", "description": "new" }),
+                json!({ "path": "c.png" }),
+            ],
+        );
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["description"], "new");
+        assert_eq!(files[2]["path"], "c.png");
+    }
+
+    #[test]
+    fn a_parent_report_persists_the_summary_and_present_card() {
+        let pending: PendingLog = Arc::new(Mutex::new(Vec::new()));
+        queue_parent_report(
+            &pending,
+            "## 夜班结果\n\n全部完成。",
+            &[json!({ "path": "/tmp/夜班.md", "description": "夜班安排" })],
+        );
+        let queued = pending.lock().unwrap();
+        assert_eq!(queued.len(), 2);
+        let PendingRecord::Surface(kind, data) = &queued[0] else {
+            panic!("expected assistant surface",);
+        };
+        assert_eq!(kind, "assistant/message");
+        let message: Message = serde_json::from_value(data["message"].clone()).unwrap();
+        let Message::Assistant { content, .. } = message else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(
+            content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<String>(),
+            "## 夜班结果\n\n全部完成。"
+        );
+        let call = content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolCall { name, id, .. } if name == "present" => Some(id.clone()),
+                _ => None,
+            })
+            .expect("present tool call");
+        let PendingRecord::Surface(kind, data) = &queued[1] else {
+            panic!("expected present surface");
+        };
+        assert_eq!(kind, "tool/result");
+        let result: Message = serde_json::from_value(data["message"].clone()).unwrap();
+        let Message::Tool { tool_call_id, .. } = result else {
+            panic!("expected tool result");
+        };
+        assert_eq!(tool_call_id, call);
+        assert_eq!(data["meta"]["files"][0]["path"], "/tmp/夜班.md");
     }
 
     #[test]
@@ -1232,8 +1576,9 @@ impl OrchestratorBackend for Orchestrator {
         serde_json::to_value(record).map_err(|error| format!("serialize sub-agent: {error}"))
     }
 
-    async fn dispatch_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String> {
-        self.runtime.dispatch(sub_agent_id, task).await
+    async fn dispatch_tasks(&self, tasks: Vec<DispatchTaskRequest>) -> Result<Value, String> {
+        let wait = self.runtime.after_dispatch_wait.load(Ordering::SeqCst);
+        self.runtime.dispatch_batch(tasks, wait).await
     }
 
     async fn send_subagent(

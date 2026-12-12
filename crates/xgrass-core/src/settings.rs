@@ -178,6 +178,9 @@ pub struct Settings {
     /// What Enter / the send button do while the agent is busy: `queue` or
     /// `now`.
     pub busy_send: Option<String>,
+    /// What the lead does after `dispatch_task`: `wait` for the workers to
+    /// finish, or `continue` and hand the composer back immediately.
+    pub after_dispatch: Option<String>,
     /// Transcript font size in px (12/13/14/15/16/18).
     pub font_size: Option<String>,
     /// Web search backend: `bocha`, `brave`, `deepseek`, `duckduckgo`, or empty
@@ -240,6 +243,11 @@ impl Settings {
         if let Some(value) = nonempty(&patch.busy_send) {
             if matches!(value.as_str(), "queue" | "now") {
                 self.busy_send = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.after_dispatch) {
+            if matches!(value.as_str(), "wait" | "continue") {
+                self.after_dispatch = Some(value);
             }
         }
         if let Some(value) = nonempty(&patch.font_size) {
@@ -348,6 +356,14 @@ impl Settings {
         match self.busy_send.as_deref() {
             Some("now") => "now",
             _ => "queue",
+        }
+    }
+
+    /// The effective after-dispatch behavior, defaulting to `continue`.
+    pub fn after_dispatch_name(&self) -> &'static str {
+        match self.after_dispatch.as_deref() {
+            Some("wait") => "wait",
+            _ => "continue",
         }
     }
 
@@ -1042,6 +1058,31 @@ mod tests {
         });
         assert_eq!(settings.busy_send_name(), "now");
         assert_eq!(settings.font_size_px(), 16);
+    }
+
+    #[test]
+    fn after_dispatch_defaults_to_continue_and_accepts_wait() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.after_dispatch_name(), "continue");
+
+        settings.merge(Settings {
+            after_dispatch: Some("wait".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.after_dispatch_name(), "wait");
+
+        // Unknown options keep the previous value.
+        settings.merge(Settings {
+            after_dispatch: Some("stop".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.after_dispatch_name(), "wait");
+
+        settings.merge(Settings {
+            after_dispatch: Some("continue".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.after_dispatch_name(), "continue");
     }
 
     #[test]

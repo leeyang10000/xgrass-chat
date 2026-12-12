@@ -90,6 +90,8 @@ export interface SettingsView {
   palette?: string | null;
   locale?: string | null;
   busySend?: string | null;
+  /** After `dispatch_task`: `wait` for the reports or `continue` immediately. */
+  afterDispatch?: string | null;
   fontSize?: string | number | null;
   /** Work-details presentation: compact / standard / detailed / verbose. */
   transcriptView?: string | null;
@@ -200,6 +202,7 @@ export interface AppearanceInput {
   palette?: string;
   locale?: string;
   busySend?: string;
+  afterDispatch?: string;
   fontSize?: number;
   transcriptView?: string;
   collapseTiming?: string;
@@ -273,6 +276,8 @@ export interface HistoryTool {
     subagent?: SubagentTrace;
     /** Task card created by `dispatch_task` / a new `send_subagent` task. */
     taskCard?: TaskCard;
+    /** Every card from a batched `dispatch_task` call. */
+    taskCards?: TaskCard[];
     /** Plan markdown persisted beside `exit_plan_mode`. */
     title?: string;
     path?: string;
@@ -509,6 +514,12 @@ export type ChatEvent =
   | { type: "subagent"; agent: Record<string, unknown> }
   | { type: "subagent-settled"; agent: Record<string, unknown> }
   | { type: "subagent-summary"; agent: Record<string, unknown> }
+  | {
+      type: "subagent-report";
+      summary: string;
+      files: PresentedFile[];
+      task_id: number;
+    }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
   | { type: "step-start"; turn: number; step: number }

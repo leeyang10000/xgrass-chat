@@ -184,6 +184,14 @@ pub enum ChatEvent {
     SubagentSummary {
         agent: Value,
     },
+    /// A completed worker's report belongs in the lead transcript: the summary
+    /// markdown is the reply and `files` are that turn's presented deliverables.
+    /// Emitted without waking the lead.
+    SubagentReport {
+        summary: String,
+        files: Value,
+        task_id: i64,
+    },
     McpToolsLoaded {
         server: String,
         tools: Vec<String>,
