@@ -2,7 +2,7 @@ import type { ProviderModel } from "../../types";
 
 /** The model window assumed when no row, probe or catalog knows one. */
 export const DEFAULT_CONTEXT_WINDOW = 262_144;
-/** The global slider's default, in K tokens. */
+/** The global context-size default, in K tokens. */
 export const DEFAULT_CONTEXT_SIZE_K = 262;
 
 /** Compact token count for hints and candidate rows: 262,144 -> `262K`. */

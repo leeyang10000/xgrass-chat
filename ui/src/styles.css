@@ -1754,30 +1754,41 @@ button {
   cursor: default;
 }
 
-.settings-slider-wrap {
+.settings-k-input-wrap {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
 }
 
-.settings-slider {
-  width: 180px;
-  accent-color: var(--blue);
-  cursor: pointer;
-}
-
-.settings-slider:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.settings-slider-value {
-  min-width: 44px;
-  color: var(--secondary);
-  font-size: 12px;
+.settings-k-input {
+  box-sizing: border-box;
+  width: 72px;
+  height: 31px;
+  padding: 0 8px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   text-align: right;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.settings-k-input:focus {
+  border-color: color-mix(in srgb, var(--blue) 48%, var(--border-strong));
+  box-shadow: var(--focus-ring);
+}
+
+.settings-k-input:disabled {
+  opacity: 0.55;
+}
+
+.settings-k-suffix {
+  color: var(--secondary);
+  font-size: 12.5px;
 }
 
 .settings-link {

@@ -730,8 +730,7 @@ fn merge_field(target: &mut Option<String>, value: Option<String>) {
     }
 }
 
-/// Clamp the context ceiling to the picker's 8–1024 K range. The slider moves
-/// in single K so values such as the 262K default survive untouched.
+/// Clamp the context ceiling to the 8–1024 K range the settings field accepts.
 fn normalize_context_size_k(value: u32) -> u32 {
     value.clamp(8, 1024)
 }
