@@ -144,3 +144,25 @@ test("an interrupt action presents as interrupting the task", () => {
     "向子智能体发送消息",
   );
 });
+
+test("a delivered send shows the sent message, not the JSON result", () => {
+  const presentation = toolPresentation(
+    "send_subagent",
+    { sub_agent_id: 3, message: "要的是二次元可爱风的" },
+    false,
+    '{"delivered":true,"mode":"now"}',
+    t,
+  );
+  assert.equal(presentation.summary, "要的是二次元可爱风的");
+  // Without a message the result stays visible.
+  assert.equal(
+    toolPresentation(
+      "send_subagent",
+      { sub_agent_id: 3 },
+      false,
+      '{"delivered":true}',
+      t,
+    ).summary,
+    "true",
+  );
+});

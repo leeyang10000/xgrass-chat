@@ -605,7 +605,24 @@ impl AgentLoop {
         };
 
         use futures::StreamExt;
-        while let Some(item) = stream.next().await {
+        // The adapter streams wake on cancellation too, but a provider can sit
+        // silent for a long time while it thinks. Racing the token here means
+        // cancel always interrupts the step, whatever the adapter.
+        let cancel = self.cancel.clone();
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    finish_reason = Some(FinishReason::Aborted {
+                        failure: LlmFailure::new(codes::ABORTED, "request aborted"),
+                    });
+                    break;
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = item else {
+                break;
+            };
             let chunk = match item {
                 Ok(chunk) => chunk,
                 Err(error) => {
@@ -765,6 +782,11 @@ impl AgentLoop {
                     )?;
                 }
                 self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
+                // A user cancel is not a failure: let `run_turn` see the
+                // cancelled token and close the turn as Aborted.
+                if matches!(reason, FinishReason::Aborted { .. }) && self.cancel.is_cancelled() {
+                    return Ok(StepResult::Completed);
+                }
                 return Err(LlmError::new(failure.clone()));
             }
             _ => {}
@@ -1604,6 +1626,49 @@ mod tests {
         (agent, events)
     }
 
+    fn setup_adapter(
+        name: &str,
+        adapter: Arc<dyn LlmAdapter>,
+    ) -> (AgentLoop, Arc<Mutex<Vec<AgentEvent>>>) {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-agent-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = SessionStoreConfig::new(root.join("sessions"));
+        let session = Session::create(config, SessionHeader::new("s1", None)).unwrap();
+        let mut runtime = LlmRuntime::new();
+        let api = adapter.api().to_string();
+        runtime.register(adapter);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let agent = AgentLoop::new(
+            session,
+            Arc::new(runtime),
+            ProviderRoute {
+                id: "fake".into(),
+                api,
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            },
+            ModelProfile {
+                id: "fake-model".into(),
+                context_window: Some(1_000),
+                ..Default::default()
+            },
+            ToolPipeline::new(),
+            Arc::new(StdHostFs::new(&root)),
+            Arc::new(StdHostShell::default()),
+            "You are a test.",
+            sink,
+        );
+        (agent, events)
+    }
+
     #[tokio::test]
     async fn a_turn_logs_message_usage_and_timing() {
         let (mut agent, events) = setup("text", vec![text_response("hello")], false);
@@ -1762,6 +1827,47 @@ mod tests {
             .derive_messages()
             .iter()
             .any(|message| message.text("").contains("must not run")));
+    }
+
+    struct HungAdapter;
+
+    #[async_trait]
+    impl LlmAdapter for HungAdapter {
+        fn api(&self) -> &'static str {
+            "hung"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<crate::llm::LlmStream, LlmError> {
+            Ok(Box::pin(stream::pending::<Result<StreamChunk, LlmError>>()))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_hung_stream_aborts_the_step_promptly() {
+        let (mut agent, _events) = setup_adapter("hung", Arc::new(HungAdapter));
+        let cancel = agent.cancel_token();
+        agent.followup(Message::user("think forever"));
+        let started = Instant::now();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        agent.run().await.unwrap();
+        trigger.await.unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "aborted");
     }
 
     #[tokio::test]

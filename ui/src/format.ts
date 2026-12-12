@@ -186,6 +186,22 @@ interface Presentation {
   summary: string;
 }
 
+/** Whether a `send_subagent` call interrupts the task instead of delivering. */
+export function sendSubagentInterrupt(
+  args: Record<string, unknown> | undefined,
+  resultText: string,
+): boolean {
+  const value = args || {};
+  const parsed = parseJsonResult(resultText);
+  return (
+    value.action === "interrupt" ||
+    (parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Boolean((parsed as Record<string, unknown>).interrupted))
+  );
+}
+
 /** Pick the live or settled title key for one tool. */
 function toolTitle(running: boolean, key: string, t: Translator): string {
   return t(running ? `${key}.running` : key);
@@ -348,13 +364,7 @@ export function toolPresentation(
         summary: shortText(value.task || value.message || resultPreview(resultText)),
       };
     case "send_subagent": {
-      const parsed = parseJsonResult(resultText);
-      const interrupting =
-        value.action === "interrupt" ||
-        (parsed !== null &&
-          typeof parsed === "object" &&
-          !Array.isArray(parsed) &&
-          Boolean((parsed as Record<string, unknown>).interrupted));
+      const interrupting = sendSubagentInterrupt(value, resultText);
       return {
         title: toolTitle(
           running,
