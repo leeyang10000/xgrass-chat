@@ -154,7 +154,7 @@ export const en: Record<LocaleKey, string> = {
   "agent.onCrashTasks.stop": "Stop",
   "agent.onCrashTasks.continue": "Continue",
   "agent.onInterrupt": "Interrupting a task",
-  "agent.onInterruptHint": "When the lead or the stop button interrupts a task, ask the sub-agent to wrap up or stop it immediately.",
+  "agent.onInterruptHint": "When the lead interrupts a task, ask the sub-agent to wrap up or stop it immediately.",
   "agent.onInterrupt.stop": "Stop now",
   "agent.onInterrupt.message": "Tell it to stop",
   "agent.imageRead": "How to read images",

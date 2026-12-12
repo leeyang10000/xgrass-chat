@@ -1126,21 +1126,6 @@ impl SubAgentRuntime {
         ))
     }
 
-    /// Interrupt every live worker. The stop button and `abort` use this same
-    /// path, so the General setting applies to both.
-    pub(crate) fn interrupt_all(&self) {
-        let handles: Vec<LiveHandle> = self
-            .live
-            .lock()
-            .expect("live agents lock")
-            .values()
-            .cloned()
-            .collect();
-        for handle in handles {
-            self.interrupt_handle(handle);
-        }
-    }
-
     /// One interrupt path: `stop` cancels the loop and settles the task as
     /// interrupted; `message` asks the worker to wrap up on its own and leaves
     /// the task running until it reports.
