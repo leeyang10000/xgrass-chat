@@ -74,9 +74,12 @@
 
 .panel {
   position: fixed;
-  z-index: 1000;
+  /* Below `.composer-wrap` (3) and `.topbar` (4) so a chip near the
+     bottom tucks under the input instead of covering it. */
+  z-index: 2;
   display: block;
-  width: 320px;
+  box-sizing: border-box;
+  width: 360px;
   max-width: min(360px, calc(100vw - 16px));
   border: 1px solid var(--border);
   border-radius: 9px;
@@ -89,17 +92,30 @@
 .list {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 4px;
+  min-width: 0;
 }
 
-.row {
+.card {
+  position: relative;
+  min-width: 0;
+}
+
+.card + .card {
+  border-top: 1px solid var(--border);
+}
+
+.cardMain {
   display: flex;
-  gap: 7px;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
   width: 100%;
-  padding: 5px 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 10px 12px;
+  overflow: hidden;
   border: 0;
-  border-radius: 6px;
+  border-radius: 9px;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -108,50 +124,69 @@
   transition: background 120ms ease;
 }
 
-.row:hover,
-.row:focus-visible {
+.cardMain:hover,
+.cardMain:focus-visible {
   background: var(--hover);
 }
 
-.row:focus-visible {
+.cardMain:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid
     var(--dsw-focus-ring-color, var(--blue));
-  outline-offset: -1px;
+  outline-offset: -2px;
 }
 
-.rowFavicon {
-  flex: none;
-  width: 13px;
-  height: 13px;
-  margin-top: 2px;
-  border-radius: 2px;
-}
-
-.rowBody {
+.cardBody {
   display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
   min-width: 0;
 }
 
-.rowTitle {
+.cardText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cardHeader {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding-right: 18px;
+}
+
+.cardFavicon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.cardSite {
   overflow: hidden;
   font-size: 12px;
   font-weight: 500;
-  line-height: 17px;
-  color: var(--text);
+  line-height: 16px;
+  color: var(--secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.rowMeta {
+.rowTitle {
+  display: -webkit-box;
   overflow: hidden;
-  font-size: 11px;
-  line-height: 15px;
-  color: var(--tertiary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--text);
 }
 
 .rowSnippet {
@@ -159,7 +194,109 @@
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  font-size: 11px;
-  line-height: 16px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 17px;
   color: var(--secondary);
+}
+
+.thumb {
+  flex: none;
+  align-self: flex-start;
+  width: 56px;
+  height: 56px;
+  max-width: 56px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--hover);
+}
+
+.thumbPlaceholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-soft);
+  color: var(--tertiary);
+}
+
+.kebab {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--tertiary);
+  cursor: pointer;
+}
+
+.kebab:hover,
+.kebab:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.kebab:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid
+    var(--dsw-focus-ring-color, var(--blue));
+  outline-offset: -1px;
+}
+
+.menu {
+  position: absolute;
+  top: 30px;
+  right: 6px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  min-width: 150px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.menuItem:hover,
+.menuItem:focus-visible {
+  background: var(--hover);
+}
+
+.menuItem:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid
+    var(--dsw-focus-ring-color, var(--blue));
+  outline-offset: -1px;
+}
+
+.menuItem:disabled {
+  color: var(--tertiary);
+  cursor: default;
+}
+
+.menuItem:disabled:hover {
+  background: transparent;
 }

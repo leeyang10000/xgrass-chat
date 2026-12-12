@@ -118,6 +118,11 @@ export const zh = {
   "citation.page": "第 {n} 页",
   "citation.loading": "正在加载页面…",
   "citation.loadFailed": "无法加载此页面",
+  "citation.more": "更多操作",
+  "citation.openReader": "在阅读器中打开",
+  "citation.copySnippet": "复制摘录",
+  "citation.openBrowser": "在浏览器中打开",
+  "citation.copyUrl": "复制链接",
 
   "settings.title": "设置",
   "settings.close": "关闭设置",

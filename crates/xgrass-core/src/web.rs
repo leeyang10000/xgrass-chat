@@ -56,6 +56,8 @@ struct Hit {
     snippet: String,
     published: String,
     body: String,
+    site_name: String,
+    image: String,
 }
 
 /// One numbered source in the turn's citation catalogue. Web entries key on
@@ -69,6 +71,8 @@ pub(crate) struct Citation {
     snippet: String,
     published: String,
     host: String,
+    site_name: String,
+    image: String,
     filename: String,
     doc_id: String,
     page_no: Option<u32>,
@@ -89,7 +93,7 @@ impl Citation {
                 "titlePath": self.title_path,
             });
         }
-        json!({
+        let mut value = json!({
             "index": self.index,
             "kind": self.kind,
             "title": self.title,
@@ -97,7 +101,14 @@ impl Citation {
             "snippet": self.snippet,
             "published": self.published,
             "host": self.host,
-        })
+        });
+        if !self.site_name.trim().is_empty() {
+            value["siteName"] = json!(self.site_name.trim());
+        }
+        if !self.image.trim().is_empty() {
+            value["image"] = json!(self.image.trim());
+        }
+        value
     }
 }
 
@@ -110,28 +121,46 @@ pub struct CitationCatalog {
 }
 
 impl CitationCatalog {
-    fn register(&mut self, title: &str, url: &str, snippet: &str, published: &str) -> usize {
+    fn register(
+        &mut self,
+        title: &str,
+        url: &str,
+        snippet: &str,
+        published: &str,
+        site_name: &str,
+        image: &str,
+    ) -> usize {
         let key = citation_url_key(url);
-        if let Some(existing) = self
+        if let Some(index) = self
             .entries
             .iter()
             .find(|entry| entry.kind == "web" && citation_url_key(&entry.url) == key)
+            .map(|entry| entry.index)
         {
-            return existing.index;
+            // A later fetch of the same page can fill metadata a search result
+            // did not carry; the first number stays.
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.index == index) {
+                let snippet = snippet.trim();
+                if entry.snippet.trim().is_empty() && !snippet.is_empty() {
+                    entry.snippet = snippet.to_string();
+                }
+                let image = image.trim();
+                if entry.image.trim().is_empty() && !image.is_empty() {
+                    entry.image = image.to_string();
+                }
+                let site_name = site_name.trim();
+                if entry.site_name.trim().is_empty() && !site_name.is_empty() {
+                    entry.site_name = site_name.to_string();
+                }
+                let title = clean_title(title, url);
+                if entry.title.trim().is_empty() && !title.is_empty() {
+                    entry.title = title;
+                }
+            }
+            return index;
         }
         let index = self.entries.len() + 1;
-        let title = title.trim();
-        // A missing page title stays empty; never copy the URL into the
-        // chip text (the UI shows the host instead).
-        let title = if title.is_empty()
-            || title.eq_ignore_ascii_case(url.trim())
-            || title.to_ascii_lowercase().starts_with("http://")
-            || title.to_ascii_lowercase().starts_with("https://")
-        {
-            String::new()
-        } else {
-            title.to_string()
-        };
+        let title = clean_title(title, url);
         self.entries.push(Citation {
             index,
             kind: "web",
@@ -140,6 +169,8 @@ impl CitationCatalog {
             snippet: snippet.to_string(),
             published: published.to_string(),
             host: host_from_url(url),
+            site_name: site_name.trim().to_string(),
+            image: image.trim().to_string(),
             filename: String::new(),
             doc_id: String::new(),
             page_no: None,
@@ -172,6 +203,8 @@ impl CitationCatalog {
             snippet: snippet.to_string(),
             published: String::new(),
             host: String::new(),
+            site_name: String::new(),
+            image: String::new(),
             filename: filename.to_string(),
             doc_id: doc_id.to_string(),
             page_no: Some(page_no),
@@ -182,6 +215,21 @@ impl CitationCatalog {
 
     pub(crate) fn entry(&self, index: usize) -> Option<&Citation> {
         self.entries.iter().find(|entry| entry.index == index)
+    }
+}
+
+/// A missing page title stays empty; never copy the URL into the chip text
+/// (the UI shows the host instead).
+fn clean_title(title: &str, url: &str) -> String {
+    let title = title.trim();
+    if title.is_empty()
+        || title.eq_ignore_ascii_case(url.trim())
+        || title.to_ascii_lowercase().starts_with("http://")
+        || title.to_ascii_lowercase().starts_with("https://")
+    {
+        String::new()
+    } else {
+        title.to_string()
     }
 }
 
@@ -630,12 +678,16 @@ fn hit_from_bocha(value: &Value) -> Option<Hit> {
     let title = text_field(value, &["name", "title"]).unwrap_or_else(|| url.clone());
     let snippet = text_field(value, &["summary", "snippet"]).unwrap_or_default();
     let published = text_field(value, &["datePublished", "dateLastCrawled"]).unwrap_or_default();
+    let site_name = text_field(value, &["siteName"]).unwrap_or_default();
+    let image = hit_image(value);
     Some(Hit {
         title: clip(&title, 200),
         url,
         snippet: clip(&snippet, 500),
         published: clip(&published, 40),
         body: String::new(),
+        site_name: clip(&site_name, 120),
+        image,
     })
 }
 
@@ -697,12 +749,19 @@ fn hit_from_brave(value: &Value) -> Option<Hit> {
     let title = text_field(value, &["title"]).unwrap_or_else(|| url.clone());
     let snippet = text_field(value, &["description"]).unwrap_or_default();
     let published = text_field(value, &["page_age", "age"]).unwrap_or_default();
+    let mut site_name = nested_text(value, "/profile/name");
+    if site_name.is_empty() {
+        site_name = nested_text(value, "/meta_url/hostname");
+    }
+    let image = nested_text(value, "/thumbnail/src");
     Some(Hit {
         title: clip(&title, 200),
         url,
         snippet: clip(&snippet, 500),
         published: clip(&published, 40),
         body: String::new(),
+        site_name: clip(&site_name, 120),
+        image,
     })
 }
 
@@ -770,6 +829,8 @@ fn hit_from_deepseek(value: &Value, need_content: bool) -> Option<Hit> {
     } else {
         String::new()
     };
+    let site_name = text_field(value, &["site_name", "siteName"]).unwrap_or_default();
+    let image = hit_image(value);
     Some(Hit {
         title: clip(&title, 200),
         url,
@@ -780,6 +841,8 @@ fn hit_from_deepseek(value: &Value, need_content: bool) -> Option<Hit> {
         } else {
             clip_text(&body, MAX_CHARS, "（正文已截断）")
         },
+        site_name: clip(&site_name, 120),
+        image,
     })
 }
 
@@ -891,6 +954,8 @@ fn parse_ddg_html(html: &str) -> Vec<Hit> {
             snippet: clip(&snippet, 500),
             published: String::new(),
             body: String::new(),
+            site_name: String::new(),
+            image: String::new(),
         });
         // Continue after this anchor so the next search still sees its `<a`.
         cursor = close + 4;
@@ -986,10 +1051,23 @@ async fn scrape_hits(
         let Some(index) = targets.get(offset).copied() else {
             continue;
         };
-        hits[index].body = match result {
-            Ok((_, _, text)) => clip_text(&text, 4_000, "（正文已截断）"),
-            Err(error) => format!("（正文抓取失败：{error}）"),
-        };
+        match result {
+            Ok(page) => {
+                hits[index].body = clip_text(&page.text, 4_000, "（正文已截断）");
+                if hits[index].title.trim().is_empty() && !page.title.trim().is_empty() {
+                    hits[index].title = page.title;
+                }
+                if hits[index].snippet.trim().is_empty() && !page.snippet.trim().is_empty() {
+                    hits[index].snippet = page.snippet;
+                }
+                if hits[index].image.trim().is_empty() && !page.image.trim().is_empty() {
+                    hits[index].image = page.image;
+                }
+            }
+            Err(error) => {
+                hits[index].body = format!("（正文抓取失败：{error}）");
+            }
+        }
     }
 }
 
@@ -1021,11 +1099,19 @@ fn format_hits(hits: &[Hit], indices: &[usize], source: &str) -> String {
 // web_fetch
 // ---------------------------------------------------------------------------
 
+pub(crate) struct FetchedText {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub image: String,
+    pub text: String,
+}
+
 pub(crate) async fn fetch_text(
     client: &reqwest::Client,
     raw: &str,
     signal: &CancellationToken,
-) -> Result<(String, String, String), String> {
+) -> Result<FetchedText, String> {
     let deadline = std::time::Instant::now() + FETCH_TIMEOUT;
     let (response, final_url) = follow(client, raw, signal, deadline).await?;
     let status = response.status();
@@ -1049,10 +1135,11 @@ pub(crate) async fn fetch_text(
     let is_html = content_type.to_ascii_lowercase().contains("html")
         || decoded.trim_start().starts_with("<!")
         || decoded.to_ascii_lowercase().contains("<html");
-    let title = if is_html {
-        html_title(&decoded)
+    let (title, snippet, image) = if is_html {
+        let meta = page_meta(&decoded, &final_url);
+        (meta.title, meta.snippet, meta.image)
     } else {
-        String::new()
+        (String::new(), String::new(), String::new())
     };
     let plain = if is_html {
         html_to_text(&decoded)
@@ -1062,7 +1149,13 @@ pub(crate) async fn fetch_text(
     if plain.trim().is_empty() {
         return Err("页面没有可读文本".into());
     }
-    Ok((final_url, title, plain))
+    Ok(FetchedText {
+        url: final_url,
+        title,
+        snippet,
+        image,
+        text: plain,
+    })
 }
 
 async fn follow(
@@ -1248,6 +1341,106 @@ fn is_text_content(content_type: &str) -> bool {
 // ---------------------------------------------------------------------------
 // HTML helpers (no scraper dependency)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct PageMeta {
+    title: String,
+    snippet: String,
+    image: String,
+}
+
+/// Preview metadata from `<meta>` tags, falling back to `<title>` for the name.
+fn page_meta(html: &str, base_url: &str) -> PageMeta {
+    let title = meta_content(html, &["og:title", "twitter:title"]);
+    let title = if title.trim().is_empty() {
+        html_title(html)
+    } else {
+        clip(&title, 200)
+    };
+    let snippet = clip(
+        &meta_content(
+            html,
+            &["og:description", "twitter:description", "description"],
+        ),
+        500,
+    );
+    let image = absolute_url(
+        base_url,
+        &meta_content(
+            html,
+            &[
+                "og:image:secure_url",
+                "og:image",
+                "og:image:url",
+                "twitter:image",
+                "twitter:image:src",
+            ],
+        ),
+    );
+    PageMeta {
+        title,
+        snippet,
+        image,
+    }
+}
+
+/// First `<meta property|name="...">` content among `keys`, in key order.
+fn meta_content(html: &str, keys: &[&str]) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut cursor = 0;
+    while cursor < lower.len() {
+        let Some(relative) = lower[cursor..].find("<meta") else {
+            break;
+        };
+        let start = cursor + relative;
+        let Some(end_offset) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_offset;
+        let tag = &html[start..=end];
+        if let Some(name) = find_attr(tag, "property").or_else(|| find_attr(tag, "name")) {
+            let name = name.trim();
+            if keys.iter().any(|key| name.eq_ignore_ascii_case(key)) {
+                if let Some(content) = find_attr(tag, "content") {
+                    let content = decode_entities(content.trim());
+                    if !content.trim().is_empty() {
+                        found.push((name.to_ascii_lowercase(), content));
+                    }
+                }
+            }
+        }
+        cursor = end + 1;
+    }
+    for key in keys {
+        if let Some((_, content)) = found
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            return content.clone();
+        }
+    }
+    String::new()
+}
+
+/// Resolve a possibly relative metadata URL against the final page address.
+fn absolute_url(base_url: &str, value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = value.strip_prefix("//") {
+        return format!("https://{rest}");
+    }
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return value.to_string();
+    }
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|base| base.join(value).ok())
+        .map(|url| url.to_string())
+        .unwrap_or_default()
+}
 
 /// The page's `<title>` text when the document carries one.
 fn html_title(html: &str) -> String {
@@ -1452,6 +1645,36 @@ fn text_field(value: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
+fn nested_text(value: &Value, pointer: &str) -> String {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Result image from either a plain URL or the nested thumbnail objects the
+/// search backends use.
+fn hit_image(value: &Value) -> String {
+    for key in ["image", "thumbnail"] {
+        let Some(item) = value.get(key) else {
+            continue;
+        };
+        let image = match item {
+            Value::String(text) => text.trim().to_string(),
+            _ => {
+                text_field(item, &["thumbnailUrl", "contentUrl", "url", "src"]).unwrap_or_default()
+            }
+        };
+        if !image.is_empty() {
+            return image;
+        }
+    }
+    String::new()
+}
+
 fn clip(text: &str, max_chars: usize) -> String {
     let trimmed = squash(text);
     if trimmed.chars().count() <= max_chars {
@@ -1525,7 +1748,16 @@ pub(crate) async fn run_search(
     let mut catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
     let indices = hits
         .iter()
-        .map(|hit| catalog.register(&hit.title, &hit.url, &hit.snippet, &hit.published))
+        .map(|hit| {
+            catalog.register(
+                &hit.title,
+                &hit.url,
+                &hit.snippet,
+                &hit.published,
+                &hit.site_name,
+                &hit.image,
+            )
+        })
         .collect::<Vec<_>>();
     let results = hits
         .iter()
@@ -1535,14 +1767,21 @@ pub(crate) async fn run_search(
                 .entry(*index)
                 .map(Citation::to_json)
                 .unwrap_or_else(|| {
-                    json!({
+                    let mut value = json!({
                         "index": index,
                         "kind": "web",
                         "title": hit.title,
                         "url": hit.url,
                         "snippet": hit.snippet,
                         "published": hit.published,
-                    })
+                    });
+                    if !hit.site_name.trim().is_empty() {
+                        value["siteName"] = json!(hit.site_name.trim());
+                    }
+                    if !hit.image.trim().is_empty() {
+                        value["image"] = json!(hit.image.trim());
+                    }
+                    value
                 })
         })
         .collect::<Vec<_>>();
@@ -1570,10 +1809,11 @@ pub(crate) async fn run_fetch(
     }
     let client = client()?;
     let signal = CancellationToken::new();
-    let (final_url, title, body) = fetch_text(&client, url, &signal).await?;
+    let page = fetch_text(&client, url, &signal).await?;
+    let final_url = page.url;
     let citation = {
         let mut catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
-        let index = catalog.register(&title, &final_url, "", "");
+        let index = catalog.register(&page.title, &final_url, &page.snippet, "", "", &page.image);
         catalog.entry(index).map(Citation::to_json)
     };
     let mut text = String::from(FETCH_PREFIX);
@@ -1590,7 +1830,7 @@ pub(crate) async fn run_fetch(
     if final_url != url {
         text.push_str(&format!("Final URL: {final_url}\n\n"));
     }
-    text.push_str(&body);
+    text.push_str(&page.text);
     Ok(FetchedPage { text, citation })
 }
 
@@ -1667,17 +1907,20 @@ mod tests {
     #[test]
     fn citation_catalogue_numbers_by_url() {
         let mut catalog = CitationCatalog::default();
-        assert_eq!(catalog.register("A", "https://www.a.test/x", "s", ""), 1);
-        assert_eq!(catalog.register("B", "https://b.test", "", ""), 2);
+        assert_eq!(
+            catalog.register("A", "https://www.a.test/x", "s", "", "", ""),
+            1
+        );
+        assert_eq!(catalog.register("B", "https://b.test", "", "", "", ""), 2);
         // A URL that is already known keeps its first number, including a
         // different fragment or letter case.
         assert_eq!(
-            catalog.register("A again", "https://WWW.a.test/x#frag", "", ""),
+            catalog.register("A again", "https://WWW.a.test/x#frag", "", "", "", ""),
             1
         );
         assert_eq!(catalog.entry(1).unwrap().host, "a.test");
         assert_eq!(
-            catalog.register("", "https://api.binance.com/ticker", "", ""),
+            catalog.register("", "https://api.binance.com/ticker", "", "", "", "",),
             3
         );
         assert_eq!(catalog.entry(3).unwrap().title, "");
@@ -1686,6 +1929,8 @@ mod tests {
             catalog.register(
                 "https://api.binance.com/klines",
                 "https://api.binance.com/klines",
+                "",
+                "",
                 "",
                 "",
             ),
@@ -1697,7 +1942,10 @@ mod tests {
     #[test]
     fn citation_catalogue_shares_numbers_between_web_and_kb() {
         let mut catalog = CitationCatalog::default();
-        assert_eq!(catalog.register("Page", "https://a.test/x", "s", "2026"), 1);
+        assert_eq!(
+            catalog.register("Page", "https://a.test/x", "s", "2026", "", ""),
+            1
+        );
         let path = vec!["Chapter 1".to_string(), "Overview".to_string()];
         assert_eq!(
             catalog.register_kb("kb-1", 3, "manual.pdf", &path, "page text"),
@@ -1708,7 +1956,10 @@ mod tests {
             catalog.register_kb("kb-1", 3, "manual.pdf", &path, "page text"),
             2
         );
-        assert_eq!(catalog.register("Other", "https://b.test", "", ""), 3);
+        assert_eq!(
+            catalog.register("Other", "https://b.test", "", "", "", ""),
+            3
+        );
         assert_eq!(
             catalog.register_kb("kb-1", 4, "manual.pdf", &path, "more"),
             4
@@ -1726,5 +1977,143 @@ mod tests {
     fn page_title_is_extracted_from_html() {
         let html = "<html><head><title>Example &amp; Page</title></head><body>x</body></html>";
         assert_eq!(html_title(html), "Example & Page");
+    }
+
+    #[test]
+    fn bocha_hits_carry_site_name_and_image() {
+        let hit = hit_from_bocha(&json!({
+            "name": "Bocha result",
+            "url": "https://bocha.test/page",
+            "summary": "A summary",
+            "siteName": "Bocha Site",
+            "image": { "thumbnailUrl": "https://bocha.test/thumb.jpg" }
+        }))
+        .unwrap();
+        assert_eq!(hit.site_name, "Bocha Site");
+        assert_eq!(hit.image, "https://bocha.test/thumb.jpg");
+
+        let flat = hit_from_bocha(&json!({
+            "name": "Flat image",
+            "url": "https://bocha.test/flat",
+            "image": "https://bocha.test/flat.png"
+        }))
+        .unwrap();
+        assert_eq!(flat.image, "https://bocha.test/flat.png");
+    }
+
+    #[test]
+    fn brave_hits_carry_site_name_and_thumbnail() {
+        let hit = hit_from_brave(&json!({
+            "title": "Brave result",
+            "url": "https://brave.test/page",
+            "description": "A summary",
+            "profile": { "name": "Brave Site" },
+            "thumbnail": { "src": "https://brave.test/thumb.jpg" }
+        }))
+        .unwrap();
+        assert_eq!(hit.site_name, "Brave Site");
+        assert_eq!(hit.image, "https://brave.test/thumb.jpg");
+
+        let fallback = hit_from_brave(&json!({
+            "title": "Brave fallback",
+            "url": "https://brave.test/fallback",
+            "meta_url": { "hostname": "brave.test" }
+        }))
+        .unwrap();
+        assert_eq!(fallback.site_name, "brave.test");
+        assert_eq!(fallback.image, "");
+    }
+
+    #[test]
+    fn deepseek_hits_carry_site_name_and_image() {
+        let hit = hit_from_deepseek(
+            &json!({
+                "title": "DeepSeek result",
+                "url": "https://deepseek.test/page",
+                "snippet": "A summary",
+                "site_name": "DeepSeek Site",
+                "thumbnail": { "src": "https://deepseek.test/thumb.jpg" }
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(hit.site_name, "DeepSeek Site");
+        assert_eq!(hit.image, "https://deepseek.test/thumb.jpg");
+        assert_eq!(hit.body, "");
+    }
+
+    #[test]
+    fn page_meta_prefers_open_graph_and_resolves_images() {
+        let html = r#"
+            <html><head>
+              <title>Fallback title</title>
+              <meta property="og:title" content="OG &amp; Title">
+              <meta name="description" content="Plain description">
+              <meta property="og:image" content="/assets/cover.png">
+            </head></html>
+        "#;
+        let meta = page_meta(html, "https://example.test/a/page");
+        assert_eq!(meta.title, "OG & Title");
+        assert_eq!(meta.snippet, "Plain description");
+        assert_eq!(meta.image, "https://example.test/assets/cover.png");
+
+        let fallback = page_meta(
+            "<html><head><title>Only title</title></head></html>",
+            "https://example.test/",
+        );
+        assert_eq!(fallback.title, "Only title");
+        assert_eq!(fallback.snippet, "");
+        assert_eq!(fallback.image, "");
+
+        let twitter = page_meta(
+            r#"<html><head>
+              <meta name="twitter:title" content="Tweet title">
+              <meta name="twitter:description" content="Tweet summary">
+              <meta name="twitter:image" content="https://cdn.test/cover.png">
+            </head></html>"#,
+            "https://example.test/",
+        );
+        assert_eq!(twitter.title, "Tweet title");
+        assert_eq!(twitter.snippet, "Tweet summary");
+        assert_eq!(twitter.image, "https://cdn.test/cover.png");
+    }
+
+    #[test]
+    fn citation_json_omits_empty_metadata_and_fills_it_in_later() {
+        let mut catalog = CitationCatalog::default();
+        let index = catalog.register("Title", "https://a.test/x", "", "", "", "");
+        let empty = catalog.entry(index).unwrap().to_json();
+        assert!(empty.get("siteName").is_none());
+        assert!(empty.get("image").is_none());
+
+        // A later fetch of the same page fills the missing snippet and image
+        // without taking a new number.
+        assert_eq!(
+            catalog.register(
+                "Title",
+                "https://a.test/x",
+                "Fetched snippet",
+                "",
+                "Site",
+                "https://a.test/x.png",
+            ),
+            index
+        );
+        let filled = catalog.entry(index).unwrap().to_json();
+        assert_eq!(filled["snippet"], "Fetched snippet");
+        assert_eq!(filled["image"], "https://a.test/x.png");
+        assert_eq!(filled["siteName"], "Site");
+
+        // A fetch also names a page the search result left titleless.
+        let unnamed = catalog.register("", "https://a.test/y", "", "", "", "");
+        catalog.register(
+            "Fetched title",
+            "https://a.test/y",
+            "Fetched snippet",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(catalog.entry(unnamed).unwrap().title, "Fetched title");
     }
 }

@@ -66,6 +66,29 @@ test("details citations are deduped by index and sorted", () => {
   assert.equal(citations[2].kind, "web");
 });
 
+test("details citations carry site name and image metadata", () => {
+  const [first] = citationsFromDetails({
+    citations: [
+      {
+        index: 1,
+        kind: "web",
+        url: "https://a.test",
+        siteName: "Example Site",
+        image: "https://a.test/cover.png",
+      },
+    ],
+  });
+  assert.equal(first.siteName, "Example Site");
+  assert.equal(first.image, "https://a.test/cover.png");
+
+  // Older turns have neither field; they still parse as plain web sources.
+  const [legacy] = citationsFromDetails({
+    citations: [{ index: 2, kind: "web", url: "https://b.test", snippet: "old" }],
+  });
+  assert.equal(legacy.siteName, undefined);
+  assert.equal(legacy.image, undefined);
+});
+
 test("mergeCitations keeps the first number for a repeated URL", () => {
   const first = [citation(1, "https://a.test", "a.test")];
   const merged = mergeCitations(first, [
@@ -75,6 +98,49 @@ test("mergeCitations keeps the first number for a repeated URL", () => {
   ]);
   assert.deepEqual(merged.map((entry) => entry.index), [1, 2]);
   assert.equal(merged[0].url, "https://a.test");
+});
+
+test("mergeCitations fills metadata a later fetch adds", () => {
+  const first = [
+    {
+      index: 1,
+      kind: "web",
+      title: "",
+      url: "https://a.test",
+      host: "a.test",
+      snippet: "",
+    },
+  ];
+  const merged = mergeCitations(first, [
+    {
+      index: 1,
+      kind: "web",
+      title: "Fetched page",
+      url: "https://a.test",
+      host: "a.test",
+      snippet: "Fetched snippet",
+      image: "https://a.test/cover.png",
+      siteName: "Example Site",
+    },
+  ]);
+  assert.equal(merged[0].index, 1);
+  assert.equal(merged[0].title, "Fetched page");
+  assert.equal(merged[0].snippet, "Fetched snippet");
+  assert.equal(merged[0].image, "https://a.test/cover.png");
+  assert.equal(merged[0].siteName, "Example Site");
+
+  // A same-URL entry under another index keeps the first number but still
+  // picks up the later metadata.
+  const sameUrl = mergeCitations(first, [
+    {
+      index: 9,
+      kind: "web",
+      url: "https://A.test#section",
+      snippet: "Second snippet",
+    },
+  ]);
+  assert.equal(sameUrl[0].index, 1);
+  assert.equal(sameUrl[0].snippet, "Second snippet");
 });
 
 test("history tools rebuild the turn catalogue", () => {
@@ -107,7 +173,7 @@ test("citationHost prefers the stored host and strips www", () => {
   assert.equal(citationHost(citation(2, "https://www.b.test/x")), "b.test");
 });
 
-test("citationLabel is always the host", () => {
+test("citationLabel prefers the site name and falls back to the host", () => {
   assert.equal(citationLabel(citation(1, "https://www.a.test/x", "www.a.test")), "a.test");
   assert.equal(
     citationLabel({ index: 2, kind: "web", url: "https://b.test/page", host: "b.test" }),
@@ -134,6 +200,27 @@ test("citationLabel is always the host", () => {
       url: "https://api.binance.com/api/v3/ticker",
     }),
     "api.binance.com",
+  );
+  assert.equal(
+    citationLabel({
+      index: 6,
+      kind: "web",
+      title: "维基百科",
+      siteName: "维基百科",
+      url: "https://zh.wikipedia.org/wiki/Example",
+      host: "zh.wikipedia.org",
+    }),
+    "维基百科",
+  );
+  assert.equal(
+    citationLabel({
+      index: 7,
+      kind: "kb",
+      filename: "manual.pdf",
+      title: "Overview",
+      titlePath: ["Chapter 1", "Overview"],
+    }),
+    "manual.pdf",
   );
 });
 
@@ -165,6 +252,16 @@ test("citationTitle never shows a URL", () => {
       host: "api.binance.com",
     }),
     "api.binance.com",
+  );
+  assert.equal(
+    citationTitle({
+      index: 4,
+      kind: "kb",
+      title: "https://kb.test/manual.pdf",
+      filename: "manual.pdf",
+      titlePath: [],
+    }),
+    "manual.pdf",
   );
 });
 

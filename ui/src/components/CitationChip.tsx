@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { FileText, Globe } from "lucide-react";
+import {
+  BookOpen,
+  Copy,
+  ExternalLink,
+  FileText,
+  Globe,
+  MoreVertical,
+} from "lucide-react";
 import {
   citationHost,
   citationLabel,
   citationTitle,
   groupCitationsByHost,
 } from "../citations";
+import { copyText } from "../clipboard";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { Citation } from "../types";
@@ -15,6 +23,12 @@ import css from "./CitationChip.module.css";
 
 const PANEL_GAP = 6;
 const VIEWPORT_PAD = 8;
+
+/** Host that shares a stacking context with the composer, so z-index: 2
+ *  actually sits under the input. `document.body` would paint above it. */
+function panelHost(): HTMLElement {
+  return document.querySelector(".app") ?? document.body;
+}
 
 function Favicon({ citation, className }: { citation: Citation; className: string }) {
   const domain = citationHost(citation);
@@ -47,7 +61,34 @@ function Favicon({ citation, className }: { citation: Citation; className: strin
   );
 }
 
-function CitationRow({
+/** 56px page image, or a document-cover tile for knowledge-base pages. */
+function Thumbnail({ citation }: { citation: Citation }) {
+  const image = (citation.image || "").trim();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [image]);
+  if (citation.kind === "kb") {
+    return (
+      <span className={`${css.thumb} ${css.thumbPlaceholder}`} aria-hidden="true">
+        <FileText size={22} strokeWidth={1.5} />
+      </span>
+    );
+  }
+  if (!image || failed) return null;
+  return (
+    <img
+      src={image}
+      alt=""
+      className={css.thumb}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+function CitationCard({
   citation,
   onPicked,
   onOpenKb,
@@ -58,46 +99,149 @@ function CitationRow({
 }) {
   const { t } = useLocale();
   const isKb = citation.kind === "kb";
+  const site = isKb
+    ? (citation.filename || citation.title || "").trim()
+    : (citation.siteName || "").trim() || citationHost(citation);
   const title = citationTitle(citation);
-  const host = citationHost(citation);
-  const meta = (
-    isKb
-      ? [
-          (citation.filename || "").trim(),
-          citation.pageNo ? t("citation.page", { n: citation.pageNo }) : "",
-        ]
-      : [host && host !== title ? host : "", citation.published?.trim()]
-  )
-    .filter(Boolean)
-    .join(" · ");
+  const rawTitle = (citation.title || "").trim();
+  const showTitle = Boolean(title) && title !== site && (isKb || Boolean(rawTitle));
+  const snippet = (citation.snippet || "").trim();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointer = (event: MouseEvent) => {
+      if (!cardRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
   const open = () => {
     onPicked();
-    if (isKb && citation.docId && citation.pageNo) {
-      onOpenKb(citation);
+    if (isKb) {
+      if (citation.docId && citation.pageNo) onOpenKb(citation);
       return;
     }
     if (citation.url) void transport.openUrl(citation.url).catch(() => {});
   };
+
+  const openReader = () => {
+    setMenuOpen(false);
+    onPicked();
+    onOpenKb(citation);
+  };
+
+  const openBrowser = () => {
+    setMenuOpen(false);
+    onPicked();
+    if (citation.url) void transport.openUrl(citation.url).catch(() => {});
+  };
+
+  const copy = (value: string) => {
+    setMenuOpen(false);
+    if (value) void copyText(value);
+  };
+
+  const canOpenReader = Boolean(citation.docId && citation.pageNo);
+
   return (
-    <button
-      type="button"
-      className={css.row}
-      title={title || ""}
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        open();
-      }}
-    >
-      <Favicon citation={citation} className={css.rowFavicon} />
-      <span className={css.rowBody}>
-        <span className={css.rowTitle}>{title || citationLabel(citation)}</span>
-        {meta ? <span className={css.rowMeta}>{meta}</span> : null}
-        {citation.snippet?.trim() ? (
-          <span className={css.rowSnippet}>{citation.snippet.trim()}</span>
-        ) : null}
-      </span>
-    </button>
+    <div ref={cardRef} className={css.card}>
+      <button
+        type="button"
+        className={css.cardMain}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          open();
+        }}
+      >
+        <span className={css.cardHeader}>
+          <Favicon citation={citation} className={css.cardFavicon} />
+          <span className={css.cardSite}>{site || citationLabel(citation)}</span>
+        </span>
+        <span className={css.cardBody}>
+          <span className={css.cardText}>
+            {showTitle ? <span className={css.rowTitle}>{title}</span> : null}
+            {snippet ? <span className={css.rowSnippet}>{snippet}</span> : null}
+          </span>
+          <Thumbnail citation={citation} />
+        </span>
+      </button>
+      <button
+        type="button"
+        className={css.kebab}
+        aria-label={t("citation.more")}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setMenuOpen((value) => !value);
+        }}
+      >
+        <MoreVertical size={15} strokeWidth={1.9} aria-hidden="true" />
+      </button>
+      {menuOpen ? (
+        <span className={css.menu} role="menu">
+          {isKb ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                disabled={!canOpenReader}
+                onClick={openReader}
+              >
+                <BookOpen size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("citation.openReader")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                disabled={!snippet}
+                onClick={() => copy(snippet)}
+              >
+                <Copy size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("citation.copySnippet")}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                disabled={!citation.url}
+                onClick={openBrowser}
+              >
+                <ExternalLink size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("citation.openBrowser")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                disabled={!citation.url}
+                onClick={() => copy(citation.url || "")}
+              >
+                <Copy size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{t("citation.copyUrl")}</span>
+              </button>
+            </>
+          )}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -175,7 +319,12 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
 
   const hide = () => {
     if (hideTimer.current) window.clearTimeout(hideTimer.current);
-    hideTimer.current = setTimeout(() => setOpen(false), 160);
+    hideTimer.current = setTimeout(() => {
+      // Keep the panel while a kebab menu is open so choosing an action
+      // is not a race with the hover delay.
+      if (panelRef.current?.querySelector('[aria-expanded="true"]')) return;
+      setOpen(false);
+    }, 160);
   };
 
   // While open, follow scrolling, resizing and size changes.
@@ -253,9 +402,7 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
         <button
           type="button"
           className={css.chip}
-          title={groups
-            .map((group) => citationTitle(group[0]))
-            .join("\n")}
+          aria-label={groups.map((group) => citationLabel(group[0])).join(", ")}
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -278,7 +425,7 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
             >
               <span className={css.list}>
                 {entries.map((citation) => (
-                  <CitationRow
+                  <CitationCard
                     key={`${citation.kind}-${citation.index}`}
                     citation={citation}
                     onPicked={() => setOpen(false)}
@@ -287,7 +434,7 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
                 ))}
               </span>
             </span>,
-            document.body,
+            panelHost(),
           )
         : null}
       {reader?.docId && reader.pageNo ? (
@@ -304,7 +451,7 @@ function CitationChipEntries({ entries }: { entries: Citation[] }) {
 
 /**
  * Sentence-end source chip: the first site plus `+N`; hover or click lists
- * every source with its title, host, date and snippet.
+ * every source as a source card with title, snippet and thumbnail.
  */
 export function CitationChip({
   indices,

@@ -316,6 +316,10 @@ export interface Citation {
   snippet?: string;
   published?: string;
   host?: string;
+  /** Human site name shown on the hover card header. */
+  siteName?: string;
+  /** Result thumbnail shown on the hover card. */
+  image?: string;
   /** Knowledge-base document name shown on the chip. */
   filename?: string;
   /** Knowledge-base document id used to open the page reader. */

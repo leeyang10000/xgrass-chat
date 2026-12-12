@@ -117,6 +117,11 @@ export const en: Record<LocaleKey, string> = {
   "citation.page": "p. {n}",
   "citation.loading": "Loading page…",
   "citation.loadFailed": "Could not load this page",
+  "citation.more": "More actions",
+  "citation.openReader": "Open in reader",
+  "citation.copySnippet": "Copy excerpt",
+  "citation.openBrowser": "Open in browser",
+  "citation.copyUrl": "Copy link",
 
   "settings.title": "Settings",
   "settings.close": "Close settings",

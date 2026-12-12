@@ -157,6 +157,8 @@ function asCitation(entry: unknown): Citation | null {
     snippet: text("snippet"),
     published: text("published"),
     host: text("host"),
+    siteName: text("siteName"),
+    image: text("image"),
     filename: text("filename"),
     docId: text("docId"),
     pageNo: Number.isFinite(pageNo) && pageNo > 0 ? pageNo : undefined,
@@ -181,23 +183,60 @@ export function citationsFromDetails(
   return items.sort((left, right) => left.index - right.index);
 }
 
+/** Fill fields a search result left empty with what a later fetch found. */
+function fillMetadata(base: Citation, incoming: Citation): Citation {
+  const fill = (current?: string, next?: string) => {
+    if ((current || "").trim()) return current;
+    return (next || "").trim() ? next : current;
+  };
+  const title = fill(base.title, incoming.title);
+  const snippet = fill(base.snippet, incoming.snippet);
+  const image = fill(base.image, incoming.image);
+  const siteName = fill(base.siteName, incoming.siteName);
+  if (
+    title === base.title &&
+    snippet === base.snippet &&
+    image === base.image &&
+    siteName === base.siteName
+  ) {
+    return base;
+  }
+  return { ...base, title, snippet, image, siteName };
+}
+
 /**
  * Append new sources to a turn's table. A repeated source keeps the number it
- * was first given, so later tool results cannot renumber earlier citations.
+ * was first given, so later tool results cannot renumber earlier citations; a
+ * later fetch still fills metadata the first result did not carry.
  */
 export function mergeCitations(current: Citation[], incoming: Citation[]): Citation[] {
   if (incoming.length === 0) return current;
   const byIndex = new Map(current.map((citation) => [citation.index, citation]));
-  const keys = new Set(current.map(citationKey).filter(Boolean));
+  const byKey = new Map(
+    current
+      .map((citation) => [citationKey(citation), citation] as const)
+      .filter(([key]) => Boolean(key)),
+  );
   const next = [...current];
   let changed = false;
   for (const citation of incoming) {
-    if (byIndex.has(citation.index)) continue;
     const key = citationKey(citation);
-    if (key && keys.has(key)) continue;
+    const existing = byIndex.get(citation.index) ?? (key ? byKey.get(key) : undefined);
+    if (existing) {
+      const filled = fillMetadata(existing, citation);
+      if (filled !== existing) {
+        const position = next.indexOf(existing);
+        if (position >= 0) next[position] = filled;
+        byIndex.set(filled.index, filled);
+        const existingKey = citationKey(filled);
+        if (existingKey) byKey.set(existingKey, filled);
+        changed = true;
+      }
+      continue;
+    }
     next.push(citation);
     byIndex.set(citation.index, citation);
-    if (key) keys.add(key);
+    if (key) byKey.set(key, citation);
     changed = true;
   }
   next.sort((left, right) => left.index - right.index);
@@ -242,12 +281,13 @@ export function citationHost(citation: Citation): string {
   return fromTitle ?? (isUrlLike(title) ? "" : title);
 }
 
-/** Short chip label: the KB filename, otherwise always the site host. */
+/** Short chip label: the KB filename, otherwise the site name then host. */
 export function citationLabel(citation: Citation): string {
   if (citation.kind === "kb") {
     return (citation.filename || citation.title || "").trim();
   }
-  return citationHost(citation);
+  const siteName = (citation.siteName || "").trim();
+  return siteName || citationHost(citation);
 }
 
 /** Group sources so one chip stands for each site or KB document. */
