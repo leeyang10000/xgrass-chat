@@ -218,6 +218,7 @@ function questionFromTool(tool: HistoryTool, timestamp: number): QuestionResult 
 function messageBlocks(
   item: AssistantItem,
   entryIndex: number,
+  prefix: string,
 ): {
   blocks: TurnBlock[];
   cards: ScheduleRecord[];
@@ -233,7 +234,7 @@ function messageBlocks(
   const questions: QuestionResult[] = [];
   let citations: Citation[] = [];
   const steps: Step[] = [];
-  const base = `history-${entryIndex}`;
+  const base = `history-${prefix}${entryIndex}`;
 
   if (item.thinking?.trim()) {
     steps.push({
@@ -294,13 +295,17 @@ function toolStep(tool: HistoryTool): Step {
   };
 }
 
-export function historyToEntries(payload: HistoryPayload): {
+export function historyToEntries(
+  payload: HistoryPayload,
+  idPrefix = "",
+): {
   entries: Entry[];
   schedules: ScheduleRecord[];
   stats: SessionStats;
 } {
   const schedules = Array.isArray(payload?.schedules) ? payload.schedules : [];
   const stats = normalizeSessionStats(payload?.stats);
+  const prefix = idPrefix ? `${idPrefix}-` : "";
   const entries: Entry[] = [];
   let index = 0;
 
@@ -308,7 +313,7 @@ export function historyToEntries(payload: HistoryPayload): {
     if (item.role === "compact") {
       entries.push({
         kind: "compact",
-        id: `history-compact-${index++}`,
+        id: `history-${prefix}compact-${index++}`,
         timestamp: item.timestamp,
         count: item.count || 0,
         summary: item.summary || "",
@@ -334,9 +339,9 @@ export function historyToEntries(payload: HistoryPayload): {
         const entryIndex = index++;
         entries.push({
           kind: "assistant",
-          id: `history-assistant-${entryIndex}`,
+          id: `history-${prefix}assistant-${entryIndex}`,
           blocks: [
-            { kind: "process", id: `history-job-${entryIndex}`, steps: [step] },
+            { kind: "process", id: `history-${prefix}job-${entryIndex}`, steps: [step] },
           ],
           cards: [],
           planCards: [],
@@ -378,7 +383,7 @@ export function historyToEntries(payload: HistoryPayload): {
           };
         entries.push({
           kind: "reminder",
-          id: `history-reminder-${index++}`,
+          id: `history-${prefix}reminder-${index++}`,
           schedule: { ...schedule, prompt: reminder.prompt || schedule.prompt },
           occurrenceAt: reminder.occurrenceAt ?? item.timestamp,
           prompt: reminder.prompt || "",
@@ -386,7 +391,7 @@ export function historyToEntries(payload: HistoryPayload): {
       } else {
         entries.push({
           kind: "user",
-          id: `history-user-${index++}`,
+          id: `history-${prefix}user-${index++}`,
           text: item.text || "",
           timestamp: item.timestamp,
           attachments: item.attachments?.length ? item.attachments : undefined,
@@ -400,6 +405,7 @@ export function historyToEntries(payload: HistoryPayload): {
     const { blocks, cards, planCards, presented, questions, citations } = messageBlocks(
       item,
       entryIndex,
+      prefix,
     );
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
@@ -447,7 +453,7 @@ export function historyToEntries(payload: HistoryPayload): {
 
     const assistant: AssistantEntry = {
       kind: "assistant",
-      id: `history-assistant-${entryIndex}`,
+      id: `history-${prefix}assistant-${entryIndex}`,
       blocks,
       cards,
       planCards,

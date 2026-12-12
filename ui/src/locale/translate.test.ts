@@ -38,6 +38,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.collapse.nextInput"), "On next message");
   assert.equal(translate("zh", "settings.foldedReplies.final"), "仅最终回答");
   assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
+  assert.equal(translate("zh", "app.loadingOlder"), "正在加载更早对话…");
+  assert.equal(translate("en", "app.loadingOlder"), "Loading earlier conversation…");
   assert.equal(translate("en", "process.live.compact"), "Compacting context");
   assert.equal(translate("en", "composer.builtinCompact"), "Compact older context now to free space (takes no arguments)");
   assert.equal(translate("zh", "composer.compactNoHistory"), "暂无可压缩的历史记录。");

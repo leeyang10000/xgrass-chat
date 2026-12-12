@@ -1,4 +1,5 @@
 import { memo, useCallback, useState } from "react";
+import clsx from "clsx";
 import type {
   AssistantMetrics,
   InjectStep,
@@ -139,7 +140,7 @@ const ThinkingRow = memo(
     return (
       <DisclosureRow
         className={css.root}
-        rowClassName={css.row}
+        rowClassName={clsx(css.row, "process-row")}
         leadingClassName={css.leading}
         titleClassName={css.title}
         icon={<Icon name="think" />}
@@ -417,7 +418,7 @@ const ToolRow = memo(function ToolRow({
   return (
     <DisclosureRow
       className={css.root}
-      rowClassName={css.row}
+      rowClassName={clsx(css.row, "process-row")}
       leadingClassName={css.leading}
       titleClassName={css.title}
       icon={<Icon name={iconForTool(step.name)} />}
@@ -454,7 +455,7 @@ const InjectRow = memo(function InjectRow({
   return (
     <DisclosureRow
       className={css.root}
-      rowClassName={css.row}
+      rowClassName={clsx(css.row, "process-row")}
       leadingClassName={css.leading}
       titleClassName={css.title}
       icon={<Icon name="context" />}

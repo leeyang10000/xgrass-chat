@@ -356,8 +356,17 @@ export const transport = {
     return payload.entries ?? [];
   },
 
-  async history(): Promise<HistoryPayload> {    if (isTauri) return invoke<HistoryPayload>("chat_history");
+  async history(): Promise<HistoryPayload> {
+    if (isTauri) return invoke<HistoryPayload>("chat_history");
     return request<HistoryPayload>("/api/history");
+  },
+
+  /** One older segment before a compact checkpoint. */
+  async historyOlder(beforeSeq: number): Promise<HistoryPayload> {
+    if (isTauri) {
+      return invoke<HistoryPayload>("chat_history_older", { beforeSeq });
+    }
+    return request<HistoryPayload>(`/api/history?beforeSeq=${beforeSeq}`);
   },
 
   /** One knowledge-base page for the citation reader. */

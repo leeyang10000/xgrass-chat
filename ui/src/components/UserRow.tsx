@@ -80,9 +80,11 @@ function AttachmentTile({
 export function UserRow({
   entry,
   latest,
+  history,
 }: {
   entry: UserEntry;
   latest?: boolean;
+  history?: boolean;
 }) {
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(entry.text);
@@ -94,7 +96,7 @@ export function UserRow({
   const attachments = entry.attachments || [];
   return (
     <>
-    <div className="user-row">
+    <div className="user-row" data-history={history || undefined}>
       <div className="user-stack">
         {attachments.length > 0 ? (
           <div className="user-attachments">
@@ -190,9 +192,15 @@ export function CompactRow({ entry }: { entry: CompactEntry }) {
   );
 }
 
-export function ReminderRow({ entry }: { entry: ReminderEntry }) {
+export function ReminderRow({
+  entry,
+  history,
+}: {
+  entry: ReminderEntry;
+  history?: boolean;
+}) {
   return (
-    <div className="reminder-row">
+    <div className="reminder-row" data-history={history || undefined}>
       <ScheduleCard
         schedule={entry.schedule}
         tone="reminder"

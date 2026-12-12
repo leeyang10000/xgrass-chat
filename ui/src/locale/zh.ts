@@ -431,6 +431,7 @@ export const zh = {
   "app.settings": "设置",
   "app.backToBottom": "回到底部",
   "app.loading": "正在载入对话…",
+  "app.loadingOlder": "正在加载更早对话…",
   "todo.empty": "暂无清单项。",
   "subagent.running": "运行中",
   "subagent.inactive": "空闲",

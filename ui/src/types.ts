@@ -379,6 +379,10 @@ export interface HistoryPayload {
   schedules: ScheduleRecord[];
   /** Whole-log footer totals folded from the JSONL replay. */
   stats?: SessionStats | null;
+  /** An older compact segment can be loaded with `beforeSeq`. */
+  hasMore?: boolean;
+  /** Checkpoint seq to pass back to `historyOlder`. */
+  beforeSeq?: number | null;
 }
 
 /**

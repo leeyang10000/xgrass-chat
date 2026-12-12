@@ -131,10 +131,12 @@ export const AssistantView = memo(function AssistantView({
   entry,
   now,
   latest,
+  history,
 }: {
   entry: AssistantEntry;
   now: number;
   latest?: boolean;
+  history?: boolean;
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -241,23 +243,24 @@ export const AssistantView = memo(function AssistantView({
       : processOpen || !policy.foldCompletedTurns;
     const toggle = () =>
       setGroupOpen((current) => ({ ...current, [block.id]: !open }));
+    // Keep every settled process section mounted and fold it with `hidden`, so
+    // expanding a finished turn cannot remount rows and replay `row-in`.
+    const visible = live || processOpen || !policy.foldCompletedTurns;
     return (
       <Fragment key={block.id}>
-        {live || processOpen || !policy.foldCompletedTurns ? (
-          <div className="process-section">
-            {showHeader ? (
-              <ProcessGroupHeader
-                steps={block.steps}
-                live={live && index === lastProcessIndex}
-                open={open}
-                onToggle={toggle}
-              />
-            ) : null}
-            <ProcessBody open={open} follow={live && open}>
-              <StepRows steps={block.steps} />
-            </ProcessBody>
-          </div>
-        ) : null}
+        <div className="process-section" hidden={!visible}>
+          {showHeader ? (
+            <ProcessGroupHeader
+              steps={block.steps}
+              live={live && index === lastProcessIndex}
+              open={open}
+              onToggle={toggle}
+            />
+          ) : null}
+          <ProcessBody open={open} follow={live && open}>
+            <StepRows steps={block.steps} />
+          </ProcessBody>
+        </div>
         {index === lastProcessIndex ? cards : null}
       </Fragment>
     );
@@ -276,7 +279,7 @@ export const AssistantView = memo(function AssistantView({
   );
 
   return (
-    <section className={`turn ${live ? "live" : "settled"}`}>
+    <section className={`turn ${live ? "live" : "settled"}`} data-history={history || undefined}>
       {!live && stepCount > 0 ? (
         policy.foldCompletedTurns ? (
           <button

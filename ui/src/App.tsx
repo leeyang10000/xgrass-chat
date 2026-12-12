@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
 import { transport } from "./transport";
@@ -267,6 +267,12 @@ export default function App() {
   const messagesRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followFrameRef = useRef<number | null>(null);
+  // Lazy history cursor: the next checkpoint seq plus its in-flight guard.
+  const olderBeforeSeqRef = useRef<number | null>(null);
+  const hasOlderRef = useRef(false);
+  const olderLoadingRef = useRef(false);
+  const scrollAdjustRef = useRef<{ height: number; top: number } | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   // Queue writes happen from transport callbacks too, so the ref is the
   // synchronous source of truth and state only drives rendering.
@@ -992,6 +998,8 @@ export default function App() {
         setEntries(converted.entries);
         setSchedules(converted.schedules);
         setSessionStats(converted.stats);
+        hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
+        olderBeforeSeqRef.current = history.beforeSeq ?? null;
         runUsageSeenRef.current = false;
         setLoaded(true);
         const unsubscribe = await transport.subscribe(handleEvent);
@@ -1389,12 +1397,65 @@ export default function App() {
     [thinkingBusy],
   );
 
+  const loadOlder = useCallback(async () => {
+    if (!hasOlderRef.current || olderLoadingRef.current) return;
+    const before = olderBeforeSeqRef.current;
+    if (before == null) return;
+    olderLoadingRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const page = await transport.historyOlder(before);
+      const converted = historyToEntries(
+        { ...page, schedules },
+        `older-${before}`,
+      );
+      if (converted.entries.length > 0) {
+        // Capture the viewport right before the prepend, then restore the
+        // offset by the height the page added.
+        const node = transcriptRef.current;
+        scrollAdjustRef.current = {
+          height: node?.scrollHeight ?? 0,
+          top: node?.scrollTop ?? 0,
+        };
+        setEntries((previous) => [...converted.entries, ...previous]);
+      }
+      hasOlderRef.current = Boolean(page.hasMore && page.beforeSeq != null);
+      olderBeforeSeqRef.current = page.beforeSeq ?? null;
+    } catch {
+      // Leave the cursor untouched so the next scroll to the top retries.
+    } finally {
+      olderLoadingRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [schedules]);
+
+  useLayoutEffect(() => {
+    const node = transcriptRef.current;
+    const pending = scrollAdjustRef.current;
+    if (pending && node) {
+      scrollAdjustRef.current = null;
+      node.scrollTop = pending.top + (node.scrollHeight - pending.height);
+    }
+    // A page shorter than the viewport has no scrollbar to reach the top with,
+    // so keep pulling older segments until the transcript overflows or the
+    // history is exhausted.
+    if (
+      node &&
+      node.scrollHeight <= node.clientHeight + 1 &&
+      hasOlderRef.current &&
+      !olderLoadingRef.current
+    ) {
+      void loadOlder();
+    }
+  }, [entries, loadOlder]);
+
   const handleScroll = () => {
     const node = transcriptRef.current;
     if (!node) return;
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
     followRef.current = distance < 140;
     setShowBack(!followRef.current);
+    if (node.scrollTop <= 40 && hasOlderRef.current) void loadOlder();
   };
 
   const backToBottom = () => {
@@ -1455,21 +1516,26 @@ export default function App() {
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>
           {!loaded ? <div className="loading">{t("app.loading")}</div> : null}
+          {loadingOlder ? (
+            <div className="loading older-loading">{t("app.loadingOlder")}</div>
+          ) : null}
           {loaded && entries.length === 0 ? (
             <EmptyState onPick={pickSuggestion} />
           ) : null}
           {entries.map((entry) => {
+            const history = entry.id.startsWith("history-");
             if (entry.kind === "user") {
               return (
                 <UserRow
                   key={entry.id}
                   entry={entry}
                   latest={entry.id === latestUserId}
+                  history={history}
                 />
               );
             }
             if (entry.kind === "reminder") {
-              return <ReminderRow key={entry.id} entry={entry} />;
+              return <ReminderRow key={entry.id} entry={entry} history={history} />;
             }
             if (entry.kind === "compact") {
               return <CompactRow key={entry.id} entry={entry} />;
@@ -1480,6 +1546,7 @@ export default function App() {
                 key={entry.id}
                 entry={entry}
                 latest={entry.id === latestAssistantId}
+                history={history}
                 // Settled turns ignore the clock, so the memoized view and its
                 // Markdown skip the once-per-second timer re-render entirely.
                 now={live ? now : 0}

@@ -837,3 +837,28 @@ test("a compact checkpoint becomes a folded transcript entry", () => {
   assert.equal(compact.timestamp, 2);
   assert.equal(entries[2]?.kind, "assistant");
 });
+
+test("an older page prepends in order without colliding ids", () => {
+  const olderPage = historyToEntries(
+    payload([
+      { role: "user", text: "older prompt", timestamp: 1 },
+      assistant({ text: "older reply", timestamp: 2 }),
+    ]),
+    "older-3",
+  );
+  const bootPage = historyToEntries(
+    payload([
+      { role: "compact", timestamp: 3, count: 2, summary: "earlier work" },
+      { role: "user", text: "newer prompt", timestamp: 4 },
+    ]),
+  );
+  const combined = [...olderPage.entries, ...bootPage.entries];
+  assert.deepEqual(
+    combined.map((entry) =>
+      entry.kind === "user" ? entry.text : entry.kind,
+    ),
+    ["older prompt", "assistant", "compact", "newer prompt"],
+  );
+  const ids = combined.map((entry) => entry.id);
+  assert.equal(new Set(ids).size, ids.length);
+});

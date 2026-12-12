@@ -345,8 +345,17 @@ async fn answer_question(
     }
 }
 
-async fn history(State(state): State<AppState>) -> Json<Value> {
-    Json(state.service.history())
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    #[serde(rename = "beforeSeq")]
+    before_seq: Option<u64>,
+}
+
+async fn history(State(state): State<AppState>, Query(query): Query<HistoryQuery>) -> Json<Value> {
+    Json(match query.before_seq {
+        Some(before_seq) => state.service.history_older(before_seq),
+        None => state.service.history(),
+    })
 }
 
 #[derive(Debug, Deserialize)]

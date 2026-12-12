@@ -430,6 +430,7 @@ export const en: Record<LocaleKey, string> = {
   "app.settings": "Settings",
   "app.backToBottom": "Back to bottom",
   "app.loading": "Loading conversation…",
+  "app.loadingOlder": "Loading earlier conversation…",
   "todo.empty": "No checklist items.",
   "subagent.running": "working",
   "subagent.inactive": "idle",

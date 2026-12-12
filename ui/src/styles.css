@@ -5621,11 +5621,21 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   mix-blend-mode: normal;
 }
 
-.process-row,
 .user-row,
 .schedule-card,
-.assistant-content {
+.assistant-content,
+.turn.live .process-row {
   animation: row-in 160ms ease both;
+}
+
+/* Replayed history arrives as one block; only live rows animate in. */
+.user-row[data-history],
+.reminder-row[data-history],
+.reminder-row[data-history] .schedule-card,
+.turn[data-history] .schedule-card,
+.turn[data-history] .assistant-content,
+.turn.settled .process-row {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5732,6 +5742,12 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 #root { height: 100%; }
 
 .loading { display: flex; min-height: 40vh; align-items: center; justify-content: center; color: var(--tertiary); font-size: 13px; }
+
+.loading.older-loading {
+  min-height: 28px;
+  height: 28px;
+  font-size: 12px;
+}
 
 
 /* --- Agent settings: skills and MCP --------------------------------------- */

@@ -848,7 +848,12 @@ impl ChatService {
             .expect("session id lock")
             .clone()
         else {
-            return json!({ "messages": [], "schedules": self.inner.schedules.list() });
+            return json!({
+                "messages": [],
+                "schedules": self.inner.schedules.list(),
+                "hasMore": false,
+                "beforeSeq": null,
+            });
         };
         let schedules = self.inner.schedules.list();
         let runtime = self.inner.runtime.read().expect("runtime lock");
@@ -859,11 +864,52 @@ impl ChatService {
         let (events, surface) = match read_session_events(&store, Some(&cwd), &id) {
             Ok((_header, events)) => match replay_surface(&events) {
                 Ok(surface) => (events, surface),
-                Err(_) => return json!({ "messages": [], "schedules": schedules }),
+                Err(_) => {
+                    return json!({
+                        "messages": [],
+                        "schedules": schedules,
+                        "hasMore": false,
+                        "beforeSeq": null,
+                    })
+                }
             },
-            Err(_) => return json!({ "messages": [], "schedules": schedules }),
+            Err(_) => {
+                return json!({
+                    "messages": [],
+                    "schedules": schedules,
+                    "hasMore": false,
+                    "beforeSeq": null,
+                })
+            }
         };
-        crate::history::build(&events, &surface, &schedules)
+        crate::history::build_latest(&events, &surface, &schedules)
+    }
+
+    /// Load the transcript segment just before an already-loaded checkpoint.
+    /// Rebuilds from the raw log because compaction replaced those surface
+    /// seqs; footer stats and schedules are intentionally not resent.
+    pub fn history_older(&self, before_seq: u64) -> Value {
+        let empty = json!({
+            "messages": [],
+            "hasMore": false,
+            "beforeSeq": null,
+        });
+        let Some(id) = self
+            .inner
+            .session_id
+            .lock()
+            .expect("session id lock")
+            .clone()
+        else {
+            return empty;
+        };
+        let runtime = self.inner.runtime.read().expect("runtime lock");
+        let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
+        let cwd = runtime.config.workdir.to_string_lossy().into_owned();
+        let Ok((_header, events)) = read_session_events(&store, Some(&cwd), &id) else {
+            return empty;
+        };
+        crate::history::build_older(&events, before_seq)
     }
 
     pub fn attachment_path(&self, raw: &str) -> Result<PathBuf, String> {

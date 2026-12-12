@@ -282,6 +282,11 @@ fn chat_history(state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
+fn chat_history_older(state: State<'_, AppState>, before_seq: u64) -> Value {
+    state.service.history_older(before_seq)
+}
+
+#[tauri::command]
 fn chat_kb_page(state: State<'_, AppState>, doc_id: String, page: u32) -> Result<Value, String> {
     state.service.kb_page(&doc_id, page)
 }
@@ -1310,6 +1315,7 @@ fn main() {
             chat_user_terminal_close,
             chat_workspace_entries,
             chat_history,
+            chat_history_older,
             chat_kb_page,
             chat_meta,
             chat_schedules,
