@@ -2390,6 +2390,7 @@ pub(crate) fn assemble_main_pipeline(
         Arc::new(std::collections::BTreeSet::new),
     )));
     pipeline.register(Arc::new(xgrass_harness::tools::present::PresentTool));
+    pipeline.register(Arc::new(xgrass_harness::tools::date::DateTool));
     pipeline.register(Arc::new(AskUserQuestionTool::new(Arc::new(
         MainQuestionAsker {
             events: env.events.clone(),
@@ -3790,6 +3791,7 @@ fn main_system_prompt(config: &Config) -> String {
          worker classes and sub-agents, and dispatch tasks. Do not inspect files, run shell \
          commands, search the web, or read the knowledge base yourself; workers do that.\n\
          - Use `memory` for lasting user facts and preferences.\n\
+         - Use `date` for the current local time; do not guess the clock.\n\
          - Use `agent_class` to inspect or change reusable blueprints and `sub_agent` to manage \
          instances. Instances keep their class and task history between dispatches.\n\
          - Use `dispatch_task` for new work. A task card appears in the transcript; open it to \
@@ -4797,6 +4799,7 @@ mod tests {
         assert!(prompt.contains("agent_class"));
         assert!(prompt.contains("sub_agent"));
         assert!(prompt.contains("ask_user_question"));
+        assert!(prompt.contains("`date`"));
         assert!(prompt.contains("tool:orchestrator"));
         assert!(!prompt.contains("browse_documents"));
         assert!(!prompt.contains("`bash`"));
@@ -4954,6 +4957,7 @@ mod tests {
             vec![
                 "agent_class",
                 "ask_user_question",
+                "date",
                 "dispatch_task",
                 "memory",
                 "present",

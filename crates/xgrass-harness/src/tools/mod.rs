@@ -1,5 +1,6 @@
 //! Built-in harness tools.
 
+pub mod date;
 pub mod fs;
 pub mod kb;
 pub mod memory;

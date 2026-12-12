@@ -124,6 +124,7 @@ pub const PLAN_READ_ONLY_TOOLS: &[&str] = &[
     "read",
     "read_image",
     "present",
+    "date",
     "glob",
     "grep",
     "web_search",
