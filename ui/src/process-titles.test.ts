@@ -20,13 +20,13 @@ function thinking(partial: Partial<Extract<Step, { kind: "thinking" }>> = {}): S
   return { kind: "thinking", id: "t", text: "hi", running: false, ...partial };
 }
 
-function tool(name: string, running = false): Step {
+function tool(name: string, running = false, content = ""): Step {
   return {
     kind: "tool",
     id: name,
     name,
     args: {},
-    content: "",
+    content,
     isError: false,
     running,
   };
@@ -128,6 +128,22 @@ test("present reads as a delivery in process titles", () => {
   assert.equal(groupTitle([tool("present")], t), "已交付文件");
   assert.equal(liveGroupTitle([tool("present", true)], t), "正在交付");
   assert.equal(groupTitle([tool("present")], en), "Delivered files");
+});
+
+test("a single generic tool is titled by its human name", () => {
+  const dateResult = JSON.stringify({
+    local: "2026-12-12T23:16:00+08:00",
+    utc: "2026-12-12T15:16:00Z",
+    offset: "+0800",
+    weekday: "Saturday",
+    unix: 1765542960,
+  });
+  assert.equal(groupTitle([tool("date", false, dateResult)], t), "获取时间");
+  // Two different generic tools keep the bucket title.
+  assert.equal(
+    groupTitle([tool("date", false, dateResult), tool("memory")], t),
+    "已调用工具",
+  );
 });
 
 test("settled activity is the ranked first kind", () => {

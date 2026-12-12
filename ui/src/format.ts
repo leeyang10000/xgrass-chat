@@ -1,6 +1,6 @@
 import type { IconName } from "./icons";
 import type { Translator } from "./locale/translate";
-import { fileBasename } from "./present";
+import { fileBasename } from "./present.ts";
 
 export function toDate(value: number | string | null | undefined): Date {
   if (typeof value === "number") return new Date(value);
@@ -73,6 +73,96 @@ export function summaryLine(value: unknown): string {
   return shortText(firstLine(String(value ?? "").replace(/\*\*/g, "")));
 }
 
+/** Parse a tool result that is JSON, or `undefined` when it is plain text. */
+export function parseJsonResult(value: unknown): unknown {
+  const text = String(value ?? "").trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Collapse one JSON value into a single readable fragment. */
+function previewFragment(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value)) {
+    return value.map(previewFragment).filter(Boolean).join(" · ");
+  }
+  if (typeof value === "object") {
+    return Object.values(value as Record<string, unknown>)
+      .map(previewFragment)
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return "";
+}
+
+/** Keys whose value reads best as the one-line result preview. */
+const PREVIEW_KEYS = ["local", "text", "title", "id", "query"];
+
+/**
+ * The one-line result preview for a collapsed row: known JSON fields first,
+ * otherwise the first meaningful line. A bare `{` or `[` never becomes the
+ * summary, which is what a raw JSON dump used to show.
+ */
+export function resultPreview(value: unknown, limit = 110): string {
+  const parsed = parseJsonResult(value);
+  if (parsed !== undefined && parsed !== null && typeof parsed === "object") {
+    if (Array.isArray(parsed)) {
+      const joined = parsed
+        .slice(0, 3)
+        .map(previewFragment)
+        .filter(Boolean)
+        .join(" · ");
+      if (joined !== "") return shortText(joined, limit);
+    } else {
+      const record = parsed as Record<string, unknown>;
+      for (const key of PREVIEW_KEYS) {
+        const fragment = previewFragment(record[key]);
+        if (fragment !== "") return shortText(fragment, limit);
+      }
+      const joined = Object.values(record)
+        .slice(0, 3)
+        .map(previewFragment)
+        .filter(Boolean)
+        .join(" · ");
+      if (joined !== "") return shortText(joined, limit);
+    }
+  }
+  for (const line of String(value ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (
+      trimmed === "" ||
+      trimmed === "{" ||
+      trimmed === "[" ||
+      trimmed === "}" ||
+      trimmed === "]"
+    ) {
+      continue;
+    }
+    return shortText(trimmed, limit);
+  }
+  return "";
+}
+
+/** `2026-12-12T23:16:00+08:00` + `Saturday` → `2026-12-12 23:16 · Saturday`. */
+function dateSummary(value: unknown): string {
+  const parsed = parseJsonResult(value);
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const record = parsed as Record<string, unknown>;
+    const local = typeof record.local === "string" ? record.local : "";
+    const weekday = typeof record.weekday === "string" ? record.weekday : "";
+    const time = local === "" ? "" : local.replace("T", " ").slice(0, 16);
+    const summary = [time, weekday].filter(Boolean).join(" · ");
+    if (summary !== "") return shortText(summary);
+  }
+  return resultPreview(value);
+}
+
 export function stripAnsi(value: string): string {
   return value.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
@@ -133,12 +223,12 @@ export function toolPresentation(
     case "web_fetch":
       return {
         title: toolTitle(running, "tool.webFetch", t),
-        summary: shortText(value.url || value.uri || firstLine(resultText)),
+        summary: shortText(value.url || value.uri || resultPreview(resultText)),
       };
     case "web_search":
       return {
         title: toolTitle(running, "tool.webSearch", t),
-        summary: shortText(value.query || firstLine(resultText)),
+        summary: shortText(value.query || resultPreview(resultText)),
       };
     case "write":
       return { title: toolTitle(running, "tool.write", t), summary: shortText(path) };
@@ -156,7 +246,7 @@ export function toolPresentation(
         .map(fileBasename);
       return {
         title: toolTitle(running, "tool.present", t),
-        summary: shortText(names.join(", ") || firstLine(resultText)),
+        summary: shortText(names.join(", ") || resultPreview(resultText)),
       };
     }
     case "ask_user_question": {
@@ -169,30 +259,30 @@ export function toolPresentation(
           ? first.question
           : typeof first?.header === "string"
             ? first.header
-            : firstLine(resultText);
+            : resultPreview(resultText);
       return { title: t("tool.question"), summary: shortText(summary) };
     }
     case "schedule_create":
       return {
         title: toolTitle(running, "tool.scheduleCreate", t),
-        summary: shortText(value.title || firstLine(resultText)),
+        summary: shortText(value.title || resultPreview(resultText)),
       };
     case "schedule_list":
       return {
         title: toolTitle(running, "tool.scheduleList", t),
         summary: running
           ? "…"
-          : shortText(firstLine(resultText) || t("tool.scheduleEmpty")),
+          : shortText(resultPreview(resultText) || t("tool.scheduleEmpty")),
       };
     case "schedule_view":
       return {
         title: toolTitle(running, "tool.scheduleList", t),
-        summary: shortText(value.id || firstLine(resultText)),
+        summary: shortText(value.id || resultPreview(resultText)),
       };
     case "schedule_edit":
       return {
         title: toolTitle(running, "tool.scheduleEdit", t),
-        summary: shortText(value.title || value.id || firstLine(resultText)),
+        summary: shortText(value.title || value.id || resultPreview(resultText)),
       };
     case "mcp_list":
       return {
@@ -203,20 +293,66 @@ export function toolPresentation(
       const target = [value.server, value.tool].filter(Boolean).join(" / ");
       return {
         title: toolTitle(running, "tool.mcpCall", t),
-        summary: shortText(target || value.tool || firstLine(resultText)),
+        summary: shortText(target || value.tool || resultPreview(resultText)),
       };
     }
     case "mcp_resource":
       return {
         title: toolTitle(running, "tool.mcpResource", t),
-        summary: shortText(value.uri || value.server || value.action || firstLine(resultText)),
+        summary: shortText(value.uri || value.server || value.action || resultPreview(resultText)),
       };
     case "skill":
       return {
         title: t(running ? "tool.skill.running" : "tool.skill", {
           name: String(value.name || ""),
         }),
-        summary: shortText(firstLine(resultText) || value.name),
+        summary: shortText(resultPreview(resultText) || value.name),
+      };
+    case "date":
+      return {
+        title: toolTitle(running, "tool.date", t),
+        summary: dateSummary(resultText) || (running ? "…" : ""),
+      };
+    case "memory": {
+      const action = typeof value.action === "string" ? value.action : "";
+      const summary = [action, resultPreview(resultText)]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        title: toolTitle(running, "tool.memory", t),
+        summary: shortText(summary) || (running ? "…" : ""),
+      };
+    }
+    case "agent_class":
+      return {
+        title: toolTitle(running, "tool.agentClass", t),
+        summary: shortText(
+          value.name ||
+            value.description ||
+            (typeof value.action === "string" ? value.action : "") ||
+            resultPreview(resultText),
+        ),
+      };
+    case "sub_agent":
+      return {
+        title: toolTitle(running, "tool.subAgent", t),
+        summary: shortText(
+          value.name ||
+            (typeof value.action === "string" ? value.action : "") ||
+            resultPreview(resultText),
+        ),
+      };
+    case "dispatch_task":
+      return {
+        title: toolTitle(running, "tool.dispatchTask", t),
+        summary: shortText(value.task || value.message || resultPreview(resultText)),
+      };
+    case "send_subagent":
+      return {
+        title: toolTitle(running, "tool.sendSubagent", t),
+        summary: shortText(
+          value.message || value.task || resultPreview(resultText),
+        ),
       };
     default: {
       if (name.startsWith("mcp__")) {
@@ -229,15 +365,21 @@ export function toolPresentation(
           title: t(running ? "tool.mcpDirect.running" : "tool.mcpDirect", {
             target,
           }),
-          summary: shortText(firstLine(resultText)),
+          summary: shortText(resultPreview(resultText)),
         };
       }
       return {
-        title: toolTitle(running, "tool.default", t),
+        title: t(running ? "tool.named.running" : "tool.named", { name }),
         summary:
+          resultPreview(resultText) ||
           shortText(
-            value.description || value.query || value.id || firstLine(resultText),
-          ) || name,
+            value.description ||
+              value.query ||
+              value.id ||
+              value.action ||
+              value.text,
+          ) ||
+          name,
       };
     }
   }
@@ -266,15 +408,21 @@ export function iconForTool(name: string): IconName {
       return "help";
     case "schedule_create":
     case "schedule_edit":
+    case "date":
       return "clock";
     case "schedule_list":
     case "schedule_view":
     case "mcp_list":
+    case "memory":
+    case "skill":
       return "list";
     case "mcp_resource":
       return "read";
-    case "skill":
-      return "list";
+    case "agent_class":
+    case "sub_agent":
+    case "dispatch_task":
+    case "send_subagent":
+      return "context";
     default:
       return "wrench";
   }

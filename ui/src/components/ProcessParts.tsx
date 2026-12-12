@@ -13,6 +13,8 @@ import {
   formatDuration,
   formatTime,
   iconForTool,
+  parseJsonResult,
+  resultPreview,
   stripAnsi,
   toolPresentation,
 } from "../format";
@@ -77,8 +79,12 @@ function runningPreview(steps: Step[], t: Translator): string {
       return lastLine(step.text).replaceAll("**", "").trim();
     }
     if (step.kind === "tool") {
-      const output = lastLine(stripAnsi(step.content)).trim();
-      if (output !== "") return output;
+      const content = stripAnsi(step.content);
+      if (parseJsonResult(content) !== undefined) return resultPreview(content);
+      const output = lastLine(content).trim();
+      if (output !== "" && !/^[{}\[\]]$/.test(output)) return output;
+      const preview = resultPreview(content);
+      if (preview !== "") return preview;
       return toolPresentation(step.name, step.args, true, step.content, t).summary;
     }
   }
@@ -303,6 +309,49 @@ function SubagentTraceBody({ step }: { step: ToolStep }) {
   );
 }
 
+/** A JSON leaf as one line, or a pretty block for nested objects. */
+function fieldText(value: unknown): string {
+  if (value === null) return "—";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value, null, 2);
+}
+
+/** A result object/array as key-value rows instead of one raw JSON block. */
+function ResultFields({
+  value,
+  highlight,
+}: {
+  value: Record<string, unknown> | unknown[];
+  highlight?: string;
+}) {
+  const entries: Array<[string, unknown]> = Array.isArray(value)
+    ? value.map((entry, index) => [String(index + 1), entry])
+    : Object.entries(value);
+  if (highlight) {
+    const index = entries.findIndex(([key]) => key === highlight);
+    if (index > 0) {
+      const [entry] = entries.splice(index, 1);
+      entries.unshift(entry);
+    }
+  }
+  if (entries.length === 0) return <pre>{JSON.stringify(value)}</pre>;
+  return (
+    <dl className="result-fields">
+      {entries.map(([key, entry]) => (
+        <div
+          key={key}
+          className="result-field"
+          data-primary={key === highlight || undefined}
+        >
+          <dt>{key}</dt>
+          <dd>{fieldText(entry)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 function ToolBody({ step }: { step: ToolStep }) {
   const { t } = useLocale();
   const name = step.name;
@@ -321,6 +370,24 @@ function ToolBody({ step }: { step: ToolStep }) {
     name === "send_subagent"
   ) {
     return <SubagentTraceBody step={step} />;
+  }
+
+  if (name === "date") {
+    const parsed = parseJsonResult(step.content);
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed)
+    ) {
+      return (
+        <div className="tool-generic date-body">
+          <ResultFields
+            value={parsed as Record<string, unknown>}
+            highlight="local"
+          />
+        </div>
+      );
+    }
   }
 
   if (name === "bash" || name === "powershell" || name === "pwsh") {
@@ -361,6 +428,16 @@ function ToolBody({ step }: { step: ToolStep }) {
     );
   }
 
+  if (name === "grep" || name === "glob" || name === "web_search") {
+    const query = stringArg(step.args, "pattern", "query", "path", "url");
+    return (
+      <div className="tool-generic">
+        {query ? <div className="tool-caption">{query}</div> : null}
+        {step.content || step.running ? <pre>{step.content}</pre> : null}
+      </div>
+    );
+  }
+
   if (name === "write" || name === "edit") {
     const content = stringArg(step.args, "content", "text", "newText", "new_string");
     return (
@@ -391,6 +468,11 @@ function ToolBody({ step }: { step: ToolStep }) {
     );
   }
 
+  const parsed = parseJsonResult(step.content);
+  const resultValue =
+    parsed !== null && typeof parsed === "object"
+      ? (parsed as Record<string, unknown> | unknown[])
+      : undefined;
   const hasArgs = step.args && Object.keys(step.args).length > 0;
   return (
     <div className="tool-generic">
@@ -403,7 +485,11 @@ function ToolBody({ step }: { step: ToolStep }) {
       {step.content || step.running ? (
         <>
           <span className="body-label">{t("process.body.output")}</span>
-          <pre>{step.content}</pre>
+          {resultValue ? (
+            <ResultFields value={resultValue} />
+          ) : (
+            <pre>{step.content}</pre>
+          )}
         </>
       ) : null}
     </div>
@@ -427,6 +513,8 @@ const ToolRow = memo(function ToolRow({
     step.content,
     t,
   );
+  const liveOutput = step.running ? runningPreview([step], t) : "";
+  const summary = liveOutput || presentation.summary || step.name;
   return (
     <DisclosureRow
       className={css.root}
@@ -442,9 +530,7 @@ const ToolRow = memo(function ToolRow({
       expandOnRowClick
       onToggle={() => onToggle(step.id)}
       collapsedContent={
-        <RowSummary streaming={step.running}>
-          {presentation.summary || step.name}
-        </RowSummary>
+        <RowSummary streaming={step.running}>{summary}</RowSummary>
       }
     >
       <div className="row-body tool-body">
