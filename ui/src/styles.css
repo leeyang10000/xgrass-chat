@@ -5743,12 +5743,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .loading { display: flex; min-height: 40vh; align-items: center; justify-content: center; color: var(--tertiary); font-size: 13px; }
 
-.loading.older-loading {
-  min-height: 28px;
-  height: 28px;
-  font-size: 12px;
-}
-
 
 /* --- Agent settings: skills and MCP --------------------------------------- */
 

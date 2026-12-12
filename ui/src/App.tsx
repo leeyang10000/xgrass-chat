@@ -208,6 +208,12 @@ function normalizeBusySend(value: string | undefined | null): BusySend {
   return value === "now" ? "now" : "queue";
 }
 
+/** Keep two viewports of already-rendered history above the fold so a JSONL
+ * reread finishes before the user can scroll into empty space. */
+function needsOlderBuffer(node: HTMLElement): boolean {
+  return node.scrollTop < node.clientHeight * 2;
+}
+
 /** Close the live turn so a queued message can appear below its output. */
 function closeLiveTurn(assistant: AssistantEntry): AssistantEntry {
   if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
@@ -267,12 +273,13 @@ export default function App() {
   const messagesRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followFrameRef = useRef<number | null>(null);
-  // Lazy history cursor: the next checkpoint seq plus its in-flight guard.
+  // Lazy history cursor: the next page seq plus its in-flight guard.
   const olderBeforeSeqRef = useRef<number | null>(null);
   const hasOlderRef = useRef(false);
   const olderLoadingRef = useRef(false);
+  // First extra page is fetched right after boot, not when the user nears the top.
+  const olderWarmedRef = useRef(false);
   const scrollAdjustRef = useRef<{ height: number; top: number } | null>(null);
-  const [loadingOlder, setLoadingOlder] = useState(false);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   // Queue writes happen from transport callbacks too, so the ref is the
   // synchronous source of truth and state only drives rendering.
@@ -1402,7 +1409,6 @@ export default function App() {
     const before = olderBeforeSeqRef.current;
     if (before == null) return;
     olderLoadingRef.current = true;
-    setLoadingOlder(true);
     try {
       const page = await transport.historyOlder(before);
       const converted = historyToEntries(
@@ -1422,10 +1428,9 @@ export default function App() {
       hasOlderRef.current = Boolean(page.hasMore && page.beforeSeq != null);
       olderBeforeSeqRef.current = page.beforeSeq ?? null;
     } catch {
-      // Leave the cursor untouched so the next scroll to the top retries.
+      // Leave the cursor untouched so the next approach to the top retries.
     } finally {
       olderLoadingRef.current = false;
-      setLoadingOlder(false);
     }
   }, [schedules]);
 
@@ -1436,15 +1441,11 @@ export default function App() {
       scrollAdjustRef.current = null;
       node.scrollTop = pending.top + (node.scrollHeight - pending.height);
     }
-    // A page shorter than the viewport has no scrollbar to reach the top with,
-    // so keep pulling older segments until the transcript overflows or the
-    // history is exhausted.
-    if (
-      node &&
-      node.scrollHeight <= node.clientHeight + 1 &&
-      hasOlderRef.current &&
-      !olderLoadingRef.current
-    ) {
+    // Warm one extra page after boot (user is still at the latest turn), then
+    // keep two viewports of slack so scrolling up never waits on the fetch.
+    if (!node || !hasOlderRef.current || olderLoadingRef.current) return;
+    if (!olderWarmedRef.current || needsOlderBuffer(node)) {
+      olderWarmedRef.current = true;
       void loadOlder();
     }
   }, [entries, loadOlder]);
@@ -1455,7 +1456,7 @@ export default function App() {
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
     followRef.current = distance < 140;
     setShowBack(!followRef.current);
-    if (node.scrollTop <= 40 && hasOlderRef.current) void loadOlder();
+    if (needsOlderBuffer(node) && hasOlderRef.current) void loadOlder();
   };
 
   const backToBottom = () => {
@@ -1516,9 +1517,6 @@ export default function App() {
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>
           {!loaded ? <div className="loading">{t("app.loading")}</div> : null}
-          {loadingOlder ? (
-            <div className="loading older-loading">{t("app.loadingOlder")}</div>
-          ) : null}
           {loaded && entries.length === 0 ? (
             <EmptyState onPick={pickSuggestion} />
           ) : null}
