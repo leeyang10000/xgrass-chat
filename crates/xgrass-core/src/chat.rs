@@ -5757,8 +5757,9 @@ mod tests {
         let (external, cancel) = runtime.install_test_live(sub.id, "agent-1", task.id);
         let mut events = service.subscribe();
 
-        runtime.interrupt(sub.id).await.unwrap();
+        let result = runtime.interrupt(sub.id).await.unwrap();
 
+        assert_eq!(result["live"], true);
         assert!(cancel.is_cancelled());
         assert!(external.lock().unwrap().is_empty());
         assert_eq!(
@@ -5778,6 +5779,68 @@ mod tests {
         };
         assert_eq!(agent["taskId"], task.id);
         assert_eq!(agent["status"], "interrupted");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn interrupting_without_a_live_loop_settles_the_task() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("interrupt-no-live").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let running = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(running.id, "running")
+            .unwrap();
+        let waiting = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "ask the user")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(waiting.id, "waiting_user")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+
+        // No handle was installed: the stop path must still settle the rows
+        // instead of reporting a successful interrupt for a dead loop.
+        let result = runtime.interrupt(sub.id).await.unwrap();
+
+        assert_eq!(result["live"], false);
+        assert_eq!(
+            service.inner.classes.get_task(running.id).unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            service.inner.classes.get_task(waiting.id).unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            service.inner.classes.get_sub_agent(sub.id).unwrap().status,
+            "sleeping"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

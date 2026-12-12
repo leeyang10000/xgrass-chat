@@ -347,13 +347,25 @@ export function toolPresentation(
         title: toolTitle(running, "tool.dispatchTask", t),
         summary: shortText(value.task || value.message || resultPreview(resultText)),
       };
-    case "send_subagent":
+    case "send_subagent": {
+      const parsed = parseJsonResult(resultText);
+      const interrupting =
+        value.action === "interrupt" ||
+        (parsed !== null &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          Boolean((parsed as Record<string, unknown>).interrupted));
       return {
-        title: toolTitle(running, "tool.sendSubagent", t),
+        title: toolTitle(
+          running,
+          interrupting ? "tool.interruptTask" : "tool.sendSubagent",
+          t,
+        ),
         summary: shortText(
           value.message || value.task || resultPreview(resultText),
         ),
       };
+    }
     default: {
       if (name.startsWith("mcp__")) {
         const raw = name.slice("mcp__".length);

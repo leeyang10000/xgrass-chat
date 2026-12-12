@@ -730,7 +730,7 @@ impl SubagentBackend for SubAgentRuntime {
         }))
     }
 
-    async fn interrupt(&self, sub_agent_id: i64) -> Result<(), String> {
+    async fn interrupt(&self, sub_agent_id: i64) -> Result<Value, String> {
         let handle = self
             .live
             .lock()
@@ -739,8 +739,16 @@ impl SubagentBackend for SubAgentRuntime {
             .cloned();
         if let Some(handle) = handle {
             self.interrupt_handle(handle);
+            return Ok(json!({ "live": true }));
         }
-        Ok(())
+        // No live loop to cancel. With `stop` the task row must still settle;
+        // otherwise the UI keeps showing a running task and the lead believes
+        // the interrupt worked. `message` mode has no one to nudge, so it only
+        // reports that no live loop was found.
+        if self.interrupt_stop.load(Ordering::SeqCst) {
+            self.settle_tasks_for(sub_agent_id)?;
+        }
+        Ok(json!({ "live": false }))
     }
 
     async fn list_live(&self) -> Vec<LiveAgentInfo> {
@@ -951,6 +959,44 @@ impl SubAgentRuntime {
                 "event": "interrupted",
             }),
         });
+    }
+
+    /// Settle every task an instance still claims to be running when its loop
+    /// is already gone (a crash, or a stop that raced task startup).
+    fn settle_tasks_for(&self, sub_agent_id: i64) -> Result<(), String> {
+        let mut tasks = self.classes.list_tasks(TaskFilter {
+            sub_agent_id: Some(sub_agent_id),
+            status: Some("running".into()),
+            ..TaskFilter::default()
+        })?;
+        tasks.extend(self.classes.list_tasks(TaskFilter {
+            sub_agent_id: Some(sub_agent_id),
+            status: Some("waiting_user".into()),
+            ..TaskFilter::default()
+        })?);
+        if tasks.is_empty() {
+            // Nothing running: keep the instance row honest anyway.
+            return self.classes.set_sub_agent_status(sub_agent_id, "sleeping");
+        }
+        let name = self
+            .classes
+            .get_sub_agent(sub_agent_id)
+            .map(|sub| sub.name)
+            .unwrap_or_default();
+        for task in tasks {
+            self.classes.set_task_status(task.id, "interrupted")?;
+            let _ = self.env.events.send(ChatEvent::Subagent {
+                agent: json!({
+                    "name": name,
+                    "subAgentId": sub_agent_id,
+                    "taskId": task.id,
+                    "childId": task.session_id,
+                    "status": "interrupted",
+                    "event": "interrupted",
+                }),
+            });
+        }
+        self.classes.set_sub_agent_status(sub_agent_id, "sleeping")
     }
 
     /// Hard-stop a live instance regardless of the interrupt setting.
@@ -1947,11 +1993,12 @@ impl OrchestratorBackend for Orchestrator {
     }
 
     async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {
-        self.runtime.interrupt(sub_agent_id).await?;
+        let result = self.runtime.interrupt(sub_agent_id).await?;
         Ok(json!({
             "subAgentId": sub_agent_id,
             "interrupted": true,
             "mode": self.runtime.interrupt_mode(),
+            "live": result.get("live").cloned().unwrap_or(json!(false)),
         }))
     }
 }
