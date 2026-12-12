@@ -88,6 +88,8 @@ pub struct ProviderView {
     pub builtin: bool,
     pub source: String,
     pub has_api_key: bool,
+    /// True when a request can be formed (a resolvable API URL). A key is optional.
+    pub ready: bool,
     pub env: Vec<String>,
     pub base_url_env: Vec<String>,
     pub retry_mode: Option<String>,
@@ -111,6 +113,7 @@ impl Provider {
             builtin: self.builtin,
             source: self.source.clone(),
             has_api_key: self.has_api_key(),
+            ready: provider_ready(self),
             env: self.env.clone(),
             base_url_env: self.base_url_env.clone(),
             retry_mode: self.retry_mode.clone(),
@@ -503,9 +506,9 @@ impl Settings {
     /// Rebuild the route and profile for one stored provider/model pair.
     ///
     /// Compaction uses this to summarize with the model that last answered even
-    /// after the active selection moved on. A deleted provider, missing
-    /// credential, or unresolvable endpoint yields `None` so the caller can
-    /// fall back to the current route.
+    /// after the active selection moved on. A deleted provider or unresolvable
+    /// endpoint yields `None` so the caller can fall back to the current route.
+    /// An empty API key is valid (local servers that do not authenticate).
     pub fn route_profile(
         &self,
         provider_id: &str,
@@ -520,7 +523,8 @@ impl Settings {
             .and_then(|key| sanitize_api_key(&key))
             .or_else(|| {
                 env_value(provider_env_names(provider)).and_then(|key| sanitize_api_key(&key))
-            })?;
+            })
+            .unwrap_or_default();
         let base_url = resolve_base_url(provider, Some(model_id))?;
         let api = crate::provider_catalog::model_api(provider_id, model_id)
             .unwrap_or("openai-completions")
@@ -692,6 +696,11 @@ fn provider_base_url_env_names(provider: &Provider) -> &[String] {
 
 /// Resolve the request endpoint in harness order: saved override, environment,
 /// the model's catalog `baseUrl`, then the provider's `defaultBaseURL`.
+fn provider_ready(provider: &Provider) -> bool {
+    let model = provider.models.first().map(|entry| entry.id.as_str());
+    resolve_base_url(provider, model).is_some()
+}
+
 fn resolve_base_url(provider: &Provider, model: Option<&str>) -> Option<String> {
     let saved = provider.base_url.trim();
     if !saved.is_empty() {
@@ -1442,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn route_profile_refuses_a_deleted_provider_or_missing_key() {
+    fn route_profile_refuses_a_deleted_provider_or_missing_endpoint() {
         let saved = Settings {
             providers: vec![Provider {
                 id: "saved".into(),
@@ -1463,7 +1472,13 @@ mod tests {
             }],
             ..Settings::default()
         };
-        assert!(keyless.route_profile("keyless", "m").is_none());
+        let (route, _) = keyless
+            .route_profile("keyless", "m")
+            .expect("an empty API key is allowed");
+        assert_eq!(route.api_key, "");
+        let view = keyless.providers[0].view();
+        assert!(!view.has_api_key);
+        assert!(view.ready, "a resolvable URL is enough to call");
 
         let endpointless = Settings {
             providers: vec![Provider {

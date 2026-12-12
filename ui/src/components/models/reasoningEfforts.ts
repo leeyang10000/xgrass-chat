@@ -8,16 +8,8 @@
 import type { ProviderModel } from "../../types";
 import type { Translator } from "../../locale/translate";
 
-/** Every thinking level, in escalation order; mirrors the backend. */
-export const THINKING_LEVELS = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
+/** Levels a custom model editor offers, in escalation order. */
+export const THINKING_LEVELS = ["off", "low", "medium", "high"] as const;
 
 /** Levels a levels-only protocol accepts, each sent under its own name. */
 const GOOGLE_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
@@ -25,8 +17,8 @@ const GOOGLE_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 /** Protocols that accept only their own level names as wire values. */
 const LEVELS_ONLY_APIS = new Set(["google-generative-ai", "google-vertex"]);
 
-/** The trio the switch starts with, matching DSH. */
-export const INITIAL_REASONING_LEVELS = ["low", "medium", "high"] as const;
+/** The set the switch starts with. */
+export const INITIAL_REASONING_LEVELS = ["off", "low", "medium", "high"] as const;
 
 export type ReasoningEntries = Array<[string, string | null]>;
 

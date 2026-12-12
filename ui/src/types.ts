@@ -164,6 +164,8 @@ export interface ProviderView {
   models: ProviderModel[];
   source: ProviderSource;
   hasApiKey: boolean;
+  /** True when a request can be formed; an API key is optional. */
+  ready: boolean;
   env: string[];
   baseUrlEnv: string[];
   retryMode?: string | null;

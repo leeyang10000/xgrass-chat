@@ -478,10 +478,11 @@ export const en: Record<LocaleKey, string> = {
   "about.description": "Xgrass Chat is a local-first desktop chat client that keeps models, tools, and files on your computer.",
 
   "models.title": "Models",
-  "models.intro": "Add an API key for each provider to use its models.",
+  "models.intro": "Add a provider to use its models. An API key is optional.",
   "models.custom": "Custom",
   "models.keyConfigured": "API key configured",
   "models.keyMissing": "No API key",
+  "models.ready": "Ready to call",
   "models.inUse": "Active",
   "models.edit": "Edit",
   "models.delete": "Delete",
