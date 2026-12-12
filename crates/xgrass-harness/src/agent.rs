@@ -590,13 +590,27 @@ impl AgentLoop {
         let mut blocks: BTreeMap<u32, BlockAccum> = BTreeMap::new();
         let mut order: Vec<u32> = Vec::new();
 
-        let mut stream = match self
-            .runtime
-            .stream(&self.route, &self.profile, options)
-            .await
-        {
+        // A cancel can arrive while the provider is still opening the HTTP
+        // stream. Race the connect against the token too, not just `next()`.
+        if self.cancel.is_cancelled() {
+            return Ok(StepResult::Completed);
+        }
+        let cancel = self.cancel.clone();
+        let connecting = self.runtime.stream(&self.route, &self.profile, options);
+        let stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(StepResult::Completed),
+            result = connecting => result,
+        };
+        let mut stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
+                // The adapter reports a cancelled connect as ABORTED. The
+                // token proves it was our cancel, so close the step as a
+                // normal abort instead of a provider failure.
+                if error.code_str() == codes::ABORTED && self.cancel.is_cancelled() {
+                    return Ok(StepResult::Completed);
+                }
                 self.emit(AgentEvent::Error {
                     message: error.failure.message.clone(),
                 });
@@ -1852,6 +1866,49 @@ mod tests {
         let (mut agent, _events) = setup_adapter("hung", Arc::new(HungAdapter));
         let cancel = agent.cancel_token();
         agent.followup(Message::user("think forever"));
+        let started = Instant::now();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        agent.run().await.unwrap();
+        trigger.await.unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "aborted");
+    }
+
+    struct ConnectingAdapter;
+
+    #[async_trait]
+    impl LlmAdapter for ConnectingAdapter {
+        fn api(&self) -> &'static str {
+            "connecting"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<crate::llm::LlmStream, LlmError> {
+            // The HTTP request never gets a first byte: this future never
+            // resolves, so only racing the connect against the token helps.
+            futures::future::pending::<Result<crate::llm::LlmStream, LlmError>>().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_hung_connect_aborts_the_step_promptly() {
+        let (mut agent, _events) = setup_adapter("connecting", Arc::new(ConnectingAdapter));
+        let cancel = agent.cancel_token();
+        agent.followup(Message::user("connect forever"));
         let started = Instant::now();
         let trigger = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

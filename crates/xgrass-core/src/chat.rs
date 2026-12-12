@@ -6128,6 +6128,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result["delivered"], true);
+        assert_eq!(result["message"], "also check tomorrow");
         // The live step is cancelled, but the flag tells the loop to resume
         // with a fresh token instead of settling the task as interrupted.
         assert!(cancel.lock().unwrap().is_cancelled());
@@ -6140,6 +6141,58 @@ mod tests {
             service.inner.classes.get_task(task.id).unwrap().status,
             "running"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_non_working_live_worker_still_cancels_it() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("send-steer-sleeping").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "waiting_user")
+            .unwrap();
+        // The loop is alive but its row already reads `sleeping` (for example
+        // while a question is pending). Sending must still interrupt the
+        // current step instead of only queuing.
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "sleeping")
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+        let (external, cancel, steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
+
+        let result = runtime
+            .send(sub.id, "also check tomorrow", "now")
+            .await
+            .unwrap();
+
+        assert_eq!(result["delivered"], true);
+        assert_eq!(result["message"], "also check tomorrow");
+        assert!(cancel.lock().unwrap().is_cancelled());
+        assert!(steering.load(Ordering::SeqCst));
+        let inbox = external.lock().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].1, SendMode::NextTurn);
+        assert!(inbox[0].0.text("\n").contains("also check tomorrow"));
         let _ = std::fs::remove_dir_all(root);
     }
 
