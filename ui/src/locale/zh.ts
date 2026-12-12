@@ -181,7 +181,8 @@ export const zh = {
   "agent.accessMode": "访问模式",
   "agent.accessModeHint": "控制智能体可以读取和修改哪些文件，对之后运行立即生效。",
   "agent.contextSize": "上下文大小",
-  "agent.contextSizeHint": "实际上限取模型窗口与此值的较小者；超过后自动压缩较早的历史。",
+  "agent.contextSizeHint": "填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者；超过后自动压缩较早的历史。",
+  "agent.contextSizeUnit": "K",
 
   "proxy.enabled": "启用代理",
   "proxy.enabledHint": "模型请求、联网搜索和模型列表共用这个代理；沙箱里的命令不经过它。",

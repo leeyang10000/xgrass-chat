@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocale } from "../lib/locale";
 import {
   COLLAPSE_TIMINGS,
@@ -40,6 +40,14 @@ const FOLDED_REPLY_LABELS: Record<FoldedReplies, string> = {
   all: "settings.foldedReplies.all",
   final: "settings.foldedReplies.final",
 };
+
+/** Matches the backend clamp in `normalize_context_size_k`. */
+const CONTEXT_SIZE_K_MIN = 8;
+const CONTEXT_SIZE_K_MAX = 1024;
+
+function clampContextSizeK(value: number): number {
+  return Math.min(CONTEXT_SIZE_K_MAX, Math.max(CONTEXT_SIZE_K_MIN, Math.trunc(value)));
+}
 
 function normalizePermission(value: string | undefined): Permission {
   return value === "read-only" || value === "danger-full-access"
@@ -103,10 +111,11 @@ export function GeneralSection({
   );
   const [permissionSaving, setPermissionSaving] = useState(false);
   const [permissionError, setPermissionError] = useState("");
-  const [contextK, setContextK] = useState(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K);
+  const [contextDraft, setContextDraft] = useState(
+    String(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K),
+  );
   const [contextSaving, setContextSaving] = useState(false);
   const [contextError, setContextError] = useState("");
-  const contextTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
@@ -146,15 +155,8 @@ export function GeneralSection({
   }, [settings.permission]);
 
   useEffect(() => {
-    setContextK(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K);
+    setContextDraft(String(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K));
   }, [settings.contextSizeK]);
-
-  useEffect(
-    () => () => {
-      if (contextTimer.current) clearTimeout(contextTimer.current);
-    },
-    [],
-  );
 
   // The OS login item is the source of truth, so read it on mount instead of
   // storing a copy in the app database.
@@ -317,29 +319,34 @@ export function GeneralSection({
     }
   };
 
+  const savedContextK = settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K;
+
   const saveContextSize = async (next: number) => {
     setContextSaving(true);
     setContextError("");
     try {
       const saved = await transport.applySettings({ contextSizeK: next });
       const value = saved.contextSizeK ?? next;
-      setContextK(value);
+      setContextDraft(String(value));
       onSaved({ ...settings, contextSizeK: value });
     } catch (saveError) {
+      setContextDraft(String(savedContextK));
       setContextError(errorText(saveError));
     } finally {
       setContextSaving(false);
     }
   };
 
-  // Debounce the drag so a slider gesture writes one setting, not one per step.
-  const pushContextSize = (next: number) => {
-    setContextK(next);
-    if (contextTimer.current) clearTimeout(contextTimer.current);
-    contextTimer.current = setTimeout(() => {
-      contextTimer.current = null;
-      void saveContextSize(next);
-    }, 300);
+  const commitContextSize = () => {
+    const parsed = Number.parseInt(contextDraft.trim(), 10);
+    if (!Number.isFinite(parsed)) {
+      setContextDraft(String(savedContextK));
+      return;
+    }
+    const next = clampContextSizeK(parsed);
+    setContextDraft(String(next));
+    if (next === savedContextK || contextSaving) return;
+    void saveContextSize(next);
   };
 
   const save = async () => {
@@ -588,19 +595,26 @@ export function GeneralSection({
             <h3 className="settings-row-title">{t("agent.contextSize")}</h3>
             <p className="settings-hint">{t("agent.contextSizeHint")}</p>
           </div>
-          <div className="settings-slider-wrap">
+          <div className="settings-k-input-wrap">
             <input
-              className="settings-slider"
-              type="range"
-              min={8}
-              max={1024}
-              step={1}
-              value={contextK}
+              className="settings-k-input"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              spellCheck={false}
+              value={contextDraft}
               aria-label={t("agent.contextSize")}
               disabled={contextSaving}
-              onChange={(event) => pushContextSize(Number(event.target.value))}
+              onChange={(event) => setContextDraft(event.target.value)}
+              onBlur={() => commitContextSize()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  (event.currentTarget as HTMLInputElement).blur();
+                }
+              }}
             />
-            <span className="settings-slider-value">{contextK}K</span>
+            <span className="settings-k-suffix">{t("agent.contextSizeUnit")}</span>
           </div>
         </div>
         {contextError ? (

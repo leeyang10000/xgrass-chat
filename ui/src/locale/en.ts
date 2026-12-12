@@ -180,7 +180,8 @@ export const en: Record<LocaleKey, string> = {
   "agent.accessMode": "Access mode",
   "agent.accessModeHint": "Controls which files the agent may read and change. Applies to new runs immediately.",
   "agent.contextSize": "Context size",
-  "agent.contextSizeHint": "The real ceiling is the smaller of the model window and this value. Older history is compacted automatically once it is exceeded.",
+  "agent.contextSizeHint": "Enter a size in K (thousands of tokens), from 8 to 1024. The real ceiling is the smaller of the model window and this value. Older history is compacted automatically once it is exceeded.",
+  "agent.contextSizeUnit": "K",
 
   "proxy.enabled": "Use a proxy",
   "proxy.enabledHint": "Model requests, web search and the model list share this proxy; sandboxed commands do not use it.",
