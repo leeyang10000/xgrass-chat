@@ -143,7 +143,8 @@ pub fn balanced_before(session: &Session, seq: u64) -> bool {
 }
 
 /// Select the oldest balanced span whose removal still leaves a priced recent
-/// tail. The protected initial system node is never inside the range.
+/// tail. Only a leading system head is protected; any later system node is
+/// part of the compactable span.
 pub fn select_compactable_range(
     session: &Session,
     measurement: &Measurement,
@@ -153,9 +154,10 @@ pub fn select_compactable_range(
     if nodes.is_empty() {
         return None;
     }
-    // Skip any leading system node; every later system node is a hard boundary
-    // as well, so a session whose system prompt landed at the tail (the first
-    // turn admits its user message before the prompt is logged) never shadows it.
+    // Skip only the leading system head. A system message logged later in the
+    // session (common in restored transcripts) is part of the old conversation
+    // and is shadowed together with it; keeping it would leave the long history
+    // in the request. The leading head is replayed by the summarizer instead.
     let mut first_idx = 0;
     while first_idx < nodes.len() && nodes[first_idx].system {
         first_idx += 1;
@@ -177,12 +179,6 @@ pub fn select_compactable_range(
         if accumulated >= retain_tokens {
             break;
         }
-    }
-    if let Some(offset) = nodes[first_idx..keep_from]
-        .iter()
-        .position(|node| node.system)
-    {
-        keep_from = first_idx + offset;
     }
     if keep_from <= first_idx {
         return None;
@@ -291,13 +287,55 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_system_prompt_is_never_shadowed() {
+    fn a_mid_session_system_is_shadowed_with_the_old_messages() {
+        let mut session = temp_session("mid-system");
+        push(&mut session, "user/message", &Message::user("first"));
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(&mut session, "user/message", &Message::user("long one"));
+        push(&mut session, "user/message", &Message::user("long two"));
+        push(&mut session, "user/message", &Message::user("tail"));
+        let measurement = measure(&session, "", &[]);
+        let range = select_compactable_range(&session, &measurement, 0).unwrap();
+        // The later system used to become a hard boundary that left the whole
+        // conversation in the request. It is now part of the shadowed span.
+        assert!(range.shadowed.len() > 1);
+        assert!(range.shadowed.contains(&1));
+        assert_eq!(range.shadowed, vec![0, 1, 2, 3]);
+
+        let checkpoint = Message::injected(
+            crate::llm::MessageSource::kind("compact-checkpoint"),
+            vec![ContentBlock::text("summary")],
+        );
+        session
+            .append_surface(
+                "user/message",
+                serde_json::to_value(&checkpoint).unwrap(),
+                SurfaceOp::Replace {
+                    start_seq: range.start,
+                    end_seq: range.end,
+                },
+            )
+            .unwrap();
+
+        let messages = session.derive_messages();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            Message::User { source, .. } if source.kind == "compact-checkpoint"
+        ));
+        assert_eq!(messages[1].text(""), "tail");
+    }
+
+    #[test]
+    fn a_trailing_system_prompt_is_kept_with_the_tail() {
         let mut session = temp_session("tail-system");
         push(&mut session, "user/message", &Message::user("first"));
         push(&mut session, "user/message", &Message::user("second"));
         push(&mut session, "system/message", &Message::system("prompt"));
         let measurement = measure(&session, "prompt", &[]);
         let range = select_compactable_range(&session, &measurement, 0).unwrap();
+        // No special protection: the prompt survives only because it is the
+        // most recent node and the tail always stays verbatim.
         assert_eq!(range.shadowed, vec![0, 1]);
         assert!(!range.shadowed.contains(&2));
     }

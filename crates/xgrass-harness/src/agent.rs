@@ -1662,6 +1662,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mid_session_system_does_not_leave_the_old_history_in_the_request() {
+        let (mut agent, events) = setup_with_window(
+            "compact-mid-system",
+            vec![text_response("handoff summary"), text_response("done")],
+            false,
+            10_000,
+        );
+        let old_user = "u".repeat(4_000);
+        let old_answer = "a".repeat(4_000);
+        {
+            let session = agent.session_mut();
+            let value = json!({ "message": Message::system("You are a test.") });
+            session
+                .append_surface("system/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = serde_json::to_value(Message::user(old_user.clone())).unwrap();
+            session
+                .append_surface("user/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = json!({ "message": Message::system("mid session prompt") });
+            session
+                .append_surface("system/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = json!({
+                "message": Message::assistant(
+                    vec![ContentBlock::text(old_answer.clone())],
+                    "fake",
+                    "fake-model",
+                )
+            });
+            session
+                .append_surface("assistant/message", value, SurfaceOp::Append)
+                .unwrap();
+        }
+        agent.followup(Message::user("n".repeat(8_000)));
+        agent.run().await.unwrap();
+
+        let derived = agent.session().derive_messages();
+        // Head prompt, checkpoint, the retained user turn, and the reply.
+        assert_eq!(derived.len(), 4);
+        assert_eq!(derived[0].role(), "system");
+        assert_eq!(derived[1].source().kind, "compact-checkpoint");
+        assert_eq!(derived[2].role(), "user");
+        assert_eq!(derived[3].text(""), "done");
+        assert!(derived.iter().all(|message| {
+            message.text("") != old_user
+                && message.text("") != old_answer
+                && message.text("") != "mid session prompt"
+        }));
+
+        let settled = events.lock().unwrap();
+        assert!(settled.iter().any(
+            |event| matches!(event, AgentEvent::CompactionEnd { shadowed, .. } if *shadowed > 1)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_context_overflow_compacts_and_retries_the_step() {
         struct OverflowAdapter {
             calls: Mutex<u32>,
