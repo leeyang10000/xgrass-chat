@@ -758,19 +758,18 @@ impl SubagentBackend for SubAgentRuntime {
             .get_sub_agent(sub_agent_id)
             .map(|record| record.status)
             .unwrap_or_else(|_| "sleeping".into());
-        // A working worker has its live step cancelled so the message lands
-        // right away; the queued NextTurn becomes the first message of the
-        // resumed run. A sleeping worker just reads it when the loop turns.
-        let working = status == "working";
+        // Any live loop is cancelled so the message lands right away; the
+        // queued NextTurn becomes the first message of the resumed run. The
+        // SQLite status may already have moved off `working` (for example
+        // `sleeping` while the worker waits on a question) even though the
+        // loop is still thinking, so presence of the handle is what matters.
         handle
             .external
             .lock()
             .expect("child external lock")
             .push((agent_message("lead", message), SendMode::NextTurn));
-        if working {
-            handle.steering.store(true, Ordering::SeqCst);
-            handle.cancel_token().cancel();
-        }
+        handle.steering.store(true, Ordering::SeqCst);
+        handle.cancel_token().cancel();
         handle.notify.notify_one();
         let task_id = handle.task_id.load(Ordering::SeqCst);
         let _ = self.env.events.send(ChatEvent::Subagent {
@@ -788,6 +787,7 @@ impl SubagentBackend for SubAgentRuntime {
             "delivered": true,
             "mode": mode,
             "taskId": task_id,
+            "message": message,
         }))
     }
 
