@@ -27,6 +27,14 @@ pub struct ProviderModel {
     /// the picker levels and the wire spelling each sends.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<crate::reasoning::ModelReasoningEfforts>,
+    /// The user's declared context window in tokens. Takes priority over a
+    /// detected or catalog window; empty means fall through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// The last window a model-list probe (or the catalog) reported. Shown in
+    /// the editor and used only until the user declares their own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -184,7 +192,7 @@ pub struct Settings {
     /// saved choice, so the process environment may supply a default; an
     /// explicitly saved empty string means direct.
     pub http_proxy: Option<String>,
-    /// User-selected context ceiling in K tokens (8–1024, step 8).
+    /// User-selected context ceiling in K tokens (8–1024, step 1).
     pub context_size_k: Option<u32>,
     /// Work-details presentation: `compact`, `standard`, `detailed` or
     /// `verbose`; absent means detailed.
@@ -295,9 +303,12 @@ impl Settings {
         }
     }
 
-    /// The effective context ceiling in K tokens, defaulting to 128.
+    /// The effective context ceiling in K tokens, defaulting to 262.
     pub fn context_size_k(&self) -> u32 {
-        normalize_context_size_k(self.context_size_k.unwrap_or(128))
+        normalize_context_size_k(
+            self.context_size_k
+                .unwrap_or(crate::provider_catalog::DEFAULT_CONTEXT_SIZE_K),
+        )
     }
 
     /// The effective search provider name (`off` when disabled).
@@ -514,9 +525,14 @@ impl Settings {
         let api = crate::provider_catalog::model_api(provider_id, model_id)
             .unwrap_or("openai-completions")
             .to_string();
-        let window = crate::provider_catalog::model_context_window(provider_id, model_id)
-            .unwrap_or(128_000)
-            .max(1);
+        let entry = provider.models.iter().find(|entry| entry.id == model_id);
+        let window = crate::provider_catalog::effective_context_window(
+            entry.and_then(|entry| entry.context_window),
+            entry.and_then(|entry| entry.detected_context_window),
+            provider_id,
+            model_id,
+            self.context_size_k(),
+        );
         let max_tokens = crate::provider_catalog::model_max_tokens(provider_id, model_id)
             .unwrap_or(8_192)
             .min(window);
@@ -590,15 +606,19 @@ impl Settings {
                 config.base_url = value;
             }
             config.reasoning_efforts = None;
+            config.context_window = None;
+            config.detected_context_window = None;
         }
         // The exact row's override travels with the request so the resolver
         // never has to read the settings again.
         if let Some(provider) = active {
-            config.reasoning_efforts = provider
+            let entry = provider
                 .models
                 .iter()
-                .find(|entry| entry.id == config.model)
-                .and_then(|entry| entry.reasoning_efforts.clone());
+                .find(|entry| entry.id == config.model);
+            config.reasoning_efforts = entry.and_then(|entry| entry.reasoning_efforts.clone());
+            config.context_window = entry.and_then(|entry| entry.context_window);
+            config.detected_context_window = entry.and_then(|entry| entry.detected_context_window);
             config.retry_mode = provider.retry_mode.clone();
         } else {
             config.retry_mode = None;
@@ -640,10 +660,10 @@ fn merge_field(target: &mut Option<String>, value: Option<String>) {
     }
 }
 
-/// Clamp the context ceiling to the picker's 8–1024 K range and 8 K grid.
+/// Clamp the context ceiling to the picker's 8–1024 K range. The slider moves
+/// in single K so values such as the 262K default survive untouched.
 fn normalize_context_size_k(value: u32) -> u32 {
-    let clamped = value.clamp(8, 1024);
-    ((clamped + 4) / 8 * 8).clamp(8, 1024)
+    value.clamp(8, 1024)
 }
 
 /// The API-key environment names for a stored route. Rows written before the
@@ -717,6 +737,8 @@ mod tests {
             thinking: ThinkingLevel::Off,
             thinking_explicit: false,
             reasoning_efforts: None,
+            context_window: None,
+            detected_context_window: None,
             permission: SandboxMode::default(),
             workdir: dir.to_path_buf(),
             data_dir: dir.join("data"),
@@ -724,7 +746,7 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
-            context_size_k: 128,
+            context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
         }
@@ -741,6 +763,8 @@ mod tests {
                     ("high".to_string(), Some("ultra".to_string())),
                 ]),
             )),
+            context_window: Some(262_144),
+            detected_context_window: Some(131_072),
         };
         let json = serde_json::to_value(&model).unwrap();
         assert_eq!(json["reasoningEfforts"]["high"], "ultra");
@@ -776,6 +800,8 @@ mod tests {
                     id: "saved-model".into(),
                     name: "Saved Model".into(),
                     reasoning_efforts: None,
+                    context_window: None,
+                    detected_context_window: None,
                 }],
                 builtin: false,
                 source: "catalog".into(),
@@ -845,6 +871,8 @@ mod tests {
                     id: "legacy-model".into(),
                     name: "Legacy Model".into(),
                     reasoning_efforts: None,
+                    context_window: None,
+                    detected_context_window: None,
                 }],
                 builtin: true,
                 source: "builtin".into(),
@@ -946,7 +974,7 @@ mod tests {
     #[test]
     fn context_size_merges_clamps_and_applies() {
         let mut settings = Settings::default();
-        assert_eq!(settings.context_size_k(), 128);
+        assert_eq!(settings.context_size_k(), 262);
 
         settings.merge(Settings {
             context_size_k: Some(64),
@@ -965,17 +993,22 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings.context_size_k(), 1024);
-        // An in-between value snaps to the 8 K slider grid.
+        // Values are no longer snapped to an 8 K grid, so 262 stays 262.
+        settings.merge(Settings {
+            context_size_k: Some(262),
+            ..Settings::default()
+        });
+        assert_eq!(settings.context_size_k(), 262);
         settings.merge(Settings {
             context_size_k: Some(12),
             ..Settings::default()
         });
-        assert_eq!(settings.context_size_k(), 16);
+        assert_eq!(settings.context_size_k(), 12);
 
         let dir = temp_dir();
         let mut config = base_config(&dir);
         settings.apply_to(&mut config).unwrap();
-        assert_eq!(config.context_size_k, 16);
+        assert_eq!(config.context_size_k, 12);
     }
 
     #[test]
@@ -1298,6 +1331,90 @@ mod tests {
             "hasKey": settings.web_search_has_key(),
         });
         assert!(view.get("key").is_none());
+    }
+
+    #[test]
+    fn route_profile_applies_stored_windows_before_the_slider() {
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "local".into(),
+                display_name: "Local".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                api_key: Some("sk".into()),
+                models: vec![ProviderModel {
+                    id: "typed".into(),
+                    name: "Typed".into(),
+                    reasoning_efforts: None,
+                    context_window: Some(262_144),
+                    detected_context_window: Some(131_072),
+                }],
+                ..Provider::default()
+            }],
+            context_size_k: Some(256),
+            ..Settings::default()
+        };
+        let (_, profile) = settings.route_profile("local", "typed").expect("route");
+        assert_eq!(profile.context_window, Some(256_000));
+
+        // A known catalog model falls back to its catalog row when the stored
+        // row has no window.
+        let catalog = Settings {
+            providers: vec![Provider {
+                id: "amazon-bedrock".into(),
+                display_name: "Bedrock".into(),
+                base_url: "https://bedrock.example".into(),
+                api_key: Some("sk".into()),
+                ..Provider::default()
+            }],
+            ..Settings::default()
+        };
+        let (_, profile) = catalog
+            .route_profile("amazon-bedrock", "amazon.nova-micro-v1:0")
+            .expect("route");
+        assert_eq!(profile.context_window, Some(128_000));
+
+        // No catalog row and no stored window: the 262,144 default, capped by
+        // the 262K slider default.
+        let typed = Settings {
+            providers: vec![Provider {
+                id: "local".into(),
+                display_name: "Local".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                api_key: Some("sk".into()),
+                ..Provider::default()
+            }],
+            ..Settings::default()
+        };
+        let (_, profile) = typed.route_profile("local", "typed").expect("route");
+        assert_eq!(profile.context_window, Some(262_000));
+    }
+
+    #[test]
+    fn apply_to_carries_the_active_models_windows() {
+        let dir = temp_dir();
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "local".into(),
+                display_name: "Local".into(),
+                base_url: "http://127.0.0.1:8080/v1".into(),
+                api_key: Some("sk".into()),
+                models: vec![ProviderModel {
+                    id: "typed".into(),
+                    name: "Typed".into(),
+                    reasoning_efforts: None,
+                    context_window: Some(262_144),
+                    detected_context_window: Some(131_072),
+                }],
+                ..Provider::default()
+            }],
+            active_provider: Some("local".into()),
+            active_model: Some("typed".into()),
+            ..Settings::default()
+        };
+        let mut config = base_config(&dir);
+        settings.apply_to(&mut config).unwrap();
+        assert_eq!(config.context_window, Some(262_144));
+        assert_eq!(config.detected_context_window, Some(131_072));
     }
 
     #[test]

@@ -534,6 +534,12 @@ export const en: Record<LocaleKey, string> = {
   "provider.modelId": "Model ID",
   "provider.modelName": "Display name (optional)",
   "provider.modelNameAria": "Model display name",
+  "provider.contextWindow": "Max context",
+  "provider.contextWindowHelp":
+    "Model context window in tokens. Leave blank to use the detected value or the 262,144 default.",
+  "provider.contextWindowDetected": "Detected {value}",
+  "provider.contextWindowCatalog": "Catalog window {value}",
+  "provider.contextWindowUnknown": "Not detected; default 262,144",
   "provider.reasoning": "Reasoning levels",
   "provider.reasoningHelp": "Reasoning level help",
   "provider.reasoningHelpText":

@@ -15,6 +15,7 @@ import type {
 } from "../lib/presentation";
 import { transport } from "../transport";
 import type { AppearanceInput, Permission, SettingsView } from "../types";
+import { DEFAULT_CONTEXT_SIZE_K } from "./models/contextWindow";
 import { SettingsSwitch } from "./SettingsSwitch";
 
 const PERMISSIONS: Array<{ value: Permission; labelKey: string }> = [
@@ -82,7 +83,7 @@ export function GeneralSection({
   );
   const [permissionSaving, setPermissionSaving] = useState(false);
   const [permissionError, setPermissionError] = useState("");
-  const [contextK, setContextK] = useState(settings.contextSizeK ?? 128);
+  const [contextK, setContextK] = useState(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K);
   const [contextSaving, setContextSaving] = useState(false);
   const [contextError, setContextError] = useState("");
   const contextTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -109,7 +110,7 @@ export function GeneralSection({
   }, [settings.permission]);
 
   useEffect(() => {
-    setContextK(settings.contextSizeK ?? 128);
+    setContextK(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K);
   }, [settings.contextSizeK]);
 
   useEffect(
@@ -393,7 +394,7 @@ export function GeneralSection({
               type="range"
               min={8}
               max={1024}
-              step={8}
+              step={1}
               value={contextK}
               aria-label={t("agent.contextSize")}
               disabled={contextSaving}

@@ -609,14 +609,13 @@ impl ChatService {
             let window = {
                 let mut runtime = self.inner.runtime.write().expect("runtime lock");
                 runtime.config.context_size_k = settings.context_size_k();
-                let model_window = crate::provider_catalog::model_context_window(
+                let window = crate::provider_catalog::effective_context_window(
+                    runtime.config.context_window,
+                    runtime.config.detected_context_window,
                     &runtime.config.provider,
                     &runtime.config.model,
-                )
-                .unwrap_or(128_000);
-                let window = model_window
-                    .min(settings.context_size_k() as u64 * 1_000)
-                    .max(1);
+                    settings.context_size_k(),
+                );
                 runtime.profile.context_window = Some(window);
                 window
             };
@@ -813,7 +812,7 @@ impl ChatService {
             .get(&url)
             .timeout(Duration::from_secs(30))
             .header("accept", "application/json");
-        if let Some(key) = key {
+        if let Some(key) = key.as_deref() {
             request = request.bearer_auth(key);
         }
         let response = request
@@ -837,10 +836,16 @@ impl ChatService {
             .or_else(|| value.get("models").and_then(Value::as_array))
             .ok_or_else(|| "响应中没有模型列表".to_string())?;
         let mut seen = HashSet::new();
-        let models: Vec<ProviderModel> = raw
+        let mut models: Vec<ProviderModel> = raw
             .iter()
             .filter_map(|entry| match entry {
-                Value::String(id) => Some((id.clone(), id.clone())),
+                Value::String(id) => Some(ProviderModel {
+                    id: id.clone(),
+                    name: id.clone(),
+                    reasoning_efforts: None,
+                    context_window: None,
+                    detected_context_window: None,
+                }),
                 Value::Object(object) => {
                     let id = object
                         .get("id")
@@ -856,17 +861,28 @@ impl ChatService {
                         .filter(|name| !name.is_empty())
                         .unwrap_or(&id)
                         .to_string();
-                    Some((id, name))
+                    Some(ProviderModel {
+                        id,
+                        name,
+                        reasoning_efforts: None,
+                        context_window: None,
+                        detected_context_window: parse_remote_model_window(entry),
+                    })
                 }
                 _ => None,
             })
-            .filter(|(id, _)| !id.is_empty() && seen.insert(id.clone()))
-            .map(|(id, name)| ProviderModel {
-                id,
-                name,
-                reasoning_efforts: None,
-            })
+            .filter(|model| !model.id.is_empty() && seen.insert(model.id.clone()))
             .collect();
+        // Many llama.cpp / Strata servers omit the window on `/v1/models`; a
+        // second `GET /props` reports the runtime `n_ctx`. It is optional: a
+        // failure only leaves the rows blank for the user to fill in.
+        if models
+            .iter()
+            .any(|model| model.detected_context_window.is_none())
+        {
+            let window = fetch_props_context_window(&client, base_url, key.as_deref()).await;
+            fill_missing_model_windows(&mut models, window);
+        }
         Ok(json!({ "models": models }))
     }
 
@@ -3037,14 +3053,15 @@ fn route_for(config: &Config) -> Result<ProviderRoute, String> {
 fn profile_for(config: &Config, reasoning: &reasoning::ResolvedReasoning) -> ModelProfile {
     let api = crate::provider_catalog::model_api(&config.provider, &config.model)
         .unwrap_or("openai-completions");
-    let model_window =
-        crate::provider_catalog::model_context_window(&config.provider, &config.model)
-            .unwrap_or(128_000);
     let max_tokens =
         crate::provider_catalog::model_max_tokens(&config.provider, &config.model).unwrap_or(8_192);
-    let window = model_window
-        .min(config.context_size_k as u64 * 1_000)
-        .max(1);
+    let window = crate::provider_catalog::effective_context_window(
+        config.context_window,
+        config.detected_context_window,
+        &config.provider,
+        &config.model,
+        config.context_size_k,
+    );
     ModelProfile {
         id: config.model.clone(),
         context_window: Some(window),
@@ -3899,6 +3916,91 @@ fn validate_api_key(key: &str) -> Result<(), String> {
         .map_err(|_| "API 密钥包含无法作为请求头发送的字符".to_string())
 }
 
+/// The window a remote model advertises. Prefer the runtime allocation
+/// (`meta.n_ctx`) over llama.cpp's often much larger training ceiling, then
+/// the field names cloud gateways use.
+fn parse_remote_model_window(model: &Value) -> Option<u64> {
+    let meta = model.get("meta");
+    let pick = |value: Option<&Value>| value.and_then(json_u64).filter(|window| *window > 0);
+    pick(meta.and_then(|meta| meta.get("n_ctx")))
+        .or_else(|| pick(model.get("max_model_len")))
+        .or_else(|| pick(model.get("max_context_length")))
+        .or_else(|| pick(model.get("context_length")))
+        .or_else(|| pick(model.get("context_window")))
+        .or_else(|| pick(model.get("limit").and_then(|limit| limit.get("context"))))
+        .or_else(|| pick(meta.and_then(|meta| meta.get("n_ctx_train"))))
+}
+
+/// `GET /props` sits at the server origin, beside the OpenAI `/v1` prefix.
+fn props_url(base_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(base_url.trim()).ok()?;
+    let path = parsed.path().trim_end_matches('/').to_string();
+    if path.ends_with("/v1") {
+        return Some(format!("{}/props", parsed.origin().ascii_serialization()));
+    }
+    let mut url = parsed;
+    url.set_path(&format!("{path}/props"));
+    url.set_query(None);
+    Some(url.to_string())
+}
+
+/// The runtime window from a llama.cpp / Strata `GET /props` body.
+fn parse_props_context_window(value: &Value) -> Option<u64> {
+    value
+        .get("default_generation_settings")
+        .and_then(|settings| settings.get("n_ctx"))
+        .and_then(json_u64)
+        .filter(|window| *window > 0)
+}
+
+/// A single-model server's `/props` window applies to every row the list left
+/// blank; a row that already advertised its own window keeps it.
+fn fill_missing_model_windows(models: &mut [ProviderModel], window: Option<u64>) {
+    let Some(window) = window.filter(|window| *window > 0) else {
+        return;
+    };
+    for model in models {
+        if model.detected_context_window.is_none() {
+            model.detected_context_window = Some(window);
+        }
+    }
+}
+
+async fn fetch_props_context_window(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: Option<&str>,
+) -> Option<u64> {
+    let url = props_url(base_url)?;
+    let mut request = client
+        .get(&url)
+        .timeout(Duration::from_secs(10))
+        .header("accept", "application/json");
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value: Value = response.json().await.ok()?;
+    parse_props_context_window(&value)
+}
+
+/// Accept both JSON numbers and numeric strings; some gateways quote sizes.
+fn json_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|number| *number >= 0.0)
+                .map(|number| number as u64)
+        }),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn resolve_attachment_path(raw: &str, uploads: &Path, workspace: &Path) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -3966,6 +4068,8 @@ fn normalize_models(models: Vec<ProviderModel>) -> Vec<ProviderModel> {
                 id,
                 name,
                 reasoning_efforts: model.reasoning_efforts,
+                context_window: model.context_window.filter(|window| *window > 0),
+                detected_context_window: model.detected_context_window.filter(|window| *window > 0),
             })
         })
         .filter(|model| seen.insert(model.id.clone()))
@@ -4323,6 +4427,8 @@ mod tests {
             thinking: ThinkingLevel::Off,
             thinking_explicit: false,
             reasoning_efforts: None,
+            context_window: None,
+            detected_context_window: None,
             permission: SandboxMode::WorkspaceWrite,
             workdir,
             data_dir: std::env::temp_dir(),
@@ -4330,31 +4436,197 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: String::new(),
             web_search_api_key: None,
-            context_size_k: 128,
+            context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
         }
     }
 
     #[test]
-    fn the_effective_window_is_the_smaller_of_model_and_setting() {
+    fn an_unknown_model_uses_the_262k_default_capped_by_the_slider() {
         let mut config = test_config(std::env::temp_dir());
         config.provider = "custom-unknown".into();
         config.model = "typed-model".into();
-        config.context_size_k = 64;
         let reasoning = resolve_config_reasoning(&config);
+
+        // The default model window is 262,144; the slider only caps it.
+        config.context_size_k = 64;
         let profile = profile_for(&config, &reasoning);
-        // No catalog row: the model window falls back to 128000.
         assert_eq!(profile.context_window, Some(64_000));
         assert_eq!(profile.max_tokens, Some(8_192));
 
+        config.context_size_k = 262;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(262_000));
+
         config.context_size_k = 1024;
         let profile = profile_for(&config, &reasoning);
-        assert_eq!(profile.context_window, Some(128_000));
+        assert_eq!(profile.context_window, Some(262_144));
 
         config.context_size_k = 8;
         let profile = profile_for(&config, &reasoning);
         assert_eq!(profile.context_window, Some(8_000));
+    }
+
+    #[test]
+    fn a_configured_or_detected_window_beats_the_catalog_default() {
+        let mut config = test_config(std::env::temp_dir());
+        config.provider = "custom-unknown".into();
+        config.model = "typed-model".into();
+        let reasoning = resolve_config_reasoning(&config);
+
+        config.context_window = Some(262_144);
+        config.context_size_k = 256;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(256_000));
+
+        config.context_size_k = 1024;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(262_144));
+
+        // A detected window is used until the user declares their own.
+        config.context_window = None;
+        config.detected_context_window = Some(100_000);
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(100_000));
+
+        // A user value wins over a larger probe result.
+        config.context_window = Some(32_768);
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(32_768));
+    }
+
+    #[test]
+    fn the_effective_window_defers_to_the_catalog_when_the_model_is_known() {
+        let mut config = test_config(std::env::temp_dir());
+        config.provider = "amazon-bedrock".into();
+        config.model = "amazon.nova-micro-v1:0".into();
+        let reasoning = resolve_config_reasoning(&config);
+
+        // Slider above the catalog row: the catalog window wins.
+        config.context_size_k = 1024;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(128_000));
+
+        // Slider below the catalog row: the slider wins.
+        config.context_size_k = 8;
+        let profile = profile_for(&config, &reasoning);
+        assert_eq!(profile.context_window, Some(8_000));
+    }
+
+    #[test]
+    fn remote_model_windows_prefer_the_runtime_allocation() {
+        // Strata / llama.cpp: the allocated n_ctx beats a larger training size.
+        let strata = json!({
+            "id": "qwen",
+            "max_model_len": 262_144,
+            "meta": { "n_ctx": 32_768, "n_ctx_train": 262_144 },
+        });
+        assert_eq!(parse_remote_model_window(&strata), Some(32_768));
+
+        // llama.cpp router: context_length may be the training ceiling.
+        let llama = json!({
+            "id": "m",
+            "context_length": 1_000_000,
+            "meta": { "n_ctx": 4_096, "n_ctx_train": 1_000_000 },
+        });
+        assert_eq!(parse_remote_model_window(&llama), Some(4_096));
+
+        // Cloud gateways use max_model_len / context_length.
+        assert_eq!(
+            parse_remote_model_window(&json!({ "id": "m", "max_model_len": 200_000 })),
+            Some(200_000)
+        );
+        assert_eq!(
+            parse_remote_model_window(&json!({ "id": "m", "context_length": "131072" })),
+            Some(131_072)
+        );
+        assert_eq!(
+            parse_remote_model_window(&json!({ "id": "m", "limit": { "context": 65_536 } })),
+            Some(65_536)
+        );
+        // A final fallback to the training size, then nothing.
+        assert_eq!(
+            parse_remote_model_window(&json!({ "id": "m", "meta": { "n_ctx_train": 262_144 } })),
+            Some(262_144)
+        );
+        assert_eq!(parse_remote_model_window(&json!({ "id": "m" })), None);
+    }
+
+    #[test]
+    fn props_reports_the_runtime_window_at_the_server_origin() {
+        assert_eq!(
+            props_url("http://127.0.0.1:8080/v1").as_deref(),
+            Some("http://127.0.0.1:8080/props")
+        );
+        assert_eq!(
+            props_url("http://127.0.0.1:8080/v1/").as_deref(),
+            Some("http://127.0.0.1:8080/props")
+        );
+        assert_eq!(
+            props_url("http://127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080/props")
+        );
+        assert_eq!(
+            props_url("http://127.0.0.1:8080/api").as_deref(),
+            Some("http://127.0.0.1:8080/api/props")
+        );
+
+        let props = json!({ "default_generation_settings": { "n_ctx": 262_144 } });
+        assert_eq!(parse_props_context_window(&props), Some(262_144));
+        assert_eq!(parse_props_context_window(&json!({})), None);
+    }
+
+    #[test]
+    fn props_fills_only_the_windows_the_list_left_blank() {
+        let mut models = vec![
+            ProviderModel {
+                id: "known".into(),
+                name: "Known".into(),
+                reasoning_efforts: None,
+                context_window: None,
+                detected_context_window: Some(32_768),
+            },
+            ProviderModel {
+                id: "blank".into(),
+                name: "Blank".into(),
+                reasoning_efforts: None,
+                context_window: None,
+                detected_context_window: None,
+            },
+        ];
+        fill_missing_model_windows(&mut models, Some(262_144));
+        assert_eq!(models[0].detected_context_window, Some(32_768));
+        assert_eq!(models[1].detected_context_window, Some(262_144));
+
+        fill_missing_model_windows(&mut models, None);
+        assert_eq!(models[1].detected_context_window, Some(262_144));
+    }
+
+    #[test]
+    fn normalize_models_keeps_both_context_windows() {
+        let models = normalize_models(vec![
+            ProviderModel {
+                id: " m ".into(),
+                name: "".into(),
+                reasoning_efforts: None,
+                context_window: Some(262_144),
+                detected_context_window: Some(131_072),
+            },
+            ProviderModel {
+                id: "zero".into(),
+                name: "Zero".into(),
+                reasoning_efforts: None,
+                context_window: Some(0),
+                detected_context_window: Some(0),
+            },
+        ]);
+        assert_eq!(models[0].id, "m");
+        assert_eq!(models[0].name, "m");
+        assert_eq!(models[0].context_window, Some(262_144));
+        assert_eq!(models[0].detected_context_window, Some(131_072));
+        assert_eq!(models[1].context_window, None);
+        assert_eq!(models[1].detected_context_window, None);
     }
 
     #[test]

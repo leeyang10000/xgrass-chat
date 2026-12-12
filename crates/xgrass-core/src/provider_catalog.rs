@@ -129,6 +129,35 @@ pub fn model_max_tokens(provider_id: &str, model_id: &str) -> Option<u64> {
     model(provider_id, model_id).and_then(|entry| entry.max_tokens)
 }
 
+/// The model window assumed when neither the user nor any probe knows one.
+/// Aligns with the common Strata / Qwen engine window instead of the old 128K.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 262_144;
+/// The global slider's default, in K tokens. 262K keeps the 262,144 default
+/// visible without requiring a user edit.
+pub const DEFAULT_CONTEXT_SIZE_K: u32 = 262;
+
+/// The context window the shell should actually use for a route.
+///
+/// Priority: the user's per-model value, then the last probe result, then the
+/// catalog row, then [`DEFAULT_CONTEXT_WINDOW`]. The global slider always caps
+/// the result, so the occupancy denominator is `min(model window, slider)`.
+pub fn effective_context_window(
+    configured: Option<u64>,
+    detected: Option<u64>,
+    provider_id: &str,
+    model_id: &str,
+    context_size_k: u32,
+) -> u64 {
+    let model_window = configured
+        .filter(|window| *window > 0)
+        .or_else(|| detected.filter(|window| *window > 0))
+        .or_else(|| model_context_window(provider_id, model_id))
+        .filter(|window| *window > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let slider = (context_size_k as u64).saturating_mul(1_000).max(1);
+    model_window.min(slider).max(1)
+}
+
 /// The model a freshly added catalog route should send.
 ///
 /// The snapshot interleaves protocols, so the first HashMap value would often
@@ -206,6 +235,45 @@ mod tests {
         let model = default_model("opencode-go").expect("catalog");
         assert_eq!(model.api, "openai-completions");
         assert!(!model.base_url.trim().is_empty());
+    }
+
+    #[test]
+    fn effective_window_prefers_configured_then_detected_then_catalog() {
+        assert_eq!(
+            effective_context_window(Some(32_768), Some(100_000), "custom", "m", 1024),
+            32_768
+        );
+        assert_eq!(
+            effective_context_window(None, Some(100_000), "custom", "m", 1024),
+            100_000
+        );
+        assert_eq!(
+            effective_context_window(
+                None,
+                None,
+                "amazon-bedrock",
+                "amazon.nova-micro-v1:0",
+                1024
+            ),
+            128_000
+        );
+        // Unknown model: 262,144 default, capped by the slider.
+        assert_eq!(
+            effective_context_window(None, None, "custom", "m", 262),
+            262_000
+        );
+        assert_eq!(
+            effective_context_window(None, None, "custom", "m", 1024),
+            262_144
+        );
+        assert_eq!(
+            effective_context_window(Some(262_144), None, "custom", "m", 256),
+            256_000
+        );
+        assert_eq!(
+            effective_context_window(Some(262_144), None, "custom", "m", 1024),
+            262_144
+        );
     }
 
     #[test]

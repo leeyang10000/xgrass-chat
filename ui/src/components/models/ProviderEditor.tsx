@@ -21,6 +21,11 @@ import {
   inheritsCatalogModels,
 } from "./providerCatalog";
 import {
+  DEFAULT_CONTEXT_WINDOW,
+  adoptModelWindow,
+  formatTokenWindow,
+} from "./contextWindow";
+import {
   INITIAL_REASONING_LEVELS,
   THINKING_LEVELS,
   acceptedValue,
@@ -158,6 +163,12 @@ export function draftToInput(draft: ProviderDraft): ProviderInput {
         ...(model.reasoningEfforts === undefined
           ? {}
           : { reasoningEfforts: model.reasoningEfforts }),
+        ...(model.contextWindow === undefined
+          ? {}
+          : { contextWindow: model.contextWindow }),
+        ...(model.detectedContextWindow === undefined
+          ? {}
+          : { detectedContextWindow: model.detectedContextWindow }),
       })),
     source: draft.source,
     env: draft.env,
@@ -677,6 +688,7 @@ export function ProviderForm({
         return {
           id: model.id,
           name: existingNames.get(model.id) || model.name.trim() || model.id,
+          ...adoptModelWindow(prior, model),
           ...(prior?.reasoningEfforts === undefined
             ? {}
             : { reasoningEfforts: prior.reasoningEfforts }),
@@ -888,6 +900,7 @@ export function ProviderForm({
               <div className="model-list">
                 {shownModels.map((model, index) => {
                   const api = modelApi(draft.id, model.id);
+                  const catalogWindow = catalogModel(draft.id, model.id)?.contextWindow;
                   return (
                     <div className="model-entry" key={index}>
                       <div className="model-row">
@@ -911,6 +924,29 @@ export function ProviderForm({
                             updateModel(index, { name: event.target.value })
                           }
                         />
+                        <input
+                          className="model-context"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          step={1}
+                          value={model.contextWindow ?? ""}
+                          placeholder={String(
+                            catalogWindow ?? DEFAULT_CONTEXT_WINDOW,
+                          )}
+                          aria-label={t("provider.contextWindow")}
+                          title={t("provider.contextWindowHelp")}
+                          onChange={(event) => {
+                            const text = event.target.value.trim();
+                            const next = Number(text);
+                            updateModel(index, {
+                              contextWindow:
+                                text && Number.isFinite(next) && next > 0
+                                  ? Math.round(next)
+                                  : undefined,
+                            });
+                          }}
+                        />
                         <button
                           type="button"
                           className="model-remove"
@@ -921,6 +957,20 @@ export function ProviderForm({
                           <X size={13} strokeWidth={1.9} aria-hidden="true" />
                         </button>
                       </div>
+                      <span className="provider-field-hint model-context-hint">
+                        {model.detectedContextWindow !== undefined
+                          ? t("provider.contextWindowDetected", {
+                              value:
+                                model.detectedContextWindow.toLocaleString(
+                                  "en-US",
+                                ),
+                            })
+                          : catalogWindow !== undefined
+                            ? t("provider.contextWindowCatalog", {
+                                value: catalogWindow.toLocaleString("en-US"),
+                              })
+                            : t("provider.contextWindowUnknown")}
+                      </span>
                       <ModelReasoningField
                         model={model}
                         position={index + 1}
@@ -993,18 +1043,29 @@ export function ProviderForm({
                   <p className="provider-fetch-empty">{t("provider.noMatch")}</p>
                 ) : (
                   <ul className="provider-fetch-list">
-                    {listed.map((model) => (
-                      <li key={model.id}>
-                        <label>
-                          <input
-                            type="checkbox"
-                            checked={picked.has(model.id)}
-                            onChange={() => toggleCandidate(model.id)}
-                          />
-                          <span title={model.name}>{model.id}</span>
-                        </label>
-                      </li>
-                    ))}
+                    {listed.map((model) => {
+                      const window =
+                        model.detectedContextWindow ?? model.contextWindow;
+                      return (
+                        <li key={model.id}>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={picked.has(model.id)}
+                              onChange={() => toggleCandidate(model.id)}
+                            />
+                            <span className="provider-fetch-name" title={model.name}>
+                              {model.id}
+                            </span>
+                            {window !== undefined ? (
+                              <span className="provider-fetch-window">
+                                {formatTokenWindow(window)}
+                              </span>
+                            ) : null}
+                          </label>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 <div className="provider-fetch-actions">

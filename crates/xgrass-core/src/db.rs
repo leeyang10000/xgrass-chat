@@ -480,6 +480,8 @@ mod tests {
                     id: "deepseek-chat".into(),
                     name: "DeepSeek Chat".into(),
                     reasoning_efforts: None,
+                    context_window: None,
+                    detected_context_window: None,
                 }],
                 builtin: false,
                 source: "catalog".into(),

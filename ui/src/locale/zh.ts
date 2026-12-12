@@ -535,6 +535,12 @@ export const zh = {
   "provider.modelId": "模型 ID",
   "provider.modelName": "显示名（可选）",
   "provider.modelNameAria": "模型显示名",
+  "provider.contextWindow": "最大上下文",
+  "provider.contextWindowHelp":
+    "该模型的最大上下文（token）。留空时使用自动获取值或默认 262,144。",
+  "provider.contextWindowDetected": "自动获取 {value}",
+  "provider.contextWindowCatalog": "目录窗口 {value}",
+  "provider.contextWindowUnknown": "未获取到，默认 262,144",
   "provider.reasoning": "思考等级",
   "provider.reasoningHelp": "思考等级说明",
   "provider.reasoningHelpText":
