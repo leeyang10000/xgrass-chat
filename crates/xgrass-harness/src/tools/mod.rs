@@ -3,11 +3,13 @@
 pub mod fs;
 pub mod kb;
 pub mod memory;
+pub mod orchestrator;
 pub mod present;
 pub mod product;
 pub mod sandbox_gate;
 pub mod search;
 pub mod shell;
+pub mod worker;
 
 use std::sync::Arc;
 

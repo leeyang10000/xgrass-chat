@@ -267,13 +267,20 @@ function SubagentTraceBody({ step }: { step: ToolStep }) {
   if (!trace) {
     return <pre>{step.content}</pre>;
   }
-  const running = trace.status === "running";
+  const running =
+    trace.status === "running" ||
+    trace.status === "working" ||
+    trace.status === "waiting_user";
   return (
     <div className="subagent-trace" data-status={trace.status}>
       <div className="subagent-head">
         <span className="subagent-name">{trace.name}</span>
         <span className="subagent-state" data-running={running || undefined}>
-          {running ? t("subagent.running") : t("subagent.inactive")}
+          {trace.status === "waiting_user"
+            ? t("task.status.waitingUser")
+            : running
+              ? t("task.status.working")
+              : t("task.status.sleeping")}
         </span>
         {!running && trace.reason ? (
           <span className="subagent-reason">{trace.reason}</span>
@@ -307,7 +314,12 @@ function ToolBody({ step }: { step: ToolStep }) {
     return <TodoChecklist items={step.todos ?? argsTodoItems(step.args)} />;
   }
 
-  if (name === "subagent" || name === "subagent_fork") {
+  if (
+    name === "subagent" ||
+    name === "subagent_fork" ||
+    name === "dispatch_task" ||
+    name === "send_subagent"
+  ) {
     return <SubagentTraceBody step={step} />;
   }
 
@@ -488,10 +500,7 @@ export function StepRows({ steps }: { steps: Step[] }) {
         // opens every tool row.
         const autoOpen =
           step.kind === "tool" &&
-          (policy.programCallsOpen ||
-            step.name === "todo_write" ||
-            step.name === "subagent" ||
-            step.name === "subagent_fork");
+          (policy.programCallsOpen || step.name === "todo_write");
         const open = openRows[step.id] ?? autoOpen;
         if (step.kind === "thinking") {
           return (

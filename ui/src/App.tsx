@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
-import { historyToEntries } from "./history";
+import { historyToEntries, taskCardFromDetails } from "./history";
 import type {
   ApprovalAsk,
   AssistantEntry,
@@ -53,6 +53,7 @@ import {
   addPlanCard,
   addPresentedFiles,
   addQuestionResult,
+  addTaskCard,
   appendText,
   appendThinking,
   applyContextUsage,
@@ -71,6 +72,7 @@ import {
   startTool,
   startTurn,
   uid,
+  updateTaskCard,
   updateTool,
   withLatestAssistant,
   withLiveAssistant,
@@ -119,6 +121,25 @@ function questionResult(
     skipped: answersSkipped(answers),
     timestamp: Date.now(),
   };
+}
+
+/** Apply a live task update to whichever assistant turn owns that task card. */
+function updateTaskCardEntry(
+  entries: Entry[],
+  taskId: number,
+  patch: Parameters<typeof updateTaskCard>[2],
+): Entry[] {
+  const next = [...entries];
+  for (let index = next.length - 1; index >= 0; index -= 1) {
+    const entry = next[index];
+    if (entry.kind !== "assistant") continue;
+    const updated = updateTaskCard(entry, taskId, patch);
+    if (updated !== entry) {
+      next[index] = updated;
+      return next;
+    }
+  }
+  return entries;
 }
 
 /** Apply a subagent event to the assistant row that owns its delegation card. */
@@ -740,17 +761,55 @@ export default function App() {
           );
           break;
 
-        case "subagent":
+        case "subagent": {
+          const agent = event.agent;
+          const taskId = typeof agent.taskId === "number" ? agent.taskId : undefined;
+          if (taskId !== undefined) {
+            const status =
+              typeof agent.status === "string" ? agent.status : undefined;
+            const waiting = agent.event === "waiting-user";
+            setEntries((previous) =>
+              updateTaskCardEntry(previous, taskId, {
+                status: waiting ? "waiting_user" : status,
+              }),
+            );
+          }
           setEntries((previous) =>
-            updateSubagentEntry(previous, event.agent, applySubagent),
+            updateSubagentEntry(previous, agent, applySubagent),
           );
           break;
+        }
 
-        case "subagent-settled":
+        case "subagent-settled": {
+          const agent = event.agent;
+          const taskId = typeof agent.taskId === "number" ? agent.taskId : undefined;
+          if (taskId !== undefined) {
+            const reason =
+              typeof agent.stopReason === "string" ? agent.stopReason : "";
+            const status =
+              reason === "completed" ? "completed" : reason ? "failed" : "sleeping";
+            setEntries((previous) =>
+              updateTaskCardEntry(previous, taskId, { status }),
+            );
+          }
           setEntries((previous) =>
-            updateSubagentEntry(previous, event.agent, settleSubagent),
+            updateSubagentEntry(previous, agent, settleSubagent),
           );
           break;
+        }
+
+        case "subagent-summary": {
+          // The report and artifacts belong to the overlay only. The lead
+          // transcript changes nothing except the task card status.
+          const taskId =
+            typeof event.agent.taskId === "number" ? event.agent.taskId : undefined;
+          if (taskId !== undefined) {
+            setEntries((previous) =>
+              updateTaskCardEntry(previous, taskId, { status: "completed" }),
+            );
+          }
+          break;
+        }
 
         case "plan-review-ask":
           setPlanReviewQueue((queue) => [
@@ -818,6 +877,7 @@ export default function App() {
               ? presentedFromDetails(event.details)
               : [];
           const citations = citationsFromDetails(event.details);
+          const taskCard = taskCardFromDetails(event.details);
           setEntries((previous) =>
             withLiveAssistant(previous, (assistant) => {
               const next = updateTool(assistant, event.tool_call_id, (step) => ({
@@ -829,10 +889,11 @@ export default function App() {
               }));
               const withSchedule = schedule ? addCard(next, schedule) : next;
               const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
+              const withTask = taskCard ? addTaskCard(withPlan, taskCard) : withPlan;
               const withFiles =
                 presented.length > 0
-                  ? addPresentedFiles(withPlan, presented)
-                  : withPlan;
+                  ? addPresentedFiles(withTask, presented)
+                  : withTask;
               if (citations.length === 0) return withFiles;
               const merged = mergeCitations(withFiles.citations, citations);
               return merged === withFiles.citations
@@ -1082,6 +1143,36 @@ export default function App() {
     if (!text && picked.length === 0 && refs.length === 0) {
       // Enter on an empty composer resumes a parked queue after a stop.
       if (!running && queueRef.current.length > 0) flushQueued();
+      return;
+    }
+    if (running && question) {
+      // A relayed worker question does not take the composer hostage. Sending
+      // wakes that worker with `unanswered: ignored`; the message then follows
+      // the normal busy-send strategy.
+      const mode = alternate ? (busySend === "queue" ? "now" : "queue") : busySend;
+      const entry = userEntry(text, picked, { plan });
+      setDraft("");
+      setFiles([]);
+      setMentions([]);
+      followRef.current = true;
+      setShowBack(false);
+      scheduleTranscriptFollow();
+      setQuestionQueue([]);
+      if (mode === "now") {
+        beginImmediate(text, picked, entry, refs, plan);
+        return;
+      }
+      // Queue semantics: the backend resolves the question, then keeps this
+      // message in its external inbox until the aborted-free lead turn ends.
+      setEntries((previous) => [...previous, entry]);
+      transport.send(text, picked, refs, false, plan).catch(() => {
+        setEntries((previous) =>
+          previous.filter((item) => item.id !== entry.id),
+        );
+        setDraft(text);
+        setFiles(picked);
+        setMentions(refs);
+      });
       return;
     }
     if (running && compacting) {

@@ -5,7 +5,7 @@
 //! tools, and makes them visible on the next request. Resource tools are always
 //! stateless and name their server explicitly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -260,7 +260,21 @@ impl McpManager {
     pub fn dynamic_provider(self: &Arc<Self>) -> Arc<dyn DynamicTools> {
         Arc::new(McpDynamic {
             manager: self.clone(),
+            allowed: None,
         })
+    }
+
+    /// Provider restricted to the named servers (a class blueprint's `mcp`).
+    pub fn dynamic_provider_for(self: &Arc<Self>, servers: Vec<String>) -> Arc<dyn DynamicTools> {
+        Arc::new(McpDynamic {
+            manager: self.clone(),
+            allowed: Some(Arc::new(servers.into_iter().collect())),
+        })
+    }
+
+    /// Whether a configured server name is available in the current class.
+    pub fn has_server(&self, server: &str) -> bool {
+        self.configs.iter().any(|config| config.name == server)
     }
 
     fn config(&self, server: &str) -> Option<&McpServerConfig> {
@@ -490,9 +504,13 @@ impl McpManager {
         Ok(text.join("\n"))
     }
 
-    fn build_tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
+    fn build_tools(self: &Arc<Self>, allowed: Option<&BTreeSet<String>>) -> Vec<Arc<dyn Tool>> {
+        let permit = |server: &str| allowed.is_none_or(|names| names.contains(server));
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for config in &self.configs {
+            if !permit(&config.name) {
+                continue;
+            }
             tools.push(Arc::new(McpLoadToolsTool {
                 manager: self.clone(),
                 server: config.name.clone(),
@@ -500,6 +518,9 @@ impl McpManager {
         }
         let loaded = self.loaded.read().expect("loaded lock").clone();
         for (server, remote_tools) in loaded {
+            if !permit(&server) {
+                continue;
+            }
             for remote in remote_tools {
                 tools.push(Arc::new(McpCallTool {
                     manager: self.clone(),
@@ -563,11 +584,65 @@ fn convert_tool(server: &str, tool: &McpTool) -> RemoteTool {
 
 struct McpDynamic {
     manager: Arc<McpManager>,
+    allowed: Option<Arc<BTreeSet<String>>>,
 }
 
 impl DynamicTools for McpDynamic {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.manager.build_tools()
+        self.manager.build_tools(self.allowed.as_deref())
+    }
+}
+
+/// Reject MCP calls that name a server outside a class allowlist. Dynamic
+/// schemas are filtered too; this gate also covers explicit resource reads.
+pub struct McpServerAllowlistGate {
+    allowed: Arc<BTreeSet<String>>,
+}
+
+impl McpServerAllowlistGate {
+    pub fn new(servers: Vec<String>) -> Self {
+        Self {
+            allowed: Arc::new(servers.into_iter().collect()),
+        }
+    }
+
+    fn server_from_tool(name: &str) -> Option<&str> {
+        let rest = name.strip_prefix("mcp__")?;
+        let (server, _) = rest.split_once("__")?;
+        Some(server)
+    }
+}
+
+#[async_trait]
+impl crate::tool::ToolGate for McpServerAllowlistGate {
+    async fn before(
+        &self,
+        _ctx: &ToolContext,
+        call: &crate::tool::ToolCallRequest,
+        arguments: &mut Value,
+    ) -> Result<(), ToolOutcome> {
+        let server = if matches!(
+            call.name.as_str(),
+            "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+        ) {
+            arguments
+                .get("server")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            Self::server_from_tool(&call.name).map(str::to_string)
+        };
+        let Some(server) = server else {
+            return Ok(());
+        };
+        if self.allowed.contains(&server) {
+            return Ok(());
+        }
+        Err(ToolOutcome::failure(
+            &call.name,
+            "MCP_SERVER_DENIED",
+            format!("MCP server {server:?} is not enabled for this worker class"),
+        ))
     }
 }
 
@@ -853,7 +928,7 @@ mod tests {
             }],
             events,
         ));
-        let tools = manager.build_tools();
+        let tools = manager.build_tools(None);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].schema().name, "mcp__docs__load_tools");
     }

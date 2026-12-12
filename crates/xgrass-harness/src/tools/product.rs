@@ -100,6 +100,9 @@ impl Tool for AskUserQuestionTool {
             Ok(answer) => ToolOutcome::success(
                 serde_json::to_string_pretty(&answer).unwrap_or_else(|_| "{}".into()),
             ),
+            Err(message) if message == "NO_SUBAGENT_QUESTION" => {
+                ToolOutcome::failure("ask_user_question", "NO_SUBAGENT_QUESTION", message)
+            }
             Err(message) => ToolOutcome::failure("ask_user_question", "QUESTION_FAILED", message),
         }
     }

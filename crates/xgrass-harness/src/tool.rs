@@ -216,6 +216,18 @@ impl ToolPipeline {
         self.dynamic.push(source);
     }
 
+    /// Drop static tools whose names are not in `names`. Dynamic sources are
+    /// filtered separately; this is how a class tool allowlist is enforced
+    /// before the schema list is built.
+    pub fn retain_static(&mut self, names: &std::collections::BTreeSet<String>) {
+        self.tools.retain(|name, _| names.contains(name));
+    }
+
+    /// Static tool names in the pipeline, sorted.
+    pub fn static_names(&self) -> std::collections::BTreeSet<String> {
+        self.tools.keys().cloned().collect()
+    }
+
     /// Whether a tool with this name is registered (static or dynamic).
     pub fn has(&self, name: &str) -> bool {
         self.tools.contains_key(name)

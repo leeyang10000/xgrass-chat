@@ -1,193 +1,245 @@
-//! Subagent orchestration for the root conversation.
+//! Worker runtime and the lead's orchestration backend.
 //!
-//! Each child gets its own JSONL session, tool pipeline, inbox and driver loop.
-//! The backend is the shell seam the harness `SubagentBackend` trait expects:
-//! it knows how to start a child, list children, relay messages, wait for the
-//! next root input, and interrupt a child.
+//! Each instance runs at most one `AgentLoop` at a time. A dispatch creates a
+//! `pending` task row, and the runtime starts it FIFO when capacity allows.
+//! Task completion is gated on both `summary` and `promote`; summaries are
+//! queued as parent surface context and never wake the lead model. Only a
+//! worker question wakes the lead.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#![allow(clippy::items_after_test_module)]
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndReason};
 use xgrass_harness::host::{HostShell, StdHostShell};
 use xgrass_harness::llm::{ContentBlock, Message, ModelProfile, ProviderRoute};
-use xgrass_harness::plan_todo::PlanMode;
-use xgrass_harness::session::{
-    read_session_events, Session, SessionHeader, SessionStoreConfig, SurfaceOp,
-};
-use xgrass_harness::subagent::{
-    agent_message, subagent_settled_notice, SubagentBackend, SubagentInfo, SubagentSpec,
-    SubagentStatus,
-};
+use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig};
+use xgrass_harness::subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus};
+use xgrass_harness::tools::orchestrator::OrchestratorBackend;
+use xgrass_harness::tools::worker::{PromoteBackend, SummaryBackend};
 
-use crate::chat::{assemble_pipeline, KbCompactionArchiver, PendingLog, PipelineEnv};
+use crate::agent_class::{
+    ClassPatch, ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskFilter, TaskRecord,
+};
+use crate::chat::{
+    assemble_worker_pipeline, class_skill_catalog, KbCompactionArchiver, MainPool, PendingLog,
+    PendingRecord, PipelineEnv, PoolNoticeKind, PooledNotice, QuestionBridge, WorkerQuestionAsker,
+};
 use crate::events::ChatEvent;
 
-/// One live or settled child.
+/// Maximum live worker loops across every instance.
+const MAX_CONCURRENCY: usize = 8;
+/// Hard stop for a model that keeps ending without the completion gate.
+const MAX_GATE_NUDGES: u32 = 4;
+
+/// Per-task completion flags shared with the worker tools.
+#[derive(Default)]
+struct RunProgress {
+    summary_called: AtomicBool,
+    promote_called: AtomicBool,
+}
+
+/// A task may only become `completed` when both completion tools succeeded.
+fn completion_gate(progress: &RunProgress) -> bool {
+    progress.summary_called.load(Ordering::SeqCst) && progress.promote_called.load(Ordering::SeqCst)
+}
+
 #[derive(Clone)]
-struct Child {
+struct LiveHandle {
+    sub_agent_id: i64,
     name: String,
-    description: String,
     session_id: String,
-    status: Arc<Mutex<SubagentStatus>>,
+    task_id: Arc<AtomicI64>,
     external: Arc<Mutex<Vec<(Message, SendMode)>>>,
     notify: Arc<Notify>,
     cancel: CancellationToken,
-    interrupted: Arc<AtomicBool>,
+    progress: Arc<RunProgress>,
 }
 
-/// Real child-session backend used by `ChatService`.
-pub struct ChatSubagentBackend {
+/// One live worker set. Owns class snapshots and child sessions.
+pub struct SubAgentRuntime {
     env: PipelineEnv,
     route: ProviderRoute,
     profile: ModelProfile,
-    system_prompt: String,
-    root_session: Arc<Mutex<Option<String>>>,
-    wakeup: mpsc::UnboundedSender<Message>,
+    classes: ClassStore,
+    parent_session: Arc<Mutex<Option<String>>>,
+    main_pool: MainPool,
+    main_pool_tx: mpsc::UnboundedSender<()>,
     cwd: String,
     session_store: SessionStoreConfig,
     pending_log: PendingLog,
-    children: Mutex<BTreeMap<String, Child>>,
-    root_inbox: Arc<Mutex<VecDeque<Value>>>,
-    root_notify: Arc<Notify>,
-    waiters: Arc<AtomicUsize>,
-    max_depth: u32,
-    max_concurrency: usize,
+    questions: QuestionBridge,
+    live: Mutex<HashMap<i64, LiveHandle>>,
+    self_ref: Mutex<Weak<Self>>,
 }
 
-impl ChatSubagentBackend {
+impl SubAgentRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         env: PipelineEnv,
         route: ProviderRoute,
         profile: ModelProfile,
-        system_prompt: String,
-        root_session: Arc<Mutex<Option<String>>>,
-        wakeup: mpsc::UnboundedSender<Message>,
+        classes: ClassStore,
+        parent_session: Arc<Mutex<Option<String>>>,
+        main_pool: MainPool,
+        main_pool_tx: mpsc::UnboundedSender<()>,
         cwd: String,
         session_store: SessionStoreConfig,
         pending_log: PendingLog,
+        questions: QuestionBridge,
     ) -> Self {
         Self {
             env,
             route,
             profile,
-            system_prompt,
-            root_session,
-            wakeup,
+            classes,
+            parent_session,
+            main_pool,
+            main_pool_tx,
             cwd,
             session_store,
             pending_log,
-            children: Mutex::new(BTreeMap::new()),
-            root_inbox: Arc::new(Mutex::new(VecDeque::new())),
-            root_notify: Arc::new(Notify::new()),
-            waiters: Arc::new(AtomicUsize::new(0)),
-            max_depth: xgrass_harness::subagent::DEFAULT_MAX_DEPTH,
-            max_concurrency: xgrass_harness::subagent::DEFAULT_MAX_CONCURRENCY,
+            questions,
+            live: Mutex::new(HashMap::new()),
+            self_ref: Mutex::new(Weak::new()),
         }
     }
 
+    /// Attach the serving `Arc` so trait methods can start queued tasks.
+    pub(crate) fn attach(self: &Arc<Self>) {
+        *self.self_ref.lock().expect("runtime self lock") = Arc::downgrade(self);
+    }
+
     fn parent_id(&self) -> String {
-        self.root_session
+        self.parent_session
             .lock()
             .expect("root session lock")
             .clone()
             .unwrap_or_default()
     }
 
-    fn running_count(&self) -> usize {
-        self.children
-            .lock()
-            .expect("children lock")
-            .values()
-            .filter(|child| {
-                *child.status.lock().expect("subagent status lock") == SubagentStatus::Running
-            })
-            .count()
+    fn task_card(&self, task: &TaskRecord, sub: &SubAgentRecord, class: &ClassRecord) -> Value {
+        json!({
+            "taskId": task.id,
+            "sessionId": task.session_id,
+            "subAgentId": sub.id,
+            "subAgentName": sub.name,
+            "classId": class.id,
+            "className": class.name,
+            "task": task.task,
+            "status": task.status,
+        })
     }
 
-    fn seed_fork(&self, session: &mut Session, fork: bool) {
-        if !fork {
-            return;
-        }
-        let parent = self.parent_id();
-        if parent.is_empty() {
-            return;
-        }
-        let Ok((_header, events)) =
-            read_session_events(&self.session_store, Some(&self.cwd), &parent)
-        else {
-            return;
-        };
-        // Only complete turns are inherited; an open turn is deliberately cut.
-        let Some(cutoff) = events
-            .iter()
-            .filter(|event| event.kind == "turn/end")
-            .map(|event| event.seq)
-            .max()
-        else {
-            return;
-        };
-        for event in &events {
-            if event.seq <= cutoff && event.surface_op.is_some() {
-                let _ = session.append_surface(
-                    event.kind.clone(),
-                    event.data.clone(),
-                    SurfaceOp::Append,
-                );
+    /// Start the oldest pending task whose instance has no live loop. Called
+    /// after dispatch, after a task settles and after an interrupt.
+    fn pump(self: &Arc<Self>) -> Result<(), String> {
+        loop {
+            let live_ids: HashSet<i64> = self
+                .live
+                .lock()
+                .expect("live agents lock")
+                .keys()
+                .copied()
+                .collect();
+            if live_ids.len() >= MAX_CONCURRENCY {
+                break;
             }
+            let pending = self.classes.list_tasks(TaskFilter {
+                status: Some("pending".into()),
+                ..TaskFilter::default()
+            })?;
+            let Some(task) = pending
+                .into_iter()
+                .find(|task| !live_ids.contains(&task.sub_agent_id))
+            else {
+                break;
+            };
+            self.spawn_task(task)?;
         }
+        Ok(())
     }
-}
 
-#[async_trait]
-impl SubagentBackend for ChatSubagentBackend {
-    fn root_session(&self) -> String {
-        self.parent_id()
-    }
-
-    async fn spawn(&self, spec: SubagentSpec) -> Result<(), String> {
-        if spec.depth > self.max_depth {
-            return Err(format!(
-                "delegation depth {} exceeds the maximum of {}",
-                spec.depth, self.max_depth
-            ));
-        }
-        if self.running_count() >= self.max_concurrency {
-            return Err(format!(
-                "at most {} subagents may run at once",
-                self.max_concurrency
-            ));
-        }
-        let parent = self.parent_id();
-        let child_id = uuid::Uuid::new_v4().to_string();
-        let mut header = SessionHeader::new(child_id.clone(), Some(self.cwd.clone()));
-        header.parent_session = Some(parent);
+    fn spawn_task(self: &Arc<Self>, task: TaskRecord) -> Result<(), String> {
+        let sub = self.classes.get_sub_agent(task.sub_agent_id)?;
+        let class = self.classes.get_class(task.class_id)?;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let mut header = SessionHeader::new(session_id.clone(), Some(self.cwd.clone()));
+        header.parent_session = Some(self.parent_id());
         header.origin = Some("subagent".into());
-        header.delegation_depth = spec.depth;
-        header.is_seeded = spec.fork;
-        let mut session = Session::create(self.session_store.clone(), header)
+        header.delegation_depth = 1;
+        let session = Session::create(self.session_store.clone(), header)
             .map_err(|error| error.to_string())?;
-        self.seed_fork(&mut session, spec.fork);
 
-        let status = Arc::new(Mutex::new(SubagentStatus::Running));
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let last_reason = Arc::new(Mutex::new(None::<String>));
-        let sink = subagent_sink(
+        self.classes.set_task_session(task.id, &session_id)?;
+        self.classes.set_task_status(task.id, "running")?;
+        self.classes.set_sub_agent_status(sub.id, "working")?;
+
+        let progress = Arc::new(RunProgress::default());
+        let task_tools = Arc::new(WorkerTaskTools {
+            classes: self.classes.clone(),
+            events: self.env.events.clone(),
+            progress: progress.clone(),
+            class_id: class.id,
+            sub_agent_id: sub.id,
+            task_id: task.id,
+            name: sub.name.clone(),
+            session_id: session_id.clone(),
+        });
+        let asker: Arc<dyn xgrass_harness::tools::product::QuestionAsker> =
+            Arc::new(WorkerQuestionAsker {
+                bridge: self.questions.clone(),
+                classes: self.classes.clone(),
+                events: self.env.events.clone(),
+                main_pool: self.main_pool.clone(),
+                main_pool_tx: self.main_pool_tx.clone(),
+                sub_agent_id: sub.id,
+                task_id: task.id,
+                name: sub.name.clone(),
+            });
+        let pipeline =
+            assemble_worker_pipeline(&self.env, &class, asker, task_tools.clone(), task_tools);
+
+        let external: Arc<Mutex<Vec<(Message, SendMode)>>> = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let handle = LiveHandle {
+            sub_agent_id: sub.id,
+            name: sub.name.clone(),
+            session_id: session_id.clone(),
+            task_id: Arc::new(AtomicI64::new(task.id)),
+            external: external.clone(),
+            notify: notify.clone(),
+            cancel: cancel.clone(),
+            progress,
+        };
+        self.live
+            .lock()
+            .expect("live agents lock")
+            .insert(sub.id, handle.clone());
+
+        let sink = worker_sink(
             self.env.events.clone(),
-            spec.name.clone(),
-            child_id.clone(),
-            last_reason.clone(),
+            sub.name.clone(),
+            sub.id,
+            task.id,
+            session_id.clone(),
         );
-
-        let pipeline = assemble_pipeline(&self.env, Arc::new(PlanMode::new(false)), None, true);
+        let system_prompt = format!(
+            "{}\n\n{}",
+            class.system_prompt,
+            xgrass_harness::skills::format_skills_for_system_prompt(
+                &class_skill_catalog(&class).skills
+            )
+        );
         let mut agent = AgentLoop::new(
             session,
             self.env.llm.clone(),
@@ -196,26 +248,25 @@ impl SubagentBackend for ChatSubagentBackend {
             pipeline,
             self.env.host.clone(),
             Arc::new(StdHostShell::with_runtime(self.env.runtime.clone())) as Arc<dyn HostShell>,
-            self.system_prompt.clone(),
+            system_prompt,
             sink,
         );
-        let requested = self
-            .env
-            .config
-            .thinking_explicit
-            .then_some(self.env.config.thinking);
         let effort = crate::reasoning::resolve(
             &self.env.config.provider,
             &self.env.config.model,
             self.env.config.reasoning_efforts.as_ref(),
-            requested,
+            self.env
+                .config
+                .thinking_explicit
+                .then_some(self.env.config.thinking),
         )
         .ok()
         .and_then(|resolved| resolved.wire);
         agent.set_reasoning_effort(effort);
-        let cancel = CancellationToken::new();
         agent.set_cancel_token(cancel.clone());
-        agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
+        if class.tools.iter().any(|tool| tool == "memory") {
+            agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
+        }
         agent.set_compaction_archiver(Arc::new(KbCompactionArchiver::new(
             self.env.config.data_dir.clone(),
             self.env.runtime.clone(),
@@ -223,168 +274,481 @@ impl SubagentBackend for ChatSubagentBackend {
             self.route.clone(),
             self.profile.clone(),
         )));
-
-        let external: Arc<Mutex<Vec<(Message, SendMode)>>> = Arc::new(Mutex::new(Vec::new()));
         agent.set_external_inbox(external.clone());
         external
             .lock()
             .expect("child external lock")
-            .push((Message::user(spec.prompt.clone()), SendMode::NextTurn));
-        let notify = Arc::new(Notify::new());
+            .push((Message::user(task.task.clone()), SendMode::NextTurn));
         notify.notify_one();
 
-        let child = Child {
-            name: spec.name.clone(),
-            description: spec.description.clone(),
-            session_id: child_id.clone(),
-            status: status.clone(),
-            external: external.clone(),
-            notify: notify.clone(),
-            cancel: cancel.clone(),
-            interrupted: interrupted.clone(),
-        };
-        self.children
-            .lock()
-            .expect("children lock")
-            .insert(spec.name.clone(), child);
-
-        let settle = SettleTarget {
-            name: spec.name.clone(),
-            child_id: child_id.clone(),
-            events: self.env.events.clone(),
-            wakeup: self.wakeup.clone(),
-            inbox: self.root_inbox.clone(),
-            notify: self.root_notify.clone(),
-            waiters: self.waiters.clone(),
-            pending_log: self.pending_log.clone(),
-        };
-        let events = self.env.events.clone();
-        let name = spec.name.clone();
-        let _ = events.send(ChatEvent::Subagent {
+        let _ = self.env.events.send(ChatEvent::Subagent {
             agent: json!({
-                "name": name,
-                "childId": child_id,
-                "status": SubagentStatus::Running.as_str(),
-                "description": spec.description,
+                "name": sub.name,
+                "subAgentId": sub.id,
+                "classId": class.id,
+                "taskId": task.id,
+                "childId": session_id,
+                "status": "working",
             }),
         });
-
-        tokio::spawn(run_child(
-            agent,
-            external,
-            notify,
-            cancel,
-            status,
-            interrupted,
-            last_reason,
-            settle,
-        ));
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            runtime.run_child(handle, agent).await;
+        });
         Ok(())
     }
 
-    async fn list(&self) -> Vec<SubagentInfo> {
-        self.children
-            .lock()
-            .expect("children lock")
-            .values()
-            .map(|child| SubagentInfo {
-                name: child.name.clone(),
-                status: child.status.lock().expect("subagent status lock").clone(),
-                description: Some(child.description.clone()),
-            })
-            .collect()
+    #[allow(unused_assignments)]
+    async fn run_child(self: Arc<Self>, handle: LiveHandle, mut agent: AgentLoop) {
+        let mut outcome = "completed";
+        let mut nudges = 0u32;
+        loop {
+            if handle.cancel.is_cancelled() {
+                outcome = "interrupted";
+                break;
+            }
+            agent.drain_external_into_inbox();
+            if !agent.has_pending() {
+                tokio::select! {
+                    _ = handle.cancel.cancelled() => {
+                        outcome = "interrupted";
+                        break;
+                    }
+                    _ = handle.notify.notified() => continue,
+                }
+            }
+            if handle.cancel.is_cancelled() {
+                outcome = "interrupted";
+                break;
+            }
+            let result = agent.run().await;
+            if handle.cancel.is_cancelled() {
+                outcome = "interrupted";
+                break;
+            }
+            if let Err(error) = result {
+                warn!(
+                    "worker task {} ended with an LLM error: {error}",
+                    handle.task_id.load(Ordering::SeqCst)
+                );
+                outcome = "error";
+                break;
+            }
+            if last_turn_failed(&agent) {
+                outcome = "error";
+                break;
+            }
+            if completion_gate(&handle.progress) {
+                outcome = "completed";
+                break;
+            }
+            nudges += 1;
+            if nudges > MAX_GATE_NUDGES {
+                warn!(
+                    "worker task {} did not call summary and promote",
+                    handle.task_id.load(Ordering::SeqCst)
+                );
+                outcome = "error";
+                break;
+            }
+            agent.enqueue(
+                Message::developer(
+                    vec![ContentBlock::text(
+                        "The task is not complete. Call `summary` and then `promote` before finishing; the runtime will not mark it completed otherwise.",
+                    )],
+                    "subagent-gate",
+                ),
+                SendMode::NextTurn,
+            );
+        }
+        self.finish_task(handle, outcome, &agent).await;
+        if let Err(error) = self.pump() {
+            warn!("start queued worker task: {error}");
+        }
     }
 
-    async fn send(&self, name: &str, message: &str) -> Result<String, String> {
-        let child = self
-            .children
-            .lock()
-            .expect("children lock")
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("no such subagent {name:?}"))?;
-        if child.interrupted.load(Ordering::SeqCst) {
-            return Err(format!("subagent {name:?} was interrupted"));
+    async fn finish_task(&self, handle: LiveHandle, outcome: &str, agent: &AgentLoop) {
+        let task_id = handle.task_id.load(Ordering::SeqCst);
+        let task_status = if outcome == "completed" {
+            "completed"
+        } else {
+            "failed"
+        };
+        if let Err(error) = self.classes.set_task_status(task_id, task_status) {
+            warn!("worker task {task_id} status: {error}");
         }
-        let running =
-            *child.status.lock().expect("subagent status lock") == SubagentStatus::Running;
-        let delivered = agent_message("lead", message);
-        let id = delivered.id().to_string();
-        let mode = if running {
+        if let Err(error) = self
+            .classes
+            .set_sub_agent_status(handle.sub_agent_id, "sleeping")
+        {
+            warn!("worker {} status: {error}", handle.sub_agent_id);
+        }
+        let tools = child_tool_names(agent);
+        let settled_status = if outcome == "completed" {
+            "completed"
+        } else {
+            "sleeping"
+        };
+        let _ = self.env.events.send(ChatEvent::SubagentSettled {
+            agent: json!({
+                "name": handle.name,
+                "subAgentId": handle.sub_agent_id,
+                "taskId": task_id,
+                "childId": handle.session_id,
+                "status": settled_status,
+                "stopReason": outcome,
+                "tools": tools,
+            }),
+        });
+        self.pending_log
+            .lock()
+            .expect("pending log lock")
+            .push(PendingRecord::Log(
+                "subagent/settled".into(),
+                json!({
+                    "name": handle.name,
+                    "subAgentId": handle.sub_agent_id,
+                    "taskId": task_id,
+                    "childId": handle.session_id,
+                    "status": settled_status,
+                    "reason": outcome,
+                    "tools": tools,
+                }),
+            ));
+        // The lead only receives a structured reminder in its message pool; the
+        // report body and artifacts stay in the child session / TaskPreview.
+        if let Ok(task) = self.classes.get_task(task_id) {
+            let kind = if outcome == "completed" {
+                PoolNoticeKind::TaskDone
+            } else {
+                PoolNoticeKind::TaskFailed
+            };
+            self.main_pool
+                .lock()
+                .expect("main pool lock")
+                .push(PooledNotice::new(
+                    kind,
+                    handle.sub_agent_id,
+                    handle.name.clone(),
+                    "sleeping",
+                    &task,
+                    None,
+                ));
+            let _ = self.main_pool_tx.send(());
+        }
+        // Release the slot only after statuses and events are settled, so a
+        // concurrent dispatch queues behind this task instead of racing it.
+        let mut live = self.live.lock().expect("live agents lock");
+        if live
+            .get(&handle.sub_agent_id)
+            .is_some_and(|current| current.session_id == handle.session_id)
+        {
+            live.remove(&handle.sub_agent_id);
+        }
+    }
+
+    fn resolve_pending_for(&self, sub_agent_id: i64) {
+        let Some(pending) = self.questions.snapshot() else {
+            return;
+        };
+        if pending.sub_agent_id != sub_agent_id {
+            return;
+        }
+        self.questions.resolve(
+            &pending.request_id,
+            crate::chat::WorkerQuestionOutcome {
+                answers: Vec::new(),
+                unanswered: true,
+                reason: Some("interrupted".into()),
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl SubagentBackend for SubAgentRuntime {
+    async fn spawn_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String> {
+        let runtime = self.self_ref.lock().expect("runtime self lock").upgrade();
+        if let Some(runtime) = runtime {
+            return runtime.dispatch(sub_agent_id, task).await;
+        }
+        // Detached fallback (tests construct the runtime without an Arc).
+        let sub = self.classes.get_sub_agent(sub_agent_id)?;
+        let class = self.classes.get_class(sub.class_id)?;
+        let created = self.classes.create_task(class.id, sub.id, task)?;
+        let task = self.classes.get_task(created.id)?;
+        Ok(json!({
+            "taskId": task.id,
+            "status": task.status,
+            "queued": task.status == "pending",
+            "taskCard": self.task_card(&task, &sub, &class),
+        }))
+    }
+
+    async fn send(&self, sub_agent_id: i64, message: &str, mode: &str) -> Result<Value, String> {
+        let handle = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .cloned();
+        let Some(handle) = handle else {
+            return self.spawn_task(sub_agent_id, message).await;
+        };
+        let status = self
+            .classes
+            .get_sub_agent(sub_agent_id)
+            .map(|record| record.status)
+            .unwrap_or_else(|_| "sleeping".into());
+        let send_mode = if status == "working" && mode == "now" {
             SendMode::NextStep
         } else {
             SendMode::NextTurn
         };
-        child
+        handle
             .external
             .lock()
             .expect("child external lock")
-            .push((delivered, mode));
-        child.notify.notify_one();
+            .push((agent_message("lead", message), send_mode));
+        handle.notify.notify_one();
+        let task_id = handle.task_id.load(Ordering::SeqCst);
         let _ = self.env.events.send(ChatEvent::Subagent {
             agent: json!({
-                "name": child.name,
-                "childId": child.session_id,
-                "status": if running { "running" } else { "inactive" },
+                "name": handle.name,
+                "subAgentId": sub_agent_id,
+                "taskId": task_id,
+                "childId": handle.session_id,
+                "status": status,
                 "event": "message",
-                "messageId": id,
             }),
         });
-        Ok(id)
+        Ok(json!({
+            "subAgentId": sub_agent_id,
+            "delivered": true,
+            "mode": mode,
+            "taskId": task_id,
+        }))
     }
 
-    async fn wait(&self, _name: &str, timeout: Duration) -> Result<Option<Value>, String> {
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(value) = self.root_inbox.lock().expect("root inbox lock").pop_front() {
-                self.waiters.fetch_sub(1, Ordering::SeqCst);
-                return Ok(Some(value));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            if tokio::time::timeout(remaining, self.root_notify.notified())
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
-        Ok(None)
-    }
-
-    async fn interrupt(&self, name: &str) -> Result<(), String> {
-        let child = self
-            .children
+    async fn interrupt(&self, sub_agent_id: i64) -> Result<(), String> {
+        let handle = self
+            .live
             .lock()
-            .expect("children lock")
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("no such subagent {name:?}"))?;
-        child.interrupted.store(true, Ordering::SeqCst);
-        child.cancel.cancel();
-        *child.status.lock().expect("subagent status lock") = SubagentStatus::Inactive;
-        let _ = self.env.events.send(ChatEvent::Subagent {
-            agent: json!({
-                "name": child.name,
-                "childId": child.session_id,
-                "status": "inactive",
-                "event": "interrupted",
-            }),
-        });
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .cloned();
+        if let Some(handle) = handle {
+            handle.cancel.cancel();
+            self.resolve_pending_for(sub_agent_id);
+            let task_id = handle.task_id.load(Ordering::SeqCst);
+            let _ = self.classes.set_task_status(task_id, "failed");
+            let _ = self.classes.set_sub_agent_status(sub_agent_id, "sleeping");
+        }
         Ok(())
     }
 
-    fn max_depth(&self) -> u32 {
-        self.max_depth
+    async fn list_live(&self) -> Vec<LiveAgentInfo> {
+        self.live
+            .lock()
+            .expect("live agents lock")
+            .values()
+            .map(|handle| LiveAgentInfo {
+                sub_agent_id: handle.sub_agent_id,
+                name: handle.name.clone(),
+                status: SubagentStatus::Working,
+                task_id: Some(handle.task_id.load(Ordering::SeqCst)),
+            })
+            .collect()
+    }
+}
+
+/// Concrete dispatch used by the orchestrator, where the serving `Arc` exists.
+impl SubAgentRuntime {
+    pub(crate) async fn dispatch(
+        self: &Arc<Self>,
+        sub_agent_id: i64,
+        task: &str,
+    ) -> Result<Value, String> {
+        let sub = self.classes.get_sub_agent(sub_agent_id)?;
+        let class = self.classes.get_class(sub.class_id)?;
+        let created = self.classes.create_task(class.id, sub.id, task)?;
+        self.pump()?;
+        let task = self.classes.get_task(created.id)?;
+        Ok(json!({
+            "taskId": task.id,
+            "status": task.status,
+            "queued": task.status == "pending",
+            "taskCard": self.task_card(&task, &sub, &class),
+        }))
     }
 
-    fn max_concurrency(&self) -> usize {
-        self.max_concurrency
+    pub(crate) async fn deliver(
+        self: &Arc<Self>,
+        sub_agent_id: i64,
+        message: &str,
+        mode: &str,
+    ) -> Result<Value, String> {
+        let live = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .contains_key(&sub_agent_id);
+        if live {
+            <Self as SubagentBackend>::send(self, sub_agent_id, message, mode).await
+        } else {
+            self.dispatch(sub_agent_id, message).await
+        }
     }
+}
+
+/// One task's worker-tool side effects.
+struct WorkerTaskTools {
+    classes: ClassStore,
+    events: tokio::sync::broadcast::Sender<ChatEvent>,
+    progress: Arc<RunProgress>,
+    class_id: i64,
+    sub_agent_id: i64,
+    task_id: i64,
+    name: String,
+    session_id: String,
+}
+
+#[async_trait]
+impl SummaryBackend for WorkerTaskTools {
+    async fn record_summary(
+        &self,
+        title: &str,
+        summary: &str,
+        files: Value,
+    ) -> Result<Value, String> {
+        if self.progress.summary_called.swap(true, Ordering::SeqCst) {
+            return Ok(json!({ "recorded": false, "reason": "summary already recorded" }));
+        }
+        let files = files.as_array().cloned().unwrap_or_default();
+        // The report itself reaches the user through the overlay (task_preview
+        // reads the child JSONL / summary log). The lead only gets a short
+        // completion notice, so this event carries no main-chat rendering.
+        let _ = self.events.send(ChatEvent::SubagentSummary {
+            agent: json!({
+                "name": self.name,
+                "subAgentId": self.sub_agent_id,
+                "taskId": self.task_id,
+                "childId": self.session_id,
+                "title": title,
+                "summary": summary,
+                "files": files,
+            }),
+        });
+        Ok(json!({ "recorded": true, "taskId": self.task_id }))
+    }
+}
+
+#[async_trait]
+impl PromoteBackend for WorkerTaskTools {
+    async fn promote(&self, args: Value) -> Result<Value, String> {
+        let no_change = args
+            .get("no_change")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "missing no_change".to_string())?;
+        let rationale = args
+            .get("rationale")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let current = self.classes.get_class(self.class_id)?;
+        let mut patch = ClassPatch::default();
+        let mut changed: Vec<&str> = Vec::new();
+        if let Some(prompt) = args.get("system_prompt").and_then(Value::as_str) {
+            patch.system_prompt = Some(prompt.to_string());
+            changed.push("system_prompt");
+        }
+        if let Some(mcp) = string_list(args.get("mcp")) {
+            patch.mcp = Some(mcp);
+            changed.push("mcp");
+        }
+        if let Some(tools) = string_list(args.get("tools")) {
+            patch.tools = Some(tools);
+            changed.push("tools");
+        }
+        if let Some(skill) = args.get("skill").and_then(skill_from_value) {
+            let mut skills = current.skills.clone();
+            match skills
+                .iter_mut()
+                .find(|existing| existing.name == skill.name)
+            {
+                Some(existing) => *existing = skill,
+                None => skills.push(skill),
+            }
+            patch.skills = Some(skills);
+            changed.push("skill");
+        }
+        if !no_change && changed.is_empty() {
+            return Err("promote needs a change or no_change=true".into());
+        }
+        if no_change {
+            self.classes.log_class_update(
+                self.class_id,
+                self.sub_agent_id,
+                &format!("no_change: {rationale}"),
+            )?;
+        } else {
+            self.classes.update_class(self.class_id, patch)?;
+            self.classes.log_class_update(
+                self.class_id,
+                self.sub_agent_id,
+                &format!(
+                    "promote by sub-agent {}: {}; changed {}",
+                    self.sub_agent_id,
+                    rationale,
+                    changed.join(", ")
+                ),
+            )?;
+        }
+        self.progress.promote_called.store(true, Ordering::SeqCst);
+        Ok(json!({
+            "classId": self.class_id,
+            "noChange": no_change,
+            "changed": changed,
+        }))
+    }
+}
+
+fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
+    value.map(|value| {
+        value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn skill_from_value(value: &Value) -> Option<ClassSkill> {
+    let name = value.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(ClassSkill {
+        name: name.to_string(),
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        content: value
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
 }
 
 fn stop_reason(reason: &TurnEndReason) -> &'static str {
@@ -399,42 +763,74 @@ fn stop_reason(reason: &TurnEndReason) -> &'static str {
     }
 }
 
-fn subagent_sink(
+fn worker_sink(
     events: tokio::sync::broadcast::Sender<ChatEvent>,
     name: String,
+    sub_agent_id: i64,
+    task_id: i64,
     child_id: String,
-    last_reason: Arc<Mutex<Option<String>>>,
 ) -> EventSink {
     Arc::new(move |event: AgentEvent| {
-        let base = json!({ "name": name, "childId": child_id });
+        let base = json!({
+            "name": name,
+            "subAgentId": sub_agent_id,
+            "taskId": task_id,
+            "childId": child_id,
+        });
         let payload = match event {
             AgentEvent::TurnStart { turn } => {
-                json!({ "status": "running", "event": "turn-start", "turn": turn })
+                json!({ "status": "working", "event": "turn-start", "turn": turn })
             }
             AgentEvent::TurnEnd { turn, reason } => {
-                let stop = stop_reason(&reason).to_string();
-                *last_reason.lock().expect("subagent reason lock") = Some(stop.clone());
                 json!({
-                    "status": "inactive",
+                    "status": "sleeping",
                     "event": "turn-end",
                     "turn": turn,
-                    "reason": stop,
+                    "reason": stop_reason(&reason),
                 })
             }
             AgentEvent::TextDelta { text, .. } => {
-                json!({ "status": "running", "event": "text-delta", "text": text })
+                json!({ "status": "working", "event": "text-delta", "text": text })
             }
             AgentEvent::ReasoningDelta { text, .. } => {
-                json!({ "status": "running", "event": "reasoning-delta", "text": text })
+                json!({ "status": "working", "event": "reasoning-delta", "text": text })
             }
-            AgentEvent::ToolStart { name, .. } => {
-                json!({ "status": "running", "event": "tool-start", "tool": name })
+            AgentEvent::ToolStart {
+                call_id,
+                name,
+                arguments,
+            } => {
+                json!({
+                    "status": "working",
+                    "event": "tool-start",
+                    "tool": name,
+                    "toolCallId": call_id,
+                    "args": serde_json::from_str::<Value>(&arguments).unwrap_or_else(|_| json!({})),
+                })
             }
-            AgentEvent::ToolEnd { name, .. } => {
-                json!({ "status": "running", "event": "tool-end", "tool": name })
+            AgentEvent::ToolEnd {
+                call_id,
+                name,
+                outcome,
+            } => {
+                let content = outcome
+                    .content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                json!({
+                    "status": "working",
+                    "event": "tool-end",
+                    "tool": name,
+                    "toolCallId": call_id,
+                    "content": content,
+                    "isError": outcome.is_error,
+                    "details": outcome.meta,
+                })
             }
             AgentEvent::Error { message } => {
-                json!({ "status": "running", "event": "error", "message": message })
+                json!({ "status": "working", "event": "error", "message": message })
             }
             _ => return,
         };
@@ -448,73 +844,21 @@ fn subagent_sink(
     })
 }
 
-struct SettleTarget {
-    name: String,
-    child_id: String,
-    events: tokio::sync::broadcast::Sender<ChatEvent>,
-    wakeup: mpsc::UnboundedSender<Message>,
-    inbox: Arc<Mutex<VecDeque<Value>>>,
-    notify: Arc<Notify>,
-    waiters: Arc<AtomicUsize>,
-    pending_log: PendingLog,
+/// The most recent turn ended with a provider/model failure.
+fn last_turn_failed(agent: &AgentLoop) -> bool {
+    agent
+        .session()
+        .events()
+        .iter()
+        .rev()
+        .find(|event| event.kind == "turn/end")
+        .and_then(|event| event.data.get("reason"))
+        .and_then(|reason| reason.get("kind"))
+        .and_then(Value::as_str)
+        == Some("error")
 }
 
-impl SettleTarget {
-    async fn deliver(&self, agent: &AgentLoop, last_reason: &Arc<Mutex<Option<String>>>) {
-        let reason = last_reason
-            .lock()
-            .expect("subagent reason lock")
-            .take()
-            .unwrap_or_else(|| "completed".into());
-        let closing = closing_message(agent);
-        let text: Option<String> = closing
-            .as_deref()
-            .map(|value| value.chars().take(4096).collect());
-        // The parent owns the session lease while it runs, so queue this
-        // log-only event; `ChatService::flush_pending_log` writes it on the
-        // next turn boundary.
-        self.pending_log.lock().expect("pending log lock").push((
-            "subagent/settled".into(),
-            json!({
-                "name": self.name.clone(),
-                "childId": self.child_id.clone(),
-                "status": "inactive",
-                "reason": reason.clone(),
-                "text": text,
-                "tools": child_tool_names(agent),
-            }),
-        ));
-        let notice = subagent_settled_notice(&self.name, &reason, closing.as_deref(), None, None);
-        let _ = self.events.send(ChatEvent::SubagentSettled {
-            agent: json!({
-                "name": self.name,
-                "childId": self.child_id,
-                "status": "inactive",
-                "stopReason": reason,
-                "closingMessage": closing,
-            }),
-        });
-        if self.waiters.load(Ordering::SeqCst) > 0 {
-            let payload = json!({
-                "type": "subagent-settled",
-                "agent": self.name,
-                "childId": self.child_id,
-                "stopReason": reason,
-                "closingMessage": closing,
-                "message": notice.text("\n"),
-            });
-            self.inbox
-                .lock()
-                .expect("root inbox lock")
-                .push_back(payload);
-            self.notify.notify_one();
-        } else {
-            let _ = self.wakeup.send(notice);
-        }
-    }
-}
-
-/// Unique tool names the child invoked, in first-use order.
+/// Tool names the child invoked, in first-use order.
 fn child_tool_names(agent: &AgentLoop) -> Vec<String> {
     let mut names = Vec::new();
     for event in agent.session().events() {
@@ -531,57 +875,339 @@ fn child_tool_names(agent: &AgentLoop) -> Vec<String> {
     names
 }
 
-fn closing_message(agent: &AgentLoop) -> Option<String> {
-    let messages = agent.session().derive_messages();
-    for message in messages.iter().rev() {
-        if message.role() != "assistant" {
-            continue;
-        }
-        let text = message
-            .content()
-            .iter()
-            .filter_map(ContentBlock::as_text)
-            .collect::<Vec<_>>()
-            .join("");
-        if !text.trim().is_empty() {
-            return Some(text);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use std::path::PathBuf;
+
+    fn temp_store() -> (ClassStore, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("xgrass-worker-runtime-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        (ClassStore::new(db), dir)
     }
-    None
+
+    #[test]
+    fn completion_needs_both_summary_and_promote() {
+        let progress = RunProgress::default();
+        assert!(!completion_gate(&progress));
+        progress.summary_called.store(true, Ordering::SeqCst);
+        assert!(!completion_gate(&progress));
+        let promote_only = RunProgress::default();
+        promote_only.promote_called.store(true, Ordering::SeqCst);
+        assert!(!completion_gate(&promote_only));
+        progress.promote_called.store(true, Ordering::SeqCst);
+        assert!(completion_gate(&progress));
+    }
+
+    #[tokio::test]
+    async fn summary_is_preview_only_and_never_completes_the_task() {
+        let (classes, dir) = temp_store();
+        let class = classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "agent-1").unwrap();
+        let task = classes.create_task(class.id, sub.id, "write it").unwrap();
+        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let progress = Arc::new(RunProgress::default());
+        let tools = WorkerTaskTools {
+            classes: classes.clone(),
+            events,
+            progress: progress.clone(),
+            class_id: class.id,
+            sub_agent_id: sub.id,
+            task_id: task.id,
+            name: sub.name.clone(),
+            session_id: "session-1".into(),
+        };
+        tools
+            .record_summary("Report", "All done", json!([]))
+            .await
+            .unwrap();
+        assert!(progress.summary_called.load(Ordering::SeqCst));
+        assert!(!progress.promote_called.load(Ordering::SeqCst));
+        // The report event only flips the TaskCard / feeds TaskPreview. It
+        // never writes a parent surface message or wakes the lead.
+        let event = rx.recv().await.unwrap();
+        let ChatEvent::SubagentSummary { agent } = event else {
+            panic!("expected SubagentSummary");
+        };
+        assert_eq!(agent["taskId"], task.id);
+        assert_eq!(agent["summary"], "All done");
+        assert_eq!(classes.get_task(task.id).unwrap().status, "pending");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn promote_journals_the_worker_id_and_updates_the_next_task() {
+        let (classes, dir) = temp_store();
+        let class = classes
+            .create_class(
+                "worker",
+                "",
+                "prompt",
+                Vec::new(),
+                vec!["read".into()],
+                Vec::new(),
+            )
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "agent-1").unwrap();
+        let task = classes.create_task(class.id, sub.id, "write it").unwrap();
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let progress = Arc::new(RunProgress::default());
+        let tools = WorkerTaskTools {
+            classes: classes.clone(),
+            events,
+            progress: progress.clone(),
+            class_id: class.id,
+            sub_agent_id: sub.id,
+            task_id: task.id,
+            name: sub.name.clone(),
+            session_id: "session-1".into(),
+        };
+        tools
+            .promote(json!({ "no_change": true, "rationale": "fine" }))
+            .await
+            .unwrap();
+        assert!(progress.promote_called.load(Ordering::SeqCst));
+        let logs = classes.list_class_updates(class.id).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].sub_agent_id, sub.id);
+
+        tools
+            .promote(json!({
+                "no_change": false,
+                "rationale": "needs less",
+                "tools": ["read", "grep"]
+            }))
+            .await
+            .unwrap();
+        let updated = classes.get_class(class.id).unwrap();
+        assert_eq!(updated.tools, vec!["read".to_string(), "grep".to_string()]);
+        let logs = classes.list_class_updates(class.id).unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[1].sub_agent_id, sub.id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_lead_class_log_uses_zero_while_workers_use_their_id() {
+        let (classes, dir) = temp_store();
+        let class = classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        classes.log_class_update(class.id, 0, "lead").unwrap();
+        classes.log_class_update(class.id, 42, "worker").unwrap();
+        let logs = classes.list_class_updates(class.id).unwrap();
+        assert_eq!(logs[0].sub_agent_id, 0);
+        assert_eq!(logs[1].sub_agent_id, 42);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_child(
-    mut agent: AgentLoop,
-    external: Arc<Mutex<Vec<(Message, SendMode)>>>,
-    work: Arc<Notify>,
-    cancel: CancellationToken,
-    status: Arc<Mutex<SubagentStatus>>,
-    interrupted: Arc<AtomicBool>,
-    last_reason: Arc<Mutex<Option<String>>>,
-    settle: SettleTarget,
-) {
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        agent.drain_external_into_inbox();
-        if !agent.has_pending() {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = work.notified() => continue,
-            }
-        }
-        if cancel.is_cancelled() {
-            break;
-        }
-        *status.lock().expect("subagent status lock") = SubagentStatus::Running;
-        let _ = agent.run().await;
-        *status.lock().expect("subagent status lock") = SubagentStatus::Inactive;
-        if !interrupted.load(Ordering::SeqCst) {
-            settle.deliver(&agent, &last_reason).await;
+/// Lead-facing orchestration backend over the class store and worker runtime.
+pub struct Orchestrator {
+    classes: ClassStore,
+    runtime: Arc<SubAgentRuntime>,
+}
+
+impl Orchestrator {
+    pub(crate) fn new(classes: ClassStore, runtime: Arc<SubAgentRuntime>) -> Self {
+        Self { classes, runtime }
+    }
+
+    fn class_patch(args: &Value) -> ClassPatch {
+        ClassPatch {
+            name: args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|value| value.trim().to_string()),
+            description: args
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            system_prompt: args
+                .get("system_prompt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            mcp: string_list(args.get("mcp")),
+            tools: string_list(args.get("tools")),
+            skills: args.get("skills").and_then(|value| {
+                value.as_array().map(|items| {
+                    items
+                        .iter()
+                        .filter_map(skill_from_value)
+                        .collect::<Vec<_>>()
+                })
+            }),
         }
     }
-    *status.lock().expect("subagent status lock") = SubagentStatus::Inactive;
-    let _ = external;
+
+    fn agent_view(&self, sub: &SubAgentRecord) -> Value {
+        let class = self.classes.get_class(sub.class_id).ok();
+        let latest = self
+            .classes
+            .latest_task_for_sub_agent(sub.id)
+            .ok()
+            .flatten()
+            .map(|task| {
+                json!({
+                    "id": task.id,
+                    "task": task.task,
+                    "status": task.status,
+                    "sessionId": task.session_id,
+                    "updatedAt": task.updated_at,
+                })
+            });
+        json!({
+            "id": sub.id,
+            "classId": sub.class_id,
+            "className": class.as_ref().map(|class| class.name.clone()),
+            "name": sub.name,
+            "status": sub.status,
+            "createdAt": sub.created_at,
+            "updatedAt": sub.updated_at,
+            "latestTask": latest,
+        })
+    }
+}
+
+#[async_trait]
+impl OrchestratorBackend for Orchestrator {
+    async fn list_classes(&self) -> Result<Value, String> {
+        let classes = self.classes.list_classes()?;
+        Ok(json!({ "classes": classes }))
+    }
+
+    async fn get_class(&self, id: i64) -> Result<Value, String> {
+        serde_json::to_value(self.classes.get_class(id)?)
+            .map_err(|error| format!("serialize class: {error}"))
+    }
+
+    async fn create_class(&self, args: Value) -> Result<Value, String> {
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            return Err("create requires name".into());
+        };
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let system_prompt = args
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mcp = string_list(args.get("mcp")).unwrap_or_default();
+        let tools = string_list(args.get("tools")).unwrap_or_default();
+        let skills = args
+            .get("skills")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(skill_from_value).collect())
+            .unwrap_or_default();
+        let record =
+            self.classes
+                .create_class(name, description, system_prompt, mcp, tools, skills)?;
+        self.classes
+            .log_class_update(record.id, 0, "created class")?;
+        serde_json::to_value(record).map_err(|error| format!("serialize class: {error}"))
+    }
+
+    async fn update_class(&self, id: i64, args: Value) -> Result<Value, String> {
+        let patch = Self::class_patch(&args);
+        let changed = [
+            ("name", patch.name.is_some()),
+            ("description", patch.description.is_some()),
+            ("system_prompt", patch.system_prompt.is_some()),
+            ("mcp", patch.mcp.is_some()),
+            ("tools", patch.tools.is_some()),
+            ("skills", patch.skills.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect::<Vec<_>>();
+        let record = self.classes.update_class(id, patch)?;
+        self.classes.log_class_update(
+            id,
+            0,
+            &format!(
+                "lead updated {}",
+                if changed.is_empty() {
+                    "class (no field changes)".to_string()
+                } else {
+                    changed.join(", ")
+                }
+            ),
+        )?;
+        serde_json::to_value(record).map_err(|error| format!("serialize class: {error}"))
+    }
+
+    async fn delete_class(&self, id: i64) -> Result<Value, String> {
+        self.classes.delete_class(id)?;
+        self.classes.log_class_update(id, 0, "lead deleted class")?;
+        Ok(json!({ "deleted": id }))
+    }
+
+    async fn list_agents(&self) -> Result<Value, String> {
+        let agents = self
+            .classes
+            .list_sub_agents()?
+            .iter()
+            .map(|sub| self.agent_view(sub))
+            .collect::<Vec<_>>();
+        Ok(json!({ "subAgents": agents }))
+    }
+
+    async fn get_agent(&self, id: i64) -> Result<Value, String> {
+        let sub = self.classes.get_sub_agent(id)?;
+        let mut view = self.agent_view(&sub);
+        if let Ok(class) = self.classes.get_class(sub.class_id) {
+            view["class"] = json!({
+                "id": class.id,
+                "name": class.name,
+                "description": class.description,
+                "tools": class.tools,
+                "mcp": class.mcp,
+                "skills": class.skills,
+            });
+        }
+        Ok(view)
+    }
+
+    async fn create_agent(&self, class_id: i64, name: &str) -> Result<Value, String> {
+        let record = self.classes.create_sub_agent(class_id, name)?;
+        serde_json::to_value(record).map_err(|error| format!("serialize sub-agent: {error}"))
+    }
+
+    async fn rename_agent(&self, id: i64, name: &str) -> Result<Value, String> {
+        let record = self.classes.update_sub_agent_name(id, name)?;
+        serde_json::to_value(record).map_err(|error| format!("serialize sub-agent: {error}"))
+    }
+
+    async fn delete_agent(&self, id: i64) -> Result<Value, String> {
+        let _ = self.runtime.interrupt(id).await;
+        // Tasks are history: fail anything still queued or running.
+        for task in self.classes.list_tasks(TaskFilter {
+            sub_agent_id: Some(id),
+            ..TaskFilter::default()
+        })? {
+            if !matches!(task.status.as_str(), "completed" | "failed") {
+                let _ = self.classes.set_task_status(task.id, "failed");
+            }
+        }
+        let record = self.classes.delete_sub_agent(id)?;
+        serde_json::to_value(record).map_err(|error| format!("serialize sub-agent: {error}"))
+    }
+
+    async fn dispatch_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String> {
+        self.runtime.dispatch(sub_agent_id, task).await
+    }
+
+    async fn send_subagent(
+        &self,
+        sub_agent_id: i64,
+        message: &str,
+        mode: &str,
+    ) -> Result<Value, String> {
+        self.runtime.deliver(sub_agent_id, message, mode).await
+    }
 }

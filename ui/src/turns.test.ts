@@ -2,12 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
+  addTaskCard,
   applyContextUsage,
   applyDoneUsage,
-  applySubagent,
   applyTodo,
   newAssistant,
-  settleSubagent,
+  updateTaskCard,
   withLatestAssistant,
 } from "./turns.ts";
 import type { AssistantEntry, Entry, ToolStep } from "./types";
@@ -186,53 +186,43 @@ test("todo events fill the checklist on the todo_write card", () => {
   ]);
 });
 
-test("subagent events attach to the delegation card and settle", () => {
+test("dispatch_task cards are added once and updated by task id", () => {
   let assistant = assistantWith({
     kind: "tool",
     id: "t1",
-    name: "subagent",
-    args: { description: "work", prompt: "go" },
-    content: "started subagent agent-1",
+    name: "dispatch_task",
+    args: { sub_agent_id: 1, task: "write a report" },
+    content: "queued",
     isError: false,
     running: false,
   });
-  assistant = applySubagent(assistant, {
-    name: "agent-1",
-    childId: "c1",
+  assistant = addTaskCard(assistant, {
+    taskId: 7,
+    sessionId: "s1",
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "write a report",
     status: "running",
   });
-  assert.equal(firstTool(assistant).subagent?.name, "agent-1");
-  assistant = applySubagent(assistant, {
-    name: "agent-1",
-    status: "running",
-    event: "text-delta",
-    text: "hello ",
+  assistant = addTaskCard(assistant, {
+    taskId: 7,
+    sessionId: "s1",
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "write a report",
+    status: "waiting_user",
   });
-  assistant = applySubagent(assistant, {
-    name: "agent-1",
-    status: "running",
-    event: "tool-start",
-    tool: "read",
-  });
-  assistant = applySubagent(assistant, {
-    name: "agent-1",
-    status: "running",
-    event: "tool-end",
-    tool: "read",
-  });
-  const trace = firstTool(assistant).subagent;
-  assert.equal(trace?.text, "hello ");
-  assert.deepEqual(trace?.tools, [{ name: "read", done: true }]);
-  const settled = settleSubagent(assistant, {
-    name: "agent-1",
-    stopReason: "completed",
-    closingMessage: "all done",
-  });
-  assert.equal(firstTool(settled).subagent?.status, "inactive");
-  assert.equal(firstTool(settled).subagent?.reason, "completed");
+  assert.equal(assistant.taskCards.length, 1);
+  assert.equal(assistant.taskCards[0]?.status, "waiting_user");
+  const settled = updateTaskCard(assistant, 7, { status: "completed" });
+  assert.equal(settled.taskCards[0]?.status, "completed");
 });
 
-test("subagent events for an unknown child do not create a card", () => {
+test("a task update for an unknown task id is a no-op", () => {
   const assistant = assistantWith({
     kind: "tool",
     id: "t1",
@@ -242,7 +232,7 @@ test("subagent events for an unknown child do not create a card", () => {
     isError: false,
     running: false,
   });
-  const next = applySubagent(assistant, { name: "ghost", event: "text-delta", text: "x" });
+  const next = updateTaskCard(assistant, 99, { status: "completed" });
   assert.equal(next, assistant);
 });
 

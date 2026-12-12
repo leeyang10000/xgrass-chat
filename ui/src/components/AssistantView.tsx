@@ -20,6 +20,7 @@ import { QuestionResultCard } from "./QuestionResultCard";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
 import { PresentedFiles } from "./PresentedFiles";
+import { TaskCard as TaskCardView } from "./TaskCard";
 import {
   MessageActions,
   ProcessGroupHeader,
@@ -200,6 +201,13 @@ export const AssistantView = memo(function AssistantView({
         <div className="card-row card-row-stretch">
           {entry.planCards.map((plan) => (
             <PlanFileCard key={plan.id} card={plan} />
+          ))}
+        </div>
+      ) : null}
+      {entry.taskCards.length > 0 ? (
+        <div className="card-row card-row-stretch">
+          {entry.taskCards.map((task) => (
+            <TaskCardView key={`task-${task.taskId}`} card={task} />
           ))}
         </div>
       ) : null}

@@ -17,6 +17,7 @@ import type {
   ScheduleRecord,
   SettingsInput,
   SettingsView,
+  TaskPreviewPayload,
   WorkspaceEntry,
   WorkspaceMention,
 } from "./types";
@@ -367,6 +368,12 @@ export const transport = {
       return invoke<HistoryPayload>("chat_history_older", { beforeSeq });
     }
     return request<HistoryPayload>(`/api/history?beforeSeq=${beforeSeq}`);
+  },
+
+  /** Metadata plus the child transcript for one dispatched task overlay. */
+  async taskPreview(taskId: number): Promise<TaskPreviewPayload> {
+    if (isTauri) return invoke<TaskPreviewPayload>("chat_task_preview", { taskId });
+    return request<TaskPreviewPayload>(`/api/tasks/${taskId}/preview`);
   },
 
   /** One knowledge-base page for the citation reader. */

@@ -97,6 +97,13 @@ test("harness web and search kinds map to their own titles", () => {
   );
 });
 
+test("orchestration tools group as subagent work", () => {
+  assert.equal(processKind(tool("dispatch_task")), "subagents");
+  assert.equal(processKind(tool("send_subagent")), "subagents");
+  assert.equal(processKind(tool("sub_agent")), "subagents");
+  assert.equal(processKind(tool("agent_class")), "subagents");
+});
+
 test("question groups wait for the user", () => {
   assert.equal(liveGroupTitle([tool("ask_user_question", true)], t), "等待操作");
   assert.equal(groupTitle([tool("ask_user_question")], t), "向用户提出了问题");

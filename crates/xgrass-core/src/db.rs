@@ -37,6 +37,43 @@ CREATE TABLE IF NOT EXISTS todos (
     id    TEXT NOT NULL,
     data  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS classes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    mcp TEXT NOT NULL DEFAULT '[]',
+    tools TEXT NOT NULL DEFAULT '[]',
+    skills TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS class_update_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    class_id INTEGER NOT NULL,
+    sub_agent_id INTEGER NOT NULL DEFAULT 0,
+    update_content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sub_agents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    class_id INTEGER NOT NULL,
+    name TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'sleeping',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    class_id INTEGER NOT NULL,
+    sub_agent_id INTEGER NOT NULL,
+    task TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    session_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 ";
 
 #[derive(Clone)]
@@ -71,6 +108,12 @@ impl Db {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Borrow the shared connection for sibling modules that own their schema
+    /// slice (classes, sub-agents and tasks).
+    pub(crate) fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("database lock")
     }
 
     // ------------------------------------------------------------- settings
@@ -512,6 +555,24 @@ mod tests {
         db.save_todos(&todos).unwrap();
         let loaded = db.load_todos();
         assert_eq!(loaded, todos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orchestration_tables_are_created() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let conn = db.conn.lock().unwrap();
+        for name in ["classes", "class_update_log", "sub_agents", "tasks"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
