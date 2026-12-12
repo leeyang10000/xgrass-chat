@@ -96,6 +96,8 @@ export interface SettingsView {
   onCrashTasks?: string | null;
   /** Interrupting a live worker: `stop` (cancel) or `message` (ask it to wrap up). */
   onInterrupt?: string | null;
+  /** How attached images reach the model: `tool` (read_image) or `direct` (inline). */
+  imageRead?: string | null;
   fontSize?: string | number | null;
   /** Work-details presentation: compact / standard / detailed / verbose. */
   transcriptView?: string | null;
@@ -209,6 +211,7 @@ export interface AppearanceInput {
   afterDispatch?: string;
   onCrashTasks?: string;
   onInterrupt?: string;
+  imageRead?: string;
   fontSize?: number;
   transcriptView?: string;
   collapseTiming?: string;

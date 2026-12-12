@@ -451,6 +451,7 @@ fn chat_appearance(
     transcript_view: Option<String>,
     collapse_timing: Option<String>,
     folded_replies: Option<String>,
+    image_read: Option<String>,
 ) -> Result<Value, String> {
     state.service.save_appearance(
         theme,
@@ -464,6 +465,7 @@ fn chat_appearance(
         transcript_view,
         collapse_timing,
         folded_replies,
+        image_read,
     )
 }
 

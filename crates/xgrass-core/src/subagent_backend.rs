@@ -700,7 +700,9 @@ impl SubagentBackend for SubAgentRuntime {
             .get_sub_agent(sub_agent_id)
             .map(|record| record.status)
             .unwrap_or_else(|_| "sleeping".into());
-        let send_mode = if status == "working" && mode == "now" {
+        // Delivery is immediate: a working worker sees the message at its next
+        // step, a sleeping one picks it up when the loop turns again.
+        let send_mode = if status == "working" {
             SendMode::NextStep
         } else {
             SendMode::NextTurn

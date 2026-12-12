@@ -188,6 +188,10 @@ pub struct Settings {
     /// How an interrupt treats a running worker: `message` asks it to wrap up,
     /// `stop` cancels the loop. Absent means stop.
     pub on_interrupt: Option<String>,
+    /// How attached images reach the model: `tool` keeps every attachment as a
+    /// path the model reads with `read_image`, `direct` inlines image bytes in
+    /// the user message. Absent means tool.
+    pub image_read: Option<String>,
     /// Transcript font size in px (12/13/14/15/16/18).
     pub font_size: Option<String>,
     /// Web search backend: `bocha`, `brave`, `deepseek`, `duckduckgo`, or empty
@@ -265,6 +269,11 @@ impl Settings {
         if let Some(value) = nonempty(&patch.on_interrupt) {
             if matches!(value.as_str(), "message" | "stop") {
                 self.on_interrupt = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.image_read) {
+            if matches!(value.as_str(), "tool" | "direct") {
+                self.image_read = Some(value);
             }
         }
         if let Some(value) = nonempty(&patch.font_size) {
@@ -397,6 +406,14 @@ impl Settings {
         match self.on_interrupt.as_deref() {
             Some("message") => "message",
             _ => "stop",
+        }
+    }
+
+    /// The effective image-reading mode, defaulting to `tool`.
+    pub fn image_read_name(&self) -> &'static str {
+        match self.image_read.as_deref() {
+            Some("direct") => "direct",
+            _ => "tool",
         }
     }
 
@@ -1166,6 +1183,31 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings.on_interrupt_name(), "stop");
+    }
+
+    #[test]
+    fn image_read_defaults_to_tool_and_accepts_direct() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.image_read_name(), "tool");
+
+        settings.merge(Settings {
+            image_read: Some("direct".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.image_read_name(), "direct");
+
+        // Unknown options keep the previous value.
+        settings.merge(Settings {
+            image_read: Some("inline".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.image_read_name(), "direct");
+
+        settings.merge(Settings {
+            image_read: Some("tool".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.image_read_name(), "tool");
     }
 
     #[test]

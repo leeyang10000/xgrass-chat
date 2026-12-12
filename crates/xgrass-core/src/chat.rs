@@ -596,6 +596,7 @@ impl ChatService {
             "afterDispatch": stored.after_dispatch_name(),
             "onCrashTasks": stored.on_crash_tasks_name(),
             "onInterrupt": stored.on_interrupt_name(),
+            "imageRead": stored.image_read_name(),
             "fontSize": stored.font_size_px(),
             "transcriptView": stored.transcript_view_name(),
             "collapseTiming": stored.collapse_timing_name(),
@@ -622,6 +623,7 @@ impl ChatService {
         transcript_view: Option<String>,
         collapse_timing: Option<String>,
         folded_replies: Option<String>,
+        image_read: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -636,6 +638,7 @@ impl ChatService {
             transcript_view,
             collapse_timing,
             folded_replies,
+            image_read,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -1380,9 +1383,23 @@ impl ChatService {
         // Typing while a relayed worker question is still open means "keep
         // chatting": wake the worker with an ignored result, then continue.
         self.resolve_ignored_question();
+        let image_read = self
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .image_read_name();
         let runtime = self.inner.runtime.read().expect("runtime lock");
         ensure_provider_configured(&runtime.config)?;
-        let message = build_user_message(&runtime.config, &text, &attachments, &mentions, plan)?;
+        let message = build_user_message(
+            &runtime.config,
+            &text,
+            &attachments,
+            &mentions,
+            plan,
+            image_read,
+            runtime.profile.supports_images,
+        )?;
         drop(runtime);
         self.reset_wake_budget();
         self.deliver_many(vec![message], SendMode::NextTurn)
@@ -1444,9 +1461,23 @@ impl ChatService {
             return Err("no active run to steer".into());
         }
         self.resolve_ignored_question();
+        let image_read = self
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .image_read_name();
         let runtime = self.inner.runtime.read().expect("runtime lock");
         ensure_provider_configured(&runtime.config)?;
-        let message = build_user_message(&runtime.config, &text, &attachments, &mentions, plan)?;
+        let message = build_user_message(
+            &runtime.config,
+            &text,
+            &attachments,
+            &mentions,
+            plan,
+            image_read,
+            runtime.profile.supports_images,
+        )?;
         drop(runtime);
         self.reset_wake_budget();
         self.inner
@@ -3996,8 +4027,9 @@ fn main_system_prompt(config: &Config) -> String {
          instances. Instances keep their class and task history between dispatches.\n\
          - Use `dispatch_task` for new work. One call may list several tasks in `tasks`; they run \
          in parallel on different instances (the same instance stays FIFO). A task card appears in \
-         the transcript for each. Use `send_subagent` for follow-ups: queue waits for the next turn \
-         and now steers the next step.\n\
+         the transcript for each. Use `send_subagent` for follow-ups; the message is delivered \
+         immediately, so a working worker sees it at its next step and a sleeping one picks it up \
+         on its next turn.\n\
          - To stop a running task, call `send_subagent` with `action: \"interrupt\"`; do not send \
          a plain \"please stop\" message. The General interrupt setting decides whether the worker \
          is asked to wrap up or stopped immediately.\n\
@@ -4346,6 +4378,8 @@ fn build_user_message(
     attachments: &[AttachmentInput],
     mentions: &[WorkspaceMention],
     plan: bool,
+    image_read: &str,
+    supports_images: bool,
 ) -> Result<Message, String> {
     let mut source = MessageSource::user();
     if plan {
@@ -4387,20 +4421,35 @@ fn build_user_message(
             let mut extra = BTreeMap::new();
             extra.insert("name".to_string(), Value::String(name.clone()));
             let stored_path = path.to_string_lossy().into_owned();
-            // Every attachment reaches the model as a path-only File block.
-            // Images are fetched with `read_image`; documents with `read`.
+            // `tool` (the default) reaches the model as a path-only File block:
+            // images are fetched with `read_image`, documents with `read`.
+            // `direct` inlines PNG/JPEG/GIF/WebP bytes, matching what
+            // `read_image` can sniff; the file still lands on disk so the
+            // transcript chip keeps its path.
             let media_type = attachment_mime(&name).unwrap_or("application/octet-stream");
-            blocks.push(ContentBlock::File {
-                attachment: AttachmentRef {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    media_type: Some(media_type.to_string()),
-                    bytes: Some(bytes.len() as u64),
-                    path: Some(stored_path),
-                    width: None,
-                    height: None,
-                    data: None,
-                    extra,
-                },
+            let inline = image_read == "direct"
+                && supports_images
+                && matches!(
+                    media_type,
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                );
+            let attachment = AttachmentRef {
+                id: uuid::Uuid::new_v4().to_string(),
+                media_type: Some(media_type.to_string()),
+                bytes: Some(bytes.len() as u64),
+                path: Some(stored_path),
+                width: None,
+                height: None,
+                data: inline.then(|| data.to_string()),
+                extra,
+            };
+            blocks.push(if inline {
+                ContentBlock::Image {
+                    attachment,
+                    offloaded: None,
+                }
+            } else {
+                ContentBlock::File { attachment }
             });
         }
         parts.push(format!("[attachments]{listing}"));
@@ -4920,6 +4969,8 @@ mod tests {
                 },
             ],
             false,
+            "tool",
+            true,
         )
         .unwrap();
         let text = message.content()[0].as_text().unwrap();
@@ -4955,6 +5006,8 @@ mod tests {
             ],
             &[],
             false,
+            "tool",
+            true,
         )
         .unwrap();
 
@@ -4984,6 +5037,81 @@ mod tests {
             .as_text()
             .unwrap()
             .contains("[attachments]"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn direct_image_read_inlines_images_and_keeps_documents_as_files() {
+        let root = test_root("direct-image-attachment");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let pdf = BASE64.encode(b"%PDF-1.4\n");
+        let jpg = BASE64.encode([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+        let attachments = [
+            AttachmentInput {
+                name: "report.pdf".into(),
+                data: pdf,
+            },
+            AttachmentInput {
+                name: "photo.jpg".into(),
+                data: jpg.clone(),
+            },
+        ];
+        let message = build_user_message(
+            &config,
+            "看看这个",
+            &attachments,
+            &[],
+            false,
+            "direct",
+            true,
+        )
+        .unwrap();
+
+        let images: Vec<&AttachmentRef> = message
+            .content()
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Image { attachment, .. } => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1, "only the jpg travels inline");
+        assert_eq!(images[0].media_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(images[0].data.as_deref(), Some(jpg.as_str()));
+        assert!(
+            Path::new(images[0].path.as_deref().unwrap()).is_file(),
+            "the inline image is still persisted for its transcript chip"
+        );
+
+        let files: Vec<&AttachmentRef> = message
+            .content()
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::File { attachment } => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "the pdf stays a path-only File block");
+        assert_eq!(files[0].media_type.as_deref(), Some("application/pdf"));
+        assert!(files[0].data.is_none());
+
+        // A text-only model keeps the tool path even when direct is selected.
+        let text_only = build_user_message(
+            &config,
+            "看看这个",
+            &attachments,
+            &[],
+            false,
+            "direct",
+            false,
+        )
+        .unwrap();
+        assert!(text_only
+            .content()
+            .iter()
+            .all(|block| !matches!(block, ContentBlock::Image { .. })));
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -5055,6 +5183,8 @@ mod tests {
         assert!(prompt.contains("After relaying a worker question"));
         assert!(prompt.contains("Never tell the user you lack a shell"));
         assert!(prompt.contains("never ask the user to open or paste a workspace file"));
+        assert!(prompt.contains("Use `send_subagent` for follow-ups; the message is delivered"));
+        assert!(prompt.contains("immediately"));
         assert!(prompt.contains("One call may list several tasks"));
         assert!(prompt.contains("published in this chat as the reply"));
         assert!(!prompt.contains("point at the task card"));
@@ -5662,6 +5792,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
@@ -5673,6 +5804,7 @@ mod tests {
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5691,6 +5823,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5716,10 +5849,54 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onInterrupt"], "message");
         assert!(!service.inner.interrupt_stop.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn saving_image_read_updates_the_view() {
+        let (service, root) = test_service("image-read").await;
+        assert_eq!(service.settings()["imageRead"], "tool");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("direct".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["imageRead"], "direct");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("tool".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["imageRead"], "tool");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -5887,6 +6064,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
@@ -5976,6 +6154,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -6109,6 +6288,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,
