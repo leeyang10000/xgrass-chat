@@ -57,6 +57,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "agent.afterDispatch.continue"), "继续");
   assert.equal(translate("zh", "agent.onCrashTasks.stop"), "停止");
   assert.equal(translate("en", "agent.onCrashTasks.continue"), "Continue");
+  assert.equal(translate("zh", "agent.onInterrupt"), "中断任务");
+  assert.equal(translate("en", "agent.onInterrupt.stop"), "Stop now");
   assert.equal(translate("zh", "task.status.interrupted"), "已中断");
   assert.equal(translate("en", "task.status.interrupted"), "Interrupted");
 });

@@ -772,7 +772,13 @@ export default function App() {
             const reason =
               typeof agent.stopReason === "string" ? agent.stopReason : "";
             const status =
-              reason === "completed" ? "completed" : reason ? "failed" : "sleeping";
+              reason === "completed"
+                ? "completed"
+                : reason === "interrupted"
+                  ? "interrupted"
+                  : reason
+                    ? "failed"
+                    : "sleeping";
             setEntries((previous) =>
               updateTaskCardEntry(previous, taskId, { status }),
             );
@@ -802,7 +808,12 @@ export default function App() {
           setEntries((previous) => {
             // The dispatch card stays on its own row and only flips status.
             const withCard = updateTaskCardEntry(previous, event.task_id, {
-              status: report?.status === "failed" ? "failed" : "completed",
+              status:
+                report?.status === "failed"
+                  ? "failed"
+                  : report?.status === "interrupted"
+                    ? "interrupted"
+                    : "completed",
             });
             // A report is always its own settled row: never glue the summary
             // onto an unrelated live reply (for example a time answer).

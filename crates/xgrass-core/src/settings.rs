@@ -185,6 +185,9 @@ pub struct Settings {
     /// `waiting_user`: `continue` reopens each child session, `stop` marks
     /// them interrupted. Absent means stop.
     pub on_crash_tasks: Option<String>,
+    /// How an interrupt treats a running worker: `message` asks it to wrap up,
+    /// `stop` cancels the loop. Absent means stop.
+    pub on_interrupt: Option<String>,
     /// Transcript font size in px (12/13/14/15/16/18).
     pub font_size: Option<String>,
     /// Web search backend: `bocha`, `brave`, `deepseek`, `duckduckgo`, or empty
@@ -257,6 +260,11 @@ impl Settings {
         if let Some(value) = nonempty(&patch.on_crash_tasks) {
             if matches!(value.as_str(), "continue" | "stop") {
                 self.on_crash_tasks = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.on_interrupt) {
+            if matches!(value.as_str(), "message" | "stop") {
+                self.on_interrupt = Some(value);
             }
         }
         if let Some(value) = nonempty(&patch.font_size) {
@@ -380,6 +388,14 @@ impl Settings {
     pub fn on_crash_tasks_name(&self) -> &'static str {
         match self.on_crash_tasks.as_deref() {
             Some("continue") => "continue",
+            _ => "stop",
+        }
+    }
+
+    /// The effective interrupt behavior, defaulting to `stop`.
+    pub fn on_interrupt_name(&self) -> &'static str {
+        match self.on_interrupt.as_deref() {
+            Some("message") => "message",
             _ => "stop",
         }
     }
@@ -1125,6 +1141,31 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings.on_crash_tasks_name(), "stop");
+    }
+
+    #[test]
+    fn on_interrupt_defaults_to_stop_and_accepts_message() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.on_interrupt_name(), "stop");
+
+        settings.merge(Settings {
+            on_interrupt: Some("message".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.on_interrupt_name(), "message");
+
+        // Unknown options keep the previous value.
+        settings.merge(Settings {
+            on_interrupt: Some("wait".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.on_interrupt_name(), "message");
+
+        settings.merge(Settings {
+            on_interrupt: Some("stop".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.on_interrupt_name(), "stop");
     }
 
     #[test]

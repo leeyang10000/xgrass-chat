@@ -145,6 +145,7 @@ impl Db {
                 "busySend" => settings.busy_send = Some(value),
                 "afterDispatch" => settings.after_dispatch = Some(value),
                 "onCrashTasks" => settings.on_crash_tasks = Some(value),
+                "onInterrupt" => settings.on_interrupt = Some(value),
                 "fontSize" => settings.font_size = Some(value),
                 "transcriptView" => settings.transcript_view = Some(value),
                 "collapseTiming" => settings.collapse_timing = Some(value),
@@ -183,6 +184,7 @@ impl Db {
         push_field(&mut fields, "busySend", &settings.busy_send);
         push_field(&mut fields, "afterDispatch", &settings.after_dispatch);
         push_field(&mut fields, "onCrashTasks", &settings.on_crash_tasks);
+        push_field(&mut fields, "onInterrupt", &settings.on_interrupt);
         push_field(&mut fields, "fontSize", &settings.font_size);
         push_field(&mut fields, "transcriptView", &settings.transcript_view);
         push_field(&mut fields, "collapseTiming", &settings.collapse_timing);
@@ -499,6 +501,7 @@ mod tests {
             busy_send: Some("now".into()),
             after_dispatch: Some("wait".into()),
             on_crash_tasks: Some("continue".into()),
+            on_interrupt: Some("message".into()),
             font_size: Some("16".into()),
             transcript_view: Some("compact".into()),
             collapse_timing: Some("next-input".into()),
@@ -523,6 +526,7 @@ mod tests {
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.after_dispatch_name(), "wait");
         assert_eq!(loaded.on_crash_tasks_name(), "continue");
+        assert_eq!(loaded.on_interrupt_name(), "message");
         assert_eq!(loaded.font_size_px(), 16);
         assert_eq!(loaded.transcript_view_name(), "compact");
         assert_eq!(loaded.collapse_timing_name(), "next-input");

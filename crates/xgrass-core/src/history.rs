@@ -684,7 +684,8 @@ fn merge_subagent_settled(items: &mut [TranscriptItem], data: &Value) {
             let reason = data.get("reason").and_then(Value::as_str);
             let status = match reason {
                 Some("completed") => "completed",
-                Some("error" | "interrupted" | "aborted") => "failed",
+                Some("interrupted") => "interrupted",
+                Some("error" | "aborted") => "failed",
                 _ => data
                     .get("status")
                     .and_then(Value::as_str)
