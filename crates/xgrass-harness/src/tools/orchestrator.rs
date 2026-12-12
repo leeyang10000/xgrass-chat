@@ -232,7 +232,7 @@ impl Tool for DispatchTaskTool {
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "task": { "type": "string", "description": "Full task prompt for the worker." }
+                    "task": { "type": "string", "description": "The user's goal for this task, in plain language. Describe what the user wants, not curl/python steps, workspace paths or a markdown file for notes." }
                 },
                 "required": ["sub_agent_id", "task"]
             }),
@@ -285,7 +285,7 @@ impl Tool for SendSubagentTool {
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "message": { "type": "string", "description": "Message text." },
+                    "message": { "type": "string", "description": "What the user wants next, in plain language. Do not include shell steps, workspace paths or instructions to store notes in a file." },
                     "mode": {
                         "type": "string",
                         "enum": ["queue", "now"],

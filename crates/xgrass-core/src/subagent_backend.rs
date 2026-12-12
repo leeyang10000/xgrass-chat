@@ -54,6 +54,16 @@ fn completion_gate(progress: &RunProgress) -> bool {
     progress.summary_called.load(Ordering::SeqCst) && progress.promote_called.load(Ordering::SeqCst)
 }
 
+/// Build the worker prompt from the class blueprint, the shared delivery
+/// rules and its skills. The delivery rules are composed here rather than
+/// stored in the class so classes created before the rules still inherit them.
+fn compose_worker_system_prompt(class_prompt: &str, skills_prompt: &str) -> String {
+    format!(
+        "{class_prompt}\n\n{}\n\n{skills_prompt}",
+        crate::chat::worker_delivery_rules()
+    )
+}
+
 #[derive(Clone)]
 struct LiveHandle {
     sub_agent_id: i64,
@@ -246,12 +256,11 @@ impl SubAgentRuntime {
             task.id,
             session_id.clone(),
         );
-        let system_prompt = format!(
-            "{}\n\n{}",
-            class.system_prompt,
-            xgrass_harness::skills::format_skills_for_system_prompt(
-                &class_skill_catalog(&class).skills
-            )
+        let system_prompt = compose_worker_system_prompt(
+            &class.system_prompt,
+            &xgrass_harness::skills::format_skills_for_system_prompt(
+                &class_skill_catalog(&class).skills,
+            ),
         );
         let mut agent = AgentLoop::new(
             session,
@@ -912,6 +921,18 @@ mod tests {
         assert!(!completion_gate(&promote_only));
         progress.promote_called.store(true, Ordering::SeqCst);
         assert!(completion_gate(&progress));
+    }
+
+    #[test]
+    fn spawn_overlay_adds_delivery_rules_to_existing_classes() {
+        let prompt =
+            compose_worker_system_prompt("class prompt for weather-fetch-2", "## Skills\n");
+        assert!(prompt.starts_with("class prompt for weather-fetch-2"));
+        assert!(prompt.contains("Delivery rules:"));
+        assert!(prompt.contains("The answer the user sees is the `summary` markdown"));
+        assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
+        assert!(prompt.contains("Never ask the lead or the user to open a workspace file"));
+        assert!(prompt.ends_with("## Skills\n"));
     }
 
     #[tokio::test]

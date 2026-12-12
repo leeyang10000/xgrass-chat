@@ -118,22 +118,14 @@ export function ModelsSection({
                   {provider.source === "custom" ? (
                     <span className="provider-tag">{t("models.custom")}</span>
                   ) : null}
-                  {provider.hasApiKey ? (
+                  {provider.ready ? (
                     <span
                       className="provider-key-dot"
                       role="img"
-                      aria-label={t("models.keyConfigured")}
-                      title={t("models.keyConfigured")}
+                      aria-label={t("models.ready")}
+                      title={t("models.ready")}
                     />
-                  ) : (
-                    <span className="provider-missing">
-                      <span
-                        className="provider-key-dot provider-key-dot-missing"
-                        aria-hidden="true"
-                      />
-                      {t("models.keyMissing")}
-                    </span>
-                  )}
+                  ) : null}
                   {active ? (
                     <span className="provider-active">{t("models.inUse")}</span>
                   ) : null}

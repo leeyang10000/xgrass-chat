@@ -41,19 +41,19 @@ impl Tool for SummaryTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "summary",
-            "Publish the user-facing result of this task. Call this and promote before finishing; summary alone does not complete the task.",
+            "Publish the complete user-facing answer as markdown. Call this and promote before finishing; summary alone does not complete the task.",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "One-line task title." },
-                    "summary": { "type": "string", "description": "Complete result as user-facing markdown." },
+                    "summary": { "type": "string", "description": "Complete user-visible markdown: the full answer with numbers, comparisons and conclusions." },
                     "files": {
                         "type": "array",
-                        "description": "Files the user should open.",
+                        "description": "Only deliverables the user must open separately (Office documents, spreadsheets, slide decks, images). Leave empty for ordinary query results.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "path": { "type": "string", "description": "Absolute path of an existing file." },
+                                "path": { "type": "string", "description": "Absolute path of an existing deliverable." },
                                 "description": { "type": "string" }
                             },
                             "required": ["path"]

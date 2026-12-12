@@ -479,10 +479,11 @@ export const zh = {
   "about.description": "Xgrass Chat 是一个本地优先的桌面聊天客户端，把模型、工具和文件留在你的电脑上。",
 
   "models.title": "模型",
-  "models.intro": "填入各提供商的 API 密钥即可使用其模型。",
+  "models.intro": "添加提供商后即可使用其模型。API 密钥可选。",
   "models.custom": "自定义",
   "models.keyConfigured": "已配置 API 密钥",
   "models.keyMissing": "未配置 API 密钥",
+  "models.ready": "可调用接口",
   "models.inUse": "使用中",
   "models.edit": "编辑",
   "models.delete": "删除",

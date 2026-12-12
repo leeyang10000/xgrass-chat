@@ -1,13 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { translate } from "../../locale/translate.ts";
-import { validateReasoningEfforts } from "./reasoningEfforts.ts";
+import {
+  INITIAL_REASONING_LEVELS,
+  THINKING_LEVELS,
+  validateReasoningEfforts,
+} from "./reasoningEfforts.ts";
 
 const t = (key: string) => translate("en", key);
 
 function model(reasoningEfforts: unknown) {
   return { id: "m", name: "M", reasoningEfforts } as never;
 }
+
+test("a custom model offers off, low, medium and high", () => {
+  assert.deepEqual([...THINKING_LEVELS], ["off", "low", "medium", "high"]);
+  assert.deepEqual([...INITIAL_REASONING_LEVELS], ["off", "low", "medium", "high"]);
+});
 
 test("an absent or false declaration needs no levels", () => {
   assert.equal(validateReasoningEfforts(model(undefined), "openai-completions", t), "");
