@@ -457,6 +457,69 @@ test("a batched dispatch replays every task card", () => {
   );
 });
 
+test("a persisted worker report replays on its own completion-card row", () => {
+  const summary = "## 凡人修仙传·续章\n\n灵界，外海之滨。";
+  const report = {
+    taskId: 7,
+    sessionId: "s1",
+    subAgentId: 3,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "续写《凡人修仙传》",
+    title: "凡人修仙传·续章",
+    summary,
+    status: "completed",
+  };
+  const { entries } = historyToEntries(
+    payload([
+      assistant({ text: "现在是 2026年12月13日（星期日）凌晨 2:09 …" }),
+      assistant({
+        text: summary,
+        taskReport: report,
+        tools: [
+          {
+            id: "p1",
+            name: "present",
+            args: { files: [{ path: "/tmp/续章.md" }] },
+            content: "Presented /tmp/续章.md",
+            details: {
+              files: [{ path: "/tmp/续章.md", description: "续章" }],
+            },
+          },
+        ],
+      }),
+      assistant({ text: "续章已经写好了。" }),
+    ]),
+  );
+
+  // The time reply, the report row and the later reply stay three rows: a
+  // report never merges into a neighboring assistant turn.
+  assert.equal(entries.length, 3);
+  const time = entries[0];
+  assert.equal(time.kind, "assistant");
+  if (time.kind !== "assistant") return;
+  assert.equal(time.taskReports.length, 0);
+
+  const row = entries[1];
+  assert.equal(row.kind, "assistant");
+  if (row.kind !== "assistant") return;
+  assert.deepEqual(row.taskReports, [report]);
+  // The summary lives in the card, not a second markdown block or process row.
+  assert.equal(row.blocks.some((block) => block.kind === "text"), false);
+  assert.equal(row.blocks.some((block) => block.kind === "process"), false);
+  assert.deepEqual(row.presented, [{ path: "/tmp/续章.md", description: "续章" }]);
+
+  const later = entries[2];
+  assert.equal(later.kind, "assistant");
+  if (later.kind !== "assistant") return;
+  assert.equal(later.taskReports.length, 0);
+  assert.deepEqual(
+    later.blocks.map((block) => (block.kind === "text" ? block.text : block.kind)),
+    ["续章已经写好了。"],
+  );
+});
+
 test("a persisted worker report restores the summary and file card", () => {
   const { entries } = historyToEntries(
     payload([

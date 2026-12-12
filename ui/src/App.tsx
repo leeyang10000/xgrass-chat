@@ -51,6 +51,7 @@ import {
   addPlanCard,
   addPresentedFiles,
   addTaskCard,
+  addTaskReport,
   appendText,
   appendThinking,
   applyContextUsage,
@@ -797,31 +798,31 @@ export default function App() {
 
         case "subagent-report": {
           const files = presentedFromDetails({ files: event.files });
+          const report = event.task_report;
           setEntries((previous) => {
+            // The dispatch card stays on its own row and only flips status.
             const withCard = updateTaskCardEntry(previous, event.task_id, {
-              status: "completed",
+              status: report?.status === "failed" ? "failed" : "completed",
             });
-            const live = liveAssistantIndex(withCard);
-            if (live !== -1) {
-              const next = [...withCard];
-              const assistant = next[live] as AssistantEntry;
-              const prefix = assistantText(assistant).trim() ? "\n\n" : "";
-              const withText = appendText(assistant, `${prefix}${event.summary}`);
-              next[live] = addPresentedFiles(withText, files);
-              return next;
-            }
-            // Continue / idle: the report is a settled reply of its own.
-            const report: AssistantEntry = {
+            // A report is always its own settled row: never glue the summary
+            // onto an unrelated live reply (for example a time answer).
+            let entry: AssistantEntry = {
               ...newAssistant(),
               live: false,
               finalized: true,
               stopReason: "stop",
               durationMs: 0,
-              blocks: [
-                { kind: "text", id: uid("text"), text: event.summary },
-              ],
             };
-            return [...withCard, addPresentedFiles(report, files)];
+            if (report) {
+              entry = addTaskReport(entry, report);
+            } else {
+              // Older backends sent only the summary; keep it readable.
+              entry = {
+                ...entry,
+                blocks: [{ kind: "text", id: uid("text"), text: event.summary }],
+              };
+            }
+            return [...withCard, addPresentedFiles(entry, files)];
           });
           break;
         }

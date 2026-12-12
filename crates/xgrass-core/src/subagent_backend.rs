@@ -168,6 +168,27 @@ impl SubAgentRuntime {
         })
     }
 
+    /// The completion card published with a worker report: the dispatch card
+    /// plus the worker's summary title/markdown and the settled status.
+    fn task_report(&self, task_id: i64, status: &str, title: &str, summary: &str) -> Value {
+        let mut card = self
+            .classes
+            .get_task(task_id)
+            .ok()
+            .and_then(|task| {
+                let sub = self.classes.get_sub_agent(task.sub_agent_id).ok()?;
+                let class = self.classes.get_class(task.class_id).ok()?;
+                Some(self.task_card(&task, &sub, &class))
+            })
+            .unwrap_or_else(|| json!({ "taskId": task_id }));
+        if let Some(object) = card.as_object_mut() {
+            object.insert("status".into(), json!(status));
+            object.insert("title".into(), json!(title));
+            object.insert("summary".into(), json!(summary));
+        }
+        card
+    }
+
     /// Start the oldest pending task whose instance has no live loop. Called
     /// after dispatch, after a task settles and after an interrupt.
     fn pump(self: &Arc<Self>) -> Result<(), String> {
@@ -459,30 +480,42 @@ impl SubAgentRuntime {
         } else {
             None
         };
-        // Publish a completed report as an assistant reply on the lead
-        // transcript. The summary is the reply; summary.files plus the child's
-        // `present` results become this turn's presented files. No TaskDone
-        // reminder is pooled, so the lead model is not woken to paraphrase it.
-        if let Some(report) = &report {
-            let files = json!(report.files);
-            let _ = self.env.events.send(ChatEvent::SubagentReport {
-                summary: report.summary.clone(),
-                files: files.clone(),
-                task_id,
-            });
-            queue_parent_report(&self.pending_log, &report.summary, &report.files);
-            let _ = self.main_pool_tx.send(());
-        } else {
+        // Publish a report as an assistant reply on the lead transcript. The
+        // completion card carries the task info, status and worker summary; the
+        // summary markdown is no longer glued onto any existing live row.
+        // summary.files plus the child's `present` results become that turn's
+        // presented files. No TaskDone reminder is pooled, so the lead model is
+        // not woken to paraphrase it.
+        let summary = report
+            .as_ref()
+            .map(|report| report.summary.clone())
             // Failures still skip the lead model: a short line is the reply.
-            let summary = format!("Task failed ({outcome}).");
-            let _ = self.env.events.send(ChatEvent::SubagentReport {
-                summary: summary.clone(),
-                files: json!([]),
-                task_id,
-            });
-            queue_parent_report(&self.pending_log, &summary, &[]);
-            let _ = self.main_pool_tx.send(());
-        }
+            .unwrap_or_else(|| format!("Task failed ({outcome})."));
+        let title = report
+            .as_ref()
+            .map(|report| report.title.clone())
+            .unwrap_or_default();
+        let files = report
+            .as_ref()
+            .map(|report| json!(report.files))
+            .unwrap_or_else(|| json!([]));
+        let task_report = self.task_report(task_id, task_status, &title, &summary);
+        let _ = self.env.events.send(ChatEvent::SubagentReport {
+            summary: summary.clone(),
+            files: files.clone(),
+            task_id,
+            task_report: task_report.clone(),
+        });
+        queue_parent_report(
+            &self.pending_log,
+            &summary,
+            report
+                .as_ref()
+                .map(|report| report.files.as_slice())
+                .unwrap_or(&[]),
+            &task_report,
+        );
+        let _ = self.main_pool_tx.send(());
         let finished = report
             .map(|report| {
                 json!({
@@ -1091,8 +1124,14 @@ fn child_presented_files(agent: &AgentLoop) -> Vec<Value> {
 }
 
 /// Queue the parent-session surface records for one report. History rebuilds
-/// the same assistant row and `present` card from these.
-fn queue_parent_report(pending_log: &PendingLog, summary: &str, files: &[Value]) {
+/// the same assistant row and `present` card from these; the `taskReport` copy
+/// on the assistant data is what the replay renders as the completion card.
+fn queue_parent_report(
+    pending_log: &PendingLog,
+    summary: &str,
+    files: &[Value],
+    task_report: &Value,
+) {
     let mut content = vec![ContentBlock::text(summary)];
     let mut pending = pending_log.lock().expect("pending log lock");
     let report_message = |content| Message::Assistant {
@@ -1106,7 +1145,7 @@ fn queue_parent_report(pending_log: &PendingLog, summary: &str, files: &[Value])
         let message = report_message(content);
         pending.push(PendingRecord::Surface(
             "assistant/message".into(),
-            json!({ "message": message, "stopReason": "stop" }),
+            json!({ "message": message, "stopReason": "stop", "taskReport": task_report }),
         ));
         return;
     }
@@ -1119,7 +1158,7 @@ fn queue_parent_report(pending_log: &PendingLog, summary: &str, files: &[Value])
     let message = report_message(content);
     pending.push(PendingRecord::Surface(
         "assistant/message".into(),
-        json!({ "message": message, "stopReason": "stop" }),
+        json!({ "message": message, "stopReason": "stop", "taskReport": task_report }),
     ));
     let result = Message::tool_result(
         &call_id,
@@ -1131,7 +1170,7 @@ fn queue_parent_report(pending_log: &PendingLog, summary: &str, files: &[Value])
     );
     pending.push(PendingRecord::Surface(
         "tool/result".into(),
-        json!({ "message": result, "meta": { "files": files } }),
+        json!({ "message": result, "meta": { "files": files, "taskReport": task_report } }),
     ));
 }
 
@@ -1326,12 +1365,22 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_report_persists_the_summary_and_present_card() {
+    fn a_parent_report_persists_the_summary_present_card_and_completion_card() {
         let pending: PendingLog = Arc::new(Mutex::new(Vec::new()));
+        let task_report = json!({
+            "taskId": 7,
+            "subAgentId": 3,
+            "subAgentName": "agent-1",
+            "task": "写夜班安排",
+            "status": "completed",
+            "title": "夜班结果",
+            "summary": "## 夜班结果\n\n全部完成。",
+        });
         queue_parent_report(
             &pending,
             "## 夜班结果\n\n全部完成。",
             &[json!({ "path": "/tmp/夜班.md", "description": "夜班安排" })],
+            &task_report,
         );
         let queued = pending.lock().unwrap();
         assert_eq!(queued.len(), 2);
@@ -1339,6 +1388,9 @@ mod tests {
             panic!("expected assistant surface",);
         };
         assert_eq!(kind, "assistant/message");
+        assert_eq!(data["taskReport"]["taskId"], 7);
+        assert_eq!(data["taskReport"]["title"], "夜班结果");
+        assert_eq!(data["taskReport"]["status"], "completed");
         let message: Message = serde_json::from_value(data["message"].clone()).unwrap();
         let Message::Assistant { content, .. } = message else {
             panic!("expected assistant message");
@@ -1367,6 +1419,7 @@ mod tests {
         };
         assert_eq!(tool_call_id, call);
         assert_eq!(data["meta"]["files"][0]["path"], "/tmp/夜班.md");
+        assert_eq!(data["meta"]["taskReport"]["taskId"], 7);
     }
 
     #[test]

@@ -14,6 +14,7 @@ import type {
   Step,
   SubagentTrace,
   TaskCard,
+  TaskReportCard,
   TextBlock,
   TodoItem,
   TurnBlock,
@@ -170,6 +171,26 @@ export function taskCardsFromDetails(
   return single ? [single] : [];
 }
 
+/** One persisted worker completion card, replayed on its own transcript row. */
+function taskReportFromRecord(raw: unknown): TaskReportCard | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.taskId !== "number") return undefined;
+  return {
+    taskId: record.taskId,
+    sessionId: typeof record.sessionId === "string" ? record.sessionId : null,
+    subAgentId: typeof record.subAgentId === "number" ? record.subAgentId : 0,
+    subAgentName:
+      typeof record.subAgentName === "string" ? record.subAgentName : "",
+    classId: typeof record.classId === "number" ? record.classId : undefined,
+    className: typeof record.className === "string" ? record.className : undefined,
+    task: typeof record.task === "string" ? record.task : "",
+    title: typeof record.title === "string" ? record.title : undefined,
+    summary: typeof record.summary === "string" ? record.summary : "",
+    status: typeof record.status === "string" ? record.status : "completed",
+  };
+}
+
 /**
  * One stored assistant message is one thinking/tool run followed by its reply.
  * Grouping keeps consecutive messages in one turn, but never reorders their
@@ -184,6 +205,7 @@ function messageBlocks(
   cards: ScheduleRecord[];
   planCards: PlanCard[];
   taskCards: TaskCard[];
+  taskReports: TaskReportCard[];
   presented: PresentedFile[];
   citations: Citation[];
 } {
@@ -191,6 +213,9 @@ function messageBlocks(
   const cards: ScheduleRecord[] = [];
   const planCards: PlanCard[] = [];
   const taskCards: TaskCard[] = [];
+  const taskReports: TaskReportCard[] = [];
+  const report = item.taskReport ? taskReportFromRecord(item.taskReport) : undefined;
+  if (report) taskReports.push(report);
   let presented: PresentedFile[] = [];
   let citations: Citation[] = [];
   const steps: Step[] = [];
@@ -206,7 +231,12 @@ function messageBlocks(
   }
 
   for (const tool of item.tools || []) {
-    steps.push(toolStep(tool));
+    // A worker report's synthetic `present` is only here to rebuild the file
+    // cards. The completion card is the reply, so that tool does not become a
+    // process row the way a live `present` call would.
+    if (!(report && tool.name === "present")) {
+      steps.push(toolStep(tool));
+    }
     const schedule = scheduleFromTool(tool);
     if (schedule && !cards.some((value) => value.id === schedule.id)) {
       cards.push(schedule);
@@ -235,11 +265,13 @@ function messageBlocks(
   if (steps.length > 0) {
     blocks.push({ kind: "process", id: `${base}-process`, steps } satisfies ProcessBlock);
   }
-  if (item.text) {
+  // The completion card owns the worker summary, so the same markdown is not
+  // rendered a second time as this row's reply.
+  if (item.text && !report) {
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards, planCards, taskCards, presented, citations };
+  return { blocks, cards, planCards, taskCards, taskReports, presented, citations };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -311,6 +343,7 @@ export function historyToEntries(
           cards: [],
           planCards: [],
           taskCards: [],
+          taskReports: [],
           presented: [],
           citations: [],
           live: false,
@@ -367,7 +400,7 @@ export function historyToEntries(
     }
 
     const entryIndex = index++;
-    const { blocks, cards, planCards, taskCards, presented, citations } =
+    const { blocks, cards, planCards, taskCards, taskReports, presented, citations } =
       messageBlocks(item, entryIndex, prefix);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
@@ -386,7 +419,12 @@ export function historyToEntries(
     const durationMs = usage?.durationMs ?? 0;
 
     const previous = entries[entries.length - 1];
-    if (previous && previous.kind === "assistant") {
+    // A worker report is its own row: never fold it into the preceding reply
+    // (for example a live-time answer), and never absorb a later reply into it.
+    const isolated =
+      Boolean(item.taskReport) ||
+      (previous?.kind === "assistant" && previous.taskReports.length > 0);
+    if (previous && previous.kind === "assistant" && !isolated) {
       entries[entries.length - 1] = {
         ...previous,
         blocks: [...previous.blocks, ...blocks],
@@ -401,6 +439,13 @@ export function historyToEntries(
           ...previous.taskCards,
           ...taskCards.filter(
             (card) => !previous.taskCards.some((value) => value.taskId === card.taskId),
+          ),
+        ],
+        taskReports: [
+          ...previous.taskReports,
+          ...taskReports.filter(
+            (report) =>
+              !previous.taskReports.some((value) => value.taskId === report.taskId),
           ),
         ],
         presented: mergePresentedFiles(previous.presented, presented),
@@ -420,6 +465,7 @@ export function historyToEntries(
       cards,
       planCards,
       taskCards,
+      taskReports,
       presented,
       citations,
       live: false,

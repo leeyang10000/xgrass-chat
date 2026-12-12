@@ -16,6 +16,7 @@ import type {
   QuestionAsk,
   Step,
   TaskCard,
+  TaskReportCard,
   ToolStep,
   TodoItem,
   TurnBlock,
@@ -38,6 +39,7 @@ export function newAssistant(): AssistantEntry {
     cards: [],
     planCards: [],
     taskCards: [],
+    taskReports: [],
     presented: [],
     citations: [],
     live: true,
@@ -77,6 +79,22 @@ export function updateTaskCard(
   const taskCards = [...assistant.taskCards];
   taskCards[index] = { ...taskCards[index], ...patch };
   return { ...assistant, taskCards };
+}
+
+/** Append one completed worker report card without touching the dispatch cards. */
+export function addTaskReport(
+  assistant: AssistantEntry,
+  report: TaskReportCard,
+): AssistantEntry {
+  const index = assistant.taskReports.findIndex(
+    (value) => value.taskId === report.taskId,
+  );
+  if (index === -1) {
+    return { ...assistant, taskReports: [...assistant.taskReports, report] };
+  }
+  const taskReports = [...assistant.taskReports];
+  taskReports[index] = report;
+  return { ...assistant, taskReports };
 }
 
 /** Register files declared by `present` on the turn that owns the tool call. */

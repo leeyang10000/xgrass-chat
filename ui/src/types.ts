@@ -385,6 +385,8 @@ export type HistoryItem =
       stopReason: string;
       error?: string | null;
       usage?: HistoryUsage | null;
+      /** Completion card from a worker report; never merged into another turn. */
+      taskReport?: TaskReportCard | null;
     };
 
 export interface HistoryPayload {
@@ -519,6 +521,7 @@ export type ChatEvent =
       summary: string;
       files: PresentedFile[];
       task_id: number;
+      task_report: TaskReportCard;
     }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
@@ -696,6 +699,28 @@ export interface TaskCard {
   status: string;
 }
 
+/**
+ * One completed worker report shown as its own completion card. It carries the
+ * dispatch card fields (so `打开` can reuse TaskPreview) plus the worker's
+ * summary heading and markdown body.
+ */
+export interface TaskReportCard {
+  taskId: number;
+  sessionId?: string | null;
+  subAgentId: number;
+  subAgentName: string;
+  classId?: number;
+  className?: string;
+  /** The dispatched task text, shown as the card title. */
+  task: string;
+  /** Worker summary heading, when the worker recorded one. */
+  title?: string;
+  /** Worker summary markdown, rendered inside the card body. */
+  summary: string;
+  /** `completed` | `failed`. */
+  status: string;
+}
+
 /** One question a worker is currently blocked on. */
 export interface TaskPreviewQuestion {
   requestId: string;
@@ -817,6 +842,8 @@ export interface AssistantEntry {
   planCards: PlanCard[];
   /** Dispatched worker tasks, newest last. */
   taskCards: TaskCard[];
+  /** Completed worker reports, each rendered as its own completion card. */
+  taskReports: TaskReportCard[];
   /** Files declared by `present`, in declaration order with later paths winning. */
   presented: PresentedFile[];
   /** Web sources gathered this turn, numbered from 1 and deduped by URL. */

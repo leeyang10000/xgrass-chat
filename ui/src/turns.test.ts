@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
   addTaskCard,
+  addTaskReport,
   applyContextUsage,
   applyDoneUsage,
   applySubagent,
@@ -238,6 +239,49 @@ test("a task update for an unknown task id is a no-op", () => {
   });
   const next = updateTaskCard(assistant, 99, { status: "completed" });
   assert.equal(next, assistant);
+});
+
+test("a completed report adds its own card and never touches the dispatch cards", () => {
+  const dispatched = addTaskCard(newAssistant(), {
+    taskId: 7,
+    sessionId: "s1",
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "续写《凡人修仙传》",
+    status: "running",
+  });
+  const withReport = addTaskReport(dispatched, {
+    taskId: 7,
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    task: "续写《凡人修仙传》",
+    title: "凡人修仙传·续章",
+    summary: "第七卷 · 灵隐残碑",
+    status: "completed",
+  });
+  assert.equal(withReport.taskCards.length, 1);
+  assert.equal(withReport.taskCards[0], dispatched.taskCards[0]);
+  assert.equal(withReport.taskCards[0]?.status, "running");
+  assert.deepEqual(
+    withReport.taskReports.map((report) => report.taskId),
+    [7],
+  );
+
+  // A duplicate report for the same task refreshes the card instead of stacking.
+  const updated = addTaskReport(withReport, {
+    taskId: 7,
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    task: "续写《凡人修仙传》",
+    summary: "改过的摘要",
+    status: "failed",
+  });
+  assert.equal(updated.taskReports.length, 1);
+  assert.equal(updated.taskReports[0]?.summary, "改过的摘要");
+  assert.equal(updated.taskReports[0]?.status, "failed");
+  assert.equal(updated.taskCards[0]?.status, "running");
 });
 
 test("worker text and tools never fold into the main dispatch row", () => {

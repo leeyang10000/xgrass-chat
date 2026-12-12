@@ -186,11 +186,14 @@ pub enum ChatEvent {
     },
     /// A completed worker's report belongs in the lead transcript: the summary
     /// markdown is the reply and `files` are that turn's presented deliverables.
+    /// `task_report` is the full completion card (task info, status, title and
+    /// summary), so the UI can open TaskPreview from it.
     /// Emitted without waking the lead.
     SubagentReport {
         summary: String,
         files: Value,
         task_id: i64,
+        task_report: Value,
     },
     McpToolsLoaded {
         server: String,

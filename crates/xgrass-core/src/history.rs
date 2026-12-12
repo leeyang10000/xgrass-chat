@@ -139,6 +139,10 @@ enum TranscriptItem {
         error: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<UsageView>,
+        /// Completion card published with a worker report, replayed as its own
+        /// row instead of merging into a neighboring assistant turn.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task_report: Option<Value>,
     },
 }
 
@@ -465,6 +469,7 @@ fn transcript_items(
                     stop_reason,
                     error: None,
                     usage,
+                    task_report: event.data.get("taskReport").cloned(),
                 });
                 last_assistant = Some(items.len() - 1);
             }
@@ -1087,6 +1092,14 @@ mod tests {
                 "assistant/message",
                 json!({
                     "stopReason": "stop",
+                    "taskReport": {
+                        "taskId": 7,
+                        "subAgentName": "agent-1",
+                        "task": "写夜班安排",
+                        "status": "completed",
+                        "title": "夜班结果",
+                        "summary": "## 夜班结果\n\n全部完成。"
+                    },
                     "message": Message::assistant(
                         vec![
                             ContentBlock::text("## 夜班结果\n\n全部完成。"),
@@ -1122,6 +1135,8 @@ mod tests {
         let built = build(&events, &[0, 1], &[]);
         let item = &built["messages"][0];
         assert_eq!(item["text"], "## 夜班结果\n\n全部完成。");
+        assert_eq!(item["taskReport"]["taskId"], 7);
+        assert_eq!(item["taskReport"]["title"], "夜班结果");
         assert_eq!(item["tools"][0]["name"], "present");
         assert_eq!(
             item["tools"][0]["details"]["files"][0]["path"],
