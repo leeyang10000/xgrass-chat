@@ -57,7 +57,9 @@ use xgrass_harness::tools::worker::{PromoteBackend, PromoteTool, SummaryBackend,
 use xgrass_harness::tools::{builtin_pipeline, BuiltinToolOptions};
 use xgrass_sandbox::Sandbox;
 
-use crate::agent_class::{ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskRecord};
+use crate::agent_class::{
+    ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskFilter, TaskRecord,
+};
 use crate::config::Config;
 use crate::db::Db;
 use crate::events::{ChatEvent, QuestionAnswer, QuestionSpec};
@@ -328,6 +330,7 @@ struct Runtime {
     todos: Arc<dyn TodoBackend>,
     skills: SkillCatalog,
     orchestrator: Arc<dyn OrchestratorBackend>,
+    subagents: Arc<crate::subagent_backend::SubAgentRuntime>,
     system_prompt: String,
     route: ProviderRoute,
     profile: ModelProfile,
@@ -510,6 +513,30 @@ impl ChatService {
         self.start_scheduler();
         self.start_wakeups();
         self.start_main_pool();
+        self.reclaim_orphaned_tasks();
+    }
+
+    /// Once per boot, settle tasks a crash left `running` / `waiting_user`.
+    /// The General setting decides whether to reopen the original child
+    /// sessions or mark the tasks interrupted.
+    fn reclaim_orphaned_tasks(&self) {
+        let resume = self
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .on_crash_tasks_name()
+            == "continue";
+        let subagents = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .subagents
+            .clone();
+        if let Err(error) = subagents.reclaim_orphaned_tasks(resume) {
+            warn!("reclaim interrupted tasks: {error}");
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ChatEvent> {
@@ -561,6 +588,7 @@ impl ChatService {
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
             "afterDispatch": stored.after_dispatch_name(),
+            "onCrashTasks": stored.on_crash_tasks_name(),
             "fontSize": stored.font_size_px(),
             "transcriptView": stored.transcript_view_name(),
             "collapseTiming": stored.collapse_timing_name(),
@@ -581,6 +609,7 @@ impl ChatService {
         locale: Option<String>,
         busy_send: Option<String>,
         after_dispatch: Option<String>,
+        on_crash_tasks: Option<String>,
         font_size: Option<u32>,
         transcript_view: Option<String>,
         collapse_timing: Option<String>,
@@ -593,6 +622,7 @@ impl ChatService {
             locale,
             busy_send,
             after_dispatch,
+            on_crash_tasks,
             font_size: font_size.map(|size| size.to_string()),
             transcript_view,
             collapse_timing,
@@ -1122,6 +1152,7 @@ impl ChatService {
             });
         };
         let schedules = self.inner.schedules.list();
+        let statuses = self.task_statuses();
         let runtime = self.inner.runtime.read().expect("runtime lock");
         let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
         let cwd = runtime.config.workdir.to_string_lossy().into_owned();
@@ -1139,7 +1170,24 @@ impl ChatService {
                 })
             }
         };
-        crate::history::build_latest(&events, &schedules)
+        let mut payload = crate::history::build_latest(&events, &schedules);
+        crate::history::overlay_task_statuses(&mut payload, &statuses);
+        payload
+    }
+
+    /// DB task status by id. The JSONL task cards keep whatever they showed
+    /// before a crash, so history overlays the authoritative row.
+    fn task_statuses(&self) -> HashMap<i64, String> {
+        self.inner
+            .classes
+            .list_tasks(TaskFilter::default())
+            .map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|task| (task.id, task.status))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Load the conversation rounds just before an already-loaded page.
@@ -1160,13 +1208,16 @@ impl ChatService {
         else {
             return empty;
         };
+        let statuses = self.task_statuses();
         let runtime = self.inner.runtime.read().expect("runtime lock");
         let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
         let cwd = runtime.config.workdir.to_string_lossy().into_owned();
         let Ok((_header, events)) = read_session_events(&store, Some(&cwd), &id) else {
             return empty;
         };
-        crate::history::build_older(&events, before_seq)
+        let mut payload = crate::history::build_older(&events, before_seq);
+        crate::history::overlay_task_statuses(&mut payload, &statuses);
+        payload
     }
 
     /// Metadata plus the child transcript for one dispatched task. The main
@@ -3030,6 +3081,7 @@ async fn build_runtime(
         todos,
         skills,
         orchestrator,
+        subagents,
         system_prompt,
         route,
         profile,
@@ -5571,6 +5623,7 @@ mod tests {
     async fn saving_after_dispatch_updates_the_live_wait_flag() {
         let (service, root) = test_service("after-dispatch").await;
         assert_eq!(service.settings()["afterDispatch"], "continue");
+        assert_eq!(service.settings()["onCrashTasks"], "stop");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
 
         let saved = service
@@ -5579,7 +5632,24 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                Some("continue".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["onCrashTasks"], "continue");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5600,10 +5670,272 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn start_marks_orphaned_tasks_interrupted_by_default() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("reclaim-stop").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "finish the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        let waiting_sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-2")
+            .unwrap();
+        let waiting = service
+            .inner
+            .classes
+            .create_task(class.id, waiting_sub.id, "answer the question")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(waiting.id, "waiting_user")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(waiting_sub.id, "sleeping")
+            .unwrap();
+        let queued = service
+            .inner
+            .classes
+            .create_task(class.id, waiting_sub.id, "stays queued")
+            .unwrap();
+
+        service.start();
+
+        let stored = service.inner.classes.get_task(task.id).unwrap();
+        assert_eq!(stored.status, "interrupted");
+        assert_eq!(
+            service.inner.classes.get_sub_agent(sub.id).unwrap().status,
+            "sleeping"
+        );
+        assert_eq!(
+            service.inner.classes.get_task(waiting.id).unwrap().status,
+            "interrupted"
+        );
+        // `pending` means it never started; reclaim leaves it alone.
+        assert_eq!(
+            service.inner.classes.get_task(queued.id).unwrap().status,
+            "pending"
+        );
+        // Nothing was started: no child session was created for the task and
+        // no live worker holds its sub-agent.
+        assert!(stored.session_id.is_none());
+        let live = {
+            let runtime = service.inner.runtime.read().unwrap();
+            runtime.subagents.clone()
+        };
+        assert!(live.list_live().await.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn start_resumes_the_original_child_session_when_configured() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("reclaim-continue").await;
+        service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("continue".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "finish the report")
+            .unwrap();
+
+        // The crash left a child session behind and the task still `running`.
+        let session_id = "crashed-child-session";
+        let (store, cwd) = {
+            let runtime = service.inner.runtime.read().unwrap();
+            (
+                SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+                runtime.config.workdir.to_string_lossy().into_owned(),
+            )
+        };
+        drop(Session::create(store, SessionHeader::new(session_id, Some(cwd))).unwrap());
+        service
+            .inner
+            .classes
+            .set_task_session(task.id, session_id)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        let leftover_sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-2")
+            .unwrap();
+        let leftover = service
+            .inner
+            .classes
+            .create_task(class.id, leftover_sub.id, "never got a session")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(leftover.id, "waiting_user")
+            .unwrap();
+
+        service.start();
+
+        // Resume is synchronous up to the spawn: the same row/session is
+        // running again instead of a new task being queued.
+        let stored = service.inner.classes.get_task(task.id).unwrap();
+        assert_eq!(stored.status, "running");
+        assert_eq!(stored.session_id.as_deref(), Some(session_id));
+        assert_eq!(
+            service.inner.classes.get_task(leftover.id).unwrap().status,
+            "interrupted"
+        );
+        let tasks = service
+            .inner
+            .classes
+            .list_tasks(TaskFilter::default())
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        let resumed = service.inner.runtime.read().unwrap().subagents.clone();
+        assert_eq!(resumed.list_live().await.len(), 1);
+
+        // Stop the resumed loop so the temp session is not written after the
+        // test drops its directory.
+        resumed.interrupt(sub.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn history_overlays_reclaimed_task_status_onto_dispatch_cards() {
+        let (service, root) = test_service("history-reclaim").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "finish the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+
+        let session_id = service.ensure_session_id();
+        let mut session = {
+            let runtime = service.inner.runtime.read().unwrap();
+            service
+                .open_session(&runtime.config, &session_id)
+                .expect("parent session")
+        };
+        session
+            .append_surface(
+                "assistant/message",
+                json!({
+                    "stopReason": "tool",
+                    "message": Message::assistant(
+                        vec![ContentBlock::ToolCall {
+                            id: "c1".into(),
+                            name: "dispatch_task".into(),
+                            arguments: "{}".into(),
+                        }],
+                        "lead",
+                        "model",
+                    ),
+                }),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+        session
+            .append_surface(
+                "tool/result",
+                json!({
+                    "message": Message::tool_result(
+                        "c1",
+                        vec![ContentBlock::text("queued")],
+                        false,
+                    ),
+                    "meta": {
+                        "taskCard": {
+                            "taskId": task.id,
+                            "subAgentName": "agent-1",
+                            "task": "finish the report",
+                            "status": "running",
+                        },
+                    },
+                }),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+        drop(session);
+
+        service.start();
+        let history = service.history();
+        let details = &history["messages"][0]["tools"][0]["details"];
+        assert_eq!(details["taskCard"]["status"], "interrupted");
         let _ = std::fs::remove_dir_all(root);
     }
 

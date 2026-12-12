@@ -2,17 +2,9 @@ import { useState } from "react";
 import { Bot } from "lucide-react";
 import type { TaskReportCard as TaskReportCardModel } from "../types";
 import { useLocale } from "../lib/locale";
+import { taskStatusKey } from "../lib/taskStatus";
 import { Markdown } from "./Markdown";
 import { TaskPreview } from "./TaskPreview";
-
-function statusKey(status: string): string {
-  if (status === "pending") return "task.status.pending";
-  if (status === "completed") return "task.status.completed";
-  if (status === "failed") return "task.status.failed";
-  if (status === "waiting_user") return "task.status.waitingUser";
-  if (status === "sleeping") return "task.status.sleeping";
-  return "task.status.working";
-}
 
 /**
  * One completed worker report. Unlike the compact dispatch `TaskCard`, this
@@ -45,7 +37,7 @@ export function TaskReportCard({ card }: { card: TaskReportCardModel }) {
               {title}
             </span>
             <span className="plan-file-meta" data-failed={failed || undefined}>
-              {card.subAgentName} · {t(statusKey(card.status))}
+              {card.subAgentName} · {t(taskStatusKey(card.status))}
             </span>
           </span>
           <button

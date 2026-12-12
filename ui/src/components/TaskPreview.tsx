@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import { historyToEntries } from "../history";
 import { useLocale } from "../lib/locale";
+import { taskStatusKey } from "../lib/taskStatus";
 import { transport } from "../transport";
 import {
   appendText,
@@ -379,7 +380,7 @@ export function TaskPreview({
                 </div>
                 <div>
                   <span className="task-preview-label">{t("task.status")}</span>
-                  <span>{status}</span>
+                  <span>{status ? t(taskStatusKey(status)) : status}</span>
                 </div>
                 <div>
                   <span className="task-preview-label">{t("task.times")}</span>

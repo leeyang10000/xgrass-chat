@@ -53,8 +53,12 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "task.status.waitingUser"), "Waiting for you");
   assert.equal(translate("en", "task.previewTitle", { id: 7 }), "Task #7");
   assert.equal(translate("zh", "agent.afterDispatch"), "分发完任务后");
-  assert.equal(translate("en", "agent.afterDispatch.wait"), "Wait for sub-agent");
+  assert.equal(translate("en", "agent.afterDispatch.wait"), "Wait");
   assert.equal(translate("zh", "agent.afterDispatch.continue"), "继续");
+  assert.equal(translate("zh", "agent.onCrashTasks.stop"), "停止");
+  assert.equal(translate("en", "agent.onCrashTasks.continue"), "Continue");
+  assert.equal(translate("zh", "task.status.interrupted"), "已中断");
+  assert.equal(translate("en", "task.status.interrupted"), "Interrupted");
 });
 
 test("unknown locales fall back to Chinese", () => {

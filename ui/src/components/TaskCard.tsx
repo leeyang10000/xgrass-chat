@@ -2,16 +2,8 @@ import { useState } from "react";
 import { Bot } from "lucide-react";
 import type { TaskCard as TaskCardModel } from "../types";
 import { useLocale } from "../lib/locale";
+import { taskStatusKey } from "../lib/taskStatus";
 import { TaskPreview } from "./TaskPreview";
-
-function statusKey(status: string): string {
-  if (status === "pending") return "task.status.pending";
-  if (status === "completed") return "task.status.completed";
-  if (status === "failed") return "task.status.failed";
-  if (status === "waiting_user") return "task.status.waitingUser";
-  if (status === "sleeping") return "task.status.sleeping";
-  return "task.status.working";
-}
 
 /**
  * One dispatched task, shaped like a plan file card. The compact row shows
@@ -39,7 +31,7 @@ export function TaskCard({ card }: { card: TaskCardModel }) {
         <span className="plan-file-body">
           <span className="plan-file-title task-card-title">{title}</span>
           <span className="plan-file-meta">
-            {card.subAgentName} · {t(statusKey(card.status))}
+            {card.subAgentName} · {t(taskStatusKey(card.status))}
           </span>
         </span>
         <span className="plan-file-open">{t("task.open")}</span>
