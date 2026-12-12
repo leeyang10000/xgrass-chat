@@ -127,7 +127,13 @@ export function TaskPreview({
                 task: {
                   ...current.task,
                   status:
-                    reason === "completed" ? "completed" : reason ? "failed" : "sleeping",
+                    reason === "completed"
+                      ? "completed"
+                      : reason === "interrupted"
+                        ? "interrupted"
+                        : reason
+                          ? "failed"
+                          : "sleeping",
                 },
               }
             : current,

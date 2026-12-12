@@ -40,6 +40,10 @@ pub trait OrchestratorBackend: Send + Sync {
         message: &str,
         mode: &str,
     ) -> Result<Value, String>;
+
+    /// Interrupt a live instance according to the General `onInterrupt`
+    /// setting: ask the worker to wrap up or cancel its loop.
+    async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String>;
 }
 
 fn action<'a>(args: &'a Value, tool: &str) -> Result<&'a str, ToolOutcome> {
@@ -352,19 +356,24 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a sub-agent. With a live loop, queue waits for the next turn and now steers the next step. Without a live loop this becomes a fresh dispatched task.",
+            "Send a message to a sub-agent or interrupt its current task. With a live loop, queue waits for the next turn and now steers the next step. Without a live loop this becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately).",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "message": { "type": "string", "description": "What the user wants next, in plain language. Do not include shell steps, workspace paths or instructions to store notes in a file." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["interrupt"],
+                        "description": "interrupt the current task; message and mode are ignored."
+                    },
+                    "message": { "type": "string", "description": "What the user wants next, in plain language. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." },
                     "mode": {
                         "type": "string",
                         "enum": ["queue", "now"],
                         "description": "queue (default) delivers at the next turn; now steers the next step."
                     }
                 },
-                "required": ["sub_agent_id", "message"]
+                "required": ["sub_agent_id"]
             }),
         )
     }
@@ -377,6 +386,19 @@ impl Tool for SendSubagentTool {
                 "missing sub_agent_id",
             );
         };
+        if let Some(action) = args.get("action").and_then(Value::as_str) {
+            if action != "interrupt" {
+                return ToolOutcome::failure(
+                    "send_subagent",
+                    "INVALID_ARGUMENTS",
+                    "action must be interrupt",
+                );
+            }
+            return match self.backend.interrupt_subagent(sub_agent_id).await {
+                Ok(value) => output(value),
+                Err(message) => ToolOutcome::failure("send_subagent", "SUBAGENT_FAILED", message),
+            };
+        }
         let Some(message) = args.get("message").and_then(Value::as_str) else {
             return ToolOutcome::failure("send_subagent", "INVALID_ARGUMENTS", "missing message");
         };
@@ -493,6 +515,13 @@ mod tests {
                 "taskCard": { "taskId": 7 },
             }))
         }
+        async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {
+            Ok(json!({
+                "subAgentId": sub_agent_id,
+                "interrupted": true,
+                "mode": "stop",
+            }))
+        }
     }
 
     fn ctx() -> ToolContext {
@@ -559,6 +588,25 @@ mod tests {
             .await;
         assert!(!outcome.is_error);
         assert!(outcome.conclude_turn);
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_action_needs_no_message() {
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+            .execute(&ctx(), json!({ "sub_agent_id": 3, "action": "interrupt" }))
+            .await;
+        assert!(!outcome.is_error);
+        assert!(!outcome.conclude_turn);
+        let text = outcome
+            .content
+            .iter()
+            .filter_map(|block| block.as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["subAgentId"], 3);
+        assert_eq!(value["interrupted"], true);
+        assert_eq!(value["mode"], "stop");
     }
 
     #[tokio::test]

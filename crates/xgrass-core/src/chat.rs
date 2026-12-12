@@ -357,6 +357,9 @@ struct Inner {
     /// Live `afterDispatch == wait` flag. Read at dispatch so a settings change
     /// applies without rebuilding the runtime.
     after_dispatch_wait: Arc<AtomicBool>,
+    /// Live `onInterrupt == stop` flag. Shared with the runtime so a settings
+    /// change applies without rebuilding it.
+    interrupt_stop: Arc<AtomicBool>,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     plan_reviews: PlanReviewRegistry,
@@ -444,6 +447,7 @@ impl ChatService {
         let pending_log: PendingLog = Arc::new(Mutex::new(Vec::new()));
         let after_dispatch_wait =
             Arc::new(AtomicBool::new(settings.after_dispatch_name() == "wait"));
+        let interrupt_stop = Arc::new(AtomicBool::new(settings.on_interrupt_name() == "stop"));
         let runtime = build_runtime(
             config,
             db.clone(),
@@ -463,6 +467,7 @@ impl ChatService {
             main_pool.clone(),
             main_pool_tx.clone(),
             after_dispatch_wait.clone(),
+            interrupt_stop.clone(),
             None,
         )
         .await?;
@@ -482,6 +487,7 @@ impl ChatService {
                 main_pool_tx,
                 main_pool_rx: Mutex::new(Some(main_pool_rx)),
                 after_dispatch_wait,
+                interrupt_stop,
                 approvals,
                 questions,
                 plan_reviews,
@@ -589,6 +595,7 @@ impl ChatService {
             "busySend": stored.busy_send_name(),
             "afterDispatch": stored.after_dispatch_name(),
             "onCrashTasks": stored.on_crash_tasks_name(),
+            "onInterrupt": stored.on_interrupt_name(),
             "fontSize": stored.font_size_px(),
             "transcriptView": stored.transcript_view_name(),
             "collapseTiming": stored.collapse_timing_name(),
@@ -610,6 +617,7 @@ impl ChatService {
         busy_send: Option<String>,
         after_dispatch: Option<String>,
         on_crash_tasks: Option<String>,
+        on_interrupt: Option<String>,
         font_size: Option<u32>,
         transcript_view: Option<String>,
         collapse_timing: Option<String>,
@@ -623,6 +631,7 @@ impl ChatService {
             busy_send,
             after_dispatch,
             on_crash_tasks,
+            on_interrupt,
             font_size: font_size.map(|size| size.to_string()),
             transcript_view,
             collapse_timing,
@@ -633,6 +642,9 @@ impl ChatService {
         self.inner
             .after_dispatch_wait
             .store(settings.after_dispatch_name() == "wait", Ordering::SeqCst);
+        self.inner
+            .interrupt_stop
+            .store(settings.on_interrupt_name() == "stop", Ordering::SeqCst);
         *self.inner.settings.write().expect("settings lock") = settings;
         Ok(self.settings())
     }
@@ -1125,6 +1137,7 @@ impl ChatService {
             self.inner.main_pool.clone(),
             self.inner.main_pool_tx.clone(),
             self.inner.after_dispatch_wait.clone(),
+            self.inner.interrupt_stop.clone(),
             Some(plan_active),
         )
         .await?;
@@ -1448,14 +1461,15 @@ impl ChatService {
         // Stopping a turn that is blocked on a relayed worker question must
         // release the worker too, or both sides wait forever.
         self.resolve_ignored_question();
-        self.inner
-            .runtime
-            .read()
-            .expect("runtime lock")
-            .cancel
-            .lock()
-            .expect("runtime cancel lock")
-            .cancel();
+        let (cancel, subagents) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
+            (cancel, runtime.subagents.clone())
+        };
+        cancel.cancel();
+        // The stop button applies the General interrupt setting to every live
+        // worker, the same path the lead's `send_subagent` interrupt uses.
+        subagents.interrupt_all();
     }
 
     /// Compact the current session on demand for `/compact`.
@@ -2951,6 +2965,7 @@ async fn build_runtime(
     main_pool: MainPool,
     main_pool_tx: mpsc::UnboundedSender<()>,
     after_dispatch_wait: Arc<AtomicBool>,
+    interrupt_stop: Arc<AtomicBool>,
     initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -3058,6 +3073,7 @@ async fn build_runtime(
         main_pool,
         main_pool_tx,
         after_dispatch_wait,
+        interrupt_stop,
         config.workdir.to_string_lossy().into_owned(),
         SessionStoreConfig::new(config.data_dir.join("sessions")),
         pending_log,
@@ -3982,6 +3998,9 @@ fn main_system_prompt(config: &Config) -> String {
          in parallel on different instances (the same instance stays FIFO). A task card appears in \
          the transcript for each. Use `send_subagent` for follow-ups: queue waits for the next turn \
          and now steers the next step.\n\
+         - To stop a running task, call `send_subagent` with `action: \"interrupt\"`; do not send \
+         a plain \"please stop\" message. The General interrupt setting decides whether the worker \
+         is asked to wrap up or stopped immediately.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own. Do not wait, poll, \
          or keep thinking about it; end your turn. Put any acknowledgment in the same message as \
          the tool call, not in a later one. When the user chose to wait after dispatch, the tool \
@@ -5028,6 +5047,7 @@ mod tests {
         assert!(prompt.contains("ask_user_question"));
         assert!(prompt.contains("Use `ask_user_question` yourself"));
         assert!(prompt.contains("never rewrite, merge or answer them yourself"));
+        assert!(prompt.contains("action: \"interrupt\""));
         assert!(
             prompt.contains("After `dispatch_task` or `send_subagent` the worker runs on its own")
         );
@@ -5129,6 +5149,7 @@ mod tests {
             Arc::new(Mutex::new(Vec::new())),
             mpsc::unbounded_channel().0,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
             None,
         )
         .await
@@ -5624,7 +5645,9 @@ mod tests {
         let (service, root) = test_service("after-dispatch").await;
         assert_eq!(service.settings()["afterDispatch"], "continue");
         assert_eq!(service.settings()["onCrashTasks"], "stop");
+        assert_eq!(service.settings()["onInterrupt"], "stop");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
+        assert!(service.inner.interrupt_stop.load(Ordering::SeqCst));
 
         let saved = service
             .save_appearance(
@@ -5634,6 +5657,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5649,6 +5673,7 @@ mod tests {
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5671,10 +5696,256 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
+
+        // The interrupt setting flips the flag the live runtime reads.
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("message".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["onInterrupt"], "message");
+        assert!(!service.inner.interrupt_stop.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_live_worker_stops_it_and_marks_the_task_interrupted() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("interrupt-stop").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+        let (external, cancel) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        let mut events = service.subscribe();
+
+        runtime.interrupt(sub.id).await.unwrap();
+
+        assert!(cancel.is_cancelled());
+        assert!(external.lock().unwrap().is_empty());
+        assert_eq!(
+            service.inner.classes.get_task(task.id).unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            service.inner.classes.get_sub_agent(sub.id).unwrap().status,
+            "sleeping"
+        );
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ChatEvent::Subagent { agent } = event else {
+            panic!("expected a subagent event");
+        };
+        assert_eq!(agent["taskId"], task.id);
+        assert_eq!(agent["status"], "interrupted");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn message_mode_interrupt_nudges_the_worker_without_cancelling() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("interrupt-message").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("message".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+        let (external, cancel) = runtime.install_test_live(sub.id, "agent-1", task.id);
+
+        runtime.interrupt(sub.id).await.unwrap();
+
+        assert!(!cancel.is_cancelled());
+        let inbox = external.lock().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].0.text("\n").contains("用户要求停止当前任务"));
+        // The worker ends the task itself after wrapping up.
+        assert_eq!(
+            service.inner.classes.get_task(task.id).unwrap().status,
+            "running"
+        );
+        assert_eq!(runtime.interrupt_mode(), "message");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn abort_interrupts_every_live_worker() {
+        let (service, root) = test_service("abort-workers").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let first = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let first_task = service
+            .inner
+            .classes
+            .create_task(class.id, first.id, "one")
+            .unwrap();
+        let second = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-2")
+            .unwrap();
+        let second_task = service
+            .inner
+            .classes
+            .create_task(class.id, second.id, "two")
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+        let (_, first_cancel) = runtime.install_test_live(first.id, "agent-1", first_task.id);
+        let (_, second_cancel) = runtime.install_test_live(second.id, "agent-2", second_task.id);
+
+        service.abort();
+
+        assert!(first_cancel.is_cancelled());
+        assert!(second_cancel.is_cancelled());
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .get_task(first_task.id)
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .get_task(second_task.id)
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_agent_cancels_even_when_interrupt_is_message() {
+        let (service, root) = test_service("delete-stop").await;
+        service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("message".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report")
+            .unwrap();
+        let (orchestrator, cancel) = {
+            let runtime = service.inner.runtime.read().unwrap();
+            let (_, cancel) =
+                runtime
+                    .subagents
+                    .install_test_live(sub.id, "agent-1", task.id);
+            (runtime.orchestrator.clone(), cancel)
+        };
+
+        orchestrator.delete_agent(sub.id).await.unwrap();
+
+        assert!(cancel.is_cancelled());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -5775,6 +6046,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,

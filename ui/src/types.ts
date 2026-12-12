@@ -94,6 +94,8 @@ export interface SettingsView {
   afterDispatch?: string | null;
   /** Tasks a crash left unfinished: `stop` (mark interrupted) or `continue`. */
   onCrashTasks?: string | null;
+  /** Interrupting a live worker: `stop` (cancel) or `message` (ask it to wrap up). */
+  onInterrupt?: string | null;
   fontSize?: string | number | null;
   /** Work-details presentation: compact / standard / detailed / verbose. */
   transcriptView?: string | null;
@@ -206,6 +208,7 @@ export interface AppearanceInput {
   busySend?: string;
   afterDispatch?: string;
   onCrashTasks?: string;
+  onInterrupt?: string;
   fontSize?: number;
   transcriptView?: string;
   collapseTiming?: string;

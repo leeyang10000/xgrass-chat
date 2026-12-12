@@ -94,6 +94,8 @@ pub struct SubAgentRuntime {
     main_pool: MainPool,
     main_pool_tx: mpsc::UnboundedSender<()>,
     after_dispatch_wait: Arc<AtomicBool>,
+    /// True when an interrupt cancels the worker; false asks it to wrap up.
+    interrupt_stop: Arc<AtomicBool>,
     cwd: String,
     session_store: SessionStoreConfig,
     pending_log: PendingLog,
@@ -117,6 +119,7 @@ impl SubAgentRuntime {
         main_pool: MainPool,
         main_pool_tx: mpsc::UnboundedSender<()>,
         after_dispatch_wait: Arc<AtomicBool>,
+        interrupt_stop: Arc<AtomicBool>,
         cwd: String,
         session_store: SessionStoreConfig,
         pending_log: PendingLog,
@@ -131,6 +134,7 @@ impl SubAgentRuntime {
             main_pool,
             main_pool_tx,
             after_dispatch_wait,
+            interrupt_stop,
             cwd,
             session_store,
             pending_log,
@@ -515,10 +519,10 @@ impl SubAgentRuntime {
 
     async fn finish_task(&self, handle: LiveHandle, outcome: &str, agent: &AgentLoop) {
         let task_id = handle.task_id.load(Ordering::SeqCst);
-        let task_status = if outcome == "completed" {
-            "completed"
-        } else {
-            "failed"
+        let task_status = match outcome {
+            "completed" => "completed",
+            "interrupted" => "interrupted",
+            _ => "failed",
         };
         if let Err(error) = self.classes.set_task_status(task_id, task_status) {
             warn!("worker task {task_id} status: {error}");
@@ -576,7 +580,10 @@ impl SubAgentRuntime {
             .as_ref()
             .map(|report| report.summary.clone())
             // Failures still skip the lead model: a short line is the reply.
-            .unwrap_or_else(|| format!("Task failed ({outcome})."));
+            .unwrap_or_else(|| match outcome {
+                "interrupted" => "Task interrupted.".to_string(),
+                _ => format!("Task failed ({outcome})."),
+            });
         let title = report
             .as_ref()
             .map(|report| report.title.clone())
@@ -731,11 +738,7 @@ impl SubagentBackend for SubAgentRuntime {
             .get(&sub_agent_id)
             .cloned();
         if let Some(handle) = handle {
-            handle.cancel.cancel();
-            self.resolve_pending_for(sub_agent_id);
-            let task_id = handle.task_id.load(Ordering::SeqCst);
-            let _ = self.classes.set_task_status(task_id, "failed");
-            let _ = self.classes.set_sub_agent_status(sub_agent_id, "sleeping");
+            self.interrupt_handle(handle);
         }
         Ok(())
     }
@@ -852,6 +855,114 @@ impl SubAgentRuntime {
             <Self as SubagentBackend>::send(self, sub_agent_id, message, mode).await
         } else {
             self.dispatch(sub_agent_id, message).await
+        }
+    }
+
+    /// The effective interrupt behavior, so the lead's tool result matches it.
+    pub(crate) fn interrupt_mode(&self) -> &'static str {
+        if self.interrupt_stop.load(Ordering::SeqCst) {
+            "stop"
+        } else {
+            "message"
+        }
+    }
+
+    /// Install a fake live loop for interrupt tests. Returns its inbox and
+    /// cancel token so a test can observe the chosen path.
+    #[cfg(test)]
+    pub(crate) fn install_test_live(
+        &self,
+        sub_agent_id: i64,
+        name: &str,
+        task_id: i64,
+    ) -> (Arc<Mutex<Vec<(Message, SendMode)>>>, CancellationToken) {
+        let external = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        self.live.lock().expect("live agents lock").insert(
+            sub_agent_id,
+            LiveHandle {
+                sub_agent_id,
+                name: name.to_string(),
+                session_id: format!("test-session-{sub_agent_id}"),
+                task_id: Arc::new(AtomicI64::new(task_id)),
+                external: external.clone(),
+                notify: Arc::new(Notify::new()),
+                cancel: cancel.clone(),
+                progress: Arc::new(RunProgress::default()),
+            },
+        );
+        (external, cancel)
+    }
+
+    /// Interrupt every live worker. The stop button and `abort` use this same
+    /// path, so the General setting applies to both.
+    pub(crate) fn interrupt_all(&self) {
+        let handles: Vec<LiveHandle> = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            self.interrupt_handle(handle);
+        }
+    }
+
+    /// One interrupt path: `stop` cancels the loop and settles the task as
+    /// interrupted; `message` asks the worker to wrap up on its own and leaves
+    /// the task running until it reports.
+    fn interrupt_handle(&self, handle: LiveHandle) {
+        if self.interrupt_stop.load(Ordering::SeqCst) {
+            self.stop_handle(handle);
+            return;
+        }
+        handle
+            .external
+            .lock()
+            .expect("child external lock")
+            .push((
+                agent_message(
+                    "lead",
+                    "用户要求停止当前任务。不要再开始新的步骤，立刻收尾：先调用 `summary` 说明任务已被用户中断以及已经完成的部分，再调用 `promote`。",
+                ),
+                SendMode::NextStep,
+            ));
+        handle.notify.notify_one();
+    }
+
+    /// Always cancel the loop. Deleting an instance cannot wait on the
+    /// General "tell it to wrap up" setting.
+    fn stop_handle(&self, handle: LiveHandle) {
+        let task_id = handle.task_id.load(Ordering::SeqCst);
+        handle.cancel.cancel();
+        self.resolve_pending_for(handle.sub_agent_id);
+        let _ = self.classes.set_task_status(task_id, "interrupted");
+        let _ = self
+            .classes
+            .set_sub_agent_status(handle.sub_agent_id, "sleeping");
+        let _ = self.env.events.send(ChatEvent::Subagent {
+            agent: json!({
+                "name": handle.name,
+                "subAgentId": handle.sub_agent_id,
+                "taskId": task_id,
+                "childId": handle.session_id,
+                "status": "interrupted",
+                "event": "interrupted",
+            }),
+        });
+    }
+
+    /// Hard-stop a live instance regardless of the interrupt setting.
+    pub(crate) fn stop_subagent(&self, sub_agent_id: i64) {
+        let handle = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .cloned();
+        if let Some(handle) = handle {
+            self.stop_handle(handle);
         }
     }
 }
@@ -1807,7 +1918,7 @@ impl OrchestratorBackend for Orchestrator {
     }
 
     async fn delete_agent(&self, id: i64) -> Result<Value, String> {
-        let _ = self.runtime.interrupt(id).await;
+        self.runtime.stop_subagent(id);
         // Tasks are history: fail anything still queued or running.
         for task in self.classes.list_tasks(TaskFilter {
             sub_agent_id: Some(id),
@@ -1833,5 +1944,14 @@ impl OrchestratorBackend for Orchestrator {
         mode: &str,
     ) -> Result<Value, String> {
         self.runtime.deliver(sub_agent_id, message, mode).await
+    }
+
+    async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {
+        self.runtime.interrupt(sub_agent_id).await?;
+        Ok(json!({
+            "subAgentId": sub_agent_id,
+            "interrupted": true,
+            "mode": self.runtime.interrupt_mode(),
+        }))
     }
 }
