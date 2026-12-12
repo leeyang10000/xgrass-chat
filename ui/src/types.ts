@@ -92,6 +92,8 @@ export interface SettingsView {
   busySend?: string | null;
   /** After `dispatch_task`: `wait` for the reports or `continue` immediately. */
   afterDispatch?: string | null;
+  /** Tasks a crash left unfinished: `stop` (mark interrupted) or `continue`. */
+  onCrashTasks?: string | null;
   fontSize?: string | number | null;
   /** Work-details presentation: compact / standard / detailed / verbose. */
   transcriptView?: string | null;
@@ -203,6 +205,7 @@ export interface AppearanceInput {
   locale?: string;
   busySend?: string;
   afterDispatch?: string;
+  onCrashTasks?: string;
   fontSize?: number;
   transcriptView?: string;
   collapseTiming?: string;
@@ -695,7 +698,7 @@ export interface TaskCard {
   classId: number;
   className: string;
   task: string;
-  /** `pending` | `running` | `waiting_user` | `completed` | `failed`. */
+  /** `pending` | `running` | `waiting_user` | `interrupted` | `completed` | `failed`. */
   status: string;
 }
 
@@ -717,7 +720,7 @@ export interface TaskReportCard {
   title?: string;
   /** Worker summary markdown, rendered inside the card body. */
   summary: string;
-  /** `completed` | `failed`. */
+  /** `completed` | `failed` | `interrupted`. */
   status: string;
 }
 

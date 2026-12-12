@@ -63,6 +63,9 @@ export function GeneralSection({
   const [afterDispatch, setAfterDispatch] = useState<"wait" | "continue">(
     settings.afterDispatch === "wait" ? "wait" : "continue",
   );
+  const [onCrashTasks, setOnCrashTasks] = useState<"stop" | "continue">(
+    settings.onCrashTasks === "continue" ? "continue" : "stop",
+  );
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     normalizeTranscriptView(settings.transcriptView),
   );
@@ -75,10 +78,12 @@ export function GeneralSection({
   const [saving, setSaving] = useState(false);
   const [busySaving, setBusySaving] = useState(false);
   const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
+  const [onCrashTasksSaving, setOnCrashTasksSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [workdirError, setWorkdirError] = useState("");
   const [busyError, setBusyError] = useState("");
   const [afterDispatchError, setAfterDispatchError] = useState("");
+  const [onCrashTasksError, setOnCrashTasksError] = useState("");
   const [transcriptError, setTranscriptError] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
@@ -107,6 +112,10 @@ export function GeneralSection({
   useEffect(() => {
     setAfterDispatch(settings.afterDispatch === "wait" ? "wait" : "continue");
   }, [settings.afterDispatch]);
+
+  useEffect(() => {
+    setOnCrashTasks(settings.onCrashTasks === "continue" ? "continue" : "stop");
+  }, [settings.onCrashTasks]);
 
   useEffect(() => {
     setTranscriptView(normalizeTranscriptView(settings.transcriptView));
@@ -195,6 +204,23 @@ export function GeneralSection({
       setAfterDispatchError(errorText(saveError));
     } finally {
       setAfterDispatchSaving(false);
+    }
+  };
+
+  const saveOnCrashTasks = async (next: "stop" | "continue") => {
+    if (onCrashTasksSaving || next === onCrashTasks) return;
+    const previous = onCrashTasks;
+    setOnCrashTasks(next);
+    setOnCrashTasksSaving(true);
+    setOnCrashTasksError("");
+    try {
+      const saved = await transport.saveAppearance({ onCrashTasks: next });
+      onSaved({ ...settings, onCrashTasks: saved.onCrashTasks ?? next });
+    } catch (saveError) {
+      setOnCrashTasks(previous);
+      setOnCrashTasksError(errorText(saveError));
+    } finally {
+      setOnCrashTasksSaving(false);
     }
   };
 
@@ -352,6 +378,30 @@ export function GeneralSection({
         </div>
         {afterDispatchError ? (
           <div className="settings-error">{afterDispatchError}</div>
+        ) : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.onCrashTasks")}</h3>
+            <p className="settings-hint">{t("agent.onCrashTasksHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("agent.onCrashTasks")}
+            value={onCrashTasks}
+            disabled={onCrashTasksSaving}
+            onChange={(event) =>
+              void saveOnCrashTasks(event.target.value === "continue" ? "continue" : "stop")
+            }
+          >
+            <option value="stop">{t("agent.onCrashTasks.stop")}</option>
+            <option value="continue">{t("agent.onCrashTasks.continue")}</option>
+          </select>
+        </div>
+        {onCrashTasksError ? (
+          <div className="settings-error">{onCrashTasksError}</div>
         ) : null}
       </section>
 

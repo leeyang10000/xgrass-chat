@@ -1729,7 +1729,9 @@ button {
 
 .settings-select {
   flex: none;
-  min-width: 120px;
+  box-sizing: border-box;
+  width: 140px;
+  min-width: 140px;
   height: 31px;
   padding: 0 26px 0 9px;
   border: 0.5px solid var(--border-strong);
@@ -3066,6 +3068,11 @@ button {
   background: color-mix(in srgb, var(--green, #067647) 10%, transparent);
 }
 
+.task-card[data-status="interrupted"] .plan-file-icon {
+  color: var(--tertiary);
+  background: color-mix(in srgb, var(--tertiary) 12%, transparent);
+}
+
 @keyframes task-card-pulse {
   0%,
   100% {
@@ -3110,6 +3117,11 @@ button {
 .task-report-card[data-status="failed"] .plan-file-icon {
   color: var(--danger, #b42318);
   background: color-mix(in srgb, var(--danger, #b42318) 10%, transparent);
+}
+
+.task-report-card[data-status="interrupted"] .plan-file-icon {
+  color: var(--tertiary);
+  background: color-mix(in srgb, var(--tertiary) 12%, transparent);
 }
 
 .task-report-card .plan-file-meta[data-failed] {

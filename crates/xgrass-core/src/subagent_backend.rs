@@ -22,7 +22,7 @@ use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndR
 use xgrass_harness::host::{HostShell, StdHostShell};
 use xgrass_harness::jobs::{JobNotifier, JobRegistry};
 use xgrass_harness::llm::{ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute};
-use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig};
+use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig, SurfaceOp};
 use xgrass_harness::subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus};
 use xgrass_harness::tools::orchestrator::{DispatchTaskRequest, OrchestratorBackend};
 use xgrass_harness::tools::worker::{PromoteBackend, SummaryBackend};
@@ -230,6 +230,90 @@ impl SubAgentRuntime {
             .map_err(|error| error.to_string())?;
 
         self.classes.set_task_session(task.id, &session_id)?;
+        let first = Message::user(task.task.clone());
+        self.start_child(task, sub, class, session, Some((first, SendMode::NextTurn)))
+    }
+
+    /// Reopen a task's existing child session after an unclean shutdown and
+    /// nudge the worker to finish the original task. No new task row and no
+    /// second copy of the original instruction: the resumed log already has it.
+    fn resume_task(self: &Arc<Self>, task: &TaskRecord, session_id: &str) -> Result<(), String> {
+        let mut session = Session::open(self.session_store.clone(), Some(&self.cwd), session_id)
+            .map_err(|error| format!("reopen task {} session {session_id}: {error}", task.id))?;
+        repair_dangling_tool_calls(&mut session)?;
+        let sub = self.classes.get_sub_agent(task.sub_agent_id)?;
+        let class = self.classes.get_class(task.class_id)?;
+        self.start_child(
+            task.clone(),
+            sub,
+            class,
+            session,
+            Some((
+                agent_message(
+                    "lead",
+                    "上次应用异常退出，任务被中断。请检查已完成的部分，从停下的地方继续完成原任务；完成后照常调用 `summary` 和 `promote`。",
+                ),
+                SendMode::NextTurn,
+            )),
+        )
+    }
+
+    /// Reclaim tasks an unclean shutdown left `running` or `waiting_user`.
+    /// `resume` reopens each child session; otherwise (the default) the task
+    /// is marked interrupted and its sub-agent goes back to sleep. Queued
+    /// `pending` tasks are never started here.
+    pub(crate) fn reclaim_orphaned_tasks(self: &Arc<Self>, resume: bool) -> Result<(), String> {
+        let mut orphans = self.classes.list_tasks(TaskFilter {
+            status: Some("running".into()),
+            ..TaskFilter::default()
+        })?;
+        orphans.extend(self.classes.list_tasks(TaskFilter {
+            status: Some("waiting_user".into()),
+            ..TaskFilter::default()
+        })?);
+        for task in orphans {
+            let resumed = resume
+                && match task.session_id.as_deref() {
+                    Some(session_id) => match self.resume_task(&task, session_id) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            warn!("resume task {}: {error}", task.id);
+                            false
+                        }
+                    },
+                    None => false,
+                };
+            if !resumed {
+                self.interrupt_orphan(&task);
+            }
+        }
+        Ok(())
+    }
+
+    fn interrupt_orphan(&self, task: &TaskRecord) {
+        if let Err(error) = self.classes.set_task_status(task.id, "interrupted") {
+            warn!("interrupt task {}: {error}", task.id);
+        }
+        if let Err(error) = self
+            .classes
+            .set_sub_agent_status(task.sub_agent_id, "sleeping")
+        {
+            warn!("sleep sub-agent {}: {error}", task.sub_agent_id);
+        }
+    }
+
+    /// Build and launch one worker loop for `session`. `initial` seeds the
+    /// child's external inbox; a fresh task sends its task text, a resumed one
+    /// sends the "continue" nudge and relies on the replayed log.
+    fn start_child(
+        self: &Arc<Self>,
+        task: TaskRecord,
+        sub: SubAgentRecord,
+        class: ClassRecord,
+        session: Session,
+        initial: Option<(Message, SendMode)>,
+    ) -> Result<(), String> {
+        let session_id = session.header().id.clone();
         self.classes.set_task_status(task.id, "running")?;
         self.classes.set_sub_agent_status(sub.id, "working")?;
 
@@ -335,11 +419,13 @@ impl SubAgentRuntime {
             self.profile.clone(),
         )));
         agent.set_external_inbox(external.clone());
-        external
-            .lock()
-            .expect("child external lock")
-            .push((Message::user(task.task.clone()), SendMode::NextTurn));
-        notify.notify_one();
+        if let Some((message, mode)) = initial {
+            external
+                .lock()
+                .expect("child external lock")
+                .push((message, mode));
+            notify.notify_one();
+        }
 
         let _ = self.env.events.send(ChatEvent::Subagent {
             agent: json!({
@@ -1191,6 +1277,49 @@ fn child_tool_names(agent: &AgentLoop) -> Vec<String> {
     names
 }
 
+/// Give unanswered tool calls in the final turn a synthetic result.
+/// A kill while a tool was running leaves the assistant message (with
+/// `tool_calls`) but no matching `tool` reply; providers reject that
+/// transcript. The resumed worker can then rerun the tool if it still needs
+/// the answer.
+fn repair_dangling_tool_calls(session: &mut Session) -> Result<(), String> {
+    let mut pending: Vec<String> = Vec::new();
+    for message in session.derive_messages() {
+        match message {
+            Message::Assistant { content, .. } => {
+                pending = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolCall { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            Message::Tool { tool_call_id, .. } => {
+                pending.retain(|id| id != &tool_call_id);
+            }
+            _ => {}
+        }
+    }
+    for call_id in pending {
+        let message = Message::tool_result(
+            &call_id,
+            vec![ContentBlock::text(
+                "This tool call did not finish because the application exited. Treat its outcome as unknown; run it again if you still need the result.",
+            )],
+            true,
+        );
+        session
+            .append_surface(
+                "tool/result",
+                json!({ "message": message }),
+                SurfaceOp::Append,
+            )
+            .map_err(|error| format!("repair interrupted tool call {call_id}: {error}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,6 +1331,69 @@ mod tests {
             std::env::temp_dir().join(format!("xgrass-worker-runtime-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
         (ClassStore::new(db), dir)
+    }
+
+    #[test]
+    fn an_interrupted_turn_is_repaired_with_a_tool_result() {
+        let dir = std::env::temp_dir().join(format!("xgrass-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStoreConfig::new(dir.join("sessions"));
+        let header = SessionHeader::new("crashed", Some(dir.to_string_lossy().into_owned()));
+        let mut session = Session::create(store, header).unwrap();
+        session
+            .append_surface(
+                "assistant/message",
+                json!({
+                    "message": Message::assistant(
+                        vec![
+                            ContentBlock::ToolCall {
+                                id: "call-1".into(),
+                                name: "bash".into(),
+                                arguments: "{}".into(),
+                            },
+                            ContentBlock::ToolCall {
+                                id: "call-2".into(),
+                                name: "read".into(),
+                                arguments: "{}".into(),
+                            },
+                        ],
+                        "test",
+                        "test",
+                    ),
+                }),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+        // Only the first call finished before the process died.
+        session
+            .append_surface(
+                "tool/result",
+                json!({
+                    "message": Message::tool_result(
+                        "call-1",
+                        vec![ContentBlock::text("ok")],
+                        false,
+                    ),
+                }),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+
+        repair_dangling_tool_calls(&mut session).unwrap();
+
+        let repaired = session
+            .derive_messages()
+            .into_iter()
+            .find_map(|message| match message {
+                Message::Tool {
+                    tool_call_id,
+                    is_error,
+                    ..
+                } if tool_call_id == "call-2" => Some(is_error),
+                _ => None,
+            });
+        assert_eq!(repaired, Some(true));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

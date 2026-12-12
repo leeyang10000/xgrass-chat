@@ -4,6 +4,8 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use std::collections::HashMap;
+
 use crate::schedule::ScheduleRecord;
 use xgrass_harness::llm::{ContentBlock, Message};
 
@@ -301,6 +303,53 @@ pub fn build_older(events: &[xgrass_harness::session::SessionEvent], before_seq:
         "hasMore": page.has_more,
         "beforeSeq": page.before_seq,
     })
+}
+
+/// Replace task-card statuses with the authoritative SQLite row. A crash
+/// leaves the JSONL card at `running` even though the task was reclaimed (and
+/// possibly resumed), so every dispatch card and completion card is patched by
+/// `taskId`.
+pub fn overlay_task_statuses(payload: &mut Value, statuses: &HashMap<i64, String>) {
+    if statuses.is_empty() {
+        return;
+    }
+    let Some(items) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if let Some(report) = item.get_mut("taskReport") {
+            overlay_card(report, statuses);
+        }
+        let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for tool in tools {
+            let Some(details) = tool.get_mut("details") else {
+                continue;
+            };
+            if let Some(card) = details.get_mut("taskCard") {
+                overlay_card(card, statuses);
+            }
+            if let Some(cards) = details.get_mut("taskCards").and_then(Value::as_array_mut) {
+                for card in cards {
+                    overlay_card(card, statuses);
+                }
+            }
+        }
+    }
+}
+
+fn overlay_card(card: &mut Value, statuses: &HashMap<i64, String>) {
+    let Some(status) = card
+        .get("taskId")
+        .and_then(Value::as_i64)
+        .and_then(|task_id| statuses.get(&task_id))
+    else {
+        return;
+    };
+    if let Some(object) = card.as_object_mut() {
+        object.insert("status".into(), json!(status));
+    }
 }
 
 fn transcript_items(
@@ -1082,6 +1131,86 @@ mod tests {
         assert_eq!(tools[2]["details"]["subagent"]["tools"][0]["name"], "read");
         assert_eq!(tools[2]["details"]["subagent"]["tools"][0]["done"], true);
         assert_eq!(tools[2]["details"]["taskCard"]["status"], "completed");
+    }
+
+    #[test]
+    fn history_overlays_db_task_statuses_onto_dispatch_cards() {
+        let events = vec![
+            event(
+                0,
+                "assistant/message",
+                json!({
+                    "stopReason": "tool",
+                    "message": Message::assistant(
+                        vec![tool_call("c1", "dispatch_task", json!({}))],
+                        "lead",
+                        "model",
+                    ),
+                }),
+            ),
+            event(
+                1,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result(
+                        "c1",
+                        vec![ContentBlock::text("queued")],
+                        false,
+                    ),
+                    "meta": {
+                        "taskCard": {
+                            "taskId": 12,
+                            "subAgentName": "agent-1",
+                            "task": "do work",
+                            "status": "running",
+                        },
+                        "taskCards": [
+                            {
+                                "taskId": 12,
+                                "subAgentName": "agent-1",
+                                "task": "do work",
+                                "status": "running",
+                            },
+                            {
+                                "taskId": 13,
+                                "subAgentName": "agent-2",
+                                "task": "other work",
+                                "status": "running",
+                            },
+                        ],
+                    },
+                }),
+            ),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("report")],
+                        "lead",
+                        "model",
+                    ),
+                    "taskReport": {
+                        "taskId": 12,
+                        "subAgentName": "agent-1",
+                        "task": "do work",
+                        "status": "running",
+                        "summary": "partial",
+                    },
+                }),
+            ),
+        ];
+        let mut built = build(&events, &[0, 1, 2], &[]);
+        let mut statuses = HashMap::new();
+        statuses.insert(12, "interrupted".to_string());
+        statuses.insert(13, "completed".to_string());
+        overlay_task_statuses(&mut built, &statuses);
+        let details = &built["messages"][0]["tools"][0]["details"];
+        assert_eq!(details["taskCard"]["status"], "interrupted");
+        assert_eq!(details["taskCards"][0]["status"], "interrupted");
+        assert_eq!(details["taskCards"][1]["status"], "completed");
+        assert_eq!(built["messages"][1]["taskReport"]["status"], "interrupted");
     }
 
     #[test]
