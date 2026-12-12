@@ -14,12 +14,13 @@ import { transport } from "../transport";
 import {
   appendText,
   appendThinking,
+  continueLatestAssistant,
   finishThinking,
+  startContinuedTurn,
   startTool,
-  startTurn,
   uid,
   updateTool,
-  withLiveAssistant,
+  withLatestAssistant,
 } from "../turns";
 import { AssistantView } from "./AssistantView";
 import { Markdown } from "./Markdown";
@@ -131,20 +132,16 @@ export function TaskPreview({
             : current,
         );
         setEntries((previous) =>
-          withLiveAssistant(
-            previous,
-            (assistant) => ({
-              ...assistant,
-              live: false,
-              finalized: true,
-              stopReason:
-                typeof event.agent.stopReason === "string"
-                  ? event.agent.stopReason
-                  : "stop",
-              durationMs: Math.max(1, Date.now() - assistant.startedAt),
-            }),
-            false,
-          ),
+          withLatestAssistant(previous, (assistant) => ({
+            ...assistant,
+            live: false,
+            finalized: true,
+            stopReason:
+              typeof event.agent.stopReason === "string"
+                ? event.agent.stopReason
+                : "stop",
+            durationMs: Math.max(1, Date.now() - assistant.startedAt),
+          })),
         );
         return;
       }
@@ -180,18 +177,20 @@ export function TaskPreview({
       setEntries((previous) => {
         switch (kind) {
           case "turn-start":
-            return withLiveAssistant(previous, (assistant) => startTurn(assistant));
+            return continueLatestAssistant(previous, (assistant) =>
+              startContinuedTurn(assistant),
+            );
           case "text-delta": {
             const delta = typeof agent.text === "string" ? agent.text : "";
             if (!delta) return previous;
-            return withLiveAssistant(previous, (assistant) =>
+            return continueLatestAssistant(previous, (assistant) =>
               appendText(finishThinking(assistant), delta),
             );
           }
           case "reasoning-delta": {
             const delta = typeof agent.text === "string" ? agent.text : "";
             if (!delta) return previous;
-            return withLiveAssistant(previous, (assistant) =>
+            return continueLatestAssistant(previous, (assistant) =>
               appendThinking(assistant, delta),
             );
           }
@@ -203,7 +202,7 @@ export function TaskPreview({
               agent.args && typeof agent.args === "object"
                 ? (agent.args as Record<string, unknown>)
                 : {};
-            return withLiveAssistant(previous, (assistant) =>
+            return continueLatestAssistant(previous, (assistant) =>
               startTool(finishThinking(assistant), {
                 kind: "tool",
                 id,
@@ -224,7 +223,7 @@ export function TaskPreview({
               agent.details && typeof agent.details === "object"
                 ? (agent.details as Record<string, unknown>)
                 : null;
-            return withLiveAssistant(previous, (assistant) =>
+            return continueLatestAssistant(previous, (assistant) =>
               updateTool(assistant, id, (step) => ({
                 ...step,
                 content: content || step.content,
@@ -236,25 +235,21 @@ export function TaskPreview({
           }
           case "error": {
             const message = typeof agent.message === "string" ? agent.message : "";
-            return withLiveAssistant(previous, (assistant) => ({
+            return continueLatestAssistant(previous, (assistant) => ({
               ...assistant,
               error: message,
             }));
           }
           case "turn-end": {
-            return withLiveAssistant(
-              previous,
-              (assistant) => ({
-                ...assistant,
-                live: false,
-                finalized: true,
-                stopReason:
-                  typeof agent.reason === "string" ? agent.reason : "stop",
-                durationMs: Math.max(1, Date.now() - assistant.startedAt),
-                turnCount: Math.max(1, turn),
-              }),
-              false,
-            );
+            return withLatestAssistant(previous, (assistant) => ({
+              ...assistant,
+              live: false,
+              finalized: true,
+              stopReason:
+                typeof agent.reason === "string" ? agent.reason : "stop",
+              durationMs: Math.max(1, Date.now() - assistant.startedAt),
+              turnCount: Math.max(1, turn),
+            }));
           }
           default:
             return previous;
@@ -319,6 +314,7 @@ export function TaskPreview({
             entry={entry}
             now={Date.now()}
             history
+            embedded
             latest={entry === entries[entries.length - 1]}
           />
         );

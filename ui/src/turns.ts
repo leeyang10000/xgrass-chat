@@ -458,6 +458,47 @@ export function latestAssistantIndex(entries: Entry[]): number {
   return -1;
 }
 
+/**
+ * Overlay live events continue the newest assistant even after it settled.
+ * Unlike `withLiveAssistant` this never opens a second turn's chrome; if the
+ * preview has no assistant yet, one is created.
+ */
+export function continueLatestAssistant(
+  entries: Entry[],
+  mutate: (assistant: AssistantEntry) => AssistantEntry,
+): Entry[] {
+  const live = liveAssistantIndex(entries);
+  const index = live !== -1 ? live : latestAssistantIndex(entries);
+  if (index === -1) return [...entries, mutate(newAssistant())];
+  const next = [...entries];
+  const assistant = next[index] as AssistantEntry;
+  const resumed =
+    assistant.live && !assistant.finalized
+      ? assistant
+      : { ...assistant, live: true, finalized: false };
+  next[index] = mutate(resumed);
+  return next;
+}
+
+/**
+ * A later worker round should not append thinking/tools onto the previous
+ * process group. `startTurn` only inserts a separator after a text reply;
+ * a process-only round needs the same empty text so the next step opens a
+ * new group (empty text is already dropped when rendering).
+ */
+export function startContinuedTurn(assistant: AssistantEntry): AssistantEntry {
+  const started = startTurn(assistant);
+  const last = started.blocks[started.blocks.length - 1];
+  if (last?.kind !== "process") return started;
+  return {
+    ...started,
+    blocks: [
+      ...started.blocks,
+      { kind: "text", id: uid("text"), text: "" } satisfies TurnBlock,
+    ],
+  };
+}
+
 export function withLiveAssistant(
   entries: Entry[],
   mutate: (assistant: AssistantEntry) => AssistantEntry,

@@ -4,14 +4,18 @@ import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
   addTaskCard,
   addTaskReport,
+  appendThinking,
   applyContextUsage,
   applyDoneUsage,
   applySubagent,
   applyTodo,
   bindQuestionAsk,
+  continueLatestAssistant,
   newAssistant,
   settleQuestionAsk,
   settleSubagent,
+  startContinuedTurn,
+  startTool,
   updateTaskCard,
   withLatestAssistant,
 } from "./turns.ts";
@@ -440,4 +444,60 @@ test("a zero-token done still keeps route and timing", () => {
   assert.equal(filled.metrics?.model, "deepseek-chat");
   assert.equal(filled.metrics?.firstTokenMs, 120);
   assert.equal(filled.metrics?.totalTokens, 0);
+});
+
+test("preview live events resume the settled row instead of opening another", () => {
+  const settled: AssistantEntry = {
+    ...newAssistant(),
+    live: false,
+    finalized: true,
+    startedAt: 1000,
+  };
+  const next = continueLatestAssistant([settled], (assistant) =>
+    startContinuedTurn(assistant),
+  );
+  assert.equal(next.length, 1);
+  const assistant = assistantAt(next, 0);
+  assert.equal(assistant.id, settled.id);
+  assert.equal(assistant.live, true);
+  assert.equal(assistant.finalized, false);
+  assert.equal(assistant.startedAt, 1000);
+});
+
+test("preview live events create a row when the overlay has none", () => {
+  const next = continueLatestAssistant([], (assistant) => assistant);
+  assert.equal(next.length, 1);
+  assert.equal(assistantAt(next, 0).live, true);
+});
+
+test("a later preview round opens a new process group after tools", () => {
+  let assistant = startTool(newAssistant(), {
+    kind: "tool",
+    id: "t1",
+    name: "bash",
+    args: { command: "date" },
+    content: "done",
+    isError: false,
+    running: false,
+    details: null,
+  });
+  assistant = {
+    ...assistant,
+    live: false,
+    finalized: true,
+  };
+  const next = continueLatestAssistant([assistant], (current) =>
+    appendThinking(startContinuedTurn(current), "下一轮"),
+  );
+  const resumed = assistantAt(next, 0);
+  // Empty text is only a group separator; AssistantView drops it when drawing.
+  assert.deepEqual(
+    resumed.blocks.map((block) => block.kind),
+    ["process", "text", "process"],
+  );
+  const second = resumed.blocks[2];
+  assert.equal(second?.kind, "process");
+  if (second?.kind === "process") {
+    assert.equal(second.steps[0]?.kind, "thinking");
+  }
 });
