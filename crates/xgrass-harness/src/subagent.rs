@@ -40,7 +40,8 @@ pub trait SubagentBackend: Send + Sync {
     /// Queue a task for an instance and start it when capacity allows.
     async fn spawn_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String>;
 
-    /// Deliver a message to a live child (`queue` or `now`).
+    /// Deliver a message to a live child immediately. A working child reads it
+    /// at its next step; a sleeping child at its next turn.
     async fn send(&self, sub_agent_id: i64, message: &str, mode: &str) -> Result<Value, String>;
 
     /// Interrupt a child loop. Task history is kept. The result reports

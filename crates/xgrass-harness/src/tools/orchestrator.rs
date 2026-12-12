@@ -356,7 +356,7 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a sub-agent or interrupt its current task. With a live loop, queue waits for the next turn and now steers the next step. Without a live loop this becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately).",
+            "Send a message to a sub-agent or interrupt its current task. With a live loop the message is delivered immediately: a working worker picks it up at its next step, a sleeping one at its next turn. Without a live loop this becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately).",
             json!({
                 "type": "object",
                 "properties": {
@@ -364,14 +364,9 @@ impl Tool for SendSubagentTool {
                     "action": {
                         "type": "string",
                         "enum": ["interrupt"],
-                        "description": "interrupt the current task; message and mode are ignored."
+                        "description": "interrupt the current task; message is ignored."
                     },
-                    "message": { "type": "string", "description": "What the user wants next, in plain language. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["queue", "now"],
-                        "description": "queue (default) delivers at the next turn; now steers the next step."
-                    }
+                    "message": { "type": "string", "description": "What the user wants next, in plain language. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -402,17 +397,11 @@ impl Tool for SendSubagentTool {
         let Some(message) = args.get("message").and_then(Value::as_str) else {
             return ToolOutcome::failure("send_subagent", "INVALID_ARGUMENTS", "missing message");
         };
-        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("queue");
-        if mode != "queue" && mode != "now" {
-            return ToolOutcome::failure(
-                "send_subagent",
-                "INVALID_ARGUMENTS",
-                "mode must be queue or now",
-            );
-        }
+        // Delivery is always immediate; an older `mode` argument is ignored so
+        // a stale prompt cannot turn it back into a queued message.
         match self
             .backend
-            .send_subagent(sub_agent_id, message, mode)
+            .send_subagent(sub_agent_id, message, "now")
             .await
         {
             Ok(value) => {
@@ -507,11 +496,12 @@ mod tests {
             &self,
             sub_agent_id: i64,
             _message: &str,
-            _mode: &str,
+            mode: &str,
         ) -> Result<Value, String> {
             Ok(json!({
                 "subAgentId": sub_agent_id,
                 "delivered": true,
+                "mode": mode,
                 "taskCard": { "taskId": 7 },
             }))
         }
@@ -581,13 +571,30 @@ mod tests {
     #[tokio::test]
     async fn successful_send_concludes_the_turn() {
         let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+            .execute(&ctx(), json!({ "sub_agent_id": 1, "message": "继续" }))
+            .await;
+        assert!(!outcome.is_error);
+        assert!(outcome.conclude_turn);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_mode_argument_is_ignored_and_delivery_stays_immediate() {
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
             .execute(
                 &ctx(),
-                json!({ "sub_agent_id": 1, "message": "继续", "mode": "now" }),
+                json!({ "sub_agent_id": 1, "message": "继续", "mode": "later" }),
             )
             .await;
         assert!(!outcome.is_error);
         assert!(outcome.conclude_turn);
+        let text = outcome
+            .content
+            .iter()
+            .filter_map(|block| block.as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["mode"], "now");
     }
 
     #[tokio::test]
@@ -617,13 +624,10 @@ mod tests {
         assert!(dispatch.is_error);
         assert!(!dispatch.conclude_turn);
 
-        let bad_mode = SendSubagentTool::new(Arc::new(StubBackend))
-            .execute(
-                &ctx(),
-                json!({ "sub_agent_id": 1, "message": "hi", "mode": "later" }),
-            )
+        let missing_message = SendSubagentTool::new(Arc::new(StubBackend))
+            .execute(&ctx(), json!({ "sub_agent_id": 1 }))
             .await;
-        assert!(bad_mode.is_error);
-        assert!(!bad_mode.conclude_turn);
+        assert!(missing_message.is_error);
+        assert!(!missing_message.conclude_turn);
     }
 }

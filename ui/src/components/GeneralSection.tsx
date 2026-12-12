@@ -69,6 +69,9 @@ export function GeneralSection({
   const [onInterrupt, setOnInterrupt] = useState<"stop" | "message">(
     settings.onInterrupt === "message" ? "message" : "stop",
   );
+  const [imageRead, setImageRead] = useState<"tool" | "direct">(
+    settings.imageRead === "direct" ? "direct" : "tool",
+  );
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     normalizeTranscriptView(settings.transcriptView),
   );
@@ -83,12 +86,14 @@ export function GeneralSection({
   const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
   const [onCrashTasksSaving, setOnCrashTasksSaving] = useState(false);
   const [onInterruptSaving, setOnInterruptSaving] = useState(false);
+  const [imageReadSaving, setImageReadSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [workdirError, setWorkdirError] = useState("");
   const [busyError, setBusyError] = useState("");
   const [afterDispatchError, setAfterDispatchError] = useState("");
   const [onCrashTasksError, setOnCrashTasksError] = useState("");
   const [onInterruptError, setOnInterruptError] = useState("");
+  const [imageReadError, setImageReadError] = useState("");
   const [transcriptError, setTranscriptError] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
@@ -125,6 +130,10 @@ export function GeneralSection({
   useEffect(() => {
     setOnInterrupt(settings.onInterrupt === "message" ? "message" : "stop");
   }, [settings.onInterrupt]);
+
+  useEffect(() => {
+    setImageRead(settings.imageRead === "direct" ? "direct" : "tool");
+  }, [settings.imageRead]);
 
   useEffect(() => {
     setTranscriptView(normalizeTranscriptView(settings.transcriptView));
@@ -247,6 +256,23 @@ export function GeneralSection({
       setOnInterruptError(errorText(saveError));
     } finally {
       setOnInterruptSaving(false);
+    }
+  };
+
+  const saveImageRead = async (next: "tool" | "direct") => {
+    if (imageReadSaving || next === imageRead) return;
+    const previous = imageRead;
+    setImageRead(next);
+    setImageReadSaving(true);
+    setImageReadError("");
+    try {
+      const saved = await transport.saveAppearance({ imageRead: next });
+      onSaved({ ...settings, imageRead: saved.imageRead ?? next });
+    } catch (saveError) {
+      setImageRead(previous);
+      setImageReadError(errorText(saveError));
+    } finally {
+      setImageReadSaving(false);
     }
   };
 
@@ -452,6 +478,30 @@ export function GeneralSection({
         </div>
         {onInterruptError ? (
           <div className="settings-error">{onInterruptError}</div>
+        ) : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.imageRead")}</h3>
+            <p className="settings-hint">{t("agent.imageReadHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("agent.imageRead")}
+            value={imageRead}
+            disabled={imageReadSaving}
+            onChange={(event) =>
+              void saveImageRead(event.target.value === "direct" ? "direct" : "tool")
+            }
+          >
+            <option value="tool">{t("agent.imageRead.tool")}</option>
+            <option value="direct">{t("agent.imageRead.direct")}</option>
+          </select>
+        </div>
+        {imageReadError ? (
+          <div className="settings-error">{imageReadError}</div>
         ) : null}
       </section>
 
