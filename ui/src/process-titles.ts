@@ -4,8 +4,9 @@
  * the active translator; a group is titled by the kinds of work it contains,
  * not by a step count.
  */
+import { toolPresentation } from "./format.ts";
 import type { Translator } from "./locale/translate.ts";
-import type { Step } from "./types";
+import type { Step, ToolStep } from "./types";
 
 export type ProcessKind =
   | "thinking"
@@ -172,10 +173,32 @@ function rankedKinds(steps: Step[]): { kind: ProcessKind; count: number }[] {
     );
 }
 
+/**
+ * The label for one settled kind. The generic `tools` bucket reads as the
+ * tool's own human title when every such step is the same tool, so a lone
+ * `date` becomes 获取时间 instead of 已调用工具.
+ */
+function doneLabel(kind: ProcessKind, steps: Step[], t: Translator): string {
+  if (kind !== "tools") return t(DONE[kind]);
+  const tools = steps.filter(
+    (step): step is ToolStep =>
+      step.kind === "tool" && processKind(step) === "tools",
+  );
+  const names = new Set(tools.map((step) => step.name));
+  if (names.size !== 1) return t(DONE.tools);
+  const step = tools[0];
+  if (!step) return t(DONE.tools);
+  return (
+    step.title || toolPresentation(step.name, step.args, false, step.content, t).title
+  );
+}
+
 /** The settled group title, composed from its first three kinds. */
 export function groupTitle(steps: Step[], t: Translator): string {
   const counts = rankedKinds(steps);
-  const labels = counts.slice(0, 3).map(({ kind }) => t(DONE[kind]));
+  const labels = counts
+    .slice(0, 3)
+    .map(({ kind }) => doneLabel(kind, steps, t));
   const first = labels[0];
   if (first === undefined) return t(DONE.thinking);
   const second = labels[1];

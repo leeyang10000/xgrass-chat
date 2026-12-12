@@ -2443,7 +2443,9 @@ button {
 }
 
 .row-body {
-  margin: 0 0 0 22px;
+  /* Text lines up under the title at 22px, matching `.thinkBody`; the card
+     itself starts 10px earlier so its padding does not shift the content. */
+  margin: 0 0 0 calc(12px + var(--dsh-content-font-delta, 0px));
   padding: 8px 10px;
   border-radius: 10px;
   background: var(--code-bg);
@@ -2475,6 +2477,8 @@ button {
 
 .row-body pre {
   margin: 0 0 8px;
+  max-height: 240px;
+  overflow: auto;
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.55;
@@ -2486,13 +2490,56 @@ button {
   margin-bottom: 0;
 }
 
+/* A search's query/path caption above its unchanged monospace output. */
+.row-body .tool-caption {
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+  color: var(--tertiary);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+/* JSON results as key-value rows rather than a raw dump. */
+.row-body .result-fields {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+
+.row-body .result-field {
+  display: grid;
+  grid-template-columns: minmax(64px, max-content) minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+}
+
+.row-body .result-field dt {
+  color: var(--caption);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.row-body .result-field dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.row-body .result-field[data-primary] dd {
+  color: var(--text);
+  font-weight: 500;
+}
+
 /* Terminal presentation for bash/pwsh: the command above the output, then the
    exit state. */
 .tool-terminal {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: -8px -10px;
+  /* No negative margin: the terminal starts at the same 22px as the title and
+     every other expanded body. */
+  margin: 0;
   padding: 8px 10px;
   border-radius: 10px;
   background: #1c1e22;
