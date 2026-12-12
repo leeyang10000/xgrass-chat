@@ -501,3 +501,29 @@ test("a later preview round opens a new process group after tools", () => {
     assert.equal(second.steps[0]?.kind, "thinking");
   }
 });
+
+test("a user row after the settled assistant opens a fresh assistant for the next round", () => {
+  const settled = { ...newAssistant(), live: false, finalized: true };
+  const entries: Entry[] = [
+    settled,
+    {
+      kind: "user",
+      id: "user-1",
+      text: "改成先检查明天的安排",
+      timestamp: 1,
+      attachments: [],
+    },
+  ];
+  const next = continueLatestAssistant(entries, (assistant) =>
+    startContinuedTurn(assistant),
+  );
+  assert.equal(next.length, 3);
+  assert.equal(next[1].kind, "user");
+  // The cut-off reply stays settled; the new round lives below the user row.
+  const first = assistantAt(next, 0);
+  assert.equal(first.live, false);
+  assert.equal(first.finalized, true);
+  const second = assistantAt(next, 2);
+  assert.equal(second.live, true);
+  assert.notEqual(second.id, first.id);
+});

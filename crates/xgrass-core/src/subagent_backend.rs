@@ -533,6 +533,11 @@ impl SubAgentRuntime {
             // finish the task on its own.
             let token = handle.cancel_token();
             let result = run_until_cancelled(&token, agent.run()).await;
+            if result.is_none() {
+                // The dropped run never wrote its own `turn/end`; close the
+                // cut-off round so the transcript and live view end it here.
+                agent.close_interrupted_turn();
+            }
             if handle.is_cancelled() {
                 if handle.resume_if_steering(&mut agent) {
                     continue;
@@ -777,7 +782,7 @@ impl SubagentBackend for SubAgentRuntime {
             .external
             .lock()
             .expect("child external lock")
-            .push((agent_message("lead", message), SendMode::NextTurn));
+            .push((Message::user(message), SendMode::NextTurn));
         handle.steering.store(true, Ordering::SeqCst);
         handle.cancel_token().cancel();
         handle.notify.notify_one();
@@ -790,6 +795,7 @@ impl SubagentBackend for SubAgentRuntime {
                 "childId": handle.session_id,
                 "status": status,
                 "event": "message",
+                "text": message,
             }),
         });
         Ok(json!({
