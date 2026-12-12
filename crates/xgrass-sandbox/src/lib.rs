@@ -192,6 +192,34 @@ impl Sandbox {
         }
     }
 
+    /// Wrap one already-resolved argv so the child runs under the current
+    /// confinement. `danger-full-access` has no wrapped form: the caller spawns
+    /// the command verbatim. Windows has no argv runner today (it uses a
+    /// restricted token), so confined calls fail closed here.
+    pub fn confine(&self, spec: &CommandSpec) -> Result<(PathBuf, Vec<String>), ExecError> {
+        if self.inner.mode == SandboxMode::DangerFullAccess {
+            return Err(ExecError::unavailable(
+                "danger-full-access is executed by the inner environment",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let _ = spec;
+            Err(ExecError::unavailable(
+                "this sandbox mode on Windows has no argv wrapper; refusing to run unconfined",
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            posix::wrap(
+                self.inner.mode,
+                &self.inner.workspace,
+                self.inner.temp.as_deref(),
+                spec,
+            )
+        }
+    }
+
     /// Run one command under the current mode. `danger-full-access` is handled
     /// by the caller (the inner environment's own spawn is used verbatim).
     pub async fn exec<OnOut, OnErr>(
@@ -206,33 +234,25 @@ impl Sandbox {
         OnOut: FnMut(&str) + Send,
         OnErr: FnMut(&str) + Send,
     {
-        match self.inner.mode {
-            SandboxMode::DangerFullAccess => Err(ExecError::unavailable(
+        if self.inner.mode == SandboxMode::DangerFullAccess {
+            return Err(ExecError::unavailable(
                 "danger-full-access is executed by the inner environment",
-            )),
-            mode => {
-                #[cfg(windows)]
-                {
-                    let sandbox = self.inner.windows.as_ref().ok_or_else(|| {
-                        ExecError::unavailable("Windows sandbox was not initialized")
-                    })?;
-                    windows::exec(sandbox, mode, spec, timeout, cancel, on_stdout, on_stderr).await
-                }
-                #[cfg(not(windows))]
-                {
-                    posix::exec(
-                        mode,
-                        &self.inner.workspace,
-                        self.inner.temp.as_deref(),
-                        spec,
-                        timeout,
-                        cancel,
-                        on_stdout,
-                        on_stderr,
-                    )
-                    .await
-                }
-            }
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let mode = self.inner.mode;
+            let sandbox = self
+                .inner
+                .windows
+                .as_ref()
+                .ok_or_else(|| ExecError::unavailable("Windows sandbox was not initialized"))?;
+            windows::exec(sandbox, mode, spec, timeout, cancel, on_stdout, on_stderr).await
+        }
+        #[cfg(not(windows))]
+        {
+            let (program, args) = self.confine(&spec)?;
+            posix::exec(&program, &args, spec, timeout, cancel, on_stdout, on_stderr).await
         }
     }
 }
@@ -300,6 +320,57 @@ mod tests {
         let created = create_temp_in(&[blocked, fallback.clone()], "xgrass-sandbox-test").unwrap();
         assert!(created.starts_with(&fallback));
         assert!(created.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shell_spec(cwd: &Path) -> CommandSpec {
+        CommandSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "true".into()],
+            cwd: cwd.to_path_buf(),
+            env: Default::default(),
+            inherit_env: true,
+            msys: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_wraps_the_shell_argv_with_a_runner() {
+        let dir = temp_workspace();
+        let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &dir).unwrap();
+        match sandbox.confine(&shell_spec(&dir)) {
+            Ok((program, args)) => {
+                let name = program
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                assert!(
+                    matches!(name, "sandbox-exec" | "bwrap" | "landlock-run"),
+                    "runner={name}"
+                );
+                assert!(
+                    args.ends_with(&[
+                        "--".to_string(),
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "true".to_string()
+                    ]),
+                    "args={args:?}"
+                );
+            }
+            // A host without a confinement runner must fail closed.
+            Err(error) => assert_eq!(error.kind, ExecErrorKind::Unavailable),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_access_has_no_confined_argv() {
+        let dir = temp_workspace();
+        let sandbox = Sandbox::new(SandboxMode::DangerFullAccess, &dir).unwrap();
+        let error = sandbox.confine(&shell_spec(&dir)).unwrap_err();
+        assert_eq!(error.kind, ExecErrorKind::Unavailable);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
