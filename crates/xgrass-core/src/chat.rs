@@ -5931,13 +5931,17 @@ mod tests {
             .set_sub_agent_status(sub.id, "working")
             .unwrap();
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
-        let (external, cancel) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        let (external, cancel, steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
         let mut events = service.subscribe();
+        // Pretend a lead follow-up had already marked the loop for steering;
+        // an explicit interrupt must clear that and still stop the task.
+        steering.store(true, Ordering::SeqCst);
 
         let result = runtime.interrupt(sub.id).await.unwrap();
 
         assert_eq!(result["live"], true);
-        assert!(cancel.is_cancelled());
+        assert!(cancel.lock().unwrap().is_cancelled());
+        assert!(!steering.load(Ordering::SeqCst));
         assert!(external.lock().unwrap().is_empty());
         assert_eq!(
             service.inner.classes.get_task(task.id).unwrap().status,
@@ -6068,11 +6072,11 @@ mod tests {
             )
             .unwrap();
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
-        let (external, cancel) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        let (external, cancel, _steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
 
         runtime.interrupt(sub.id).await.unwrap();
 
-        assert!(!cancel.is_cancelled());
+        assert!(!cancel.lock().unwrap().is_cancelled());
         let inbox = external.lock().unwrap();
         assert_eq!(inbox.len(), 1);
         assert!(inbox[0].0.text("\n").contains("用户要求停止当前任务"));
@@ -6082,6 +6086,60 @@ mod tests {
             "running"
         );
         assert_eq!(runtime.interrupt_mode(), "message");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_working_worker_cancels_the_step_and_queues_a_new_turn() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("send-steer").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+        let (external, cancel, steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
+
+        let result = runtime
+            .send(sub.id, "also check tomorrow", "now")
+            .await
+            .unwrap();
+
+        assert_eq!(result["delivered"], true);
+        // The live step is cancelled, but the flag tells the loop to resume
+        // with a fresh token instead of settling the task as interrupted.
+        assert!(cancel.lock().unwrap().is_cancelled());
+        assert!(steering.load(Ordering::SeqCst));
+        let inbox = external.lock().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].1, SendMode::NextTurn);
+        assert!(inbox[0].0.text("\n").contains("also check tomorrow"));
+        assert_eq!(
+            service.inner.classes.get_task(task.id).unwrap().status,
+            "running"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6114,13 +6172,13 @@ mod tests {
             .create_task(class.id, second.id, "two")
             .unwrap();
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
-        let (_, first_cancel) = runtime.install_test_live(first.id, "agent-1", first_task.id);
-        let (_, second_cancel) = runtime.install_test_live(second.id, "agent-2", second_task.id);
+        let (_, first_cancel, _) = runtime.install_test_live(first.id, "agent-1", first_task.id);
+        let (_, second_cancel, _) = runtime.install_test_live(second.id, "agent-2", second_task.id);
 
         service.abort();
 
-        assert!(first_cancel.is_cancelled());
-        assert!(second_cancel.is_cancelled());
+        assert!(first_cancel.lock().unwrap().is_cancelled());
+        assert!(second_cancel.lock().unwrap().is_cancelled());
         assert_eq!(
             service
                 .inner
@@ -6178,16 +6236,15 @@ mod tests {
             .unwrap();
         let (orchestrator, cancel) = {
             let runtime = service.inner.runtime.read().unwrap();
-            let (_, cancel) =
-                runtime
-                    .subagents
-                    .install_test_live(sub.id, "agent-1", task.id);
+            let (_, cancel, _) = runtime
+                .subagents
+                .install_test_live(sub.id, "agent-1", task.id);
             (runtime.orchestrator.clone(), cancel)
         };
 
         orchestrator.delete_agent(sub.id).await.unwrap();
 
-        assert!(cancel.is_cancelled());
+        assert!(cancel.lock().unwrap().is_cancelled());
         let _ = std::fs::remove_dir_all(root);
     }
 

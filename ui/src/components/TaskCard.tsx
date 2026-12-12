@@ -13,7 +13,8 @@ import { TaskPreview } from "./TaskPreview";
 export function TaskCard({ card }: { card: TaskCardModel }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
-  const title = card.task.trim() || `#${card.taskId}`;
+  const taskText = card.task.trim();
+  const title = taskText ? `#${card.taskId} ${taskText}` : `#${card.taskId}`;
   const live = card.status === "pending" || card.status === "running" || card.status === "waiting_user";
   return (
     <>

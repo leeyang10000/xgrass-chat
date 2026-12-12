@@ -80,9 +80,53 @@ struct LiveHandle {
     task_id: Arc<AtomicI64>,
     external: Arc<Mutex<Vec<(Message, SendMode)>>>,
     notify: Arc<Notify>,
-    cancel: CancellationToken,
+    /// Replaceable so a steering send can cancel the live step and hand the
+    /// loop a fresh token for the queued follow-up turn.
+    cancel: Arc<Mutex<CancellationToken>>,
+    /// Set when a lead message cancelled the live step. The child loop then
+    /// continues instead of ending the task as interrupted.
+    steering: Arc<AtomicBool>,
     progress: Arc<RunProgress>,
 }
+
+impl LiveHandle {
+    /// The token the loop is currently observing.
+    fn cancel_token(&self) -> CancellationToken {
+        self.cancel.lock().expect("child cancel lock").clone()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .lock()
+            .expect("child cancel lock")
+            .is_cancelled()
+    }
+
+    /// A cancelled step resumes when it was interrupted by a lead message:
+    /// install a fresh token and return true. A real stop returns false.
+    fn resume_if_steering(&self, agent: &mut AgentLoop) -> bool {
+        if !self.steering.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        let fresh = CancellationToken::new();
+        *self.cancel.lock().expect("child cancel lock") = fresh.clone();
+        agent.set_cancel_token(fresh);
+        // An abort mid-stream can leave a tool call without its result. Close
+        // it before the follow-up turn so the provider accepts the transcript.
+        if let Err(error) = repair_dangling_tool_calls(agent.session_mut()) {
+            warn!("repair steering task {}: {error}", self.sub_agent_id);
+        }
+        true
+    }
+}
+
+/// The inbox, cancel token and steering flag of a fake live loop.
+#[cfg(test)]
+type TestLive = (
+    Arc<Mutex<Vec<(Message, SendMode)>>>,
+    Arc<Mutex<CancellationToken>>,
+    Arc<AtomicBool>,
+);
 
 /// One live worker set. Owns class snapshots and child sessions.
 pub struct SubAgentRuntime {
@@ -359,7 +403,7 @@ impl SubAgentRuntime {
             task_tools,
         );
 
-        let cancel = CancellationToken::new();
+        let cancel = Arc::new(Mutex::new(CancellationToken::new()));
         let handle = LiveHandle {
             sub_agent_id: sub.id,
             name: sub.name.clone(),
@@ -368,6 +412,7 @@ impl SubAgentRuntime {
             external: external.clone(),
             notify: notify.clone(),
             cancel: cancel.clone(),
+            steering: Arc::new(AtomicBool::new(false)),
             progress,
         };
         self.live
@@ -411,7 +456,7 @@ impl SubAgentRuntime {
         .ok()
         .and_then(|resolved| resolved.wire);
         agent.set_reasoning_effort(effort);
-        agent.set_cancel_token(cancel.clone());
+        agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
         if class.tools.iter().any(|tool| tool == "memory") {
             agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
         }
@@ -453,26 +498,39 @@ impl SubAgentRuntime {
         let mut outcome = "completed";
         let mut nudges = 0u32;
         loop {
-            if handle.cancel.is_cancelled() {
+            if handle.is_cancelled() {
+                if handle.resume_if_steering(&mut agent) {
+                    continue;
+                }
                 outcome = "interrupted";
                 break;
             }
             agent.drain_external_into_inbox();
             if !agent.has_pending() {
+                let token = handle.cancel_token();
                 tokio::select! {
-                    _ = handle.cancel.cancelled() => {
+                    _ = token.cancelled() => {
+                        if handle.resume_if_steering(&mut agent) {
+                            continue;
+                        }
                         outcome = "interrupted";
                         break;
                     }
                     _ = handle.notify.notified() => continue,
                 }
             }
-            if handle.cancel.is_cancelled() {
+            if handle.is_cancelled() {
+                if handle.resume_if_steering(&mut agent) {
+                    continue;
+                }
                 outcome = "interrupted";
                 break;
             }
             let result = agent.run().await;
-            if handle.cancel.is_cancelled() {
+            if handle.is_cancelled() {
+                if handle.resume_if_steering(&mut agent) {
+                    continue;
+                }
                 outcome = "interrupted";
                 break;
             }
@@ -700,18 +758,19 @@ impl SubagentBackend for SubAgentRuntime {
             .get_sub_agent(sub_agent_id)
             .map(|record| record.status)
             .unwrap_or_else(|_| "sleeping".into());
-        // Delivery is immediate: a working worker sees the message at its next
-        // step, a sleeping one picks it up when the loop turns again.
-        let send_mode = if status == "working" {
-            SendMode::NextStep
-        } else {
-            SendMode::NextTurn
-        };
+        // A working worker has its live step cancelled so the message lands
+        // right away; the queued NextTurn becomes the first message of the
+        // resumed run. A sleeping worker just reads it when the loop turns.
+        let working = status == "working";
         handle
             .external
             .lock()
             .expect("child external lock")
-            .push((agent_message("lead", message), send_mode));
+            .push((agent_message("lead", message), SendMode::NextTurn));
+        if working {
+            handle.steering.store(true, Ordering::SeqCst);
+            handle.cancel_token().cancel();
+        }
         handle.notify.notify_one();
         let task_id = handle.task_id.load(Ordering::SeqCst);
         let _ = self.env.events.send(ChatEvent::Subagent {
@@ -877,17 +936,18 @@ impl SubAgentRuntime {
         }
     }
 
-    /// Install a fake live loop for interrupt tests. Returns its inbox and
-    /// cancel token so a test can observe the chosen path.
+    /// Install a fake live loop for interrupt tests. Returns its inbox,
+    /// cancel token and steering flag so a test can observe the chosen path.
     #[cfg(test)]
     pub(crate) fn install_test_live(
         &self,
         sub_agent_id: i64,
         name: &str,
         task_id: i64,
-    ) -> (Arc<Mutex<Vec<(Message, SendMode)>>>, CancellationToken) {
+    ) -> TestLive {
         let external = Arc::new(Mutex::new(Vec::new()));
-        let cancel = CancellationToken::new();
+        let cancel = Arc::new(Mutex::new(CancellationToken::new()));
+        let steering = Arc::new(AtomicBool::new(false));
         self.live.lock().expect("live agents lock").insert(
             sub_agent_id,
             LiveHandle {
@@ -898,10 +958,11 @@ impl SubAgentRuntime {
                 external: external.clone(),
                 notify: Arc::new(Notify::new()),
                 cancel: cancel.clone(),
+                steering: steering.clone(),
                 progress: Arc::new(RunProgress::default()),
             },
         );
-        (external, cancel)
+        (external, cancel, steering)
     }
 
     /// Interrupt every live worker. The stop button and `abort` use this same
@@ -923,6 +984,9 @@ impl SubAgentRuntime {
     /// interrupted; `message` asks the worker to wrap up on its own and leaves
     /// the task running until it reports.
     fn interrupt_handle(&self, handle: LiveHandle) {
+        // A follow-up send may have a steering cancel in flight. An explicit
+        // interrupt must win, otherwise the worker would be revived.
+        handle.steering.store(false, Ordering::SeqCst);
         if self.interrupt_stop.load(Ordering::SeqCst) {
             self.stop_handle(handle);
             return;
@@ -945,7 +1009,8 @@ impl SubAgentRuntime {
     /// General "tell it to wrap up" setting.
     fn stop_handle(&self, handle: LiveHandle) {
         let task_id = handle.task_id.load(Ordering::SeqCst);
-        handle.cancel.cancel();
+        handle.steering.store(false, Ordering::SeqCst);
+        handle.cancel_token().cancel();
         self.resolve_pending_for(handle.sub_agent_id);
         let _ = self.classes.set_task_status(task_id, "interrupted");
         let _ = self
@@ -1464,7 +1529,7 @@ fn repair_dangling_tool_calls(session: &mut Session) -> Result<(), String> {
         let message = Message::tool_result(
             &call_id,
             vec![ContentBlock::text(
-                "This tool call did not finish because the application exited. Treat its outcome as unknown; run it again if you still need the result.",
+                "This tool call did not finish because the run was interrupted. Treat its outcome as unknown; run it again if you still need the result.",
             )],
             true,
         );
