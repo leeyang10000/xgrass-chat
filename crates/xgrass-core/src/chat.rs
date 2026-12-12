@@ -3311,6 +3311,7 @@ impl QuestionAsker for MainQuestionAsker {
         // A pending worker question is relayed verbatim. Without one the lead
         // may ask the user directly; its own `questions` argument is the card.
         let pending = self.bridge.snapshot();
+        let relayed = pending.is_some();
         let list = match &pending {
             Some(pending) => pending.questions.clone(),
             None => {
@@ -3363,6 +3364,7 @@ impl QuestionAsker for MainQuestionAsker {
             "answers": reply.answers,
             "unanswered": unanswered,
             "reason": reply.reason,
+            "relayed": relayed,
         }))
     }
 }
@@ -3869,6 +3871,10 @@ fn main_system_prompt(config: &Config) -> String {
          - Use `dispatch_task` for new work. A task card appears in the transcript; open it to \
          follow the worker's execution. Use `send_subagent` for follow-ups: queue waits for the \
          next turn and now steers the next step.\n\
+         - After `dispatch_task` or `send_subagent` the worker runs on its own and the task card is \
+         the live view. Do not wait, poll, or keep thinking about it; end your turn. Put any \
+         acknowledgment in the same message as the tool call, not in a later one. After relaying a \
+         worker question with `ask_user_question`, stop as well: the answer already wakes the worker.\n\
          - Use `ask_user_question` yourself when you need a detail or decision only the user can \
          supply, such as which city to check; do not guess.\n\
          - When a sub-agent asks a question you receive a notice. Immediately call \
@@ -4912,6 +4918,11 @@ mod tests {
         assert!(prompt.contains("ask_user_question"));
         assert!(prompt.contains("Use `ask_user_question` yourself"));
         assert!(prompt.contains("never rewrite, merge or answer them yourself"));
+        assert!(
+            prompt.contains("After `dispatch_task` or `send_subagent` the worker runs on its own")
+        );
+        assert!(prompt.contains("Do not wait, poll, or keep thinking"));
+        assert!(prompt.contains("After relaying a worker question"));
         assert!(prompt.contains("Never tell the user you lack a shell"));
         assert!(prompt.contains("never ask the user to open or paste a workspace file"));
         assert!(prompt.contains("point at the task card"));
@@ -5240,6 +5251,7 @@ mod tests {
             .unwrap();
         let result = task.await.unwrap().unwrap();
         assert_eq!(result["unanswered"], false);
+        assert_eq!(result["relayed"], false);
         assert_eq!(result["answers"][0]["selected"][0], "北京");
         assert!(bridge.snapshot().is_none());
     }
@@ -5278,6 +5290,7 @@ mod tests {
             .unwrap();
         let result = task.await.unwrap().unwrap();
         assert_eq!(result["reason"], "skipped");
+        assert_eq!(result["relayed"], true);
         assert_eq!(worker_rx.await.unwrap().reason.as_deref(), Some("skipped"));
     }
 
