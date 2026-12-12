@@ -191,8 +191,7 @@ pub fn build(
                             .get("compactedCount")
                             .and_then(Value::as_u64)
                             .unwrap_or(0) as usize,
-                        summary: xgrass_harness::compaction::summary_body(&text)
-                            .unwrap_or(text),
+                        summary: xgrass_harness::compaction::summary_body(&text).unwrap_or(text),
                     });
                     continue;
                 }

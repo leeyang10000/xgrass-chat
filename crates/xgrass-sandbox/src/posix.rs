@@ -280,10 +280,7 @@ fn failed_runner(program: &Path, exit_code: i32, stderr: &str) -> bool {
         "bwrap" => stderr.lines().any(|line| line.contains("bwrap: ")),
         "sandbox-exec" => stderr.lines().any(|line| line.contains("sandbox-exec: ")),
         "landlock-run" => {
-            exit_code == 125
-                && stderr
-                    .lines()
-                    .any(|line| line.contains("landlock-run: "))
+            exit_code == 125 && stderr.lines().any(|line| line.contains("landlock-run: "))
         }
         _ => false,
     }
@@ -427,10 +424,7 @@ fn seatbelt_profile(mode: SandboxMode, workspace: &Path, temp: Option<&Path>) ->
 
 #[cfg(target_os = "macos")]
 fn sbpl_string(path: &str) -> String {
-    format!(
-        "\"{}\"",
-        path.replace('\\', "\\\\").replace('"', "\\\"")
-    )
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {
@@ -475,16 +469,19 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn bwrap_read_only_binds_the_root_read_only() {
-        let args = bwrap_args(
-            SandboxMode::ReadOnly,
-            Path::new("/work"),
-            None,
-            &spec(),
-        );
-        assert!(args.windows(3).any(|window| window == ["--ro-bind", "/", "/"]));
-        assert!(args.windows(2).any(|window| window == ["--die-with-parent", "--"]));
+        let args = bwrap_args(SandboxMode::ReadOnly, Path::new("/work"), None, &spec());
+        assert!(args
+            .windows(3)
+            .any(|window| window == ["--ro-bind", "/", "/"]));
+        assert!(args
+            .windows(2)
+            .any(|window| window == ["--die-with-parent", "--"]));
         assert!(!args.contains(&"--bind".to_string()));
-        assert!(args.ends_with(&["--".to_string(), "/bin/echo".to_string(), "hello world".to_string()]));
+        assert!(args.ends_with(&[
+            "--".to_string(),
+            "/bin/echo".to_string(),
+            "hello world".to_string()
+        ]));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -496,10 +493,15 @@ mod tests {
             Some(Path::new("/var/tmp/xgrass-session")),
             &spec(),
         );
-        assert!(args.windows(3).any(|window| window == ["--bind", "/work", "/work"]));
         assert!(args
             .windows(3)
-            .any(|window| window == ["--bind", "/var/tmp/xgrass-session", "/var/tmp/xgrass-session"]));
+            .any(|window| window == ["--bind", "/work", "/work"]));
+        assert!(args.windows(3).any(|window| window
+            == [
+                "--bind",
+                "/var/tmp/xgrass-session",
+                "/var/tmp/xgrass-session"
+            ]));
         assert!(args.windows(2).any(|window| window == ["--tmpfs", "/tmp"]));
     }
 
@@ -508,7 +510,9 @@ mod tests {
     fn landlock_read_only_grants_dev_null_only() {
         let args = landlock_args(SandboxMode::ReadOnly, Path::new("/work"), None, &spec());
         assert!(args.windows(2).any(|window| window == ["--ro", "/"]));
-        assert!(args.windows(2).any(|window| window == ["--rw", "/dev/null"]));
+        assert!(args
+            .windows(2)
+            .any(|window| window == ["--rw", "/dev/null"]));
         assert_eq!(args.iter().filter(|arg| *arg == "--rw").count(), 1);
     }
 
@@ -517,10 +521,8 @@ mod tests {
     async fn aborting_a_confined_command_returns_quickly() {
         use crate::error::ExecErrorKind;
 
-        let workspace = std::env::temp_dir().join(format!(
-            "xgrass-sandbox-abort-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let workspace =
+            std::env::temp_dir().join(format!("xgrass-sandbox-abort-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
         let command = CommandSpec {
             program: PathBuf::from("/bin/sh"),
@@ -568,9 +570,21 @@ mod tests {
 
     #[test]
     fn runner_failure_signatures_are_recognized() {
-        assert!(failed_runner(Path::new("/usr/bin/bwrap"), 1, "bwrap: setup failed"));
-        assert!(!failed_runner(Path::new("/usr/bin/bwrap"), 0, "bwrap: setup failed"));
-        assert!(!failed_runner(Path::new("/usr/bin/bwrap"), 1, "ordinary error"));
+        assert!(failed_runner(
+            Path::new("/usr/bin/bwrap"),
+            1,
+            "bwrap: setup failed"
+        ));
+        assert!(!failed_runner(
+            Path::new("/usr/bin/bwrap"),
+            0,
+            "bwrap: setup failed"
+        ));
+        assert!(!failed_runner(
+            Path::new("/usr/bin/bwrap"),
+            1,
+            "ordinary error"
+        ));
         assert!(failed_runner(
             Path::new("/usr/bin/sandbox-exec"),
             1,
@@ -588,4 +602,3 @@ mod tests {
         ));
     }
 }
-

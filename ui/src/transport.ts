@@ -180,6 +180,19 @@ export const transport = {
     await request("/api/abort", { method: "POST", body: "{}" });
   },
 
+  /** Compact the current session now, outside the pressure threshold. */
+  async compact(): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_compact");
+      return;
+    }
+    const data = await request<{ ok?: boolean; error?: string }>("/api/compact", {
+      method: "POST",
+      body: "{}",
+    });
+    if (data && data.ok === false) throw new Error(data.error || "压缩失败");
+  },
+
   /** Resolve one pending sandbox escalation from the composer overlay. */
   async answerApproval(requestId: string, allowed: boolean): Promise<void> {
     if (isTauri) {

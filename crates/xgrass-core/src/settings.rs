@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{normalize_or_create_dir, parse_thinking, Config};
 use crate::db::Db;
+use xgrass_harness::llm::{ModelProfile, ProviderRoute};
 use xgrass_sandbox::SandboxMode;
 
 /// The id older builds used for the built-in DeepSeek row. New databases start
@@ -185,6 +186,15 @@ pub struct Settings {
     pub http_proxy: Option<String>,
     /// User-selected context ceiling in K tokens (8–1024, step 8).
     pub context_size_k: Option<u32>,
+    /// Work-details presentation: `compact`, `standard`, `detailed` or
+    /// `verbose`; absent means detailed.
+    pub transcript_view: Option<String>,
+    /// When a completed turn folds its process: `completion` or `next-input`;
+    /// absent means completion.
+    pub collapse_timing: Option<String>,
+    /// Replies kept visible in a folded turn: `all` or `final`; absent means
+    /// all.
+    pub folded_replies: Option<String>,
 }
 
 impl Settings {
@@ -226,6 +236,24 @@ impl Settings {
                 if matches!(size, 12 | 13 | 14 | 15 | 16 | 18) {
                     self.font_size = Some(size.to_string());
                 }
+            }
+        }
+        if let Some(value) = nonempty(&patch.transcript_view) {
+            if matches!(
+                value.as_str(),
+                "compact" | "standard" | "detailed" | "verbose"
+            ) {
+                self.transcript_view = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.collapse_timing) {
+            if matches!(value.as_str(), "completion" | "next-input") {
+                self.collapse_timing = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.folded_replies) {
+            if matches!(value.as_str(), "all" | "final") {
+                self.folded_replies = Some(value);
             }
         }
 
@@ -316,6 +344,32 @@ impl Settings {
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|size| matches!(size, 12 | 13 | 14 | 15 | 16 | 18))
             .unwrap_or(14)
+    }
+
+    /// The effective work-details presentation, defaulting to `detailed`.
+    pub fn transcript_view_name(&self) -> &'static str {
+        match self.transcript_view.as_deref() {
+            Some("compact") => "compact",
+            Some("standard") => "standard",
+            Some("verbose") => "verbose",
+            _ => "detailed",
+        }
+    }
+
+    /// When a completed turn folds its process, defaulting to `completion`.
+    pub fn collapse_timing_name(&self) -> &'static str {
+        match self.collapse_timing.as_deref() {
+            Some("next-input") => "next-input",
+            _ => "completion",
+        }
+    }
+
+    /// Replies kept visible in a folded turn, defaulting to `all`.
+    pub fn folded_replies_name(&self) -> &'static str {
+        match self.folded_replies.as_deref() {
+            Some("final") => "final",
+            _ => "all",
+        }
     }
 
     pub fn provider_views(&self) -> Vec<ProviderView> {
@@ -433,6 +487,56 @@ impl Settings {
         }
 
         changed
+    }
+
+    /// Rebuild the route and profile for one stored provider/model pair.
+    ///
+    /// Compaction uses this to summarize with the model that last answered even
+    /// after the active selection moved on. A deleted provider, missing
+    /// credential, or unresolvable endpoint yields `None` so the caller can
+    /// fall back to the current route.
+    pub fn route_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<(ProviderRoute, ModelProfile)> {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return None;
+        }
+        let provider = self.provider(provider_id)?;
+        let api_key = nonempty(&provider.api_key)
+            .and_then(|key| sanitize_api_key(&key))
+            .or_else(|| {
+                env_value(provider_env_names(provider)).and_then(|key| sanitize_api_key(&key))
+            })?;
+        let base_url = resolve_base_url(provider, Some(model_id))?;
+        let api = crate::provider_catalog::model_api(provider_id, model_id)
+            .unwrap_or("openai-completions")
+            .to_string();
+        let window = crate::provider_catalog::model_context_window(provider_id, model_id)
+            .unwrap_or(128_000)
+            .max(1);
+        let max_tokens = crate::provider_catalog::model_max_tokens(provider_id, model_id)
+            .unwrap_or(8_192)
+            .min(window);
+        Some((
+            ProviderRoute {
+                id: provider.id.clone(),
+                api,
+                base_url,
+                api_key,
+                headers: Vec::new(),
+                retry_mode: provider.retry_mode.clone(),
+            },
+            ModelProfile {
+                id: model_id.to_string(),
+                context_window: Some(window),
+                max_tokens: Some(max_tokens),
+                supports_images: false,
+                supports_reasoning: false,
+            },
+        ))
     }
 
     /// Apply the stored values (after the environment has been read).
@@ -899,6 +1003,35 @@ mod tests {
     }
 
     #[test]
+    fn transcript_display_settings_merge_with_valid_values() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.transcript_view_name(), "detailed");
+        assert_eq!(settings.collapse_timing_name(), "completion");
+        assert_eq!(settings.folded_replies_name(), "all");
+
+        settings.merge(Settings {
+            transcript_view: Some("verbose".into()),
+            collapse_timing: Some("next-input".into()),
+            folded_replies: Some("final".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.transcript_view_name(), "verbose");
+        assert_eq!(settings.collapse_timing_name(), "next-input");
+        assert_eq!(settings.folded_replies_name(), "final");
+
+        // Unknown options keep the previous value instead of persisting junk.
+        settings.merge(Settings {
+            transcript_view: Some("maximal".into()),
+            collapse_timing: Some("later".into()),
+            folded_replies: Some("none".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.transcript_view_name(), "verbose");
+        assert_eq!(settings.collapse_timing_name(), "next-input");
+        assert_eq!(settings.folded_replies_name(), "final");
+    }
+
+    #[test]
     fn proxy_setting_overrides_the_environment_and_blank_means_direct() {
         let dir = temp_dir();
         let mut config = base_config(&dir);
@@ -1165,6 +1298,65 @@ mod tests {
             "hasKey": settings.web_search_has_key(),
         });
         assert!(view.get("key").is_none());
+    }
+
+    #[test]
+    fn route_profile_rebuilds_a_saved_provider() {
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "deepseek".into(),
+                display_name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.example".into(),
+                api_key: Some(" \"sk-key\" ".into()),
+                ..Provider::default()
+            }],
+            ..Settings::default()
+        };
+        let (route, profile) = settings
+            .route_profile("deepseek", "deepseek-flash")
+            .expect("resolvable route");
+        assert_eq!(route.id, "deepseek");
+        assert_eq!(route.api, "openai-completions");
+        assert_eq!(route.base_url, "https://api.deepseek.example");
+        assert_eq!(route.api_key, "sk-key");
+        assert_eq!(profile.id, "deepseek-flash");
+        assert!(profile.context_window.unwrap() > 0);
+        assert!(profile.max_tokens.unwrap() > 0);
+    }
+
+    #[test]
+    fn route_profile_refuses_a_deleted_provider_or_missing_key() {
+        let saved = Settings {
+            providers: vec![Provider {
+                id: "saved".into(),
+                display_name: "Saved".into(),
+                base_url: "https://saved.example".into(),
+                api_key: Some("sk".into()),
+                ..Provider::default()
+            }],
+            ..Settings::default()
+        };
+        assert!(saved.route_profile("deleted", "m").is_none());
+
+        let keyless = Settings {
+            providers: vec![Provider {
+                id: "keyless".into(),
+                base_url: "https://keyless.example".into(),
+                ..Provider::default()
+            }],
+            ..Settings::default()
+        };
+        assert!(keyless.route_profile("keyless", "m").is_none());
+
+        let endpointless = Settings {
+            providers: vec![Provider {
+                id: "endpointless".into(),
+                api_key: Some("sk".into()),
+                ..Provider::default()
+            }],
+            ..Settings::default()
+        };
+        assert!(endpointless.route_profile("endpointless", "m").is_none());
     }
 
     #[test]

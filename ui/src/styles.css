@@ -2079,6 +2079,13 @@ button {
   color: var(--secondary);
 }
 
+/* Verbose keeps the completed row visible but non-collapsible. */
+.turn-process.is-static,
+.turn-process.is-static:hover {
+  color: var(--tertiary);
+  cursor: default;
+}
+
 .turn-process[data-state="error"] {
   color: var(--red);
 }
@@ -6618,6 +6625,15 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .compact-live {
   color: var(--blue);
+}
+
+.compact-error-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  color: var(--red, #d9534f);
+  font-size: 12px;
 }
 
 .compact-summary {

@@ -19,6 +19,8 @@ pub struct SurfaceNode {
     pub tokens: u64,
     /// The protected initial `system/message` node.
     pub system: bool,
+    /// A `compact-checkpoint` user message from an earlier compaction.
+    pub checkpoint: bool,
 }
 
 /// Heuristic pressure of one request: system prompt, tools JSON, and every
@@ -87,6 +89,10 @@ pub fn measure(session: &Session, system_prompt: &str, tools: &[ToolSchema]) -> 
         }
         let tokens = estimate_message(&message);
         let system = event.kind == "system/message";
+        let checkpoint = matches!(
+            &message,
+            Message::User { source, .. } if source.kind == "compact-checkpoint"
+        );
         if !system {
             message_tokens += tokens;
         }
@@ -94,6 +100,7 @@ pub fn measure(session: &Session, system_prompt: &str, tools: &[ToolSchema]) -> 
             seq: *seq,
             tokens,
             system,
+            checkpoint,
         });
     }
     Measurement {
@@ -150,6 +157,23 @@ pub fn select_compactable_range(
     measurement: &Measurement,
     retain_tokens: u64,
 ) -> Option<Range> {
+    select_range(session, measurement, retain_tokens, false)
+}
+
+/// Select the span for a manual `/compact`: only the current uncompressed
+/// segment counts, i.e. the nodes after the last `compact-checkpoint`. Earlier
+/// checkpoints and the history they already folded stay in the surface, so the
+/// summarizer never re-merges them into one summary.
+pub fn select_manual_range(session: &Session, measurement: &Measurement) -> Option<Range> {
+    select_range(session, measurement, 0, true)
+}
+
+fn select_range(
+    session: &Session,
+    measurement: &Measurement,
+    retain_tokens: u64,
+    since_last_checkpoint: bool,
+) -> Option<Range> {
     let nodes = &measurement.nodes;
     if nodes.is_empty() {
         return None;
@@ -161,6 +185,11 @@ pub fn select_compactable_range(
     let mut first_idx = 0;
     while first_idx < nodes.len() && nodes[first_idx].system {
         first_idx += 1;
+    }
+    if since_last_checkpoint {
+        if let Some(last) = nodes.iter().rposition(|node| node.checkpoint) {
+            first_idx = first_idx.max(last + 1);
+        }
     }
     if first_idx >= nodes.len() {
         return None;
@@ -324,6 +353,47 @@ mod tests {
             Message::User { source, .. } if source.kind == "compact-checkpoint"
         ));
         assert_eq!(messages[1].text(""), "tail");
+    }
+
+    #[test]
+    fn manual_selection_starts_after_the_last_checkpoint() {
+        let mut session = temp_session("manual-checkpoint");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(&mut session, "user/message", &Message::user("old"));
+        let checkpoint = Message::injected(
+            crate::llm::MessageSource::kind("compact-checkpoint"),
+            vec![ContentBlock::text("summary")],
+        );
+        push(&mut session, "user/message", &checkpoint);
+        push(&mut session, "user/message", &Message::user("current one"));
+        push(&mut session, "user/message", &Message::user("current two"));
+        push(&mut session, "user/message", &Message::user("tail"));
+        let measurement = measure(&session, "", &[]);
+
+        // The default (pressure/overflow) selector still folds the old
+        // checkpoint into the shadowed span.
+        let full = select_compactable_range(&session, &measurement, 0).unwrap();
+        assert!(full.shadowed.contains(&2));
+
+        // A manual /compact only rewrites the segment after the checkpoint.
+        let manual = select_manual_range(&session, &measurement).unwrap();
+        assert_eq!(manual.shadowed, vec![3, 4]);
+        assert_eq!(manual.start, 3);
+        assert_eq!(manual.end, 4);
+    }
+
+    #[test]
+    fn manual_selection_with_only_a_tail_after_checkpoint_is_empty() {
+        let mut session = temp_session("manual-tail-only");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        let checkpoint = Message::injected(
+            crate::llm::MessageSource::kind("compact-checkpoint"),
+            vec![ContentBlock::text("summary")],
+        );
+        push(&mut session, "user/message", &checkpoint);
+        push(&mut session, "user/message", &Message::user("tail"));
+        let measurement = measure(&session, "", &[]);
+        assert!(select_manual_range(&session, &measurement).is_none());
     }
 
     #[test]

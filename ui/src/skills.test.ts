@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { filterSkills, slashQuery } from "./skills.ts";
 import {
   filterBuiltinCommands,
+  isComposerCommand,
+  parseCompactCommand,
   parseModeCommand,
 } from "./skills.ts";
 import type { SkillInfo } from "./types.ts";
@@ -51,7 +53,11 @@ test("built-in mode commands sort ahead of skills", () => {
   );
   assert.deepEqual(
     filterBuiltinCommands("").map((command) => command.name),
-    ["plan", "agent"],
+    ["plan", "agent", "compact"],
+  );
+  assert.deepEqual(
+    filterBuiltinCommands("c").map((command) => command.name),
+    ["compact"],
   );
 });
 
@@ -66,4 +72,24 @@ test("/plan switches mode, optionally sending the body", () => {
   assert.equal(parseModeCommand("/agent now"), null);
   assert.equal(parseModeCommand("/review"), null);
   assert.equal(parseModeCommand("plan"), null);
+});
+
+test("/compact accepts no arguments", () => {
+  assert.deepEqual(parseCompactCommand("/compact"), { usage: false });
+  assert.deepEqual(parseCompactCommand("  /compact  "), { usage: false });
+  assert.deepEqual(parseCompactCommand("/compact now"), { usage: true });
+  assert.equal(parseCompactCommand("/compactx"), null);
+  assert.equal(parseCompactCommand("/review"), null);
+  assert.equal(parseCompactCommand("compact"), null);
+});
+
+test("composer gestures are never wrapped in another /plan", () => {
+  assert.equal(isComposerCommand("/agent"), true);
+  assert.equal(isComposerCommand("/plan"), true);
+  assert.equal(isComposerCommand("/plan off"), true);
+  assert.equal(isComposerCommand("/plan 写方案"), true);
+  assert.equal(isComposerCommand("/compact"), true);
+  assert.equal(isComposerCommand("/agent now"), false);
+  assert.equal(isComposerCommand("/review"), false);
+  assert.equal(isComposerCommand("plain task"), false);
 });

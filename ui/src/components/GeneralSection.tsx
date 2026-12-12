@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "../lib/locale";
+import {
+  COLLAPSE_TIMINGS,
+  FOLDED_REPLIES,
+  TRANSCRIPT_VIEW_MODES,
+  normalizeCollapseTiming,
+  normalizeFoldedReplies,
+  normalizeTranscriptView,
+} from "../lib/presentation";
+import type {
+  CollapseTiming,
+  FoldedReplies,
+  TranscriptViewMode,
+} from "../lib/presentation";
 import { transport } from "../transport";
-import type { Permission, SettingsView } from "../types";
+import type { AppearanceInput, Permission, SettingsView } from "../types";
 import { SettingsSwitch } from "./SettingsSwitch";
 
 const PERMISSIONS: Array<{ value: Permission; labelKey: string }> = [
@@ -9,6 +22,23 @@ const PERMISSIONS: Array<{ value: Permission; labelKey: string }> = [
   { value: "workspace-write", labelKey: "permission.workspaceWrite" },
   { value: "danger-full-access", labelKey: "permission.fullAccess" },
 ];
+
+const TRANSCRIPT_LABELS: Record<TranscriptViewMode, string> = {
+  compact: "settings.transcript.compact",
+  standard: "settings.transcript.standard",
+  detailed: "settings.transcript.detailed",
+  verbose: "settings.transcript.verbose",
+};
+
+const COLLAPSE_LABELS: Record<CollapseTiming, string> = {
+  completion: "settings.collapse.completion",
+  "next-input": "settings.collapse.nextInput",
+};
+
+const FOLDED_REPLY_LABELS: Record<FoldedReplies, string> = {
+  all: "settings.foldedReplies.all",
+  final: "settings.foldedReplies.final",
+};
 
 function normalizePermission(value: string | undefined): Permission {
   return value === "read-only" || value === "danger-full-access"
@@ -29,10 +59,21 @@ export function GeneralSection({
   const [busySend, setBusySend] = useState<"queue" | "now">(
     settings.busySend === "now" ? "now" : "queue",
   );
+  const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
+    normalizeTranscriptView(settings.transcriptView),
+  );
+  const [collapseTiming, setCollapseTiming] = useState<CollapseTiming>(
+    normalizeCollapseTiming(settings.collapseTiming),
+  );
+  const [foldedReplies, setFoldedReplies] = useState<FoldedReplies>(
+    normalizeFoldedReplies(settings.foldedReplies),
+  );
   const [saving, setSaving] = useState(false);
   const [busySaving, setBusySaving] = useState(false);
+  const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [workdirError, setWorkdirError] = useState("");
   const [busyError, setBusyError] = useState("");
+  const [transcriptError, setTranscriptError] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
   const [autostartError, setAutostartError] = useState("");
@@ -56,6 +97,12 @@ export function GeneralSection({
   useEffect(() => {
     setBusySend(settings.busySend === "now" ? "now" : "queue");
   }, [settings.busySend]);
+
+  useEffect(() => {
+    setTranscriptView(normalizeTranscriptView(settings.transcriptView));
+    setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
+    setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
+  }, [settings.transcriptView, settings.collapseTiming, settings.foldedReplies]);
 
   useEffect(() => {
     setPermission(normalizePermission(settings.permission));
@@ -121,6 +168,28 @@ export function GeneralSection({
       setBusyError(errorText(saveError));
     } finally {
       setBusySaving(false);
+    }
+  };
+
+  const saveTranscript = async (patch: AppearanceInput) => {
+    if (transcriptSaving) return;
+    setTranscriptSaving(true);
+    setTranscriptError("");
+    try {
+      const saved = await transport.saveAppearance(patch);
+      onSaved({
+        ...settings,
+        transcriptView: saved.transcriptView ?? settings.transcriptView,
+        collapseTiming: saved.collapseTiming ?? settings.collapseTiming,
+        foldedReplies: saved.foldedReplies ?? settings.foldedReplies,
+      });
+    } catch (saveError) {
+      setTranscriptView(normalizeTranscriptView(settings.transcriptView));
+      setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
+      setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
+      setTranscriptError(errorText(saveError));
+    } finally {
+      setTranscriptSaving(false);
     }
   };
 
@@ -233,6 +302,83 @@ export function GeneralSection({
           </select>
         </div>
         {busyError ? <div className="settings-error">{busyError}</div> : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("settings.transcript.title")}</h3>
+            <p className="settings-hint">{t("settings.transcript.description")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("settings.transcript.title")}
+            value={transcriptView}
+            disabled={transcriptSaving}
+            onChange={(event) => {
+              const next = normalizeTranscriptView(event.target.value);
+              setTranscriptView(next);
+              void saveTranscript({ transcriptView: next });
+            }}
+          >
+            {TRANSCRIPT_VIEW_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {t(TRANSCRIPT_LABELS[mode])}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("settings.collapse.title")}</h3>
+            <p className="settings-hint">{t("settings.collapse.description")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("settings.collapse.title")}
+            value={collapseTiming}
+            disabled={transcriptSaving}
+            onChange={(event) => {
+              const next = normalizeCollapseTiming(event.target.value);
+              setCollapseTiming(next);
+              void saveTranscript({ collapseTiming: next });
+            }}
+          >
+            {COLLAPSE_TIMINGS.map((timing) => (
+              <option key={timing} value={timing}>
+                {t(COLLAPSE_LABELS[timing])}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("settings.foldedReplies.title")}</h3>
+            <p className="settings-hint">{t("settings.foldedReplies.description")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("settings.foldedReplies.title")}
+            value={foldedReplies}
+            disabled={transcriptSaving}
+            onChange={(event) => {
+              const next = normalizeFoldedReplies(event.target.value);
+              setFoldedReplies(next);
+              void saveTranscript({ foldedReplies: next });
+            }}
+          >
+            {FOLDED_REPLIES.map((replies) => (
+              <option key={replies} value={replies}>
+                {t(FOLDED_REPLY_LABELS[replies])}
+              </option>
+            ))}
+          </select>
+        </div>
+        {transcriptError ? (
+          <div className="settings-error">{transcriptError}</div>
+        ) : null}
       </section>
 
       <section className="settings-section">

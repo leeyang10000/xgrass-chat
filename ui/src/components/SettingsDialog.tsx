@@ -55,9 +55,11 @@ type SettingsSection =
 export function SettingsDialog({
   open,
   onOpenChange,
+  onSettingsSaved,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onSettingsSaved?: (settings: SettingsView) => void;
 }) {
   const { t } = useLocale();
   const [section, setSection] = useState<SettingsSection>("appearance");
@@ -212,7 +214,13 @@ export function SettingsDialog({
               <div className="settings-loading">{t("settings.loading")}</div>
             ) : view && providers ? (
               section === "general" ? (
-                <GeneralSection settings={view} onSaved={setView} />
+                <GeneralSection
+                  settings={view}
+                  onSaved={(next) => {
+                    setView(next);
+                    onSettingsSaved?.(next);
+                  }}
+                />
               ) : section === "proxy" ? (
                 <ProxySection settings={view} onSaved={setView} />
               ) : (

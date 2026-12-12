@@ -10,6 +10,7 @@ import {
 import type { AssistantEntry, Citation, ProcessBlock } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
+import { usePresentationPolicy } from "../lib/presentation-context";
 import { processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
@@ -136,9 +137,18 @@ export const AssistantView = memo(function AssistantView({
   latest?: boolean;
 }) {
   const { t } = useLocale();
-  const [processOpen, setProcessOpen] = useState(latest ?? true);
+  const policy = usePresentationPolicy();
+  const [processOpen, setProcessOpen] = useState(() => {
+    const liveNow = entry.live && !entry.finalized;
+    return policy.foldCompletedTurns
+      ? policy.collapseTiming === "completion"
+        ? liveNow
+        : (latest ?? true)
+      : true;
+  });
   const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
   const live = entry.live && !entry.finalized;
+  const wasLive = useRef(live);
   const aborted = entry.stopReason === "aborted";
   const text = assistantText(entry);
   const failed =
@@ -158,6 +168,20 @@ export const AssistantView = memo(function AssistantView({
     (last, block, index) => (block.kind === "process" ? index : last),
     -1,
   );
+  const lastTextIndex = blocks.reduce(
+    (last, block, index) => (block.kind === "text" ? index : last),
+    -1,
+  );
+  const grouped = policy.stepGrouping !== "none";
+  const defaultGroupOpen =
+    policy.stepGrouping === "none"
+      ? true
+      : policy.stepGrouping === "collapsed"
+        ? false
+        : !live;
+  // Verbose never folds; every other mode folds once the process row is closed.
+  const folded = policy.foldCompletedTurns && !live && !processOpen;
+  const finalReplyOnly = folded && policy.foldedReplies === "final";
   // One alignment row per card kind: schedules stay left, plan files stretch
   // across the column like a DSH file row, and answered questions sit right
   // with the user bubbles.
@@ -187,26 +211,39 @@ export const AssistantView = memo(function AssistantView({
     </>
   );
 
-  // The latest completed turn stays open; sending the next message folds it.
+  // Verbose keeps the process open. Completion folds as soon as the answer
+  // settles; next-input keeps the latest completed turn open until the next
+  // message arrives. Historical turns fold under both timings.
   useEffect(() => {
-    if (!latest && !live) setProcessOpen(false);
-  }, [latest, live]);
+    if (!policy.foldCompletedTurns) {
+      setProcessOpen(true);
+    } else if (live) {
+      setProcessOpen(true);
+    } else if (wasLive.current) {
+      setProcessOpen(false);
+    } else if (policy.collapseTiming === "completion") {
+      setProcessOpen(false);
+    } else {
+      setProcessOpen(Boolean(latest));
+    }
+    wasLive.current = live;
+  }, [latest, live, policy.foldCompletedTurns, policy.collapseTiming]);
 
   const renderProcess = (block: ProcessBlock, index: number) => {
     // During streaming every group keeps its head: earlier ones read as
     // settled, the current one stays live. Once folded, the group right under
     // "已完成" drops its head; groups behind a reply keep it to say what ran.
-    const showHeader = live || index > 0;
+    const showHeader = grouped && (live || index > 0);
     // The headless settled group is the one directly under "已完成", so its
     // body is exactly what that row expands and folds.
     const open = showHeader
-      ? (groupOpen[block.id] ?? (live ? false : true))
-      : processOpen;
+      ? (groupOpen[block.id] ?? defaultGroupOpen)
+      : processOpen || !policy.foldCompletedTurns;
     const toggle = () =>
       setGroupOpen((current) => ({ ...current, [block.id]: !open }));
     return (
       <Fragment key={block.id}>
-        {live || processOpen ? (
+        {live || processOpen || !policy.foldCompletedTurns ? (
           <div className="process-section">
             {showHeader ? (
               <ProcessGroupHeader
@@ -226,32 +263,49 @@ export const AssistantView = memo(function AssistantView({
     );
   };
 
+  const settledBar = (
+    <>
+      <span className="turn-process-label">
+        {summary.prefix}
+        {summary.duration ? (
+          <span className="duration-number">{summary.duration}</span>
+        ) : null}
+      </span>
+      {counts ? <span className="process-counts">{counts}</span> : null}
+    </>
+  );
+
   return (
     <section className={`turn ${live ? "live" : "settled"}`}>
       {!live && stepCount > 0 ? (
-        <button
-          type="button"
-          className="turn-process"
-          data-state={aborted ? "aborted" : failed ? "error" : "done"}
-          data-open={processOpen || undefined}
-          aria-expanded={processOpen}
-          onClick={() => setProcessOpen((value) => !value)}
-        >
-          <span className="turn-process-label">
-            {summary.prefix}
-            {summary.duration ? (
-              <span className="duration-number">{summary.duration}</span>
-            ) : null}
-          </span>
-          {counts ? <span className="process-counts">{counts}</span> : null}
-          <Chevron className="turn-process-chevron" />
-        </button>
+        policy.foldCompletedTurns ? (
+          <button
+            type="button"
+            className="turn-process"
+            data-state={aborted ? "aborted" : failed ? "error" : "done"}
+            data-open={processOpen || undefined}
+            aria-expanded={processOpen}
+            onClick={() => setProcessOpen((value) => !value)}
+          >
+            {settledBar}
+            <Chevron className="turn-process-chevron" />
+          </button>
+        ) : (
+          // Verbose keeps the completed bar expanded and non-collapsible.
+          <div
+            className="turn-process is-static"
+            data-state={aborted ? "aborted" : failed ? "error" : "done"}
+            data-open
+          >
+            {settledBar}
+          </div>
+        )
       ) : null}
 
       {blocks.map((block, index) =>
         block.kind === "process" ? (
           renderProcess(block, index)
-        ) : (
+        ) : finalReplyOnly && index !== lastTextIndex ? null : (
           <div key={block.id} className="assistant-content">
             <ReplyMarkdown
               text={block.text}

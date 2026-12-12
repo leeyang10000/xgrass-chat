@@ -18,17 +18,32 @@ import type {
   QuestionResult,
   ScheduleRecord,
   SessionStats,
+  SettingsView,
   SkillInfo,
   UserEntry,
   WorkspaceMention,
 } from "./types";
 import { extractDraft } from "./mentions";
 import { answersSkipped, questionTitle } from "./question";
-import { parseModeCommand } from "./skills";
+import { parseCompactCommand, parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
+import {
+  DEFAULT_COLLAPSE_TIMING,
+  DEFAULT_FOLDED_REPLIES,
+  DEFAULT_TRANSCRIPT_VIEW_MODE,
+  normalizeCollapseTiming,
+  normalizeFoldedReplies,
+  normalizeTranscriptView,
+} from "./lib/presentation";
+import type {
+  CollapseTiming,
+  FoldedReplies,
+  TranscriptViewMode,
+} from "./lib/presentation";
+import { TranscriptPreferencesProvider } from "./lib/presentation-context";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -165,6 +180,18 @@ function userEntry(
   };
 }
 
+/** A `/compact` failure or usage note rendered in place of the fold row. */
+function compactErrorEntry(message: string): Entry {
+  return {
+    kind: "compact",
+    id: uid("compact"),
+    timestamp: Date.now(),
+    count: 0,
+    summary: "",
+    error: message,
+  };
+}
+
 const SUGGESTION_KEYS = [
   "suggestion.reminder",
   "suggestion.workspace",
@@ -205,6 +232,7 @@ export default function App() {
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
   const [running, setRunning] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [showBack, setShowBack] = useState(false);
@@ -213,6 +241,15 @@ export default function App() {
   const [terminalsOpen, setTerminalsOpen] = useState(false);
   const [thinking, setThinking] = useState("off");
   const [busySend, setBusySend] = useState<BusySend>("queue");
+  const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
+    DEFAULT_TRANSCRIPT_VIEW_MODE,
+  );
+  const [collapseTiming, setCollapseTiming] = useState<CollapseTiming>(
+    DEFAULT_COLLAPSE_TIMING,
+  );
+  const [foldedReplies, setFoldedReplies] = useState<FoldedReplies>(
+    DEFAULT_FOLDED_REPLIES,
+  );
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [modelBusy, setModelBusy] = useState(false);
@@ -262,6 +299,12 @@ export default function App() {
     plan: boolean;
   } | null>(null);
 
+  const applyTranscriptSettings = useCallback((settings: SettingsView) => {
+    setTranscriptView(normalizeTranscriptView(settings.transcriptView));
+    setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
+    setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
+  }, []);
+
   const loadComposerMeta = useCallback(async () => {
     try {
       const [settings, loaded, meta] = await Promise.all([
@@ -271,6 +314,7 @@ export default function App() {
       ]);
       setThinking(settings.thinking);
       setBusySend(normalizeBusySend(settings.busySend));
+      applyTranscriptSettings(settings);
       setSkills(meta.skills ?? []);
       if (meta.mode) setMode(meta.mode);
       if (settings.fontSize !== undefined && settings.fontSize !== null) {
@@ -296,7 +340,7 @@ export default function App() {
     } catch {
       // The transcript's own boot error already reports a broken backend.
     }
-  }, []);
+  }, [applyTranscriptSettings]);
 
   useEffect(() => {
     void loadComposerMeta();
@@ -1025,6 +1069,12 @@ export default function App() {
       if (!running && queueRef.current.length > 0) flushQueued();
       return;
     }
+    if (running && compacting) {
+      // A manual compaction is not a model turn: queue instead of steering
+      // into a run that will never read the message.
+      enqueue(text, picked, refs, plan);
+      return;
+    }
     if (running && alternate && queueRef.current.length > 0) {
       // Cmd/Ctrl+Enter interjects the whole queue (plus the current draft)
       // instead of waiting for the live run to finish.
@@ -1073,13 +1123,19 @@ export default function App() {
       setDraft("");
       setMentions([]);
       if (!command.text.trim()) {
+        // `/agent` while Agent is already active (or `/plan` while already in
+        // Plan) is a no-op gesture: clear the draft, do not resend the mode.
+        if (mode.active === command.active) {
+          setFocusSignal((value) => value + 1);
+          return;
+        }
         void changeMode(command.active);
         setFocusSignal((value) => value + 1);
         return;
       }
       const picked = files;
       void (async () => {
-        await changeMode(command.active);
+        if (mode.active !== command.active) await changeMode(command.active);
         const extracted = extractDraft(command.text, mentions);
         deliver(extracted.text, picked, extracted.mentions, alternate, command.active);
       })();
@@ -1088,6 +1144,51 @@ export default function App() {
 
     const extracted = extractDraft(text, mentions);
     const picked = files;
+    const compact = parseCompactCommand(text);
+    if (compact) {
+      // `/compact` is a composer command, never a user message. It only makes
+      // sense while idle; a busy agent is never interrupted by it.
+      setDraft("");
+      setMentions([]);
+      if (compact.usage) {
+        setEntries((previous) => [
+          ...previous,
+          compactErrorEntry(t("composer.compactUsage")),
+        ]);
+        return;
+      }
+      if (running || compacting) {
+        setEntries((previous) => [
+          ...previous,
+          compactErrorEntry(t("composer.compactBusy")),
+        ]);
+        return;
+      }
+      setRunning(true);
+      setCompacting(true);
+      setFocusSignal((value) => value + 1);
+      transport
+        .compact()
+        .catch((error) => {
+          const raw = (error as Error).message || String(error);
+          const message =
+            raw === "busy"
+              ? t("composer.compactBusy")
+              : raw === "no-history"
+                ? t("composer.compactNoHistory")
+                : raw === "cancelled"
+                  ? t("composer.compactCancelled")
+                  : t("composer.compactFailed", { message: raw });
+          setEntries((previous) => [...previous, compactErrorEntry(message)]);
+        })
+        .finally(() => {
+          setCompacting(false);
+          setRunning(false);
+          if (!abortedRef.current && queueRef.current.length > 0) flushQueued();
+        });
+      return;
+    }
+
     const pendingMode = modeRequestRef.current;
     if (pendingMode) {
       // A mode switch picked just before sending must land before the backend
@@ -1316,7 +1417,10 @@ export default function App() {
     .find((entry) => entry.kind === "assistant")?.id;
 
   return (
-    <div className="app">
+    <TranscriptPreferencesProvider
+      value={{ transcriptView, collapseTiming, foldedReplies }}
+    >
+      <div className="app">
       <header className="topbar">
         <div className="brand topbar-drag" {...dragRegion}>
           <span className="brand-mark" aria-hidden="true" {...dragRegion} />
@@ -1436,12 +1540,14 @@ export default function App() {
 
       <SettingsDialog
         open={settingsOpen}
+        onSettingsSaved={applyTranscriptSettings}
         onOpenChange={(open) => {
           setSettingsOpen(open);
           if (!open) void loadComposerMeta();
         }}
       />
-    </div>
+      </div>
+    </TranscriptPreferencesProvider>
   );
 }
 

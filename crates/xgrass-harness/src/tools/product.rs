@@ -575,11 +575,12 @@ mod tests {
     async fn web_tools_forward_citations_as_meta() {
         let web = Arc::new(CitedWeb);
         let search = WebSearchTool::new(web.clone());
-        let outcome = search
-            .execute(&ctx(), json!({ "queries": ["a"] }))
-            .await;
+        let outcome = search.execute(&ctx(), json!({ "queries": ["a"] })).await;
         assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 1);
-        assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["host"], "a.test");
+        assert_eq!(
+            outcome.meta.as_ref().unwrap()["citations"][0]["host"],
+            "a.test"
+        );
 
         let fetch = WebFetchTool::new(web);
         let outcome = fetch

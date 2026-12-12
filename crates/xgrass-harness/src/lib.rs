@@ -9,6 +9,7 @@ pub mod jobs;
 pub mod llm;
 pub mod mcp;
 pub mod mcp_sse;
+pub mod memory;
 pub mod plan_todo;
 pub mod pty;
 pub mod session;
@@ -35,6 +36,7 @@ pub use llm::{
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage, ToolHistory, ToolSchema,
 };
 pub use mcp::{McpEvent, McpEventSink, McpManager, McpServerConfig, McpTransport};
+pub use memory::MemorySnapshot;
 pub use plan_todo::{
     first_heading, plan_narration, plan_policy_section, ComposerMode, ExitPlanModeTool,
     MemoryTodoStore, PlanMode, PlanModeGate, PlanProjection, PlanReviewOutcome, PlanReviewer,
@@ -59,6 +61,7 @@ pub use subagent::{
 pub use tool::{
     Tool, ToolCallRequest, ToolContext, ToolErrorInfo, ToolGate, ToolOutcome, ToolPipeline,
 };
+pub use tools::memory::{MemoryBackend, MemoryTool};
 pub use tools::product::{
     AskUserQuestionTool, QuestionAsker, ScheduleBackend, ScheduleCreateTool, ScheduleEditTool,
     ScheduleListTool, ScheduleViewTool, WebBackend, WebFetchTool, WebSearchTool,

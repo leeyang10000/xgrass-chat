@@ -27,7 +27,7 @@ use xgrass_harness::subagent::{
     SubagentStatus,
 };
 
-use crate::chat::{assemble_pipeline, PendingLog, PipelineEnv};
+use crate::chat::{assemble_pipeline, KbCompactionArchiver, PendingLog, PipelineEnv};
 use crate::events::ChatEvent;
 
 /// One live or settled child.
@@ -215,6 +215,14 @@ impl SubagentBackend for ChatSubagentBackend {
         agent.set_reasoning_effort(effort);
         let cancel = CancellationToken::new();
         agent.set_cancel_token(cancel.clone());
+        agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
+        agent.set_compaction_archiver(Arc::new(KbCompactionArchiver::new(
+            self.env.config.data_dir.clone(),
+            self.env.runtime.clone(),
+            self.env.llm.clone(),
+            self.route.clone(),
+            self.profile.clone(),
+        )));
 
         let external: Arc<Mutex<Vec<(Message, SendMode)>>> = Arc::new(Mutex::new(Vec::new()));
         agent.set_external_inbox(external.clone());

@@ -28,13 +28,14 @@ export function filterSkills(skills: SkillInfo[], query: string): SkillInfo[] {
 
 /** Built-in slash commands that take priority over skills with the same name. */
 export interface BuiltinSlashCommand {
-  name: "plan" | "agent";
+  name: "plan" | "agent" | "compact";
   descriptionKey: string;
 }
 
 export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommand[] = [
   { name: "plan", descriptionKey: "composer.builtinPlan" },
   { name: "agent", descriptionKey: "composer.builtinAgent" },
+  { name: "compact", descriptionKey: "composer.builtinCompact" },
 ];
 
 export function filterBuiltinCommands(query: string): BuiltinSlashCommand[] {
@@ -71,4 +72,29 @@ export function parseModeCommand(draft: string): ModeCommand | null {
   if (!rest) return { active: true, text: "" };
   if (rest.toLowerCase() === "off") return { active: false, text: "" };
   return { active: true, text: rest };
+}
+
+/**
+ * Whether the draft is one of the composer's own gestures rather than a task
+ * description: `/plan`, `/plan off`, `/plan <body>`, `/agent` or `/compact`.
+ * Plan mode must not wrap these in another `/plan …` command.
+ */
+export function isComposerCommand(draft: string): boolean {
+  if (parseModeCommand(draft)) return true;
+  return parseCompactCommand(draft) !== null;
+}
+
+/** A parsed `/compact` gesture. The command takes no arguments. */
+export interface CompactCommand {
+  /** Extra words after `/compact`; the caller reports usage. */
+  usage: boolean;
+}
+
+/** Recognize only an exact first-word `/compact`, with no arguments. */
+export function parseCompactCommand(draft: string): CompactCommand | null {
+  const trimmed = draft.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const head = trimmed.split(/\s+/, 1)[0];
+  if (head.slice(1).toLowerCase() !== "compact") return null;
+  return { usage: trimmed.slice(head.length).trim().length > 0 };
 }

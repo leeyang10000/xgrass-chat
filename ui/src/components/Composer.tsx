@@ -25,6 +25,7 @@ import type {
 import {
   filterBuiltinCommands,
   filterSkills,
+  isComposerCommand,
   slashQuery,
   type BuiltinSlashCommand,
 } from "../skills";
@@ -428,26 +429,34 @@ export function Composer({
   }, [mentionNeedle]);
 
   const chooseSkill = (skill: SkillInfo) => {
-    onChange(`/${skill.name} `);
+    // Picking a skill sends it immediately; it takes no arguments.
     setSlashClosed(false);
     setSlashIndex(0);
-    setCaret(skill.name.length + 2);
-    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+    setCaret(0);
+    onChange("");
+    onSend(false, `/${skill.name}`);
   };
 
   const chooseBuiltin = (command: BuiltinSlashCommand) => {
-    if (command.name === "plan") {
-      // Picking /plan enters Plan immediately; the textarea then edits only
-      // the task description.
-      onEnterPlan();
-      onChange("");
-      setCaret(0);
-    } else {
-      onChange(`/${command.name} `);
-      setCaret(command.name.length + 2);
-    }
     setSlashClosed(false);
     setSlashIndex(0);
+    setCaret(0);
+    if (command.name === "plan") {
+      // Picking /plan enters Plan immediately; the textarea then edits only
+      // the task description. Already in Plan, just drop the draft.
+      if (!planActive) onEnterPlan();
+      onChange("");
+    } else if (command.name === "agent") {
+      // /agent only leaves Plan. When Agent is already active there is nothing
+      // to switch, so just drop the draft without sending a message.
+      if (planActive) onExitPlan();
+      onChange("");
+    } else {
+      // /compact takes no argument and runs now, exactly like typing it.
+      onChange("");
+      onSend(false, "/compact");
+      return;
+    }
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
@@ -546,9 +555,12 @@ export function Composer({
     }
     if (!canSend) return;
     // While Plan is active the message goes through the same `/plan <body>`
-    // command path as a typed command, so the bubble keeps its plan chip.
+    // command path as a typed command, so the bubble keeps its plan chip. A
+    // slash gesture already carries its own mode switch and must not be
+    // wrapped again (`/plan /agent` would send `/agent` as a user message).
     const body = value.trim();
-    const command = planActive && body ? `/plan ${body}` : undefined;
+    const command =
+      planActive && body && !isComposerCommand(body) ? `/plan ${body}` : undefined;
     onSend(alternate, command);
   };
 
@@ -1002,14 +1014,7 @@ export function Composer({
                   ) {
                     event.preventDefault();
                     if (activeSlash < builtinCandidates.length) {
-                      const command = builtinCandidates[activeSlash];
-                      // Typing the exact command and pressing Enter runs it
-                      // instead of inserting a trailing space first.
-                      if (value.trim().toLowerCase() === `/${command.name}`) {
-                        submit(false);
-                      } else {
-                        chooseBuiltin(command);
-                      }
+                      chooseBuiltin(builtinCandidates[activeSlash]);
                       return;
                     }
                     const skill =

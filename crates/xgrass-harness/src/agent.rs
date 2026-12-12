@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::compaction::{resolve_compact_spec, CompactionEngine};
+use crate::compaction::{
+    build_archive, resolve_compact_spec, CompactionArchiver, CompactionEngine, CompactionOutcome,
+    SummaryRouteResolver,
+};
 use crate::host::{HostFs, HostShell};
 use crate::llm::estimate::{
     estimate_message, estimate_system_prompt_breakdown, estimate_tool_breakdown,
@@ -23,6 +26,7 @@ use crate::llm::{
     LlmError, LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk,
     TokenUsage, ToolHistory, ToolHistoryUpdate, ToolSchema,
 };
+use crate::memory::MemorySnapshot;
 use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
 use crate::tool::{
     tool_result_event_data, ToolCallRequest, ToolContext, ToolOutcome, ToolPipeline,
@@ -193,7 +197,6 @@ pub struct AgentLoop {
     pipeline: ToolPipeline,
     host: Arc<dyn HostFs>,
     shell: Arc<dyn HostShell>,
-    system_prompt: String,
     reasoning_effort: Option<String>,
     max_tokens: Option<u64>,
     temperature: Option<f64>,
@@ -216,6 +219,15 @@ pub struct AgentLoop {
     tools_initialized: bool,
     /// Billed prompt size of the latest completed request, when reported.
     last_billed_input: Option<u64>,
+    /// Rebuilds the route of the last model that actually answered, so
+    /// compaction does not summarize with a model that has not replied yet.
+    summary_route_resolver: Option<SummaryRouteResolver>,
+    /// Base prompt without the memory section; stays stable across CRUD.
+    base_system_prompt: String,
+    /// Rendered memory snapshot for new sessions and post-compaction heads.
+    memory: Option<Arc<dyn MemorySnapshot>>,
+    /// Background sink for the markdown snapshot of each compaction.
+    archiver: Option<Arc<dyn CompactionArchiver>>,
 }
 
 impl AgentLoop {
@@ -239,6 +251,7 @@ impl AgentLoop {
             .filter_map(|event| event.data.get("turn").and_then(Value::as_u64))
             .max()
             .unwrap_or(0);
+        let base_system_prompt: String = system_prompt.into();
         Self {
             session,
             runtime,
@@ -247,7 +260,6 @@ impl AgentLoop {
             pipeline,
             host,
             shell,
-            system_prompt: system_prompt.into(),
             reasoning_effort: None,
             max_tokens: None,
             temperature: None,
@@ -266,6 +278,10 @@ impl AgentLoop {
             tool_updates: Vec::new(),
             tools_initialized: false,
             last_billed_input: None,
+            summary_route_resolver: None,
+            base_system_prompt,
+            memory: None,
+            archiver: None,
         }
     }
 
@@ -308,6 +324,22 @@ impl AgentLoop {
         self.profile = profile;
     }
 
+    /// Attach the resolver that rebuilds the last answered model's route.
+    pub fn set_summary_route_resolver(&mut self, resolver: Option<SummaryRouteResolver>) {
+        self.summary_route_resolver = resolver;
+    }
+
+    /// Attach the global memory snapshot used for the first system head and
+    /// after each compaction.
+    pub fn set_memory_snapshot(&mut self, memory: Arc<dyn MemorySnapshot>) {
+        self.memory = Some(memory);
+    }
+
+    /// Attach the sink that archives each compacted transcript.
+    pub fn set_compaction_archiver(&mut self, archiver: Arc<dyn CompactionArchiver>) {
+        self.archiver = Some(archiver);
+    }
+
     /// Replace the reasoning effort between turns.
     pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
         self.reasoning_effort = effort;
@@ -323,9 +355,10 @@ impl AgentLoop {
         self.temperature = temperature;
     }
 
-    /// Replace the system prompt; it is logged at the next step.
+    /// Replace the base system prompt; it is logged at the next step of a
+    /// brand-new session. Existing sessions keep their logged head.
     pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
-        self.system_prompt = prompt.into();
+        self.base_system_prompt = prompt.into();
     }
 
     /// Replace the tool pipeline.
@@ -918,42 +951,107 @@ impl AgentLoop {
     }
 
     fn effective_system_prompt(&self) -> String {
-        if self.plan.as_ref().is_some_and(|plan| plan.active()) {
+        let base = if self.plan.as_ref().is_some_and(|plan| plan.active()) {
             format!(
                 "{}\n\n{}",
-                self.system_prompt,
+                self.base_system_prompt,
                 crate::plan_todo::plan_policy_section()
             )
         } else {
-            self.system_prompt.clone()
+            self.base_system_prompt.clone()
+        };
+        match self
+            .memory
+            .as_ref()
+            .map(|memory| memory.system_section())
+            .filter(|section| !section.trim().is_empty())
+        {
+            Some(section) => format!("{base}\n\n{section}"),
+            None => base,
+        }
+    }
+
+    /// Text of the session's leading `system/message`, when one is logged.
+    fn logged_system_text(&self) -> Option<String> {
+        self.session.surface().iter().find_map(|seq| {
+            let event = self.session.events().get(*seq as usize)?;
+            if event.kind != "system/message" {
+                return None;
+            }
+            let value = event.data.get("message")?;
+            serde_json::from_value::<Message>(value.clone())
+                .ok()
+                .map(|message| message.text("\n"))
+        })
+    }
+
+    fn write_system_message(&mut self, turn: u64, step: u64, prompt: &str, op: SurfaceOp) {
+        let message = Message::system(prompt.to_owned());
+        if let Ok(value) = serde_json::to_value(&message) {
+            let _ = self.session.append_surface(
+                "system/message",
+                json!({ "turn": turn, "step": step, "message": value }),
+                op,
+            );
         }
     }
 
     fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
+        // An existing session keeps the head already in its log: memory CRUD
+        // never rewrites it. Only the very first head of a new session carries
+        // the current snapshot.
+        if let Some(logged) = self.logged_system_text() {
+            if !self.system_prompt_logged || logged != self.last_system_prompt {
+                self.last_system_prompt = logged;
+                self.system_prompt_logged = true;
+            }
+            return;
+        }
         let prompt = self.effective_system_prompt();
         if self.system_prompt_logged && prompt == self.last_system_prompt {
             return;
         }
-        // After a restart the in-memory flag is gone but the log already holds
-        // this prompt; re-logging it would append a duplicate at the tail.
-        let already_logged = !self.system_prompt_logged
-            && self
-                .session
-                .derive_messages()
-                .iter()
-                .any(|message| message.role() == "system" && message.text("\n") == prompt);
-        if !already_logged {
-            let message = Message::system(prompt.clone());
-            if let Ok(value) = serde_json::to_value(&message) {
-                let _ = self.session.append_surface(
-                    "system/message",
-                    json!({ "turn": turn, "step": step, "message": value }),
-                    SurfaceOp::Append,
-                );
-            }
-        }
+        self.write_system_message(turn, step, &prompt, SurfaceOp::Append);
         self.last_system_prompt = prompt;
         self.system_prompt_logged = true;
+    }
+
+    /// Swap only the leading system node after a compaction. Appending would
+    /// leave the stale head in place because compaction protects it.
+    fn replace_system_head(&mut self, turn: u64, step: u64) {
+        let Some(seq) = self.session.surface().iter().copied().find(|seq| {
+            self.session
+                .events()
+                .get(*seq as usize)
+                .is_some_and(|event| event.kind == "system/message")
+        }) else {
+            return;
+        };
+        let prompt = self.effective_system_prompt();
+        self.write_system_message(
+            turn,
+            step,
+            &prompt,
+            SurfaceOp::Replace {
+                start_seq: seq,
+                end_seq: seq,
+            },
+        );
+        self.last_system_prompt = prompt;
+        self.system_prompt_logged = true;
+    }
+
+    /// Archive the shadowed transcript and refresh the memory snapshot.
+    fn after_compaction(&mut self, turn: u64, step: u64, outcome: &CompactionOutcome) {
+        if outcome.shadowed == 0 || outcome.shadowed_seqs.is_empty() {
+            return;
+        }
+        if let Some(archiver) = &self.archiver {
+            if let Some(archive) = build_archive(&self.session, outcome) {
+                archiver.archive(archive);
+            }
+        }
+        self.replace_system_head(turn, step);
     }
 
     /// Run one step, recovering once from a provider-confirmed context
@@ -1019,6 +1117,7 @@ impl AgentLoop {
             tools: self.tool_baseline.clone(),
             updates: self.tool_updates.clone(),
         };
+        let summary_resolver = self.summary_route_resolver.clone();
         let outcome = {
             let mut engine = CompactionEngine::new(
                 &mut self.session,
@@ -1032,15 +1131,19 @@ impl AgentLoop {
                 turn,
                 step,
             );
+            engine.set_summary_route_resolver(summary_resolver);
             engine.run_pressure(&spec, Some(total)).await
         };
         match outcome {
-            Ok(Some(outcome)) => self.emit(AgentEvent::CompactionEnd {
-                turn,
-                step,
-                shadowed: outcome.shadowed,
-                summary: outcome.summary,
-            }),
+            Ok(Some(outcome)) => {
+                self.after_compaction(turn, step, &outcome);
+                self.emit(AgentEvent::CompactionEnd {
+                    turn,
+                    step,
+                    shadowed: outcome.shadowed,
+                    summary: outcome.summary,
+                })
+            }
             Ok(None) => self.emit(AgentEvent::CompactionEnd {
                 turn,
                 step,
@@ -1077,6 +1180,7 @@ impl AgentLoop {
             tools: self.tool_baseline.clone(),
             updates: self.tool_updates.clone(),
         };
+        let summary_resolver = self.summary_route_resolver.clone();
         let outcome = {
             let mut engine = CompactionEngine::new(
                 &mut self.session,
@@ -1090,16 +1194,19 @@ impl AgentLoop {
                 turn,
                 step,
             );
+            engine.set_summary_route_resolver(summary_resolver);
             engine.run_overflow(&spec).await
         };
-        let after = crate::compaction::measure(&self.session, &self.last_system_prompt, &tools);
         match outcome {
-            Ok(Some(outcome)) => self.emit(AgentEvent::CompactionEnd {
-                turn,
-                step,
-                shadowed: outcome.shadowed,
-                summary: outcome.summary,
-            }),
+            Ok(Some(outcome)) => {
+                self.after_compaction(turn, step, &outcome);
+                self.emit(AgentEvent::CompactionEnd {
+                    turn,
+                    step,
+                    shadowed: outcome.shadowed,
+                    summary: outcome.summary,
+                })
+            }
             Ok(None) => self.emit(AgentEvent::CompactionEnd {
                 turn,
                 step,
@@ -1116,6 +1223,7 @@ impl AgentLoop {
                 });
             }
         }
+        let after = crate::compaction::measure(&self.session, &self.last_system_prompt, &tools);
         after.total_tokens < before.total_tokens || after.nodes.len() < before.nodes.len()
     }
 
@@ -1659,6 +1767,132 @@ mod tests {
         assert!(settled.iter().any(
             |event| matches!(event, AgentEvent::CompactionEnd { shadowed, .. } if *shadowed > 0)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_new_session_head_carries_the_memory_snapshot() {
+        struct FixedMemory;
+        impl crate::memory::MemorySnapshot for FixedMemory {
+            fn system_section(&self) -> String {
+                "## Memories\nDurable facts about the user.\n\n- m1: likes tea".into()
+            }
+        }
+        let (mut agent, _) = setup("memory-new", vec![text_response("ok")], false);
+        agent.set_memory_snapshot(Arc::new(FixedMemory));
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        let systems: Vec<_> = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "system/message")
+            .collect();
+        assert_eq!(systems.len(), 1);
+        let message: Message = serde_json::from_value(systems[0].data["message"].clone()).unwrap();
+        assert!(message.text("\n").contains("## Memories"));
+        assert!(message.text("\n").contains("- m1: likes tea"));
+    }
+
+    #[tokio::test]
+    async fn changing_memories_does_not_append_a_second_system_head() {
+        struct MutableMemory(Arc<Mutex<String>>);
+        impl crate::memory::MemorySnapshot for MutableMemory {
+            fn system_section(&self) -> String {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        let memory = Arc::new(Mutex::new("- m1: first".to_string()));
+        let (mut agent, _) = setup(
+            "memory-existing",
+            vec![text_response("one"), text_response("two")],
+            false,
+        );
+        agent.set_memory_snapshot(Arc::new(MutableMemory(memory.clone())));
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        *memory.lock().unwrap() = "- m1: second".into();
+        agent.followup(Message::user("again"));
+        agent.run().await.unwrap();
+
+        let systems: Vec<_> = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "system/message")
+            .collect();
+        assert_eq!(systems.len(), 1);
+        let message: Message = serde_json::from_value(systems[0].data["message"].clone()).unwrap();
+        assert!(message.text("\n").contains("- m1: first"));
+        assert!(!message.text("\n").contains("- m1: second"));
+    }
+
+    #[tokio::test]
+    async fn compaction_refreshes_the_head_and_archives_the_transcript() {
+        struct FixedMemory;
+        impl crate::memory::MemorySnapshot for FixedMemory {
+            fn system_section(&self) -> String {
+                "## Memories\n\n- m1: fresh".into()
+            }
+        }
+        struct RecordingArchiver(Arc<Mutex<Vec<crate::compaction::CompactionArchive>>>);
+        impl CompactionArchiver for RecordingArchiver {
+            fn archive(&self, archive: crate::compaction::CompactionArchive) {
+                self.0.lock().unwrap().push(archive);
+            }
+        }
+        let (mut agent, _) = setup_with_window(
+            "memory-compact",
+            vec![text_response("handoff summary"), text_response("done")],
+            false,
+            10_000,
+        );
+        agent.set_memory_snapshot(Arc::new(FixedMemory));
+        let archives = Arc::new(Mutex::new(Vec::new()));
+        agent.set_compaction_archiver(Arc::new(RecordingArchiver(archives.clone())));
+        let old_user = format!("old-question {}", "u".repeat(4_000));
+        let old_answer = format!("old-answer {}", "a".repeat(4_000));
+        {
+            let session = agent.session_mut();
+            let value = json!({ "message": Message::system("You are a test.") });
+            session
+                .append_surface("system/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = serde_json::to_value(Message::user(old_user)).unwrap();
+            session
+                .append_surface("user/message", value, SurfaceOp::Append)
+                .unwrap();
+            let value = json!({
+                "message": Message::assistant(
+                    vec![ContentBlock::text(old_answer)],
+                    "fake",
+                    "fake-model",
+                )
+            });
+            session
+                .append_surface("assistant/message", value, SurfaceOp::Append)
+                .unwrap();
+        }
+        agent.followup(Message::user("n".repeat(8_000)));
+        agent.run().await.unwrap();
+
+        let derived = agent.session().derive_messages();
+        let head = derived.first().expect("system head");
+        assert_eq!(head.role(), "system");
+        assert!(head.text("\n").contains("- m1: fresh"));
+        assert_eq!(
+            derived
+                .iter()
+                .filter(|message| message.role() == "system")
+                .count(),
+            1
+        );
+
+        let archives = archives.lock().unwrap();
+        assert_eq!(archives.len(), 1);
+        assert!(archives[0].markdown.contains("old-question"));
+        assert!(archives[0].markdown.contains("old-answer"));
+        assert!(archives[0].markdown.contains("handoff summary"));
+        assert_eq!(archives[0].metadata["source"], "compaction");
     }
 
     #[tokio::test]

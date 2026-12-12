@@ -18,6 +18,7 @@ import {
 import { firstLine, lastLine } from "../reasoning";
 import { Chevron, Icon, type IconName } from "../icons";
 import { useLocale } from "../lib/locale";
+import { usePresentationPolicy } from "../lib/presentation-context";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import type { Translator } from "../locale/translate";
 import { EMPTY_METRICS } from "../metrics";
@@ -127,12 +128,14 @@ const ThinkingRow = memo(
     onToggle: (id: string) => void;
   }) {
     const { t } = useLocale();
+    const policy = usePresentationPolicy();
     // Drain the expanded body too: the row's `step.text` stays whole, only the
     // Markdown source grows a frame at a time while the step is running.
     const body = useDrainedText(step.text, step.running, { mode: "pace" });
     const { copied, onCopy } = useClipboardCopy(step.text);
     if (!step.text.trim() && !step.running) return null;
-    const summary = step.running ? thinkingPreview(step) : "";
+    const summary =
+      step.running || policy.settledReasoningPreview ? thinkingPreview(step) : "";
     return (
       <DisclosureRow
         className={css.root}
@@ -471,6 +474,7 @@ const InjectRow = memo(function InjectRow({
 });
 
 export function StepRows({ steps }: { steps: Step[] }) {
+  const policy = usePresentationPolicy();
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
   const toggle = useCallback((id: string) => {
     setOpenRows((current) => ({ ...current, [id]: !current[id] }));
@@ -479,10 +483,12 @@ export function StepRows({ steps }: { steps: Step[] }) {
     <>
       {steps.map((step) => {
         // Checklists and delegation activity are useful at rest, so they open
-        // by default while still allowing the user to fold them.
+        // by default while still allowing the user to fold them. Verbose also
+        // opens every tool row.
         const autoOpen =
           step.kind === "tool" &&
-          (step.name === "todo_write" ||
+          (policy.programCallsOpen ||
+            step.name === "todo_write" ||
             step.name === "subagent" ||
             step.name === "subagent_fork");
         const open = openRows[step.id] ?? autoOpen;
@@ -513,11 +519,12 @@ export function ProcessGroupHeader({
   onToggle?: () => void;
 }) {
   const { t } = useLocale();
+  const policy = usePresentationPolicy();
   const activity = groupActivity(steps, live);
   const label = live ? liveHeadTitle(steps, t) : groupTitle(steps, t);
   const counts = processCounts(steps, t);
   const shimmer = live && runningKind(steps) === undefined;
-  const preview = live ? runningPreview(steps, t) : "";
+  const preview = live && policy.liveProcessDetail ? runningPreview(steps, t) : "";
   const previewText = useDrainedText(preview, live && preview !== "");
   const tail = useTailFollow<HTMLSpanElement>(previewText);
   return (

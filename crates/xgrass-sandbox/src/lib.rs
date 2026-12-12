@@ -207,23 +207,16 @@ impl Sandbox {
         OnErr: FnMut(&str) + Send,
     {
         match self.inner.mode {
-            SandboxMode::DangerFullAccess => {
-                Err(ExecError::unavailable(
-                    "danger-full-access is executed by the inner environment",
-                ))
-            }
+            SandboxMode::DangerFullAccess => Err(ExecError::unavailable(
+                "danger-full-access is executed by the inner environment",
+            )),
             mode => {
                 #[cfg(windows)]
                 {
-                    let sandbox = self
-                        .inner
-                        .windows
-                        .as_ref()
-                        .ok_or_else(|| ExecError::unavailable("Windows sandbox was not initialized"))?;
-                    windows::exec(
-                        sandbox, mode, spec, timeout, cancel, on_stdout, on_stderr,
-                    )
-                    .await
+                    let sandbox = self.inner.windows.as_ref().ok_or_else(|| {
+                        ExecError::unavailable("Windows sandbox was not initialized")
+                    })?;
+                    windows::exec(sandbox, mode, spec, timeout, cancel, on_stdout, on_stderr).await
                 }
                 #[cfg(not(windows))]
                 {
@@ -257,7 +250,8 @@ mod tests {
     use super::*;
 
     fn temp_workspace() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("xgrass-sandbox-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("xgrass-sandbox-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -278,7 +272,9 @@ mod tests {
         let dir = temp_workspace();
         let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &dir).unwrap();
         assert!(sandbox.check_write(&dir.join("nested/new.txt")).is_ok());
-        assert!(sandbox.check_write(&sandbox.temp_dir().unwrap().join("x")).is_ok());
+        assert!(sandbox
+            .check_write(&sandbox.temp_dir().unwrap().join("x"))
+            .is_ok());
         let outside = std::env::temp_dir()
             .parent()
             .unwrap_or_else(|| Path::new("/"))
@@ -301,8 +297,7 @@ mod tests {
         let blocked = dir.join("not-a-directory");
         std::fs::write(&blocked, "x").unwrap();
         let fallback = dir.join("fallback");
-        let created =
-            create_temp_in(&[blocked, fallback.clone()], "xgrass-sandbox-test").unwrap();
+        let created = create_temp_in(&[blocked, fallback.clone()], "xgrass-sandbox-test").unwrap();
         assert!(created.starts_with(&fallback));
         assert!(created.is_dir());
         let _ = std::fs::remove_dir_all(&dir);

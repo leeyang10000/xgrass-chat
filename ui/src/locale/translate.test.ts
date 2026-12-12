@@ -34,8 +34,14 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "context.messages"), "对话消息");
   assert.equal(translate("zh", "agent.contextSize"), "上下文大小");
   assert.equal(translate("en", "agent.contextSize"), "Context size");
+  assert.equal(translate("zh", "settings.transcript.title"), "工作步骤展示");
+  assert.equal(translate("en", "settings.collapse.nextInput"), "On next message");
+  assert.equal(translate("zh", "settings.foldedReplies.final"), "仅最终回答");
   assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
   assert.equal(translate("en", "process.live.compact"), "Compacting context");
+  assert.equal(translate("en", "composer.builtinCompact"), "Compact older context now to free space (takes no arguments)");
+  assert.equal(translate("zh", "composer.compactNoHistory"), "暂无可压缩的历史记录。");
+  assert.equal(translate("en", "composer.compactNoHistory"), "No compactable history yet.");
 });
 
 test("unknown locales fall back to Chinese", () => {

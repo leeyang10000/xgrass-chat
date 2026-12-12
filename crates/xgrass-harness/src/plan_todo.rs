@@ -197,12 +197,22 @@ impl ToolGate for PlanModeGate {
         &self,
         _ctx: &ToolContext,
         call: &ToolCallRequest,
-        _arguments: &mut Value,
+        arguments: &mut Value,
     ) -> Result<(), ToolOutcome> {
         if !self.plan.active() {
             return Ok(());
         }
         if PLAN_READ_ONLY_TOOLS.contains(&call.name.as_str()) {
+            return Ok(());
+        }
+        // The memory tool bundles reads and writes; only its read actions are
+        // safe in Plan mode.
+        if call.name == "memory"
+            && matches!(
+                arguments.get("action").and_then(Value::as_str),
+                Some("list" | "get")
+            )
+        {
             return Ok(());
         }
         if call.name.starts_with("mcp__") {
@@ -794,6 +804,34 @@ mod tests {
                         arguments: "{}".into(),
                     },
                     &mut json!({}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(outcome.error.unwrap().code, codes::PLAN_MODE_DENIED);
+        }
+        for action in ["list", "get"] {
+            gate.before(
+                &context(),
+                &ToolCallRequest {
+                    id: "c".into(),
+                    name: "memory".into(),
+                    arguments: "{}".into(),
+                },
+                &mut json!({ "action": action }),
+            )
+            .await
+            .unwrap();
+        }
+        for action in ["add", "update", "delete"] {
+            let outcome = gate
+                .before(
+                    &context(),
+                    &ToolCallRequest {
+                        id: "c".into(),
+                        name: "memory".into(),
+                        arguments: "{}".into(),
+                    },
+                    &mut json!({ "action": action }),
                 )
                 .await
                 .unwrap_err();

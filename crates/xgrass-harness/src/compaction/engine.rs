@@ -13,6 +13,7 @@ use crate::session::{AppendOptions, Session, SurfaceOp};
 
 use super::pruner;
 use super::region::{self, Measurement, Range};
+use super::route::{self, SummaryRoute, SummaryRouteResolver};
 use super::spec::CompactSpec;
 use super::summarizer;
 
@@ -23,6 +24,10 @@ pub struct CompactionOutcome {
     pub shadowed: usize,
     /// The model-written summary body.
     pub summary: String,
+    /// Identity written to the matching `compaction/summary` event.
+    pub compaction_id: String,
+    /// Events folded into the checkpoint, in log order.
+    pub shadowed_seqs: Vec<u64>,
 }
 
 /// Owns the mutable session for one compaction pass.
@@ -38,6 +43,8 @@ pub struct CompactionEngine<'a> {
     session_id: String,
     turn: u64,
     step: u64,
+    /// Rebuilds the route of the last model that actually answered.
+    summary_resolver: Option<SummaryRouteResolver>,
 }
 
 impl<'a> CompactionEngine<'a> {
@@ -67,6 +74,28 @@ impl<'a> CompactionEngine<'a> {
             session_id,
             turn,
             step,
+            summary_resolver: None,
+        }
+    }
+
+    /// Attach the resolver that rebuilds the last answered model's route.
+    pub fn set_summary_route_resolver(&mut self, resolver: Option<SummaryRouteResolver>) {
+        self.summary_resolver = resolver;
+    }
+
+    /// The route a summary call should use: the latest landed assistant route
+    /// when it still resolves, otherwise the current route.
+    fn summary_route(&self) -> SummaryRoute {
+        if let Some(resolver) = &self.summary_resolver {
+            if let Some(answered) = route::answered_route(self.session) {
+                if let Some(target) = resolver(&answered.provider, &answered.model) {
+                    return target;
+                }
+            }
+        }
+        SummaryRoute {
+            route: self.route.clone(),
+            profile: self.profile.clone(),
         }
     }
 
@@ -128,6 +157,21 @@ impl<'a> CompactionEngine<'a> {
         Ok(Some(self.compact_range(range, spec).await?))
     }
 
+    /// Force one balanced reduction for the human `/compact` command. Unlike
+    /// the pressure and overflow passes this never prunes; it keeps no verbatim
+    /// tail (`retain = 0`) and only looks at the segment after the last
+    /// checkpoint, matching DSH `compactNow` without re-folding older history.
+    pub async fn run_manual(
+        &mut self,
+        spec: &CompactSpec,
+    ) -> Result<Option<CompactionOutcome>, LlmError> {
+        let measurement = self.measure();
+        let Some(range) = region::select_manual_range(self.session, &measurement) else {
+            return Ok(None);
+        };
+        Ok(Some(self.compact_range(range, spec).await?))
+    }
+
     async fn compact_range(
         &mut self,
         range: Range,
@@ -150,10 +194,11 @@ impl<'a> CompactionEngine<'a> {
             .map_err(compaction_io)?;
 
         let messages = self.replay_input(&range);
+        let target = self.summary_route();
         let summary = match summarizer::summarize(
             self.runtime,
-            self.route,
-            self.profile,
+            &target.route,
+            &target.profile,
             messages,
             &self.tools,
             self.tool_history.clone(),
@@ -235,8 +280,8 @@ impl<'a> CompactionEngine<'a> {
                     "shadowedRange": { "start": range.start, "end": range.end },
                     "shadowedSeqs": range.shadowed.clone(),
                     "shadowedTokenCount": range.shadowed_tokens,
-                    "provider": self.route.id,
-                    "model": self.profile.id,
+                    "provider": target.route.id,
+                    "model": target.profile.id,
                     "maxTokens": spec.headroom_tokens,
                 }),
                 AppendOptions::default(),
@@ -274,6 +319,8 @@ impl<'a> CompactionEngine<'a> {
         Ok(CompactionOutcome {
             shadowed: range.shadowed.len(),
             summary,
+            compaction_id,
+            shadowed_seqs: range.shadowed,
         })
     }
 
@@ -325,4 +372,384 @@ impl<'a> CompactionEngine<'a> {
 
 fn compaction_io(error: impl std::fmt::Display) -> LlmError {
     LlmError::code("COMPACTION_SESSION_IO", error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compaction::resolve_compact_spec;
+    use crate::llm::{
+        FinishReason, GenerateOptions, LlmAdapter, LlmStream, StreamChunk, TokenUsage,
+    };
+    use crate::session::{SessionHeader, SessionStoreConfig};
+    use async_trait::async_trait;
+    use futures::stream;
+    use std::sync::{Arc, Mutex};
+
+    type RecordedCalls = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+
+    struct RecordingAdapter {
+        calls: RecordedCalls,
+        summary: String,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for RecordingAdapter {
+        fn api(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn stream(
+            &self,
+            route: &ProviderRoute,
+            profile: &ModelProfile,
+            options: GenerateOptions,
+        ) -> Result<LlmStream, LlmError> {
+            self.calls.lock().unwrap().push((
+                route.id.clone(),
+                profile.id.clone(),
+                options.purpose,
+            ));
+            let text = self.summary.clone();
+            Ok(Box::pin(stream::iter(
+                vec![
+                    StreamChunk::BlockStart {
+                        index: 0,
+                        block_type: "text".into(),
+                    },
+                    StreamChunk::TextDelta {
+                        index: 0,
+                        text: text.clone(),
+                    },
+                    StreamChunk::BlockEnd {
+                        index: 0,
+                        block: ContentBlock::text(text),
+                    },
+                    StreamChunk::Usage {
+                        usage: TokenUsage {
+                            input_tokens: 5,
+                            output_tokens: 2,
+                            total_tokens: Some(7),
+                            ..Default::default()
+                        },
+                    },
+                    StreamChunk::Finish {
+                        reason: FinishReason::Stop,
+                        replay_state: None,
+                    },
+                ]
+                .into_iter()
+                .map(Ok),
+            )))
+        }
+    }
+
+    fn temp_session(name: &str) -> Session {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-compaction-engine-{name}-{}-{}",
+            std::process::id(),
+            crate::session::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = SessionStoreConfig::new(root.join("sessions"));
+        Session::create(config, SessionHeader::new("s1", None)).unwrap()
+    }
+
+    fn push(session: &mut Session, kind: &str, message: &Message) {
+        let value = if kind == "user/message" {
+            serde_json::to_value(message).unwrap()
+        } else {
+            json!({ "message": message })
+        };
+        session
+            .append_surface(kind, value, SurfaceOp::Append)
+            .unwrap();
+    }
+
+    fn route_pair(id: &str, model: &str) -> (ProviderRoute, ModelProfile) {
+        (
+            ProviderRoute {
+                id: id.into(),
+                api: "recording".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            },
+            ModelProfile {
+                id: model.into(),
+                context_window: Some(10_000),
+                max_tokens: Some(1_024),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn runtime(calls: RecordedCalls) -> LlmRuntime {
+        let mut runtime = LlmRuntime::new();
+        runtime.register(Arc::new(RecordingAdapter {
+            calls,
+            summary: "handoff summary".into(),
+        }));
+        runtime
+    }
+
+    fn spec() -> CompactSpec {
+        resolve_compact_spec(10_000, Some(1_024))
+    }
+
+    async fn run(
+        session: &mut Session,
+        runtime: &LlmRuntime,
+        route: &ProviderRoute,
+        profile: &ModelProfile,
+        resolver: Option<SummaryRouteResolver>,
+        manual: bool,
+    ) -> Result<Option<CompactionOutcome>, LlmError> {
+        let mut engine = CompactionEngine::new(
+            session,
+            runtime,
+            route,
+            profile,
+            "You are a test.".into(),
+            Vec::new(),
+            None,
+            CancellationToken::new(),
+            0,
+            0,
+        );
+        engine.set_summary_route_resolver(resolver);
+        if manual {
+            engine.run_manual(&spec()).await
+        } else {
+            engine.run_overflow(&spec()).await
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_without_history_is_a_noop() {
+        let mut session = temp_session("manual-empty");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(calls.clone());
+        let (route, profile) = route_pair("current", "current-model");
+        let outcome = run(&mut session, &runtime, &route, &profile, None, true)
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!session
+            .events()
+            .iter()
+            .any(|event| event.kind == "compaction/start"));
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_replaces_an_old_span() {
+        let mut session = temp_session("manual");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(
+            &mut session,
+            "user/message",
+            &Message::user("u".repeat(4_000)),
+        );
+        push(&mut session, "user/message", &Message::user("tail"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(calls.clone());
+        let (route, profile) = route_pair("current", "current-model");
+        let outcome = run(&mut session, &runtime, &route, &profile, None, true)
+            .await
+            .unwrap()
+            .expect("checkpoint");
+        assert!(outcome.shadowed > 0);
+        assert!(session
+            .events()
+            .iter()
+            .any(|event| event.kind == "compaction/summary"));
+        let derived = session.derive_messages();
+        assert!(derived
+            .iter()
+            .any(|message| message.source().kind == "compact-checkpoint"));
+        assert_eq!(derived.last().unwrap().text(""), "tail");
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_only_rewrites_the_segment_after_the_last_checkpoint() {
+        let mut session = temp_session("manual-checkpoint");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(
+            &mut session,
+            "user/message",
+            &Message::user("u".repeat(4_000)),
+        );
+        push(&mut session, "user/message", &Message::user("tail"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(calls.clone());
+        let (route, profile) = route_pair("current", "current-model");
+        run(&mut session, &runtime, &route, &profile, None, true)
+            .await
+            .unwrap()
+            .expect("first checkpoint");
+        let first_checkpoint_seq = session
+            .events()
+            .iter()
+            .position(|event| {
+                event.kind == "user/message"
+                    && region::event_message(event)
+                        .is_some_and(|message| message.source().kind == "compact-checkpoint")
+            })
+            .expect("first checkpoint node") as u64;
+
+        // More turns land after the checkpoint, then the user compacts again.
+        push(
+            &mut session,
+            "user/message",
+            &Message::user("v".repeat(4_000)),
+        );
+        push(&mut session, "user/message", &Message::user("tail2"));
+        run(&mut session, &runtime, &route, &profile, None, true)
+            .await
+            .unwrap()
+            .expect("second checkpoint");
+
+        // The second pass shadowed only the current segment: the old checkpoint
+        // seq is not part of it, so it stays in the live surface verbatim.
+        let summaries: Vec<_> = session
+            .events()
+            .iter()
+            .filter(|event| event.kind == "compaction/summary")
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        let shadowed = summaries[1]
+            .data
+            .get("shadowedSeqs")
+            .and_then(Value::as_array)
+            .expect("shadowed seqs");
+        assert!(!shadowed
+            .iter()
+            .any(|seq| seq.as_u64() == Some(first_checkpoint_seq)));
+
+        let derived = session.derive_messages();
+        let checkpoints: Vec<_> = derived
+            .iter()
+            .filter(|message| message.source().kind == "compact-checkpoint")
+            .collect();
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(derived.last().unwrap().text(""), "tail2");
+    }
+
+    #[tokio::test]
+    async fn summarization_uses_the_answered_route() {
+        let mut session = temp_session("answered");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(
+            &mut session,
+            "user/message",
+            &Message::user("u".repeat(4_000)),
+        );
+        push(
+            &mut session,
+            "assistant/message",
+            &Message::assistant(vec![ContentBlock::text("old answer")], "old", "old-model"),
+        );
+        push(&mut session, "user/message", &Message::user("tail"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(calls.clone());
+        let (route, profile) = route_pair("current", "current-model");
+        let (old_route, old_profile) = route_pair("old", "old-model");
+        let resolver: SummaryRouteResolver = Arc::new(move |provider, model| {
+            (provider == "old" && model == "old-model").then(|| SummaryRoute {
+                route: old_route.clone(),
+                profile: old_profile.clone(),
+            })
+        });
+        run(
+            &mut session,
+            &runtime,
+            &route,
+            &profile,
+            Some(resolver),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "old");
+        assert_eq!(calls[0].1, "old-model");
+        assert_eq!(calls[0].2.as_deref(), Some("compaction"));
+    }
+
+    #[tokio::test]
+    async fn only_an_overflow_without_an_assistant_uses_the_current_route() {
+        let mut session = temp_session("overflow");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(
+            &mut session,
+            "user/message",
+            &Message::user("u".repeat(4_000)),
+        );
+        push(&mut session, "user/message", &Message::user("tail"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(calls.clone());
+        let (route, profile) = route_pair("current", "current-model");
+        let (old_route, old_profile) = route_pair("old", "old-model");
+        let resolver: SummaryRouteResolver = Arc::new(move |_, _| {
+            Some(SummaryRoute {
+                route: old_route.clone(),
+                profile: old_profile.clone(),
+            })
+        });
+        run(
+            &mut session,
+            &runtime,
+            &route,
+            &profile,
+            Some(resolver),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "current");
+    }
+
+    #[tokio::test]
+    async fn an_unresolvable_answered_route_falls_back_to_the_current_route() {
+        let mut session = temp_session("fallback");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        push(
+            &mut session,
+            "user/message",
+            &Message::user("u".repeat(4_000)),
+        );
+        push(
+            &mut session,
+            "assistant/message",
+            &Message::assistant(
+                vec![ContentBlock::text("old answer")],
+                "deleted",
+                "old-model",
+            ),
+        );
+        push(&mut session, "user/message", &Message::user("tail"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime(calls.clone());
+        let (route, profile) = route_pair("current", "current-model");
+        let resolver: SummaryRouteResolver = Arc::new(|_, _| None);
+        run(
+            &mut session,
+            &runtime,
+            &route,
+            &profile,
+            Some(resolver),
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "current");
+    }
 }

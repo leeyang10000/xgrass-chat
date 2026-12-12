@@ -91,6 +91,12 @@ export interface SettingsView {
   locale?: string | null;
   busySend?: string | null;
   fontSize?: string | number | null;
+  /** Work-details presentation: compact / standard / detailed / verbose. */
+  transcriptView?: string | null;
+  /** When a completed turn folds its process: completion / next-input. */
+  collapseTiming?: string | null;
+  /** Replies kept visible in a folded turn: all / final. */
+  foldedReplies?: string | null;
   /** Context ceiling in K tokens; the effective window is the smaller of this and the model's. */
   contextSizeK?: number;
   webSearchProvider?: string | null;
@@ -189,6 +195,9 @@ export interface AppearanceInput {
   locale?: string;
   busySend?: string;
   fontSize?: number;
+  transcriptView?: string;
+  collapseTiming?: string;
+  foldedReplies?: string;
 }
 
 /** A picked file travelling to the backend (bytes as base64). */
@@ -692,6 +701,8 @@ export interface CompactEntry {
   count: number;
   summary: string;
   live?: boolean;
+  /** A failed manual `/compact` shows its message instead of a fold. */
+  error?: string;
 }
 
 /** A run of process rows: it ends as soon as the assistant starts replying. */

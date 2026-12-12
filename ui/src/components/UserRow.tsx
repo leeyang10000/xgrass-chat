@@ -160,6 +160,16 @@ export function UserRow({
 /** One folded checkpoint row; the summary body stays behind the disclosure. */
 export function CompactRow({ entry }: { entry: CompactEntry }) {
   const { t } = useLocale();
+  if (entry.error) {
+    return (
+      <div className="compact-row compact-error">
+        <span className="compact-error-text">
+          <Icon name="context" size={14} />
+          <span>{entry.error}</span>
+        </span>
+      </div>
+    );
+  }
   const label =
     entry.count > 0
       ? t("history.compacted", { count: entry.count })

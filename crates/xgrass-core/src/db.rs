@@ -11,6 +11,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::warn;
 
+use crate::memory::MemoryRecord;
 use crate::schedule::ScheduleRecord;
 use crate::settings::{Provider, Settings};
 
@@ -20,6 +21,10 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS schedules (
+    id   TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memories (
     id   TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
@@ -96,6 +101,9 @@ impl Db {
                 "locale" => settings.locale = Some(value),
                 "busySend" => settings.busy_send = Some(value),
                 "fontSize" => settings.font_size = Some(value),
+                "transcriptView" => settings.transcript_view = Some(value),
+                "collapseTiming" => settings.collapse_timing = Some(value),
+                "foldedReplies" => settings.folded_replies = Some(value),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
@@ -129,6 +137,9 @@ impl Db {
         push_field(&mut fields, "locale", &settings.locale);
         push_field(&mut fields, "busySend", &settings.busy_send);
         push_field(&mut fields, "fontSize", &settings.font_size);
+        push_field(&mut fields, "transcriptView", &settings.transcript_view);
+        push_field(&mut fields, "collapseTiming", &settings.collapse_timing);
+        push_field(&mut fields, "foldedReplies", &settings.folded_replies);
         push_field(
             &mut fields,
             "webSearchProvider",
@@ -229,6 +240,61 @@ impl Db {
         transaction
             .commit()
             .map_err(|e| format!("commit schedules: {e}"))
+    }
+
+    // -------------------------------------------------------------- memories
+
+    pub fn load_memories(&self) -> Vec<MemoryRecord> {
+        let conn = self.conn.lock().expect("database lock");
+        let mut statement = match conn.prepare("SELECT data FROM memories") {
+            Ok(statement) => statement,
+            Err(error) => {
+                warn!("load memories: {error}");
+                return Vec::new();
+            }
+        };
+        let rows = statement.query_map([], |row| row.get::<_, String>(0));
+        let Ok(rows) = rows else {
+            warn!("load memories: query failed");
+            return Vec::new();
+        };
+        let mut records = Vec::new();
+        for row in rows {
+            match row {
+                Ok(text) => match serde_json::from_str::<MemoryRecord>(&text) {
+                    Ok(record) => records.push(record),
+                    Err(error) => warn!("skip invalid memory row: {error}"),
+                },
+                Err(error) => warn!("read memory row: {error}"),
+            }
+        }
+        records.sort_by_key(|record| (record.created_at, record.id.clone()));
+        records
+    }
+
+    pub fn save_memories(&self, records: &[MemoryRecord]) -> Result<(), String> {
+        let mut conn = self.conn.lock().expect("database lock");
+        let transaction = conn
+            .transaction()
+            .map_err(|e| format!("begin memories transaction: {e}"))?;
+        transaction
+            .execute("DELETE FROM memories", [])
+            .map_err(|e| format!("clear memories: {e}"))?;
+        {
+            let mut statement = transaction
+                .prepare("INSERT INTO memories (id, data) VALUES (?1, ?2)")
+                .map_err(|e| format!("prepare memory insert: {e}"))?;
+            for record in records {
+                let text =
+                    serde_json::to_string(record).map_err(|e| format!("serialize memory: {e}"))?;
+                statement
+                    .execute(params![record.id, text])
+                    .map_err(|e| format!("insert memory: {e}"))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|e| format!("commit memories: {e}"))
     }
 
     // ----------------------------------------------------------------- todos
@@ -383,6 +449,9 @@ mod tests {
             locale: Some("en".into()),
             busy_send: Some("now".into()),
             font_size: Some("16".into()),
+            transcript_view: Some("compact".into()),
+            collapse_timing: Some("next-input".into()),
+            folded_replies: Some("final".into()),
             web_search_provider: Some("brave".into()),
             web_search_mode: Some("balanced".into()),
             web_search_api_key: Some("sk-search".into()),
@@ -402,6 +471,9 @@ mod tests {
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.font_size_px(), 16);
+        assert_eq!(loaded.transcript_view_name(), "compact");
+        assert_eq!(loaded.collapse_timing_name(), "next-input");
+        assert_eq!(loaded.folded_replies_name(), "final");
         assert_eq!(loaded.context_size_k(), 64);
         let _ = std::fs::remove_dir_all(&dir);
     }

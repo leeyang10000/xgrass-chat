@@ -17,9 +17,14 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode};
+use xgrass_harness::compaction::{
+    build_archive, measure, resolve_compact_spec, select_manual_range, CompactionArchive,
+    CompactionArchiver, CompactionEngine, SummaryRoute, SummaryRouteResolver,
+};
 use xgrass_harness::jobs::{JobNotification, JobNotifier};
 use xgrass_harness::llm::{
-    AttachmentRef, ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute, TokenUsage,
+    codes, AttachmentRef, ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute,
+    TokenUsage,
 };
 use xgrass_harness::mcp::{McpEvent, McpEventSink, McpManager as HarnessMcp};
 use xgrass_harness::plan_todo::{
@@ -32,13 +37,14 @@ use xgrass_harness::pty::{
 };
 use xgrass_harness::session::{
     log_path, read_session_events, replay_surface, AppendOptions, Session, SessionHeader,
-    SessionStoreConfig,
+    SessionStoreConfig, SurfaceOp,
 };
 use xgrass_harness::skills::{
     format_skill_invocation, format_skills_for_system_prompt, skill_slash_names, SkillCatalog,
     SkillTool,
 };
 use xgrass_harness::tool::ToolPipeline;
+use xgrass_harness::tools::memory::MemoryTool;
 use xgrass_harness::tools::product::{
     AskUserQuestionTool, QuestionAsker, ScheduleBackend, ScheduleCreateTool, ScheduleEditTool,
     ScheduleListTool, ScheduleViewTool, WebBackend, WebFetchTool, WebSearchTool,
@@ -52,7 +58,9 @@ use xgrass_sandbox::Sandbox;
 use crate::config::Config;
 use crate::db::Db;
 use crate::events::{ChatEvent, QuestionAnswer, QuestionSpec};
+use crate::kb::{KbConfig, KbService};
 use crate::mcp::{McpManager as McpUi, McpServerInput};
+use crate::memory::MemoryStore;
 use crate::reasoning;
 use crate::sandbox_host::SandboxedEnv;
 use crate::schedule::ScheduleStore;
@@ -124,6 +132,7 @@ struct Inner {
     db: Db,
     events: broadcast::Sender<ChatEvent>,
     schedules: ScheduleStore,
+    memories: MemoryStore,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     plan_reviews: PlanReviewRegistry,
@@ -193,6 +202,7 @@ impl ChatService {
         }
 
         let schedules = ScheduleStore::load(&db).map_err(|e| format!("load schedules: {e}"))?;
+        let memories = MemoryStore::load(&db).map_err(|e| format!("load memories: {e}"))?;
         let session_id = Arc::new(Mutex::new(db.meta_get("session_id").ok().flatten()));
         let (events, _) = broadcast::channel::<ChatEvent>(4096);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -208,6 +218,7 @@ impl ChatService {
             config,
             db.clone(),
             &schedules,
+            &memories,
             events.clone(),
             approvals.clone(),
             questions.clone(),
@@ -229,6 +240,7 @@ impl ChatService {
                 db,
                 events,
                 schedules,
+                memories,
                 approvals,
                 questions,
                 plan_reviews,
@@ -310,6 +322,9 @@ impl ChatService {
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
             "fontSize": stored.font_size_px(),
+            "transcriptView": stored.transcript_view_name(),
+            "collapseTiming": stored.collapse_timing_name(),
+            "foldedReplies": stored.folded_replies_name(),
             "contextSizeK": stored.context_size_k(),
             "webSearchProvider": stored.web_search_provider_name(),
             "webSearchMode": stored.web_search_mode_name(),
@@ -326,6 +341,9 @@ impl ChatService {
         locale: Option<String>,
         busy_send: Option<String>,
         font_size: Option<u32>,
+        transcript_view: Option<String>,
+        collapse_timing: Option<String>,
+        folded_replies: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -334,6 +352,9 @@ impl ChatService {
             locale,
             busy_send,
             font_size: font_size.map(|size| size.to_string()),
+            transcript_view,
+            collapse_timing,
+            folded_replies,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -798,6 +819,7 @@ impl ChatService {
             config,
             self.inner.db.clone(),
             &self.inner.schedules,
+            &self.inner.memories,
             self.inner.events.clone(),
             self.inner.approvals.clone(),
             self.inner.questions.clone(),
@@ -965,6 +987,128 @@ impl ChatService {
             .lock()
             .expect("runtime cancel lock")
             .cancel();
+    }
+
+    /// Compact the current session on demand for `/compact`.
+    ///
+    /// The manual pass claims the busy flag for its whole duration so a message
+    /// sent meanwhile queues instead of starting a turn; it never aborts a
+    /// running agent. Error strings are stable codes (`busy`, `no-history`,
+    /// `cancelled`) that the UI localizes, or a raw summary failure.
+    pub async fn compact_now(&self) -> Result<Value, String> {
+        if self.inner.busy.swap(true, Ordering::SeqCst) {
+            return Err("busy".to_string());
+        }
+        let result = self.compact_session().await;
+        self.reset_cancel();
+        self.inner.busy.store(false, Ordering::SeqCst);
+        self.flush_external();
+        result
+    }
+
+    async fn compact_session(&self) -> Result<Value, String> {
+        let runtime = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
+            Snapshot {
+                config: runtime.config.clone(),
+                host: runtime.host.clone(),
+                runtime: runtime.runtime.clone(),
+                llm: runtime.llm.clone(),
+                route: runtime.route.clone(),
+                profile: runtime.profile.clone(),
+                reasoning: runtime.reasoning.clone(),
+                system_prompt: runtime.system_prompt.clone(),
+                plan: runtime.plan.clone(),
+                cancel,
+                pipeline: build_pipeline_from(&runtime, &self.inner),
+            }
+        };
+        let session_id = self.ensure_session_id();
+        let mut session = self.open_session(&runtime.config, &session_id)?;
+        self.flush_pending_log(&mut session);
+        let Some(window) = runtime.profile.context_window else {
+            return Err("no-history".to_string());
+        };
+        let spec = resolve_compact_spec(window, runtime.profile.max_tokens);
+        let tools = runtime.pipeline.schemas();
+        let measurement = measure(&session, &runtime.system_prompt, &tools);
+        if select_manual_range(&session, &measurement).is_none() {
+            return Err("no-history".to_string());
+        }
+        self.emit(ChatEvent::CompactionStart { turn: 0, step: 0 });
+        let outcome = {
+            let mut engine = CompactionEngine::new(
+                &mut session,
+                &runtime.llm,
+                &runtime.route,
+                &runtime.profile,
+                runtime.system_prompt.clone(),
+                tools,
+                None,
+                runtime.cancel.clone(),
+                0,
+                0,
+            );
+            engine.set_summary_route_resolver(Some(self.summary_route_resolver()));
+            engine.run_manual(&spec).await
+        };
+        self.flush_pending_log(&mut session);
+        match outcome {
+            Ok(Some(outcome)) => {
+                if outcome.shadowed > 0 {
+                    if let Some(archive) = build_archive(&session, &outcome) {
+                        snapshot_archiver(&runtime).archive(archive);
+                    }
+                    refresh_system_head(
+                        &mut session,
+                        &runtime.system_prompt,
+                        &self.inner.memories,
+                        0,
+                        0,
+                    );
+                }
+                self.emit(ChatEvent::CompactionEnd {
+                    turn: 0,
+                    step: 0,
+                    shadowed: outcome.shadowed,
+                    summary: outcome.summary,
+                });
+                Ok(json!({ "ok": true, "shadowed": outcome.shadowed }))
+            }
+            Ok(None) => {
+                self.emit(ChatEvent::CompactionEnd {
+                    turn: 0,
+                    step: 0,
+                    shadowed: 0,
+                    summary: String::new(),
+                });
+                Err("no-history".to_string())
+            }
+            Err(error) => {
+                self.emit(ChatEvent::CompactionEnd {
+                    turn: 0,
+                    step: 0,
+                    shadowed: 0,
+                    summary: String::new(),
+                });
+                if error.code_str() == codes::ABORTED {
+                    Err("cancelled".to_string())
+                } else {
+                    Err(error.to_string())
+                }
+            }
+        }
+    }
+
+    /// Rebuild the route of the last model that answered, from saved settings.
+    fn summary_route_resolver(&self) -> SummaryRouteResolver {
+        let service = self.clone();
+        Arc::new(move |provider, model| {
+            let settings = service.inner.settings.read().ok()?;
+            let (route, profile) = settings.route_profile(provider, model)?;
+            Some(SummaryRoute { route, profile })
+        })
     }
 
     pub fn answer_approval(&self, request_id: &str, allowed: bool) -> Result<(), String> {
@@ -1322,6 +1466,7 @@ impl ChatService {
         let sink: EventSink = Arc::new(move |event: AgentEvent| {
             emit_agent_event(&events, &sink_state, event);
         });
+        let archiver = snapshot_archiver(&runtime);
         let mut agent = AgentLoop::new(
             session,
             runtime.llm.clone(),
@@ -1337,6 +1482,9 @@ impl ChatService {
         );
         agent.set_reasoning_effort(runtime.reasoning.wire.clone());
         agent.set_cancel_token(runtime.cancel.clone());
+        agent.set_summary_route_resolver(Some(self.summary_route_resolver()));
+        agent.set_memory_snapshot(Arc::new(self.inner.memories.clone()));
+        agent.set_compaction_archiver(archiver);
         agent.set_external_inbox(self.inner.external.clone());
         agent.set_plan_mode(runtime.plan.clone());
         for message in messages {
@@ -1546,6 +1694,114 @@ struct Snapshot {
     pipeline: ToolPipeline,
 }
 
+/// Background knowledge-base sink for compacted conversations.
+pub(crate) struct KbCompactionArchiver {
+    data_dir: PathBuf,
+    runtime: Arc<xgrass_harness::host::RuntimePaths>,
+    llm: Arc<xgrass_harness::llm::LlmRuntime>,
+    route: ProviderRoute,
+    profile: ModelProfile,
+}
+
+impl KbCompactionArchiver {
+    pub(crate) fn new(
+        data_dir: PathBuf,
+        runtime: Arc<xgrass_harness::host::RuntimePaths>,
+        llm: Arc<xgrass_harness::llm::LlmRuntime>,
+        route: ProviderRoute,
+        profile: ModelProfile,
+    ) -> Self {
+        Self {
+            data_dir,
+            runtime,
+            llm,
+            route,
+            profile,
+        }
+    }
+}
+
+impl CompactionArchiver for KbCompactionArchiver {
+    fn archive(&self, archive: CompactionArchive) {
+        let config = KbConfig {
+            data_dir: self.data_dir.clone(),
+            runtime: self.runtime.clone(),
+            llm: self.llm.clone(),
+            route: self.route.clone(),
+            profile: self.profile.clone(),
+            extractor: Arc::new(crate::kb::PythonExtractor),
+            citations: Arc::new(Mutex::new(crate::web::CitationCatalog::default())),
+        };
+        // Indexing touches SQLite and the filesystem; keep it off the async
+        // worker. Failures are logged and never reach the compaction result.
+        tokio::task::spawn_blocking(move || {
+            let kb = match KbService::new(config) {
+                Ok(kb) => kb,
+                Err(error) => {
+                    warn!("compaction archive: open knowledge base: {error}");
+                    return;
+                }
+            };
+            match kb.index_markdown(&archive.name, &archive.markdown, archive.metadata) {
+                Ok(value) => {
+                    let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
+                    tracing::info!(document = id, "compaction archive: indexed");
+                }
+                Err(error) => warn!("compaction archive: index markdown: {error}"),
+            }
+        });
+    }
+}
+
+fn snapshot_archiver(runtime: &Snapshot) -> Arc<dyn CompactionArchiver> {
+    Arc::new(KbCompactionArchiver::new(
+        runtime.config.data_dir.clone(),
+        runtime.runtime.clone(),
+        runtime.llm.clone(),
+        runtime.route.clone(),
+        runtime.profile.clone(),
+    ))
+}
+
+fn system_prompt_with_memory(base: &str, memories: &MemoryStore) -> String {
+    let section = memories.system_section();
+    if section.trim().is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}\n\n{section}")
+    }
+}
+
+/// Swap the leading `system/message` node with `base + memory snapshot`.
+fn refresh_system_head(
+    session: &mut Session,
+    base: &str,
+    memories: &MemoryStore,
+    turn: u64,
+    step: u64,
+) {
+    let Some(seq) = session.surface().iter().copied().find(|seq| {
+        session
+            .events()
+            .get(*seq as usize)
+            .is_some_and(|event| event.kind == "system/message")
+    }) else {
+        return;
+    };
+    let prompt = system_prompt_with_memory(base, memories);
+    let message = Message::system(prompt);
+    if let Ok(value) = serde_json::to_value(&message) {
+        let _ = session.append_surface(
+            "system/message",
+            json!({ "turn": turn, "step": step, "message": value }),
+            SurfaceOp::Replace {
+                start_seq: seq,
+                end_seq: seq,
+            },
+        );
+    }
+}
+
 /// Immutable pieces needed to assemble a tool pipeline for the root or a child.
 #[derive(Clone)]
 pub(crate) struct PipelineEnv {
@@ -1562,6 +1818,7 @@ pub(crate) struct PipelineEnv {
     pub(crate) todos: Arc<dyn TodoBackend>,
     pub(crate) skills: SkillCatalog,
     pub(crate) schedules: ScheduleStore,
+    pub(crate) memories: MemoryStore,
     pub(crate) events: broadcast::Sender<ChatEvent>,
     pub(crate) approvals: ApprovalRegistry,
     pub(crate) questions: QuestionRegistry,
@@ -1649,6 +1906,7 @@ fn build_pipeline_from(runtime: &Runtime, inner: &Inner) -> ToolPipeline {
         todos: runtime.todos.clone(),
         skills: runtime.skills.clone(),
         schedules: inner.schedules.clone(),
+        memories: inner.memories.clone(),
         events: inner.events.clone(),
         approvals: inner.approvals.clone(),
         questions: inner.questions.clone(),
@@ -1703,6 +1961,7 @@ pub(crate) fn assemble_pipeline(
     pipeline.register(Arc::new(ScheduleListTool::new(schedule_backend.clone())));
     pipeline.register(Arc::new(ScheduleViewTool::new(schedule_backend.clone())));
     pipeline.register(Arc::new(ScheduleEditTool::new(schedule_backend)));
+    pipeline.register(Arc::new(MemoryTool::new(Arc::new(env.memories.clone()))));
     // One catalogue per turn: web and knowledge-base tools share numbering,
     // and it exists even when web search is off.
     let citations =
@@ -2047,6 +2306,7 @@ async fn build_runtime(
     config: Config,
     db: Db,
     schedules: &ScheduleStore,
+    memories: &MemoryStore,
     events: broadcast::Sender<ChatEvent>,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
@@ -2147,6 +2407,7 @@ async fn build_runtime(
         todos: todos.clone(),
         skills: skills.clone(),
         schedules: schedules.clone(),
+        memories: memories.clone(),
         events: events.clone(),
         approvals: approvals.clone(),
         questions: questions.clone(),
@@ -2831,6 +3092,16 @@ virtual environment. If a package is genuinely missing, say so instead of instal
 \nKnowledge base:\n\
 - Long PDFs, reports, manuals, and other reference documents belong in the knowledge base \
 instead of being read end to end with `read`.\n\
+- Compacted conversation turns leave this context; the checkpoint is only a summary. Full \
+user/assistant text is in knowledge-base documents named `compact {{id}} · {{title}}` with \
+metadata `source=compaction` (plus `session_id` and `compaction_id`).\n\
+- When the user asks about earlier decisions, quotes, or a prior turn, search those archives: \
+`search_documents` by keyword, or `mode=\"metadata\"` with `source=compaction` (narrow by \
+`session_id` if needed). Do not guess from the checkpoint alone, and do not read session JSONL.\n\
+- After a hit, `get_document_structure` for the tree (`摘要`, `对话`, `第 n 轮`), then \
+`get_page_content` for only those nodes. Do not dump a whole archive into the reply.\n\
+- Compaction writes those documents automatically; do not `index_document` them. User PDFs and \
+manuals still go through `browse_documents` / `index_document`.\n\
 - First call `browse_documents` to see what is already indexed; `index_document` can add a \
 PDF, Markdown, text, DOCX, or PPTX file (optionally with metadata that matches the declared \
 schema).\n\
@@ -3476,6 +3747,12 @@ mod tests {
         assert!(prompt.contains("$count"));
         assert!(prompt.contains("get_page_content"));
         assert!(prompt.contains("Never read a whole book-like PDF"));
+        assert!(prompt.contains("source=compaction"));
+        assert!(prompt.contains("compact {id} · {title}"));
+        assert!(prompt.contains("search_documents"));
+        assert!(prompt.contains("get_document_structure"));
+        assert!(prompt.contains("Do not guess from the checkpoint alone"));
+        assert!(prompt.contains("do not read session JSONL"));
     }
 
     #[test]
@@ -3528,6 +3805,7 @@ mod tests {
 
         let db = Db::open(&config.db_path()).unwrap();
         let schedules = ScheduleStore::load(&db).unwrap();
+        let memories = MemoryStore::load(&db).unwrap();
         let (events, _) = broadcast::channel(16);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -3541,6 +3819,7 @@ mod tests {
             config,
             db,
             &schedules,
+            &memories,
             events,
             approvals,
             questions,
@@ -3557,6 +3836,34 @@ mod tests {
         assert!(!runtime.plan.active());
         drop(runtime);
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn test_service(prefix: &str) -> (ChatService, PathBuf) {
+        let root = test_root(prefix);
+        let workdir = root.join("work");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let mut config = test_config(workdir);
+        config.data_dir = data;
+        let service = ChatService::new(config).await.unwrap();
+        (service, root)
+    }
+
+    #[tokio::test]
+    async fn compact_now_refuses_a_busy_agent() {
+        let (service, root) = test_service("compact-busy").await;
+        service.inner.busy.store(true, Ordering::SeqCst);
+        assert_eq!(service.compact_now().await.unwrap_err(), "busy");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn compact_now_without_history_is_a_noop() {
+        let (service, root) = test_service("compact-empty").await;
+        assert_eq!(service.compact_now().await.unwrap_err(), "no-history");
+        assert!(!service.is_busy());
         let _ = std::fs::remove_dir_all(root);
     }
 

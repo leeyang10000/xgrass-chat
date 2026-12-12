@@ -974,36 +974,18 @@ impl KbService {
         apply_summaries(&mut tree, &summaries);
         tree.summary = description.clone();
 
-        let id = format!("kb-{}", uuid::Uuid::new_v4());
-        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let page_count = pages.len() as u32;
 
         let mut state = self.state.lock().expect("kb state lock");
         validate_metadata(&metadata, &state.schema)?;
-        let name = unique_name(&state.manifest, &requested_name);
-        let mut record = DocumentRecord {
-            id: id.clone(),
-            name: name.clone(),
+        let (id, name) = self.persist_document(
+            &mut state,
+            &requested_name,
+            &pages,
+            &tree,
             description,
-            status: completed_status(),
-            created_at,
-            page_count,
-            metadata: metadata_object(&metadata),
-        };
-        let dir = self.root.join("docs").join(&id);
-        std::fs::create_dir_all(&dir).map_err(|error| {
-            KbError::new(
-                "KB_WRITE_FAILED",
-                format!("cannot create {}: {error}", dir.display()),
-            )
-        })?;
-        write_json(&dir.join("pages.json"), &pages)?;
-        write_json(&dir.join("tree.json"), &tree)?;
-        write_json(&dir.join("doc.json"), &record)?;
-        insert_fts(&state.conn, &record, &tree, &pages)?;
-        record.metadata = metadata_object(&metadata);
-        state.manifest.documents.push(record);
-        write_json(&self.root.join("manifest.json"), &state.manifest)?;
+            &metadata,
+        )?;
         Ok(json!({
             "success": true,
             "id": id,
@@ -1020,6 +1002,108 @@ impl KbService {
                 ],
             )
         }))
+    }
+
+    /// Index a markdown body that did not come from a workspace file.
+    ///
+    /// Used by compaction archiving: headings build the tree exactly like
+    /// `index_document`, but no extraction, description, or per-node summaries
+    /// run because the body was already summarized. An empty metadata schema
+    /// is filled with the archive keys so the records can be stored.
+    pub fn index_markdown(
+        &self,
+        name: &str,
+        markdown: &str,
+        metadata: Value,
+    ) -> Result<Value, KbError> {
+        let name = name.trim();
+        let name = if name.is_empty() { "compaction" } else { name };
+        if markdown.trim().is_empty() {
+            return Err(KbError::invalid("markdown must contain text"));
+        }
+        let metadata = match metadata {
+            Value::Null => json!({}),
+            value => value,
+        };
+        let description = markdown_summary(markdown);
+        let (pages, mut tree) = build_markdown_tree(name, markdown);
+        assign_node_ids(&mut tree);
+        tree.summary = description.clone();
+        let mut state = self.state.lock().expect("kb state lock");
+        if state.schema.fields.is_empty() {
+            if let Some(object) = metadata.as_object() {
+                for key in object.keys() {
+                    state.schema.fields.insert(
+                        key.clone(),
+                        MetadataField {
+                            kind: "string".into(),
+                            description: String::new(),
+                        },
+                    );
+                }
+                if !state.schema.fields.is_empty() {
+                    write_json(&self.root.join("metadata_schema.json"), &state.schema)?;
+                }
+            }
+        }
+        validate_metadata(&metadata, &state.schema)?;
+        let page_count = pages.len() as u32;
+        let (id, name) = self.persist_document(
+            &mut state,
+            name,
+            &pages,
+            &tree,
+            description.clone(),
+            &metadata,
+        )?;
+        Ok(json!({
+            "success": true,
+            "id": id,
+            "name": name,
+            "description": description,
+            "status": "completed",
+            "page_count": page_count,
+            "metadata": metadata_object(&metadata),
+        }))
+    }
+
+    /// Write one finished tree to disk, the manifest, and the FTS index.
+    fn persist_document(
+        &self,
+        state: &mut State,
+        requested_name: &str,
+        pages: &[Page],
+        tree: &TreeNode,
+        description: String,
+        metadata: &Value,
+    ) -> Result<(String, String), KbError> {
+        let id = format!("kb-{}", uuid::Uuid::new_v4());
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let page_count = pages.len() as u32;
+        let name = unique_name(&state.manifest, requested_name);
+        let record = DocumentRecord {
+            id: id.clone(),
+            name: name.clone(),
+            description,
+            status: completed_status(),
+            created_at,
+            page_count,
+            metadata: metadata_object(metadata),
+        };
+        let dir = self.root.join("docs").join(&id);
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            KbError::new(
+                "KB_WRITE_FAILED",
+                format!("cannot create {}: {error}", dir.display()),
+            )
+        })?;
+        write_json(&dir.join("pages.json"), &pages)?;
+        write_json(&dir.join("tree.json"), tree)?;
+        write_json(&dir.join("doc.json"), &record)?;
+        insert_fts(&state.conn, &record, tree, pages)?;
+        state.manifest.documents.push(record);
+        write_json(&self.root.join("manifest.json"), &state.manifest)?;
+        Ok((id, name))
     }
 
     /// Delete documents by name.
@@ -1787,6 +1871,46 @@ fn fallback_description(pages: &[Page]) -> String {
     "No description provided".into()
 }
 
+/// Listing description for a pre-summarized archive: the body of its
+/// `## 摘要` section, collapsed and truncated.
+fn markdown_summary(markdown: &str) -> String {
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for line in markdown.lines() {
+        if let Some((level, title)) = parse_heading(line) {
+            if inside {
+                break;
+            }
+            if level == 2 && title == "摘要" {
+                inside = true;
+            }
+            continue;
+        }
+        if inside {
+            let line = line.trim();
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+    }
+    if lines.is_empty() {
+        for line in markdown.lines() {
+            let line = line.trim();
+            if !line.is_empty() && parse_heading(line).is_none() {
+                lines.push(line);
+                break;
+            }
+        }
+    }
+    lines
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn clean_summary(raw: &str) -> String {
     let line = raw
         .lines()
@@ -2524,6 +2648,60 @@ mod tests {
             .unwrap();
         assert_eq!(pages[0].text, "intro text");
         assert_eq!(pages[2].text, "more text");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn index_markdown_builds_a_tree_and_declares_archive_metadata() {
+        let root = temp_dir();
+        let kb = markdown_service(&root);
+        let markdown = "# Chat · 2026-12-12\n\n## 元信息\n\n- session_id: s1\n\n## 摘要\n\nhandoff summary\n\n## 对话\n\n### 第 1 轮\n\n#### 用户\n\nhello\n\n#### 助手\n\nanswer\n";
+        let outcome = kb
+            .index_markdown(
+                "compact abc · Chat",
+                markdown,
+                json!({
+                    "source": "compaction",
+                    "session_id": "s1",
+                    "compaction_id": "abc",
+                }),
+            )
+            .unwrap();
+        assert_eq!(outcome["description"], "handoff summary");
+        assert_eq!(outcome["metadata"]["source"], "compaction");
+        assert_eq!(outcome["name"], "compact abc · Chat");
+
+        let id = outcome["id"].as_str().unwrap();
+        let tree: TreeNode = read_json(&root.join("kb/docs").join(id).join("tree.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tree.nodes[0].title, "Chat · 2026-12-12");
+        let info = tree.nodes[0]
+            .nodes
+            .iter()
+            .find(|node| node.title == "元信息")
+            .unwrap();
+        assert_eq!(info.start_index, 1);
+        let dialog = tree.nodes[0]
+            .nodes
+            .iter()
+            .find(|node| node.title == "对话")
+            .unwrap();
+        assert_eq!(dialog.nodes[0].title, "第 1 轮");
+        assert_eq!(dialog.nodes[0].nodes[0].title, "用户");
+
+        let schema: MetadataSchema = read_json(&root.join("kb/metadata_schema.json"))
+            .unwrap()
+            .unwrap();
+        assert!(schema.fields.contains_key("source"));
+        assert!(schema.fields.contains_key("session_id"));
+        assert!(schema.fields.contains_key("compaction_id"));
+
+        // A duplicate name still gets the `_1` suffix.
+        let again = kb
+            .index_markdown("compact abc · Chat", markdown, json!({}))
+            .unwrap();
+        assert_eq!(again["name"], "compact abc · Chat_1");
         let _ = std::fs::remove_dir_all(&root);
     }
 

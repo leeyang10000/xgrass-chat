@@ -114,11 +114,16 @@ fn file_identity(path: &Path) -> Option<(u32, u64)> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let handle: HANDLE = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -167,8 +172,14 @@ mod tests {
         let dir = temp_dir();
         std::fs::write(dir.join("present.txt"), "x").unwrap();
         let root = canonical_key(&dir);
-        assert!(is_path_under(&canonical_key(&dir.join("present.txt")), &root));
-        assert!(is_path_under(&canonical_key(&dir.join("missing/new.txt")), &root));
+        assert!(is_path_under(
+            &canonical_key(&dir.join("present.txt")),
+            &root
+        ));
+        assert!(is_path_under(
+            &canonical_key(&dir.join("missing/new.txt")),
+            &root
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

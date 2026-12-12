@@ -6,13 +6,17 @@
 //! user message. `Session::derive_messages` then automatically sends the
 //! checkpoint plus the retained tail.
 
+pub mod archive;
 pub mod engine;
 pub mod pruner;
 pub mod region;
+pub mod route;
 pub mod spec;
 pub mod summarizer;
 
+pub use archive::{build_archive, CompactionArchive, CompactionArchiver};
 pub use engine::{CompactionEngine, CompactionOutcome};
-pub use region::{measure, Range};
+pub use region::{measure, select_compactable_range, select_manual_range, Range};
+pub use route::{answered_route, AnsweredRoute, SummaryRoute, SummaryRouteResolver};
 pub use spec::{resolve_compact_spec, CompactSpec};
 pub use summarizer::summary_body;

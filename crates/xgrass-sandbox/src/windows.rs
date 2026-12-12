@@ -25,23 +25,23 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    EXPLICIT_ACCESS_W, TRUSTEE_W, DENY_ACCESS, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
+    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     AddMandatoryAce, CopySid, CreateRestrictedToken, CreateWellKnownSid, EqualSid, GetLengthSid,
-    GetTokenInformation, InitializeAcl, IsValidSid, SetTokenInformation, ACL, ACL_REVISION,
+    GetTokenInformation, InitializeAcl, IsValidSid, SetTokenInformation, TokenDefaultDacl,
+    TokenGroups, TokenIntegrityLevel, WinLowLabelSid, WinWorldSid, ACL, ACL_REVISION,
     CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
     LABEL_SECURITY_INFORMATION, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, WRITE_RESTRICTED, WinLowLabelSid,
-    WinWorldSid,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JobObjectExtendedLimitInformation,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Memory::{LocalAlloc, LMEM_FIXED, LMEM_ZEROINIT};
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
@@ -221,11 +221,7 @@ unsafe impl Send for WindowsSandbox {}
 unsafe impl Sync for WindowsSandbox {}
 
 impl WindowsSandbox {
-    pub fn new(
-        mode: SandboxMode,
-        workspace: &Path,
-        temp: Option<&Path>,
-    ) -> Result<Self, String> {
+    pub fn new(mode: SandboxMode, workspace: &Path, temp: Option<&Path>) -> Result<Self, String> {
         let current = open_current_token()?;
         let low = Sid::well_known(WinLowLabelSid)?;
         let world = Sid::well_known(WinWorldSid)?;
@@ -395,7 +391,10 @@ where
                 }
             }
             Event::ClosedOut | Event::ClosedErr => {}
-            Event::Exit { code, failure: error } => {
+            Event::Exit {
+                code,
+                failure: error,
+            } => {
                 output.exit_code = code;
                 failure = error;
                 saw_exit = true;
@@ -545,7 +544,10 @@ fn spawn_process(
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
             }
-            return Err(format!("windows-acl: AssignProcessToJobObject: {}", last_error()));
+            return Err(format!(
+                "windows-acl: AssignProcessToJobObject: {}",
+                last_error()
+            ));
         }
         if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
             unsafe {
@@ -638,7 +640,12 @@ fn spawn_process(
     let _ = tx.send(Event::Exit { code, failure });
 }
 
-fn drain_pipe(handle: Handle, tx: mpsc::UnboundedSender<Event>, is_stdout: bool, exited: Arc<AtomicBool>) {
+fn drain_pipe(
+    handle: Handle,
+    tx: mpsc::UnboundedSender<Event>,
+    is_stdout: bool,
+    exited: Arc<AtomicBool>,
+) {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let mut available = 0u32;
@@ -730,7 +737,8 @@ fn find_logon_sid(token: HANDLE) -> Result<Sid, String> {
         if offset + stride > buffer.len() {
             break;
         }
-        let sid = unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset) as *const *mut c_void) };
+        let sid =
+            unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset) as *const *mut c_void) };
         let attributes =
             unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset + 8) as *const u32) };
         if attribute_is_logon_id(attributes) && !sid.is_null() {
@@ -851,12 +859,16 @@ fn restrict_integrity(token: HANDLE, low: &Sid) -> Result<(), String> {
 
 fn set_default_dacl(token: HANDLE, sid: &Sid) -> Result<(), String> {
     let buffer = token_information(token, TokenDefaultDacl)?;
-    let current =
-        unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const *mut ACL) };
+    let current = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const *mut ACL) };
     if current.is_null() {
         return Err("windows-acl: the token carries no default DACL".into());
     }
-    let entry = explicit_access(sid.raw(), GRANT_ACCESS, FILE_ALL_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+    let entry = explicit_access(
+        sid.raw(),
+        GRANT_ACCESS,
+        FILE_ALL_ACCESS,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    );
     let mut merged: *mut ACL = null_mut();
     let result = unsafe { SetEntriesInAclW(1, &entry, current, &mut merged) };
     if result != 0 || merged.is_null() {
@@ -1227,12 +1239,10 @@ fn derive_sid(seed: &[u8], domain_separated: bool) -> String {
 }
 
 fn sid_from_digest(digest: &[u8], domain_separated: bool) -> String {
-    let first = (u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
-        % (2u32.pow(30) - 1))
-        + 1;
-    let second = (u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]])
-        % (2u32.pow(30) - 1))
-        + 1;
+    let first =
+        (u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % (2u32.pow(30) - 1)) + 1;
+    let second =
+        (u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]]) % (2u32.pow(30) - 1)) + 1;
     if domain_separated {
         format!("S-1-4-{first}-{second}-1")
     } else {
@@ -1325,10 +1335,7 @@ fn build_environment(spec: &CommandSpec, temp_dir: Option<&Path>) -> Vec<u16> {
     if let Some(temp_dir) = temp_dir {
         let value = temp_dir.as_os_str().to_os_string();
         for key in ["TMP", "TEMP", "TMPDIR"] {
-            values.insert(
-                key.to_string(),
-                (OsString::from(key), value.clone()),
-            );
+            values.insert(key.to_string(), (OsString::from(key), value.clone()));
         }
     }
     if !values.contains_key("LANG") && !values.contains_key("LC_ALL") {
@@ -1339,7 +1346,9 @@ fn build_environment(spec: &CommandSpec, temp_dir: Option<&Path>) -> Vec<u16> {
     }
     let mut block = Vec::new();
     for (_, (key, value)) in values {
-        block.extend(format!("{}={}", key.to_string_lossy(), value.to_string_lossy()).encode_utf16());
+        block.extend(
+            format!("{}={}", key.to_string_lossy(), value.to_string_lossy()).encode_utf16(),
+        );
         block.push(0);
     }
     block.push(0);

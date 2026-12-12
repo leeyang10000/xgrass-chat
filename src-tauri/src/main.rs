@@ -65,7 +65,9 @@ fn write_tray_log(extra_dir: Option<&std::path::Path>, message: &str) {
 }
 
 fn tray_log(app: &tauri::AppHandle, message: &str) {
-    let extra = app.try_state::<AppState>().map(|state| state.data_dir.clone());
+    let extra = app
+        .try_state::<AppState>()
+        .map(|state| state.data_dir.clone());
     write_tray_log(extra.as_deref(), message);
 }
 
@@ -153,6 +155,11 @@ fn chat_steer(
 #[tauri::command]
 fn chat_abort(state: State<'_, AppState>) {
     state.service.abort();
+}
+
+#[tauri::command]
+async fn chat_compact(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.compact_now().await
 }
 
 #[tauri::command]
@@ -428,10 +435,20 @@ fn chat_appearance(
     locale: Option<String>,
     busy_send: Option<String>,
     font_size: Option<u32>,
+    transcript_view: Option<String>,
+    collapse_timing: Option<String>,
+    folded_replies: Option<String>,
 ) -> Result<Value, String> {
-    state
-        .service
-        .save_appearance(theme, palette, locale, busy_send, font_size)
+    state.service.save_appearance(
+        theme,
+        palette,
+        locale,
+        busy_send,
+        font_size,
+        transcript_view,
+        collapse_timing,
+        folded_replies,
+    )
 }
 
 /// Whether the app is registered to launch when the user logs in.
@@ -583,7 +600,7 @@ mod windows_tray {
         SetForegroundWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, HICON, HWND_MESSAGE,
         LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP, WS_EX_TOOLWINDOW,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     const TRAY_ID: u32 = 0x5847;
@@ -1180,10 +1197,7 @@ fn log_tray_rect(
             true
         }
         Ok(None) => {
-            tray_log(
-                app,
-                &format!("{label} has no notification-area rect yet"),
-            );
+            tray_log(app, &format!("{label} has no notification-area rect yet"));
             false
         }
         Err(error) => {
@@ -1280,6 +1294,7 @@ fn main() {
             chat_preview_bytes,
             chat_steer,
             chat_abort,
+            chat_compact,
             chat_answer_approval,
             chat_answer_question,
             chat_cancel_question,

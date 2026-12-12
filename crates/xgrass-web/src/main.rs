@@ -66,6 +66,7 @@ async fn main() {
         .route("/api/chat", post(chat))
         .route("/api/steer", post(steer))
         .route("/api/abort", post(abort))
+        .route("/api/compact", post(compact))
         .route("/api/approval", post(answer_approval))
         .route("/api/question", post(answer_question))
         .route("/api/mode", post(set_mode))
@@ -166,10 +167,12 @@ async fn steer(
     State(state): State<AppState>,
     Json(request): Json<ChatRequest>,
 ) -> impl IntoResponse {
-    match state
-        .service
-        .steer_user_message(request.text, request.attachments, request.mentions, request.plan)
-    {
+    match state.service.steer_user_message(
+        request.text,
+        request.attachments,
+        request.mentions,
+        request.plan,
+    ) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (
             StatusCode::BAD_REQUEST,
@@ -186,6 +189,9 @@ struct AppearanceRequest {
     locale: Option<String>,
     busy_send: Option<String>,
     font_size: Option<u32>,
+    transcript_view: Option<String>,
+    collapse_timing: Option<String>,
+    folded_replies: Option<String>,
 }
 
 async fn apply_appearance(
@@ -198,6 +204,9 @@ async fn apply_appearance(
         request.locale,
         request.busy_send,
         request.font_size,
+        request.transcript_view,
+        request.collapse_timing,
+        request.folded_replies,
     ) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
@@ -207,6 +216,16 @@ async fn apply_appearance(
 async fn abort(State(state): State<AppState>) -> Json<Value> {
     state.service.abort();
     Json(json!({ "ok": true }))
+}
+
+async fn compact(State(state): State<AppState>) -> impl IntoResponse {
+    match state.service.compact_now().await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -723,11 +742,10 @@ async fn answer_plan_review(
     State(state): State<AppState>,
     Json(request): Json<PlanReviewRequest>,
 ) -> impl IntoResponse {
-    match state.service.answer_plan_review(
-        &request.request_id,
-        request.approved,
-        request.feedback,
-    ) {
+    match state
+        .service
+        .answer_plan_review(&request.request_id, request.approved, request.feedback)
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }
@@ -751,7 +769,10 @@ async fn user_terminal_input(
     State(state): State<AppState>,
     Json(request): Json<UserTerminalInputRequest>,
 ) -> impl IntoResponse {
-    match state.service.user_terminal_input(&request.id, &request.text) {
+    match state
+        .service
+        .user_terminal_input(&request.id, &request.text)
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }
@@ -761,7 +782,10 @@ async fn user_terminal_write(
     State(state): State<AppState>,
     Json(request): Json<UserTerminalInputRequest>,
 ) -> impl IntoResponse {
-    match state.service.user_terminal_write(&request.id, &request.text) {
+    match state
+        .service
+        .user_terminal_write(&request.id, &request.text)
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }
