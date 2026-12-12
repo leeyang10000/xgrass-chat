@@ -895,11 +895,9 @@ impl AgentLoop {
             });
             let ctx = ToolContext {
                 call_id: call_id.clone(),
-                cwd: self
-                    .session
-                    .cwd()
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| self.host.cwd().to_path_buf()),
+                // The host owns the effective cwd: it follows a model switch
+                // (workspace root) and a worker's per-task directory.
+                cwd: self.host.cwd().to_path_buf(),
                 host: self.host.clone(),
                 shell: self.shell.clone(),
                 cancel: Some(self.cancel.clone()),

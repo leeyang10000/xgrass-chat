@@ -9,6 +9,7 @@
 #![allow(clippy::items_after_test_module)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndReason};
-use xgrass_harness::host::{HostShell, StdHostShell};
+use xgrass_harness::host::{HostFs, HostShell};
 use xgrass_harness::jobs::{JobNotifier, JobRegistry};
 use xgrass_harness::llm::{ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute};
 use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig, SurfaceOp};
@@ -35,6 +36,7 @@ use crate::chat::{
     PendingRecord, PipelineEnv, QuestionBridge, WorkerJobNotifier, WorkerQuestionAsker,
 };
 use crate::events::ChatEvent;
+use crate::sandbox_host::CwdScopedHost;
 
 /// Maximum live worker loops across every instance.
 const MAX_CONCURRENCY: usize = 8;
@@ -62,13 +64,53 @@ fn completion_gate(progress: &RunProgress) -> bool {
     progress.summary_called.load(Ordering::SeqCst) && progress.promote_called.load(Ordering::SeqCst)
 }
 
-/// Build the worker prompt from the class blueprint, the shared delivery
-/// rules and its skills. The delivery rules are composed here rather than
-/// stored in the class so classes created before the rules still inherit them.
-fn compose_worker_system_prompt(class_prompt: &str, skills_prompt: &str) -> String {
+/// Preferred directory for one task: `<workdir>/tasks/{taskId}/`.
+fn task_workspace_dir(workdir: &Path, task_id: i64) -> PathBuf {
+    workdir.join("tasks").join(task_id.to_string())
+}
+
+/// Create the task directory if needed and return it. Idempotent, so a resumed
+/// task and a follow-up send reuse the same directory.
+fn ensure_task_workspace(workdir: &Path, task_id: i64) -> Result<PathBuf, String> {
+    let dir = task_workspace_dir(workdir, task_id);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("create task workspace {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Per-task cwd rules. The sandbox root stays the whole workspace; this only
+/// tells the worker where new files belong.
+fn task_workspace_prompt(task_dir: &Path, workdir: &Path) -> String {
     format!(
-        "{class_prompt}\n\n{}\n\n{skills_prompt}",
-        crate::chat::worker_delivery_rules()
+        "Task workspace:\n\
+         - Your working directory for this task is `{task_dir}`.\n\
+         - Put new files there by default: a relative `write`, `edit` or `bash` path resolves \
+         inside `{task_dir}`. Use an existing absolute path when the user or lead asked you to \
+         edit that file.\n\
+         - The entire workspace `{workdir}` is shared with the lead and the other tasks. You may \
+         read and write anywhere under it; use that absolute path for shared files, uploads and \
+         files another task created.\n\
+         - `glob` and `grep` default to your working directory. Pass the workspace path to search \
+         the whole tree.",
+        task_dir = task_dir.display(),
+        workdir = workdir.display(),
+    )
+}
+
+/// Build the worker prompt from the class blueprint, the shared delivery
+/// rules, this task's directory and its skills. The delivery rules and task
+/// directory are composed here rather than stored in the class so classes
+/// created before them still inherit them.
+fn compose_worker_system_prompt(
+    class_prompt: &str,
+    skills_prompt: &str,
+    task_dir: &Path,
+    workdir: &Path,
+) -> String {
+    format!(
+        "{class_prompt}\n\n{}\n\n{}\n\n{skills_prompt}",
+        crate::chat::worker_delivery_rules(),
+        task_workspace_prompt(task_dir, workdir),
     )
 }
 
@@ -362,6 +404,10 @@ impl SubAgentRuntime {
         initial: Option<(Message, SendMode)>,
     ) -> Result<(), String> {
         let session_id = session.header().id.clone();
+        let workdir = PathBuf::from(&self.cwd);
+        // The task directory is the worker's relative-path cwd; the sandbox
+        // root stays the shared workdir so siblings and uploads stay reachable.
+        let task_dir = ensure_task_workspace(&workdir, task.id)?;
         self.classes.set_task_status(task.id, "running")?;
         self.classes.set_sub_agent_status(sub.id, "working")?;
 
@@ -432,15 +478,18 @@ impl SubAgentRuntime {
             &xgrass_harness::skills::format_skills_for_system_prompt(
                 &class_skill_catalog(&class).skills,
             ),
+            &task_dir,
+            &workdir,
         );
+        let task_host = Arc::new(CwdScopedHost::new(&task_dir, self.env.host.clone()));
         let mut agent = AgentLoop::new(
             session,
             self.env.llm.clone(),
             self.route.clone(),
             self.profile.clone(),
             pipeline,
-            self.env.host.clone(),
-            Arc::new(StdHostShell::with_runtime(self.env.runtime.clone())) as Arc<dyn HostShell>,
+            task_host.clone() as Arc<dyn HostFs>,
+            task_host as Arc<dyn HostShell>,
             system_prompt,
             sink,
         );
@@ -1698,14 +1747,40 @@ mod tests {
     }
 
     #[test]
-    fn spawn_overlay_adds_delivery_rules_to_existing_classes() {
-        let prompt =
-            compose_worker_system_prompt("class prompt for weather-fetch-2", "## Skills\n");
+    fn task_workspace_dir_is_created_under_the_shared_workdir() {
+        let root = std::env::temp_dir().join(format!("xgrass-task-dir-{}", uuid::Uuid::new_v4()));
+        let expected = root.join("tasks").join("12");
+        assert_eq!(task_workspace_dir(&root, 12), expected);
+
+        let created = ensure_task_workspace(&root, 12).unwrap();
+        assert_eq!(created, expected);
+        assert!(expected.is_dir());
+        // Resume and follow-up sends create the same directory idempotently.
+        ensure_task_workspace(&root, 12).unwrap();
+        assert!(expected.is_dir());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn spawn_overlay_adds_delivery_rules_and_the_task_dir_to_existing_classes() {
+        let workdir = Path::new("/work");
+        let task_dir = task_workspace_dir(workdir, 12);
+        let prompt = compose_worker_system_prompt(
+            "class prompt for weather-fetch-2",
+            "## Skills\n",
+            &task_dir,
+            workdir,
+        );
         assert!(prompt.starts_with("class prompt for weather-fetch-2"));
         assert!(prompt.contains("Delivery rules:"));
         assert!(prompt.contains("The answer the user sees is the `summary` markdown"));
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(prompt.contains("The lead chat shows your `summary`"));
+        assert!(prompt.contains("Task workspace:"));
+        assert!(prompt.contains(&task_dir.display().to_string()));
+        assert!(prompt.contains("The entire workspace `/work` is shared"));
+        assert!(prompt.contains("`glob` and `grep` default to your working directory"));
         assert!(prompt.ends_with("## Skills\n"));
     }
 

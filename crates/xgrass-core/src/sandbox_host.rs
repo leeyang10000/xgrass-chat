@@ -135,6 +135,165 @@ impl SandboxedEnv {
     }
 }
 
+/// A task-scoped view over a shared [`SandboxedEnv`].
+///
+/// Relative paths and a shell's default cwd resolve to `cwd` (the task
+/// directory), while the file fence and process confinement still use the
+/// shared sandbox rooted at the whole workspace. The sandbox is never rebuilt
+/// per task: sibling tasks, uploads and user files stay reachable.
+pub struct CwdScopedHost {
+    cwd: PathBuf,
+    inner: Arc<SandboxedEnv>,
+}
+
+impl CwdScopedHost {
+    /// Wrap `inner` so relative paths resolve under `cwd`.
+    pub fn new(cwd: impl Into<PathBuf>, inner: Arc<SandboxedEnv>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            inner,
+        }
+    }
+
+    /// The shared sandboxed host this view delegates to.
+    pub fn inner(&self) -> &Arc<SandboxedEnv> {
+        &self.inner
+    }
+
+    fn absolute(&self, path: &str) -> String {
+        self.absolute_path(path).to_string_lossy().into_owned()
+    }
+}
+
+#[async_trait]
+impl HostFs for CwdScopedHost {
+    fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    fn native_file_path(&self, path: &str) -> PathBuf {
+        self.inner.native_file_path(path)
+    }
+
+    fn runtime(&self) -> Option<Arc<RuntimePaths>> {
+        self.inner.runtime()
+    }
+
+    async fn read_text_file(&self, path: &str) -> Result<String, FileError> {
+        self.inner.read_text_file(&self.absolute(path)).await
+    }
+
+    async fn read_text_file_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<String, FileError> {
+        self.inner
+            .read_text_file_bounded(&self.absolute(path), max_bytes)
+            .await
+    }
+
+    async fn read_text_lines(&self, path: &str) -> Result<Vec<String>, FileError> {
+        self.inner.read_text_lines(&self.absolute(path)).await
+    }
+
+    async fn read_binary_file(&self, path: &str) -> Result<Vec<u8>, FileError> {
+        self.inner.read_binary_file(&self.absolute(path)).await
+    }
+
+    async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        self.inner.write_file(&self.absolute(path), content).await
+    }
+
+    async fn write_new_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        self.inner
+            .write_new_file(&self.absolute(path), content)
+            .await
+    }
+
+    async fn append_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
+        self.inner.append_file(&self.absolute(path), content).await
+    }
+
+    fn open_append_file(&self, path: &str) -> Result<Box<dyn AppendFile>, FileError> {
+        self.inner.open_append_file(&self.absolute(path))
+    }
+
+    async fn truncate_file(&self, path: &str) -> Result<(), FileError> {
+        self.inner.truncate_file(&self.absolute(path)).await
+    }
+
+    async fn rename_file(&self, from: &str, to: &str) -> Result<(), FileError> {
+        self.inner
+            .rename_file(&self.absolute(from), &self.absolute(to))
+            .await
+    }
+
+    async fn file_info(&self, path: &str) -> Result<FileInfo, FileError> {
+        self.inner.file_info(&self.absolute(path)).await
+    }
+
+    async fn list_dir(&self, path: &str) -> Result<Vec<String>, FileError> {
+        self.inner.list_dir(&self.absolute(path)).await
+    }
+
+    async fn has_file_with_suffix(&self, dir: &str, suffix: &str) -> Result<bool, FileError> {
+        self.inner
+            .has_file_with_suffix(&self.absolute(dir), suffix)
+            .await
+    }
+
+    async fn canonical_path(&self, path: &str) -> Result<PathBuf, FileError> {
+        self.inner.canonical_path(&self.absolute(path)).await
+    }
+
+    async fn exists(&self, path: &str) -> bool {
+        self.inner.exists(&self.absolute(path)).await
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), FileError> {
+        self.inner.create_dir(&self.absolute(path)).await
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), FileError> {
+        self.inner.remove(&self.absolute(path)).await
+    }
+
+    async fn create_temp_dir(&self) -> Result<PathBuf, FileError> {
+        self.inner.create_temp_dir().await
+    }
+
+    async fn create_temp_file(&self) -> Result<PathBuf, FileError> {
+        self.inner.create_temp_file().await
+    }
+
+    async fn cleanup(&self) {
+        // The shared env owns the harness temp; a per-task view must not
+        // delete it while other agents still use the same sandbox.
+    }
+}
+
+#[async_trait]
+impl HostShell for CwdScopedHost {
+    async fn exec(
+        &self,
+        command: &str,
+        options: ShellExecOptions,
+    ) -> Result<ShellOutput, ExecutionError> {
+        let mut options = options;
+        options.cwd = Some(match options.cwd {
+            Some(cwd) if cwd.is_absolute() => cwd,
+            Some(cwd) => self.cwd.join(cwd),
+            None => self.cwd.clone(),
+        });
+        self.inner.exec(command, options).await
+    }
+
+    async fn cleanup(&self) {
+        // Shared shell resources stay with the inner env.
+    }
+}
+
 #[async_trait]
 impl HostFs for SandboxedEnv {
     fn cwd(&self) -> &Path {
@@ -582,6 +741,122 @@ mod tests {
         assert!(error
             .message
             .contains("[sandbox: file access denied under workspace-write mode]"));
+        assert!(!outside.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_scoped_host_resolves_relative_paths_in_the_task_dir() {
+        let dir = temp_dir();
+        let workspace = dir.join("workspace");
+        let task = workspace.join("tasks").join("12");
+        std::fs::create_dir_all(&task).unwrap();
+        let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &workspace).unwrap();
+        let env = Arc::new(SandboxedEnv::new(&workspace, sandbox));
+        let scoped = CwdScopedHost::new(&task, env);
+
+        assert_eq!(scoped.cwd(), task);
+        scoped.write_file("note.txt", b"ok").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(task.join("note.txt")).unwrap(),
+            "ok"
+        );
+
+        // A parent path stays inside the shared workspace.
+        scoped
+            .write_file("../sibling.txt", b"shared")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("tasks/sibling.txt")).unwrap(),
+            "shared"
+        );
+
+        // An absolute path under the workspace (upload, other task) also works.
+        let shared = workspace.join("uploads").join("file.txt");
+        scoped
+            .write_file(&shared.to_string_lossy(), b"upload")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "upload");
+
+        // Outside the sandbox root is still denied.
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(format!("xgrass-outside-{}.txt", uuid::Uuid::new_v4()));
+        let error = scoped
+            .write_file(&outside.to_string_lossy(), b"no")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, FileErrorCode::PermissionDenied);
+        assert!(!outside.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_scoped_shell_defaults_to_the_task_dir_and_stays_in_the_workspace() {
+        let dir = temp_dir();
+        let workspace = dir.join("workspace");
+        let task = workspace.join("tasks").join("12");
+        std::fs::create_dir_all(&task).unwrap();
+        let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &workspace).unwrap();
+        let env = Arc::new(SandboxedEnv::new(&workspace, sandbox));
+        let scoped = CwdScopedHost::new(&task, env);
+        let shell = ShellOverride {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+        };
+
+        let output = scoped
+            .exec(
+                "echo inside > inside.txt; pwd",
+                ShellExecOptions {
+                    shell: Some(shell.clone()),
+                    inherit_env: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let output = match output {
+            Ok(output) => output,
+            // Platforms without a confinement runner fail closed; the point
+            // here is the cwd and fence, not runner availability.
+            Err(error) if error.code == ExecutionErrorCode::ShellUnavailable => return,
+            Err(error) => panic!("shell failed: {error:?}"),
+        };
+        assert!(
+            task.join("inside.txt").is_file(),
+            "stdout={:?} stderr={:?}",
+            output.stdout,
+            output.stderr
+        );
+        let expected = std::fs::canonicalize(&task).unwrap();
+        assert_eq!(
+            output.stdout.trim(),
+            expected.to_string_lossy(),
+            "shell did not default to the task dir"
+        );
+
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(format!("xgrass-outside-{}.txt", uuid::Uuid::new_v4()));
+        let denied = scoped
+            .exec(
+                &format!("echo no > '{}'", outside.display()),
+                ShellExecOptions {
+                    shell: Some(shell),
+                    inherit_env: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_ne!(denied.exit_code, 0, "stderr={:?}", denied.stderr);
         assert!(!outside.exists());
 
         let _ = std::fs::remove_dir_all(&dir);

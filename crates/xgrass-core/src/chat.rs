@@ -4010,6 +4010,10 @@ fn main_system_prompt(config: &Config) -> String {
          - Task text is the user's goal, not a script. Write what the user wants (for example \
          \"查广州当前天气\"), not curl or python steps, not a workspace path, and not a markdown \
          file used as a note between tasks. A worker decides how to do the work.\n\
+         - Workers keep new files under `tasks/{{task id}}` inside the workspace by default; the \
+         runtime creates that directory and makes it their working directory. The workspace is \
+         still shared, so a worker may read and write anywhere under it, including uploads and \
+         files from another task.\n\
          - Unless the user explicitly asks for an openable document, spreadsheet, slide deck or \
          image, do not ask a worker to `write` or append a file just to store the answer. The \
          answer belongs in `summary`, and that summary appears in this chat. Do not dispatch a \
@@ -5196,6 +5200,8 @@ mod tests {
         assert!(prompt.contains("`read_image`"));
         assert!(prompt.contains("do not ask a worker to `write` or append a file just to store"));
         assert!(prompt.contains("not a markdown"));
+        assert!(prompt.contains("Workers keep new files under `tasks/{task id}`"));
+        assert!(prompt.contains("The workspace is still shared"));
         assert!(prompt.contains("`date`"));
         assert!(prompt.contains("tool:orchestrator"));
         assert!(!prompt.contains("File policy"));
