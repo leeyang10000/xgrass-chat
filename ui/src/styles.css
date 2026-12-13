@@ -818,6 +818,19 @@ html.tauri .topbar {
   box-shadow: var(--focus-ring);
 }
 
+.settings-field input:read-only,
+.settings-field input:disabled {
+  opacity: 0.72;
+  cursor: default;
+  color: var(--secondary);
+  background: color-mix(in srgb, var(--bg) 78%, var(--hover));
+}
+
+.settings-field input:read-only:focus {
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
+
 .settings-error {
   padding: 6px 9px;
   border-radius: 8px;

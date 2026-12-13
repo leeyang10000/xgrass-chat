@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocale } from "../../lib/locale";
 import { transport } from "../../transport";
 import type { SettingsView } from "../../types";
@@ -23,6 +23,7 @@ export function SearchSection({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const persistSeq = useRef(0);
 
   useEffect(() => {
     setProvider(settings.webSearchProvider || "off");
@@ -34,45 +35,64 @@ export function SearchSection({
     settings.webSearchHasKey,
   ]);
 
-  const save = async () => {
-    if (busy) return;
-    setBusy(true);
+  const persist = async (patch: {
+    provider?: string;
+    mode?: string;
+    apiKey?: string;
+  }) => {
+    const seq = ++persistSeq.current;
+    const nextProvider = patch.provider ?? provider;
+    const nextMode = patch.mode ?? mode;
+    const key = (patch.apiKey ?? "").trim();
     setError("");
     setNotice("");
+    setBusy(true);
     try {
       const saved = await transport.applySettings({
-        webSearchProvider: provider,
-        webSearchMode: mode,
-        ...(apiKey.trim() ? { webSearchApiKey: apiKey.trim() } : {}),
+        webSearchProvider: nextProvider,
+        webSearchMode: nextMode,
+        ...(key ? { webSearchApiKey: key } : {}),
       });
+      if (seq !== persistSeq.current) return;
       onSaved(saved);
-      setApiKey("");
+      if (key) setApiKey("");
       setHasKey(saved.webSearchHasKey);
       setProvider(saved.webSearchProvider || "off");
       setMode(saved.webSearchMode || "balanced");
-      setNotice(t("settings.webSearch.saved"));
     } catch (saveError) {
+      if (seq !== persistSeq.current) return;
       setError((saveError as Error)?.message || String(saveError));
+      setProvider(settings.webSearchProvider || "off");
+      setMode(settings.webSearchMode || "balanced");
     } finally {
-      setBusy(false);
+      if (seq === persistSeq.current) setBusy(false);
     }
+  };
+
+  const commitKey = () => {
+    const trimmed = apiKey.trim();
+    if (!trimmed) return;
+    void persist({ apiKey: trimmed });
   };
 
   const clearKey = async () => {
     if (busy) return;
+    const seq = ++persistSeq.current;
     setBusy(true);
     setError("");
     setNotice("");
     try {
       const saved = await transport.applySettings({ webSearchClearKey: true });
+      if (seq !== persistSeq.current) return;
       onSaved(saved);
       setApiKey("");
       setHasKey(saved.webSearchHasKey);
       setNotice(t("settings.webSearch.cleared"));
     } catch (saveError) {
+      if (seq !== persistSeq.current) return;
       setError((saveError as Error)?.message || String(saveError));
     } finally {
-      setBusy(false);
+      if (seq === persistSeq.current) setBusy(false);
     }
   };
 
@@ -85,10 +105,13 @@ export function SearchSection({
         <span>{t("settings.webSearch.provider")}</span>
         <select
           value={provider}
-          disabled={busy}
           onChange={(event) => {
-            setProvider(event.target.value);
-            setNotice("");
+            const next = event.target.value;
+            setProvider(next);
+            void persist({
+              provider: next,
+              ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+            });
           }}
         >
           {PROVIDERS.map((value) => (
@@ -105,8 +128,11 @@ export function SearchSection({
             <span>{t("settings.webSearch.mode")}</span>
             <select
               value={mode}
-              disabled={busy}
-              onChange={(event) => setMode(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setMode(next);
+                void persist({ mode: next });
+              }}
             >
               {MODES.map((value) => (
                 <option key={value} value={value}>
@@ -139,7 +165,6 @@ export function SearchSection({
                 <input
                   type="password"
                   value={apiKey}
-                  disabled={busy}
                   placeholder={
                     hasKey
                       ? t("settings.webSearch.keyKept")
@@ -148,6 +173,13 @@ export function SearchSection({
                   autoComplete="off"
                   spellCheck={false}
                   onChange={(event) => setApiKey(event.target.value)}
+                  onBlur={commitKey}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      (event.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
                 />
               </label>
             </>
@@ -158,8 +190,8 @@ export function SearchSection({
       {error ? <div className="settings-error">{error}</div> : null}
       {notice ? <p className="settings-hint settings-notice">{notice}</p> : null}
 
-      <div className="settings-actions">
-        {hasKey ? (
+      {hasKey ? (
+        <div className="settings-actions">
           <button
             type="button"
             className="settings-cancel"
@@ -168,16 +200,8 @@ export function SearchSection({
           >
             {t("settings.webSearch.clear")}
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="settings-save"
-          disabled={busy}
-          onClick={() => void save()}
-        >
-          {busy ? t("settings.webSearch.saving") : t("settings.webSearch.save")}
-        </button>
-      </div>
+        </div>
+      ) : null}
     </section>
   );
 }

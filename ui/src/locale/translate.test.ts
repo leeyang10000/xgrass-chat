@@ -32,6 +32,11 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "context.mcp"), "MCP 与动态工具");
   assert.equal(translate("zh", "context.subagents"), "子代理定义");
   assert.equal(translate("zh", "context.messages"), "对话消息");
+  assert.equal(translate("zh", "agent.workdirHint"), "工作目录暂不支持修改。");
+  assert.equal(
+    translate("en", "agent.workdirHint"),
+    "Changing the working directory is not supported yet.",
+  );
   assert.equal(translate("zh", "agent.contextSize"), "上下文大小");
   assert.equal(translate("en", "agent.contextSize"), "Context size");
   assert.equal(translate("zh", "agent.contextSizeUnit"), "K");

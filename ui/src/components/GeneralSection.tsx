@@ -70,7 +70,6 @@ export function GeneralSection({
   onSaved: (settings: SettingsView) => void;
 }) {
   const { t } = useLocale();
-  const [workdir, setWorkdir] = useState(settings.workdir);
   const [busySend, setBusySend] = useState<"queue" | "now">(
     settings.busySend === "now" ? "now" : "queue",
   );
@@ -95,14 +94,12 @@ export function GeneralSection({
   const [foldedReplies, setFoldedReplies] = useState<FoldedReplies>(
     normalizeFoldedReplies(settings.foldedReplies),
   );
-  const [saving, setSaving] = useState(false);
   const [busySaving, setBusySaving] = useState(false);
   const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
   const [onCrashTasksSaving, setOnCrashTasksSaving] = useState(false);
   const [onInterruptSaving, setOnInterruptSaving] = useState(false);
   const [imageReadSaving, setImageReadSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
-  const [workdirError, setWorkdirError] = useState("");
   const [busyError, setBusyError] = useState("");
   const [afterDispatchError, setAfterDispatchError] = useState("");
   const [onCrashTasksError, setOnCrashTasksError] = useState("");
@@ -135,10 +132,6 @@ export function GeneralSection({
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
-
-  useEffect(() => {
-    setWorkdir(settings.workdir);
-  }, [settings.workdir]);
 
   useEffect(() => {
     setBusySend(settings.busySend === "now" ? "now" : "queue");
@@ -300,7 +293,6 @@ export function GeneralSection({
     setBusyError("");
     try {
       const saved = await transport.saveAppearance({ busySend: next });
-      // Only take the busy field back so an unsaved workdir draft is not reset.
       onSaved({ ...settings, busySend: saved.busySend ?? next });
     } catch (saveError) {
       setBusySend(previous);
@@ -449,21 +441,6 @@ export function GeneralSection({
     void saveContextSize(next);
   };
 
-  const save = async () => {
-    if (saving) return;
-    setSaving(true);
-    setWorkdirError("");
-    try {
-      const saved = await transport.applySettings({ workdir: workdir.trim() });
-      onSaved(saved);
-      setWorkdir(saved.workdir);
-    } catch (saveError) {
-      setWorkdirError(errorText(saveError));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
     <div className="settings-form">
       <section className="settings-section">
@@ -471,27 +448,16 @@ export function GeneralSection({
         <label className="settings-field">
           <span>{t("agent.workdir")}</span>
           <input
-            value={workdir}
+            value={settings.workdir}
             placeholder={t("agent.workdirPlaceholder")}
+            title={settings.workdir}
             autoComplete="off"
             spellCheck={false}
-            onChange={(event) => setWorkdir(event.target.value)}
+            readOnly
+            aria-readonly="true"
           />
         </label>
         <p className="settings-hint">{t("agent.workdirHint")}</p>
-        {workdirError ? (
-          <div className="settings-error">{workdirError}</div>
-        ) : null}
-        <div className="settings-actions">
-          <button
-            type="button"
-            className="settings-save"
-            disabled={saving}
-            onClick={() => void save()}
-          >
-            {saving ? t("agent.saving") : t("agent.save")}
-          </button>
-        </div>
       </section>
 
       <section className="settings-section">
