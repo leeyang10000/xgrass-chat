@@ -567,6 +567,8 @@ export const en: Record<LocaleKey, string> = {
   "provider.reasoningValue": "Wire value",
   "provider.reasoningOffPlaceholder": "Not sent",
   "provider.reasoningAdd": "+ Add level",
+  "provider.reasoningCatalog":
+    "Built-in deepseek-harness levels; editing one saves an override.",
   "provider.reasoningRemove": "Remove level",
   "provider.reasoningValueRequired": "Every level except Off needs a non-empty wire value.",
   "provider.reasoningNeedsLevel": "Declare at least one level besides Off, or turn reasoning off.",
