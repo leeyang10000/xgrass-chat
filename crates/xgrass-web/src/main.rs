@@ -84,6 +84,7 @@ async fn main() {
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
+        .route("/api/attachment/open", post(open_path))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -509,6 +510,21 @@ async fn attachment(
         HeaderValue::from_static("private, max-age=3600"),
     );
     response
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenPathRequest {
+    path: String,
+}
+
+async fn open_path(
+    State(state): State<AppState>,
+    Json(request): Json<OpenPathRequest>,
+) -> impl IntoResponse {
+    match state.service.open_path(&request.path) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
 }
 
 /// Parse one `bytes=start-end`, `bytes=start-`, or `bytes=-suffix` range.

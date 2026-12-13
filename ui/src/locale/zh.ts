@@ -340,6 +340,7 @@ export const zh = {
   "common.back": "返回",
   "common.remove": "移除",
   "common.preview": "预览",
+  "common.code": "代码",
   "common.file": "文件",
 
   "markdown.code": "代码块",
@@ -422,6 +423,7 @@ export const zh = {
   "attachment.removeName": "移除 {name}",
   "attachment.pending": "待发送附件",
   "attachment.closePreview": "关闭预览",
+  "attachment.openExternal": "外部打开",
   "attachment.reading": "正在读取…",
   "attachment.unreadable": "无法读取此文件",
   "attachment.loading": "正在加载预览…",

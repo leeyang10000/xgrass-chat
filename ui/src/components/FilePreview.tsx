@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, FileCode2, FileImage, FileText, Music, Video, X } from "lucide-react";
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FileImage,
+  FileText,
+  Music,
+  Video,
+  X,
+} from "lucide-react";
 import { useLocale } from "../lib/locale";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import {
@@ -65,14 +75,25 @@ function SourceGlyph({ kind }: { kind: PreviewKind }) {
   return <FileText size={34} strokeWidth={1.6} aria-hidden="true" />;
 }
 
+type ViewMode = "preview" | "code";
+
+const MARKDOWN_EXTENSIONS = new Set(["md", "markdown"]);
+const HTML_EXTENSIONS = new Set(["html", "htm"]);
+
+function isDualModeExtension(extension: string): boolean {
+  return HTML_EXTENSIONS.has(extension) || MARKDOWN_EXTENSIONS.has(extension);
+}
+
 function TextPreview({
   name,
   bytes,
   text: provided,
+  viewMode,
 }: {
   name: string;
   bytes?: ArrayBuffer;
   text?: string;
+  viewMode: ViewMode;
 }) {
   const { t } = useLocale();
   const loaded = useSyncExternalStore(subscribeGrammarLoaded, grammarLoadCount, grammarLoadCount);
@@ -83,29 +104,43 @@ function TextPreview({
       : decoded;
   }, [bytes, provided]);
   const extension = extensionOf(name);
-  const markdown = extension === "md" || extension === "markdown";
-  const html = useMemo(
-    () => (markdown ? undefined : highlightToHtml(text, extension)),
-    // `loaded` re-runs this once a lazy grammar registers.
-    [text, extension, markdown, loaded],
-  );
+  const markdown = MARKDOWN_EXTENSIONS.has(extension);
+  const html = HTML_EXTENSIONS.has(extension);
+  const showSource = viewMode === "code";
+  // `loaded` re-runs this once a lazy grammar registers.
+  const highlighted = useMemo(() => {
+    const source = !(markdown || html) || showSource;
+    return source ? highlightToHtml(text, extension) : undefined;
+  }, [text, extension, markdown, html, showSource, loaded]);
 
   if (text.length === 0) {
     return <div className="attachment-preview-note">{t("attachment.empty")}</div>;
   }
-  if (markdown) {
+  if (html && !showSource) {
+    // The sandboxed frame gets its own origin, so a script in the document
+    // cannot reach this window even though `allow-scripts` is set.
+    return (
+      <iframe
+        className="attachment-preview-html"
+        sandbox="allow-scripts"
+        srcDoc={text}
+        title={name}
+      />
+    );
+  }
+  if (markdown && !showSource) {
     return (
       <div className="attachment-preview-markdown">
         <Markdown text={stripFrontmatter(text)} />
       </div>
     );
   }
-  if (html !== undefined) {
+  if (highlighted !== undefined) {
     return (
       <div
         className="attachment-preview-shiki"
         // Shiki escapes every character of the source before emitting tokens.
-        dangerouslySetInnerHTML={{ __html: html }}
+        dangerouslySetInnerHTML={{ __html: highlighted }}
       />
     );
   }
@@ -223,6 +258,15 @@ export function FilePreview({
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(path ?? "");
   const kind = previewKind(name, mime ?? file?.type ?? "");
+  const extension = extensionOf(name);
+  const canSwitchView = kind === "text" && isDualModeExtension(extension);
+  const [viewMode, setViewMode] = useState<ViewMode>("preview");
+  const [viewModeName, setViewModeName] = useState(name);
+  // Adjusting during render avoids a frame of the previous file's mode.
+  if (viewModeName !== name) {
+    setViewModeName(name);
+    setViewMode("preview");
+  }
   const media = useMediaSource({
     active: kind === "image" || kind === "audio" || kind === "video",
     file,
@@ -234,6 +278,7 @@ export function FilePreview({
   const [bytes, setBytes] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
+  const headRef = useRef<HTMLElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -249,8 +294,25 @@ export function FilePreview({
         onCloseRef.current();
       }
       if (event.key === "Tab") {
+        // Keep focus inside the dialog, cycling through the header controls
+        // (view modes, copy path, close) instead of pinning it to close.
+        const controls = Array.from(
+          headRef.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? [],
+        );
+        if (controls.length === 0) return;
         event.preventDefault();
-        closeRef.current?.focus();
+        const current =
+          document.activeElement instanceof HTMLElement
+            ? controls.indexOf(document.activeElement)
+            : -1;
+        const step = event.shiftKey ? -1 : 1;
+        const next =
+          current === -1
+            ? event.shiftKey
+              ? controls.length - 1
+              : 0
+            : (current + step + controls.length) % controls.length;
+        controls[next]?.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -296,13 +358,13 @@ export function FilePreview({
   const body = (() => {
     if (needsBytes(kind)) {
       if (kind === "text" && embedded) {
-        return <TextPreview name={name} text={content} />;
+        return <TextPreview name={name} text={content} viewMode={viewMode} />;
       }
       if (error) {
         // A plan's file may have been removed after the session was recorded;
         // the embedded markdown still opens instead of showing a dead card.
         if (kind === "text" && content !== undefined) {
-          return <TextPreview name={name} text={content} />;
+          return <TextPreview name={name} text={content} viewMode={viewMode} />;
         }
         return <div className="attachment-preview-note">{error}</div>;
       }
@@ -311,7 +373,7 @@ export function FilePreview({
       if (kind === "docx") return <DocxPreview bytes={bytes} />;
       if (kind === "xlsx") return <SpreadsheetPreview bytes={bytes} />;
       if (kind === "pptx") return <SlidesPreview bytes={bytes} />;
-      return <TextPreview name={name} bytes={bytes} />;
+      return <TextPreview name={name} bytes={bytes} viewMode={viewMode} />;
     }
     if (kind === "audio") {
       return media.src ? (
@@ -361,6 +423,8 @@ export function FilePreview({
     );
   })();
 
+  const htmlView = canSwitchView && HTML_EXTENSIONS.has(extension) && viewMode === "preview";
+
   return createPortal(
     <div
       className="attachment-preview-overlay"
@@ -375,26 +439,64 @@ export function FilePreview({
         aria-modal="true"
         aria-label={name}
       >
-        <header className="attachment-preview-head">
+        <header className="attachment-preview-head" ref={headRef}>
           <span className="attachment-preview-title" title={name}>
             {name}
           </span>
           {size ? <span className="attachment-preview-size">{formatBytes(size)}</span> : null}
-          {path ? (
-            <button
-              type="button"
-              className="attachment-preview-copy"
-              aria-label={copied ? t("common.copied") : t("plan.copyPath")}
-              title={copied ? t("common.copied") : t("plan.copyPath")}
-              onClick={onCopy}
+          {canSwitchView ? (
+            <div
+              className="attachment-preview-modes"
+              role="group"
+              aria-label={`${t("common.preview")} / ${t("common.code")}`}
             >
-              {copied ? (
-                <Check size={14} strokeWidth={1.9} aria-hidden="true" />
-              ) : (
-                <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
-              )}
-              <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
-            </button>
+              <button
+                type="button"
+                className="attachment-preview-mode"
+                aria-pressed={viewMode === "preview"}
+                onClick={() => setViewMode("preview")}
+              >
+                {t("common.preview")}
+              </button>
+              <button
+                type="button"
+                className="attachment-preview-mode"
+                aria-pressed={viewMode === "code"}
+                onClick={() => setViewMode("code")}
+              >
+                {t("common.code")}
+              </button>
+            </div>
+          ) : null}
+          {path ? (
+            <>
+              <button
+                type="button"
+                className="attachment-preview-action"
+                aria-label={t("attachment.openExternal")}
+                title={t("attachment.openExternal")}
+                onClick={() => {
+                  void transport.openPath(path).catch(() => {});
+                }}
+              >
+                <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+                <span>{t("attachment.openExternal")}</span>
+              </button>
+              <button
+                type="button"
+                className="attachment-preview-action"
+                aria-label={copied ? t("common.copied") : t("plan.copyPath")}
+                title={copied ? t("common.copied") : t("plan.copyPath")}
+                onClick={onCopy}
+              >
+                {copied ? (
+                  <Check size={14} strokeWidth={1.9} aria-hidden="true" />
+                ) : (
+                  <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
+                )}
+                <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
+              </button>
+            </>
           ) : null}
           <button
             ref={closeRef}
@@ -407,7 +509,11 @@ export function FilePreview({
             <X size={15} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </header>
-        <div className="attachment-preview-body" data-kind={kind}>
+        <div
+          className="attachment-preview-body"
+          data-kind={kind}
+          data-view={htmlView ? "html" : undefined}
+        >
           {body}
         </div>
       </div>

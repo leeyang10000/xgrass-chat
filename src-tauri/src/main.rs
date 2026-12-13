@@ -439,6 +439,12 @@ fn chat_open_url(state: State<'_, AppState>, url: String) -> Result<Value, Strin
     state.service.open_url(&url)
 }
 
+/// Open a workspace or uploads file with the OS default handler.
+#[tauri::command]
+fn chat_open_path(state: State<'_, AppState>, path: String) -> Result<Value, String> {
+    state.service.open_path(&path)
+}
+
 #[tauri::command]
 fn chat_appearance(
     state: State<'_, AppState>,
@@ -1440,6 +1446,7 @@ fn main() {
             chat_toggle_skill,
             chat_open_skills_dir,
             chat_open_url,
+            chat_open_path,
             chat_appearance,
             chat_autostart_enabled,
             chat_set_autostart,

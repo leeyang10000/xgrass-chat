@@ -339,6 +339,7 @@ export const en: Record<LocaleKey, string> = {
   "common.back": "Back",
   "common.remove": "Remove",
   "common.preview": "Preview",
+  "common.code": "Code",
   "common.file": "File",
 
   "markdown.code": "Code block",
@@ -421,6 +422,7 @@ export const en: Record<LocaleKey, string> = {
   "attachment.removeName": "Remove {name}",
   "attachment.pending": "Pending attachments",
   "attachment.closePreview": "Close preview",
+  "attachment.openExternal": "Open externally",
   "attachment.reading": "Reading…",
   "attachment.unreadable": "Could not read this file",
   "attachment.loading": "Loading preview…",
