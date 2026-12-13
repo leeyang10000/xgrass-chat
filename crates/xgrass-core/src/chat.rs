@@ -3145,7 +3145,7 @@ async fn build_runtime(
             "worker",
             "General-purpose worker derived from the previous single-agent toolset.",
             &worker_system_prompt(&config),
-            default_tools,
+            default_tools.clone(),
             mcp.server_names(),
             class_skills_from_catalog(&skills),
         )
@@ -3153,6 +3153,8 @@ async fn build_runtime(
     if seeded_default.is_none() {
         refresh_default_worker_class_prompt(&classes, &config)
             .map_err(|error| format!("refresh default worker class: {error}"))?;
+        refresh_default_worker_class_tools(&classes, &default_tools)
+            .map_err(|error| format!("refresh default worker class tools: {error}"))?;
     }
     let system_prompt = main_system_prompt(&config);
 
@@ -4311,6 +4313,63 @@ fn refresh_default_worker_class_prompt(
             class.id,
             ClassPatch {
                 system_prompt: Some(prompt.clone()),
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Give the seeded default `worker` class the web tools it was seeded without.
+/// `web_search` and `web_fetch` only enter the default whitelist when web search
+/// was configured on the very first run. A database created before that keeps a
+/// class that cannot see them, so its workers scrape pages from the shell and no
+/// sources are collected for the citation badges. Only the untouched default
+/// class is upgraded, tools are only ever added, and a class whose tool list
+/// was edited (or is empty) keeps exactly what it has.
+fn refresh_default_worker_class_tools(
+    classes: &ClassStore,
+    default_tools: &[String],
+) -> Result<(), String> {
+    const DEFAULT_DESCRIPTION: &str =
+        "General-purpose worker derived from the previous single-agent toolset.";
+    const WEB_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
+    let wanted: Vec<&str> = WEB_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| default_tools.iter().any(|tool| tool == name))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    for class in classes.list_classes()? {
+        if class.name != "worker"
+            || class.description != DEFAULT_DESCRIPTION
+            || class.tools.is_empty()
+        {
+            continue;
+        }
+        let customized = classes
+            .list_class_updates(class.id)?
+            .iter()
+            .any(|update| update.update_content.contains("tools"));
+        if customized {
+            continue;
+        }
+        let missing: Vec<String> = wanted
+            .iter()
+            .filter(|name| !class.tools.iter().any(|tool| tool == *name))
+            .map(|name| name.to_string())
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let mut tools = class.tools.clone();
+        tools.extend(missing);
+        classes.update_class(
+            class.id,
+            ClassPatch {
+                tools: Some(tools),
                 ..Default::default()
             },
         )?;
@@ -5547,6 +5606,123 @@ mod tests {
         assert_eq!(
             classes.get_class(class.id).unwrap().system_prompt,
             legacy_prompt
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    const TEST_DEFAULT_WORKER_DESCRIPTION: &str =
+        "General-purpose worker derived from the previous single-agent toolset.";
+
+    fn web_default_tools() -> Vec<String> {
+        vec![
+            "read".to_string(),
+            "web_search".to_string(),
+            "web_fetch".to_string(),
+        ]
+    }
+
+    #[test]
+    fn default_worker_class_gains_missing_web_tools_but_custom_classes_do_not() {
+        let root = test_root("worker-class-web-tools");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("xgrass.db")).unwrap();
+        let classes = ClassStore::new(db);
+        let default = classes
+            .seed_default_class_if_empty(
+                "worker",
+                TEST_DEFAULT_WORKER_DESCRIPTION,
+                "prompt",
+                vec!["read".into(), "bash".into()],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+            .expect("seeded default class");
+        let custom = classes
+            .create_class(
+                "weather-brief",
+                "custom briefing class",
+                "keep this prompt",
+                Vec::new(),
+                vec!["read".into()],
+                Vec::new(),
+            )
+            .unwrap();
+
+        refresh_default_worker_class_tools(&classes, &web_default_tools()).unwrap();
+
+        let expected: Vec<String> = ["read", "bash", "web_search", "web_fetch"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(classes.get_class(default.id).unwrap().tools, expected);
+        assert_eq!(
+            classes.get_class(custom.id).unwrap().tools,
+            vec!["read".to_string()]
+        );
+
+        // A second pass changes nothing.
+        refresh_default_worker_class_tools(&classes, &web_default_tools()).unwrap();
+        assert_eq!(classes.get_class(default.id).unwrap().tools, expected);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn customized_default_worker_tools_are_not_overwritten() {
+        let root = test_root("worker-class-web-tools-customized");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("xgrass.db")).unwrap();
+        let classes = ClassStore::new(db);
+        let class = classes
+            .seed_default_class_if_empty(
+                "worker",
+                TEST_DEFAULT_WORKER_DESCRIPTION,
+                "prompt",
+                vec!["read".into()],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+            .expect("seeded default class");
+        classes
+            .log_class_update(class.id, 0, "lead updated tools")
+            .unwrap();
+
+        refresh_default_worker_class_tools(&classes, &web_default_tools()).unwrap();
+
+        assert_eq!(
+            classes.get_class(class.id).unwrap().tools,
+            vec!["read".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_worker_tools_are_untouched_when_web_search_is_not_configured() {
+        let root = test_root("worker-class-no-web");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("xgrass.db")).unwrap();
+        let classes = ClassStore::new(db);
+        let class = classes
+            .seed_default_class_if_empty(
+                "worker",
+                TEST_DEFAULT_WORKER_DESCRIPTION,
+                "prompt",
+                vec!["read".into()],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+            .expect("seeded default class");
+
+        refresh_default_worker_class_tools(&classes, &["read".to_string()]).unwrap();
+
+        assert_eq!(
+            classes.get_class(class.id).unwrap().tools,
+            vec!["read".to_string()]
         );
 
         let _ = std::fs::remove_dir_all(root);
