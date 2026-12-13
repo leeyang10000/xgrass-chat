@@ -94,7 +94,7 @@ impl Tool for AgentClassTool {
                     "id": { "type": "number", "description": "Class id for get, update and delete." },
                     "name": { "type": "string", "description": "Class name; required for create." },
                     "description": { "type": "string", "description": "Short human description." },
-                    "system_prompt": { "type": "string", "description": "Full worker system prompt for new tasks." },
+                    "system_prompt": { "type": "string", "description": "Full worker system prompt for new tasks. Keep reusable classes depth-neutral so each task controls answer length; do not hardcode multi-section report or briefing templates unless the class is dedicated to explicit reports." },
                     "mcp": { "type": "array", "items": { "type": "string" }, "description": "MCP server names this class may use." },
                     "tools": { "type": "array", "items": { "type": "string" }, "description": "Static tool allowlist registered for the worker. summary, promote and ask_user_question are always available." },
                     "skills": {
@@ -293,7 +293,7 @@ impl Tool for DispatchTaskTool {
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
-                    "task": { "type": "string", "description": "The user's goal for a single task, in plain language. Describe what the user wants, not curl/python steps, workspace paths or a markdown file for notes." },
+                    "task": { "type": "string", "description": "The user's goal and proportional depth for a single task, in plain language. Match the user's intent: for a casual question, request a quick check (1-2 sources) and a direct 2-4 sentence answer with no report sections or tables; request a structured report or multi-source comparison only when the user explicitly asked for one. Include essential context from chat/memory, not curl/python steps, workspace paths or a markdown file for notes." },
                     "tasks": {
                         "type": "array",
                         "description": "Several parallel tasks. Use this instead of sub_agent_id/task when handing work to multiple instances or giving one instance more than one goal.",
@@ -301,7 +301,7 @@ impl Tool for DispatchTaskTool {
                             "type": "object",
                             "properties": {
                                 "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                                "task": { "type": "string", "description": "The user's goal for this task, in plain language." }
+                                "task": { "type": "string", "description": "The user's goal and proportional depth for this task, in plain language. Keep casual checks brief; reserve structured reports for explicit report requests." }
                             },
                             "required": ["sub_agent_id", "task"]
                         }
@@ -372,7 +372,7 @@ impl Tool for SendSubagentTool {
                         "enum": ["interrupt"],
                         "description": "interrupt the current task; message is ignored."
                     },
-                    "message": { "type": "string", "description": "What the user wants next, in plain language. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." }
+                    "message": { "type": "string", "description": "What the user wants next and the target depth, in plain language. Deepen one step at a time around the user's follow-up rather than jumping to a full report unless asked. Note: if the instance's previous task already completed, this starts a fresh worker session — include a brief 1-sentence baseline of the subject and prior finding from the chat so the follow-up is self-contained. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -646,6 +646,29 @@ mod tests {
         assert_eq!(value["subAgentId"], 3);
         assert_eq!(value["interrupted"], true);
         assert_eq!(value["mode"], "stop");
+    }
+
+    #[test]
+    fn schemas_describe_proportional_task_depth() {
+        let agent_class = AgentClassTool::new(Arc::new(StubBackend))
+            .schema()
+            .parameters
+            .to_string();
+        assert!(agent_class.contains("depth-neutral"));
+
+        let dispatch = DispatchTaskTool::new(Arc::new(StubBackend)).schema();
+        let dispatch_args = dispatch.parameters.to_string();
+        assert!(dispatch_args.contains("proportional depth"));
+        assert!(dispatch_args.contains("2-4 sentence"));
+        assert!(dispatch_args.contains("reserve structured reports for explicit report requests"));
+
+        let send = SendSubagentTool::new(Arc::new(StubBackend)).schema();
+        let message = send.parameters["properties"]["message"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.contains("Deepen one step at a time"));
+        assert!(message.contains("starts a fresh worker session"));
+        assert!(message.contains("prior finding from the chat"));
     }
 
     #[tokio::test]

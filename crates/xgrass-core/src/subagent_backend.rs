@@ -1841,6 +1841,7 @@ mod tests {
         assert!(prompt.contains("The answer the user sees is the `summary` markdown"));
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(prompt.contains("The lead chat shows your `summary`"));
+        assert!(prompt.contains("overrides any report or briefing template"));
         assert!(prompt.contains("Task workspace:"));
         assert!(prompt.contains(&task_dir.display().to_string()));
         assert!(prompt.contains("The entire workspace `/work` is shared"));

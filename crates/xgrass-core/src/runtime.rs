@@ -102,6 +102,12 @@ impl RuntimeLayout {
 /// Start first-run setup in the background. Safe to call on every startup;
 /// a ready marker makes it a no-op.
 pub fn spawn_ensure(data_dir: PathBuf) {
+    // Unit tests construct many `ChatService`s in parallel. Each would otherwise
+    // `spawn_blocking` a full uv/Python/Node install and starve the sandbox
+    // setup that also needs the blocking pool, so tests hang for minutes.
+    if cfg!(test) {
+        return;
+    }
     if std::env::var("XGRASS_SKIP_RUNTIME")
         .ok()
         .is_some_and(|value| !value.trim().is_empty() && value.trim() != "0")
