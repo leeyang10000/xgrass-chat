@@ -64,6 +64,23 @@ fn completion_gate(progress: &RunProgress) -> bool {
     progress.summary_called.load(Ordering::SeqCst) && progress.promote_called.load(Ordering::SeqCst)
 }
 
+/// Stamp the report fields onto a dispatch card. Kept separate so the shape is
+/// testable without a live class store.
+fn apply_task_report(
+    card: &mut Value,
+    status: &str,
+    title: &str,
+    summary: &str,
+    citations: &[Value],
+) {
+    if let Some(object) = card.as_object_mut() {
+        object.insert("status".into(), json!(status));
+        object.insert("title".into(), json!(title));
+        object.insert("summary".into(), json!(summary));
+        object.insert("citations".into(), json!(citations));
+    }
+}
+
 /// Preferred directory for one task: `<workdir>/tasks/{taskId}/`.
 fn task_workspace_dir(workdir: &Path, task_id: i64) -> PathBuf {
     workdir.join("tasks").join(task_id.to_string())
@@ -259,8 +276,16 @@ impl SubAgentRuntime {
     }
 
     /// The completion card published with a worker report: the dispatch card
-    /// plus the worker's summary title/markdown and the settled status.
-    fn task_report(&self, task_id: i64, status: &str, title: &str, summary: &str) -> Value {
+    /// plus the worker's summary title/markdown, the settled status and the
+    /// sources the child gathered while working.
+    fn task_report(
+        &self,
+        task_id: i64,
+        status: &str,
+        title: &str,
+        summary: &str,
+        citations: &[Value],
+    ) -> Value {
         let mut card = self
             .classes
             .get_task(task_id)
@@ -271,11 +296,7 @@ impl SubAgentRuntime {
                 Some(self.task_card(&task, &sub, &class))
             })
             .unwrap_or_else(|| json!({ "taskId": task_id }));
-        if let Some(object) = card.as_object_mut() {
-            object.insert("status".into(), json!(status));
-            object.insert("title".into(), json!(title));
-            object.insert("summary".into(), json!(summary));
-        }
+        apply_task_report(&mut card, status, title, summary, citations);
         card
     }
 
@@ -733,7 +754,8 @@ impl SubAgentRuntime {
             .as_ref()
             .map(|report| json!(report.files))
             .unwrap_or_else(|| json!([]));
-        let task_report = self.task_report(task_id, task_status, &title, &summary);
+        let citations = crate::history::harvest_citations(agent.session().events());
+        let task_report = self.task_report(task_id, task_status, &title, &summary, &citations);
         let _ = self.env.events.send(ChatEvent::SubagentReport {
             summary: summary.clone(),
             files: files.clone(),
@@ -1965,6 +1987,21 @@ mod tests {
         notify.notify_waiters();
         wait_for_task_ids(&[1, 2], &finished, &notify).await;
         assert_eq!(finished.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_completion_card_carries_the_harvested_citations() {
+        let mut card = json!({ "taskId": 7, "status": "running" });
+        apply_task_report(
+            &mut card,
+            "completed",
+            "Report",
+            "Done [1].",
+            &[json!({ "index": 1, "kind": "web", "url": "https://a.test" })],
+        );
+        assert_eq!(card["status"], "completed");
+        assert_eq!(card["title"], "Report");
+        assert_eq!(card["citations"][0]["url"], "https://a.test");
     }
 
     #[test]

@@ -1204,6 +1204,7 @@ impl ChatService {
         };
         let mut payload = crate::history::build_latest(&events, &schedules);
         crate::history::overlay_task_statuses(&mut payload, &statuses);
+        self.hydrate_report_citations(&mut payload, &store, &cwd);
         payload
     }
 
@@ -1220,6 +1221,53 @@ impl ChatService {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Older task reports were persisted before completion cards carried
+    /// citations. Fill `taskReport.citations` from the child session's tool
+    /// results on read; the parent JSONL stays untouched.
+    fn hydrate_report_citations(&self, payload: &mut Value, store: &SessionStoreConfig, cwd: &str) {
+        let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut cache: HashMap<i64, Vec<Value>> = HashMap::new();
+        for item in messages.iter_mut() {
+            if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(report) = item.get_mut("taskReport").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if report
+                .get("citations")
+                .and_then(Value::as_array)
+                .is_some_and(|citations| !citations.is_empty())
+            {
+                continue;
+            }
+            let Some(task_id) = report.get("taskId").and_then(Value::as_i64) else {
+                continue;
+            };
+            let citations = cache
+                .entry(task_id)
+                .or_insert_with(|| {
+                    self.inner
+                        .classes
+                        .get_task(task_id)
+                        .ok()
+                        .and_then(|task| task.session_id)
+                        .and_then(|session_id| {
+                            read_session_events(store, Some(cwd), &session_id)
+                                .ok()
+                                .map(|(_header, events)| crate::history::harvest_citations(&events))
+                        })
+                        .unwrap_or_default()
+                })
+                .clone();
+            if !citations.is_empty() {
+                report.insert("citations".into(), Value::Array(citations));
+            }
+        }
     }
 
     /// Load the conversation rounds just before an already-loaded page.
@@ -1249,6 +1297,7 @@ impl ChatService {
         };
         let mut payload = crate::history::build_older(&events, before_seq);
         crate::history::overlay_task_statuses(&mut payload, &statuses);
+        self.hydrate_report_citations(&mut payload, &store, &cwd);
         payload
     }
 
@@ -1303,6 +1352,18 @@ impl ChatService {
                     .find(|event| event.kind == "subagent/summary")
                 {
                     summary = event.data.clone();
+                }
+                if let Some(object) = summary.as_object_mut() {
+                    let has_citations = object
+                        .get("citations")
+                        .and_then(Value::as_array)
+                        .is_some_and(|citations| !citations.is_empty());
+                    if !has_citations {
+                        let citations = crate::history::harvest_citations(&events);
+                        if !citations.is_empty() {
+                            object.insert("citations".into(), json!(citations));
+                        }
+                    }
                 }
             }
         }
@@ -7543,8 +7604,21 @@ mod tests {
             .unwrap();
         session
             .append(
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://a.test", "title": "A" }
+                        ]
+                    }
+                }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        session
+            .append(
                 "subagent/summary",
-                json!({ "title": "Report", "summary": "All done", "files": [] }),
+                json!({ "title": "Report", "summary": "All done [1]", "files": [] }),
                 AppendOptions::default(),
             )
             .unwrap();
@@ -7557,7 +7631,95 @@ mod tests {
         let preview = service.task_preview(task.id).unwrap();
         assert_eq!(preview["messages"].as_array().unwrap().len(), 1);
         assert_eq!(preview["messages"][0]["role"], "user");
-        assert_eq!(preview["summary"]["summary"], "All done");
+        assert_eq!(preview["summary"]["summary"], "All done [1]");
+        assert_eq!(preview["summary"]["citations"][0]["url"], "https://a.test");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn history_hydrates_missing_task_report_citations_from_the_child() {
+        let (service, root) = test_service("history-citations").await;
+        let class = service
+            .inner
+            .classes
+            .create_class(
+                "worker",
+                "general",
+                "prompt",
+                Vec::new(),
+                vec!["read".into()],
+                Vec::new(),
+            )
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "inspect the tree")
+            .unwrap();
+
+        let child_id = "child-history-citations";
+        {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            let mut child = service.open_session(&runtime.config, child_id).unwrap();
+            child
+                .append(
+                    "tool/result",
+                    json!({
+                        "meta": {
+                            "citations": [
+                                { "index": 1, "kind": "web", "url": "https://a.test", "title": "A" }
+                            ]
+                        }
+                    }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+            drop(child);
+        }
+        service
+            .inner
+            .classes
+            .set_task_session(task.id, child_id)
+            .unwrap();
+
+        let parent_id = service.ensure_session_id();
+        {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            let mut parent = service.open_session(&runtime.config, &parent_id).unwrap();
+            parent
+                .append_surface(
+                    "assistant/message",
+                    json!({
+                        "message": Message::assistant(
+                            vec![ContentBlock::text("Report [1]")],
+                            "subagent",
+                            "report",
+                        ),
+                        "stopReason": "stop",
+                        "taskReport": {
+                            "taskId": task.id,
+                            "subAgentName": "agent-1",
+                            "task": "inspect the tree",
+                            "status": "completed",
+                            "title": "Report",
+                            "summary": "Done [1]",
+                        },
+                    }),
+                    SurfaceOp::Append,
+                )
+                .unwrap();
+        }
+
+        let history = service.history();
+        assert_eq!(
+            history["messages"][0]["taskReport"]["citations"][0]["url"],
+            "https://a.test"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

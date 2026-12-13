@@ -3,12 +3,14 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type {
   ChatEvent,
+  Citation,
   Entry,
   PresentedFile,
   QuestionSpec,
   TaskPreviewPayload,
 } from "../types";
 import { historyToEntries } from "../history";
+import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
 import { taskStatusKey } from "../lib/taskStatus";
 import { transport } from "../transport";
@@ -43,6 +45,30 @@ function summaryFiles(value: unknown): PresentedFile[] {
   });
 }
 
+function summaryCitations(value: unknown): Citation[] {
+  if (!value || typeof value !== "object") return [];
+  return citationsFromDetails(value as Record<string, unknown>);
+}
+
+function catalogFromEntries(entries: Entry[], extra: Citation[] = []): Citation[] {
+  let catalog = extra;
+  for (const entry of entries) {
+    if (entry.kind !== "assistant" || entry.citations.length === 0) continue;
+    catalog = mergeCitations(catalog, entry.citations);
+  }
+  return catalog;
+}
+
+/** A still-running task's last reply is live; history replay marks every row settled. */
+function resumeIfRunning(entries: Entry[], status: string): Entry[] {
+  if (status !== "running" && status !== "waiting_user") return entries;
+  return withLatestAssistant(entries, (assistant) =>
+    assistant.live && !assistant.finalized
+      ? assistant
+      : { ...assistant, live: true, finalized: false },
+  );
+}
+
 /**
  * Full task view: sub-agent/class metadata, the task text and a narrow chat
  * transcript of the child session. Opened from a TaskCard; it fetches the
@@ -62,11 +88,15 @@ export function TaskPreview({
     title: string;
     text: string;
     files: PresentedFile[];
+    citations: Citation[];
   } | null>(null);
+  const [catalog, setCatalog] = useState<Citation[]>([]);
+  const [now, setNow] = useState(() => Date.now());
   const [error, setError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const catalogRef = useRef<Citation[]>([]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -98,6 +128,13 @@ export function TaskPreview({
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
+    const rememberCatalog = (incoming: Citation[]) => {
+      if (incoming.length === 0) return;
+      const merged = mergeCitations(catalogRef.current, incoming);
+      if (merged === catalogRef.current) return;
+      catalogRef.current = merged;
+      setCatalog(merged);
+    };
     const apply = (event: ChatEvent) => {
       if (cancelled) return;
       if (
@@ -114,6 +151,7 @@ export function TaskPreview({
           title: typeof agent.title === "string" ? agent.title : "",
           text: typeof agent.summary === "string" ? agent.summary : "",
           files: summaryFiles(agent.files),
+          citations: catalogRef.current,
         });
         return;
       }
@@ -258,15 +296,22 @@ export function TaskPreview({
               agent.details && typeof agent.details === "object"
                 ? (agent.details as Record<string, unknown>)
                 : null;
-            return continueLatestAssistant(previous, (assistant) =>
-              updateTool(assistant, id, (step) => ({
+            const citations = citationsFromDetails(details);
+            if (citations.length > 0) rememberCatalog(citations);
+            return continueLatestAssistant(previous, (assistant) => {
+              const updated = updateTool(assistant, id, (step) => ({
                 ...step,
                 content: content || step.content,
                 isError: Boolean(agent.isError),
                 running: false,
                 details: details || step.details,
-              })),
-            );
+              }));
+              if (citations.length === 0) return updated;
+              const merged = mergeCitations(updated.citations, citations);
+              return merged === updated.citations
+                ? updated
+                : { ...updated, citations: merged };
+            });
           }
           case "error": {
             const message = typeof agent.message === "string" ? agent.message : "";
@@ -297,17 +342,28 @@ export function TaskPreview({
         const data = await transport.taskPreview(taskId);
         if (cancelled) return;
         setPayload(data);
+        const entries = resumeIfRunning(
+          historyToEntries({ messages: data.messages, schedules: [] }).entries,
+          data.task.status,
+        );
+        const initialCatalog = catalogFromEntries(
+          entries,
+          summaryCitations(data.summary),
+        );
+        if (initialCatalog.length > 0) {
+          catalogRef.current = initialCatalog;
+          setCatalog(initialCatalog);
+        }
         if (data.summary && typeof data.summary.summary === "string") {
           setSummary({
             title:
               typeof data.summary.title === "string" ? data.summary.title : "",
             text: data.summary.summary,
             files: summaryFiles(data.summary.files),
+            citations: initialCatalog,
           });
         }
-        setEntries(
-          historyToEntries({ messages: data.messages, schedules: [] }).entries,
-        );
+        setEntries(entries);
         unlisten = await transport.subscribe(apply);
         if (cancelled) {
           unlisten();
@@ -331,6 +387,16 @@ export function TaskPreview({
   const klass = payload?.class;
   const status = task?.status ?? "";
   const pendingQuestion = payload?.pendingQuestion;
+  const live = entries.some(
+    (entry) => entry.kind === "assistant" && entry.live && !entry.finalized,
+  );
+
+  useEffect(() => {
+    if (!live) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [live]);
 
   const transcript = useMemo(() => {
     if (entries.length === 0) return null;
@@ -347,16 +413,17 @@ export function TaskPreview({
           <AssistantView
             key={entry.id}
             entry={entry}
-            now={Date.now()}
+            now={now}
             history
             embedded
             latest={entry === entries[entries.length - 1]}
+            sessionCitations={catalog}
           />
         );
       }
       return null;
     });
-  }, [entries]);
+  }, [entries, catalog, now]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -453,7 +520,10 @@ export function TaskPreview({
                   {summary ? (
                     <div className="task-preview-summary">
                       {summary.title ? <h5>{summary.title}</h5> : null}
-                      <Markdown text={summary.text} />
+                      <Markdown
+                        text={summary.text}
+                        citations={catalog.length > 0 ? catalog : summary.citations}
+                      />
                       {summary.files.length > 0 ? (
                         <div className="task-preview-files">
                           <PresentedFiles files={summary.files} />

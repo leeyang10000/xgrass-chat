@@ -122,6 +122,59 @@ test("a reloaded turn restores provider, duration and decode timing", () => {
   assert.equal(entry.metrics?.cacheReadTokens, 8320);
 });
 
+test("a folded multi-step round uses the round wall clock", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "查一下", timestamp: 1_000 },
+      assistant({
+        text: "先搜索",
+        timestamp: 11_000,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 5,
+          durationMs: 5_000,
+        },
+      }),
+      assistant({
+        text: "汇总",
+        timestamp: 61_000,
+        usage: {
+          inputTokens: 20,
+          outputTokens: 8,
+          durationMs: 5_000,
+        },
+      }),
+    ]),
+  );
+
+  assert.equal(entries.length, 2);
+  const entry = entries[1];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.startedAt, 1_000);
+  // 60 s from the prompt to the last activity, not the last call's 5 s.
+  assert.equal(entry.durationMs, 60_000);
+});
+
+test("a single assistant after a user prompt uses the round wall clock", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "查一下", timestamp: 1_000 },
+      assistant({
+        text: "好",
+        timestamp: 21_000,
+        usage: { durationMs: 4_010 },
+      }),
+    ]),
+  );
+
+  const entry = entries[1];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.startedAt, 1_000);
+  assert.equal(entry.durationMs, 20_000);
+});
+
 test("a message with only a reply stays a single text block", () => {
   const { entries } = historyToEntries(payload([assistant({ text: "只有正文" })]));
   const entry = entries[0];
@@ -518,6 +571,33 @@ test("a persisted worker report replays on its own completion-card row", () => {
     later.blocks.map((block) => (block.kind === "text" ? block.text : block.kind)),
     ["续章已经写好了。"],
   );
+});
+
+test("a persisted worker report restores its citation catalog", () => {
+  const report = {
+    taskId: 8,
+    subAgentId: 3,
+    subAgentName: "agent-1",
+    task: "调研",
+    title: "来源",
+    summary: "结论 [1]。",
+    status: "completed",
+    citations: [
+      { index: 1, kind: "web", title: "A", url: "https://a.test" },
+      { index: 2, kind: "kb", filename: "manual.pdf", docId: "kb-1", pageNo: 2 },
+    ],
+  };
+  const { entries } = historyToEntries(
+    payload([assistant({ taskReport: report })]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(
+    entry.taskReports[0]?.citations?.map((citation) => citation.index),
+    [1, 2],
+  );
+  assert.equal(entry.taskReports[0]?.citations?.[0]?.url, "https://a.test");
 });
 
 test("a persisted worker report restores the summary and file card", () => {
