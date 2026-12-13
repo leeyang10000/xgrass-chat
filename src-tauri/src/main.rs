@@ -494,32 +494,55 @@ fn chat_set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, Stri
     manager.is_enabled().map_err(|error| error.to_string())
 }
 
+/// Corner radius DWM applies to a rounded Windows window.
+#[cfg(windows)]
+const WINDOWS_CHROME_RADIUS: f64 = 8.0;
+
+/// Ask DWM to round this window's corners and report the radius it uses so the
+/// CSS chrome can mirror it. Windows 10 does not know the attribute, returns
+/// E_INVALIDARG, and keeps its native square corners, so the radius is 0 there.
+#[cfg(windows)]
+fn chrome_corner_radius(window: &tauri::WebviewWindow) -> f64 {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+
+    let Ok(hwnd) = window.hwnd() else { return 0.0 };
+
+    let corner_preference = DWMWCP_ROUND;
+    let rounded = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_preference as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&corner_preference) as u32,
+        )
+    };
+
+    if rounded.is_ok() {
+        WINDOWS_CHROME_RADIUS
+    } else {
+        0.0
+    }
+}
+
 /// Style the borderless window so it blends with native chrome: four rounded
 /// corners, no system border, and the native drop shadow.
 #[cfg(windows)]
 fn style_window(window: &tauri::WebviewWindow) {
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
+
+    // Rounds the four corners and returns the radius the UI mirrors in CSS.
+    let _ = chrome_corner_radius(window);
 
     let Ok(hwnd) = window.hwnd() else { return };
 
     unsafe {
-        // Windows 11 (build 22000+) rounds all four corners when asked. The
-        // attribute is unknown to Windows 10, which returns E_INVALIDARG and
-        // keeps its native square corners; ignoring the result covers both.
-        let corner_preference = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner_preference as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&corner_preference) as u32,
-        );
-
-        // Also hide the thin DWM frame Windows draws around borderless
-        // windows. DWMWA_COLOR_NONE is another Windows 11-only attribute, so
-        // this is a no-op on older releases.
+        // Hide the thin DWM frame Windows draws around borderless windows.
+        // DWMWA_COLOR_NONE is another Windows 11-only attribute, so this is a
+        // no-op on older releases.
         let border_color = DWMWA_COLOR_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -541,24 +564,31 @@ const MACOS_RADIUS_GOLDEN_GATE: f64 = 20.0;
 /// Match the corner radius each macOS release uses for its own windows:
 /// 10 pt on macOS 11 through 15, 16 pt on macOS 26 Tahoe (toolbar windows use
 /// 26 pt, but the app's plain content window matches 16 pt), and 20 pt from
-/// macOS 27 Golden Gate onward. Clipping the content view keeps the rounded
-/// shape crisp and anti-aliased over the desktop.
+/// macOS 27 Golden Gate onward.
 #[cfg(target_os = "macos")]
-fn style_window(window: &tauri::WebviewWindow) {
-    use objc2_app_kit::{NSColor, NSWindow};
+fn chrome_corner_radius(_window: &tauri::WebviewWindow) -> f64 {
     use objc2_foundation::NSProcessInfo;
-    use objc2_quartz_core::kCACornerCurveContinuous;
 
     let major = NSProcessInfo::processInfo()
         .operatingSystemVersion()
         .majorVersion;
-    let radius = match major {
+    match major {
         27.. => MACOS_RADIUS_GOLDEN_GATE,
         26 => MACOS_RADIUS_TAHOE,
         11..=25 => MACOS_RADIUS_BIG_SUR,
         // Borderless windows were square before Big Sur.
         _ => 0.0,
-    };
+    }
+}
+
+/// Clip the content view to the same radius the OS draws so the rounded shape
+/// stays crisp and anti-aliased over the desktop.
+#[cfg(target_os = "macos")]
+fn style_window(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSColor, NSWindow};
+    use objc2_quartz_core::kCACornerCurveContinuous;
+
+    let radius = chrome_corner_radius(window);
     if radius <= 0.0 {
         return;
     }
@@ -587,7 +617,31 @@ fn style_window(window: &tauri::WebviewWindow) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+fn chrome_corner_radius(_window: &tauri::WebviewWindow) -> f64 {
+    // style_window is a no-op here, so the window stays square.
+    0.0
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn style_window(_window: &tauri::WebviewWindow) {}
+
+/// Native window chrome metrics the UI mirrors with CSS.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowChrome {
+    /// Corner radius the OS draws, in CSS pixels.
+    radius: f64,
+    /// Whether maximizing drops the native rounded corners (Windows).
+    square_when_maximized: bool,
+}
+
+#[tauri::command]
+fn window_chrome(window: tauri::WebviewWindow) -> WindowChrome {
+    WindowChrome {
+        radius: chrome_corner_radius(&window),
+        square_when_maximized: cfg!(windows),
+    }
+}
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -1389,6 +1443,7 @@ fn main() {
             chat_appearance,
             chat_autostart_enabled,
             chat_set_autostart,
+            window_chrome,
             screenshot::start_screenshot,
             screenshot::get_screenshot_shortcut,
             screenshot::suspend_screenshot_shortcut,

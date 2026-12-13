@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
 import { base64ToBytes, transport } from "./transport";
@@ -1781,6 +1782,38 @@ export default function App() {
 function WindowControls() {
   const { t } = useLocale();
   const [maximized, setMaximized] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [chrome, setChrome] = useState({ radius: 0, squareWhenMaximized: false });
+
+  // Rust owns the radius: DWM on Windows, AppKit generation on macOS, 0 on
+  // Linux. Until the command resolves (or if it fails) both CSS variables stay
+  // at 0px, which matches the square web build.
+  useEffect(() => {
+    const root = document.documentElement;
+    let disposed = false;
+    void invoke<{ radius: number; squareWhenMaximized: boolean }>("window_chrome")
+      .then((value) => {
+        if (disposed) return;
+        root.style.setProperty("--window-chrome-radius", `${value.radius}px`);
+        setChrome(value);
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      root.style.removeProperty("--window-chrome-radius");
+    };
+  }, []);
+
+  // Windows drops its rounded corners when maximized; every platform drops
+  // them in native fullscreen. macOS zoom keeps the native radius.
+  useEffect(() => {
+    const square = fullscreen || (chrome.squareWhenMaximized && maximized);
+    document.documentElement.style.setProperty(
+      "--window-radius",
+      `${square ? 0 : chrome.radius}px`,
+    );
+  }, [chrome.radius, chrome.squareWhenMaximized, fullscreen, maximized]);
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -1788,10 +1821,11 @@ function WindowControls() {
     let unlisten: (() => void) | null = null;
 
     const sync = () => {
-      win
-        .isMaximized()
-        .then((value) => {
-          if (!disposed) setMaximized(value);
+      void Promise.all([win.isMaximized(), win.isFullscreen()])
+        .then(([isMaximized, isFullscreen]) => {
+          if (disposed) return;
+          setMaximized(isMaximized);
+          setFullscreen(isFullscreen);
         })
         .catch(() => {});
     };
