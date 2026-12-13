@@ -1,4 +1,5 @@
-//! Worker-only tools that gate task completion and class promotion.
+//! Worker-only tools: `summary` completes a task; `promote` records class
+//! improvements when the worker actually learned something reusable.
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ pub trait PromoteBackend: Send + Sync {
     async fn promote(&self, args: Value) -> Result<Value, String>;
 }
 
-/// `summary`: the worker's user-visible result. Never completes the task alone.
+/// `summary`: the worker's user-visible result. This call completes the task.
 pub struct SummaryTool {
     backend: Arc<dyn SummaryBackend>,
 }
@@ -41,7 +42,7 @@ impl Tool for SummaryTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "summary",
-            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. Call this and promote before finishing; summary alone does not complete the task.",
+            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. This call completes the task. If the task produced a reusable class improvement, strongly prefer calling promote right after; otherwise stop here and do not call promote.",
             json!({
                 "type": "object",
                 "properties": {
@@ -113,11 +114,11 @@ impl Tool for PromoteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "promote",
-            "Record whether this task produced a durable class improvement. Call after summary. Pass no_change=true for routine Q&A tasks; never promote task-specific answer length or report templates into a shared class. Any change applies only to the next task.",
+            "Only call this after summary when the task produced a reusable class improvement worth carrying to the next task. Skip promote entirely when there is nothing to change instead of calling it with no_change=true. Never promote task-specific answer length or report templates into a shared class. Any change applies only to the next task.",
             json!({
                 "type": "object",
                 "properties": {
-                    "no_change": { "type": "boolean", "description": "True when the class needs no update." },
+                    "no_change": { "type": "boolean", "description": "Kept for compatibility. Only set this when you are already promoting and the class genuinely needs no update; otherwise skip the tool." },
                     "rationale": { "type": "string", "description": "Why the class should or should not change." },
                     "system_prompt": { "type": "string", "description": "Replacement system prompt." },
                     "mcp": { "type": "array", "items": { "type": "string" }, "description": "Replacement MCP server allowlist." },
@@ -193,6 +194,11 @@ mod tests {
         assert!(schema
             .description
             .contains("matched to the task's requested depth"));
+        assert!(schema.description.contains("This call completes the task"));
+        assert!(schema
+            .description
+            .contains("strongly prefer calling promote"));
+        assert!(schema.description.contains("do not call promote"));
         let summary = schema.parameters["properties"]["summary"]["description"]
             .as_str()
             .unwrap_or_default();
@@ -208,11 +214,13 @@ mod tests {
     #[test]
     fn promote_schema_keeps_blueprints_depth_neutral() {
         let schema = PromoteTool::new(Arc::new(StubPromote)).schema();
+        assert!(schema.description.contains("Only call this after summary"));
+        assert!(schema.description.contains("Skip promote entirely"));
         assert!(schema
             .description
-            .contains("no_change=true for routine Q&A tasks"));
+            .contains("instead of calling it with no_change=true"));
         assert!(schema
             .description
-            .contains("never promote task-specific answer length"));
+            .contains("Never promote task-specific answer length"));
     }
 }

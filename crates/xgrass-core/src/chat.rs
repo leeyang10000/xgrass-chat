@@ -4226,8 +4226,11 @@ the filesystem tools.\n",
     );
     format!(
         "{base}\n\n## Finishing a task\n\
-         - A task is complete only after you call `summary` and then `promote`. The runtime \
-         refuses to mark the task completed until both calls succeed, so do not stop early.\n\
+         - Your task is complete as soon as you call `summary`; the runtime marks it completed \
+         once that turn ends. If this task taught you a reusable class improvement (system prompt, \
+         MCP servers, tools or a skill), call `promote` right after `summary` to keep it. Routine \
+         Q&A and one-off work usually have nothing reusable: stop after `summary` and do not call \
+         `promote`.\n\
          - `summary` is the reply the user reads in the lead chat and the task preview. Write the \
          complete result into its markdown body at the depth the task asked for (a concise direct \
          answer for a quick check, or a structured breakdown only when requested), not a pointer to \
@@ -4235,10 +4238,11 @@ the filesystem tools.\n",
          - Do not `write` a markdown file just to keep a copy of the answer for the lead or the \
          user. Files are only for deliverables the user must open separately, as the tool section \
          describes.\n\
-         - `promote` records reusable class improvements. Pass `no_change=true` with a rationale \
-         when the blueprint is already good; otherwise change only the system prompt, MCP \
-         allowlist, tool allowlist or one skill. Never bake a single task's output length or report \
-         format into a general class. Changes apply to the next task.\n\
+         - `promote` records reusable class improvements. Call it only when you actually learned \
+         something worth carrying to the next task; otherwise skip it entirely instead of passing \
+         `no_change=true`. Change only the system prompt, MCP allowlist, tool allowlist or one \
+         skill. Never bake a single task's output length or report format into a general class. \
+         Changes apply to the next task.\n\
          - `ask_user_question` blocks this task and wakes the lead, who relays the question to the \
          user. You sleep until an answer arrives. If the result says unanswered, continue without \
          the answer and never ask the same question again.\n\
@@ -4266,8 +4270,9 @@ pub(crate) fn worker_delivery_rules() -> &'static str {
      prompt or `<available_skills>`. For a quick check, skip report-only skills or use only \
      their domain lookup tips, and never expand a casual answer into a full briefing.\n\
      - Keep `summary` `title` a short plain topic label, not a formal report headline unless \
-     delivering a report. When calling `promote`, pass `no_change=true` for routine Q&A tasks \
-     and never bake one task's answer length or report template into a shared class.\n\
+     delivering a report. Call `promote` only when the task produced a reusable class \
+     improvement; for routine Q&A or one-off work, stop after `summary`, skip the `promote` \
+     tool, and never bake one task's answer length or report template into a shared class.\n\
      - Do not `write` a markdown file just to keep a copy of an answer. `summary.files` and \
      `present` are only for deliverables the user must open on their own (Office documents, \
      spreadsheets, slide decks, images) or artifacts the preview cannot hold.\n\
@@ -5372,7 +5377,9 @@ mod tests {
         let prompt = worker_system_prompt(&test_config(root));
         assert!(!prompt.contains("Plan mode is active"));
         assert!(prompt.contains("do not claim you are in Plan mode"));
-        assert!(prompt.contains("call `summary` and then `promote`"));
+        assert!(prompt.contains("complete as soon as you call `summary`"));
+        assert!(prompt.contains("call `promote` right after `summary`"));
+        assert!(prompt.contains("do not call `promote`"));
     }
 
     #[test]
@@ -5453,7 +5460,9 @@ mod tests {
         assert!(rules.contains("The answer the user sees is the `summary` markdown"));
         assert!(rules.contains("matched to the depth the task asks for"));
         assert!(rules.contains("overrides any report or briefing template"));
-        assert!(rules.contains("no_change=true` for routine Q&A tasks"));
+        assert!(rules.contains("Call `promote` only when the task produced a reusable class"));
+        assert!(rules.contains("skip the `promote` tool"));
+        assert!(!rules.contains("no_change=true` for routine"));
         assert!(rules.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(rules.contains("The lead chat shows your `summary`"));
         assert!(!rules.contains("The lead cannot see your summary"));
