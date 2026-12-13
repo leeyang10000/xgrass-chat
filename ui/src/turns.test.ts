@@ -526,4 +526,6 @@ test("a user row after the settled assistant opens a fresh assistant for the nex
   const second = assistantAt(next, 2);
   assert.equal(second.live, true);
   assert.notEqual(second.id, first.id);
+  // The new row is timed from the user prompt, not from subscribe time.
+  assert.equal(second.startedAt, 1);
 });

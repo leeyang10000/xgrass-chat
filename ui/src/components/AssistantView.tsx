@@ -18,7 +18,7 @@ import { usePresentationPolicy } from "../lib/presentation-context";
 import { processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
-import { stripCitationLinks } from "../citations";
+import { mergeCitations, stripCitationLinks } from "../citations";
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
@@ -138,6 +138,7 @@ export const AssistantView = memo(function AssistantView({
   latest,
   history,
   embedded,
+  sessionCitations,
 }: {
   entry: AssistantEntry;
   now: number;
@@ -145,6 +146,8 @@ export const AssistantView = memo(function AssistantView({
   history?: boolean;
   /** Overlay previews drop the main-chat actions bar, which reserves height. */
   embedded?: boolean;
+  /** Fallback catalogue when this round's own sources were gathered earlier. */
+  sessionCitations?: readonly Citation[];
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -161,6 +164,10 @@ export const AssistantView = memo(function AssistantView({
   const wasLive = useRef(live);
   const aborted = entry.stopReason === "aborted";
   const text = assistantText(entry);
+  const citations =
+    sessionCitations && sessionCitations.length > 0
+      ? mergeCitations([...sessionCitations], entry.citations)
+      : entry.citations;
   const copyText = [
     text,
     ...entry.taskReports.map((report) =>
@@ -348,7 +355,7 @@ export const AssistantView = memo(function AssistantView({
             <ReplyMarkdown
               text={block.text}
               streaming={live && index === blocks.length - 1}
-              citations={entry.citations}
+              citations={citations}
             />
           </div>
         ),

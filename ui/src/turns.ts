@@ -31,7 +31,7 @@ export function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${count}`;
 }
 
-export function newAssistant(): AssistantEntry {
+export function newAssistant(startedAt = Date.now()): AssistantEntry {
   return {
     kind: "assistant",
     id: uid("assistant"),
@@ -43,7 +43,7 @@ export function newAssistant(): AssistantEntry {
     presented: [],
     citations: [],
     live: true,
-    startedAt: Date.now(),
+    startedAt,
     finalized: false,
     turnCount: 0,
   };
@@ -472,8 +472,9 @@ export function continueLatestAssistant(
   // A user row below the newest assistant means a new round is starting (a
   // steering send): open a fresh assistant under it instead of reviving the
   // settled one above it.
-  if (entries[entries.length - 1]?.kind === "user") {
-    return [...entries, mutate(newAssistant())];
+  const trailing = entries[entries.length - 1];
+  if (trailing?.kind === "user") {
+    return [...entries, mutate(newAssistant(trailing.timestamp))];
   }
   if (index === -1) return [...entries, mutate(newAssistant())];
   const next = [...entries];

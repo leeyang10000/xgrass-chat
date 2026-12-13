@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::schedule::ScheduleRecord;
 use xgrass_harness::llm::{ContentBlock, Message};
@@ -350,6 +350,32 @@ fn overlay_card(card: &mut Value, statuses: &HashMap<i64, String>) {
     if let Some(object) = card.as_object_mut() {
         object.insert("status".into(), json!(status));
     }
+}
+
+/// Sources gathered from a session's tool results. The web/KB catalogue is
+/// rebuilt per round, so a later call overwrites the same index: the final
+/// summary's numbers always point at the sources it actually cited.
+pub(crate) fn harvest_citations(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Value> {
+    let mut by_index: BTreeMap<u64, Value> = BTreeMap::new();
+    for event in events {
+        if event.kind != "tool/result" {
+            continue;
+        }
+        let Some(citations) = event
+            .data
+            .get("meta")
+            .and_then(|meta| meta.get("citations"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for citation in citations {
+            if let Some(index) = citation.get("index").and_then(Value::as_u64) {
+                by_index.insert(index, citation.clone());
+            }
+        }
+    }
+    by_index.into_values().collect()
 }
 
 fn transcript_items(
@@ -1402,6 +1428,40 @@ mod tests {
         assert_eq!(item["count"], 7);
         assert_eq!(item["summary"], "earlier work");
         assert_eq!(item["timestamp"], 1_000i64);
+    }
+
+    #[test]
+    fn citation_harvest_lets_later_rounds_win_by_index() {
+        let events = vec![
+            event(
+                0,
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://old.test", "title": "Old" },
+                            { "index": 2, "kind": "web", "url": "https://keep.test" }
+                        ]
+                    }
+                }),
+            ),
+            event(
+                1,
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://new.test", "title": "New" }
+                        ]
+                    }
+                }),
+            ),
+        ];
+        let citations = harvest_citations(&events);
+        assert_eq!(citations.len(), 2);
+        assert_eq!(citations[0]["url"], "https://new.test");
+        assert_eq!(citations[0]["title"], "New");
+        assert_eq!(citations[1]["index"], 2);
     }
 
     /// Append one human round: prompt, assistant with a tool call, and the

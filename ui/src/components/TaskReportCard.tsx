@@ -56,7 +56,7 @@ export function TaskReportCard({ card }: { card: TaskReportCardModel }) {
             ) : null}
             {summary ? (
               <div className="task-report-summary">
-                <Markdown text={card.summary} />
+                <Markdown text={card.summary} citations={card.citations ?? []} />
               </div>
             ) : null}
           </div>

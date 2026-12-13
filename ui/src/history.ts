@@ -176,6 +176,7 @@ function taskReportFromRecord(raw: unknown): TaskReportCard | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
   if (typeof record.taskId !== "number") return undefined;
+  const citations = citationsFromDetails(record);
   return {
     taskId: record.taskId,
     sessionId: typeof record.sessionId === "string" ? record.sessionId : null,
@@ -187,6 +188,7 @@ function taskReportFromRecord(raw: unknown): TaskReportCard | undefined {
     task: typeof record.task === "string" ? record.task : "",
     title: typeof record.title === "string" ? record.title : undefined,
     summary: typeof record.summary === "string" ? record.summary : "",
+    ...(citations.length > 0 ? { citations } : {}),
     status: typeof record.status === "string" ? record.status : "completed",
   };
 }
@@ -305,6 +307,9 @@ export function historyToEntries(
   const prefix = idPrefix ? `${idPrefix}-` : "";
   const entries: Entry[] = [];
   let index = 0;
+  // The human prompt that opened the current round. A folded assistant run
+  // measures its wall clock from here, not from the last model call.
+  let roundStart: number | null = null;
 
   for (const item of payload?.messages || []) {
     if (item.role === "compact") {
@@ -328,12 +333,16 @@ export function historyToEntries(
       });
       const previous = entries[entries.length - 1];
       if (previous && previous.kind === "assistant") {
-        entries[entries.length - 1] = startTool(previous, step);
+        const next = startTool(previous, step);
+        const wall = Math.max(0, item.timestamp - previous.startedAt);
+        entries[entries.length - 1] =
+          wall > (next.durationMs ?? 0) ? { ...next, durationMs: wall } : next;
       } else {
         // A job notice can open a transcript on its own (or follow the user
         // row). Give it a process-only assistant row so the following run
         // merges into the same turn.
         const entryIndex = index++;
+        const startedAt = roundStart ?? item.timestamp;
         entries.push({
           kind: "assistant",
           id: `history-${prefix}assistant-${entryIndex}`,
@@ -347,8 +356,8 @@ export function historyToEntries(
           presented: [],
           citations: [],
           live: false,
-          startedAt: item.timestamp,
-          durationMs: 0,
+          startedAt,
+          durationMs: Math.max(0, item.timestamp - startedAt),
           stopReason: "stop",
           finalized: true,
         });
@@ -357,6 +366,7 @@ export function historyToEntries(
     }
 
     if (item.role === "user") {
+      roundStart = item.timestamp;
       const reminder = item.reminder;
       if (reminder) {
         const schedule =
@@ -417,6 +427,8 @@ export function historyToEntries(
       decodeMs: usage?.decodeMs,
     };
     const durationMs = usage?.durationMs ?? 0;
+    const startedAt = roundStart ?? item.timestamp;
+    const wallClock = Math.max(0, item.timestamp - startedAt);
 
     const previous = entries[entries.length - 1];
     // A worker report is its own row: never fold it into the preceding reply
@@ -425,6 +437,7 @@ export function historyToEntries(
       Boolean(item.taskReport) ||
       (previous?.kind === "assistant" && previous.taskReports.length > 0);
     if (previous && previous.kind === "assistant" && !isolated) {
+      const groupWall = Math.max(0, item.timestamp - previous.startedAt);
       entries[entries.length - 1] = {
         ...previous,
         blocks: [...previous.blocks, ...blocks],
@@ -452,7 +465,7 @@ export function historyToEntries(
         citations: mergeCitations(previous.citations, citations),
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
-        durationMs: durationMs || previous.durationMs,
+        durationMs: groupWall > 0 ? groupWall : durationMs || previous.durationMs,
         metrics: addMetrics(previous.metrics, metrics),
       };
       continue;
@@ -469,8 +482,8 @@ export function historyToEntries(
       presented,
       citations,
       live: false,
-      startedAt: item.timestamp,
-      durationMs,
+      startedAt,
+      durationMs: wallClock > 0 ? wallClock : durationMs,
       stopReason: item.stopReason || "stop",
       error: item.error || undefined,
       finalized: true,

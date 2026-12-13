@@ -729,6 +729,8 @@ export interface TaskReportCard {
   title?: string;
   /** Worker summary markdown, rendered inside the card body. */
   summary: string;
+  /** Sources the worker gathered while running, so `[n]` renders as chips. */
+  citations?: Citation[];
   /** `completed` | `failed` | `interrupted`. */
   status: string;
 }
@@ -772,7 +774,12 @@ export interface TaskPreviewPayload {
   };
   messages: HistoryItem[];
   /** Last summary recorded in the child JSONL, if the task already finished. */
-  summary?: { title?: string; summary?: string; files?: Array<Record<string, unknown>> } | null;
+  summary?: {
+    title?: string;
+    summary?: string;
+    files?: Array<Record<string, unknown>>;
+    citations?: Citation[];
+  } | null;
   pendingQuestion?: TaskPreviewQuestion;
 }
 
