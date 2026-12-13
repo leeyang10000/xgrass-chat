@@ -9,6 +9,7 @@ use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast;
 use xgrass_core::{
     AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
@@ -1298,6 +1299,144 @@ fn log_tray_rect(
     }
 }
 
+/// What the lead and its workers are doing right now, so a system
+/// notification fires only once the whole round has settled.
+#[derive(Default)]
+struct ActivityTracker {
+    /// The lead has an open run (`turn-start` seen, `done` not yet).
+    main_running: bool,
+    /// Task ids of workers that are still running.
+    workers: std::collections::HashSet<i64>,
+    /// Bumped by every activity event; a pending notification is dropped when
+    /// the counter moved while it waited.
+    generation: u64,
+}
+
+/// A quiet period after the last settling event. A worker report or a queued
+/// message can start the next run right away, and that must not notify.
+const NOTIFY_QUIET_MS: u64 = 2000;
+
+/// The window is not in front of the user: hidden in the tray, minimized or
+/// simply without focus.
+fn window_needs_attention(app: &tauri::AppHandle) -> bool {
+    match app.get_webview_window("main") {
+        Some(window) => {
+            let visible = window.is_visible().unwrap_or(true);
+            let minimized = window.is_minimized().unwrap_or(false);
+            let focused = window.is_focused().unwrap_or(false);
+            !visible || minimized || !focused
+        }
+        None => true,
+    }
+}
+
+fn notify_round_done(app: &tauri::AppHandle) {
+    let english = app
+        .try_state::<AppState>()
+        .and_then(|state| {
+            state
+                .service
+                .settings()
+                .get("locale")
+                .and_then(Value::as_str)
+                .map(|locale| locale.to_ascii_lowercase().starts_with("en"))
+        })
+        .unwrap_or(false);
+    let (title, body) = if english {
+        ("Xgrass Chat", "The reply is ready.")
+    } else {
+        ("Xgrass Chat", "回复已完成")
+    };
+    // Taskbar flash (Windows), Dock bounce (macOS) or urgency hint (Linux).
+    // It needs no notification permission, so it still reaches the user when
+    // toasts are muted (Focus Assist, Do Not Disturb) or no notification
+    // daemon is running.
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
+    // The toast call goes through the platform notification service (WinRT,
+    // NSUserNotification, D-Bus) and can block, so keep it off the async
+    // worker threads.
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = app.notification().builder().title(title).body(body).show() {
+            eprintln!("notification failed: {error}");
+        }
+    });
+}
+
+/// Feed one chat event into the tracker. When a run, a worker or a worker
+/// report settles, wait for a quiet period and then notify if the window is
+/// not focused and nothing else is running.
+fn observe_activity(
+    app: &tauri::AppHandle,
+    activity: &Arc<std::sync::Mutex<ActivityTracker>>,
+    event: &Value,
+) {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let agent = event.get("agent");
+    let task_id = agent
+        .and_then(|agent| agent.get("taskId"))
+        .and_then(Value::as_i64);
+    let status = agent
+        .and_then(|agent| agent.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut settled = false;
+    let generation;
+    {
+        let mut state = activity.lock().unwrap_or_else(|error| error.into_inner());
+        match kind {
+            "turn-start" => state.main_running = true,
+            "done" => {
+                state.main_running = false;
+                settled = true;
+            }
+            "subagent" => {
+                if let Some(id) = task_id {
+                    match status {
+                        "working" => {
+                            state.workers.insert(id);
+                        }
+                        "interrupted" => {
+                            state.workers.remove(&id);
+                        }
+                        // `sleeping` also appears between a worker's own turns.
+                        _ => {}
+                    }
+                }
+            }
+            "subagent-settled" => {
+                if let Some(id) = task_id {
+                    state.workers.remove(&id);
+                }
+                settled = true;
+            }
+            "subagent-report" => settled = true,
+            _ => return,
+        }
+        state.generation += 1;
+        generation = state.generation;
+    }
+    if !settled {
+        return;
+    }
+    let app = app.clone();
+    let activity = Arc::clone(activity);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(NOTIFY_QUIET_MS)).await;
+        let idle = {
+            let state = activity.lock().unwrap_or_else(|error| error.into_inner());
+            state.generation == generation && !state.main_running && state.workers.is_empty()
+        };
+        if idle && window_needs_attention(&app) {
+            notify_round_done(&app);
+        }
+    });
+}
+
 fn main() {
     tauri::Builder::default()
         // Must be registered first: the second launch hands its arguments to
@@ -1314,6 +1453,7 @@ fn main() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // Serves the frozen screenshot BMP to the overlay without a 33MB IPC
         // payload; see `screenshot::protocol_response`.
         .register_uri_scheme_protocol(screenshot::PROTOCOL, |ctx, request| {
@@ -1333,11 +1473,16 @@ fn main() {
             let data_dir = service.data_dir();
             let handle = app.handle().clone();
             let mut receiver = service.subscribe();
+            let activity = Arc::new(std::sync::Mutex::new(ActivityTracker::default()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     match receiver.recv().await {
                         Ok(event) => {
+                            let signal = serde_json::to_value(&event).ok();
                             let _ = handle.emit("chat-event", event);
+                            if let Some(signal) = signal {
+                                observe_activity(&handle, &activity, &signal);
+                            }
                         }
                         // A slow webview must not end the forwarder: keep
                         // emitting from the oldest retained event so the run
