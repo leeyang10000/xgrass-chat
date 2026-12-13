@@ -1,10 +1,12 @@
 //! WeChat-style screenshot: global hotkey, frozen desktop frame, a full-screen
 //! overlay window with drawing tools, then clipboard + composer attachment.
 //!
-//! Only the monitor under the cursor is captured, kept in RAM as raw RGBA and
-//! streamed to the overlay without any image encoding. The overlay is created
-//! hidden at startup, so a hotkey press only has to position, hand over the
-//! pixels and show an already painted window instead of booting a WebView2.
+//! Only the monitor under the cursor is captured. On Windows the pixels come
+//! from a GDI `BitBlt` into a top-down 32-bit DIB and are wrapped as a BMP,
+//! which the overlay loads through a custom protocol (`image/bmp`) and paints
+//! with `drawImage`. The overlay is created hidden at startup, so a hotkey
+//! press only has to position, feed the pixels and show an already painted
+//! window instead of booting a WebView2.
 //!
 //! The overlay is desktop-only; the browser shell never creates it. Unlike the
 //! notes port, the accelerator lives in the chat SQLite settings
@@ -21,7 +23,7 @@ use std::{
 use base64::Engine as _;
 use serde::Serialize;
 use tauri::{
-    ipc::{InvokeBody, Request, Response},
+    ipc::{InvokeBody, Request},
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindowBuilder,
 };
@@ -30,6 +32,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use xgrass_core::{ChatService, DEFAULT_SCREENSHOT_SHORTCUT};
 
 pub const WINDOW_LABEL: &str = "screenshot";
+/// Custom protocol that serves the frozen BMP to the overlay.
+pub const PROTOCOL: &str = "screenshot";
 /// Emitted after the overlay has a fresh frame waiting in [`ScreenshotState`].
 const READY_EVENT: &str = "screenshot-ready";
 /// Emitted to the main window after the crop is copied to the clipboard.
@@ -56,11 +60,11 @@ const INIT_SCRIPT: &str = r#"
   }, true);
 "#;
 
-/// The frozen desktop: raw RGBA pixels for the monitor under the cursor plus
-/// the geometry that maps them back to that screen.
+/// The frozen desktop: a BMP for the monitor under the cursor plus the
+/// geometry that maps it back to that screen.
 #[derive(Debug, Clone)]
 struct Captured {
-    rgba: Vec<u8>,
+    bmp: Vec<u8>,
     info: FrameInfo,
     origin: (i32, i32),
 }
@@ -78,6 +82,9 @@ pub struct FrameInfo {
     /// the overlay can highlight a window before the first mousemove.
     pub cursor_x: i32,
     pub cursor_y: i32,
+    /// Custom-protocol URL serving [`Captured::bmp`]; carries a generation so
+    /// the webview never reuses a cached frame.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +98,8 @@ pub struct MonitorInfo {
 }
 
 /// A window rectangle in physical pixels relative to the monitor's top-left.
+/// `z` is the EnumWindows Z order (0 = frontmost), so a covered window behind
+/// another one can never win the hover hit-test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowRect {
@@ -98,6 +107,7 @@ pub struct WindowRect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    pub z: u32,
 }
 
 /// In-memory screenshot state. The persisted accelerator lives in the chat
@@ -212,7 +222,7 @@ pub fn start(app: &AppHandle) {
             }
         };
         eprintln!(
-            "screenshot: captured in {:?} ({}x{} rgba, {} window rects)",
+            "screenshot: capture finished in {:?} ({}x{} bmp, {} window rects)",
             started.elapsed(),
             captured.info.width,
             captured.info.height,
@@ -241,12 +251,15 @@ fn ensure_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 /// Park the still-hidden overlay over the captured monitor and publish the
 /// frame. The overlay calls [`screenshot_shown`] once the pixels are on its
 /// canvas, which is what makes the window appear without a size flash.
-fn present(app: &AppHandle, state: &ScreenshotState, captured: Captured, generation: u64) {
+fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, generation: u64) {
     let Some(window) = ensure_window(app) else {
         state.active.store(false, Ordering::SeqCst);
         return;
     };
 
+    // The protocol URL is cache-busted per capture so the webview can never
+    // hand back the previous BMP.
+    captured.info.url = frame_url(generation);
     let width = captured.info.width;
     let height = captured.info.height;
     let origin = captured.origin;
@@ -289,9 +302,14 @@ fn present(app: &AppHandle, state: &ScreenshotState, captured: Captured, generat
     });
 }
 
-/// Reveal the overlay after the frozen desktop has been painted.
+/// Reveal the overlay after the frozen desktop has been painted. `painted_ms`
+/// is the overlay side fetch+decode+draw duration, for the latency log.
 #[tauri::command]
-pub fn screenshot_shown(app: AppHandle, state: State<'_, ScreenshotState>) {
+pub fn screenshot_shown(
+    app: AppHandle,
+    state: State<'_, ScreenshotState>,
+    painted_ms: Option<u64>,
+) {
     if !state.active.load(Ordering::SeqCst) {
         return;
     }
@@ -309,10 +327,11 @@ pub fn screenshot_shown(app: AppHandle, state: State<'_, ScreenshotState>) {
         .as_ref()
         .map(|started| started.elapsed());
     eprintln!(
-        "screenshot: overlay visible{}",
+        "screenshot: overlay visible{} (fetch+bitmap+draw {}ms)",
         elapsed
             .map(|elapsed| format!(" after {elapsed:?}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        painted_ms.unwrap_or(0)
     );
 }
 
@@ -382,22 +401,31 @@ fn capture_desktop() -> Result<Captured, String> {
     let (cursor_x, cursor_y) = cursor_position()
         .map(|(cx, cy)| (cx - x, cy - y))
         .unwrap_or((0, 0));
-    let image = monitor
-        .capture_image()
-        .map_err(|error| format!("无法截取显示器：{error}"))?;
-    // Some drivers report a slightly different buffer size than the mode;
-    // stretch it so the bitmap lines up with the monitor rectangle.
-    let image = if image.width() != width || image.height() != height {
-        image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
-    } else {
-        image
-    };
-    // Enumerating windows must happen before the overlay covers the desktop,
-    // which is guaranteed here because the window is still hidden.
-    let windows = monitor_windows(x, y, width, height);
+
+    // Window enumeration walks every HWND and queries DWM/COM; run it while the
+    // pixels are being copied. The overlay is still hidden for both.
+    let windows_thread = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let windows = monitor_windows(x, y, width, height);
+        (windows, started.elapsed())
+    });
+
+    let gdi_started = std::time::Instant::now();
+    let bmp = capture_bmp(&monitor, x, y, width, height);
+    let gdi_elapsed = gdi_started.elapsed();
+    let bmp_bytes = bmp.as_ref().map(Vec::len).unwrap_or(0);
+    let (windows, windows_elapsed) = windows_thread
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), std::time::Duration::ZERO));
+    let bmp = bmp?;
+
+    eprintln!(
+        "screenshot: gdi {width}x{height} in {gdi_elapsed:?} (bmp {bmp_bytes} bytes), windows {} in {windows_elapsed:?}",
+        windows.len()
+    );
 
     Ok(Captured {
-        rgba: image.into_raw(),
+        bmp,
         info: FrameInfo {
             width,
             height,
@@ -411,9 +439,222 @@ fn capture_desktop() -> Result<Captured, String> {
             windows,
             cursor_x,
             cursor_y,
+            url: String::new(),
         },
         origin: (x, y),
     })
+}
+
+/// URL of the frozen BMP for the overlay. Windows WebView2 maps the custom
+/// scheme to `http://screenshot.localhost`; other platforms keep the scheme.
+#[cfg(windows)]
+fn frame_url(generation: u64) -> String {
+    format!("http://screenshot.localhost/frame?g={generation}")
+}
+
+#[cfg(not(windows))]
+fn frame_url(generation: u64) -> String {
+    format!("screenshot://localhost/frame?g={generation}")
+}
+
+/// Answer the overlay's `fetch` with the current frame as a BMP. The body is
+/// handed to WebView2 as a protocol response, so no 33MB IPC round trip.
+pub fn protocol_response(
+    app: &AppHandle,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Response, StatusCode};
+
+    let started = std::time::Instant::now();
+    let bmp = if request.uri().path().ends_with("/frame") {
+        let state = app.state::<ScreenshotState>();
+        let frame = lock(&state.frame);
+        frame.as_ref().map(|captured| captured.bmp.clone())
+    } else {
+        None
+    };
+
+    let (status, content_type, body) = match bmp {
+        Some(bmp) => {
+            eprintln!(
+                "screenshot: protocol served {} bytes in {:?}",
+                bmp.len(),
+                started.elapsed()
+            );
+            (StatusCode::OK, "image/bmp", bmp)
+        }
+        None => (StatusCode::NOT_FOUND, "text/plain", b"no frame".to_vec()),
+    };
+
+    Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", "no-store")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+/// BMP header for a 32-bit top-down BGRA image.
+fn bmp_header(width: u32, height: u32) -> [u8; 54] {
+    let pixel_bytes = width.saturating_mul(height).saturating_mul(4);
+    let file_size = 54u32.saturating_add(pixel_bytes);
+    let mut header = [0u8; 54];
+    header[0] = b'B';
+    header[1] = b'M';
+    header[2..6].copy_from_slice(&file_size.to_le_bytes());
+    header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    // Negative height means top-down, which matches both GDI output and the
+    // overlay's screen coordinates.
+    header[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&32u16.to_le_bytes());
+    // biCompression = BI_RGB (0) and the rest of the header stay zero, except
+    // the pixel payload size.
+    header[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
+    header
+}
+
+fn bmp_skeleton(width: u32, height: u32) -> Vec<u8> {
+    let mut bmp = Vec::with_capacity(54 + width as usize * height as usize * 4);
+    bmp.extend_from_slice(&bmp_header(width, height));
+    bmp
+}
+
+/// Capture the monitor with GDI: BitBlt into a top-down 32-bit DIB and copy
+/// the BGRA pixels straight behind a BMP header. This is the same path
+/// `QScreen::grabWindow` takes, and it never converts channels or encodes.
+#[cfg(windows)]
+fn capture_bmp(
+    _monitor: &xcap::Monitor,
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    use std::{ffi::c_void, mem::size_of, slice};
+
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HGDIOBJ,
+        SRCCOPY,
+    };
+
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("显示器尺寸超出 GDI 上限".into());
+    }
+    let width_i = width as i32;
+    let height_i = height as i32;
+    let pixel_bytes = width as usize * height as usize * 4;
+    if pixel_bytes == 0 {
+        return Err("没有可用的显示器".into());
+    }
+
+    let bitmap_info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width_i,
+            biHeight: -height_i,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: pixel_bytes as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bmp = bmp_skeleton(width, height);
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err("无法获取屏幕画布".into());
+        }
+        let memory = CreateCompatibleDC(Some(screen));
+        if memory.is_invalid() {
+            ReleaseDC(None, screen);
+            return Err("无法创建临时画布".into());
+        }
+
+        let dib = match CreateDIBSection(
+            Some(memory),
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        ) {
+            Ok(dib) => dib,
+            Err(error) => {
+                let _ = DeleteDC(memory);
+                ReleaseDC(None, screen);
+                return Err(format!("无法创建截图位图：{error}"));
+            }
+        };
+
+        let previous = SelectObject(memory, HGDIOBJ(dib.0));
+        // CAPTUREBLT keeps layered windows (tooltips, some overlays) in the shot.
+        let blitted = BitBlt(
+            memory,
+            0,
+            0,
+            width_i,
+            height_i,
+            Some(screen),
+            origin_x,
+            origin_y,
+            SRCCOPY | CAPTUREBLT,
+        );
+        if blitted.is_ok() && !bits.is_null() {
+            bmp.extend_from_slice(slice::from_raw_parts(bits as *const u8, pixel_bytes));
+        }
+        let _ = SelectObject(memory, previous);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+
+        blitted.map_err(|error| format!("无法截取屏幕：{error}"))?;
+        if bits.is_null() {
+            return Err("截图画布不可用".into());
+        }
+    }
+
+    // GDI leaves the fourth byte at zero. BMP BI_RGB has no alpha channel, but
+    // normalizing it keeps decoders that inspect it from treating the frame as
+    // transparent.
+    for pixel in bmp[54..].chunks_exact_mut(4) {
+        pixel[3] = 0xFF;
+    }
+    Ok(bmp)
+}
+
+/// Non-Windows fallback: capture through xcap and convert RGBA to BMP BGRA.
+#[cfg(not(windows))]
+fn capture_bmp(
+    monitor: &xcap::Monitor,
+    _origin_x: i32,
+    _origin_y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let image = monitor
+        .capture_image()
+        .map_err(|error| format!("无法截取显示器：{error}"))?;
+    let image = if image.width() != width || image.height() != height {
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let rgba = image.into_raw();
+    let mut bmp = bmp_skeleton(width, height);
+    bmp.reserve_exact(rgba.len());
+    for pixel in rgba.chunks_exact(4) {
+        bmp.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xFF]);
+    }
+    Ok(bmp)
 }
 
 /// The monitor the cursor is on; falls back to the first one when the cursor
@@ -457,6 +698,7 @@ fn clip_to_monitor(
     origin_y: i32,
     width: i32,
     height: i32,
+    z: u32,
 ) -> Option<WindowRect> {
     /// Windows and controls smaller than this are impossible to aim at.
     const MIN_EDGE: i32 = 8;
@@ -474,46 +716,118 @@ fn clip_to_monitor(
         y: top - origin_y,
         width: rect_width as u32,
         height: rect_height as u32,
+        z,
     })
 }
 
-/// Rectangles of visible windows (and their child controls) clipped to the
-/// captured monitor, in physical pixels relative to its top-left. The overlay
-/// picks the smallest one under the cursor, WeChat-style. Empty off Windows.
+/// Rectangles of the windows actually drawn on the captured monitor, in
+/// physical pixels relative to its top-left. `EnumWindows` walks front to back,
+/// so `z` (0 = frontmost) lets the overlay mimic `WindowFromPoint` instead of
+/// picking the smallest rectangle, which could be a covered window.
 #[cfg(windows)]
 fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec<WindowRect> {
     use std::{ffi::c_void, mem::size_of};
 
-    use windows::core::BOOL;
+    use windows::core::{BOOL, GUID};
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::IVirtualDesktopManager;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetWindowRect, IsIconic, IsWindowVisible,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW,
+        GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+        LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     /// Enough to cover a busy desktop without flooding the IPC payload.
     const MAX_RECTS: usize = 512;
+    /// `VirtualDesktopManager` is not exported as a symbol by the windows crate.
+    const CLSID_VIRTUAL_DESKTOP_MANAGER: GUID =
+        GUID::from_u128(0xAA509086_5CA9_4C25_8F95_589D3C07B48A);
 
-    fn window_bounds(hwnd: HWND) -> Option<RECT> {
+    fn window_bounds(hwnd: HWND, top_level: bool) -> Option<RECT> {
         let mut rect = RECT::default();
-        // The visible frame, without Win10+'s invisible resize border that
-        // `GetWindowRect` includes. Falls back when DWM has no frame yet.
-        let extended = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut RECT as *mut c_void,
-                size_of::<RECT>() as u32,
-            )
-        }
-        .is_ok();
-        if extended && rect.right > rect.left && rect.bottom > rect.top {
-            return Some(rect);
+        if top_level {
+            // The visible frame, without Win10+'s invisible resize border that
+            // `GetWindowRect` includes. Falls back when DWM has no frame yet.
+            let extended = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut rect as *mut RECT as *mut c_void,
+                    size_of::<RECT>() as u32,
+                )
+            }
+            .is_ok();
+            if extended && rect.right > rect.left && rect.bottom > rect.top {
+                return Some(rect);
+            }
         }
         unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
         Some(rect)
+    }
+
+    fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        let ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                size_of::<u32>() as u32,
+            )
+        }
+        .is_ok();
+        ok && cloaked != 0
+    }
+
+    fn ex_style(hwnd: HWND) -> u32 {
+        unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
+    }
+
+    fn is_click_through(hwnd: HWND) -> bool {
+        ex_style(hwnd) & WS_EX_TRANSPARENT.0 != 0
+    }
+
+    fn is_fully_transparent(hwnd: HWND) -> bool {
+        if ex_style(hwnd) & WS_EX_LAYERED.0 == 0 {
+            return false;
+        }
+        let mut alpha = 0u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        let ok =
+            unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+                .is_ok();
+        ok && flags.0 & LWA_ALPHA.0 != 0 && alpha == 0
+    }
+
+    fn ignored_window_class(hwnd: HWND) -> bool {
+        let mut buffer = [0u16; 128];
+        let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+        if length <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&buffer[..length as usize]).to_ascii_lowercase();
+        name.starts_with("tooltips_class32")
+            || name.starts_with("ime")
+            || name.starts_with("msctfime")
+            || name.starts_with("sysshadow")
+    }
+
+    fn on_current_desktop(desktop: Option<&IVirtualDesktopManager>, hwnd: HWND) -> bool {
+        let Some(desktop) = desktop else {
+            return true;
+        };
+        match unsafe { desktop.IsWindowOnCurrentVirtualDesktop(hwnd) } {
+            Ok(on_current) => on_current.as_bool(),
+            // System windows (taskbar helpers, shell hosts) may reject the
+            // query; keep them rather than dropping half the desktop.
+            Err(_) => true,
+        }
     }
 
     struct Collector {
@@ -521,6 +835,11 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
         origin_y: i32,
         width: i32,
         height: i32,
+        /// Z order of the top-level window being processed; children inherit it.
+        z: u32,
+        /// Raw screen bounds of that top-level, for the strict-smaller check.
+        parent: Option<RECT>,
+        desktop: Option<IVirtualDesktopManager>,
         rects: Vec<WindowRect>,
     }
 
@@ -529,11 +848,25 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
             self.rects.len() >= MAX_RECTS
         }
 
-        fn push(&mut self, hwnd: HWND) {
-            let Some(rect) = window_bounds(hwnd) else {
-                return;
-            };
-            let Some(next) = clip_to_monitor(
+        /// Push a window/control that passed the visibility filters. Returns its
+        /// raw screen bounds when it was kept, so children can compare against it.
+        fn push(&mut self, hwnd: HWND) -> Option<RECT> {
+            let rect = window_bounds(hwnd, self.parent.is_none())?;
+            if let Some(parent) = self.parent {
+                let child_width = rect.right - rect.left;
+                let child_height = rect.bottom - rect.top;
+                let parent_width = parent.right - parent.left;
+                let parent_height = parent.bottom - parent.top;
+                // Drop ghosts that cover the whole parent (often the same HWND
+                // re-registered as a child) and anything larger than it.
+                if child_width > parent_width
+                    || child_height > parent_height
+                    || (child_width == parent_width && child_height == parent_height)
+                {
+                    return None;
+                }
+            }
+            let next = clip_to_monitor(
                 rect.left,
                 rect.top,
                 rect.right,
@@ -542,14 +875,12 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
                 self.origin_y,
                 self.width,
                 self.height,
-            ) else {
-                return;
-            };
-            // A control often shares the parent's exact rectangle; the overlay
-            // only needs one copy to pick the same target.
+                self.z,
+            )?;
             if !self.rects.contains(&next) {
                 self.rects.push(next);
             }
+            Some(rect)
         }
     }
 
@@ -558,9 +889,15 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
         if collector.full() {
             return BOOL(0);
         }
-        if IsWindowVisible(hwnd).as_bool() {
-            collector.push(hwnd);
+        if !IsWindowVisible(hwnd).as_bool()
+            || ignored_window_class(hwnd)
+            || is_cloaked(hwnd)
+            || is_click_through(hwnd)
+            || is_fully_transparent(hwnd)
+        {
+            return TRUE;
         }
+        collector.push(hwnd);
         TRUE
     }
 
@@ -569,32 +906,47 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
         if collector.full() {
             return BOOL(0);
         }
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || ignored_window_class(hwnd)
+            || is_cloaked(hwnd)
+            || is_click_through(hwnd)
+            || is_fully_transparent(hwnd)
+            || !on_current_desktop(collector.desktop.as_ref(), hwnd)
+        {
             return TRUE;
         }
-        // UWP apps keep windows around that are technically visible but DWM
-        // cloaked; only the cloaked flag hides them from the user.
-        let mut cloaked = 0u32;
-        let cloaked_ok = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut c_void,
-            size_of::<u32>() as u32,
-        )
-        .is_ok();
-        if cloaked_ok && cloaked != 0 {
+        collector.parent = None;
+        let Some(rect) = collector.push(hwnd) else {
             return TRUE;
-        }
-        collector.push(hwnd);
+        };
+        // Children are not returned in Z order by `EnumChildWindows`; they all
+        // share the parent's Z, so the overlay picks the smallest area among
+        // that window's controls.
+        collector.parent = Some(rect);
         let _ = EnumChildWindows(Some(hwnd), Some(collect_child), lparam);
+        collector.parent = None;
+        collector.z += 1;
         TRUE
     }
 
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    let desktop = unsafe {
+        CoCreateInstance::<_, IVirtualDesktopManager>(
+            &CLSID_VIRTUAL_DESKTOP_MANAGER,
+            None,
+            CLSCTX_ALL,
+        )
+        .ok()
+    };
     let mut collector = Collector {
         origin_x,
         origin_y,
         width: width as i32,
         height: height as i32,
+        z: 0,
+        parent: None,
+        desktop,
         rects: Vec::new(),
     };
     unsafe {
@@ -602,6 +954,10 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
             Some(collect_top),
             LPARAM(&mut collector as *mut Collector as isize),
         );
+    }
+    drop(collector.desktop.take());
+    if com_initialized {
+        unsafe { CoUninitialize() };
     }
     collector.rects
 }
@@ -703,17 +1059,6 @@ pub fn screenshot_frame(state: State<'_, ScreenshotState>) -> Result<FrameInfo, 
         .as_ref()
         .map(|captured| captured.info.clone())
         .ok_or_else(|| "没有可用的截图".to_string())
-}
-
-/// The frozen frame as raw RGBA (row-major, four bytes per pixel), ready for
-/// `ImageData` without any decode step.
-#[tauri::command]
-pub fn screenshot_image(state: State<'_, ScreenshotState>) -> Result<Response, String> {
-    let rgba = lock(&state.frame)
-        .as_ref()
-        .map(|captured| captured.rgba.clone())
-        .ok_or_else(|| "没有可用的截图".to_string())?;
-    Ok(Response::new(rgba))
 }
 
 /// Copy the annotated crop to the clipboard, attach it to the composer and
@@ -970,31 +1315,56 @@ fn file_stamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_shortcut, clip_to_monitor, WindowRect, DEFAULT_SCREENSHOT_SHORTCUT};
+    use super::{
+        bmp_header, canonical_shortcut, clip_to_monitor, WindowRect, DEFAULT_SCREENSHOT_SHORTCUT,
+    };
+
+    #[test]
+    fn bmp_header_describes_a_32bit_top_down_image() {
+        let header = bmp_header(4, 2);
+        assert_eq!(&header[0..2], b"BM");
+        assert_eq!(
+            u32::from_le_bytes(header[2..6].try_into().unwrap()),
+            54 + 4 * 2 * 4
+        );
+        assert_eq!(u32::from_le_bytes(header[10..14].try_into().unwrap()), 54);
+        assert_eq!(u32::from_le_bytes(header[14..18].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(header[18..22].try_into().unwrap()), 4);
+        assert_eq!(i32::from_le_bytes(header[22..26].try_into().unwrap()), -2);
+        assert_eq!(u16::from_le_bytes(header[26..28].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(header[28..30].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(header[30..34].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(header[34..38].try_into().unwrap()), 32);
+    }
 
     #[test]
     fn clips_window_rects_to_the_monitor() {
         assert_eq!(
-            clip_to_monitor(-40, -20, 200, 150, 0, 0, 1920, 1080),
+            clip_to_monitor(-40, -20, 200, 150, 0, 0, 1920, 1080, 0),
             Some(WindowRect {
                 x: 0,
                 y: 0,
                 width: 200,
                 height: 150,
+                z: 0,
             })
         );
         assert_eq!(
-            clip_to_monitor(1800, 1000, 2100, 1300, 0, 0, 1920, 1080),
+            clip_to_monitor(1800, 1000, 2100, 1300, 0, 0, 1920, 1080, 3),
             Some(WindowRect {
                 x: 1800,
                 y: 1000,
                 width: 120,
                 height: 80,
+                z: 3,
             })
         );
         // Entirely off-monitor, or smaller than the aimable edge, is dropped.
-        assert_eq!(clip_to_monitor(5000, 0, 5100, 100, 0, 0, 1920, 1080), None);
-        assert_eq!(clip_to_monitor(10, 10, 12, 50, 0, 0, 1920, 1080), None);
+        assert_eq!(
+            clip_to_monitor(5000, 0, 5100, 100, 0, 0, 1920, 1080, 0),
+            None
+        );
+        assert_eq!(clip_to_monitor(10, 10, 12, 50, 0, 0, 1920, 1080, 0), None);
     }
 
     #[test]

@@ -1254,6 +1254,11 @@ fn main() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        // Serves the frozen screenshot BMP to the overlay without a 33MB IPC
+        // payload; see `screenshot::protocol_response`.
+        .register_uri_scheme_protocol(screenshot::PROTOCOL, |ctx, request| {
+            screenshot::protocol_response(ctx.app_handle(), &request)
+        })
         .setup(|app| {
             let config = Config::from_env()?;
             // `setup` runs on the main thread, outside Tokio. Build and start
@@ -1390,7 +1395,6 @@ fn main() {
             screenshot::resume_screenshot_shortcut,
             screenshot::set_screenshot_shortcut,
             screenshot::screenshot_frame,
-            screenshot::screenshot_image,
             screenshot::screenshot_shown,
             screenshot::finish_screenshot,
             screenshot::save_screenshot,

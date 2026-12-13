@@ -46,20 +46,11 @@ zstd = "0.13"
 windows-sys = { version = "0.59", default-features = false }
 libc = "0.2"
 
-# The screenshot hotkey encodes a full-desktop frame before the overlay appears.
-# Unoptimized dependency code makes that take seconds, so keep the image stack
-# (and its deflate backends) optimized even in `tauri dev`.
-[profile.dev.package.image]
+# The screenshot hot path (GDI BitBlt, BMP wrapping, window enumeration) runs
+# under `tauri dev`, where the app and its dependencies are unoptimized by
+# default. Keep it fast so the overlay still opens in ~100ms while developing.
+[profile.dev.package.xgrass-chat]
 opt-level = 3
 
-[profile.dev.package.png]
-opt-level = 3
-
-[profile.dev.package.fdeflate]
-opt-level = 3
-
-[profile.dev.package.flate2]
-opt-level = 3
-
-[profile.dev.package.miniz_oxide]
+[profile.dev.package.xcap]
 opt-level = 3
