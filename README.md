@@ -38,6 +38,43 @@ npm run tauri dev
 
 桌面端带系统托盘：左键托盘图标显示/隐藏窗口，右键菜单可显示窗口或退出；关闭窗口时隐藏到托盘而不是退出。debug 与 release 都使用 Windows GUI subsystem，不显示控制台黑框。
 
+## 桌面安装包
+
+本机打包前先安装依赖：
+
+```bash
+npm install
+pnpm --dir ui install
+```
+
+```bash
+npm run tauri:build          # Windows → NSIS
+# npm run tauri:build:mac    # 仅 macOS
+# npm run tauri:build:linux  # 仅 Linux
+```
+
+`beforeBuildCommand` 会先执行 `pnpm --dir ui build`，前端会打进安装包。产物在 workspace 的 `target/` 下：
+
+- Windows：`target/release/bundle/nsis/xgrass-chat_0.1.0_x64-setup.exe`
+- macOS：`target/release/bundle/dmg/*.dmg`
+- Linux：`target/release/bundle/deb/*.deb`
+
+Windows 安装包按 per-machine 安装：需要管理员权限，默认装到 `C:\Program Files\xgrass-chat`，开始菜单文件夹为 `Xgrass Chat`；安装向导里也可以改路径。不在本机交叉编译：Windows 只打 NSIS，macOS 和 Linux 脚本要在对应系统上运行。发新版本时先改 `src-tauri/tauri.conf.json` 的 `version`（可同步 Cargo workspace 的 `version`）。
+
+图标由 `ui/scripts/gen-brand.py` 生成，Tauri 需要的 `icon.icns` 等整套尺寸用 `npx tauri icon src-tauri/icons/icon.png` 重新生成；`tray.ico` / `tray.png` 供托盘使用，不要删除。
+
+## GitHub Actions 手动发布
+
+工作流 `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
+
+| 平台 | 产物 | 说明 |
+|---|---|---|
+| Windows x64 | NSIS `xgrass-chat_<version>_x64-setup.exe` | 需管理员；默认 `C:\Program Files\xgrass-chat` |
+| macOS | unsigned `.dmg` | 未签名/未公证，需右键打开 |
+| Ubuntu x64 | `.deb` | 链接 Ubuntu 24.04 glibc |
+
+不需要额外 secrets，只用内置 `GITHUB_TOKEN`。发新版本先改 `src-tauri/tauri.conf.json` 的 `version`，再手动运行工作流。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -185,4 +222,5 @@ cargo check -p xgrass-web -p xgrass-chat
 npm --prefix ui test
 npm --prefix ui run build
 npm run tauri dev
+npm run tauri:build
 ```

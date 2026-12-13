@@ -6,7 +6,11 @@
     "tauri": "tauri",
     "dev": "cargo run -p xgrass-web",
     "ui:dev": "pnpm --dir ui dev",
-    "ui:build": "pnpm --dir ui build"
+    "ui:build": "pnpm --dir ui build",
+    "tauri:build": "tauri build --bundles nsis",
+    "tauri:build:win": "tauri build --bundles nsis",
+    "tauri:build:mac": "tauri build --bundles dmg",
+    "tauri:build:linux": "tauri build --bundles deb"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"
