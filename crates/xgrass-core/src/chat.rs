@@ -812,6 +812,14 @@ impl ChatService {
         Ok(json!({ "ok": true }))
     }
 
+    /// Open a workspace or uploads file with the OS default handler.
+    pub fn open_path(&self, path: &str) -> Result<Value, String> {
+        let path = self.attachment_path(path)?;
+        open_external(path.as_os_str())
+            .map_err(|error| format!("打开 {} 失败：{error}", path.display()))?;
+        Ok(json!({ "ok": true }))
+    }
+
     pub fn providers(&self) -> Value {
         let runtime = self.inner.runtime.read().expect("runtime lock");
         let settings = self.inner.settings.read().expect("settings lock");
@@ -5176,6 +5184,33 @@ mod tests {
             .unwrap_err()
             .contains("只支持"));
         assert!(super::parse_http_url("not a url").is_err());
+    }
+
+    #[test]
+    fn resolve_attachment_path_stays_inside_uploads_or_workspace() {
+        let root = test_root("open-path");
+        let uploads = root.join("uploads");
+        let workspace = root.join("work");
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let inside = workspace.join("note.md");
+        std::fs::write(&inside, "hi").unwrap();
+        let outside = root.join("secret.txt");
+        std::fs::write(&outside, "no").unwrap();
+        assert!(super::resolve_attachment_path(
+            inside.to_str().unwrap(),
+            &uploads,
+            &workspace
+        )
+        .is_ok());
+        assert!(super::resolve_attachment_path(
+            outside.to_str().unwrap(),
+            &uploads,
+            &workspace
+        )
+        .unwrap_err()
+        .contains("outside"));
+        assert!(super::resolve_attachment_path("", &uploads, &workspace).is_err());
     }
 
     #[test]

@@ -233,6 +233,7 @@ const LANG_ALIASES = new Map<string, string>([
   ['markdown', 'markdown'],
   ['mdx', 'mdx'],
   ['html', 'html'],
+  ['htm', 'html'],
   ['css', 'css'],
   ['scss', 'scss'],
   ['less', 'less'],

@@ -144,6 +144,19 @@ export const transport = {
     window.open(parsed.href, "_blank", "noopener,noreferrer");
   },
 
+  /** Open a workspace or uploads file with the OS default handler. */
+  async openPath(path: string): Promise<void> {
+    if (!path) throw new Error("No file path");
+    if (isTauri) {
+      await invoke("chat_open_path", { path });
+      return;
+    }
+    await request("/api/attachment/open", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+  },
+
   /** A URL the webview can load for an attachment path from history. */
   attachmentSrc(path: string): string {
     if (!path) return "";

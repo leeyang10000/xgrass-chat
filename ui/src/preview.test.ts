@@ -16,6 +16,13 @@ test("previewKind keeps the other renderers", () => {
   assert.equal(previewKind("archive.zip"), "file");
 });
 
+test("previewKind keeps html and markdown renderable as text", () => {
+  assert.equal(previewKind("page.html"), "text");
+  assert.equal(previewKind("page.htm"), "text");
+  assert.equal(previewKind("notes.md"), "text");
+  assert.equal(previewKind("notes.markdown"), "text");
+});
+
 test("image detection is shared across names and File objects", () => {
   assert.equal(hasImageExtension("/Users/me/角色设定一览.png"), true);
   assert.equal(hasImageExtension("/Users/me/photo.webp?size=2"), true);
