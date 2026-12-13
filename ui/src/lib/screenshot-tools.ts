@@ -72,6 +72,24 @@ export function hitHandle(point: Point, rect: Rect, size = 9): Handle | null {
   return null
 }
 
+/**
+ * Smallest rectangle containing the point. The screenshot overlay uses it to
+ * pick the window (or child control) under the cursor, WeChat-style.
+ */
+export function smallestRectAt(rects: Rect[], point: Point): Rect | null {
+  let best: Rect | null = null
+  let bestArea = Number.POSITIVE_INFINITY
+  for (const rect of rects) {
+    if (!pointInRect(point, rect)) continue
+    const area = rect.width * rect.height
+    if (area < bestArea) {
+      best = rect
+      bestArea = area
+    }
+  }
+  return best
+}
+
 /** Monitor containing the point, or the closest one when the point is in a gap. */
 export function boundsAt(monitors: Bounds[], point: Point): Bounds | null {
   if (monitors.length === 0) return null

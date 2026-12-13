@@ -9,6 +9,7 @@ import {
   pixelCrop,
   resizeRect,
   selectionFromDrag,
+  smallestRectAt,
   type Rect,
 } from './screenshot-tools.ts'
 
@@ -91,6 +92,20 @@ test('handle hit-testing prefers corners and ignores the middle', () => {
   assert.equal(hitHandle({ x: 250, y: 99 }, selection), 'n')
   assert.equal(hitHandle({ x: 401, y: 200 }, selection), 'e')
   assert.equal(hitHandle({ x: 250, y: 200 }, selection), null)
+})
+
+test('smallestRectAt picks the innermost window under the cursor', () => {
+  const screen: Rect = { x: 0, y: 0, width: 1920, height: 1080 }
+  const windowRect: Rect = { x: 100, y: 100, width: 800, height: 600 }
+  const control: Rect = { x: 120, y: 120, width: 80, height: 30 }
+  const rects = [screen, windowRect, control]
+
+  assert.deepEqual(smallestRectAt(rects, { x: 130, y: 130 }), control)
+  assert.deepEqual(smallestRectAt(rects, { x: 500, y: 500 }), windowRect)
+  assert.deepEqual(smallestRectAt(rects, { x: 1500, y: 900 }), screen)
+  assert.equal(smallestRectAt(rects, { x: -10, y: -10 }), null)
+  // Window rects may be empty on non-Windows builds.
+  assert.equal(smallestRectAt([], { x: 1, y: 1 }), null)
 })
 
 test('boundsAt uses the containing monitor, then the nearest one', () => {

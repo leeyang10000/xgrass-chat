@@ -1,7 +1,8 @@
 /**
  * Desktop screenshot IPC for the overlay page.
  *
- * The frozen frame is one raw PNG for the whole virtual desktop; the overlay
+ * The frozen frame is the monitor under the cursor, delivered as raw RGBA so
+ * the overlay can paint it with `putImageData` and no decode step. The overlay
  * crops and annotates it, then sends the result back as an octet-stream body.
  */
 import { invoke } from "@tauri-apps/api/core";
@@ -11,11 +12,16 @@ export interface ScreenshotMonitor extends Bounds {
   scale: number;
 }
 
-/** One frozen frame of the whole virtual desktop, in physical pixels. */
+/** One frozen monitor, in physical pixels relative to its own top-left. */
 export interface ScreenshotFrame {
   width: number;
   height: number;
   monitors: ScreenshotMonitor[];
+  /** Visible windows and child controls, for hover-to-select. */
+  windows: Bounds[];
+  /** Cursor on this monitor, so the first frame can highlight a window. */
+  cursorX: number;
+  cursorY: number;
 }
 
 export async function screenshotFrame(): Promise<ScreenshotFrame | null> {
@@ -26,16 +32,19 @@ export async function screenshotFrame(): Promise<ScreenshotFrame | null> {
   }
 }
 
-/** The frozen frame as PNG bytes (raw IPC body, delivered as an ArrayBuffer). */
-export async function screenshotImage(): Promise<ArrayBuffer> {
+/** The frozen frame's raw RGBA pixels (row-major, four bytes per pixel). */
+export async function screenshotImage(): Promise<Uint8ClampedArray> {
   const data = await invoke<ArrayBuffer | Uint8Array | number[]>("screenshot_image");
-  const bytes =
-    data instanceof ArrayBuffer
-      ? new Uint8Array(data)
-      : data instanceof Uint8Array
-        ? data
-        : Uint8Array.from(data);
-  return bytes.slice().buffer;
+  if (data instanceof ArrayBuffer) return new Uint8ClampedArray(data);
+  if (data instanceof Uint8Array) {
+    return new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return Uint8ClampedArray.from(data);
+}
+
+/** Tell Rust the frozen frame is painted so it can reveal the overlay. */
+export async function screenshotShown(): Promise<void> {
+  await invoke("screenshot_shown");
 }
 
 const RAW_BODY = { headers: { "Content-Type": "application/octet-stream" } };

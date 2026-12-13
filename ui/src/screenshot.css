@@ -227,6 +227,9 @@ body {
   font-family: inherit;
   font-weight: 600;
   line-height: 1.2;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .ss-text::placeholder {
