@@ -248,13 +248,7 @@ mod tests {
             100_000
         );
         assert_eq!(
-            effective_context_window(
-                None,
-                None,
-                "amazon-bedrock",
-                "amazon.nova-micro-v1:0",
-                1024
-            ),
+            effective_context_window(None, None, "amazon-bedrock", "amazon.nova-micro-v1:0", 1024),
             128_000
         );
         // Unknown model: 262,144 default, capped by the slider.
