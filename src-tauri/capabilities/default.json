@@ -5,6 +5,7 @@
   "windows": ["main", "screenshot"],
   "permissions": [
     "dialog:default",
+    "notification:default",
     "core:default",
     "core:tray:default",
     "core:window:allow-minimize",
