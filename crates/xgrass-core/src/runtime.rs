@@ -2,8 +2,8 @@
 //!
 //! The desktop app does not bundle interpreters. On the first launch it
 //! installs the official standalone `uv`, a CPython environment with the
-//! document libraries, and Node LTS. Shells and the `read` tool share this
-//! layout, so the model can call `python`, `node` and `uv` directly.
+//! document libraries, Node LTS and a static `ffmpeg`. Shells and the `read` tool share this
+//! layout, so the model can call `python`, `node`, `ffmpeg` and `uv` directly.
 //!
 //! A failed install only logs: the app still starts, and document extraction
 //! reports a clear "runtime not ready" error until a later attempt succeeds.
@@ -19,7 +19,7 @@ use xgrass_harness::host::RuntimePaths;
 
 /// Bump when the layout or pinned packages change; an older marker reruns the
 /// setup.
-pub const RUNTIME_VERSION: &str = "1";
+pub const RUNTIME_VERSION: &str = "2";
 
 /// Document libraries, pinned so a later upstream release cannot break the
 /// extractor between app starts.
@@ -32,6 +32,11 @@ pub const PYTHON_PACKAGES: &[&str] = &[
 
 pub const PYTHON_VERSION: &str = "3.12";
 
+/// Static ffmpeg shipped as a platform wheel (Windows / macOS / Linux, x64 and
+/// arm64). Pinned for the same reason as the document libraries; the binary is
+/// copied out of the wheel into `runtime/ffmpeg` so `ffmpeg` is a plain command.
+pub const FFMPEG_PACKAGE: &str = "imageio-ffmpeg==0.6.0";
+
 /// Directories under `data_dir/runtime`.
 #[derive(Debug, Clone)]
 pub struct RuntimeLayout {
@@ -39,6 +44,7 @@ pub struct RuntimeLayout {
     pub uv_dir: PathBuf,
     pub venv_dir: PathBuf,
     pub node_dir: PathBuf,
+    pub ffmpeg_dir: PathBuf,
     pub python_install_dir: PathBuf,
 }
 
@@ -50,6 +56,7 @@ impl RuntimeLayout {
             uv_dir: root.join("uv"),
             venv_dir: root.join("venv"),
             node_dir: root.join("node"),
+            ffmpeg_dir: root.join("ffmpeg"),
             python_install_dir: root.join("python"),
             root,
         }
@@ -86,6 +93,7 @@ impl RuntimeLayout {
                 self.venv_bin_dir(),
                 self.node_dir.clone(),
                 self.node_dir.join("bin"),
+                self.ffmpeg_dir.clone(),
             ],
             virtual_env: Some(self.venv_dir.clone()),
         }
@@ -173,6 +181,7 @@ fn install(layout: &RuntimeLayout) -> Result<(), String> {
     let uv = ensure_uv(layout)?;
     ensure_python(layout, &uv)?;
     ensure_node(layout)?;
+    ensure_ffmpeg(layout, &uv)?;
     fs::write(layout.marker(), RUNTIME_VERSION)
         .map_err(|error| format!("write runtime marker: {error}"))?;
     Ok(())
@@ -288,6 +297,88 @@ fn ensure_node(layout: &RuntimeLayout) -> Result<(), String> {
     if find_executable(&layout.node_dir, "node").is_none() {
         return Err(format!("node binary missing after extracting {url}"));
     }
+    Ok(())
+}
+
+fn ffmpeg_file_name() -> &'static str {
+    if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
+/// Install a static ffmpeg for the current platform. The `imageio-ffmpeg`
+/// wheel carries the binary for Windows, macOS and Linux (x64 / arm64), so the
+/// same code path works everywhere uv works. The binary is copied to
+/// `runtime/ffmpeg/ffmpeg[.exe]`, which is on the shell `PATH`.
+fn ensure_ffmpeg(layout: &RuntimeLayout, uv: &Path) -> Result<(), String> {
+    let target = layout.ffmpeg_dir.join(ffmpeg_file_name());
+    if target.is_file() {
+        return Ok(());
+    }
+    let python = layout.python();
+    if !python.is_file() {
+        return Err(format!("venv interpreter missing at {}", python.display()));
+    }
+    let python_arg = python.to_string_lossy().into_owned();
+    let cache = layout.root.join("cache").to_string_lossy().into_owned();
+    run(
+        uv,
+        &[
+            "pip",
+            "install",
+            "--python",
+            python_arg.as_str(),
+            FFMPEG_PACKAGE,
+        ],
+        &[
+            ("UV_CACHE_DIR", cache.as_str()),
+            ("UV_NO_PROGRESS", "1"),
+            ("VIRTUAL_ENV", layout.venv_dir.to_string_lossy().as_ref()),
+        ],
+    )?;
+    let printed = run_capture(
+        &python,
+        &[
+            "-c",
+            "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())",
+        ],
+    )?;
+    let source = PathBuf::from(printed.lines().last().unwrap_or("").trim());
+    if !source.is_file() {
+        return Err(format!(
+            "ffmpeg binary missing after installing {FFMPEG_PACKAGE}: {}",
+            source.display()
+        ));
+    }
+    fs::create_dir_all(&layout.ffmpeg_dir)
+        .map_err(|error| format!("create {}: {error}", layout.ffmpeg_dir.display()))?;
+    // Copy to a temp name first so an interrupted copy never leaves a
+    // truncated `ffmpeg` that later runs would treat as installed.
+    let partial = layout
+        .ffmpeg_dir
+        .join(format!("{}.part", ffmpeg_file_name()));
+    fs::copy(&source, &partial).map_err(|error| {
+        format!(
+            "copy {} to {}: {error}",
+            source.display(),
+            partial.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("chmod {}: {error}", partial.display()))?;
+    }
+    fs::rename(&partial, &target).map_err(|error| {
+        format!(
+            "move {} to {}: {error}",
+            partial.display(),
+            target.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -519,6 +610,37 @@ fn run(program: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<(), String
     ))
 }
 
+/// Run a program and return its stdout. Used to ask the venv interpreter where
+/// a wheel put its binary.
+fn run_capture(program: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        // `imageio-ffmpeg` honours this override; ignore it so we always copy
+        // the binary that the wheel itself ships.
+        .env_remove("IMAGEIO_FFMPEG_EXE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("run {}: {error}", program.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} {} failed: {}",
+            program.display(),
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +659,8 @@ mod tests {
         let paths = layout.paths();
         assert_eq!(paths.python.as_deref(), Some(layout.python().as_path()));
         assert!(paths.bin_dirs.contains(&layout.uv_dir));
+        assert!(paths.bin_dirs.contains(&layout.ffmpeg_dir));
+        assert_eq!(layout.ffmpeg_dir, data_dir.join("runtime").join("ffmpeg"));
         assert!(paths.bin_dirs.contains(&layout.venv_bin_dir()));
         assert_eq!(
             paths.virtual_env.as_deref(),
@@ -557,6 +681,21 @@ mod tests {
         fs::write(layout.marker(), "0").unwrap();
         assert!(!layout.is_ready());
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ffmpeg_file_name_follows_the_platform() {
+        assert_eq!(
+            ffmpeg_file_name(),
+            if cfg!(windows) {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            }
+        );
+        // The package must stay pinned so an upstream release cannot change
+        // the binary between app starts.
+        assert!(FFMPEG_PACKAGE.contains("=="));
     }
 
     #[test]

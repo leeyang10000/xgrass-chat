@@ -5414,19 +5414,14 @@ mod tests {
         std::fs::write(&inside, "hi").unwrap();
         let outside = root.join("secret.txt");
         std::fs::write(&outside, "no").unwrap();
-        assert!(super::resolve_attachment_path(
-            inside.to_str().unwrap(),
-            &uploads,
-            &workspace
-        )
-        .is_ok());
-        assert!(super::resolve_attachment_path(
-            outside.to_str().unwrap(),
-            &uploads,
-            &workspace
-        )
-        .unwrap_err()
-        .contains("outside"));
+        assert!(
+            super::resolve_attachment_path(inside.to_str().unwrap(), &uploads, &workspace).is_ok()
+        );
+        assert!(
+            super::resolve_attachment_path(outside.to_str().unwrap(), &uploads, &workspace)
+                .unwrap_err()
+                .contains("outside")
+        );
         assert!(super::resolve_attachment_path("", &uploads, &workspace).is_err());
     }
 
@@ -5805,7 +5800,8 @@ mod tests {
     fn install_shared_test_temp() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/shared-tmp");
+            let tmp =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/shared-tmp");
             let _ = std::fs::create_dir_all(&tmp);
             std::env::set_var("TMP", &tmp);
             std::env::set_var("TEMP", &tmp);
@@ -7329,7 +7325,15 @@ mod tests {
                 .status,
             second_status
         );
-        assert!(service.inner.runtime.read().unwrap().cancel.lock().unwrap().is_cancelled());
+        assert!(service
+            .inner
+            .runtime
+            .read()
+            .unwrap()
+            .cancel
+            .lock()
+            .unwrap()
+            .is_cancelled());
         let _ = std::fs::remove_dir_all(root);
     }
 
