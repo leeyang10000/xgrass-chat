@@ -2,9 +2,10 @@
 //!
 //! Each instance runs at most one `AgentLoop` at a time. A dispatch creates a
 //! `pending` task row, and the runtime starts it FIFO when capacity allows.
-//! Task completion is gated on both `summary` and `promote`; summaries are
-//! queued as parent surface context and never wake the lead model. Only a
-//! worker question wakes the lead.
+//! Task completion is gated on `summary`. `promote` is recommended only when
+//! the task produced a reusable class improvement. Summaries are queued as
+//! parent surface context and never wake the lead model. Only a worker
+//! question wakes the lead.
 
 #![allow(clippy::items_after_test_module)]
 
@@ -59,9 +60,10 @@ struct RunProgress {
     report: Mutex<Option<WorkerReport>>,
 }
 
-/// A task may only become `completed` when both completion tools succeeded.
+/// A task may only become `completed` once it recorded its `summary`.
+/// `promote` stays optional: it only carries reusable class learning.
 fn completion_gate(progress: &RunProgress) -> bool {
-    progress.summary_called.load(Ordering::SeqCst) && progress.promote_called.load(Ordering::SeqCst)
+    progress.summary_called.load(Ordering::SeqCst)
 }
 
 /// Stamp the report fields onto a dispatch card. Kept separate so the shape is
@@ -352,7 +354,7 @@ impl SubAgentRuntime {
         self.reopen_task(
             task,
             session_id,
-            "上次应用异常退出，任务被中断。请检查已完成的部分，从停下的地方继续完成原任务；完成后照常调用 `summary` 和 `promote`。",
+            "上次应用异常退出，任务被中断。请检查已完成的部分，从停下的地方继续完成原任务；完成后调用 `summary`。如果有可复用的 class 改进，再调用 `promote`。",
         )
     }
 
@@ -657,7 +659,7 @@ impl SubAgentRuntime {
             nudges += 1;
             if nudges > MAX_GATE_NUDGES {
                 warn!(
-                    "worker task {} did not call summary and promote",
+                    "worker task {} did not call summary",
                     handle.task_id.load(Ordering::SeqCst)
                 );
                 outcome = "error";
@@ -666,7 +668,7 @@ impl SubAgentRuntime {
             agent.enqueue(
                 Message::developer(
                     vec![ContentBlock::text(
-                        "The task is not complete. Call `summary` and then `promote` before finishing; the runtime will not mark it completed otherwise.",
+                        "The task is not complete. Call `summary` before finishing; the runtime will not mark it completed otherwise.",
                     )],
                     "subagent-gate",
                 ),
@@ -1166,7 +1168,7 @@ impl SubAgentRuntime {
             .push((
                 agent_message(
                     "lead",
-                    "用户要求停止当前任务。不要再开始新的步骤，立刻收尾：先调用 `summary` 说明任务已被用户中断以及已经完成的部分，再调用 `promote`。",
+                    "用户要求停止当前任务。不要再开始新的步骤，立刻收尾：调用 `summary` 说明任务已被用户中断以及已经完成的部分。如果有可复用的 class 改进，再调用 `promote`。",
                 ),
                 SendMode::NextStep,
             ));
@@ -1820,14 +1822,15 @@ mod tests {
     }
 
     #[test]
-    fn completion_needs_both_summary_and_promote() {
+    fn completion_needs_only_summary() {
         let progress = RunProgress::default();
-        assert!(!completion_gate(&progress));
-        progress.summary_called.store(true, Ordering::SeqCst);
         assert!(!completion_gate(&progress));
         let promote_only = RunProgress::default();
         promote_only.promote_called.store(true, Ordering::SeqCst);
         assert!(!completion_gate(&promote_only));
+        progress.summary_called.store(true, Ordering::SeqCst);
+        assert!(completion_gate(&progress));
+        // `promote` is optional and never blocks completion.
         progress.promote_called.store(true, Ordering::SeqCst);
         assert!(completion_gate(&progress));
     }
@@ -1872,7 +1875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn summary_is_preview_only_and_never_completes_the_task() {
+    async fn summary_records_the_report_and_completes_the_task() {
         let (classes, dir) = temp_store();
         let class = classes
             .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
@@ -1897,8 +1900,9 @@ mod tests {
             .unwrap();
         assert!(progress.summary_called.load(Ordering::SeqCst));
         assert!(!progress.promote_called.load(Ordering::SeqCst));
-        // `summary` only records the report. The lead transcript is written
-        // later from `finish_task`, after promote succeeds.
+        assert!(completion_gate(&progress));
+        // `summary` records the report and emits it for the task preview. The
+        // lead transcript is written later from `finish_task`.
         let event = rx.recv().await.unwrap();
         let ChatEvent::SubagentSummary { agent } = event else {
             panic!("expected SubagentSummary");
