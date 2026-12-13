@@ -26,6 +26,7 @@ import type { PaletteId } from "../lib/palettes";
 import { isAppearanceTransitioning, useTheme } from "../lib/theme";
 import type { ThemePreference, ThemeTransitionOrigin } from "../lib/theme";
 import { transport } from "../transport";
+import { BrandMark } from "../brand/BrandMark";
 import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
 import { GeneralSection } from "./GeneralSection";
@@ -269,7 +270,9 @@ function AboutPane() {
   return (
     <div className="settings-form about-pane">
       <div className="about-head">
-        <span className="about-mark" aria-hidden="true" />
+        <span className="about-mark" aria-hidden="true">
+          <BrandMark size={44} />
+        </span>
         <div className="about-heading">
           <h2 className="about-name">{name}</h2>
           <span className="about-version">
@@ -431,3 +434,4 @@ function originOf(element: Element): ThemeTransitionOrigin {
   const rect = element.getBoundingClientRect();
   return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
 }
+

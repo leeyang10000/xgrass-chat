@@ -49,6 +49,7 @@ import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { UserTerminalPanel } from "./components/UserTerminalPanel";
 import { Icon } from "./icons";
+import { BrandMark } from "./brand/BrandMark";
 import {
   addPlanCard,
   addPresentedFiles,
@@ -1655,7 +1656,9 @@ export default function App() {
       <div className="app">
       <header className="topbar">
         <div className="brand topbar-drag" {...dragRegion}>
-          <span className="brand-mark" aria-hidden="true" {...dragRegion} />
+          <span className="brand-mark" aria-hidden="true" {...dragRegion}>
+            <BrandMark size={21} />
+          </span>
           <span className="brand-name" {...dragRegion}>Xgrass</span>
         </div>
         <div className="topbar-actions">
@@ -1896,7 +1899,9 @@ function EmptyState({ onPick }: { onPick: (text: string) => void }) {
   const { t } = useLocale();
   return (
     <section className="empty">
-      <div className="empty-mark" aria-hidden="true" />
+      <div className="empty-mark" aria-hidden="true">
+        <BrandMark size={58} />
+      </div>
       <div className="empty-title">{t("empty.title")}</div>
       <div className="empty-sub">{t("empty.sub")}</div>
       <div className="suggestions">

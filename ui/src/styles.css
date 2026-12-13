@@ -367,13 +367,10 @@ html.tauri .app {
 }
 
 .brand-mark {
+  flex: none;
+  display: inline-flex;
   width: 21px;
   height: 21px;
-  border-radius: 7px;
-  background:
-    radial-gradient(circle at 32% 28%, #ffffff 0 10%, transparent 34%),
-    linear-gradient(135deg, var(--blue) 0%, #6ea0ff 55%, #9d7cff 100%);
-  box-shadow: 0 3px 10px color-mix(in srgb, var(--blue) 32%, transparent);
 }
 
 .brand-name {
@@ -1900,27 +1897,9 @@ html.tauri .topbar {
 }
 
 .empty-mark {
-  position: relative;
+  display: inline-flex;
   width: 58px;
   height: 58px;
-  border-radius: 19px;
-  background:
-    radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.95) 0 8%, transparent 32%),
-    linear-gradient(135deg, var(--blue) 0%, #6d9bff 55%, #a184ff 100%);
-  box-shadow:
-    0 14px 34px color-mix(in srgb, var(--blue) 26%, transparent),
-    inset 0 1px 1px rgba(255, 255, 255, 0.4);
-}
-
-.empty-mark::after {
-  content: "";
-  position: absolute;
-  inset: 15px;
-  border-radius: 10px;
-  border: 1.6px solid rgba(255, 255, 255, 0.75);
-  border-right-color: transparent;
-  border-bottom-color: transparent;
-  transform: rotate(45deg);
 }
 
 .empty-title {
@@ -4889,13 +4868,9 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .about-mark {
   flex: none;
+  display: inline-flex;
   width: 44px;
   height: 44px;
-  border-radius: 14px;
-  background:
-    radial-gradient(circle at 32% 28%, #ffffff 0 10%, transparent 34%),
-    linear-gradient(135deg, var(--blue) 0%, #6ea0ff 55%, #9d7cff 100%);
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--blue) 30%, transparent);
 }
 
 .about-heading {
