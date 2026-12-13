@@ -147,6 +147,7 @@ impl Db {
                 "onCrashTasks" => settings.on_crash_tasks = Some(value),
                 "onInterrupt" => settings.on_interrupt = Some(value),
                 "imageRead" => settings.image_read = Some(value),
+                "screenshotShortcut" => settings.screenshot_shortcut = Some(value),
                 "fontSize" => settings.font_size = Some(value),
                 "transcriptView" => settings.transcript_view = Some(value),
                 "collapseTiming" => settings.collapse_timing = Some(value),
@@ -187,6 +188,11 @@ impl Db {
         push_field(&mut fields, "onCrashTasks", &settings.on_crash_tasks);
         push_field(&mut fields, "onInterrupt", &settings.on_interrupt);
         push_field(&mut fields, "imageRead", &settings.image_read);
+        push_field(
+            &mut fields,
+            "screenshotShortcut",
+            &settings.screenshot_shortcut,
+        );
         push_field(&mut fields, "fontSize", &settings.font_size);
         push_field(&mut fields, "transcriptView", &settings.transcript_view);
         push_field(&mut fields, "collapseTiming", &settings.collapse_timing);
@@ -505,6 +511,7 @@ mod tests {
             on_crash_tasks: Some("continue".into()),
             on_interrupt: Some("message".into()),
             image_read: Some("direct".into()),
+            screenshot_shortcut: Some("Control+Shift+S".into()),
             font_size: Some("16".into()),
             transcript_view: Some("compact".into()),
             collapse_timing: Some("next-input".into()),
@@ -531,6 +538,7 @@ mod tests {
         assert_eq!(loaded.on_crash_tasks_name(), "continue");
         assert_eq!(loaded.on_interrupt_name(), "message");
         assert_eq!(loaded.image_read_name(), "direct");
+        assert_eq!(loaded.screenshot_shortcut_name(), "Control+Shift+S");
         assert_eq!(loaded.font_size_px(), 16);
         assert_eq!(loaded.transcript_view_name(), "compact");
         assert_eq!(loaded.collapse_timing_name(), "next-input");

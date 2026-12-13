@@ -45,3 +45,21 @@ encoding_rs = "0.8"
 zstd = "0.13"
 windows-sys = { version = "0.59", default-features = false }
 libc = "0.2"
+
+# The screenshot hotkey encodes a full-desktop frame before the overlay appears.
+# Unoptimized dependency code makes that take seconds, so keep the image stack
+# (and its deflate backends) optimized even in `tauri dev`.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3

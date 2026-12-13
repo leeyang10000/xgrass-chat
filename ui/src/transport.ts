@@ -55,7 +55,7 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function base64ToBytes(data: string): Uint8Array {
+export function base64ToBytes(data: string): Uint8Array {
   const binary = atob(data);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
@@ -527,6 +527,34 @@ export const transport = {
       return invoke<boolean>("chat_set_autostart", { enabled });
     }
     throw new Error("Autostart is only available in the desktop app");
+  },
+
+  /** The registered desktop screenshot accelerator; null in the web shell. */
+  async getScreenshotShortcut(): Promise<string | null> {
+    if (!isTauri) return null;
+    try {
+      return await invoke<string>("get_screenshot_shortcut");
+    } catch {
+      return null;
+    }
+  },
+
+  /** Register and persist a new screenshot hotkey. Rejects a taken combo. */
+  async setScreenshotShortcut(shortcut: string): Promise<string> {
+    if (!isTauri) throw new Error("Screenshot shortcuts require the desktop app");
+    return invoke<string>("set_screenshot_shortcut", { shortcut });
+  },
+
+  /** Stop listening while the settings row records a combination. */
+  async suspendScreenshotShortcut(): Promise<void> {
+    if (!isTauri) return;
+    await invoke("suspend_screenshot_shortcut");
+  },
+
+  /** Re-arm the stored hotkey after recording ends. */
+  async resumeScreenshotShortcut(): Promise<void> {
+    if (!isTauri) return;
+    await invoke("resume_screenshot_shortcut");
   },
 
   async subscribe(
