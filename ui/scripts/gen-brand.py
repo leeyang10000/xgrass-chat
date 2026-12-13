@@ -37,13 +37,52 @@ HALF = 16.0                # full-bleed superellipse, no inner margin
 N = 5.0                    # superellipse exponent (iOS / Xiaomi-like squircle)
 
 # Path ops: ("M", p) ("L", p) ("C", c1, c2, end) ("Z",)
-STEM = [
-    ("M", (17.1, 25.0)),
-    ("C", (17.1, 26.6), (14.9, 26.6), (14.9, 25.0)),   # round bottom cap
-    ("L", (14.9, 18.0)),                               # top is buried in the leaves
-    ("L", (17.1, 18.0)),
-    ("Z",),
-]
+# The stem is a constant-width ribbon around a centre line that bows to the
+# RIGHT: it leaves the leaf junction (16, 18), swings out to about x=17.2 and
+# comes back to the lower left. Left / right edges are the centre line offset
+# along its NORMAL by +/- HALF_W, and the foot is closed by a half circle of
+# radius HALF_W that follows the tangent - so the outline stays smooth and
+# nothing bulges out at the bottom.
+HALF_W = 1.1
+STEM_P = [(16.0, 18.0), (17.6, 20.2), (17.4, 23.0), (15.6, 24.4)]
+STEM_STEPS = 20
+CAP_STEPS = 12
+
+
+def _bez(t):
+    p0, p1, p2, p3 = STEM_P
+    u = 1 - t
+    x = u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0]
+    y = u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1]
+    dx = 3 * u * u * (p1[0] - p0[0]) + 6 * u * t * (p2[0] - p1[0]) + 3 * t * t * (p3[0] - p2[0])
+    dy = 3 * u * u * (p1[1] - p0[1]) + 6 * u * t * (p2[1] - p1[1]) + 3 * t * t * (p3[1] - p2[1])
+    n = math.hypot(dx, dy)
+    return (x, y), (dx / n, dy / n)
+
+
+def _stem_ops():
+    left, right = [], []
+    for i in range(STEM_STEPS + 1):
+        (x, y), (tx, ty) = _bez(i / STEM_STEPS)
+        nx, ny = -ty, tx
+        left.append((x + nx * HALF_W, y + ny * HALF_W))
+        right.append((x - nx * HALF_W, y - ny * HALF_W))
+    (fx, fy), (tx, ty) = _bez(1.0)
+    nx, ny = -ty, tx
+    cap = []
+    for j in range(1, CAP_STEPS):
+        a = math.pi * j / CAP_STEPS
+        cap.append((fx + HALF_W * (math.cos(a) * nx + math.sin(a) * tx),
+                    fy + HALF_W * (math.cos(a) * ny + math.sin(a) * ty)))
+    pts = left[1:] + cap + right[::-1]
+    ops = [("M", left[0])]
+    ops += [("L", q) for q in pts]
+    ops.append(("Z",))
+    return ops
+
+
+STEM = _stem_ops()
+
 # Both leaves start at the same base point (16, 19) on the stem. The upper edge
 # leaves the base almost vertically and then bends outward, so the stem reads
 # as curving into the leaf.

@@ -1,6 +1,12 @@
 fn main() {
     #[cfg(windows)]
     protect_profile_integrity();
+    // tauri-build only watches tauri.conf.json and capabilities/. Without
+    // this, replacing an icon file does not re-run the build script, so the
+    // exe keeps the old icon resource (taskbar / Explorer / window icon).
+    for icon in ["icon.ico", "icon.png", "tray.ico", "tray.png"] {
+        println!("cargo:rerun-if-changed=icons/{icon}");
+    }
     tauri_build::build();
 }
 
