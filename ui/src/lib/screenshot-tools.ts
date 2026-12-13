@@ -72,17 +72,24 @@ export function hitHandle(point: Point, rect: Rect, size = 9): Handle | null {
   return null
 }
 
+/** A rectangle carrying its window Z order; 0 is the frontmost window. */
+export interface ZRect extends Rect {
+  z: number
+}
+
 /**
- * Smallest rectangle containing the point. The screenshot overlay uses it to
- * pick the window (or child control) under the cursor, WeChat-style.
+ * Topmost rectangle containing the point, matching `WindowFromPoint` instead of
+ * "smallest rectangle". The smallest `z` wins, so a window covered by a
+ * full-screen one can never steal the hover; within the same window/`z` the
+ * smallest area wins so child controls beat their parent.
  */
-export function smallestRectAt(rects: Rect[], point: Point): Rect | null {
-  let best: Rect | null = null
+export function topmostRectAt(rects: ZRect[], point: Point): ZRect | null {
+  let best: ZRect | null = null
   let bestArea = Number.POSITIVE_INFINITY
   for (const rect of rects) {
     if (!pointInRect(point, rect)) continue
     const area = rect.width * rect.height
-    if (area < bestArea) {
+    if (best === null || rect.z < best.z || (rect.z === best.z && area < bestArea)) {
       best = rect
       bestArea = area
     }

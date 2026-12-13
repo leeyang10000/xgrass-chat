@@ -17,8 +17,8 @@ import {
   cancelScreenshot,
   finishScreenshot,
   saveScreenshot,
+  screenshotBitmap,
   screenshotFrame,
-  screenshotImage,
   screenshotShown,
   type ScreenshotFrame,
 } from "../lib/screenshot"
@@ -35,7 +35,7 @@ import {
   rectBetween,
   resizeRect,
   selectionFromDrag,
-  smallestRectAt,
+  topmostRectAt,
   type Bounds,
   type Handle,
   type Point,
@@ -60,8 +60,8 @@ interface Annotation {
 }
 
 interface LoadedFrame {
-  /** Raw RGBA pixels, painted 1:1 with `putImageData`. */
-  image: ImageData
+  /** Decoded frozen frame; painted 1:1 with `drawImage`. */
+  bitmap: ImageBitmap
   info: ScreenshotFrame
 }
 
@@ -387,8 +387,9 @@ export function ScreenshotOverlay() {
     if (!ctx) return
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, canvas.width, canvas.height)
-    // Raw RGBA goes straight to the canvas; no decode and no scaling.
-    ctx.putImageData(current.image, 0, 0)
+    // The bitmap is already the monitor's exact pixel size; this is a straight
+    // GPU-friendly blit, unlike a full-screen `putImageData`.
+    ctx.drawImage(current.bitmap, 0, 0)
   }, [frame])
 
   const drawAnnotations = useCallback(() => {
@@ -415,7 +416,7 @@ export function ScreenshotOverlay() {
   const scaleX = frame ? frame.info.width / window.innerWidth : 1
   const scaleY = frame ? frame.info.height / window.innerHeight : 1
 
-  /** Smallest visible window under the cursor, in overlay CSS pixels. */
+  /** Topmost visible window under the cursor, in overlay CSS pixels. */
   const windowAt = useCallback(
     (point: Point): Rect | null => {
       if (!frame) return null
@@ -424,8 +425,9 @@ export function ScreenshotOverlay() {
         y: windowRect.y / scaleY,
         width: windowRect.width / scaleX,
         height: windowRect.height / scaleY,
+        z: windowRect.z,
       }))
-      return smallestRectAt(rects, point)
+      return topmostRectAt(rects, point)
     },
     [frame, scaleX, scaleY],
   )
@@ -517,18 +519,10 @@ export function ScreenshotOverlay() {
   const load = useCallback(async () => {
     const info = await screenshotFrame()
     if (!info) return
+    const started = performance.now()
     try {
-      const pixels = await screenshotImage()
-      if (pixels.byteLength !== info.width * info.height * 4) {
-        throw new Error('截图数据不完整')
-      }
-      // ImageData rejects a view onto a larger buffer; copy when Tauri's
-      // payload is not packed at offset 0.
-      const packed =
-        pixels.byteOffset === 0 && pixels.buffer.byteLength === pixels.byteLength
-          ? pixels
-          : new Uint8ClampedArray(pixels)
-      const image = new ImageData(packed, info.width, info.height)
+      const bitmap = await screenshotBitmap(info.url)
+      const fetched = performance.now()
 
       // Paint before revealing the window. The overlay is still hidden here, so
       // its rAF loop is throttled by WebView2; everything up to `shown` must be
@@ -539,7 +533,7 @@ export function ScreenshotOverlay() {
       if (base && annotate) {
         base.width = info.width
         base.height = info.height
-        base.getContext('2d')?.putImageData(image, 0, 0)
+        base.getContext('2d')?.drawImage(bitmap, 0, 0)
         annotate.width = info.width
         annotate.height = info.height
         annotate.getContext('2d')?.clearRect(0, 0, annotate.width, annotate.height)
@@ -550,12 +544,13 @@ export function ScreenshotOverlay() {
         x: (info.cursorX / Math.max(1, info.width)) * viewWidth,
         y: (info.cursorY / Math.max(1, info.height)) * viewHeight,
       }
-      const hoverRect = smallestRectAt(
+      const hoverRect = topmostRectAt(
         (info.windows ?? []).map((windowRect) => ({
           x: (windowRect.x / Math.max(1, info.width)) * viewWidth,
           y: (windowRect.y / Math.max(1, info.height)) * viewHeight,
           width: (windowRect.width / Math.max(1, info.width)) * viewWidth,
           height: (windowRect.height / Math.max(1, info.height)) * viewHeight,
+          z: windowRect.z,
         })),
         hoverPoint,
       )
@@ -572,8 +567,15 @@ export function ScreenshotOverlay() {
           paintHoverOrDim(ctx, viewWidth, viewHeight, hoverRect)
         }
       }
+      const painted = performance.now()
+      console.info(
+        `[screenshot] fetch+bitmap ${Math.round(fetched - started)}ms, draw ${Math.round(painted - fetched)}ms`,
+      )
 
-      setFrame({ image, info })
+      setFrame((previous) => {
+        previous?.bitmap.close()
+        return { bitmap, info }
+      })
       setSelection(null)
       setDragRect(null)
       setAnnotations([])
@@ -587,7 +589,7 @@ export function ScreenshotOverlay() {
       setThickness(1)
       setError(null)
       setPlaced(false)
-      await screenshotShown()
+      await screenshotShown(Math.round(painted - started))
     } catch (cause) {
       setError(String(cause))
     }

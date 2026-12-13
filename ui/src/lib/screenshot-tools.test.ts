@@ -9,8 +9,9 @@ import {
   pixelCrop,
   resizeRect,
   selectionFromDrag,
-  smallestRectAt,
+  topmostRectAt,
   type Rect,
+  type ZRect,
 } from './screenshot-tools.ts'
 
 const monitor: Rect = { x: 0, y: 0, width: 1920, height: 1080 }
@@ -94,18 +95,24 @@ test('handle hit-testing prefers corners and ignores the middle', () => {
   assert.equal(hitHandle({ x: 250, y: 200 }, selection), null)
 })
 
-test('smallestRectAt picks the innermost window under the cursor', () => {
-  const screen: Rect = { x: 0, y: 0, width: 1920, height: 1080 }
-  const windowRect: Rect = { x: 100, y: 100, width: 800, height: 600 }
-  const control: Rect = { x: 120, y: 120, width: 80, height: 30 }
-  const rects = [screen, windowRect, control]
+test('topmostRectAt follows Z order before area, then the innermost control', () => {
+  const screen: ZRect = { x: 0, y: 0, width: 1920, height: 1080, z: 2 }
+  const background: ZRect = { x: 100, y: 100, width: 800, height: 600, z: 1 }
+  const foreground: ZRect = { x: 0, y: 0, width: 1920, height: 1080, z: 0 }
 
-  assert.deepEqual(smallestRectAt(rects, { x: 130, y: 130 }), control)
-  assert.deepEqual(smallestRectAt(rects, { x: 500, y: 500 }), windowRect)
-  assert.deepEqual(smallestRectAt(rects, { x: 1500, y: 900 }), screen)
-  assert.equal(smallestRectAt(rects, { x: -10, y: -10 }), null)
-  // Window rects may be empty on non-Windows builds.
-  assert.equal(smallestRectAt([], { x: 1, y: 1 }), null)
+  // The full-screen foreground window covers the smaller background window:
+  // a covered window must never win just because its rectangle is smaller.
+  assert.deepEqual(topmostRectAt([foreground, background], { x: 200, y: 200 }), foreground)
+  assert.deepEqual(topmostRectAt([background, foreground], { x: 200, y: 200 }), foreground)
+
+  // Inside the frontmost window, its child control beats the window itself.
+  const control: ZRect = { x: 300, y: 300, width: 80, height: 30, z: 0 }
+  assert.deepEqual(topmostRectAt([foreground, control], { x: 310, y: 310 }), control)
+
+  // Outside the covered area the next window still matches.
+  assert.deepEqual(topmostRectAt([foreground, screen], { x: 1500, y: 900 }), foreground)
+  assert.equal(topmostRectAt([screen], { x: -10, y: -10 }), null)
+  assert.equal(topmostRectAt([], { x: 1, y: 1 }), null)
 })
 
 test('boundsAt uses the containing monitor, then the nearest one', () => {
