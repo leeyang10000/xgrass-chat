@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
-import { base64ToBytes, transport } from "./transport";
+import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import { historyToEntries, taskCardsFromDetails } from "./history";
 import type {
@@ -29,6 +29,7 @@ import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
+import { takeScreenshotCrop } from "./lib/screenshot";
 import {
   DEFAULT_COLLAPSE_TIMING,
   DEFAULT_FOLDED_REPLIES,
@@ -1133,28 +1134,34 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [running]);
 
-  // A confirmed desktop screenshot arrives as a base64 PNG; turn it into a
-  // normal composer attachment. Timestamped names keep two captures distinct.
+  // A confirmed desktop screenshot arrives as a name + id; Rust keeps the
+  // encoded PNG until the main window collects it over binary IPC. Timestamped
+  // names keep two captures distinct.
   useEffect(() => {
     if (!transport.isTauri) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void import("@tauri-apps/api/event")
       .then(({ listen }) =>
-        listen<{ name: string; data: string }>("screenshot-captured", (event) => {
+        listen<{ name: string; id: string }>("screenshot-captured", (event) => {
           if (disposed) return;
-          const { name, data } = event.payload;
-          if (!name || !data) return;
-          const file = new File([base64ToBytes(data).slice().buffer], name, {
-            type: "image/png",
-          });
-          setFiles((current) =>
-            current.some(
-              (item) => item.name === file.name && item.size === file.size,
-            )
-              ? current
-              : [...current, file],
-          );
+          const { name, id } = event.payload;
+          if (!name || !id) return;
+          void takeScreenshotCrop(id)
+            .then((bytes) => {
+              if (disposed) return;
+              const file = new File([bytes], name, { type: "image/png" });
+              setFiles((current) =>
+                current.some(
+                  (item) => item.name === file.name && item.size === file.size,
+                )
+                  ? current
+                  : [...current, file],
+              );
+            })
+            .catch((cause) => {
+              console.error("screenshot: cannot collect the crop", cause);
+            });
         }),
       )
       .then((stop) => {

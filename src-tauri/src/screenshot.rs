@@ -6,15 +6,19 @@
 //! overlay's webview is transparent and the DIB is blitted straight onto its
 //! window before it is shown, so the frozen desktop never has to enter
 //! Chromium: the webview only paints the dim mask and the tools above it. The
-//! 4K BMP is fetched and decoded lazily, and only when a crop really needs
-//! pixels (mosaic, confirm, save). Off Windows there is no native surface to
-//! paint, so the page decodes the BMP served through the custom protocol
+//! 4K BMP is fetched and decoded lazily, and only when a mosaic stroke needs
+//! pixels. Confirm and save send the crop rectangle plus the annotation layer's
+//! raw RGBA, and Rust crops the BMP it already holds, so the 33MB frame never
+//! crosses the IPC boundary. Off Windows there is no native surface to paint,
+//! so the page decodes the BMP served through the custom protocol
 //! (`image/bmp`) after the reveal.
 //!
 //! The overlay is desktop-only; the browser shell never creates it. Unlike the
 //! notes port, the accelerator lives in the chat SQLite settings
 //! (`screenshotShortcut`) instead of a standalone JSON file.
 
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::{
     borrow::Cow,
     sync::{
@@ -22,10 +26,11 @@ use std::{
         Arc, Mutex,
     },
 };
-#[cfg(windows)]
-use std::sync::OnceLock;
 
-use base64::Engine as _;
+use image::{
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    ExtendedColorType, ImageEncoder,
+};
 use serde::Serialize;
 use tauri::{
     ipc::{InvokeBody, Request},
@@ -45,6 +50,12 @@ const READY_EVENT: &str = "screenshot-ready";
 const CAPTURED_EVENT: &str = "screenshot-captured";
 /// Emitted when "save as" fails after the dialog closed.
 const SAVE_ERROR_EVENT: &str = "screenshot-save-error";
+
+/// Fixed-size request body of [`finish_screenshot`] / [`save_screenshot`]:
+/// `x`, `y`, `width`, `height` as little-endian `u32`, followed by an optional
+/// `width * height * 4` RGBA annotation layer (the page sends no bytes when
+/// nothing was drawn).
+const CROP_HEADER: usize = 16;
 
 /// Escape must close the overlay even when the page failed to load and its
 /// React handlers never mounted, otherwise a full-screen always-on-top window
@@ -146,6 +157,14 @@ pub struct WindowRect {
     pub z: u32,
 }
 
+/// A confirmed crop that has been encoded to PNG and is waiting for the main
+/// window to collect it. The id is what ties an event to its bytes, so a late
+/// collector can never pick up a newer capture.
+struct StoredCrop {
+    id: String,
+    png: Arc<Vec<u8>>,
+}
+
 /// In-memory screenshot state. The persisted accelerator lives in the chat
 /// settings database, so nothing here touches the filesystem.
 pub struct ScreenshotState {
@@ -155,11 +174,16 @@ pub struct ScreenshotState {
     /// new shortcut suspends it first so the old hotkey cannot fire.
     registered: Mutex<Option<String>>,
     frame: Mutex<Option<Captured>>,
+    /// The last confirmed crop, until [`take_screenshot_crop`] collects it (or
+    /// the next confirm replaces it).
+    crop: Mutex<Option<StoredCrop>>,
     /// When the hotkey fired, for the latency log.
     started: Mutex<Option<std::time::Instant>>,
     /// Bumped for every capture: cache-busts the frame URL and tells an
     /// in-flight decode that its pixels are stale.
     generation: AtomicU64,
+    /// Bumped for every confirmed crop so the main window's id never repeats.
+    crops: AtomicU64,
     /// True from the moment a capture starts until the overlay hides again.
     active: AtomicBool,
 }
@@ -170,8 +194,10 @@ impl Default for ScreenshotState {
             shortcut: Mutex::new(DEFAULT_SCREENSHOT_SHORTCUT.to_string()),
             registered: Mutex::new(None),
             frame: Mutex::new(None),
+            crop: Mutex::new(None),
             started: Mutex::new(None),
             generation: AtomicU64::new(0),
+            crops: AtomicU64::new(0),
             active: AtomicBool::new(false),
         }
     }
@@ -1303,41 +1329,109 @@ pub fn screenshot_frame(state: State<'_, ScreenshotState>) -> Result<FrameInfo, 
         .ok_or_else(|| "没有可用的截图".to_string())
 }
 
+/// A crop rectangle inside the frozen frame, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
 /// Copy the annotated crop to the clipboard, attach it to the composer and
 /// bring the main window back.
+///
+/// The crop is taken before [`cancel`], which drops the frozen frame; the PNG
+/// encode runs after the overlay is gone, on its own thread, so closing the
+/// overlay never waits for a 4K encode.
 #[tauri::command]
 pub fn finish_screenshot(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    let png = raw_body(&request)?;
-    let image = image::load_from_memory(png).map_err(|error| format!("无法读取截图：{error}"))?;
-    let rgba = image.to_rgba8();
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|error| format!("无法访问剪贴板：{error}"))?;
-    clipboard
-        .set_image(arboard::ImageData {
-            width: rgba.width() as usize,
-            height: rgba.height() as usize,
-            bytes: Cow::Owned(rgba.into_raw()),
-        })
-        .map_err(|error| format!("无法写入剪贴板：{error}"))?;
-    drop(clipboard);
+    let started = std::time::Instant::now();
+    let (width, height, rgba) = crop_request(&app, &request)?;
+    let cropped = started.elapsed();
 
-    // The timestamped name keeps two captures from looking like the same
-    // attachment to the composer's name+size de-duplication.
-    let name = format!("screenshot-{}.png", file_stamp());
-    let data = base64::engine::general_purpose::STANDARD.encode(png);
-    let _ = app.emit_to(
-        "main",
-        CAPTURED_EVENT,
-        serde_json::json!({ "name": name, "data": data }),
-    );
+    let clipboard_started = std::time::Instant::now();
+    copy_to_clipboard(width, height, rgba.clone())?;
+    eprintln!("screenshot: clipboard in {:?}", clipboard_started.elapsed());
+
     cancel(&app);
     crate::show_main_window(&app);
+    eprintln!(
+        "screenshot: overlay closed {:?} after finish (crop took {cropped:?})",
+        started.elapsed()
+    );
+
+    // Timestamped names keep two captures from looking like the same
+    // attachment to the composer's name+size de-duplication; the id keeps the
+    // bytes of two captures in the same second apart.
+    let stamp = file_stamp();
+    let name = format!("screenshot-{stamp}.png");
+    let serial = app
+        .state::<ScreenshotState>()
+        .crops
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    let id = format!("{stamp}-{serial}");
+
+    std::thread::spawn(move || {
+        let encode_started = std::time::Instant::now();
+        let png = match encode_png(&rgba, width, height) {
+            Ok(png) => png,
+            Err(error) => {
+                eprintln!("screenshot: cannot encode the crop: {error}");
+                return;
+            }
+        };
+        eprintln!(
+            "screenshot: png encode in {:?} ({} bytes, {width}x{height})",
+            encode_started.elapsed(),
+            png.len()
+        );
+        let state = app.state::<ScreenshotState>();
+        *lock(&state.crop) = Some(StoredCrop {
+            id: id.clone(),
+            png: Arc::new(png),
+        });
+        let _ = app.emit_to(
+            "main",
+            CAPTURED_EVENT,
+            serde_json::json!({ "name": name, "id": id }),
+        );
+    });
     Ok(())
+}
+
+/// Hand the encoded crop to the main window, exactly once. The PNG never
+/// travels as base64: `Response` sends it as binary IPC, which works the same
+/// on every platform without CORS or a second decode.
+#[tauri::command]
+pub fn take_screenshot_crop(
+    state: State<'_, ScreenshotState>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let mut slot = lock(&state.crop);
+    let matches = slot.as_ref().map(|stored| stored.id == id).unwrap_or(false);
+    if !matches {
+        return Err("截图已过期".into());
+    }
+    let stored = slot.take().ok_or_else(|| "没有可用的截图".to_string())?;
+    let png = match Arc::try_unwrap(stored.png) {
+        Ok(png) => png,
+        Err(shared) => shared.as_ref().clone(),
+    };
+    Ok(tauri::ipc::Response::new(png))
 }
 
 #[tauri::command]
 pub fn save_screenshot(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    let png = raw_body(&request)?.to_vec();
+    let (width, height, rgba) = crop_request(&app, &request)?;
+    let started = std::time::Instant::now();
+    let png = encode_png(&rgba, width, height)?;
+    eprintln!(
+        "screenshot: png encode in {:?} ({} bytes, {width}x{height}) for save",
+        started.elapsed(),
+        png.len()
+    );
     let window = app.get_webview_window(WINDOW_LABEL);
 
     let mut dialog = app
@@ -1366,6 +1460,224 @@ pub fn save_screenshot(app: AppHandle, request: Request<'_>) -> Result<(), Strin
         cancel(&handle);
     });
     Ok(())
+}
+
+/// Crop the frozen frame to the request's rectangle and composite the page's
+/// annotation layer on top. Returns the RGBA pixels and the crop size.
+fn crop_request(app: &AppHandle, request: &Request<'_>) -> Result<(u32, u32, Vec<u8>), String> {
+    let body = raw_body(request)?;
+    let (requested, overlay) = parse_crop_request(body)?;
+    let state = app.state::<ScreenshotState>();
+    let started = std::time::Instant::now();
+    let (rect, mut rgba) = {
+        // Hold the frame only for the copy; a new capture may claim the lock
+        // while the composite and clipboard write run.
+        let frame = lock(&state.frame);
+        let captured = frame.as_ref().ok_or_else(|| "没有可用的截图".to_string())?;
+        let rect = clamp_crop(requested, captured.info.width, captured.info.height)?;
+        let rgba = crop_bgra(
+            &captured.bmp,
+            captured.info.width,
+            captured.info.height,
+            rect,
+        )?;
+        (rect, rgba)
+    };
+    let cropped = started.elapsed();
+
+    let composite_started = std::time::Instant::now();
+    if let Some(overlay) = overlay {
+        composite_overlay(&mut rgba, overlay)?;
+    }
+    eprintln!(
+        "screenshot: crop {}x{} in {cropped:?}, overlay composite in {:?}",
+        rect.width,
+        rect.height,
+        composite_started.elapsed()
+    );
+    Ok((rect.width, rect.height, rgba))
+}
+
+/// Decode the request body the overlay sends for confirm / save: four
+/// little-endian `u32` followed by an optional `width * height * 4` RGBA
+/// annotation layer. A malformed or stale payload has to fail here instead of
+/// indexing past the BMP.
+fn parse_crop_request(body: &[u8]) -> Result<(CropRect, Option<&[u8]>), String> {
+    let header = body.get(..CROP_HEADER).ok_or("截图请求头不完整")?;
+    let field = |index: usize| {
+        let start = index * 4;
+        u32::from_le_bytes(
+            header[start..start + 4]
+                .try_into()
+                .expect("a four-byte window of the checked header"),
+        )
+    };
+    let rect = CropRect {
+        x: field(0),
+        y: field(1),
+        width: field(2),
+        height: field(3),
+    };
+    if rect.width == 0 || rect.height == 0 {
+        return Err("截图区域为空".into());
+    }
+
+    let overlay = &body[CROP_HEADER..];
+    if overlay.is_empty() {
+        return Ok((rect, None));
+    }
+    let expected = rect.width as usize * rect.height as usize * 4;
+    if overlay.len() != expected {
+        return Err(format!(
+            "标注数据长度不符（{} != {expected}）",
+            overlay.len()
+        ));
+    }
+    Ok((rect, Some(overlay)))
+}
+
+/// Clamp a requested crop onto the frame. The overlay rounds selection edges
+/// against a viewport that can be a pixel larger than the captured monitor, and
+/// a stale request belongs to a monitor that may no longer be the captured one.
+fn clamp_crop(rect: CropRect, frame_width: u32, frame_height: u32) -> Result<CropRect, String> {
+    if frame_width == 0 || frame_height == 0 {
+        return Err("截图尺寸无效".into());
+    }
+    let left = rect.x.min(frame_width - 1);
+    let top = rect.y.min(frame_height - 1);
+    let right = (rect.x as u64 + rect.width as u64).min(frame_width as u64) as u32;
+    let bottom = (rect.y as u64 + rect.height as u64).min(frame_height as u64) as u32;
+    if right <= left || bottom <= top {
+        return Err("截图区域为空".into());
+    }
+    Ok(CropRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+/// Crop a top-down 32-bit BGRA BMP into tightly packed RGBA. Every row is one
+/// `memcpy` inside the BGRA buffer, then the channels are swapped and alpha is
+/// forced opaque: GDI leaves the fourth byte at zero and some X11 captures are
+/// not 255 either, while BMP BI_RGB carries no alpha at all.
+fn crop_bgra(
+    bmp: &[u8],
+    frame_width: u32,
+    frame_height: u32,
+    rect: CropRect,
+) -> Result<Vec<u8>, String> {
+    /// Bytes in [`bmp_header`].
+    const HEADER: usize = 54;
+
+    let rect = clamp_crop(rect, frame_width, frame_height)?;
+    let stride = frame_width as usize * 4;
+    let pixels_len = stride
+        .checked_mul(frame_height as usize)
+        .ok_or("截图尺寸过大")?;
+    let end = HEADER.checked_add(pixels_len).ok_or("截图尺寸过大")?;
+    let pixels = bmp.get(HEADER..end).ok_or("截图数据不完整")?;
+
+    let row_bytes = rect.width as usize * 4;
+    let mut rgba = vec![0u8; row_bytes * rect.height as usize];
+    for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
+        rgba[row * row_bytes..(row + 1) * row_bytes]
+            .copy_from_slice(&pixels[start..start + row_bytes]);
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 0xFF;
+    }
+    Ok(rgba)
+}
+
+/// Alpha-over a non-premultiplied RGBA layer onto the opaque crop, in place.
+fn composite_overlay(crop: &mut [u8], overlay: &[u8]) -> Result<(), String> {
+    if overlay.is_empty() {
+        return Ok(());
+    }
+    if crop.len() != overlay.len() {
+        return Err(format!(
+            "标注层与截图区域尺寸不一致（{} != {}）",
+            overlay.len(),
+            crop.len()
+        ));
+    }
+    for (destination, source) in crop.chunks_exact_mut(4).zip(overlay.chunks_exact(4)) {
+        let alpha = source[3] as u32;
+        if alpha == 0 {
+            continue;
+        }
+        if alpha == 255 {
+            destination.copy_from_slice(source);
+            continue;
+        }
+        let inverse = 255 - alpha;
+        for channel in 0..3 {
+            let blended = source[channel] as u32 * alpha + destination[channel] as u32 * inverse;
+            destination[channel] = ((blended + 127) / 255) as u8;
+        }
+        destination[3] = 0xFF;
+    }
+    Ok(())
+}
+
+/// Encode RGBA as PNG. `Fast` keeps a 4K capture inside the ~100ms budget that
+/// matters for a screenshot; the file is larger than a maximally compressed one
+/// but still far smaller than the raw pixels.
+fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .map_err(|error| format!("无法编码截图：{error}"))?;
+    Ok(png)
+}
+
+/// Put the crop on the clipboard. Off Linux the write is synchronous; on Linux
+/// the content is owned by this process and disappears when the `Clipboard` is
+/// dropped, so a detached thread keeps serving it until another application
+/// takes over. Waiting there must never block closing the overlay.
+fn copy_to_clipboard(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::spawn(move || {
+            if let Err(error) = write_clipboard(width, height, rgba) {
+                eprintln!("screenshot: cannot copy to the clipboard: {error}");
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        write_clipboard(width, height, rgba)
+    }
+}
+
+fn write_clipboard(width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+    let image = arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: Cow::Owned(rgba),
+    };
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|error| format!("无法访问剪贴板：{error}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::SetExtLinux;
+        clipboard
+            .set()
+            .wait()
+            .image(image)
+            .map_err(|error| format!("无法写入剪贴板：{error}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        clipboard
+            .set_image(image)
+            .map_err(|error| format!("无法写入剪贴板：{error}"))
+    }
 }
 
 #[tauri::command]
@@ -1558,7 +1870,8 @@ fn file_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bmp_header, bmp_skeleton, canonical_shortcut, clip_to_monitor, WindowRect,
+        bmp_header, bmp_skeleton, canonical_shortcut, clamp_crop, clip_to_monitor,
+        composite_overlay, crop_bgra, parse_crop_request, CropRect, WindowRect, CROP_HEADER,
         DEFAULT_SCREENSHOT_SHORTCUT,
     };
 
@@ -1704,5 +2017,125 @@ mod tests {
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
         }
+    }
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> CropRect {
+        CropRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A 3x2 top-down BGRA BMP (54-byte header) with distinct, row-ordered
+    /// pixels, laid out exactly like `capture_bmp` produces.
+    fn sample_frame() -> Vec<u8> {
+        let mut bmp = bmp_skeleton(3, 2);
+        for index in 0..6u8 {
+            // B, G, R, and GDI's zero alpha.
+            bmp.extend_from_slice(&[10 + index, 20 + index, 30 + index, 0]);
+        }
+        bmp
+    }
+
+    fn request_body(rect: CropRect, overlay: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(CROP_HEADER + overlay.len());
+        for value in [rect.x, rect.y, rect.width, rect.height] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(overlay);
+        body
+    }
+
+    #[test]
+    fn crops_bgra_rows_and_forces_opaque_alpha() {
+        let bmp = sample_frame();
+        // Second row, last two columns: the row offset must follow the frame
+        // width, not the crop width.
+        let rgba = crop_bgra(&bmp, 3, 2, rect(1, 1, 2, 1)).unwrap();
+        assert_eq!(rgba.len(), 2 * 4);
+        // BGRA index 4 and 5 become RGB 34/24/14 and 35/25/15, alpha forced 255.
+        assert_eq!(&rgba[0..4], &[34, 24, 14, 0xFF]);
+        assert_eq!(&rgba[4..8], &[35, 25, 15, 0xFF]);
+    }
+
+    #[test]
+    fn rejects_a_truncated_frame() {
+        let mut bmp = sample_frame();
+        bmp.truncate(bmp.len() - 4);
+        assert!(crop_bgra(&bmp, 3, 2, rect(0, 0, 3, 2)).is_err());
+    }
+
+    #[test]
+    fn clamps_crop_rectangles_onto_the_frame() {
+        // Fully inside: unchanged.
+        assert_eq!(
+            clamp_crop(rect(1, 1, 2, 1), 3, 2).unwrap(),
+            rect(1, 1, 2, 1)
+        );
+        // Hanging off the bottom-right corner is trimmed, not rejected.
+        assert_eq!(
+            clamp_crop(rect(2, 1, 10, 10), 3, 2).unwrap(),
+            rect(2, 1, 1, 1)
+        );
+        // Entirely outside still yields the last pixel instead of an empty crop.
+        assert_eq!(
+            clamp_crop(rect(90, 90, 4, 4), 3, 2).unwrap(),
+            rect(2, 1, 1, 1)
+        );
+        // A frame without pixels cannot be cropped.
+        assert!(clamp_crop(rect(0, 0, 1, 1), 0, 2).is_err());
+        assert!(clamp_crop(rect(0, 0, 1, 1), 2, 0).is_err());
+    }
+
+    #[test]
+    fn composites_overlay_pixels_alpha_over() {
+        let mut crop = vec![0u8, 0, 255, 255, 10, 20, 30, 255];
+        // Opaque red over the first pixel, fully transparent over the second.
+        let overlay = [255u8, 0, 0, 255, 99, 99, 99, 0];
+        composite_overlay(&mut crop, &overlay).unwrap();
+        assert_eq!(&crop[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&crop[4..8], &[10, 20, 30, 255]);
+
+        // Half-transparent red: (255 * 128 + 0 * 127) / 255 ~= 128, and the
+        // untouched green stays, because only the overlaid channels blend.
+        let mut half = vec![0u8, 0, 255, 255];
+        composite_overlay(&mut half, &[255, 0, 0, 128]).unwrap();
+        assert_eq!(half, vec![128, 0, 127, 255]);
+    }
+
+    #[test]
+    fn rejects_an_overlay_that_does_not_match_the_crop() {
+        let mut crop = vec![0u8; 4];
+        assert!(composite_overlay(&mut crop, &[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn parses_the_crop_header_and_optional_overlay() {
+        let plain = request_body(rect(4, 5, 2, 3), &[]);
+        let (parsed, overlay) = parse_crop_request(&plain).unwrap();
+        assert_eq!(parsed, rect(4, 5, 2, 3));
+        assert!(overlay.is_none());
+
+        let layer = vec![7u8; 2 * 3 * 4];
+        let body = request_body(parsed, &layer);
+        let (parsed, overlay) = parse_crop_request(&body).unwrap();
+        assert_eq!(parsed, rect(4, 5, 2, 3));
+        assert_eq!(overlay, Some(layer.as_slice()));
+    }
+
+    #[test]
+    fn rejects_malformed_crop_requests() {
+        // Shorter than the fixed header.
+        assert!(parse_crop_request(&[0u8; CROP_HEADER - 1]).is_err());
+        // Zero width or height.
+        assert!(parse_crop_request(&request_body(rect(0, 0, 0, 4), &[])).is_err());
+        assert!(parse_crop_request(&request_body(rect(0, 0, 4, 0), &[])).is_err());
+        // Overlay payload that does not match width * height * 4.
+        assert!(parse_crop_request(&request_body(rect(0, 0, 2, 2), &[0u8; 15])).is_err());
+        assert!(parse_crop_request(&request_body(rect(0, 0, 2, 2), &[0u8; 17])).is_err());
+        // Exactly w * h * 4 is accepted.
+        assert!(parse_crop_request(&request_body(rect(0, 0, 2, 2), &[0u8; 16])).is_ok());
     }
 }

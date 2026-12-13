@@ -3,6 +3,8 @@ import test from 'node:test'
 import {
   boundsAt,
   clamp,
+  CROP_HEADER_BYTES,
+  encodeCropRequest,
   hitHandle,
   mosaicGrid,
   moveRect,
@@ -157,4 +159,30 @@ test('pixelCrop maps CSS pixels onto the bitmap and clamps edges', () => {
 
   const tiny = pixelCrop({ x: 399, y: 299, width: 1, height: 1 }, 1, 1, 400, 300)
   assert.deepEqual(tiny, { x: 399, y: 299, width: 1, height: 1 })
+})
+
+test('encodeCropRequest writes a little-endian header and the RGBA layer', () => {
+  const crop = { x: 1, y: 2, width: 3, height: 4 }
+  const plain = encodeCropRequest(crop, null)
+  assert.equal(plain.length, CROP_HEADER_BYTES)
+  const header = new DataView(plain.buffer)
+  assert.equal(header.getUint32(0, true), 1)
+  assert.equal(header.getUint32(4, true), 2)
+  assert.equal(header.getUint32(8, true), 3)
+  assert.equal(header.getUint32(12, true), 4)
+  // Rust decodes with `u32::from_le_bytes`, so the first byte is the low byte.
+  assert.deepEqual([...plain.slice(0, 4)], [1, 0, 0, 0])
+
+  const layer = new Uint8Array(3 * 4 * 4).fill(0x7f)
+  const withLayer = encodeCropRequest(crop, layer)
+  assert.equal(withLayer.length, CROP_HEADER_BYTES + layer.length)
+  assert.deepEqual([...withLayer.slice(0, CROP_HEADER_BYTES)], [...plain])
+  assert.deepEqual([...withLayer.slice(CROP_HEADER_BYTES)], [...layer])
+})
+
+test('encodeCropRequest keeps 4K coordinates inside u32', () => {
+  const request = encodeCropRequest({ x: 3840, y: 2160, width: 1, height: 1 }, null)
+  const header = new DataView(request.buffer)
+  assert.equal(header.getUint32(0, true), 3840)
+  assert.equal(header.getUint32(4, true), 2160)
 })

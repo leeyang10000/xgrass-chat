@@ -1451,6 +1451,7 @@ fn main() {
             screenshot::set_screenshot_shortcut,
             screenshot::screenshot_frame,
             screenshot::finish_screenshot,
+            screenshot::take_screenshot_crop,
             screenshot::save_screenshot,
             screenshot::cancel_screenshot
         ])

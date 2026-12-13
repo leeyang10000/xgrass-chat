@@ -24,6 +24,7 @@ import {
 import {
   boundsAt,
   clamp,
+  encodeCropRequest,
   hitHandle,
   MIN_SELECTION,
   MOSAIC_BLOCK,
@@ -342,6 +343,28 @@ function drawAnnotation(
   ctx.restore()
 }
 
+/**
+ * The annotation layer at the frozen frame's physical size, so its pixels line
+ * up one-to-one with the BMP crop Rust takes. If the canvas has not been sized
+ * to the frame yet, scale it into a scratch canvas instead of reading the wrong
+ * rectangle out of the layer.
+ */
+function annotationContext(
+  canvas: HTMLCanvasElement,
+  frame: ScreenshotFrame,
+): CanvasRenderingContext2D | null {
+  if (canvas.width === frame.width && canvas.height === frame.height) {
+    return canvas.getContext('2d', { willReadFrequently: true })
+  }
+  const scaled = document.createElement('canvas')
+  scaled.width = frame.width
+  scaled.height = frame.height
+  const ctx = scaled.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return null
+  ctx.drawImage(canvas, 0, 0, frame.width, frame.height)
+  return ctx
+}
+
 export function ScreenshotOverlay() {
   const { t } = useLocale()
   const baseRef = useRef<HTMLCanvasElement>(null)
@@ -378,7 +401,7 @@ export function ScreenshotOverlay() {
   const textFocusReady = useRef(false)
   const busy = useRef(false)
   // The frozen frame metadata is fetched on every capture; its 4K pixels only
-  // when a crop needs them (mosaic / confirm / save).
+  // when a mosaic stroke needs to sample them.
   const frameRef = useRef<ScreenshotFrame | null>(null)
   const bitmapRef = useRef<ImageBitmap | null>(null)
   const bitmapLoad = useRef<Promise<ImageBitmap | null> | null>(null)
@@ -542,7 +565,8 @@ export function ScreenshotOverlay() {
 
   /**
    * Decode the frozen frame into `base` on demand. The reveal path never calls
-   * this; mosaic, confirm and save do, so a plain crop stays off the 4K image.
+   * this; mosaic strokes do, because they sample the frozen pixels. Confirm and
+   * save never need it: Rust crops the BMP it already holds.
    */
   const ensureBitmap = useCallback(async (): Promise<boolean> => {
     if (bitmapRef.current) return true
@@ -968,61 +992,43 @@ export function ScreenshotOverlay() {
     setAnnotations((previous) => previous.slice(0, -1))
   }, [])
 
+  /**
+   * Build the confirm / save request: the selection in the frozen frame's
+   * physical pixels plus the annotation layer's raw RGBA. Rust crops the BMP it
+   * already holds, so neither the 33MB frame nor a 4K PNG enters Chromium.
+   */
   const compose = useCallback(async (): Promise<Uint8Array | null> => {
-    const base = baseRef.current
     const annotate = annotateRef.current
-    if (!selection || !base || !annotate) return null
-    // Confirm and save need the frozen pixels even when no mosaic was drawn.
-    if (!(await ensureBitmap())) return null
-    const scaleToBitmapX = base.width / window.innerWidth
-    const scaleToBitmapY = base.height / window.innerHeight
+    const info = frameRef.current
+    if (!selection || !annotate || !info) return null
     const crop = pixelCrop(
       selection,
-      scaleToBitmapX,
-      scaleToBitmapY,
-      base.width,
-      base.height,
+      info.width / window.innerWidth,
+      info.height / window.innerHeight,
+      info.width,
+      info.height,
     )
-    const output = document.createElement('canvas')
-    output.width = crop.width
-    output.height = crop.height
-    const ctx = output.getContext('2d')
+    if (annotations.length === 0) return encodeCropRequest(crop, null)
+
+    // A mosaic samples the frozen pixels, so the decode must be finished and
+    // the annotations repainted before their pixels are read. Waiting for the
+    // effect that follows `ensureBitmap` would race the confirm click.
+    if (annotations.some((annotation) => annotation.tool === 'mosaic')) {
+      if (!(await ensureBitmap())) return null
+      drawAnnotations()
+    }
+    const ctx = annotationContext(annotate, info)
     if (!ctx) return null
-    ctx.drawImage(
-      base,
-      crop.x,
-      crop.y,
-      crop.width,
-      crop.height,
-      0,
-      0,
-      crop.width,
-      crop.height,
-    )
-    ctx.drawImage(
-      annotate,
-      crop.x,
-      crop.y,
-      crop.width,
-      crop.height,
-      0,
-      0,
-      crop.width,
-      crop.height,
-    )
-    const blob = await new Promise<Blob | null>((resolve) => {
-      output.toBlob(resolve, 'image/png')
-    })
-    if (!blob) return null
-    return new Uint8Array(await blob.arrayBuffer())
-  }, [ensureBitmap, selection])
+    const layer = ctx.getImageData(crop.x, crop.y, crop.width, crop.height)
+    return encodeCropRequest(crop, new Uint8Array(layer.data.buffer))
+  }, [annotations, drawAnnotations, ensureBitmap, selection])
 
   const finish = useCallback(async () => {
     if (busy.current || !selection) return
     busy.current = true
     try {
-      const png = await compose()
-      if (png) await finishScreenshot(png)
+      const request = await compose()
+      if (request) await finishScreenshot(request)
     } catch (cause) {
       setError(String(cause))
     } finally {
@@ -1034,8 +1040,8 @@ export function ScreenshotOverlay() {
     if (busy.current || !selection) return
     busy.current = true
     try {
-      const png = await compose()
-      if (png) await saveScreenshot(png)
+      const request = await compose()
+      if (request) await saveScreenshot(request)
     } catch (cause) {
       setError(String(cause))
     } finally {
