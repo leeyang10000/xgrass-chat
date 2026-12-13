@@ -648,7 +648,11 @@ impl SubAgentRuntime {
                 outcome = "error";
                 break;
             }
-            if last_turn_failed(&agent) {
+            if let Some((code, message)) = last_turn_error(&agent) {
+                warn!(
+                    "worker task {} failed with {code}: {message}",
+                    handle.task_id.load(Ordering::SeqCst)
+                );
                 outcome = "error";
                 break;
             }
@@ -744,10 +748,7 @@ impl SubAgentRuntime {
             .as_ref()
             .map(|report| report.summary.clone())
             // Failures still skip the lead model: a short line is the reply.
-            .unwrap_or_else(|| match outcome {
-                "interrupted" => "Task interrupted.".to_string(),
-                _ => format!("Task failed ({outcome})."),
-            });
+            .unwrap_or_else(|| failure_summary(outcome, last_turn_error(agent)));
         let title = report
             .as_ref()
             .map(|report| report.title.clone())
@@ -1512,18 +1513,50 @@ fn worker_sink(
     })
 }
 
-/// The most recent turn ended with a provider/model failure.
-fn last_turn_failed(agent: &AgentLoop) -> bool {
-    agent
+/// The `code`/`message` of the last turn's failure, when it ended as an error.
+fn last_turn_error(agent: &AgentLoop) -> Option<(String, String)> {
+    let reason = agent
         .session()
         .events()
         .iter()
         .rev()
-        .find(|event| event.kind == "turn/end")
-        .and_then(|event| event.data.get("reason"))
-        .and_then(|reason| reason.get("kind"))
+        .find(|event| event.kind == "turn/end")?
+        .data
+        .get("reason")?;
+    turn_end_error(reason)
+}
+
+fn turn_end_error(reason: &Value) -> Option<(String, String)> {
+    if reason.get("kind").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let error = reason.get("error")?;
+    let code = error
+        .get("code")
         .and_then(Value::as_str)
-        == Some("error")
+        .unwrap_or_default();
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some((code.to_string(), message.to_string()))
+}
+
+/// Lead-visible one-liner when a worker did not record `summary`.
+fn failure_summary(outcome: &str, error: Option<(String, String)>) -> String {
+    if outcome == "interrupted" {
+        return "Task interrupted.".to_string();
+    }
+    match error {
+        Some((code, message)) if !message.trim().is_empty() => {
+            if code.trim().is_empty() {
+                format!("任务失败：{message}")
+            } else {
+                format!("任务失败（{code}）：{message}")
+            }
+        }
+        _ => format!("Task failed ({outcome})."),
+    }
 }
 
 /// Sleep until every id exists in `finished`. The `Notified` future is created
@@ -1991,6 +2024,31 @@ mod tests {
         notify.notify_waiters();
         wait_for_task_ids(&[1, 2], &finished, &notify).await;
         assert_eq!(finished.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_transport_failure_summary_includes_the_provider_code() {
+        assert_eq!(
+            failure_summary(
+                "error",
+                Some(("TRANSPORT".into(), "error decoding response body".into())),
+            ),
+            "任务失败（TRANSPORT）：error decoding response body"
+        );
+        assert_eq!(failure_summary("error", None), "Task failed (error).");
+        assert_eq!(
+            failure_summary("interrupted", Some(("TRANSPORT".into(), "x".into()))),
+            "Task interrupted."
+        );
+        let reason = json!({
+            "kind": "error",
+            "error": { "message": "error decoding response body", "code": "TRANSPORT" }
+        });
+        assert_eq!(
+            turn_end_error(&reason),
+            Some(("TRANSPORT".into(), "error decoding response body".into()))
+        );
+        assert_eq!(turn_end_error(&json!({ "kind": "completed" })), None);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,6 +180,16 @@ impl Inbox {
     }
 }
 
+/// How many times one mid-stream transport failure may replay the same step.
+const TRANSPORT_RETRIES: usize = 3;
+/// Delays after the first, second and third transport failure. Matches the
+/// SSE connect retry schedule.
+const TRANSPORT_BACKOFF: [Duration; TRANSPORT_RETRIES] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
 /// Outcome of one model step.
 enum StepResult {
     Completed,
@@ -219,6 +229,9 @@ pub struct AgentLoop {
     tools_initialized: bool,
     /// Billed prompt size of the latest completed request, when reported.
     last_billed_input: Option<u64>,
+    /// Delays between transport retries of one step. Kept as a field so tests
+    /// can shrink the schedule without changing production behavior.
+    transport_backoff: [Duration; TRANSPORT_RETRIES],
     /// Rebuilds the route of the last model that actually answered, so
     /// compaction does not summarize with a model that has not replied yet.
     summary_route_resolver: Option<SummaryRouteResolver>,
@@ -278,6 +291,7 @@ impl AgentLoop {
             tool_updates: Vec::new(),
             tools_initialized: false,
             last_billed_input: None,
+            transport_backoff: TRANSPORT_BACKOFF,
             summary_route_resolver: None,
             base_system_prompt,
             memory: None,
@@ -1123,25 +1137,48 @@ impl AgentLoop {
         self.replace_system_head(turn, step);
     }
 
-    /// Run one step, recovering once from a provider-confirmed context
-    /// overflow by compacting the surface and retrying the same step.
+    /// Run one step, recovering from provider-confirmed context overflow by
+    /// compacting the surface, and from mid-stream transport failures by
+    /// replaying the step.
     async fn step_with_overflow_retry(
         &mut self,
         turn: u64,
         step: u64,
     ) -> Result<StepResult, LlmError> {
-        let mut retries = 0u32;
+        let mut overflow_retries = 0u32;
+        let mut transport_retries = 0usize;
         loop {
             match self.step(turn, step).await {
                 Err(error)
                     if error.code_str() == codes::CONTEXT_WINDOW_EXCEEDED
-                        && retries < self.overflow_retry_limit() =>
+                        && overflow_retries < self.overflow_retry_limit() =>
                 {
-                    retries += 1;
+                    overflow_retries += 1;
                     if self.compact_overflow(turn, step).await {
                         continue;
                     }
                     return Err(error);
+                }
+                // A decode failure after HTTP 200 is usually a dropped
+                // connection or proxy hiccup, not a bad request. The failed
+                // step only wrote `assistant/attempt`, so replaying it never
+                // sends a half assistant message back to the model.
+                Err(error)
+                    if error.code_str() == codes::TRANSPORT
+                        && transport_retries < TRANSPORT_RETRIES =>
+                {
+                    let delay = self.transport_backoff[transport_retries];
+                    transport_retries += 1;
+                    tracing::warn!(
+                        "turn {turn} step {step}: transport failure, retry {transport_retries}/{TRANSPORT_RETRIES} in {delay:?}: {error}"
+                    );
+                    tokio::select! {
+                        biased;
+                        // A cancel during backoff closes the step normally so
+                        // the turn records an abort instead of a failure.
+                        _ = self.cancel.cancelled() => return Ok(StepResult::Completed),
+                        _ = tokio::time::sleep(delay) => continue,
+                    }
                 }
                 other => return other,
             }
@@ -1526,6 +1563,30 @@ mod tests {
             let mut responses = self.responses.lock().unwrap();
             let chunks = responses.remove(0);
             Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    /// Serves pre-scripted streams that may fail mid-body, like a dropped SSE
+    /// connection after HTTP 200.
+    struct FlakyAdapter {
+        responses: Mutex<Vec<Vec<Result<StreamChunk, LlmError>>>>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for FlakyAdapter {
+        fn api(&self) -> &'static str {
+            "fake"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<crate::llm::LlmStream, LlmError> {
+            let mut responses = self.responses.lock().unwrap();
+            let chunks = responses.remove(0);
+            Ok(Box::pin(stream::iter(chunks)))
         }
     }
 
@@ -2008,6 +2069,94 @@ mod tests {
             .events()
             .iter()
             .any(|event| event.kind == "tool/result"));
+    }
+
+    #[tokio::test]
+    async fn transport_failures_retry_the_same_step() {
+        let failure = LlmError::code(codes::TRANSPORT, "error decoding response body");
+        let first = vec![
+            Ok(StreamChunk::BlockStart {
+                index: 0,
+                block_type: "text".into(),
+            }),
+            Ok(StreamChunk::TextDelta {
+                index: 0,
+                text: "half".into(),
+            }),
+            Err(failure.clone()),
+        ];
+        let adapter = Arc::new(FlakyAdapter {
+            responses: Mutex::new(vec![
+                first,
+                vec![Err(failure)],
+                text_response("recovered").into_iter().map(Ok).collect(),
+            ]),
+        });
+        let (mut agent, _events) = setup_adapter("transport-retry", adapter);
+        // The schedule is what production uses; only its duration shrinks here.
+        agent.transport_backoff = [std::time::Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let events = agent.session().events();
+        let attempts = events
+            .iter()
+            .filter(|event| event.kind == "assistant/attempt")
+            .count();
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "assistant/message")
+                .count(),
+            1
+        );
+        assert_eq!(
+            agent.session().derive_messages().last().unwrap().text(""),
+            "recovered"
+        );
+        let end = events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "completed");
+    }
+
+    #[tokio::test]
+    async fn transport_failures_stop_after_the_retry_budget() {
+        let failure = || LlmError::code(codes::TRANSPORT, "error decoding response body");
+        let adapter = Arc::new(FlakyAdapter {
+            responses: Mutex::new(
+                (0..=TRANSPORT_RETRIES)
+                    .map(|_| vec![Err(failure())])
+                    .collect(),
+            ),
+        });
+        let (mut agent, _events) = setup_adapter("transport-exhausted", adapter);
+        agent.transport_backoff = [std::time::Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let events = agent.session().events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "assistant/attempt")
+                .count(),
+            TRANSPORT_RETRIES + 1
+        );
+        let end = events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "error");
+        assert_eq!(end.data["reason"]["error"]["code"], "TRANSPORT");
+        assert_eq!(
+            end.data["reason"]["error"]["message"],
+            "error decoding response body"
+        );
     }
 
     #[tokio::test]
