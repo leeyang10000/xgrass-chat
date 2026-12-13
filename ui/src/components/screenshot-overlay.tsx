@@ -19,7 +19,6 @@ import {
   saveScreenshot,
   screenshotBitmap,
   screenshotFrame,
-  screenshotShown,
   type ScreenshotFrame,
 } from "../lib/screenshot"
 import {
@@ -59,11 +58,15 @@ interface Annotation {
   clip?: Rect
 }
 
-interface LoadedFrame {
-  /** Decoded frozen frame; painted 1:1 with `drawImage`. */
-  bitmap: ImageBitmap
-  info: ScreenshotFrame
-}
+/**
+ * Windows blits the frozen desktop onto the window before revealing it, so the
+ * page never needs the 4K bitmap on the hot path. Read from the init script,
+ * which runs before this module.
+ */
+const NATIVE_FRAME = Boolean(
+  (window as unknown as { __XGRASS_SCREENSHOT_NATIVE?: boolean })
+    .__XGRASS_SCREENSHOT_NATIVE,
+)
 
 /** Pointer travel below this is a click, not a drag, in CSS pixels. */
 const CLICK_SLOP = 4
@@ -229,7 +232,7 @@ function drawPen(ctx: CanvasRenderingContext2D, annotation: Annotation) {
 function drawMosaic(
   ctx: CanvasRenderingContext2D,
   annotation: Annotation,
-  frame: LoadedFrame,
+  frame: ScreenshotFrame,
   source: CanvasImageSource,
 ) {
   const rect = mosaicGrid(
@@ -238,14 +241,14 @@ function drawMosaic(
   )
   const viewWidth = window.innerWidth
   const viewHeight = window.innerHeight
-  const scaleX = frame.info.width / viewWidth
-  const scaleY = frame.info.height / viewHeight
+  const scaleX = frame.width / viewWidth
+  const scaleY = frame.height / viewHeight
   const block = Math.max(MOSAIC_BLOCK, annotation.width)
 
-  const sourceX = clamp(rect.x * scaleX, 0, frame.info.width)
-  const sourceY = clamp(rect.y * scaleY, 0, frame.info.height)
-  const sourceRight = clamp((rect.x + rect.width) * scaleX, 0, frame.info.width)
-  const sourceBottom = clamp((rect.y + rect.height) * scaleY, 0, frame.info.height)
+  const sourceX = clamp(rect.x * scaleX, 0, frame.width)
+  const sourceY = clamp(rect.y * scaleY, 0, frame.height)
+  const sourceRight = clamp((rect.x + rect.width) * scaleX, 0, frame.width)
+  const sourceBottom = clamp((rect.y + rect.height) * scaleY, 0, frame.height)
   if (sourceRight - sourceX < 1 || sourceBottom - sourceY < 1) return
 
   const scratch = mosaicScratch ?? document.createElement('canvas')
@@ -286,7 +289,7 @@ function drawMosaic(
 function drawAnnotation(
   ctx: CanvasRenderingContext2D,
   annotation: Annotation,
-  frame: LoadedFrame,
+  frame: ScreenshotFrame,
   source: CanvasImageSource,
 ) {
   const clip = annotation.clip
@@ -346,7 +349,8 @@ export function ScreenshotOverlay() {
   const uiRef = useRef<HTMLCanvasElement>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
 
-  const [frame, setFrame] = useState<LoadedFrame | null>(null)
+  const [frame, setFrame] = useState<ScreenshotFrame | null>(null)
+  const [bitmap, setBitmap] = useState<ImageBitmap | null>(null)
   const [selection, setSelection] = useState<Rect | null>(null)
   const [dragRect, setDragRect] = useState<Rect | null>(null)
   const [tool, setTool] = useState<Tool>('none')
@@ -373,6 +377,14 @@ export function ScreenshotOverlay() {
   // has really received focus, a blur must not commit it.
   const textFocusReady = useRef(false)
   const busy = useRef(false)
+  // The frozen frame metadata is fetched on every capture; its 4K pixels only
+  // when a crop needs them (mosaic / confirm / save).
+  const frameRef = useRef<ScreenshotFrame | null>(null)
+  const bitmapRef = useRef<ImageBitmap | null>(null)
+  const bitmapLoad = useRef<Promise<ImageBitmap | null> | null>(null)
+  const bitmapRequest = useRef(0)
+  /** Bumped per capture so an in-flight decode cannot land on a newer frame. */
+  const generation = useRef(0)
 
   // Tells the Rust-side Escape fallback that this page owns the keyboard.
   useEffect(() => {
@@ -381,16 +393,16 @@ export function ScreenshotOverlay() {
 
   const drawBase = useCallback(() => {
     const canvas = baseRef.current
-    const current = frame
-    if (!canvas || !current) return
+    if (!canvas) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, canvas.width, canvas.height)
+    if (!bitmap) return
     // The bitmap is already the monitor's exact pixel size; this is a straight
     // GPU-friendly blit, unlike a full-screen `putImageData`.
-    ctx.drawImage(current.bitmap, 0, 0)
-  }, [frame])
+    ctx.drawImage(bitmap, 0, 0)
+  }, [bitmap])
 
   const drawAnnotations = useCallback(() => {
     const canvas = annotateRef.current
@@ -411,16 +423,18 @@ export function ScreenshotOverlay() {
     }
     if (draft) drawAnnotation(ctx, clip ? { ...draft, clip } : draft, current, source)
     // Boxed here so the drawing helpers stay outside React and testable.
-  }, [annotations, draft, frame, selection])
+    // `bitmap` is a dependency because mosaics sample it: once the lazy decode
+    // lands they have to be re-painted.
+  }, [annotations, bitmap, draft, frame, selection])
 
-  const scaleX = frame ? frame.info.width / window.innerWidth : 1
-  const scaleY = frame ? frame.info.height / window.innerHeight : 1
+  const scaleX = frame ? frame.width / window.innerWidth : 1
+  const scaleY = frame ? frame.height / window.innerHeight : 1
 
   /** Topmost visible window under the cursor, in overlay CSS pixels. */
   const windowAt = useCallback(
     (point: Point): Rect | null => {
       if (!frame) return null
-      const rects = (frame.info.windows ?? []).map((windowRect) => ({
+      const rects = (frame.windows ?? []).map((windowRect) => ({
         x: windowRect.x / scaleX,
         y: windowRect.y / scaleY,
         width: windowRect.width / scaleX,
@@ -489,18 +503,28 @@ export function ScreenshotOverlay() {
   const resizeCanvases = useCallback(() => {
     const base = baseRef.current
     const annotate = annotateRef.current
-    if (!base || !annotate || !frame) return
-    if (base.width !== frame.info.width || base.height !== frame.info.height) {
-      base.width = frame.info.width
-      base.height = frame.info.height
-      annotate.width = frame.info.width
-      annotate.height = frame.info.height
+    if (!base || !annotate) return
+    if (frame && (annotate.width !== frame.width || annotate.height !== frame.height)) {
+      // Annotations are stored in CSS pixels and replayed onto this backing
+      // store; it has to match the frame so a crop before the lazy bitmap
+      // still has the right transform. The pixels stay empty (transparent).
+      annotate.width = frame.width
+      annotate.height = frame.height
+    }
+    // The 4K image backing store waits for mosaic / confirm / save.
+    if (
+      bitmap &&
+      frame &&
+      (base.width !== frame.width || base.height !== frame.height)
+    ) {
+      base.width = frame.width
+      base.height = frame.height
     }
     drawBase()
     drawAnnotations()
     drawUi()
     setSizeTick((tick) => tick + 1)
-  }, [drawAnnotations, drawBase, drawUi, frame])
+  }, [bitmap, drawAnnotations, drawBase, drawUi, frame])
 
   useEffect(() => {
     resizeCanvases()
@@ -516,84 +540,143 @@ export function ScreenshotOverlay() {
     drawUi()
   }, [drawUi])
 
+  /**
+   * Decode the frozen frame into `base` on demand. The reveal path never calls
+   * this; mosaic, confirm and save do, so a plain crop stays off the 4K image.
+   */
+  const ensureBitmap = useCallback(async (): Promise<boolean> => {
+    if (bitmapRef.current) return true
+    const info = frameRef.current
+    if (!info) return false
+    if (!bitmapLoad.current) {
+      const requested = generation.current
+      const requestId = bitmapRequest.current + 1
+      bitmapRequest.current = requestId
+      bitmapLoad.current = (async () => {
+        const started = performance.now()
+        try {
+          const decoded = await screenshotBitmap(info.url)
+          const fetched = performance.now()
+          if (requested !== generation.current) {
+            // A newer capture landed while this one was decoding.
+            decoded.close()
+            return null
+          }
+          const base = baseRef.current
+          if (base) {
+            if (base.width !== info.width || base.height !== info.height) {
+              base.width = info.width
+              base.height = info.height
+            }
+            const ctx = base.getContext('2d')
+            if (ctx) {
+              ctx.setTransform(1, 0, 0, 1, 0, 0)
+              ctx.clearRect(0, 0, base.width, base.height)
+              ctx.drawImage(decoded, 0, 0)
+            }
+          }
+          const annotate = annotateRef.current
+          if (
+            annotate &&
+            (annotate.width !== info.width || annotate.height !== info.height)
+          ) {
+            annotate.width = info.width
+            annotate.height = info.height
+          }
+          bitmapRef.current = decoded
+          setBitmap(decoded)
+          console.info(
+            `[screenshot] fetch+bitmap ${Math.round(fetched - started)}ms, draw ${Math.round(
+              performance.now() - fetched,
+            )}ms`,
+          )
+          return decoded
+        } catch (cause) {
+          setError(String(cause))
+          return null
+        } finally {
+          if (bitmapRequest.current === requestId) bitmapLoad.current = null
+        }
+      })()
+    }
+    return (await bitmapLoad.current) != null
+  }, [])
+
   const load = useCallback(async () => {
     const info = await screenshotFrame()
     if (!info) return
-    const started = performance.now()
-    try {
-      const bitmap = await screenshotBitmap(info.url)
-      const fetched = performance.now()
 
-      // Paint before revealing the window. The overlay is still hidden here, so
-      // its rAF loop is throttled by WebView2; everything up to `shown` must be
-      // synchronous.
-      const base = baseRef.current
-      const annotate = annotateRef.current
-      const ui = uiRef.current
-      if (base && annotate) {
-        base.width = info.width
-        base.height = info.height
-        base.getContext('2d')?.drawImage(bitmap, 0, 0)
-        annotate.width = info.width
-        annotate.height = info.height
-        annotate.getContext('2d')?.clearRect(0, 0, annotate.width, annotate.height)
-      }
-      const viewWidth = window.innerWidth || info.width
-      const viewHeight = window.innerHeight || info.height
-      const hoverPoint = {
-        x: (info.cursorX / Math.max(1, info.width)) * viewWidth,
-        y: (info.cursorY / Math.max(1, info.height)) * viewHeight,
-      }
-      const hoverRect = topmostRectAt(
-        (info.windows ?? []).map((windowRect) => ({
-          x: (windowRect.x / Math.max(1, info.width)) * viewWidth,
-          y: (windowRect.y / Math.max(1, info.height)) * viewHeight,
-          width: (windowRect.width / Math.max(1, info.width)) * viewWidth,
-          height: (windowRect.height / Math.max(1, info.height)) * viewHeight,
-          z: windowRect.z,
-        })),
-        hoverPoint,
-      )
-      if (ui) {
-        // Paint the first frame (dim + window highlight) before show. React
-        // cannot redraw until after the window is visible.
-        const dpr = window.devicePixelRatio || 1
-        ui.width = Math.max(1, Math.round(viewWidth * dpr))
-        ui.height = Math.max(1, Math.round(viewHeight * dpr))
-        const ctx = ui.getContext('2d')
-        if (ctx) {
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-          ctx.clearRect(0, 0, viewWidth, viewHeight)
-          paintHoverOrDim(ctx, viewWidth, viewHeight, hoverRect)
-        }
-      }
-      const painted = performance.now()
-      console.info(
-        `[screenshot] fetch+bitmap ${Math.round(fetched - started)}ms, draw ${Math.round(painted - fetched)}ms`,
-      )
-
-      setFrame((previous) => {
-        previous?.bitmap.close()
-        return { bitmap, info }
-      })
-      setSelection(null)
-      setDragRect(null)
-      setAnnotations([])
-      setDraft(null)
-      draftRef.current = null
-      setHover(hoverPoint)
-      setTextInput(null)
-      textRef.current = null
-      setTool('none')
-      setColor(COLORS[0])
-      setThickness(1)
-      setError(null)
-      setPlaced(false)
-      await screenshotShown(Math.round(painted - started))
-    } catch (cause) {
-      setError(String(cause))
+    // A new capture always starts from a clean slate. The window is already on
+    // screen with the native frame underneath, so only the previous crop has to
+    // go; no 4K pixels are touched on this path.
+    generation.current += 1
+    frameRef.current = info
+    bitmapRef.current?.close()
+    bitmapRef.current = null
+    bitmapLoad.current = null
+    for (const canvas of [baseRef.current, annotateRef.current]) {
+      const ctx = canvas?.getContext('2d')
+      if (!canvas || !ctx) continue
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
     }
-  }, [])
+
+    const viewWidth = window.innerWidth || info.width
+    const viewHeight = window.innerHeight || info.height
+    const hoverPoint = {
+      x: (info.cursorX / Math.max(1, info.width)) * viewWidth,
+      y: (info.cursorY / Math.max(1, info.height)) * viewHeight,
+    }
+    const hoverRect = topmostRectAt(
+      (info.windows ?? []).map((windowRect) => ({
+        x: (windowRect.x / Math.max(1, info.width)) * viewWidth,
+        y: (windowRect.y / Math.max(1, info.height)) * viewHeight,
+        width: (windowRect.width / Math.max(1, info.width)) * viewWidth,
+        height: (windowRect.height / Math.max(1, info.height)) * viewHeight,
+        z: windowRect.z,
+      })),
+      hoverPoint,
+    )
+
+    setFrame(info)
+    setBitmap(null)
+    setSelection(null)
+    setDragRect(null)
+    setAnnotations([])
+    setDraft(null)
+    draftRef.current = null
+    setTextInput(null)
+    textRef.current = null
+    setTool('none')
+    setColor(COLORS[0])
+    setThickness(1)
+    setError(null)
+    setPlaced(false)
+
+    const started = performance.now()
+    // Off Windows there is no native blit, so the page still has to decode the
+    // frame itself before the mask makes sense.
+    if (!NATIVE_FRAME) await ensureBitmap()
+
+    // Paint the first frame (dim + window highlight) synchronously; React
+    // cannot repaint before the event loop yields.
+    const ui = uiRef.current
+    if (ui) {
+      const dpr = window.devicePixelRatio || 1
+      ui.width = Math.max(1, Math.round(viewWidth * dpr))
+      ui.height = Math.max(1, Math.round(viewHeight * dpr))
+      const ctx = ui.getContext('2d')
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.clearRect(0, 0, viewWidth, viewHeight)
+        paintHoverOrDim(ctx, viewWidth, viewHeight, hoverRect)
+      }
+    }
+    setHover(hoverPoint)
+    console.info(
+      `[screenshot] overlay ready in ${Math.round(performance.now() - started)}ms`,
+    )
+  }, [ensureBitmap])
 
   useEffect(() => {
     let disposed = false
@@ -633,6 +716,12 @@ export function ScreenshotOverlay() {
     return () => window.clearTimeout(timer)
   }, [error])
 
+  // The mosaic is the only tool that samples the frozen pixels, so picking it
+  // is what pulls the 4K decode; every other tool works on the mask alone.
+  useEffect(() => {
+    if (tool === 'mosaic') void ensureBitmap()
+  }, [ensureBitmap, tool])
+
   const textOpen = textInput !== null
 
   useEffect(() => {
@@ -659,7 +748,7 @@ export function ScreenshotOverlay() {
 
   const monitorBounds = useCallback((): Bounds[] => {
     if (!frame) return [{ x: 0, y: 0, width: window.innerWidth, height: window.innerHeight }]
-    return frame.info.monitors.map((monitor) => ({
+    return frame.monitors.map((monitor) => ({
       x: monitor.x / scaleX,
       y: monitor.y / scaleY,
       width: monitor.width / scaleX,
@@ -755,6 +844,9 @@ export function ScreenshotOverlay() {
           drag.current = { kind: 'text' }
           return
         }
+        // Mosaic samples the frozen pixels, so the lazy decode has to be on its
+        // way before the first stroke.
+        if (tool === 'mosaic') void ensureBitmap()
         event.currentTarget.setPointerCapture(event.pointerId)
         drag.current = { kind: 'draw', origin: point }
         setDraftBoth({
@@ -880,6 +972,8 @@ export function ScreenshotOverlay() {
     const base = baseRef.current
     const annotate = annotateRef.current
     if (!selection || !base || !annotate) return null
+    // Confirm and save need the frozen pixels even when no mosaic was drawn.
+    if (!(await ensureBitmap())) return null
     const scaleToBitmapX = base.width / window.innerWidth
     const scaleToBitmapY = base.height / window.innerHeight
     const crop = pixelCrop(
@@ -921,7 +1015,7 @@ export function ScreenshotOverlay() {
     })
     if (!blob) return null
     return new Uint8Array(await blob.arrayBuffer())
-  }, [selection])
+  }, [ensureBitmap, selection])
 
   const finish = useCallback(async () => {
     if (busy.current || !selection) return
@@ -1030,7 +1124,7 @@ export function ScreenshotOverlay() {
         cancel()
       }}
     >
-      <canvas ref={baseRef} className="ss-layer" />
+      <canvas ref={baseRef} className="ss-layer" hidden={!bitmap} />
       <canvas ref={annotateRef} className="ss-layer" />
       <canvas ref={uiRef} className="ss-layer ss-ui" />
 

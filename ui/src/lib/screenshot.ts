@@ -2,9 +2,11 @@
  * Desktop screenshot IPC for the overlay page.
  *
  * The frozen frame is the monitor under the cursor. Rust wraps it as a BMP and
- * serves it through the `screenshot://` protocol, so the webview fetches and
- * decodes it itself instead of receiving a 33MB IPC buffer. The overlay crops
- * and annotates it, then sends the result back as an octet-stream body.
+ * serves it through the `screenshot://` protocol. On Windows Rust also blits
+ * the frame onto the overlay window before revealing it and keeps the page
+ * transparent above it, so the 4K BMP is only fetched when a crop needs
+ * pixels: mosaic, confirm, save. The overlay crops and annotates it, then
+ * sends the result back as an octet-stream body.
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { Bounds } from "./screenshot-tools";
@@ -46,11 +48,6 @@ export async function screenshotBitmap(url: string): Promise<ImageBitmap> {
   if (!response.ok) throw new Error(`截图加载失败（${response.status}）`);
   const blob = await response.blob();
   return createImageBitmap(blob);
-}
-
-/** Tell Rust the frozen frame is painted so it can reveal the overlay. */
-export async function screenshotShown(paintedMillis: number): Promise<void> {
-  await invoke("screenshot_shown", { paintedMs: paintedMillis });
 }
 
 const RAW_BODY = { headers: { "Content-Type": "application/octet-stream" } };
