@@ -1,10 +1,10 @@
 //! WeChat-style screenshot: global hotkey, frozen desktop frame, a full-screen
 //! overlay window with drawing tools, then clipboard + composer attachment.
 //!
-//! The frame is captured and composited in Rust (one bitmap for the whole
-//! virtual desktop) and streamed to the overlay as raw PNG bytes. The overlay
-//! is created hidden at startup so a hotkey press only has to position, show
-//! and hand over the image instead of booting a second WebView2.
+//! Only the monitor under the cursor is captured, kept in RAM as raw RGBA and
+//! streamed to the overlay without any image encoding. The overlay is created
+//! hidden at startup, so a hotkey press only has to position, hand over the
+//! pixels and show an already painted window instead of booting a WebView2.
 //!
 //! The overlay is desktop-only; the browser shell never creates it. Unlike the
 //! notes port, the accelerator lives in the chat SQLite settings
@@ -12,9 +12,8 @@
 
 use std::{
     borrow::Cow,
-    io::Cursor,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -57,11 +56,11 @@ const INIT_SCRIPT: &str = r#"
   }, true);
 "#;
 
-/// The frozen desktop: one PNG for the whole virtual screen plus the monitors
-/// inside it, all in physical pixels relative to the combined bitmap.
+/// The frozen desktop: raw RGBA pixels for the monitor under the cursor plus
+/// the geometry that maps them back to that screen.
 #[derive(Debug, Clone)]
 struct Captured {
-    png: Vec<u8>,
+    rgba: Vec<u8>,
     info: FrameInfo,
     origin: (i32, i32),
 }
@@ -72,6 +71,13 @@ pub struct FrameInfo {
     pub width: u32,
     pub height: u32,
     pub monitors: Vec<MonitorInfo>,
+    /// Visible top-level windows and child controls on the captured monitor,
+    /// used by the overlay's hover-to-select. Empty off Windows.
+    pub windows: Vec<WindowRect>,
+    /// Cursor on this monitor, in physical pixels relative to its top-left, so
+    /// the overlay can highlight a window before the first mousemove.
+    pub cursor_x: i32,
+    pub cursor_y: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +90,16 @@ pub struct MonitorInfo {
     pub scale: f32,
 }
 
+/// A window rectangle in physical pixels relative to the monitor's top-left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// In-memory screenshot state. The persisted accelerator lives in the chat
 /// settings database, so nothing here touches the filesystem.
 pub struct ScreenshotState {
@@ -93,6 +109,11 @@ pub struct ScreenshotState {
     /// new shortcut suspends it first so the old hotkey cannot fire.
     registered: Mutex<Option<String>>,
     frame: Mutex<Option<Captured>>,
+    /// When the hotkey fired, for the latency log.
+    started: Mutex<Option<std::time::Instant>>,
+    /// Bumped for every capture so a stale reveal watchdog can tell that its
+    /// frame is no longer the current one.
+    generation: AtomicU64,
     /// True from the moment a capture starts until the overlay hides again.
     active: AtomicBool,
 }
@@ -103,6 +124,8 @@ impl Default for ScreenshotState {
             shortcut: Mutex::new(DEFAULT_SCREENSHOT_SHORTCUT.to_string()),
             registered: Mutex::new(None),
             frame: Mutex::new(None),
+            started: Mutex::new(None),
+            generation: AtomicU64::new(0),
             active: AtomicBool::new(false),
         }
     }
@@ -150,11 +173,11 @@ fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     // bundled asset directory in a release build.
     WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("screenshot.html".into()))
         .title("截图")
-        .inner_size(480.0, 320.0)
         .decorations(false)
         .resizable(false)
         .maximizable(false)
         .minimizable(false)
+        .skip_taskbar(true)
         .shadow(false)
         .always_on_top(true)
         .visible(false)
@@ -163,21 +186,24 @@ fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         .build()
 }
 
-/// Capture the desktop, then show the overlay on top of the frozen frame.
+/// Capture the desktop, then hand the frame to the hidden overlay. The window
+/// only becomes visible after the overlay has painted the pixels.
 pub fn start(app: &AppHandle) {
     let state = app.state::<ScreenshotState>();
     if state.active.swap(true, Ordering::SeqCst) {
         eprintln!("screenshot: overlay is already open, ignoring request");
         return;
     }
+    *lock(&state.started) = Some(std::time::Instant::now());
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
     let app = app.clone();
-    // Capturing and PNG-encoding a 4K desktop takes a few hundred ms; keep the
-    // tray icon and the shortcut thread responsive.
+    // Capturing a 4K screen takes tens of milliseconds; keep the tray icon and
+    // the shortcut thread responsive.
     std::thread::spawn(move || {
         let state = app.state::<ScreenshotState>();
         let started = std::time::Instant::now();
-        let captured = match capture_virtual_desktop() {
+        let captured = match capture_desktop() {
             Ok(captured) => captured,
             Err(error) => {
                 eprintln!("screenshot: capture failed: {error}");
@@ -186,11 +212,13 @@ pub fn start(app: &AppHandle) {
             }
         };
         eprintln!(
-            "screenshot: captured in {:?} ({} bytes png)",
+            "screenshot: captured in {:?} ({}x{} rgba, {} window rects)",
             started.elapsed(),
-            captured.png.len()
+            captured.info.width,
+            captured.info.height,
+            captured.info.windows.len()
         );
-        show_overlay(&app, &state, captured);
+        present(&app, &state, captured, generation);
     });
 }
 
@@ -210,32 +238,82 @@ fn ensure_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     }
 }
 
-fn show_overlay(app: &AppHandle, state: &ScreenshotState, captured: Captured) {
+/// Park the still-hidden overlay over the captured monitor and publish the
+/// frame. The overlay calls [`screenshot_shown`] once the pixels are on its
+/// canvas, which is what makes the window appear without a size flash.
+fn present(app: &AppHandle, state: &ScreenshotState, captured: Captured, generation: u64) {
     let Some(window) = ensure_window(app) else {
         state.active.store(false, Ordering::SeqCst);
         return;
     };
 
-    // Cover exactly the captured desktop so the frame lines up with the screen.
     let width = captured.info.width;
     let height = captured.info.height;
     let origin = captured.origin;
+    let _ = window.hide();
+    // Move and size while hidden: showing the overlay at its previous size and
+    // resizing afterwards is the small-window flash we want to avoid.
     let _ = window.set_position(PhysicalPosition::new(origin.0, origin.1));
     let _ = window.set_size(PhysicalSize::new(width, height));
     let _ = window.set_always_on_top(true);
     *lock(&state.frame) = Some(captured);
 
-    let _ = window.show();
-    let _ = window.set_focus();
-    // Showing the window on another monitor makes Windows re-suggest a size for
-    // the new DPI; put the captured geometry back afterwards.
-    refit(app);
     eprintln!(
-        "screenshot: overlay shown {width}x{height} at {},{}",
+        "screenshot: overlay staged {width}x{height} at {},{}",
         origin.0, origin.1
     );
     // The frame is already in state; the event only tells the overlay to fetch it.
     let _ = window.emit(READY_EVENT, ());
+
+    // Safety net: if the page fails before reporting the paint, the overlay
+    // would stay hidden while the hotkey stays blocked. Reveal it anyway so the
+    // page's own Escape / right-click handlers can close it.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let state = app.state::<ScreenshotState>();
+        if state.generation.load(Ordering::SeqCst) != generation
+            || !state.active.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+            return;
+        };
+        if window.is_visible().unwrap_or(false) {
+            return;
+        }
+        eprintln!("screenshot: overlay never reported paint, revealing it anyway");
+        let _ = window.show();
+        let _ = window.set_focus();
+    });
+}
+
+/// Reveal the overlay after the frozen desktop has been painted.
+#[tauri::command]
+pub fn screenshot_shown(app: AppHandle, state: State<'_, ScreenshotState>) {
+    if !state.active.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return;
+    };
+    let _ = window.set_always_on_top(true);
+    // Size while still hidden, then again after show: moving onto another
+    // monitor makes Windows re-suggest a size for the new DPI.
+    refit(&app);
+    let _ = window.show();
+    let _ = window.set_focus();
+    refit(&app);
+    let elapsed = lock(&state.started)
+        .as_ref()
+        .map(|started| started.elapsed());
+    eprintln!(
+        "screenshot: overlay visible{}",
+        elapsed
+            .map(|elapsed| format!(" after {elapsed:?}"))
+            .unwrap_or_default()
+    );
 }
 
 /// Re-apply the captured desktop geometry after a DPI / resize event.
@@ -279,110 +357,258 @@ pub fn cancel(app: &AppHandle) {
     }
     state.active.store(false, Ordering::SeqCst);
     *lock(&state.frame) = None;
+    *lock(&state.started) = None;
 }
 
-fn capture_virtual_desktop() -> Result<Captured, String> {
-    struct Shot {
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        scale: f32,
-        image: image::RgbaImage,
-    }
-
-    let monitors = xcap::Monitor::all().map_err(|error| format!("无法读取显示器：{error}"))?;
-    let mut shots = Vec::with_capacity(monitors.len());
-    for monitor in monitors {
-        let x = monitor
-            .x()
-            .map_err(|error| format!("无法读取显示器位置：{error}"))?;
-        let y = monitor
-            .y()
-            .map_err(|error| format!("无法读取显示器位置：{error}"))?;
-        let width = monitor
-            .width()
-            .map_err(|error| format!("无法读取显示器尺寸：{error}"))?;
-        let height = monitor
-            .height()
-            .map_err(|error| format!("无法读取显示器尺寸：{error}"))?;
-        if width == 0 || height == 0 {
-            continue;
-        }
-        let image = monitor
-            .capture_image()
-            .map_err(|error| format!("无法截取显示器：{error}"))?;
-        // Some drivers report a slightly different buffer size than the mode;
-        // stretch it so the composite lines up with the monitor rectangles.
-        let image = if image.width() != width || image.height() != height {
-            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
-        } else {
-            image
-        };
-        let scale = monitor.scale_factor().unwrap_or(1.0);
-        shots.push(Shot {
-            x,
-            y,
-            width,
-            height,
-            scale,
-            image,
-        });
-    }
-
-    let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
-        shots.iter().map(|shot| shot.x).min(),
-        shots.iter().map(|shot| shot.y).min(),
-        shots.iter().map(|shot| shot.x + shot.width as i32).max(),
-        shots.iter().map(|shot| shot.y + shot.height as i32).max(),
-    ) else {
+fn capture_desktop() -> Result<Captured, String> {
+    let monitor = cursor_monitor()?;
+    let x = monitor
+        .x()
+        .map_err(|error| format!("无法读取显示器位置：{error}"))?;
+    let y = monitor
+        .y()
+        .map_err(|error| format!("无法读取显示器位置：{error}"))?;
+    let width = monitor
+        .width()
+        .map_err(|error| format!("无法读取显示器尺寸：{error}"))?;
+    let height = monitor
+        .height()
+        .map_err(|error| format!("无法读取显示器尺寸：{error}"))?;
+    if width == 0 || height == 0 {
         return Err("没有可用的显示器".into());
-    };
-
-    let width = (max_x - min_x).max(1) as u32;
-    let height = (max_y - min_y).max(1) as u32;
-    let mut canvas = image::RgbaImage::new(width, height);
-    for shot in &shots {
-        image::imageops::replace(
-            &mut canvas,
-            &shot.image,
-            (shot.x - min_x) as i64,
-            (shot.y - min_y) as i64,
-        );
     }
 
-    let mut png = Vec::new();
-    // `Fast` keeps the hotkey-to-overlay latency low; the frame is transient and
-    // never touches disk, so a slightly larger PNG is a good trade.
-    let encoder = image::codecs::png::PngEncoder::new_with_quality(
-        Cursor::new(&mut png),
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Adaptive,
-    );
-    image::DynamicImage::ImageRgba8(canvas)
-        .write_with_encoder(encoder)
-        .map_err(|error| format!("无法编码截图：{error}"))?;
-
-    let info = FrameInfo {
-        width,
-        height,
-        monitors: shots
-            .iter()
-            .map(|shot| MonitorInfo {
-                x: shot.x - min_x,
-                y: shot.y - min_y,
-                width: shot.width,
-                height: shot.height,
-                scale: shot.scale,
-            })
-            .collect(),
+    let scale = monitor.scale_factor().unwrap_or(1.0);
+    let (cursor_x, cursor_y) = cursor_position()
+        .map(|(cx, cy)| (cx - x, cy - y))
+        .unwrap_or((0, 0));
+    let image = monitor
+        .capture_image()
+        .map_err(|error| format!("无法截取显示器：{error}"))?;
+    // Some drivers report a slightly different buffer size than the mode;
+    // stretch it so the bitmap lines up with the monitor rectangle.
+    let image = if image.width() != width || image.height() != height {
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
+    } else {
+        image
     };
+    // Enumerating windows must happen before the overlay covers the desktop,
+    // which is guaranteed here because the window is still hidden.
+    let windows = monitor_windows(x, y, width, height);
 
     Ok(Captured {
-        png,
-        info,
-        origin: (min_x, min_y),
+        rgba: image.into_raw(),
+        info: FrameInfo {
+            width,
+            height,
+            monitors: vec![MonitorInfo {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                scale,
+            }],
+            windows,
+            cursor_x,
+            cursor_y,
+        },
+        origin: (x, y),
     })
+}
+
+/// The monitor the cursor is on; falls back to the first one when the cursor
+/// cannot be resolved (non-Windows, or a gap between screens).
+fn cursor_monitor() -> Result<xcap::Monitor, String> {
+    if let Some((x, y)) = cursor_position() {
+        if let Ok(monitor) = xcap::Monitor::from_point(x, y) {
+            return Ok(monitor);
+        }
+    }
+    xcap::Monitor::all()
+        .map_err(|error| format!("无法读取显示器：{error}"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "没有可用的显示器".to_string())
+}
+
+#[cfg(windows)]
+fn cursor_position() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point).ok()? };
+    Some((point.x, point.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
+
+/// Clip a screen-space window rectangle onto a monitor and convert it into
+/// overlay coordinates (physical pixels relative to the monitor origin).
+fn clip_to_monitor(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> Option<WindowRect> {
+    /// Windows and controls smaller than this are impossible to aim at.
+    const MIN_EDGE: i32 = 8;
+    let left = left.max(origin_x);
+    let top = top.max(origin_y);
+    let right = right.min(origin_x + width);
+    let bottom = bottom.min(origin_y + height);
+    let rect_width = right - left;
+    let rect_height = bottom - top;
+    if rect_width < MIN_EDGE || rect_height < MIN_EDGE {
+        return None;
+    }
+    Some(WindowRect {
+        x: left - origin_x,
+        y: top - origin_y,
+        width: rect_width as u32,
+        height: rect_height as u32,
+    })
+}
+
+/// Rectangles of visible windows (and their child controls) clipped to the
+/// captured monitor, in physical pixels relative to its top-left. The overlay
+/// picks the smallest one under the cursor, WeChat-style. Empty off Windows.
+#[cfg(windows)]
+fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec<WindowRect> {
+    use std::{ffi::c_void, mem::size_of};
+
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetWindowRect, IsIconic, IsWindowVisible,
+    };
+
+    /// Enough to cover a busy desktop without flooding the IPC payload.
+    const MAX_RECTS: usize = 512;
+
+    fn window_bounds(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT::default();
+        // The visible frame, without Win10+'s invisible resize border that
+        // `GetWindowRect` includes. Falls back when DWM has no frame yet.
+        let extended = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut c_void,
+                size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        if extended && rect.right > rect.left && rect.bottom > rect.top {
+            return Some(rect);
+        }
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        Some(rect)
+    }
+
+    struct Collector {
+        origin_x: i32,
+        origin_y: i32,
+        width: i32,
+        height: i32,
+        rects: Vec<WindowRect>,
+    }
+
+    impl Collector {
+        fn full(&self) -> bool {
+            self.rects.len() >= MAX_RECTS
+        }
+
+        fn push(&mut self, hwnd: HWND) {
+            let Some(rect) = window_bounds(hwnd) else {
+                return;
+            };
+            let Some(next) = clip_to_monitor(
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                self.origin_x,
+                self.origin_y,
+                self.width,
+                self.height,
+            ) else {
+                return;
+            };
+            // A control often shares the parent's exact rectangle; the overlay
+            // only needs one copy to pick the same target.
+            if !self.rects.contains(&next) {
+                self.rects.push(next);
+            }
+        }
+    }
+
+    unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let collector = &mut *(lparam.0 as *mut Collector);
+        if collector.full() {
+            return BOOL(0);
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            collector.push(hwnd);
+        }
+        TRUE
+    }
+
+    unsafe extern "system" fn collect_top(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let collector = &mut *(lparam.0 as *mut Collector);
+        if collector.full() {
+            return BOOL(0);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return TRUE;
+        }
+        // UWP apps keep windows around that are technically visible but DWM
+        // cloaked; only the cloaked flag hides them from the user.
+        let mut cloaked = 0u32;
+        let cloaked_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok();
+        if cloaked_ok && cloaked != 0 {
+            return TRUE;
+        }
+        collector.push(hwnd);
+        let _ = EnumChildWindows(Some(hwnd), Some(collect_child), lparam);
+        TRUE
+    }
+
+    let mut collector = Collector {
+        origin_x,
+        origin_y,
+        width: width as i32,
+        height: height as i32,
+        rects: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_top),
+            LPARAM(&mut collector as *mut Collector as isize),
+        );
+    }
+    collector.rects
+}
+
+#[cfg(not(windows))]
+fn monitor_windows(_origin_x: i32, _origin_y: i32, _width: u32, _height: u32) -> Vec<WindowRect> {
+    Vec::new()
 }
 
 /// Tray menu entry; shares the capture path with the global hotkey.
@@ -479,14 +705,15 @@ pub fn screenshot_frame(state: State<'_, ScreenshotState>) -> Result<FrameInfo, 
         .ok_or_else(|| "没有可用的截图".to_string())
 }
 
-/// The frozen frame as raw PNG bytes; the overlay turns them into an ImageBitmap.
+/// The frozen frame as raw RGBA (row-major, four bytes per pixel), ready for
+/// `ImageData` without any decode step.
 #[tauri::command]
 pub fn screenshot_image(state: State<'_, ScreenshotState>) -> Result<Response, String> {
-    let png = lock(&state.frame)
+    let rgba = lock(&state.frame)
         .as_ref()
-        .map(|captured| captured.png.clone())
+        .map(|captured| captured.rgba.clone())
         .ok_or_else(|| "没有可用的截图".to_string())?;
-    Ok(Response::new(png))
+    Ok(Response::new(rgba))
 }
 
 /// Copy the annotated crop to the clipboard, attach it to the composer and
@@ -743,7 +970,32 @@ fn file_stamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_shortcut, DEFAULT_SCREENSHOT_SHORTCUT};
+    use super::{canonical_shortcut, clip_to_monitor, WindowRect, DEFAULT_SCREENSHOT_SHORTCUT};
+
+    #[test]
+    fn clips_window_rects_to_the_monitor() {
+        assert_eq!(
+            clip_to_monitor(-40, -20, 200, 150, 0, 0, 1920, 1080),
+            Some(WindowRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 150,
+            })
+        );
+        assert_eq!(
+            clip_to_monitor(1800, 1000, 2100, 1300, 0, 0, 1920, 1080),
+            Some(WindowRect {
+                x: 1800,
+                y: 1000,
+                width: 120,
+                height: 80,
+            })
+        );
+        // Entirely off-monitor, or smaller than the aimable edge, is dropped.
+        assert_eq!(clip_to_monitor(5000, 0, 5100, 100, 0, 0, 1920, 1080), None);
+        assert_eq!(clip_to_monitor(10, 10, 12, 50, 0, 0, 1920, 1080), None);
+    }
 
     #[test]
     fn canonicalizes_modifier_order_and_key_case() {

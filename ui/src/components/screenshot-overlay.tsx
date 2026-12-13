@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocale } from "../lib/locale"
 import {
   cancelScreenshot,
@@ -19,6 +19,7 @@ import {
   saveScreenshot,
   screenshotFrame,
   screenshotImage,
+  screenshotShown,
   type ScreenshotFrame,
 } from "../lib/screenshot"
 import {
@@ -34,6 +35,7 @@ import {
   rectBetween,
   resizeRect,
   selectionFromDrag,
+  smallestRectAt,
   type Bounds,
   type Handle,
   type Point,
@@ -58,9 +60,13 @@ interface Annotation {
 }
 
 interface LoadedFrame {
-  bitmap: ImageBitmap
+  /** Raw RGBA pixels, painted 1:1 with `putImageData`. */
+  image: ImageData
   info: ScreenshotFrame
 }
+
+/** Pointer travel below this is a click, not a drag, in CSS pixels. */
+const CLICK_SLOP = 4
 
 /** WeChat's ink colours. */
 const COLORS = ['#e11d48', '#f59e0b', '#16a34a', '#2563eb', '#f8fafc', '#0f172a']
@@ -89,11 +95,50 @@ const HANDLE_CURSORS: Record<Handle, string> = {
 
 const HANDLE_POINTS: Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
 
+function dimOutside(
+  ctx: CanvasRenderingContext2D,
+  viewWidth: number,
+  viewHeight: number,
+  rect: Rect,
+) {
+  const right = rect.x + rect.width
+  const bottom = rect.y + rect.height
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+  ctx.fillRect(0, 0, viewWidth, Math.max(0, rect.y))
+  ctx.fillRect(0, bottom, viewWidth, Math.max(0, viewHeight - bottom))
+  ctx.fillRect(0, rect.y, Math.max(0, rect.x), rect.height)
+  ctx.fillRect(right, rect.y, Math.max(0, viewWidth - right), rect.height)
+}
+
+/** Hover preview (blue) or a full dim when nothing is under the cursor. */
+function paintHoverOrDim(
+  ctx: CanvasRenderingContext2D,
+  viewWidth: number,
+  viewHeight: number,
+  hover: Rect | null,
+) {
+  if (!hover) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+    ctx.fillRect(0, 0, viewWidth, viewHeight)
+    return
+  }
+  dimOutside(ctx, viewWidth, viewHeight, hover)
+  ctx.strokeStyle = 'rgba(64, 158, 255, 0.95)'
+  ctx.lineWidth = 1
+  ctx.strokeRect(
+    hover.x + 0.5,
+    hover.y + 0.5,
+    Math.max(0, hover.width - 1),
+    Math.max(0, hover.height - 1),
+  )
+}
+
 type Drag =
-  | { kind: 'select'; anchor: Point; bounds: Bounds }
+  | { kind: 'select'; anchor: Point; bounds: Bounds; moved: boolean }
   | { kind: 'move'; origin: Point; base: Rect; bounds: Bounds }
   | { kind: 'resize'; origin: Point; base: Rect; handle: Handle; bounds: Bounds }
   | { kind: 'draw'; origin: Point }
+  | { kind: 'text' }
 
 let mosaicScratch: HTMLCanvasElement | null = null
 
@@ -185,6 +230,7 @@ function drawMosaic(
   ctx: CanvasRenderingContext2D,
   annotation: Annotation,
   frame: LoadedFrame,
+  source: CanvasImageSource,
 ) {
   const rect = mosaicGrid(
     annotationBounds(annotation),
@@ -210,7 +256,7 @@ function drawMosaic(
   if (!scratchCtx) return
   scratchCtx.imageSmoothingEnabled = true
   scratchCtx.drawImage(
-    frame.bitmap,
+    source,
     sourceX,
     sourceY,
     sourceRight - sourceX,
@@ -241,6 +287,7 @@ function drawAnnotation(
   ctx: CanvasRenderingContext2D,
   annotation: Annotation,
   frame: LoadedFrame,
+  source: CanvasImageSource,
 ) {
   const clip = annotation.clip
   ctx.save()
@@ -279,7 +326,7 @@ function drawAnnotation(
       drawPen(ctx, annotation)
       break
     case 'mosaic':
-      drawMosaic(ctx, annotation, frame)
+      drawMosaic(ctx, annotation, frame, source)
       break
     case 'text': {
       if (!annotation.text) break
@@ -321,6 +368,10 @@ export function ScreenshotOverlay() {
   const drag = useRef<Drag | null>(null)
   const draftRef = useRef<Annotation | null>(null)
   const textRef = useRef<{ point: Point; value: string } | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  // WebView2 fires the click's focus/blur after pointerup; until the text input
+  // has really received focus, a blur must not commit it.
+  const textFocusReady = useRef(false)
   const busy = useRef(false)
 
   // Tells the Rust-side Escape fallback that this page owns the keyboard.
@@ -336,14 +387,15 @@ export function ScreenshotOverlay() {
     if (!ctx) return
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, canvas.width, canvas.height)
-    ctx.imageSmoothingEnabled = false
-    ctx.drawImage(current.bitmap, 0, 0, canvas.width, canvas.height)
+    // Raw RGBA goes straight to the canvas; no decode and no scaling.
+    ctx.putImageData(current.image, 0, 0)
   }, [frame])
 
   const drawAnnotations = useCallback(() => {
     const canvas = annotateRef.current
     const current = frame
-    if (!canvas || !current) return
+    const source = baseRef.current
+    if (!canvas || !current || !source) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     const scaleX = canvas.width / window.innerWidth
@@ -354,11 +406,36 @@ export function ScreenshotOverlay() {
 
     const clip = selection ?? undefined
     for (const annotation of annotations) {
-      drawAnnotation(ctx, clip ? { ...annotation, clip } : annotation, current)
+      drawAnnotation(ctx, clip ? { ...annotation, clip } : annotation, current, source)
     }
-    if (draft) drawAnnotation(ctx, clip ? { ...draft, clip } : draft, current)
+    if (draft) drawAnnotation(ctx, clip ? { ...draft, clip } : draft, current, source)
     // Boxed here so the drawing helpers stay outside React and testable.
   }, [annotations, draft, frame, selection])
+
+  const scaleX = frame ? frame.info.width / window.innerWidth : 1
+  const scaleY = frame ? frame.info.height / window.innerHeight : 1
+
+  /** Smallest visible window under the cursor, in overlay CSS pixels. */
+  const windowAt = useCallback(
+    (point: Point): Rect | null => {
+      if (!frame) return null
+      const rects = (frame.info.windows ?? []).map((windowRect) => ({
+        x: windowRect.x / scaleX,
+        y: windowRect.y / scaleY,
+        width: windowRect.width / scaleX,
+        height: windowRect.height / scaleY,
+      }))
+      return smallestRectAt(rects, point)
+    },
+    [frame, scaleX, scaleY],
+  )
+
+  // WeChat highlights a window while hovering; the preview disappears as soon
+  // as a real drag or selection exists.
+  const hoverWindow = useMemo(
+    () => (!selection && !dragRect && hover && frame ? windowAt(hover) : null),
+    [dragRect, frame, hover, selection, windowAt],
+  )
 
   const drawUi = useCallback(() => {
     const canvas = uiRef.current
@@ -379,20 +456,12 @@ export function ScreenshotOverlay() {
 
     const rect = dragRect ?? selection
     if (!rect) {
-      // WeChat dims the frozen desktop until a region is chosen.
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
-      ctx.fillRect(0, 0, viewWidth, viewHeight)
+      paintHoverOrDim(ctx, viewWidth, viewHeight, hoverWindow)
       return
     }
 
     // Dim everything except the selection; the frozen frame stays readable.
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
-    const right = rect.x + rect.width
-    const bottom = rect.y + rect.height
-    ctx.fillRect(0, 0, viewWidth, Math.max(0, rect.y))
-    ctx.fillRect(0, bottom, viewWidth, Math.max(0, viewHeight - bottom))
-    ctx.fillRect(0, rect.y, Math.max(0, rect.x), rect.height)
-    ctx.fillRect(right, rect.y, Math.max(0, viewWidth - right), rect.height)
+    dimOutside(ctx, viewWidth, viewHeight, rect)
 
     if (!selection) return
 
@@ -413,7 +482,7 @@ export function ScreenshotOverlay() {
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)'
       ctx.strokeRect(point.x - 3.5, point.y - 3.5, 7, 7)
     }
-  }, [dragRect, selection])
+  }, [dragRect, hoverWindow, selection])
 
   const resizeCanvases = useCallback(() => {
     const base = baseRef.current
@@ -449,18 +518,68 @@ export function ScreenshotOverlay() {
     const info = await screenshotFrame()
     if (!info) return
     try {
-      const buffer = await screenshotImage()
-      const bitmap = await createImageBitmap(new Blob([buffer], { type: 'image/png' }))
-      setFrame((previous) => {
-        previous?.bitmap.close()
-        return { bitmap, info }
-      })
+      const pixels = await screenshotImage()
+      if (pixels.byteLength !== info.width * info.height * 4) {
+        throw new Error('截图数据不完整')
+      }
+      // ImageData rejects a view onto a larger buffer; copy when Tauri's
+      // payload is not packed at offset 0.
+      const packed =
+        pixels.byteOffset === 0 && pixels.buffer.byteLength === pixels.byteLength
+          ? pixels
+          : new Uint8ClampedArray(pixels)
+      const image = new ImageData(packed, info.width, info.height)
+
+      // Paint before revealing the window. The overlay is still hidden here, so
+      // its rAF loop is throttled by WebView2; everything up to `shown` must be
+      // synchronous.
+      const base = baseRef.current
+      const annotate = annotateRef.current
+      const ui = uiRef.current
+      if (base && annotate) {
+        base.width = info.width
+        base.height = info.height
+        base.getContext('2d')?.putImageData(image, 0, 0)
+        annotate.width = info.width
+        annotate.height = info.height
+        annotate.getContext('2d')?.clearRect(0, 0, annotate.width, annotate.height)
+      }
+      const viewWidth = window.innerWidth || info.width
+      const viewHeight = window.innerHeight || info.height
+      const hoverPoint = {
+        x: (info.cursorX / Math.max(1, info.width)) * viewWidth,
+        y: (info.cursorY / Math.max(1, info.height)) * viewHeight,
+      }
+      const hoverRect = smallestRectAt(
+        (info.windows ?? []).map((windowRect) => ({
+          x: (windowRect.x / Math.max(1, info.width)) * viewWidth,
+          y: (windowRect.y / Math.max(1, info.height)) * viewHeight,
+          width: (windowRect.width / Math.max(1, info.width)) * viewWidth,
+          height: (windowRect.height / Math.max(1, info.height)) * viewHeight,
+        })),
+        hoverPoint,
+      )
+      if (ui) {
+        // Paint the first frame (dim + window highlight) before show. React
+        // cannot redraw until after the window is visible.
+        const dpr = window.devicePixelRatio || 1
+        ui.width = Math.max(1, Math.round(viewWidth * dpr))
+        ui.height = Math.max(1, Math.round(viewHeight * dpr))
+        const ctx = ui.getContext('2d')
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+          ctx.clearRect(0, 0, viewWidth, viewHeight)
+          paintHoverOrDim(ctx, viewWidth, viewHeight, hoverRect)
+        }
+      }
+
+      setFrame({ image, info })
       setSelection(null)
       setDragRect(null)
       setAnnotations([])
       setDraft(null)
       draftRef.current = null
-      setHover(null)
+      setHover(hoverPoint)
       setTextInput(null)
       textRef.current = null
       setTool('none')
@@ -468,6 +587,7 @@ export function ScreenshotOverlay() {
       setThickness(1)
       setError(null)
       setPlaced(false)
+      await screenshotShown()
     } catch (cause) {
       setError(String(cause))
     }
@@ -511,8 +631,29 @@ export function ScreenshotOverlay() {
     return () => window.clearTimeout(timer)
   }, [error])
 
-  const scaleX = frame ? frame.info.width / window.innerWidth : 1
-  const scaleY = frame ? frame.info.height / window.innerHeight : 1
+  const textOpen = textInput !== null
+
+  useEffect(() => {
+    if (!textOpen) {
+      textFocusReady.current = false
+      return
+    }
+    // Focus after the browser has finished the click that opened the editor.
+    // Blur is ignored until then, otherwise that click's own focus change
+    // would commit an empty text and close the input immediately.
+    textFocusReady.current = false
+    let second = 0
+    const first = requestAnimationFrame(() => {
+      inputRef.current?.focus()
+      second = requestAnimationFrame(() => {
+        textFocusReady.current = true
+      })
+    })
+    return () => {
+      cancelAnimationFrame(first)
+      cancelAnimationFrame(second)
+    }
+  }, [textOpen])
 
   const monitorBounds = useCallback((): Bounds[] => {
     if (!frame) return [{ x: 0, y: 0, width: window.innerWidth, height: window.innerHeight }]
@@ -538,6 +679,7 @@ export function ScreenshotOverlay() {
   }, [])
 
   const openText = (point: Point) => {
+    textFocusReady.current = false
     const next = { point, value: '' }
     textRef.current = next
     setTextInput(next)
@@ -579,11 +721,11 @@ export function ScreenshotOverlay() {
     }
 
     const point: Point = { x: event.clientX, y: event.clientY }
-    event.currentTarget.setPointerCapture(event.pointerId)
 
     if (selection) {
       const handle = hitHandle(point, selection)
       if (handle) {
+        event.currentTarget.setPointerCapture(event.pointerId)
         drag.current = {
           kind: 'resize',
           origin: point,
@@ -596,6 +738,7 @@ export function ScreenshotOverlay() {
 
       if (pointInRect(point, selection)) {
         if (tool === 'none') {
+          event.currentTarget.setPointerCapture(event.pointerId)
           drag.current = {
             kind: 'move',
             origin: point,
@@ -605,9 +748,12 @@ export function ScreenshotOverlay() {
           return
         }
         if (tool === 'text') {
-          openText(point)
+          // Jam's QTextEdit is focused on release. Capturing the pointer here
+          // made WebView2 blur the input on the following pointerup.
+          drag.current = { kind: 'text' }
           return
         }
+        event.currentTarget.setPointerCapture(event.pointerId)
         drag.current = { kind: 'draw', origin: point }
         setDraftBoth({
           tool,
@@ -621,8 +767,11 @@ export function ScreenshotOverlay() {
       }
     }
 
-    // Outside any selection: drag a fresh one on the monitor it starts on.
-    drag.current = { kind: 'select', anchor: point, bounds: boundsFor(point) }
+    // Outside any selection: start a fresh manual drag. A click that stays
+    // inside the slop adopts the highlighted window instead.
+    event.currentTarget.setPointerCapture(event.pointerId)
+    drag.current = { kind: 'select', anchor: point, bounds: boundsFor(point), moved: false }
+    setDragRect(null)
     setSelection(null)
     setAnnotations([])
     setDraftBoth(null)
@@ -636,9 +785,18 @@ export function ScreenshotOverlay() {
     if (!state) return
 
     if (state.kind === 'select') {
+      if (!state.moved) {
+        if (Math.hypot(point.x - state.anchor.x, point.y - state.anchor.y) < CLICK_SLOP) {
+          return
+        }
+        // Once the pointer really moves this round is a manual selection and
+        // must never snap to a window rectangle.
+        state.moved = true
+      }
       setDragRect(selectionFromDrag(state.anchor, point, state.bounds))
       return
     }
+    if (state.kind === 'text') return
     if (state.kind === 'move') {
       setSelection(
         moveRect(
@@ -676,12 +834,25 @@ export function ScreenshotOverlay() {
     drag.current = null
     if (!state) return
 
+    if (state.kind === 'text') {
+      openText({ x: event.clientX, y: event.clientY })
+      return
+    }
+
     if (state.kind === 'select') {
-      const rect = selectionFromDrag(
-        state.anchor,
-        { x: event.clientX, y: event.clientY },
-        state.bounds,
-      )
+      const point = { x: event.clientX, y: event.clientY }
+      // A click (no drag) takes the highlighted window rectangle. This is the
+      // WeChat "click a window to capture it" path.
+      if (!state.moved) {
+        setDragRect(null)
+        const target = windowAt(point) ?? hoverWindow
+        if (target) {
+          setSelection(target)
+          setPlaced(false)
+        }
+        return
+      }
+      const rect = selectionFromDrag(state.anchor, point, state.bounds)
       setDragRect(null)
       if (rect.width >= MIN_SELECTION && rect.height >= MIN_SELECTION) {
         setSelection(rect)
@@ -851,6 +1022,7 @@ export function ScreenshotOverlay() {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onPointerLeave={() => setHover(null)}
       onContextMenu={(event) => {
         event.preventDefault()
         cancel()
@@ -985,6 +1157,7 @@ export function ScreenshotOverlay() {
 
       {handleText && (
         <input
+          ref={inputRef}
           className="ss-text"
           style={{
             left: handleText.point.x,
@@ -993,7 +1166,6 @@ export function ScreenshotOverlay() {
             fontSize: TEXT_SIZES[thickness],
           }}
           value={handleText.value}
-          autoFocus
           spellCheck={false}
           placeholder={t('screenshot.textPlaceholder')}
           onChange={(event) => updateText(event.target.value)}
@@ -1010,7 +1182,9 @@ export function ScreenshotOverlay() {
               setTextInput(null)
             }
           }}
-          onBlur={commitText}
+          onBlur={() => {
+            if (textFocusReady.current) commitText()
+          }}
         />
       )}
 
