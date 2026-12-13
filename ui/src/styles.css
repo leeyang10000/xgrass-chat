@@ -1754,6 +1754,35 @@ button {
   cursor: default;
 }
 
+.settings-shortcut-input {
+  flex: none;
+  box-sizing: border-box;
+  width: 170px;
+  min-width: 170px;
+  height: 31px;
+  padding: 0 9px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: center;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.settings-shortcut-input:focus {
+  border-color: color-mix(in srgb, var(--blue) 48%, var(--border-strong));
+  box-shadow: var(--focus-ring);
+  cursor: default;
+}
+
+.settings-shortcut-input:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .settings-k-input-wrap {
   display: flex;
   flex: none;

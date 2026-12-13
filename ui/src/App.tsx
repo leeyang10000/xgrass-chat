@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
-import { transport } from "./transport";
+import { base64ToBytes, transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import { historyToEntries, taskCardsFromDetails } from "./history";
 import type {
@@ -1131,6 +1131,41 @@ export default function App() {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [running]);
+
+  // A confirmed desktop screenshot arrives as a base64 PNG; turn it into a
+  // normal composer attachment. Timestamped names keep two captures distinct.
+  useEffect(() => {
+    if (!transport.isTauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ name: string; data: string }>("screenshot-captured", (event) => {
+          if (disposed) return;
+          const { name, data } = event.payload;
+          if (!name || !data) return;
+          const file = new File([base64ToBytes(data).slice().buffer], name, {
+            type: "image/png",
+          });
+          setFiles((current) =>
+            current.some(
+              (item) => item.name === file.name && item.size === file.size,
+            )
+              ? current
+              : [...current, file],
+          );
+        }),
+      )
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     const node = messagesRef.current;

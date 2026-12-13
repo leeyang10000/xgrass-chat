@@ -17,6 +17,9 @@ use xgrass_sandbox::SandboxMode;
 /// with no providers; existing rows are demoted to a plain catalog entry.
 pub const BUILTIN_PROVIDER_ID: &str = "deepseek";
 
+/// The desktop screenshot hotkey used when none has been recorded yet.
+pub const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Alt+Shift+A";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderModel {
@@ -192,6 +195,9 @@ pub struct Settings {
     /// path the model reads with `read_image`, `direct` inlines image bytes in
     /// the user message. Absent means tool.
     pub image_read: Option<String>,
+    /// Global desktop screenshot accelerator, e.g. `Alt+Shift+A`; absent means
+    /// [`DEFAULT_SCREENSHOT_SHORTCUT`]. Browser shells ignore it.
+    pub screenshot_shortcut: Option<String>,
     /// Transcript font size in px (12/13/14/15/16/18).
     pub font_size: Option<String>,
     /// Web search backend: `bocha`, `brave`, `deepseek`, `duckduckgo`, or empty
@@ -275,6 +281,9 @@ impl Settings {
             if matches!(value.as_str(), "tool" | "direct") {
                 self.image_read = Some(value);
             }
+        }
+        if let Some(value) = nonempty(&patch.screenshot_shortcut) {
+            self.screenshot_shortcut = Some(value);
         }
         if let Some(value) = nonempty(&patch.font_size) {
             if let Ok(size) = value.parse::<u32>() {
@@ -415,6 +424,15 @@ impl Settings {
             Some("direct") => "direct",
             _ => "tool",
         }
+    }
+
+    /// The effective desktop screenshot accelerator, defaulting to
+    /// [`DEFAULT_SCREENSHOT_SHORTCUT`].
+    pub fn screenshot_shortcut_name(&self) -> &str {
+        self.screenshot_shortcut
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(DEFAULT_SCREENSHOT_SHORTCUT)
     }
 
     /// The effective transcript font size, defaulting to 14 px.
@@ -1207,6 +1225,27 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings.image_read_name(), "tool");
+    }
+
+    #[test]
+    fn screenshot_shortcut_defaults_and_ignores_blank_values() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.screenshot_shortcut_name(),
+            crate::settings::DEFAULT_SCREENSHOT_SHORTCUT
+        );
+
+        settings.merge(Settings {
+            screenshot_shortcut: Some("Control+Shift+S".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.screenshot_shortcut_name(), "Control+Shift+S");
+
+        settings.merge(Settings {
+            screenshot_shortcut: Some("   ".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.screenshot_shortcut_name(), "Control+Shift+S");
     }
 
     #[test]

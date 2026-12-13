@@ -29,4 +29,5 @@ pub use events::{ChatEvent, QuestionAnswer, QuestionOption, QuestionSpec};
 pub use mcp::{McpKeyValueInput, McpServerInput};
 pub use memory::{MemoryRecord, MemoryStore};
 pub use schedule::{ScheduleRecord, ScheduleStore};
+pub use settings::DEFAULT_SCREENSHOT_SHORTCUT;
 pub use settings::{Provider, ProviderInput, ProviderModel, ProviderView, Settings};

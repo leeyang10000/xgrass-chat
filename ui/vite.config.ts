@@ -17,5 +17,12 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      input: {
+        main: "index.html",
+        // Lightweight overlay entry for the desktop screenshot hotkey.
+        screenshot: "screenshot.html",
+      },
+    },
   },
 });

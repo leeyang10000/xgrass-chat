@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the single chat window",
-  "windows": ["main"],
+  "description": "Default capability for the chat window and screenshot overlay",
+  "windows": ["main", "screenshot"],
   "permissions": [
+    "dialog:default",
     "core:default",
     "core:tray:default",
     "core:window:allow-minimize",

@@ -72,6 +72,13 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "agent.imageRead"), "读取图片方式");
   assert.equal(translate("en", "agent.imageRead.direct"), "Inline");
   assert.equal(translate("zh", "agent.imageRead.tool"), "工具读");
+  assert.equal(translate("zh", "settings.screenshot"), "截图快捷键");
+  assert.equal(translate("en", "settings.screenshot"), "Screenshot shortcut");
+  assert.equal(translate("zh", "screenshot.hint"), "拖动框选区域 · Esc 取消 · Enter 复制并添加");
+  assert.equal(
+    translate("en", "screenshot.copy"),
+    "Copy to clipboard and attach to chat",
+  );
   assert.equal(translate("zh", "tool.interruptTask"), "中断任务");
   assert.equal(translate("en", "tool.interruptTask.running"), "Interrupting task");
   assert.equal(translate("zh", "task.status.interrupted"), "已中断");

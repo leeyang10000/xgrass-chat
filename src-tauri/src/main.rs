@@ -15,6 +15,8 @@ use xgrass_core::{
     WorkspaceMention,
 };
 
+mod screenshot;
+
 struct AppState {
     service: Arc<ChatService>,
     data_dir: std::path::PathBuf,
@@ -452,6 +454,7 @@ fn chat_appearance(
     collapse_timing: Option<String>,
     folded_replies: Option<String>,
     image_read: Option<String>,
+    screenshot_shortcut: Option<String>,
 ) -> Result<Value, String> {
     state.service.save_appearance(
         theme,
@@ -466,6 +469,7 @@ fn chat_appearance(
         collapse_timing,
         folded_replies,
         image_read,
+        screenshot_shortcut,
     )
 }
 
@@ -757,8 +761,10 @@ mod windows_tray {
             return;
         };
         let show_label: Vec<u16> = "显示 Xgrass\0".encode_utf16().collect();
+        let capture_label: Vec<u16> = "截图\0".encode_utf16().collect();
         let quit_label: Vec<u16> = "退出\0".encode_utf16().collect();
         let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(show_label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(capture_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(quit_label.as_ptr()));
 
@@ -785,6 +791,11 @@ mod windows_tray {
             2 => {
                 if let Some(app) = APP.get() {
                     app.exit(0);
+                }
+            }
+            3 => {
+                if let Some(app) = APP.get() {
+                    super::screenshot::start(app);
                 }
             }
             _ => {}
@@ -1036,8 +1047,9 @@ fn protect_host_integrity(app: &tauri::AppHandle) {
 
 fn build_tauri_tray(app: &tauri::AppHandle) -> tauri::Result<tauri::tray::TrayIcon> {
     let show = MenuItem::with_id(app, "show", "显示 Xgrass", true, None::<&str>)?;
+    let capture = MenuItem::with_id(app, "screenshot", "截图", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &capture, &quit])?;
     // Prefer a small 32x32 PNG: `image-ico` still fails to decode some valid
     // ICO files on Windows, while a PNG always yields usable RGBA pixels.
     let icon = match tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png")) {
@@ -1060,6 +1072,7 @@ fn build_tauri_tray(app: &tauri::AppHandle) -> tauri::Result<tauri::tray::TrayIc
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
+            "screenshot" => screenshot::start(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1239,6 +1252,8 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let config = Config::from_env()?;
             // `setup` runs on the main thread, outside Tokio. Build and start
@@ -1281,6 +1296,10 @@ fn main() {
                 data_dir,
                 tray: std::sync::Mutex::new(None),
             });
+            // The overlay and its hotkey need the chat service for the stored
+            // accelerator, so this runs after `AppState` is managed.
+            app.manage(screenshot::ScreenshotState::default());
+            screenshot::init(app.handle());
             #[cfg(windows)]
             protect_host_integrity(app.handle());
             if let Some(window) = app.get_webview_window("main") {
@@ -1303,6 +1322,20 @@ fn main() {
                 if window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == screenshot::WINDOW_LABEL {
+                    // Alt+F4 on the overlay must hide it instead of leaving a
+                    // stale full-screen window behind.
+                    api.prevent_close();
+                    screenshot::cancel(window.app_handle());
+                }
+            }
+            if window.label() == screenshot::WINDOW_LABEL {
+                match event {
+                    tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        screenshot::refit(window.app_handle());
+                    }
+                    _ => {}
                 }
             }
         })
@@ -1350,7 +1383,17 @@ fn main() {
             chat_open_url,
             chat_appearance,
             chat_autostart_enabled,
-            chat_set_autostart
+            chat_set_autostart,
+            screenshot::start_screenshot,
+            screenshot::get_screenshot_shortcut,
+            screenshot::suspend_screenshot_shortcut,
+            screenshot::resume_screenshot_shortcut,
+            screenshot::set_screenshot_shortcut,
+            screenshot::screenshot_frame,
+            screenshot::screenshot_image,
+            screenshot::finish_screenshot,
+            screenshot::save_screenshot,
+            screenshot::cancel_screenshot
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xgrass Chat")

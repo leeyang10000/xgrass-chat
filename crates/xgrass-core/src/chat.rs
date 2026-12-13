@@ -597,6 +597,7 @@ impl ChatService {
             "onCrashTasks": stored.on_crash_tasks_name(),
             "onInterrupt": stored.on_interrupt_name(),
             "imageRead": stored.image_read_name(),
+            "screenshotShortcut": stored.screenshot_shortcut_name(),
             "fontSize": stored.font_size_px(),
             "transcriptView": stored.transcript_view_name(),
             "collapseTiming": stored.collapse_timing_name(),
@@ -624,6 +625,7 @@ impl ChatService {
         collapse_timing: Option<String>,
         folded_replies: Option<String>,
         image_read: Option<String>,
+        screenshot_shortcut: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -639,6 +641,7 @@ impl ChatService {
             collapse_timing,
             folded_replies,
             image_read,
+            screenshot_shortcut,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -5820,6 +5823,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
@@ -5831,6 +5835,7 @@ mod tests {
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5857,6 +5862,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
@@ -5872,6 +5878,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -5903,6 +5910,7 @@ mod tests {
                 None,
                 None,
                 Some("direct".into()),
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
@@ -5921,9 +5929,56 @@ mod tests {
                 None,
                 None,
                 Some("tool".into()),
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "tool");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn saving_screenshot_shortcut_updates_the_view() {
+        let (service, root) = test_service("screenshot-shortcut").await;
+        assert_eq!(service.settings()["screenshotShortcut"], "Alt+Shift+A");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Control+Shift+S".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
+
+        // A blank patch keeps the stored combination.
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("  ".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6091,6 +6146,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -6800,6 +6856,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let class = service
@@ -6928,6 +6985,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,

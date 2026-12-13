@@ -1,5 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { useLocale } from "../lib/locale";
+import {
+  DEFAULT_SCREENSHOT_SHORTCUT,
+  acceleratorFromEvent,
+  acceleratorLabel,
+} from "../lib/shortcut";
 import {
   COLLAPSE_TIMINGS,
   FOLDED_REPLIES,
@@ -106,6 +112,16 @@ export function GeneralSection({
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
   const [autostartError, setAutostartError] = useState("");
+  const [shortcut, setShortcut] = useState(
+    settings.screenshotShortcut ?? DEFAULT_SCREENSHOT_SHORTCUT,
+  );
+  const [recording, setRecording] = useState(false);
+  const [shortcutPending, setShortcutPending] = useState(false);
+  const [shortcutError, setShortcutError] = useState("");
+  const shortcutInput = useRef<HTMLInputElement>(null);
+  // suspend → set → resume must never interleave, or the old hotkey can be
+  // re-armed while the new one is still being registered.
+  const shortcutQueue = useRef<Promise<void>>(Promise.resolve());
   const [permission, setPermission] = useState<Permission>(
     normalizePermission(settings.permission),
   );
@@ -175,6 +191,90 @@ export function GeneralSection({
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    setShortcut(settings.screenshotShortcut ?? DEFAULT_SCREENSHOT_SHORTCUT);
+  }, [settings.screenshotShortcut]);
+
+  // The OS registration is the source of truth while the dialog is open.
+  useEffect(() => {
+    if (!transport.isDesktop) return;
+    let cancelled = false;
+    transport
+      .getScreenshotShortcut()
+      .then((value) => {
+        if (!cancelled && value) setShortcut(value);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Recording suspends the live hotkey so pressing the current combination
+  // does not open the overlay on top of the settings dialog. Cleanup must only
+  // run when leaving the recording state; a cleanup on *enter* would re-arm
+  // the old hotkey immediately after suspend.
+  const enqueueShortcut = <T,>(task: () => Promise<T>): Promise<T> => {
+    const next = shortcutQueue.current.then(task, task);
+    shortcutQueue.current = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  useEffect(() => {
+    if (!recording) return;
+    return () => {
+      void enqueueShortcut(() => transport.resumeScreenshotShortcut());
+    };
+  }, [recording]);
+
+  const startRecording = () => {
+    if (recording || shortcutPending) return;
+    setShortcutError("");
+    setRecording(true);
+    void enqueueShortcut(() => transport.suspendScreenshotShortcut());
+  };
+
+  const stopRecording = () => {
+    if (!recording) return;
+    setRecording(false);
+    void enqueueShortcut(() => transport.resumeScreenshotShortcut());
+  };
+
+  const recordShortcut = async (event: KeyboardEvent<HTMLInputElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      stopRecording();
+      return;
+    }
+    if (!recording || shortcutPending) return;
+    const next = acceleratorFromEvent(event.nativeEvent);
+    if (!next) return;
+
+    setShortcutPending(true);
+    setShortcutError("");
+    try {
+      const saved = await enqueueShortcut(() =>
+        transport.setScreenshotShortcut(next),
+      );
+      setShortcut(saved);
+      onSaved({ ...settings, screenshotShortcut: saved });
+      setRecording(false);
+      shortcutInput.current?.blur();
+    } catch {
+      // Rust restored the previous hotkey; keep showing the old value.
+      setShortcutError(t("settings.screenshotError"));
+      setRecording(false);
+      void enqueueShortcut(() => transport.resumeScreenshotShortcut());
+      shortcutInput.current?.blur();
+    } finally {
+      setShortcutPending(false);
+    }
+  };
 
   const saveAutostart = async (next: boolean) => {
     if (autostartSaving || next === autostart) return;
@@ -638,6 +738,32 @@ export function GeneralSection({
           </div>
           {autostartError ? (
             <div className="settings-error">{autostartError}</div>
+          ) : null}
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <h3 className="settings-row-title">{t("settings.screenshot")}</h3>
+              <p className="settings-hint">{t("settings.screenshotHint")}</p>
+            </div>
+            <input
+              ref={shortcutInput}
+              className="settings-shortcut-input"
+              type="text"
+              readOnly
+              aria-label={t("settings.screenshot")}
+              value={
+                recording
+                  ? t("settings.screenshotRecording")
+                  : acceleratorLabel(shortcut)
+              }
+              aria-busy={shortcutPending}
+              onFocus={startRecording}
+              onClick={startRecording}
+              onBlur={stopRecording}
+              onKeyDown={(event) => void recordShortcut(event)}
+            />
+          </div>
+          {shortcutError ? (
+            <div className="settings-error">{shortcutError}</div>
           ) : null}
         </section>
       ) : null}
