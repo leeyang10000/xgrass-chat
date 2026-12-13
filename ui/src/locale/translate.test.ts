@@ -41,6 +41,14 @@ test("new interface keys reach both dictionaries", () => {
     translate("en", "provider.contextWindowDetected", { value: "262,144" }),
     "Detected 262,144",
   );
+  assert.equal(
+    translate("en", "provider.reasoningCatalog"),
+    "Built-in deepseek-harness levels; editing one saves an override.",
+  );
+  assert.equal(
+    translate("zh", "provider.reasoningCatalog"),
+    "内置 deepseek-harness 等级；编辑后会保存为覆盖。",
+  );
   assert.equal(translate("zh", "settings.transcript.title"), "工作步骤展示");
   assert.equal(translate("en", "settings.collapse.nextInput"), "On next message");
   assert.equal(translate("zh", "settings.foldedReplies.final"), "仅最终回答");

@@ -29,7 +29,9 @@ import {
   INITIAL_REASONING_LEVELS,
   THINKING_LEVELS,
   acceptedValue,
+  catalogReasoningEntries,
   defaultValue,
+  isReasoningDisabled,
   levelsOnlyApi,
   outsideLevels,
   readEntries,
@@ -240,14 +242,21 @@ function ProviderFold({
 /**
  * Edit one model's `reasoningEfforts`: a switch, then one row per level pairing
  * the picker id with the wire value sent for it. Off may leave its value empty.
+ *
+ * A catalog model starts with its built-in DSH levels shown and the switch on,
+ * without storing an override. Switching off writes `false`; switching on
+ * again clears the override so the catalog applies. Editing a built-in row
+ * materializes it as a stored dict.
  */
 function ModelReasoningField({
+  providerId,
   model,
   position,
   levelsOnly,
   disabled,
   onChange,
 }: {
+  providerId: string;
   model: ProviderModel;
   /** One-based row position for accessible names. */
   position: number;
@@ -256,18 +265,30 @@ function ModelReasoningField({
   onChange: (model: ProviderModel) => void;
 }) {
   const { t } = useLocale();
-  const entries = readEntries(model.reasoningEfforts);
+  const stored = readEntries(model.reasoningEfforts);
+  const catalogEntries = catalogReasoningEntries(providerId, model.id);
+  // Absent means inherit: the catalog map is already in force, so the switch
+  // reads on without a stored override. `false` stays a real disable.
+  const inheritsCatalog =
+    stored === undefined &&
+    !isReasoningDisabled(model.reasoningEfforts) &&
+    catalogEntries !== undefined;
+  const entries = stored ?? (inheritsCatalog ? catalogEntries : undefined);
   const [typing, setTyping] = useState<{ level: string; text: string } | undefined>(
     undefined,
   );
   const label = `${t("provider.reasoning")} ${String(position)}`;
   const used = entries?.map(([level]) => level) ?? [];
 
-  const write = (next: ReasoningEntries | undefined) => {
+  const write = (next: ReasoningEntries | false | undefined) => {
+    if (next === false) {
+      onChange({ ...model, reasoningEfforts: false });
+      return;
+    }
     if (next === undefined) {
-      const copy = { ...model };
-      delete copy.reasoningEfforts;
-      onChange(copy);
+      // Explicit undefined, not a deleted key: updateModel spreads the patch
+      // onto the row, so a missing key would keep a stored override.
+      onChange({ ...model, reasoningEfforts: undefined });
       return;
     }
     onChange({ ...model, reasoningEfforts: Object.fromEntries(next) });
@@ -352,12 +373,12 @@ function ModelReasoningField({
   ).map((level) => [level, defaultValue(level)] as [string, string | null]);
 
   const refused =
-    entries?.some(([level, wire]) => !acceptedValue(level, wire)) === true;
+    stored?.some(([level, wire]) => !acceptedValue(level, wire)) === true;
   const missingLevel =
-    entries !== undefined && !used.some((level) => level !== "off");
+    stored !== undefined && !stored.some(([level]) => level !== "off");
   const outside =
     levelsOnly &&
-    entries?.some(([level, wire]) => outsideLevels(level, wire)) === true;
+    stored?.some(([level, wire]) => outsideLevels(level, wire)) === true;
 
   return (
     <div className="model-reasoning" role="group" aria-label={label}>
@@ -380,7 +401,15 @@ function ModelReasoningField({
             aria-label={label}
             disabled={disabled}
             onChange={(event) => {
-              write(event.target.checked ? initialEntries : undefined);
+              if (event.target.checked) {
+                // Catalog reasoning is inherited by absence, so clearing an
+                // override restores the built-in map instead of freezing it.
+                write(catalogEntries === undefined ? initialEntries : undefined);
+              } else {
+                // A catalog-backable model is really disabled; a custom row
+                // only drops its declaration.
+                write(catalogEntries === undefined ? undefined : false);
+              }
             }}
           />
         </label>
@@ -454,6 +483,11 @@ function ModelReasoningField({
             <p className="provider-fetch-error">{t("provider.reasoningValueRequired")}</p>
           ) : missingLevel ? (
             <p className="provider-fetch-error">{t("provider.reasoningNeedsLevel")}</p>
+          ) : null}
+          {inheritsCatalog ? (
+            <p className="provider-field-hint">
+              {t("provider.reasoningCatalog")}
+            </p>
           ) : null}
           <button
             type="button"
@@ -972,6 +1006,7 @@ export function ProviderForm({
                             : t("provider.contextWindowUnknown")}
                       </span>
                       <ModelReasoningField
+                        providerId={draft.id}
                         model={model}
                         position={index + 1}
                         levelsOnly={levelsOnlyApi(api)}

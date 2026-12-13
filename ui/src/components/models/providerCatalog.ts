@@ -12,8 +12,8 @@ import type { ProviderModel, ProviderView } from "../../types";
 import {
   PROVIDER_CATALOG,
   type CatalogProvider,
-} from "./providerCatalog.generated";
-import type { CatalogModel } from "./providerModels.generated";
+} from "./providerCatalog.generated.ts";
+import type { CatalogModel } from "./providerModels.generated.ts";
 
 export type { CatalogModel, CatalogProvider };
 export { PROVIDER_CATALOG };

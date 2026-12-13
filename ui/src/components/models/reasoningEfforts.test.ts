@@ -4,6 +4,8 @@ import { translate } from "../../locale/translate.ts";
 import {
   INITIAL_REASONING_LEVELS,
   THINKING_LEVELS,
+  catalogReasoningEntries,
+  isReasoningDisabled,
   validateReasoningEfforts,
 } from "./reasoningEfforts.ts";
 
@@ -13,9 +15,40 @@ function model(reasoningEfforts: unknown) {
   return { id: "m", name: "M", reasoningEfforts } as never;
 }
 
-test("a custom model offers off, low, medium and high", () => {
-  assert.deepEqual([...THINKING_LEVELS], ["off", "low", "medium", "high"]);
-  assert.deepEqual([...INITIAL_REASONING_LEVELS], ["off", "low", "medium", "high"]);
+test("a custom model offers DSH's seven levels and seeds low through high", () => {
+  assert.deepEqual(
+    [...THINKING_LEVELS],
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  );
+  assert.deepEqual([...INITIAL_REASONING_LEVELS], ["low", "medium", "high"]);
+});
+
+test("catalog reasoning converts to editor entries without a stored override", () => {
+  assert.deepEqual(catalogReasoningEntries("opencode-go", "beam-contributor"), [
+    ["low", "low"],
+    ["medium", "medium"],
+    ["high", "high"],
+    ["xhigh", "xhigh"],
+    ["max", "max"],
+  ]);
+  assert.equal(catalogReasoningEntries("opencode-go", "no-such-model"), undefined);
+});
+
+test("a catalog off level keeps the wire spelling the catalog names", () => {
+  assert.deepEqual(catalogReasoningEntries("azure", "gpt-6-luna"), [
+    ["off", "none"],
+    ["low", "low"],
+    ["medium", "medium"],
+    ["high", "high"],
+    ["xhigh", "xhigh"],
+    ["max", "max"],
+  ]);
+});
+
+test("only false force-disables reasoning", () => {
+  assert.equal(isReasoningDisabled(false), true);
+  assert.equal(isReasoningDisabled(undefined), false);
+  assert.equal(isReasoningDisabled({ high: "high" }), false);
 });
 
 test("an absent or false declaration needs no levels", () => {

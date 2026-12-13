@@ -568,6 +568,8 @@ export const zh = {
   "provider.reasoningValue": "请求值",
   "provider.reasoningOffPlaceholder": "不发送",
   "provider.reasoningAdd": "+ 添加等级",
+  "provider.reasoningCatalog":
+    "内置 deepseek-harness 等级；编辑后会保存为覆盖。",
   "provider.reasoningRemove": "移除等级",
   "provider.reasoningValueRequired": "除“关闭”外，每个等级都需要非空的请求值。",
   "provider.reasoningNeedsLevel": "至少声明一个“关闭”以外的等级，或关闭推理。",
