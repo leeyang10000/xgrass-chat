@@ -54,3 +54,10 @@ opt-level = 3
 
 [profile.dev.package.xcap]
 opt-level = 3
+
+# PNG encode / decode, pixel conversion and the clipboard all live in
+# dependencies; unoptimized they are an order of magnitude slower and dominate
+# the confirm step in a dev build. Own crates stay debug, so compile times for
+# the code being edited are unchanged.
+[profile.dev.package."*"]
+opt-level = 3

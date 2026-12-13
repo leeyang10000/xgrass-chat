@@ -197,3 +197,31 @@ export function pixelCrop(
   const bottom = clamp(Math.round((rect.y + rect.height) * scaleY), top + 1, maxHeight)
   return { x: left, y: top, width: right - left, height: bottom - top }
 }
+
+/**
+ * Bytes in the confirm / save request header: `x`, `y`, `width`, `height` as
+ * little-endian u32. Rust reads them with `u32::from_le_bytes`, so the layout
+ * is platform independent.
+ */
+export const CROP_HEADER_BYTES = 16
+
+/**
+ * Encode the confirm / save request: the crop rectangle in the frozen frame's
+ * physical pixels, then the annotation layer's raw RGBA (or nothing when the
+ * crop has no annotations). Rust crops the BMP it already holds, so the 33MB
+ * frame never travels back through the IPC boundary and no PNG is encoded here.
+ */
+export function encodeCropRequest(
+  crop: Rect,
+  overlay: Uint8Array | null,
+): Uint8Array {
+  const bytes = overlay?.length ?? 0
+  const request = new Uint8Array(CROP_HEADER_BYTES + bytes)
+  const header = new DataView(request.buffer, 0, CROP_HEADER_BYTES)
+  header.setUint32(0, crop.x, true)
+  header.setUint32(4, crop.y, true)
+  header.setUint32(8, crop.width, true)
+  header.setUint32(12, crop.height, true)
+  if (overlay) request.set(overlay, CROP_HEADER_BYTES)
+  return request
+}
