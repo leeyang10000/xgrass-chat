@@ -2,11 +2,14 @@
 //! overlay window with drawing tools, then clipboard + composer attachment.
 //!
 //! Only the monitor under the cursor is captured. On Windows the pixels come
-//! from a GDI `BitBlt` into a top-down 32-bit DIB and are wrapped as a BMP,
-//! which the overlay loads through a custom protocol (`image/bmp`) and paints
-//! with `drawImage`. The overlay is created hidden at startup, so a hotkey
-//! press only has to position, feed the pixels and show an already painted
-//! window instead of booting a WebView2.
+//! from a GDI `BitBlt` into a top-down 32-bit DIB and are wrapped as a BMP. The
+//! overlay's webview is transparent and the DIB is blitted straight onto its
+//! window before it is shown, so the frozen desktop never has to enter
+//! Chromium: the webview only paints the dim mask and the tools above it. The
+//! 4K BMP is fetched and decoded lazily, and only when a crop really needs
+//! pixels (mosaic, confirm, save). Off Windows there is no native surface to
+//! paint, so the page decodes the BMP served through the custom protocol
+//! (`image/bmp`) after the reveal.
 //!
 //! The overlay is desktop-only; the browser shell never creates it. Unlike the
 //! notes port, the accelerator lives in the chat SQLite settings
@@ -19,6 +22,8 @@ use std::{
         Arc, Mutex,
     },
 };
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -45,6 +50,10 @@ const SAVE_ERROR_EVENT: &str = "screenshot-save-error";
 /// React handlers never mounted, otherwise a full-screen always-on-top window
 /// would swallow the desktop. Alt+F4 hits `CloseRequested` and is handled in
 /// `main` instead of being disabled.
+///
+/// `__XGRASS_SCREENSHOT_NATIVE` tells the page whether the frozen desktop is
+/// already on the window surface (Windows), in which case its own background
+/// must stay transparent and the BMP can wait for mosaic / confirm.
 const INIT_SCRIPT: &str = r#"
   window.__XGRASS_SCREENSHOT = true;
   window.addEventListener('keydown', function (event) {
@@ -59,6 +68,33 @@ const INIT_SCRIPT: &str = r#"
     } catch (error) {}
   }, true);
 "#;
+
+/// Handle of the running app, so the overlay's `WM_PAINT` subclass can read the
+/// frozen BMP without going through IPC. Set once in [`init`].
+#[cfg(windows)]
+static OVERLAY_APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Distinct from the tray subclass id in `main`.
+#[cfg(windows)]
+const OVERLAY_SUBCLASS_ID: usize = 0x5343;
+
+/// The init script with the platform flag prepended: only Windows paints the
+/// frozen desktop onto the window itself. The `ss-native` class and inline
+/// transparent background are applied here so they exist before CSS/React boot
+/// and cannot flash an opaque backdrop over the GDI frame.
+fn init_script() -> String {
+    let native = if cfg!(windows) { "true" } else { "false" };
+    format!(
+        r#"
+window.__XGRASS_SCREENSHOT_NATIVE = {native};
+if (window.__XGRASS_SCREENSHOT_NATIVE) {{
+  document.documentElement.classList.add('ss-native');
+  document.documentElement.style.background = 'transparent';
+}}
+{INIT_SCRIPT}
+"#
+    )
+}
 
 /// The frozen desktop: a BMP for the monitor under the cursor plus the
 /// geometry that maps it back to that screen.
@@ -121,8 +157,8 @@ pub struct ScreenshotState {
     frame: Mutex<Option<Captured>>,
     /// When the hotkey fired, for the latency log.
     started: Mutex<Option<std::time::Instant>>,
-    /// Bumped for every capture so a stale reveal watchdog can tell that its
-    /// frame is no longer the current one.
+    /// Bumped for every capture: cache-busts the frame URL and tells an
+    /// in-flight decode that its pixels are stale.
     generation: AtomicU64,
     /// True from the moment a capture starts until the overlay hides again.
     active: AtomicBool,
@@ -159,6 +195,10 @@ fn stored_shortcut(app: &AppHandle) -> String {
 
 /// Create the hidden overlay window and register the stored hotkey.
 pub fn init(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let _ = OVERLAY_APP.set(app.clone());
+    }
     match create_window(app) {
         Ok(window) => {
             let _ = window.hide();
@@ -181,23 +221,129 @@ pub fn init(app: &AppHandle) {
 fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     // `App` resolves to the Vite dev server under `tauri dev` and to the
     // bundled asset directory in a release build.
-    WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("screenshot.html".into()))
-        .title("截图")
-        .decorations(false)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .skip_taskbar(true)
-        .shadow(false)
-        .always_on_top(true)
-        .visible(false)
-        .focused(false)
-        .initialization_script(INIT_SCRIPT)
-        .build()
+    #[allow(unused_mut)]
+    let mut builder =
+        WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("screenshot.html".into()))
+            .title("截图")
+            .decorations(false)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .skip_taskbar(true)
+            .shadow(false)
+            .always_on_top(true)
+            .visible(false)
+            .focused(false)
+            .initialization_script(init_script());
+    // Windows: `transparent` is what makes wry give the WebView2 controller a
+    // transparent background. The window itself is made opaque again right
+    // after creation, so the frozen desktop blitted onto it stays visible
+    // through the page.
+    #[cfg(windows)]
+    {
+        builder = builder.transparent(true);
+    }
+    let window = builder.build()?;
+    #[cfg(windows)]
+    {
+        make_window_opaque(&window);
+        install_surface_subclass(&window);
+    }
+    Ok(window)
 }
 
-/// Capture the desktop, then hand the frame to the hidden overlay. The window
-/// only becomes visible after the overlay has painted the pixels.
+/// Tauri creates a `transparent` window with DWM blur-behind covering the whole
+/// client area. That makes every client pixel translucent, including plain GDI
+/// pixels whose alpha byte is zero, so a DIB blit would be invisible. Only the
+/// webview needs the transparent surface; turning the window back to opaque
+/// lets its alpha blend against the frozen frame instead of the desktop.
+#[cfg(windows)]
+fn make_window_opaque(window: &tauri::WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{DwmEnableBlurBehindWindow, DWM_BB_ENABLE, DWM_BLURBEHIND};
+
+    let Ok(hwnd) = window.hwnd() else { return };
+    let attributes = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE,
+        fEnable: false.into(),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = DwmEnableBlurBehindWindow(hwnd, &attributes);
+    }
+}
+
+/// Keep the frozen DIB on the window across `WM_PAINT` / `WM_ERASEBKGND`. A
+/// one-shot `SetDIBitsToDevice` before `show()` is wiped by the class brush
+/// the moment the window becomes visible, which would leave an empty opaque
+/// host behind the transparent WebView2.
+#[cfg(windows)]
+fn install_surface_subclass(window: &tauri::WebviewWindow) {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+
+    let Ok(hwnd) = window.hwnd() else { return };
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(overlay_paint_proc), OVERLAY_SUBCLASS_ID, 0);
+    }
+}
+
+/// Paint the current frozen BMP onto `dc`. Returns whether anything was drawn.
+/// `try_lock` so a `WM_PAINT` that sneaks in while `present` is already
+/// blitting cannot deadlock the UI thread.
+#[cfg(windows)]
+fn paint_overlay_dc(dc: windows::Win32::Graphics::Gdi::HDC) -> bool {
+    let Some(app) = OVERLAY_APP.get() else {
+        return false;
+    };
+    let Some(state) = app.try_state::<ScreenshotState>() else {
+        return false;
+    };
+    let frame = match state.frame.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    match frame.as_ref() {
+        Some(captured) => blit_dib_to_dc(dc, &captured.bmp).is_ok(),
+        None => false,
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn overlay_paint_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_ERASEBKGND, WM_PAINT};
+
+    if message == WM_ERASEBKGND {
+        let dc = HDC(wparam.0 as *mut std::ffi::c_void);
+        if paint_overlay_dc(dc) {
+            return LRESULT(1);
+        }
+    }
+    if message == WM_PAINT {
+        // BeginPaint here so tao's DefWindowProc cannot erase the DIB with the
+        // class brush. Skip DefSubclassProc: a second BeginPaint is illegal.
+        let mut paint = PAINTSTRUCT::default();
+        let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+        let _ = paint_overlay_dc(dc);
+        unsafe {
+            let _ = EndPaint(hwnd, &paint);
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Capture the desktop, then blit the frame onto the hidden overlay and show it
+/// right away; the webview only adds the mask and tools afterwards.
 pub fn start(app: &AppHandle) {
     let state = app.state::<ScreenshotState>();
     if state.active.swap(true, Ordering::SeqCst) {
@@ -248,9 +394,10 @@ fn ensure_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     }
 }
 
-/// Park the still-hidden overlay over the captured monitor and publish the
-/// frame. The overlay calls [`screenshot_shown`] once the pixels are on its
-/// canvas, which is what makes the window appear without a size flash.
+/// Park the still-hidden overlay over the captured monitor, publish the frame,
+/// paint the DIB onto the window surface and show it. The webview on top is
+/// transparent, so revealing the overlay costs one GDI blit instead of letting
+/// Chromium fetch, decode and paint 33MB before the user sees anything.
 fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, generation: u64) {
     let Some(window) = ensure_window(app) else {
         state.active.store(false, Ordering::SeqCst);
@@ -275,64 +422,69 @@ fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, gen
         "screenshot: overlay staged {width}x{height} at {},{}",
         origin.0, origin.1
     );
-    // The frame is already in state; the event only tells the overlay to fetch it.
-    let _ = window.emit(READY_EVENT, ());
 
-    // Safety net: if the page fails before reporting the paint, the overlay
-    // would stay hidden while the hotkey stays blocked. Reveal it anyway so the
-    // page's own Escape / right-click handlers can close it.
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let state = app.state::<ScreenshotState>();
+    // Runs on the event loop, so the hide / move / resize above are already
+    // applied when the DIB is drawn and the window is shown.
+    let handle = app.clone();
+    let window_for_main = window.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let state = handle.state::<ScreenshotState>();
+        // A cancel (or a newer capture) may have landed while this closure was
+        // queued; never reveal a stale frame.
         if state.generation.load(Ordering::SeqCst) != generation
             || !state.active.load(Ordering::SeqCst)
         {
             return;
         }
-        let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
-            return;
+        // Re-assert the opaque window right before painting: the frozen DIB has
+        // no per-pixel alpha, so a blur-behind surface would swallow it.
+        #[cfg(windows)]
+        make_window_opaque(&window_for_main);
+        let blit = {
+            let frame = lock(&state.frame);
+            match frame.as_ref() {
+                Some(captured) => native_blit(&window_for_main, &captured.bmp),
+                None => Ok(std::time::Duration::ZERO),
+            }
         };
-        if window.is_visible().unwrap_or(false) {
-            return;
+        match blit {
+            Ok(elapsed) => eprintln!("screenshot: native blit in {elapsed:?}"),
+            Err(error) => eprintln!("screenshot: native blit failed: {error}"),
         }
-        eprintln!("screenshot: overlay never reported paint, revealing it anyway");
+
+        // Show even when the blit failed: the page can still paint its mask and
+        // tools, and the user can cancel instead of being stuck on a hotkey.
+        let _ = window_for_main.show();
+        let _ = window_for_main.set_focus();
+        // Force a paint through the subclass so DWM composites the DIB after
+        // ShowWindow, not the class brush that would otherwise win the first
+        // WM_PAINT.
+        #[cfg(windows)]
+        if let Ok(hwnd) = window_for_main.hwnd() {
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+        }
+        let elapsed = lock(&state.started)
+            .as_ref()
+            .map(|started| started.elapsed());
+        eprintln!(
+            "screenshot: overlay visible{}",
+            elapsed
+                .map(|elapsed| format!(" after {elapsed:?}"))
+                .unwrap_or_default()
+        );
+
+        // The frame is already in state; the event only asks the overlay for
+        // its metadata (window rects, cursor) so it can paint the mask.
+        let _ = window_for_main.emit(READY_EVENT, ());
+    }) {
+        eprintln!("screenshot: cannot reach the event loop, showing as is: {error}");
         let _ = window.show();
         let _ = window.set_focus();
-    });
-}
-
-/// Reveal the overlay after the frozen desktop has been painted. `painted_ms`
-/// is the overlay side fetch+decode+draw duration, for the latency log.
-#[tauri::command]
-pub fn screenshot_shown(
-    app: AppHandle,
-    state: State<'_, ScreenshotState>,
-    painted_ms: Option<u64>,
-) {
-    if !state.active.load(Ordering::SeqCst) {
-        return;
+        let _ = window.emit(READY_EVENT, ());
     }
-    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
-        return;
-    };
-    let _ = window.set_always_on_top(true);
-    // Size while still hidden, then again after show: moving onto another
-    // monitor makes Windows re-suggest a size for the new DPI.
-    refit(&app);
-    let _ = window.show();
-    let _ = window.set_focus();
-    refit(&app);
-    let elapsed = lock(&state.started)
-        .as_ref()
-        .map(|started| started.elapsed());
-    eprintln!(
-        "screenshot: overlay visible{} (fetch+bitmap+draw {}ms)",
-        elapsed
-            .map(|elapsed| format!(" after {elapsed:?}"))
-            .unwrap_or_default(),
-        painted_ms.unwrap_or(0)
-    );
 }
 
 /// Re-apply the captured desktop geometry after a DPI / resize event.
@@ -469,7 +621,17 @@ pub fn protocol_response(
     let bmp = if request.uri().path().ends_with("/frame") {
         let state = app.state::<ScreenshotState>();
         let frame = lock(&state.frame);
-        frame.as_ref().map(|captured| captured.bmp.clone())
+        frame.as_ref().map(|captured| {
+            // GDI leaves the fourth byte at zero. BMP BI_RGB has no alpha
+            // channel, but normalizing it keeps decoders that inspect it from
+            // treating the frame as transparent. This is the lazy decode path
+            // (mosaic / confirm), never the hot reveal.
+            let mut bmp = captured.bmp.clone();
+            for pixel in bmp[54..].as_chunks_mut::<4>().0 {
+                pixel[3] = 0xFF;
+            }
+            bmp
+        })
     } else {
         None
     };
@@ -622,13 +784,93 @@ fn capture_bmp(
         }
     }
 
-    // GDI leaves the fourth byte at zero. BMP BI_RGB has no alpha channel, but
-    // normalizing it keeps decoders that inspect it from treating the frame as
-    // transparent.
-    for pixel in bmp[54..].chunks_exact_mut(4) {
-        pixel[3] = 0xFF;
-    }
+    // GDI leaves the fourth byte at zero. BMP BI_RGB has no alpha channel, so
+    // the decoders never see it as premultiplied; it is normalized only when
+    // the BMP is actually served (`protocol_response`), keeping this hot path
+    // off 8M pixels.
     Ok(bmp)
+}
+
+/// Paint the frozen BMP onto a device context. `SetDIBitsToDevice` reads the
+/// BMP's pixel payload in place, so this adds no copy on top of the capture.
+#[cfg(windows)]
+fn blit_dib_to_dc(dc: windows::Win32::Graphics::Gdi::HDC, bmp: &[u8]) -> Result<(), String> {
+    use std::{ffi::c_void, mem::size_of};
+
+    use windows::Win32::Graphics::Gdi::{
+        SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    const HEADER: usize = 54;
+    let header = bmp.get(..HEADER).ok_or("截图数据不完整")?;
+    let width = i32::from_le_bytes(header[18..22].try_into().map_err(|_| "截图头损坏")?);
+    // Negative height means top-down, which is what `capture_bmp` writes.
+    let signed_height = i32::from_le_bytes(header[22..26].try_into().map_err(|_| "截图头损坏")?);
+    let height = signed_height.unsigned_abs();
+    if width <= 0 || height == 0 {
+        return Err("截图尺寸无效".into());
+    }
+    let expected = width as usize * height as usize * 4;
+    let pixels = bmp.get(HEADER..HEADER + expected).ok_or("截图数据不完整")?;
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: signed_height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: expected as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let lines = unsafe {
+        SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            width as u32,
+            height,
+            0,
+            0,
+            0,
+            height,
+            pixels.as_ptr() as *const c_void,
+            &info,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return Err("GDI 拒绝绘制截图".into());
+    }
+    Ok(())
+}
+
+/// Blit the frame onto the overlay window. The page paints transparently above
+/// it, so everything drawn here shows through the webview.
+#[cfg(windows)]
+fn native_blit(window: &tauri::WebviewWindow, bmp: &[u8]) -> Result<std::time::Duration, String> {
+    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    let started = std::time::Instant::now();
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    if dc.is_invalid() {
+        return Err("无法获取截图窗口画布".into());
+    }
+    let result = blit_dib_to_dc(dc, bmp);
+    unsafe { ReleaseDC(Some(hwnd), dc) };
+    result?;
+    Ok(started.elapsed())
+}
+
+/// Off Windows the frozen desktop never reaches the window surface; the page
+/// decodes the protocol BMP right after the reveal instead.
+#[cfg(not(windows))]
+fn native_blit(_window: &tauri::WebviewWindow, _bmp: &[u8]) -> Result<std::time::Duration, String> {
+    Ok(std::time::Duration::ZERO)
 }
 
 /// Non-Windows fallback: capture through xcap and convert RGBA to BMP BGRA.
@@ -1316,8 +1558,12 @@ fn file_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bmp_header, canonical_shortcut, clip_to_monitor, WindowRect, DEFAULT_SCREENSHOT_SHORTCUT,
+        bmp_header, bmp_skeleton, canonical_shortcut, clip_to_monitor, WindowRect,
+        DEFAULT_SCREENSHOT_SHORTCUT,
     };
+
+    #[cfg(windows)]
+    use super::blit_dib_to_dc;
 
     #[test]
     fn bmp_header_describes_a_32bit_top_down_image() {
@@ -1404,5 +1650,59 @@ mod tests {
         assert_eq!(canonical_shortcut("alt+a+b"), None);
         assert_eq!(canonical_shortcut("alt+shift"), None);
         assert_eq!(canonical_shortcut("alt+esc"), None);
+    }
+
+    /// `SetDIBitsToDevice` must keep the top-down pixel order `capture_bmp`
+    /// writes, otherwise the frozen desktop would be revealed upside down.
+    #[cfg(windows)]
+    #[test]
+    fn blits_the_top_down_dib_in_screen_order() {
+        use std::{ffi::c_void, mem::size_of, slice};
+
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+            SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+        };
+
+        let mut bmp = bmp_skeleton(2, 2);
+        // Top row: blue, green. Bottom row: red, white (BGRA).
+        bmp.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0]);
+
+        unsafe {
+            let screen = GetDC(None);
+            assert!(!screen.is_invalid());
+            let memory = CreateCompatibleDC(Some(screen));
+            assert!(!memory.is_invalid());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 2,
+                    biHeight: -2,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: 2 * 2 * 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("destination DIB");
+            assert!(!bits.is_null());
+            let previous = SelectObject(memory, HGDIOBJ(dib.0));
+            blit_dib_to_dc(memory, &bmp).expect("blit");
+
+            let painted = slice::from_raw_parts(bits as *const u8, 16);
+            for (actual, expected) in painted.chunks_exact(4).zip(bmp[54..].chunks_exact(4)) {
+                // GDI leaves the alpha byte alone, so only the colour matters.
+                assert_eq!(&actual[..3], &expected[..3]);
+            }
+
+            let _ = SelectObject(memory, previous);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+        }
     }
 }
