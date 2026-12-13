@@ -41,12 +41,12 @@ impl Tool for SummaryTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "summary",
-            "Publish the complete user-facing answer as markdown. Call this and promote before finishing; summary alone does not complete the task.",
+            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. Call this and promote before finishing; summary alone does not complete the task.",
             json!({
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "description": "One-line task title." },
-                    "summary": { "type": "string", "description": "Complete user-visible markdown: the full answer with numbers, comparisons and conclusions." },
+                    "title": { "type": "string", "description": "Short plain-language topic label (not a formal report banner unless delivering a report)." },
+                    "summary": { "type": "string", "description": "Self-contained user-visible markdown (never a pointer to a workspace file), scaled to the task's depth: 2-4 direct sentences for a quick check, a focused explanation for a follow-up, or a structured report with numbers, comparisons and conclusions only when explicitly requested." },
                     "files": {
                         "type": "array",
                         "description": "Only deliverables the user must open separately (Office documents, spreadsheets, slide decks, images). Leave empty for ordinary query results.",
@@ -113,7 +113,7 @@ impl Tool for PromoteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "promote",
-            "Record whether this task produced a durable class improvement. Call after summary. no_change=true is valid when nothing should change. Any change applies only to the next task.",
+            "Record whether this task produced a durable class improvement. Call after summary. Pass no_change=true for routine Q&A tasks; never promote task-specific answer length or report templates into a shared class. Any change applies only to the next task.",
             json!({
                 "type": "object",
                 "properties": {
@@ -157,5 +157,62 @@ impl Tool for PromoteTool {
             ),
             Err(message) => ToolOutcome::failure("promote", "PROMOTE_FAILED", message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubSummary;
+
+    #[async_trait]
+    impl SummaryBackend for StubSummary {
+        async fn record_summary(
+            &self,
+            _title: &str,
+            _summary: &str,
+            _files: Value,
+        ) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+    }
+
+    struct StubPromote;
+
+    #[async_trait]
+    impl PromoteBackend for StubPromote {
+        async fn promote(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn summary_schema_scales_to_task_depth() {
+        let schema = SummaryTool::new(Arc::new(StubSummary)).schema();
+        assert!(schema
+            .description
+            .contains("matched to the task's requested depth"));
+        let summary = schema.parameters["properties"]["summary"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(summary.contains("scaled to the task's depth"));
+        assert!(summary.contains("2-4 direct sentences for a quick check"));
+        assert!(summary.contains("only when explicitly requested"));
+        let title = schema.parameters["properties"]["title"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(title.contains("not a formal report banner"));
+    }
+
+    #[test]
+    fn promote_schema_keeps_blueprints_depth_neutral() {
+        let schema = PromoteTool::new(Arc::new(StubPromote)).schema();
+        assert!(schema
+            .description
+            .contains("no_change=true for routine Q&A tasks"));
+        assert!(schema
+            .description
+            .contains("never promote task-specific answer length"));
     }
 }
