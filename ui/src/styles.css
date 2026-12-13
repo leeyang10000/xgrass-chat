@@ -25,6 +25,8 @@
   --composer-shadow: 0 10px 38px rgba(17, 24, 39, 0.08), 0 1px 2px rgba(17, 24, 39, 0.04);
   --focus-ring: 0 0 0 3px color-mix(in srgb, var(--blue) 16%, transparent);
   --radius: 18px;
+  --window-chrome-radius: 0px;
+  --window-radius: 0px;
   --chat-font-size: 14px;
   --mono: "SFMono-Regular", "Cascadia Code", "Consolas", "Liberation Mono", monospace;
   --sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "IBM Plex Sans",
@@ -321,6 +323,17 @@ button {
     var(--bg);
 }
 
+/* The desktop shell clips its content to the native window radius so the
+   close-button hover and the rest of the chrome follow the OS border. The web
+   build keeps square corners. */
+html.tauri,
+html.tauri body,
+html.tauri #root,
+html.tauri .app {
+  border-radius: var(--window-radius);
+  overflow: hidden;
+}
+
 /* ---------------------------------------------------------------- top bar */
 
 .topbar {
@@ -411,6 +424,19 @@ button {
 .window-btn:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
+}
+
+/* The close button sits flush against the window edge and only rounds the
+   corner the native window rounds. */
+html.tauri .topbar {
+  padding-right: 0;
+}
+
+.window-btn-close {
+  width: 46px;
+  height: 100%;
+  border-radius: 0;
+  border-top-right-radius: var(--window-radius);
 }
 
 .window-btn-close:hover {
