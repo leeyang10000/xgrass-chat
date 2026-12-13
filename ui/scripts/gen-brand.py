@@ -17,8 +17,12 @@ Outputs
   ui/public/favicon.svg        web favicon (same SVG)
   src-tauri/icons/icon.png     512x512 app icon
   src-tauri/icons/icon.ico     16..256 multi-size app icon
+  src-tauri/icons/32x32.png    Linux .deb
+  src-tauri/icons/128x128.png  Linux .deb
+  src-tauri/icons/128x128@2x.png  Linux .deb (256px)
   src-tauri/icons/tray.png     32x32 tray icon
   src-tauri/icons/tray.ico     16..48 multi-size tray icon
+  icon.icns                    generate with `npx tauri icon src-tauri/icons/icon.png`
 
 Run:  python ui/scripts/gen-brand.py   (needs Pillow; no SVG renderer required)
 """
@@ -231,6 +235,13 @@ def main():
 
     render(512, margin=0.03).save(icons / "icon.png")
     save_ico(icons / "icon.ico", [16, 24, 32, 48, 64, 128, 256])
+    # Sizes required by the Linux .deb bundle. `npx tauri icon` writes these
+    # too, but keeping them here means re-running the brand script alone does
+    # not leave stale small icons behind. icon.icns still comes from
+    # `npx tauri icon` (it needs the full macOS iconset).
+    render(32, margin=0.03).save(icons / "32x32.png")
+    render(128, margin=0.03).save(icons / "128x128.png")
+    render(256, margin=0.03).save(icons / "128x128@2x.png")
     render(32).save(icons / "tray.png")
     save_ico(icons / "tray.ico", [16, 20, 24, 32, 48])
     print("brand assets written")

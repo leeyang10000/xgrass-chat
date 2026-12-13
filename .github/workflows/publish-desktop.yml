@@ -1,0 +1,140 @@
+name: Publish desktop release
+
+# 手动触发：Actions → Publish desktop release → Run workflow。
+# 版本取自 src-tauri/tauri.conf.json 的 version；可选 Windows / macOS / Linux。
+# 所有平台追加到同一个 GitHub Release（tag desktop-v<version>）。
+# 同一 tag 可能被覆盖/追加，发新版本先改 version；macOS 未签名，无法通过公证。
+# 安装包自带前端快照，窗口可离线打开；聊天仍需要配置模型和网络。
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: "Build Windows NSIS installer"
+        required: true
+        default: true
+        type: boolean
+      macos:
+        description: "Build macOS DMG"
+        required: true
+        default: true
+        type: boolean
+      linux:
+        description: "Build Ubuntu .deb"
+        required: true
+        default: true
+        type: boolean
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: true
+        default: false
+        type: boolean
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Build matrix
+        id: matrix
+        env:
+          WINDOWS: ${{ inputs.windows }}
+          MACOS: ${{ inputs.macos }}
+          LINUX: ${{ inputs.linux }}
+        run: |
+          python3 << 'PY'
+          import json, os
+          include = []
+          if os.environ.get("WINDOWS") == "true":
+              include.append({"platform": "windows-latest", "args": "--bundles nsis"})
+          if os.environ.get("MACOS") == "true":
+              include.append({"platform": "macos-latest", "args": "--bundles dmg"})
+          if os.environ.get("LINUX") == "true":
+              include.append({"platform": "ubuntu-latest", "args": "--bundles deb"})
+          if not include:
+              raise SystemExit("Select at least one platform")
+          matrix = json.dumps({"include": include})
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={matrix}\n")
+          print(matrix)
+          PY
+
+  release:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libxcb1-dev \
+            libxrandr-dev \
+            libgbm-dev \
+            libegl-dev \
+            libwayland-dev \
+            libdrm-dev
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+          package_json_file: ui/package.json
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install UI dependencies
+        run: pnpm --dir ui install --frozen-lockfile
+
+      - name: Build and release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: desktop-v__VERSION__
+          releaseName: Xgrass Chat v__VERSION__
+          releaseBody: |
+            Installers for Xgrass Chat v__VERSION__ (from `src-tauri/tauri.conf.json`).
+            The installer includes a UI snapshot so the window opens offline. Chat
+            still needs a configured provider and network access.
+
+            - Windows x64: NSIS `xgrass-chat_<version>_x64-setup.exe` (per-machine install; needs admin and defaults to `C:\Program Files\xgrass-chat`)
+            - macOS Apple Silicon: unsigned `.dmg`. Gatekeeper will block a double-click; right-click the app → Open (or `xattr -cr /Applications/xgrass-chat.app` after copying it out of the disk image).
+            - Ubuntu x64: `.deb` linked against Ubuntu 24.04 glibc. Install on 24.04+; Ubuntu 22.04 may refuse it.
+
+            The screenshot overlay is most complete on Windows. macOS and Linux
+            fall back to xcap, so some capture/window-picking details differ.
+          releaseDraft: ${{ inputs.draft }}
+          prerelease: false
+          args: ${{ matrix.args }}
