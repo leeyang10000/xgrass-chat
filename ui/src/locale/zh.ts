@@ -140,10 +140,17 @@ export const zh = {
     "这些能力只给子智能体（worker），主智能体永远看不到。主智能体可以要求子智能体使用它们，但不能自己打开网页或操作桌面。",
   "settings.capabilities.browser.title": "浏览器",
   "settings.capabilities.browser.hint":
-    "每个子任务通过 Playwright 获得独立的 Chromium；Cookie、下载和页面不会跨任务保留。",
+    "子任务通过 Playwright 使用独立 Chromium，同一时间最多两台。开启“记住登录”时使用 xgrass 自己的浏览器资料（不是你的日常 Chrome）；每台关闭时都会保存登录，后关的会覆盖先关的。多页面请用标签页；第一次登录请关闭无头运行。",
   "settings.capabilities.browser.headless": "无头运行",
   "settings.capabilities.browser.headlessHint":
-    "推荐开启。关闭后可以在任务运行时看到浏览器窗口。",
+    "推荐开启。关闭后可以在任务运行时看到浏览器窗口，也方便第一次手动登录。",
+  "settings.capabilities.browser.persistLogin": "记住浏览器登录",
+  "settings.capabilities.browser.persistLoginHint":
+    "用 xgrass 自己的浏览器资料跨任务记住登录，不是你的日常 Chrome。最多两台并行，关掉时都会写回保存；关闭后任务结束即丢弃浏览器数据。",
+  "settings.capabilities.browser.clearProfile": "清除保存的登录",
+  "settings.capabilities.browser.clearProfileHint":
+    "删除已保存的浏览器资料和所有登录。有子任务正在使用浏览器时无法清除。",
+  "settings.capabilities.browser.clearProfileDone": "已清除保存的浏览器登录。",
   "settings.capabilities.browser.status": "组件状态",
   "settings.capabilities.browser.state.not-installed": "未安装",
   "settings.capabilities.browser.state.installing":

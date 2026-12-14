@@ -25,6 +25,9 @@ export function CapabilitiesSection({
   const [executablePath, setExecutablePath] = useState(
     settings.browserExecutablePath || "",
   );
+  const [persistLogin, setPersistLogin] = useState(
+    settings.browserPersistLogin ?? true,
+  );
   const [cuaEnabled, setCuaEnabled] = useState(settings.cuaEnabled ?? false);
   const [cuaSystemInput, setCuaSystemInput] = useState(
     settings.cuaAllowSystemInput ?? false,
@@ -35,21 +38,28 @@ export function CapabilitiesSection({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [status, setStatus] = useState(settings.browserStatus);
+  const [profileBusy, setProfileBusy] = useState(
+    settings.browserProfileBusy ?? false,
+  );
   const busyRef = useRef(false);
 
   useEffect(() => {
     setBrowserEnabled(settings.browserEnabled ?? false);
     setBrowserHeadless(settings.browserHeadless ?? true);
     setExecutablePath(settings.browserExecutablePath || "");
+    setPersistLogin(settings.browserPersistLogin ?? true);
     setCuaEnabled(settings.cuaEnabled ?? false);
     setCuaSystemInput(settings.cuaAllowSystemInput ?? false);
     setStatus(settings.browserStatus);
+    setProfileBusy(settings.browserProfileBusy ?? false);
     setCuaStatus(settings.cuaStatus);
     setAllowedApps(settings.cuaAllowedApps ?? []);
   }, [
     settings.browserEnabled,
     settings.browserHeadless,
     settings.browserExecutablePath,
+    settings.browserPersistLogin,
+    settings.browserProfileBusy,
     settings.cuaEnabled,
     settings.cuaAllowSystemInput,
     settings.browserStatus,
@@ -100,12 +110,37 @@ export function CapabilitiesSection({
       setBrowserEnabled(saved.browserEnabled ?? false);
       setBrowserHeadless(saved.browserHeadless ?? true);
       setExecutablePath(saved.browserExecutablePath || "");
+      setPersistLogin(saved.browserPersistLogin ?? true);
+      setProfileBusy(saved.browserProfileBusy ?? false);
       setCuaEnabled(saved.cuaEnabled ?? false);
       setCuaSystemInput(saved.cuaAllowSystemInput ?? false);
       setCuaStatus(saved.cuaStatus);
       setAllowedApps(saved.cuaAllowedApps ?? []);
     } catch (saveError) {
       setError((saveError as Error)?.message || String(saveError));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const clearProfile = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const saved = await transport.clearBrowserProfile();
+      if (saved) {
+        onSaved(saved);
+        setStatus(saved.browserStatus);
+        setPersistLogin(saved.browserPersistLogin ?? true);
+        setProfileBusy(saved.browserProfileBusy ?? false);
+      }
+      setNotice(t("settings.capabilities.browser.clearProfileDone"));
+    } catch (clearError) {
+      setError((clearError as Error)?.message || String(clearError));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -163,6 +198,45 @@ export function CapabilitiesSection({
                   void persist({ browserHeadless: next });
                 }}
               />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.browser.persistLogin")}
+                </h3>
+                <p className="settings-hint">
+                  {t("settings.capabilities.browser.persistLoginHint")}
+                </p>
+              </div>
+              <SettingsSwitch
+                checked={persistLogin}
+                disabled={busy}
+                label={t("settings.capabilities.browser.persistLogin")}
+                onChange={(next) => {
+                  setPersistLogin(next);
+                  void persist({ browserPersistLogin: next });
+                }}
+              />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.browser.clearProfile")}
+                </h3>
+                <p className="settings-hint">
+                  {t("settings.capabilities.browser.clearProfileHint")}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="settings-cancel"
+                disabled={busy || profileBusy}
+                onClick={() => void clearProfile()}
+              >
+                {t("settings.capabilities.browser.clearProfile")}
+              </button>
             </div>
 
             <div className="settings-row">

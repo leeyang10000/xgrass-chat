@@ -3,9 +3,15 @@
 //! The browser is a worker-only capability. `@playwright/mcp` is pinned and
 //! installed with the app's own Node under `data_dir/runtime/browser-mcp`;
 //! Chromium lives under `data_dir/runtime/browsers`. Every task gets its own
-//! `McpManager` (see `subagent_backend`), so two concurrent tasks never share
-//! cookies, downloads or a browser process.
+//! `McpManager` (see `subagent_backend`) and its own working copy of the app's
+//! browser profile under `data_dir/runtime/browser-profile-live/{taskId}`.
+//!
+//! The seed profile (`data_dir/runtime/browser-profile`) is never opened by
+//! Chromium: each task copies it at start, and every persistent task writes its
+//! copy back (replacing the seed whole) when the browser has closed. Writes are
+//! serialized by [`BrowserRuntime::commit_lock`]; the last close wins.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,7 +30,9 @@ use crate::runtime::{ensure_node_runtime, find_named_file, RuntimeLayout};
 /// Upgrade procedure:
 /// 1. `npm view @playwright/mcp version` and read its README `--help`.
 /// 2. Re-check the flags used in [`playwright_config`] (especially
-///    `--isolated`, `--headless`, `--output-dir`, `--executable-path`).
+///    `--isolated`, `--user-data-dir`, `--headless`, `--output-dir`,
+///    `--executable-path`). `--isolated` and `--user-data-dir` stay mutually
+///    exclusive.
 /// 3. Bump the constant and `BROWSER_MCP_MARKER`; the marker forces a reinstall
 ///    on the next start because Chromium is pinned with the package.
 /// 4. Run `cargo test -p xgrass-core browser` and one real browser task on all
@@ -34,8 +42,30 @@ pub const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
 const BROWSER_MCP_MARKER: &str = ".browser-mcp-ready";
 const BROWSER_DIR_NAME: &str = "browser-mcp";
 const BROWSERS_DIR_NAME: &str = "browsers";
+const BROWSER_PROFILE_DIR_NAME: &str = "browser-profile";
+const BROWSER_PROFILE_LIVE_DIR_NAME: &str = "browser-profile-live";
+const BROWSER_PROFILE_TMP_DIR_NAME: &str = "browser-profile.tmp";
+const BROWSER_PROFILE_OLD_DIR_NAME: &str = "browser-profile.old";
 /// Maximum live per-task browsers. Each Chromium costs hundreds of MB.
 pub const MAX_LIVE_BROWSERS: usize = 2;
+
+/// Directory names Chromium fills with disposable caches or crash data. They
+/// are skipped on every copy, on all platforms, because cookies and logins
+/// live elsewhere (`Network`, `Local Storage`, `IndexedDB`, `Login Data`).
+const PROFILE_EXCLUDED_DIRS: [&str; 7] = [
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "Crashpad",
+    "BrowserMetrics",
+];
+
+/// Chromium singleton files that belong to a running browser process. The
+/// seed is never opened by Chromium, so these should not exist there; if a
+/// copy finds stale ones they are skipped.
+const PROFILE_LOCK_FILES: [&str; 3] = ["SingletonLock", "SingletonCookie", "SingletonSocket"];
 
 /// Everything the browser needs under `data_dir/runtime`.
 #[derive(Clone, Debug)]
@@ -43,6 +73,10 @@ pub struct BrowserLayout {
     pub runtime_root: PathBuf,
     pub mcp_dir: PathBuf,
     pub browsers_dir: PathBuf,
+    /// Persistent seed profile. Chromium never opens this directory directly.
+    pub profile_dir: PathBuf,
+    /// Parent of the per-task working copies (`browser-profile-live/{taskId}`).
+    pub profile_live_root: PathBuf,
 }
 
 impl BrowserLayout {
@@ -51,6 +85,8 @@ impl BrowserLayout {
         Self {
             mcp_dir: runtime_root.join(BROWSER_DIR_NAME),
             browsers_dir: runtime_root.join(BROWSERS_DIR_NAME),
+            profile_dir: runtime_root.join(BROWSER_PROFILE_DIR_NAME),
+            profile_live_root: runtime_root.join(BROWSER_PROFILE_LIVE_DIR_NAME),
             runtime_root,
         }
     }
@@ -61,6 +97,18 @@ impl BrowserLayout {
 
     fn cli_js(&self) -> PathBuf {
         self.mcp_dir.join("node_modules/@playwright/mcp/cli.js")
+    }
+
+    pub fn live_profile_dir(&self, task_id: i64) -> PathBuf {
+        self.profile_live_root.join(task_id.to_string())
+    }
+
+    fn profile_tmp_dir(&self) -> PathBuf {
+        self.runtime_root.join(BROWSER_PROFILE_TMP_DIR_NAME)
+    }
+
+    fn profile_old_dir(&self) -> PathBuf {
+        self.runtime_root.join(BROWSER_PROFILE_OLD_DIR_NAME)
     }
 }
 
@@ -105,17 +153,23 @@ pub struct BrowserRuntime {
     /// Live per-task browsers, process-wide so a runtime rebuild cannot reset
     /// the concurrency cap.
     active_tasks: std::sync::atomic::AtomicUsize,
+    /// Serializes profile write-backs so two closing browsers never copy into
+    /// the seed at the same time.
+    commit_lock: Mutex<()>,
 }
 
 impl BrowserRuntime {
     pub fn new(data_dir: &Path) -> Self {
-        Self {
+        let runtime = Self {
             data_dir: data_dir.to_path_buf(),
             layout: BrowserLayout::for_data_dir(data_dir),
             state: Mutex::new(InstallState::Idle),
             installing: AtomicBool::new(false),
             active_tasks: std::sync::atomic::AtomicUsize::new(0),
-        }
+            commit_lock: Mutex::new(()),
+        };
+        runtime.cleanup_stale_live();
+        runtime
     }
 
     /// Reserve one live-browser slot. Returns false at the cap.
@@ -141,6 +195,244 @@ impl BrowserRuntime {
 
     pub fn layout(&self) -> &BrowserLayout {
         &self.layout
+    }
+
+    /// On startup no browser can be live yet, so any per-task copy left in
+    /// `browser-profile-live` is a crash leftover and is removed. Stale seed
+    /// lock files are cleared for the same reason.
+    pub fn cleanup_stale_live(&self) {
+        if self.active_tasks() != 0 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.layout.profile_live_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let result = if path.is_dir() {
+                    remove_dir_all_retry(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                match result {
+                    Ok(()) => info!(path = %path.display(), "removed stale browser profile copy"),
+                    Err(error) => warn!(
+                        path = %path.display(),
+                        "could not remove stale browser profile copy: {error}"
+                    ),
+                }
+            }
+        }
+        let tmp = self.layout.profile_tmp_dir();
+        if tmp.exists() {
+            if let Err(error) = remove_dir_all_retry(&tmp) {
+                warn!(
+                    path = %tmp.display(),
+                    "could not remove stale browser profile staging copy: {error}"
+                );
+            }
+        }
+        let old = self.layout.profile_old_dir();
+        if old.exists() {
+            if !self.layout.profile_dir.exists() {
+                match std::fs::rename(&old, &self.layout.profile_dir) {
+                    Ok(()) => info!("restored browser profile seed from interrupted write-back"),
+                    Err(error) => warn!("could not restore browser profile seed: {error}"),
+                }
+            } else if let Err(error) = remove_dir_all_retry(&old) {
+                warn!(
+                    path = %old.display(),
+                    "could not remove stale browser profile backup: {error}"
+                );
+            }
+        }
+        self.remove_seed_locks();
+    }
+
+    fn remove_seed_locks(&self) {
+        for name in PROFILE_LOCK_FILES {
+            let path = self.layout.profile_dir.join(name);
+            if path.symlink_metadata().is_ok() {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => info!(path = %path.display(), "removed stale browser profile lock"),
+                    Err(error) => warn!(
+                        path = %path.display(),
+                        "could not remove stale browser profile lock: {error}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Copy the seed profile into a fresh per-task working copy. The seed is
+    /// created empty when it does not exist yet. Disposable caches are skipped.
+    /// Serialized with write-backs so a copy never observes a half-swapped seed.
+    pub fn clone_seed_to(&self, live_dir: &Path) -> Result<(), String> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::fs::create_dir_all(&self.layout.profile_dir).map_err(|error| {
+            format!(
+                "create browser seed profile {}: {error}",
+                self.layout.profile_dir.display()
+            )
+        })?;
+        self.remove_seed_locks();
+        if let Some(parent) = live_dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+        if live_dir.exists() {
+            remove_dir_all_retry(live_dir)
+                .map_err(|error| format!("clear {}: {error}", live_dir.display()))?;
+        }
+        match copy_profile_tree(&self.layout.profile_dir, live_dir) {
+            Ok(()) => {
+                info!(
+                    live = %live_dir.display(),
+                    "copied browser profile seed to task copy"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                let _ = remove_dir_all_retry(live_dir);
+                warn!(
+                    live = %live_dir.display(),
+                    "browser profile copy failed: {error}"
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Replace the seed with this task copy, under the process-wide commit
+    /// lock. The new copy is staged in `browser-profile.tmp` first; if any step
+    /// fails the old seed is kept. The task copy is removed on success.
+    pub fn commit_live_to_seed(&self, live_dir: &Path) -> Result<(), String> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !live_dir.is_dir() {
+            let error = format!("browser profile copy {} is missing", live_dir.display());
+            warn!("browser profile write-back failed: {error}");
+            return Err(error);
+        }
+        let seed = &self.layout.profile_dir;
+        let tmp = self.layout.profile_tmp_dir();
+        let old = self.layout.profile_old_dir();
+        if tmp.exists() {
+            remove_dir_all_retry(&tmp)
+                .map_err(|error| format!("clear {}: {error}", tmp.display()))?;
+        }
+        if let Err(error) = copy_profile_tree(live_dir, &tmp) {
+            let _ = remove_dir_all_retry(&tmp);
+            warn!("browser profile write-back failed: {error}");
+            return Err(error);
+        }
+        if let Some(parent) = seed.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                let _ = remove_dir_all_retry(&tmp);
+                let error = format!("create {}: {error}", parent.display());
+                warn!("browser profile write-back failed: {error}");
+                return Err(error);
+            }
+        }
+        if old.exists() {
+            if let Err(error) = remove_dir_all_retry(&old) {
+                let _ = remove_dir_all_retry(&tmp);
+                let error = format!("clear {}: {error}", old.display());
+                warn!("browser profile write-back failed: {error}");
+                return Err(error);
+            }
+        }
+        let had_seed = seed.exists();
+        if had_seed {
+            if let Err(error) = std::fs::rename(seed, &old) {
+                let _ = remove_dir_all_retry(&tmp);
+                let error = format!("stage old browser profile: {error}");
+                warn!("browser profile write-back failed: {error}");
+                return Err(error);
+            }
+        }
+        if let Err(error) = std::fs::rename(&tmp, seed) {
+            if had_seed {
+                let _ = std::fs::rename(&old, seed);
+            }
+            let _ = remove_dir_all_retry(&tmp);
+            let error = format!("replace browser profile seed: {error}");
+            warn!("browser profile write-back failed: {error}");
+            return Err(error);
+        }
+        if had_seed {
+            if let Err(error) = remove_dir_all_retry(&old) {
+                warn!(
+                    path = %old.display(),
+                    "could not remove old browser profile backup: {error}"
+                );
+            }
+        }
+        info!("browser profile write-back succeeded");
+        if let Err(error) = self.remove_live(live_dir) {
+            warn!("browser profile copy cleanup after write-back failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Remove one task's working copy. Missing copies are treated as already
+    /// removed.
+    pub fn remove_live(&self, live_dir: &Path) -> Result<(), String> {
+        if !live_dir.exists() {
+            return Ok(());
+        }
+        match remove_dir_all_retry(live_dir) {
+            Ok(()) => {
+                info!(live = %live_dir.display(), "removed browser profile task copy");
+                Ok(())
+            }
+            Err(error) => {
+                warn!(
+                    live = %live_dir.display(),
+                    "could not remove browser profile task copy: {error}"
+                );
+                Err(format!("remove {}: {error}", live_dir.display()))
+            }
+        }
+    }
+
+    /// Forget every saved login. Refused while any live browser holds a slot.
+    pub fn clear_profile(&self) -> Result<(), String> {
+        if self.active_tasks() != 0 {
+            return Err(
+                "代理浏览器正在使用中，无法清除登录资料；请等待任务结束后重试".to_string(),
+            );
+        }
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut first_error = None;
+        for dir in [
+            self.layout.profile_dir.clone(),
+            self.layout.profile_tmp_dir(),
+            self.layout.profile_old_dir(),
+            self.layout.profile_live_root.clone(),
+        ] {
+            if dir.exists() {
+                if let Err(error) = remove_dir_all_retry(&dir) {
+                    let message = format!("remove {}: {error}", dir.display());
+                    warn!("browser profile clear failed: {message}");
+                    first_error.get_or_insert(message);
+                }
+            }
+        }
+        self.remove_seed_locks();
+        match first_error {
+            Some(error) => Err(error),
+            None => {
+                info!("cleared browser profile");
+                Ok(())
+            }
+        }
     }
 
     /// Current status. A configured `executablePath` makes the bundled
@@ -371,10 +663,13 @@ await browser.close();
     }
 
     /// MCP server config for one task. `task_dir` is the task workspace; the
-    /// output directory is `tasks/{id}/browser`.
+    /// output directory is `tasks/{id}/browser`. With `user_data_dir` the
+    /// browser opens that persistent working copy; without it the browser runs
+    /// isolated in memory.
     pub fn playwright_config(
         &self,
         task_dir: &Path,
+        user_data_dir: Option<&Path>,
         headless: bool,
         executable_path: Option<&str>,
     ) -> Result<McpServerConfig, String> {
@@ -392,13 +687,19 @@ await browser.close();
         let headless = headless || !has_display();
         let mut args = vec![
             cli.to_string_lossy().into_owned(),
-            "--isolated".into(),
             "--output-dir".into(),
             output_dir.to_string_lossy().into_owned(),
             "--block-service-workers".into(),
             "--output-max-size".into(),
             "524288000".into(),
         ];
+        match user_data_dir {
+            Some(dir) => {
+                args.push("--user-data-dir".into());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+            None => args.push("--isolated".into()),
+        }
         if headless {
             args.push("--headless".into());
         }
@@ -415,11 +716,18 @@ await browser.close();
             self.layout.browsers_dir.to_string_lossy().into_owned(),
         );
         // A user shell may export one of these; they would override the profile
-        // isolation above.
-        let remove_env = ["PLAYWRIGHT_MCP_HEADLESS", "PLAYWRIGHT_MCP_OUTPUT_DIR"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        // selection above.
+        let remove_env = [
+            "PLAYWRIGHT_MCP_HEADLESS",
+            "PLAYWRIGHT_MCP_OUTPUT_DIR",
+            "PLAYWRIGHT_MCP_ISOLATED",
+            "PLAYWRIGHT_MCP_USER_DATA_DIR",
+            "PLAYWRIGHT_MCP_STORAGE_STATE",
+            "PLAYWRIGHT_MCP_CAPS",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         Ok(McpServerConfig {
             name: crate::capability::BROWSER_SERVER.into(),
             transport: McpTransport::Stdio {
@@ -439,10 +747,37 @@ pub struct TaskBrowser {
     task_id: i64,
     closed: AtomicBool,
     started: AtomicBool,
+    /// True when this browser owns a persistent working copy to write back.
+    persist: bool,
+    /// `browser-profile-live/{taskId}` for persistent and fallback copies.
+    live_dir: Option<PathBuf>,
+    /// Present for browsers opened through `open_task_browser`; owns the slot
+    /// release and the profile write-back / cleanup.
+    runtime: Option<Arc<BrowserRuntime>>,
 }
 
 impl TaskBrowser {
     pub fn new(config: McpServerConfig, task_id: i64) -> Arc<Self> {
+        Self::build(config, task_id, false, None, None)
+    }
+
+    pub fn new_managed(
+        config: McpServerConfig,
+        task_id: i64,
+        persist: bool,
+        live_dir: Option<PathBuf>,
+        runtime: Arc<BrowserRuntime>,
+    ) -> Arc<Self> {
+        Self::build(config, task_id, persist, live_dir, Some(runtime))
+    }
+
+    fn build(
+        config: McpServerConfig,
+        task_id: i64,
+        persist: bool,
+        live_dir: Option<PathBuf>,
+        runtime: Option<Arc<BrowserRuntime>>,
+    ) -> Arc<Self> {
         let sink: xgrass_harness::mcp::McpEventSink = Arc::new(|_| {});
         let manager = Arc::new(
             xgrass_harness::mcp::McpManager::new(vec![config], sink)
@@ -453,6 +788,9 @@ impl TaskBrowser {
             task_id,
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            persist,
+            live_dir,
+            runtime,
         })
     }
 
@@ -479,8 +817,10 @@ impl TaskBrowser {
         result
     }
 
-    /// Best-effort browser close, then terminate the MCP process tree.
-    /// Idempotent: `finish_task` and an app-exit sweep may both call it.
+    /// Best-effort browser close, terminate the MCP process tree, then write
+    /// the persistent profile copy back to the seed and delete the copy.
+    /// Finally release the live-browser slot. Idempotent: `finish_task` and an
+    /// app-exit sweep may both call it.
     pub async fn close(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
@@ -497,7 +837,125 @@ impl TaskBrowser {
             .await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), self.manager.shutdown()).await;
+        if let Some(live_dir) = self.live_dir.clone() {
+            if let Some(runtime) = self.runtime.clone() {
+                let persist = self.persist;
+                let result = tokio::task::spawn_blocking(move || {
+                    if persist {
+                        if let Err(error) = runtime.commit_live_to_seed(&live_dir) {
+                            warn!("browser profile write-back failed: {error}");
+                        }
+                    }
+                    if let Err(error) = runtime.remove_live(&live_dir) {
+                        warn!("browser profile copy cleanup failed: {error}");
+                    }
+                })
+                .await;
+                if let Err(error) = result {
+                    warn!("browser profile close task failed: {error}");
+                }
+            }
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.release_slot();
+        }
     }
+}
+
+fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                last = Some(error);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("remove directory failed")))
+}
+
+fn is_excluded_profile_dir(relative: &Path) -> bool {
+    let name = relative
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    if PROFILE_EXCLUDED_DIRS
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("CacheStorage") {
+        let parent = relative
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        if parent.eq_ignore_ascii_case("Service Worker") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_profile_lock_file(relative: &Path) -> bool {
+    let Some(name) = relative.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    PROFILE_LOCK_FILES
+        .iter()
+        .any(|lock| name.eq_ignore_ascii_case(lock))
+}
+
+fn copy_profile_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_profile_dir(src, dst, Path::new(""))
+}
+
+fn copy_profile_dir(src: &Path, dst: &Path, relative: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|error| format!("create {}: {error}", dst.display()))?;
+    let entries = match std::fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("read {}: {error}", src.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", src.display()))?;
+        let name = entry.file_name();
+        let child_relative = relative.join(&name);
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("stat {}: {error}", entry.path().display()))?;
+        // Symlinks and special files (Chromium singleton sockets on Unix) are
+        // never part of a copied login profile.
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if is_excluded_profile_dir(&child_relative) {
+                continue;
+            }
+            copy_profile_dir(&entry.path(), &dst.join(&name), &child_relative)?;
+        } else if file_type.is_file() {
+            if is_profile_lock_file(&child_relative) {
+                continue;
+            }
+            let target = dst.join(&name);
+            std::fs::copy(entry.path(), &target).map_err(|error| {
+                format!(
+                    "copy {} to {}: {error}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Tools the worker browser should never expose: arbitrary-code evaluation and
@@ -526,7 +984,14 @@ pub fn browser_tool_filter() -> xgrass_harness::mcp::McpToolFilter {
         .into_iter()
         .map(str::to_string)
         .collect(),
-        deny_prefixes: Vec::new(),
+        deny_prefixes: [
+            "browser_cookie_",
+            "browser_localstorage_",
+            "browser_sessionstorage_",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
     }
 }
 
@@ -608,12 +1073,57 @@ fn read_pipe(mut pipe: impl Read) -> String {
 mod tests {
     use super::*;
 
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("xgrass-browser-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn install_fake_components(runtime: &BrowserRuntime) {
+        std::fs::create_dir_all(
+            runtime
+                .layout()
+                .mcp_dir
+                .join("node_modules/@playwright/mcp"),
+        )
+        .unwrap();
+        std::fs::write(runtime.layout().cli_js(), "// cli").unwrap();
+        let node_dir = runtime.layout().runtime_root.join("node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        std::fs::write(node_dir.join(node_name), "// node").unwrap();
+    }
+
+    fn dummy_mcp_config() -> McpServerConfig {
+        McpServerConfig {
+            name: "playwright".into(),
+            transport: McpTransport::Stdio {
+                command: "node".into(),
+                args: vec![],
+                env: Default::default(),
+                remove_env: Default::default(),
+                cwd: None,
+            },
+        }
+    }
+
+    fn write_file(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
     #[test]
     fn layout_lives_under_the_runtime_dir() {
         let layout = BrowserLayout::for_data_dir(Path::new("D:/data"));
         assert!(layout.mcp_dir.ends_with("runtime/browser-mcp"));
         assert!(layout.browsers_dir.ends_with("runtime/browsers"));
+        assert!(layout.profile_dir.ends_with("runtime/browser-profile"));
+        assert!(layout
+            .profile_live_root
+            .ends_with("runtime/browser-profile-live"));
         assert_eq!(layout.marker(), layout.mcp_dir.join(BROWSER_MCP_MARKER));
+        assert_eq!(
+            layout.live_profile_dir(42),
+            layout.profile_live_root.join("42")
+        );
     }
 
     #[test]
@@ -659,6 +1169,13 @@ mod tests {
         assert!(!filter.permits("browser_run_code_unsafe"));
         assert!(!filter.permits("browser_start_video"));
         assert!(!filter.permits("browser_storage_state"));
+        assert!(!filter.permits("browser_set_storage_state"));
+        assert!(!filter.permits("browser_cookie_get"));
+        assert!(!filter.permits("browser_cookie_list"));
+        assert!(!filter.permits("browser_cookie_set"));
+        assert!(!filter.permits("browser_localstorage_list"));
+        assert!(!filter.permits("browser_sessionstorage_get"));
+        assert!(filter.permits("browser_tabs"));
     }
 
     #[tokio::test]
@@ -732,22 +1249,13 @@ rl.on('line', (line) => {
 
     #[test]
     fn playwright_config_is_isolated_and_task_scoped() {
-        let dir = std::env::temp_dir().join(format!("xgrass-browser-{}", uuid::Uuid::new_v4()));
+        let dir = temp_dir();
         let runtime = BrowserRuntime::new(&dir);
-        std::fs::create_dir_all(
-            runtime
-                .layout()
-                .mcp_dir
-                .join("node_modules/@playwright/mcp"),
-        )
-        .unwrap();
-        std::fs::write(runtime.layout().cli_js(), "// cli").unwrap();
-        let node_dir = runtime.layout().runtime_root.join("node");
-        std::fs::create_dir_all(&node_dir).unwrap();
-        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
-        std::fs::write(node_dir.join(node_name), "// node").unwrap();
+        install_fake_components(&runtime);
         let task = dir.join("tasks/1");
-        let config = runtime.playwright_config(&task, true, None).unwrap();
+        let config = runtime
+            .playwright_config(&task, None, true, None)
+            .unwrap();
         assert_eq!(config.name, "playwright");
         match config.transport {
             McpTransport::Stdio {
@@ -758,16 +1266,228 @@ rl.on('line', (line) => {
                 ..
             } => {
                 assert!(args.contains(&"--isolated".to_string()));
+                assert!(!args.contains(&"--user-data-dir".to_string()));
                 assert!(args.contains(&"--headless".to_string()));
                 assert!(args.windows(2).any(|pair| pair[0] == "--output-dir"
                     && pair[1].contains("tasks")
                     && pair[1].contains("browser")));
                 assert!(env.contains_key("PLAYWRIGHT_BROWSERS_PATH"));
-                assert!(remove_env.contains("PLAYWRIGHT_MCP_HEADLESS"));
+                for name in [
+                    "PLAYWRIGHT_MCP_HEADLESS",
+                    "PLAYWRIGHT_MCP_OUTPUT_DIR",
+                    "PLAYWRIGHT_MCP_ISOLATED",
+                    "PLAYWRIGHT_MCP_USER_DATA_DIR",
+                    "PLAYWRIGHT_MCP_STORAGE_STATE",
+                    "PLAYWRIGHT_MCP_CAPS",
+                ] {
+                    assert!(remove_env.contains(name), "missing remove_env {name}");
+                }
                 assert_eq!(cwd.as_deref(), Some(task.as_path()));
             }
             _ => panic!("expected stdio transport"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playwright_config_uses_the_live_profile_directory() {
+        let dir = temp_dir();
+        let runtime = BrowserRuntime::new(&dir);
+        install_fake_components(&runtime);
+        let task = dir.join("tasks/7");
+        let live = runtime.layout().live_profile_dir(7);
+        let config = runtime
+            .playwright_config(&task, Some(&live), true, None)
+            .unwrap();
+        match config.transport {
+            McpTransport::Stdio { args, .. } => {
+                assert!(!args.contains(&"--isolated".to_string()));
+                assert!(args.windows(2).any(|pair| {
+                    pair[0] == "--user-data-dir"
+                        && Path::new(&pair[1]).ends_with("browser-profile-live/7")
+                }));
+                assert!(args.windows(2).any(|pair| {
+                    pair[0] == "--output-dir"
+                        && pair[1].contains("tasks")
+                        && pair[1].contains("browser")
+                }));
+            }
+            _ => panic!("expected stdio transport"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloning_the_seed_copies_logins_and_skips_caches() {
+        let dir = temp_dir();
+        let runtime = BrowserRuntime::new(&dir);
+        let seed = runtime.layout().profile_dir.clone();
+        for kept in [
+            "Default/Network/Cookies",
+            "Default/Login Data",
+            "Default/Local Storage/leveldb/000003.log",
+            "Default/IndexedDB/https_example_0.indexeddb.leveldb/000003.log",
+            "Default/Preferences",
+            "Default/Network/TransportSecurity",
+        ] {
+            write_file(&seed.join(kept), "kept");
+        }
+        for excluded in [
+            "Default/Cache/cache-sentinel",
+            "Default/Code Cache/code-sentinel",
+            "Default/GPUCache/gpu-sentinel",
+            "GrShaderCache/shader-sentinel",
+            "ShaderCache/shader-sentinel",
+            "Default/Service Worker/CacheStorage/sw-sentinel",
+            "Crashpad/report-sentinel",
+            "BrowserMetrics/metrics-sentinel",
+        ] {
+            write_file(&seed.join(excluded), "excluded");
+        }
+        write_file(&seed.join("SingletonLock"), "stale");
+        let live = runtime.layout().live_profile_dir(3);
+        runtime.clone_seed_to(&live).unwrap();
+
+        assert!(live.join("Default/Network/Cookies").is_file());
+        assert!(live.join("Default/Login Data").is_file());
+        assert!(live
+            .join("Default/Local Storage/leveldb/000003.log")
+            .is_file());
+        assert!(live.join("Default/Preferences").is_file());
+        assert!(live.join("Default/Network/TransportSecurity").is_file());
+        for excluded in [
+            "Default/Cache/cache-sentinel",
+            "Default/Code Cache/code-sentinel",
+            "Default/GPUCache/gpu-sentinel",
+            "GrShaderCache/shader-sentinel",
+            "ShaderCache/shader-sentinel",
+            "Default/Service Worker/CacheStorage/sw-sentinel",
+            "Crashpad/report-sentinel",
+            "BrowserMetrics/metrics-sentinel",
+            "SingletonLock",
+        ] {
+            assert!(!live.join(excluded).exists(), "{excluded} should be skipped");
+        }
+        // The stale lock on the seed itself is cleared as well.
+        assert!(!seed.join("SingletonLock").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloning_without_a_seed_creates_an_empty_profile_copy() {
+        let dir = temp_dir();
+        let runtime = BrowserRuntime::new(&dir);
+        let live = runtime.layout().live_profile_dir(1);
+        runtime.clone_seed_to(&live).unwrap();
+        assert!(runtime.layout().profile_dir.is_dir());
+        assert!(live.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn both_persistent_browsers_write_back_and_the_later_close_overwrites() {
+        let dir = temp_dir();
+        let runtime = Arc::new(BrowserRuntime::new(&dir));
+        let seed = runtime.layout().profile_dir.clone();
+        write_file(&seed.join("Default/Preferences"), "base");
+        assert!(runtime.try_reserve_slot());
+        assert!(runtime.try_reserve_slot());
+        let live_one = runtime.layout().live_profile_dir(1);
+        let live_two = runtime.layout().live_profile_dir(2);
+        runtime.clone_seed_to(&live_one).unwrap();
+        runtime.clone_seed_to(&live_two).unwrap();
+        write_file(&live_one.join("Default/One Login"), "one");
+        write_file(&live_two.join("Default/Two Login"), "two");
+
+        let one = TaskBrowser::new_managed(
+            dummy_mcp_config(),
+            1,
+            true,
+            Some(live_one.clone()),
+            runtime.clone(),
+        );
+        let two = TaskBrowser::new_managed(
+            dummy_mcp_config(),
+            2,
+            true,
+            Some(live_two.clone()),
+            runtime.clone(),
+        );
+        one.close().await;
+        assert!(seed.join("Default/One Login").is_file());
+        assert!(!seed.join("Default/Two Login").exists());
+        assert!(!live_one.exists());
+        assert_eq!(runtime.active_tasks(), 1);
+
+        two.close().await;
+        // The second close replaces the whole seed: its copy is what survives.
+        assert!(seed.join("Default/Two Login").is_file());
+        assert!(!seed.join("Default/One Login").exists());
+        assert!(seed.join("Default/Preferences").is_file());
+        assert!(!live_two.exists());
+        assert_eq!(runtime.active_tasks(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_task_browser_closes_without_touching_the_seed() {
+        let dir = temp_dir();
+        let runtime = Arc::new(BrowserRuntime::new(&dir));
+        let seed = runtime.layout().profile_dir.clone();
+        write_file(&seed.join("Default/Preferences"), "base");
+        assert!(runtime.try_reserve_slot());
+        let browser = TaskBrowser::new_managed(
+            dummy_mcp_config(),
+            9,
+            false,
+            None,
+            runtime.clone(),
+        );
+        browser.close().await;
+        assert_eq!(
+            std::fs::read_to_string(seed.join("Default/Preferences")).unwrap(),
+            "base"
+        );
+        assert_eq!(runtime.active_tasks(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_profile_refuses_while_a_browser_is_live() {
+        let dir = temp_dir();
+        let runtime = Arc::new(BrowserRuntime::new(&dir));
+        let seed = runtime.layout().profile_dir.clone();
+        write_file(&seed.join("Default/Cookies"), "cookie");
+        let live = runtime.layout().live_profile_dir(4);
+        runtime.clone_seed_to(&live).unwrap();
+        assert!(runtime.try_reserve_slot());
+
+        let error = runtime.clear_profile().unwrap_err();
+        assert!(error.contains("使用中"), "{error}");
+        assert!(seed.is_dir());
+        assert!(live.is_dir());
+
+        runtime.release_slot();
+        let leftover = runtime.layout().live_profile_dir(99);
+        write_file(&leftover.join("residual"), "left");
+        runtime.clear_profile().unwrap();
+        assert!(!seed.exists());
+        assert!(!live.exists());
+        assert!(!leftover.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_removes_stale_live_copies_and_seed_locks() {
+        let dir = temp_dir();
+        let layout = BrowserLayout::for_data_dir(&dir);
+        write_file(&layout.profile_live_root.join("12/Default/Cookies"), "x");
+        write_file(&layout.profile_dir.join("SingletonLock"), "stale");
+        write_file(&layout.profile_dir.join("Default/Cookies"), "saved");
+        let runtime = BrowserRuntime::new(&dir);
+        assert!(!layout.profile_live_root.join("12").exists());
+        assert!(!layout.profile_dir.join("SingletonLock").exists());
+        assert!(runtime.layout().profile_dir.join("Default/Cookies").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

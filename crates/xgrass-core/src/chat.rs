@@ -675,6 +675,8 @@ impl ChatService {
             "browserEnabled": stored.browser_enabled(),
             "browserHeadless": stored.browser_headless(),
             "browserExecutablePath": stored.browser_executable_path(),
+            "browserPersistLogin": stored.browser_persist_login(),
+            "browserProfileBusy": self.inner.browser.active_tasks() > 0,
             "browserStatus": self
                 .inner
                 .browser
@@ -698,6 +700,12 @@ impl ChatService {
     pub fn revoke_cua(&self) -> Value {
         self.inner.cua.revoke_all();
         self.inner.cua.status().view()
+    }
+
+    /// Clear the saved worker browser profile. Refused while a browser is live.
+    pub fn clear_browser_profile(&self) -> Result<Value, String> {
+        self.inner.browser.clear_profile()?;
+        Ok(self.settings())
     }
 
     pub fn save_appearance(
@@ -4494,11 +4502,13 @@ fn main_system_prompt(config: &Config) -> String {
 fn lead_capability_note(config: &Config) -> String {
     if config.browser_enabled && config.cua_enabled {
         "\n- When a task needs a login, clicking, or multi-step web or desktop interaction, say so \
-         in the dispatch description so the worker uses its browser or desktop control."
+         in the dispatch description so the worker uses its browser or desktop control. At most \
+         two workers can use the browser at the same time."
             .into()
     } else if config.browser_enabled {
         "\n- When a task needs a login, clicking, or multi-step web interaction, say so in the \
-         dispatch description so the worker uses its browser."
+         dispatch description so the worker uses its browser. At most two workers can use the \
+         browser at the same time."
             .into()
     } else if config.cua_enabled {
         "\n- When a task needs a desktop application, clicking, or typing into another app, say so \
@@ -5296,6 +5306,19 @@ mod tests {
             http_proxy: None,
             retry_mode: None,
         }
+    }
+
+    #[test]
+    fn lead_capability_note_mentions_the_two_browser_cap_without_tool_names() {
+        let mut config = test_config(std::env::temp_dir());
+        assert!(lead_capability_note(&config).is_empty());
+        config.browser_enabled = true;
+        let note = lead_capability_note(&config);
+        assert!(note.contains("At most two workers"), "{note}");
+        assert!(!note.contains("mcp__"), "{note}");
+        assert!(!note.contains("playwright"), "{note}");
+        assert!(!note.contains("browser_tabs"), "{note}");
+        assert!(!note.contains("cua-driver"), "{note}");
     }
 
     #[test]
@@ -6555,6 +6578,22 @@ mod tests {
             assert!(!name.starts_with("mcp__cua-driver"), "{name}");
         }
         drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn settings_view_includes_browser_persist_login_and_profile_busy() {
+        let (service, root) = test_service("browser-settings-view").await;
+        let view = service.settings();
+        assert_eq!(view["browserPersistLogin"], true);
+        assert_eq!(view["browserProfileBusy"], false);
+        assert!(service.inner.browser.try_reserve_slot());
+        assert_eq!(service.settings()["browserProfileBusy"], true);
+        let error = service.clear_browser_profile().unwrap_err();
+        assert!(error.contains("使用中"), "{error}");
+        service.inner.browser.release_slot();
+        service.clear_browser_profile().unwrap();
+        assert_eq!(service.settings()["browserProfileBusy"], false);
         let _ = std::fs::remove_dir_all(root);
     }
 

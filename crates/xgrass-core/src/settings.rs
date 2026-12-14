@@ -259,6 +259,9 @@ pub struct Settings {
     pub browser_headless: Option<bool>,
     /// Use a system Chrome/Chromium instead of the bundled build; empty clears.
     pub browser_executable_path: Option<String>,
+    /// Remember worker browser logins across tasks in xgrass's own profile.
+    /// Absent means true.
+    pub browser_persist_login: Option<bool>,
     /// Worker-only desktop control (CUA). Off by default.
     pub cua_enabled: Option<bool>,
     /// Second-level grant for real system keyboard/mouse actions. Off by default.
@@ -402,6 +405,9 @@ impl Settings {
             let trimmed = raw.trim();
             self.browser_executable_path = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
+        if let Some(value) = patch.browser_persist_login {
+            self.browser_persist_login = Some(value);
+        }
         if let Some(value) = patch.cua_enabled {
             self.cua_enabled = Some(value);
         }
@@ -466,6 +472,11 @@ impl Settings {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
+    }
+
+    /// Whether the worker browser remembers logins across tasks (default true).
+    pub fn browser_persist_login(&self) -> bool {
+        self.browser_persist_login.unwrap_or(true)
     }
 
     /// Whether the worker-only desktop (CUA) capability is enabled.
@@ -1976,6 +1987,26 @@ mod tests {
         assert_eq!(config.web_search_provider, "deepseek");
         assert_eq!(config.web_search_mode, "speed");
         assert_eq!(config.web_search_api_key.as_deref(), Some("sk-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_persist_login_defaults_on_and_round_trips() {
+        let mut settings = Settings::default();
+        assert!(settings.browser_persist_login());
+        settings.merge(Settings {
+            browser_persist_login: Some(false),
+            ..Settings::default()
+        });
+        assert!(!settings.browser_persist_login());
+
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        Settings::save(&db, &settings).unwrap();
+        let loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.browser_persist_login, Some(false));
+        assert!(!loaded.browser_persist_login());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -432,6 +432,13 @@ export const transport = {
     return null;
   },
 
+  async clearBrowserProfile(): Promise<SettingsView | null> {
+    if (isTauri) return invoke<SettingsView>("chat_clear_browser_profile");
+    return request<SettingsView>("/api/browser-profile/clear", {
+      method: "POST",
+    });
+  },
+
   async providers(): Promise<ProvidersPayload> {
     if (isTauri) return invoke<ProvidersPayload>("chat_providers");
     return request<ProvidersPayload>("/api/providers");

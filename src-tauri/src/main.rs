@@ -324,6 +324,11 @@ fn chat_revoke_cua(state: State<'_, AppState>) -> Value {
     state.service.revoke_cua()
 }
 
+#[tauri::command]
+fn chat_clear_browser_profile(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.clear_browser_profile()
+}
+
 /// Let `convertFileSrc` read previews from the active workspace and its
 /// uploads. Without this the asset protocol only allows `$HOME`, so a `D:\`
 /// workspace returns 403 in the webview.
@@ -1605,6 +1610,7 @@ fn main() {
             chat_settings,
             chat_check_cua,
             chat_revoke_cua,
+            chat_clear_browser_profile,
             chat_apply_settings,
             chat_providers,
             chat_env_status,

@@ -55,7 +55,12 @@ async fn real_playwright_mcp_lists_and_drives_a_page() {
     };
     let browser = TaskBrowser::new(config, 1);
     let names = browser.preload().await.expect("tools/list");
-    for wanted in ["browser_navigate", "browser_snapshot", "browser_close"] {
+    for wanted in [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_close",
+        "browser_tabs",
+    ] {
         assert!(
             names.iter().any(|name| name.ends_with(wanted)),
             "missing {wanted}: {names:?}"

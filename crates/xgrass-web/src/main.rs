@@ -88,6 +88,7 @@ async fn main() {
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
+        .route("/api/browser-profile/clear", post(clear_browser_profile))
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/select", post(select_model))
         .route("/api/providers/worker-models", post(set_worker_models))
@@ -633,6 +634,13 @@ async fn apply_settings(
     Json(settings): Json<Settings>,
 ) -> impl IntoResponse {
     match state.service.apply_settings(settings).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn clear_browser_profile(State(state): State<AppState>) -> impl IntoResponse {
+    match state.service.clear_browser_profile() {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

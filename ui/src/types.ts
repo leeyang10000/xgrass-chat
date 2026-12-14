@@ -118,6 +118,9 @@ export interface SettingsView {
   browserEnabled?: boolean;
   browserHeadless?: boolean;
   browserExecutablePath?: string | null;
+  browserPersistLogin?: boolean;
+  /** True while a worker browser holds the profile, so Settings cannot clear it. */
+  browserProfileBusy?: boolean;
   browserStatus?: {
     state: string;
     ready: boolean;
@@ -155,6 +158,7 @@ export interface SettingsInput {
   browserEnabled?: boolean;
   browserHeadless?: boolean;
   browserExecutablePath?: string;
+  browserPersistLogin?: boolean;
   cuaEnabled?: boolean;
   cuaAllowSystemInput?: boolean;
   /** Empty clears the saved proxy and reconnects directly. */

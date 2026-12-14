@@ -164,6 +164,9 @@ impl Db {
                 "browserEnabled" => settings.browser_enabled = Some(value != "0"),
                 "browserHeadless" => settings.browser_headless = Some(value != "0"),
                 "browserExecutablePath" => settings.browser_executable_path = Some(value),
+                "browserPersistLogin" => {
+                    settings.browser_persist_login = Some(value != "0")
+                }
                 "cuaEnabled" => settings.cua_enabled = Some(value != "0"),
                 "cuaAllowSystemInput" => settings.cua_allow_system_input = Some(value != "0"),
                 // An empty value is meaningful here: it records an explicit
@@ -232,6 +235,9 @@ impl Db {
             "browserExecutablePath",
             &settings.browser_executable_path,
         );
+        if let Some(value) = settings.browser_persist_login {
+            fields.push(("browserPersistLogin", bool_field(value)));
+        }
         if let Some(value) = settings.cua_enabled {
             fields.push(("cuaEnabled", bool_field(value)));
         }

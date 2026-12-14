@@ -139,10 +139,17 @@ export const en: Record<LocaleKey, string> = {
     "These capabilities are only available to workers, never to the lead. The lead can ask a worker to use them, but cannot open a browser or control the desktop itself.",
   "settings.capabilities.browser.title": "Browser",
   "settings.capabilities.browser.hint":
-    "Give each worker task its own isolated Chromium through Playwright. Cookies, downloads and pages never outlive the task.",
+    "Give workers their own Chromium through Playwright, at most two at a time. With logins remembered, xgrass uses its own browser profile (not your everyday Chrome); each browser saves its logins when it closes, and the one that closes last wins. Use tabs for multiple sites. Turn off headless for the first login.",
   "settings.capabilities.browser.headless": "Run headless",
   "settings.capabilities.browser.headlessHint":
-    "Recommended. Turn this off to watch the browser window while a task runs.",
+    "Recommended. Turn this off to watch the browser window while a task runs and to log in the first time.",
+  "settings.capabilities.browser.persistLogin": "Remember browser logins",
+  "settings.capabilities.browser.persistLoginHint":
+    "Keep logins between tasks in xgrass's own browser profile, not your everyday Chrome. Up to two browsers run at once; every one that closes saves its profile back. Turn off to discard browser data when each task ends.",
+  "settings.capabilities.browser.clearProfile": "Clear saved logins",
+  "settings.capabilities.browser.clearProfileHint":
+    "Delete the saved browser profile and every remembered login. Available only when no worker is using the browser.",
+  "settings.capabilities.browser.clearProfileDone": "Saved browser logins cleared.",
   "settings.capabilities.browser.status": "Components",
   "settings.capabilities.browser.state.not-installed": "Not installed",
   "settings.capabilities.browser.state.installing":
