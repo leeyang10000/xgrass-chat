@@ -425,7 +425,7 @@ fn node_archive_name(version: &str) -> Result<(String, &'static str), String> {
     Ok((name, extension))
 }
 
-fn find_executable(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(dir: &Path, name: &str) -> Option<PathBuf> {
     let file_name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
@@ -440,6 +440,35 @@ fn find_executable(dir: &Path, name: &str) -> Option<PathBuf> {
         let path = entry.path();
         if path.is_dir() {
             if let Some(found) = find_executable(&path, name) {
+                return Some(found);
+            }
+        } else if entry.file_name().to_string_lossy() == file_name {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Ensure the bundled Node runtime exists and return its binary. Used by the
+/// browser installer before `npm` can run.
+pub(crate) fn ensure_node_runtime(layout: &RuntimeLayout) -> Result<PathBuf, String> {
+    ensure_node(layout)?;
+    find_executable(&layout.node_dir, "node").ok_or_else(|| {
+        format!(
+            "node binary missing under {} after the runtime install",
+            layout.node_dir.display()
+        )
+    })
+}
+
+/// Find an exact file name anywhere under `dir` (used for the npm CLI entry,
+/// whose path differs between Windows and Unix Node archives).
+pub(crate) fn find_named_file(dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_named_file(&path, file_name) {
                 return Some(found);
             }
         } else if entry.file_name().to_string_lossy() == file_name {

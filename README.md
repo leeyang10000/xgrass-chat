@@ -63,6 +63,50 @@ Windows 安装包按 per-machine 安装：需要管理员权限，默认装到 `
 
 图标由 `ui/scripts/gen-brand.py` 生成，Tauri 需要的 `icon.icns` 等整套尺寸用 `npx tauri icon src-tauri/icons/icon.png` 重新生成；`tray.ico` / `tray.png` 供托盘使用，不要删除。
 
+### 电脑操作（CUA）sidecar
+
+“电脑操作”使用上游 [Cua Driver](https://github.com/trycua/cua)（MIT）的固定版本二进制，不把 `cua-perception`（含 AGPL 组件）打进安装包。开发机和发布机在构建前先运行：
+
+```bash
+node scripts/fetch-cua-driver.mjs          # 下载固定版本并校验 SHA-256
+node scripts/fetch-cua-driver.mjs --force  # 强制重新下载
+```
+
+脚本把二进制放到 `src-tauri/binaries/cua-driver-<target-triple>[.exe]`。运行时优先查找安装目录旁的 `cua-driver`，其次 `binaries/`、`resources/`，也支持环境变量 `XGRASS_CUA_DRIVER` 指向自定义路径。升级版本时同时修改 `scripts/fetch-cua-driver.mjs` 和 `crates/xgrass-core/src/cua.rs` 中的版本与哈希。需要代理时：
+
+```bash
+# Node 24：让 fetch 走环境代理
+HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-driver.mjs
+```
+
+
+三个平台的权限与限制：
+
+- Windows：提权应用无法被非提权进程操作；UWP 键盘、WPF/WinUI 后台鼠标输入不可用；锁屏时失败。
+- macOS：需要 macOS 14+，并在“系统设置 → 隐私与安全性”给 Xgrass Chat 辅助功能与录屏权限；`cua-driver mcp --direct` 让权限归属 Xgrass Chat。
+- Linux：需要 `at-spi2-core` 和 X11/XWayland；原生 Wayland 通常只能读无障碍树，截图/输入可能被拒绝，设置页会显示“受限”和原因。
+
+浏览器组件不需要手工安装：在设置里打开“浏览器”后，应用用内置 Node 在 `data_dir/runtime/browser-mcp` 安装固定版本 `@playwright/mcp` 与 Chromium。
+
+### 浏览器 / 电脑操作手动验收（三平台各一次）
+
+浏览器：
+
+1. 设置 → 浏览器与桌面 → 打开“浏览器”，等组件状态变成“就绪”。
+2. 派一个需要登录或点击的多步网页任务；确认任务卡出现，页面可快照/点击/关闭。
+3. 同一时间派两个带浏览器的任务：任务管理器里应看到两个独立的 `node`/Chromium 进程；第三个任务会说明达到并发上限。
+4. 中断任务、删除子智能体、退出应用后，确认没有残留的 `node`/`chrome(ium)` 进程。
+5. 任务中断后继续，确认得到全新浏览器（无原登录态）。
+
+电脑操作：
+
+1. 设置 → 浏览器与桌面 → 打开“电脑操作”；状态显示“就绪/受限/不可用 + 原因”。
+2. 派一个计算器类任务：读无障碍树 → 点击/输入 → 读回结果；第一次操作应用时出现审批卡。
+3. 拒绝审批，确认模型不再重试并报告被阻止。
+4. 任务运行中任务卡显示“AI 正在控制你的电脑”，点“停止操作”能走中断流程。
+5. 中断后确认没有按住的键/鼠标；应用退出后 `cua-driver` 进程消失。
+6. 平台专项：Windows 提权应用/锁屏；macOS 撤销权限后的恢复；Linux X11 与 Wayland 的降级文案。
+
 ## GitHub Actions 手动发布
 
 工作流 `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。

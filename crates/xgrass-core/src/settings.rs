@@ -253,6 +253,16 @@ pub struct Settings {
     /// saved choice, so the process environment may supply a default; an
     /// explicitly saved empty string means direct.
     pub http_proxy: Option<String>,
+    /// Worker-only per-task browser. Off by default.
+    pub browser_enabled: Option<bool>,
+    /// Start Chromium headless. Absent means true.
+    pub browser_headless: Option<bool>,
+    /// Use a system Chrome/Chromium instead of the bundled build; empty clears.
+    pub browser_executable_path: Option<String>,
+    /// Worker-only desktop control (CUA). Off by default.
+    pub cua_enabled: Option<bool>,
+    /// Second-level grant for real system keyboard/mouse actions. Off by default.
+    pub cua_allow_system_input: Option<bool>,
     /// User-selected context ceiling in K tokens (8–1024, step 1).
     pub context_size_k: Option<u32>,
     /// Work-details presentation: `compact`, `standard`, `detailed` or
@@ -382,6 +392,22 @@ impl Settings {
         if let Some(raw) = patch.http_proxy {
             self.http_proxy = Some(raw.trim().to_string());
         }
+        if let Some(value) = patch.browser_enabled {
+            self.browser_enabled = Some(value);
+        }
+        if let Some(value) = patch.browser_headless {
+            self.browser_headless = Some(value);
+        }
+        if let Some(raw) = patch.browser_executable_path {
+            let trimmed = raw.trim();
+            self.browser_executable_path = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(value) = patch.cua_enabled {
+            self.cua_enabled = Some(value);
+        }
+        if let Some(value) = patch.cua_allow_system_input {
+            self.cua_allow_system_input = Some(value);
+        }
         if let Some(value) = patch.context_size_k {
             self.context_size_k = Some(normalize_context_size_k(value));
         }
@@ -422,6 +448,35 @@ impl Settings {
 
     pub fn web_search_has_key(&self) -> bool {
         nonempty(&self.web_search_api_key).is_some()
+    }
+
+    /// Whether the worker-only browser capability is enabled.
+    pub fn browser_enabled(&self) -> bool {
+        self.browser_enabled.unwrap_or(false)
+    }
+
+    /// Whether Chromium starts headless (default true).
+    pub fn browser_headless(&self) -> bool {
+        self.browser_headless.unwrap_or(true)
+    }
+
+    /// Optional system browser executable.
+    pub fn browser_executable_path(&self) -> Option<&str> {
+        self.browser_executable_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether the worker-only desktop (CUA) capability is enabled.
+    pub fn cua_enabled(&self) -> bool {
+        self.cua_enabled.unwrap_or(false)
+    }
+
+    /// Whether real system keyboard/mouse input is allowed. Always false when
+    /// CUA itself is off.
+    pub fn cua_allow_system_input(&self) -> bool {
+        self.cua_enabled() && self.cua_allow_system_input.unwrap_or(false)
     }
 
     /// The effective busy-send behavior, defaulting to `queue`.
@@ -840,6 +895,11 @@ impl Settings {
         config.web_search_api_key =
             nonempty(&self.web_search_api_key).and_then(|key| sanitize_api_key(&key));
         config.context_size_k = self.context_size_k();
+        config.browser_enabled = self.browser_enabled();
+        config.browser_headless = self.browser_headless();
+        config.browser_executable_path = self.browser_executable_path().map(str::to_string);
+        config.cua_enabled = self.cua_enabled();
+        config.cua_allow_system_input = self.cua_allow_system_input();
         Ok(())
     }
 }
@@ -940,6 +1000,11 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            browser_enabled: false,
+            browser_headless: true,
+            browser_executable_path: None,
+            cua_enabled: false,
+            cua_allow_system_input: false,
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,

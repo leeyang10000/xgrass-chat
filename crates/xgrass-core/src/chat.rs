@@ -27,7 +27,7 @@ use xgrass_harness::llm::{
     TokenUsage,
 };
 use xgrass_harness::mcp::{
-    McpEvent, McpEventSink, McpManager as HarnessMcp, McpServerAllowlistGate,
+    McpDynamicOptions, McpEvent, McpEventSink, McpManager as HarnessMcp, McpServerAllowlistGate,
 };
 use xgrass_harness::plan_todo::{
     apply_todo_write, ComposerMode, ExitPlanModeTool, PlanMode, PlanModeGate, PlanProjection,
@@ -338,6 +338,8 @@ struct Runtime {
     /// The active model's resolved effort menu and wire spelling.
     reasoning: reasoning::ResolvedReasoning,
     cancel: Mutex<CancellationToken>,
+    browser: Arc<crate::browser::BrowserRuntime>,
+    cua: Arc<crate::cua::CuaRuntime>,
 }
 
 type JobRegistryView = xgrass_harness::jobs::JobRegistry;
@@ -379,6 +381,10 @@ struct Inner {
     /// Turns opened by job completion notices since the last user input.
     spent_wakes: AtomicUsize,
     pending_log: PendingLog,
+    /// Install state shared by Settings and task startup.
+    browser: Arc<crate::browser::BrowserRuntime>,
+    /// Process-wide desktop control backend.
+    cua: Arc<crate::cua::CuaRuntime>,
 }
 
 impl Clone for ChatService {
@@ -452,6 +458,12 @@ impl ChatService {
         // One live settings cell shared by the service, the worker runtime and
         // the lead's model tools. Worker-model saves write it without a rebuild.
         let settings = Arc::new(RwLock::new(settings));
+        let browser = Arc::new(crate::browser::BrowserRuntime::new(&config.data_dir));
+        let cua = Arc::new(crate::cua::CuaRuntime::new(
+            &config.data_dir,
+            approvals.clone(),
+            events.clone(),
+        ));
         let runtime = build_runtime(
             config,
             db.clone(),
@@ -473,17 +485,19 @@ impl ChatService {
             after_dispatch_wait.clone(),
             interrupt_stop.clone(),
             settings.clone(),
+            browser.clone(),
+            cua.clone(),
             None,
         )
         .await?;
 
-        Ok(Self {
+        let service = Self {
             inner: Arc::new(Inner {
                 runtime: RwLock::new(runtime),
                 environment,
                 settings,
                 db,
-                events,
+                events: events.clone(),
                 schedules,
                 memories,
                 classes,
@@ -507,8 +521,39 @@ impl ChatService {
                 wake_budget: read_wake_budget(),
                 spent_wakes: AtomicUsize::new(0),
                 pending_log,
+                browser,
+                cua,
             }),
-        })
+        };
+        if service
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .browser_enabled()
+        {
+            let path = service
+                .inner
+                .settings
+                .read()
+                .expect("settings lock")
+                .browser_executable_path()
+                .map(str::to_string);
+            service.inner.browser.spawn_install(events, path);
+        }
+        if service
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .cua_enabled()
+        {
+            service
+                .inner
+                .cua
+                .spawn_install(service.inner.events.clone());
+        }
+        Ok(service)
     }
 
     /// Start the scheduler and the wakeup loop once.
@@ -525,6 +570,21 @@ impl ChatService {
         self.start_wakeups();
         self.start_main_pool();
         self.reclaim_orphaned_tasks();
+    }
+
+    /// Close capability backends on app exit: per-task browsers now, desktop
+    /// (CUA) later. Safe to call from the Tauri exit hook.
+    pub async fn shutdown_capabilities(&self) {
+        let subagents = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .subagents
+            .clone();
+        subagents.shutdown_browsers().await;
+        subagents.shutdown_cua().await;
+        self.inner.cua.shutdown().await;
     }
 
     /// Once per boot, settle tasks a crash left `running` / `waiting_user`.
@@ -612,9 +672,32 @@ impl ChatService {
             "webSearchProvider": stored.web_search_provider_name(),
             "webSearchMode": stored.web_search_mode_name(),
             "webSearchHasKey": stored.web_search_has_key(),
+            "browserEnabled": stored.browser_enabled(),
+            "browserHeadless": stored.browser_headless(),
+            "browserExecutablePath": stored.browser_executable_path(),
+            "browserStatus": self
+                .inner
+                .browser
+                .status(stored.browser_executable_path())
+                .view(),
+            "cuaEnabled": stored.cua_enabled(),
+            "cuaAllowSystemInput": stored.cua_allow_system_input(),
+            "cuaStatus": self.inner.cua.status().view(),
+            "cuaAllowedApps": self.inner.cua.allowed_apps(),
             "httpProxy": stored.http_proxy,
             "hasApiKey": runtime.config.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()),
         })
+    }
+
+    /// Re-run the desktop capability probe for the Settings pane.
+    pub fn check_cua(&self) -> Value {
+        self.inner.cua.status().view()
+    }
+
+    /// Forget every session-level desktop grant.
+    pub fn revoke_cua(&self) -> Value {
+        self.inner.cua.revoke_all();
+        self.inner.cua.status().view()
     }
 
     pub fn save_appearance(
@@ -674,6 +757,15 @@ impl ChatService {
         settings.merge(patch);
         if checking_thinking {
             validate_thinking(&settings)?;
+        }
+        if settings.browser_enabled() {
+            self.inner.browser.spawn_install(
+                self.inner.events.clone(),
+                settings.browser_executable_path().map(str::to_string),
+            );
+        }
+        if settings.cua_enabled() {
+            self.inner.cua.spawn_install(self.inner.events.clone());
         }
         // The context slider is deliberately a hot patch: rebuilding the
         // runtime would cancel the current turn on every drag.
@@ -1262,6 +1354,8 @@ impl ChatService {
             self.inner.after_dispatch_wait.clone(),
             self.inner.interrupt_stop.clone(),
             self.inner.settings.clone(),
+            self.inner.browser.clone(),
+            self.inner.cua.clone(),
             Some(plan_active),
         )
         .await?;
@@ -2619,6 +2713,10 @@ pub(crate) struct PipelineEnv {
     pub(crate) plan_reviews: PlanReviewRegistry,
     /// Live settings, read by `read_work_models`.
     pub(crate) settings: Arc<RwLock<Settings>>,
+    /// Shared browser install state for worker tasks.
+    pub(crate) browser: Arc<crate::browser::BrowserRuntime>,
+    /// Process-wide desktop control backend.
+    pub(crate) cua: Arc<crate::cua::CuaRuntime>,
 }
 
 /// Open a directory in the platform file manager. Windows uses
@@ -2707,6 +2805,8 @@ fn pipeline_env(runtime: &Runtime, inner: &Inner) -> PipelineEnv {
         questions: inner.questions.clone(),
         plan_reviews: inner.plan_reviews.clone(),
         settings: inner.settings.clone(),
+        browser: runtime.browser.clone(),
+        cua: runtime.cua.clone(),
     }
 }
 
@@ -2822,10 +2922,26 @@ pub(crate) fn assemble_worker_pipeline(
     env: &PipelineEnv,
     jobs: Arc<JobRegistryView>,
     class: &ClassRecord,
+    task_browser: Option<Arc<crate::browser::TaskBrowser>>,
+    task_id: i64,
+    task_name: &str,
     asker: Arc<dyn QuestionAsker>,
     summary: Arc<dyn SummaryBackend>,
     promote: Arc<dyn PromoteBackend>,
 ) -> ToolPipeline {
+    // Two independent switches: the user setting and the class pseudo tool.
+    // `open_task_browser` already enforces both, but the pipeline re-checks so
+    // a test or a future caller cannot bypass them.
+    let task_browser = {
+        let settings = env.settings.read().expect("settings lock");
+        task_browser.filter(|_| {
+            settings.browser_enabled()
+                && class
+                    .tools
+                    .iter()
+                    .any(|tool| tool == crate::capability::BROWSER_TOOL)
+        })
+    };
     let mut pipeline = builtin_pipeline(BuiltinToolOptions {
         pwsh: cfg!(windows),
         read_image: env.supports_images,
@@ -2838,9 +2954,16 @@ pub(crate) fn assemble_worker_pipeline(
     ))));
     let plan = Arc::new(PlanMode::new(false));
     let mcp_gate = env.mcp.clone();
+    let browser_reads = task_browser.clone();
     pipeline.add_gate(Arc::new(PlanModeGate::dynamic(
         plan.clone(),
-        Arc::new(move || mcp_gate.read_only_tool_names()),
+        Arc::new(move || {
+            let mut names = mcp_gate.read_only_tool_names();
+            if let Some(browser) = &browser_reads {
+                names.extend(browser.manager().read_only_tool_names());
+            }
+            names
+        }),
     )));
     let skills = class_skill_catalog(class);
     pipeline.register(Arc::new(SkillTool::new(Arc::new(skills))));
@@ -2884,8 +3007,46 @@ pub(crate) fn assemble_worker_pipeline(
         }),
     )));
     xgrass_harness::mcp::register_resource_tools(&mut pipeline, env.mcp.clone());
+    if let Some(browser) = &task_browser {
+        pipeline.add_dynamic(browser.manager().dynamic_provider_with_options(
+            Some(vec![crate::capability::BROWSER_SERVER.to_string()]),
+            McpDynamicOptions {
+                supports_images: env.supports_images,
+                filter: crate::browser::browser_tool_filter(),
+            },
+        ));
+    }
     pipeline.add_dynamic(env.mcp.dynamic_provider_for(class.mcp.clone()));
-    pipeline.add_gate(Arc::new(McpServerAllowlistGate::new(class.mcp.clone())));
+    // One gate for both managers: the class's own servers plus the built-in
+    // per-task browser. A separate gate per manager would reject the other
+    // manager's calls.
+    let mut allowed_mcp = class.mcp.clone();
+    if task_browser.is_some() {
+        allowed_mcp.push(crate::capability::BROWSER_SERVER.to_string());
+    }
+    let (wants_cua, allow_system_input) = {
+        let settings = env.settings.read().expect("settings lock");
+        (
+            settings.cua_enabled()
+                && class
+                    .tools
+                    .iter()
+                    .any(|tool| tool == crate::capability::CUA_TOOL)
+                && env.cua.status().ready(),
+            settings.cua_allow_system_input(),
+        )
+    };
+    if wants_cua {
+        pipeline.add_dynamic(env.cua.dynamic_provider(env.supports_images));
+        allowed_mcp.push(crate::capability::CUA_SERVER.to_string());
+        pipeline.add_gate(Arc::new(crate::cua::CuaConsentGate::new(
+            env.cua.shared.clone(),
+            task_id,
+            task_name.to_string(),
+            allow_system_input,
+        )));
+    }
+    pipeline.add_gate(Arc::new(McpServerAllowlistGate::new(allowed_mcp)));
     register_terminal_tools(&mut pipeline, env.pty.clone(), Some(jobs));
     pipeline.register(Arc::new(SummaryTool::new(summary)));
     pipeline.register(Arc::new(PromoteTool::new(promote)));
@@ -3249,6 +3410,8 @@ async fn build_runtime(
     after_dispatch_wait: Arc<AtomicBool>,
     interrupt_stop: Arc<AtomicBool>,
     settings: Arc<RwLock<Settings>>,
+    browser: Arc<crate::browser::BrowserRuntime>,
+    cua: Arc<crate::cua::CuaRuntime>,
     initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -3354,6 +3517,8 @@ async fn build_runtime(
         questions: questions.clone(),
         plan_reviews: plan_reviews.clone(),
         settings: settings.clone(),
+        browser: browser.clone(),
+        cua: cua.clone(),
     };
     let subagents = Arc::new(crate::subagent_backend::SubAgentRuntime::new(
         env,
@@ -3395,6 +3560,8 @@ async fn build_runtime(
         profile,
         reasoning: resolved_reasoning,
         cancel: Mutex::new(CancellationToken::new()),
+        browser,
+        cua,
     })
 }
 
@@ -3449,6 +3616,12 @@ fn default_worker_tools(config: &Config, profile: &ModelProfile) -> Vec<String> 
     if crate::web::enabled(config) {
         tools.push("web_search");
         tools.push("web_fetch");
+    }
+    if config.browser_enabled {
+        tools.push(crate::capability::BROWSER_TOOL);
+    }
+    if config.cua_enabled {
+        tools.push(crate::capability::CUA_TOOL);
     }
     tools.into_iter().map(str::to_string).collect()
 }
@@ -4307,11 +4480,33 @@ fn main_system_prompt(config: &Config) -> String {
          - Plan mode is on only when the \"## Plan mode\" section is present; then you may only \
          list or get classes and sub-agents.\n\
          - Never delegate to another lead or invent a worker identity for yourself.\
+         {capability}\
          \n\ntool:orchestrator\nUse `agent_class`, `sub_agent`, `read_work_models`, `dispatch_task` and \
          `send_subagent` to run the worker fleet. Workers own their sessions and report through \
          summaries.",
         config.workdir.display(),
+        capability = lead_capability_note(config),
     )
+}
+
+/// One sentence, and one only: it never names a browser or desktop tool, so
+/// the lead cannot try to call one itself.
+fn lead_capability_note(config: &Config) -> String {
+    if config.browser_enabled && config.cua_enabled {
+        "\n- When a task needs a login, clicking, or multi-step web or desktop interaction, say so \
+         in the dispatch description so the worker uses its browser or desktop control."
+            .into()
+    } else if config.browser_enabled {
+        "\n- When a task needs a login, clicking, or multi-step web interaction, say so in the \
+         dispatch description so the worker uses its browser."
+            .into()
+    } else if config.cua_enabled {
+        "\n- When a task needs a desktop application, clicking, or typing into another app, say so \
+         in the dispatch description so the worker uses desktop control."
+            .into()
+    } else {
+        String::new()
+    }
 }
 
 /// Prompt for workers: the previous single-agent body plus task-finish rules.
@@ -4464,8 +4659,8 @@ fn refresh_default_worker_class_tools(
 ) -> Result<(), String> {
     const DEFAULT_DESCRIPTION: &str =
         "General-purpose worker derived from the previous single-agent toolset.";
-    const WEB_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
-    let wanted: Vec<&str> = WEB_TOOLS
+    const OPTIONAL_TOOLS: [&str; 4] = ["web_search", "web_fetch", "browser", "cua"];
+    let wanted: Vec<&str> = OPTIONAL_TOOLS
         .iter()
         .copied()
         .filter(|name| default_tools.iter().any(|tool| tool == name))
@@ -5092,6 +5287,11 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: String::new(),
             web_search_api_key: None,
+            browser_enabled: false,
+            browser_headless: true,
+            browser_executable_path: None,
+            cua_enabled: false,
+            cua_allow_system_input: false,
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
@@ -5900,6 +6100,12 @@ mod tests {
         )));
         let (wakeup_tx, _wakeup_rx) = mpsc::unbounded_channel();
         let session_id = Arc::new(Mutex::new(Some(session_id_text.to_string())));
+        let browser = Arc::new(crate::browser::BrowserRuntime::new(&config.data_dir));
+        let cua = Arc::new(crate::cua::CuaRuntime::new(
+            &config.data_dir,
+            approvals.clone(),
+            events.clone(),
+        ));
         let runtime = build_runtime(
             config,
             db,
@@ -5921,6 +6127,8 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             Arc::new(RwLock::new(Settings::default())),
+            browser,
+            cua,
             None,
         )
         .await
@@ -6326,6 +6534,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn main_pipeline_never_gets_browser_or_desktop_tools() {
+        let (service, root) = test_service("main-no-capabilities").await;
+        {
+            let mut settings = service.inner.settings.write().expect("settings lock");
+            settings.browser_enabled = Some(true);
+            settings.cua_enabled = Some(true);
+        }
+        let runtime = service.inner.runtime.read().expect("runtime lock");
+        let pipeline = build_pipeline_from(&runtime, &service.inner);
+        let names: Vec<String> = pipeline
+            .schemas()
+            .into_iter()
+            .map(|schema| schema.name)
+            .collect();
+        for name in &names {
+            assert_ne!(name, "browser");
+            assert_ne!(name, "cua");
+            assert!(!name.starts_with("mcp__playwright"), "{name}");
+            assert!(!name.starts_with("mcp__cua-driver"), "{name}");
+        }
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn stub_task_browser(task_id: i64) -> Arc<crate::browser::TaskBrowser> {
+        let config = xgrass_harness::mcp::McpServerConfig {
+            name: "playwright".into(),
+            transport: xgrass_harness::mcp::McpTransport::Stdio {
+                command: "node".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::new(),
+                remove_env: std::collections::BTreeSet::new(),
+                cwd: None,
+            },
+        };
+        crate::browser::TaskBrowser::new(config, task_id)
+    }
+
+    #[tokio::test]
+    async fn worker_pipeline_exposes_playwright_only_with_a_task_browser() {
+        let (service, root) = test_service("worker-browser").await;
+        let class = service
+            .inner
+            .classes
+            .create_class(
+                "web",
+                "",
+                "worker prompt",
+                Vec::new(),
+                vec!["read".into(), "browser".into()],
+                Vec::new(),
+            )
+            .unwrap();
+        let runtime = service.inner.runtime.read().expect("runtime lock");
+        let env = pipeline_env(&runtime, &service.inner);
+        // Setting off: even a passed task browser must not appear.
+        let disabled = assemble_worker_pipeline(
+            &env,
+            xgrass_harness::jobs::JobRegistry::new(None),
+            &class,
+            Some(stub_task_browser(1)),
+            1,
+            "web-1",
+            Arc::new(DummyAsker),
+            Arc::new(DummySummary),
+            Arc::new(DummyPromote),
+        );
+        let names: Vec<String> = disabled
+            .schemas()
+            .into_iter()
+            .map(|schema| schema.name)
+            .collect();
+        assert!(!names.iter().any(|name| name.contains("playwright")));
+        service
+            .inner
+            .settings
+            .write()
+            .expect("settings lock")
+            .browser_enabled = Some(true);
+        let without = assemble_worker_pipeline(
+            &env,
+            xgrass_harness::jobs::JobRegistry::new(None),
+            &class,
+            None,
+            1,
+            "web-1",
+            Arc::new(DummyAsker),
+            Arc::new(DummySummary),
+            Arc::new(DummyPromote),
+        );
+        let names: Vec<String> = without
+            .schemas()
+            .into_iter()
+            .map(|schema| schema.name)
+            .collect();
+        assert!(!names.iter().any(|name| name.contains("playwright")));
+
+        let with = assemble_worker_pipeline(
+            &env,
+            xgrass_harness::jobs::JobRegistry::new(None),
+            &class,
+            Some(stub_task_browser(1)),
+            1,
+            "web-1",
+            Arc::new(DummyAsker),
+            Arc::new(DummySummary),
+            Arc::new(DummyPromote),
+        );
+        let names: Vec<String> = with
+            .schemas()
+            .into_iter()
+            .map(|schema| schema.name)
+            .collect();
+        assert!(names.contains(&"mcp__playwright__load_tools".to_string()));
+        assert!(!names.iter().any(|name| name.contains("cua-driver")));
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn main_pipeline_hides_read_image_when_the_model_cannot_see_images() {
         let (service, root) = test_service("main-schemas-no-images").await;
         let runtime = service.inner.runtime.read().expect("runtime lock");
@@ -6365,6 +6693,9 @@ mod tests {
             &env,
             xgrass_harness::jobs::JobRegistry::new(None),
             &class,
+            None,
+            0,
+            "tiny-1",
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),

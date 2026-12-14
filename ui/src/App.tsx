@@ -746,9 +746,24 @@ export default function App() {
             const status =
               typeof agent.status === "string" ? agent.status : undefined;
             const waiting = agent.event === "waiting-user";
+            const capability =
+              agent.capability === "cua" || agent.capability === "browser"
+                ? agent.capability
+                : undefined;
+            const capabilityApp =
+              typeof agent.capabilityApp === "string"
+                ? agent.capabilityApp
+                : undefined;
             setEntries((previous) =>
               updateTaskCardEntry(previous, taskId, {
                 status: waiting ? "waiting_user" : status,
+                ...(capability
+                  ? {
+                      capability,
+                      capabilityActive: agent.capabilityActive === true,
+                      ...(capabilityApp ? { capabilityApp } : {}),
+                    }
+                  : {}),
               }),
             );
           }

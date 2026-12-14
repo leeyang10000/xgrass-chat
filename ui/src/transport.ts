@@ -421,6 +421,17 @@ export const transport = {
     });
   },
 
+  async checkCua(): Promise<SettingsView["cuaStatus"] | null> {
+    if (isTauri) return invoke<SettingsView["cuaStatus"]>("chat_check_cua");
+    const settings = await this.getSettings();
+    return settings.cuaStatus ?? null;
+  },
+
+  async revokeCua(): Promise<SettingsView["cuaStatus"] | null> {
+    if (isTauri) return invoke<SettingsView["cuaStatus"]>("chat_revoke_cua");
+    return null;
+  },
+
   async providers(): Promise<ProvidersPayload> {
     if (isTauri) return invoke<ProvidersPayload>("chat_providers");
     return request<ProvidersPayload>("/api/providers");

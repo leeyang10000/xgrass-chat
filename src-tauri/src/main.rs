@@ -314,6 +314,16 @@ fn chat_settings(state: State<'_, AppState>) -> Value {
     state.service.settings()
 }
 
+#[tauri::command]
+fn chat_check_cua(state: State<'_, AppState>) -> Value {
+    state.service.check_cua()
+}
+
+#[tauri::command]
+fn chat_revoke_cua(state: State<'_, AppState>) -> Value {
+    state.service.revoke_cua()
+}
+
 /// Let `convertFileSrc` read previews from the active workspace and its
 /// uploads. Without this the asset protocol only allows `$HOME`, so a `D:\`
 /// workspace returns 403 in the webview.
@@ -1593,6 +1603,8 @@ fn main() {
             chat_meta,
             chat_schedules,
             chat_settings,
+            chat_check_cua,
+            chat_revoke_cua,
             chat_apply_settings,
             chat_providers,
             chat_env_status,
@@ -1638,6 +1650,10 @@ fn main() {
                 }
             }
             tauri::RunEvent::Exit => {
+                // Tear down worker browsers before the process disappears;
+                // Chromium is a separate tree and must not be orphaned.
+                let service = app.state::<AppState>().service.clone();
+                tauri::async_runtime::block_on(service.shutdown_capabilities());
                 #[cfg(windows)]
                 windows_tray::remove();
             }

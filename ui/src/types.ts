@@ -114,6 +114,29 @@ export interface SettingsView {
   webSearchProvider?: string | null;
   webSearchMode?: string | null;
   webSearchHasKey: boolean;
+  /** Worker-only per-task browser. */
+  browserEnabled?: boolean;
+  browserHeadless?: boolean;
+  browserExecutablePath?: string | null;
+  browserStatus?: {
+    state: string;
+    ready: boolean;
+    version?: string | null;
+    reason?: string | null;
+  } | null;
+  /** Worker-only desktop control (CUA). */
+  cuaEnabled?: boolean;
+  cuaAllowSystemInput?: boolean;
+  cuaStatus?: {
+    state: string;
+    ready: boolean;
+    version?: string | null;
+    platform?: string;
+    reason?: string | null;
+    notes?: string[];
+  } | null;
+  /** Session-only list of applications the user allowed this run. */
+  cuaAllowedApps?: string[];
   /** Saved outbound proxy; empty means direct. */
   httpProxy?: string | null;
   hasApiKey: boolean;
@@ -129,6 +152,11 @@ export interface SettingsInput {
   webSearchMode?: string;
   webSearchApiKey?: string;
   webSearchClearKey?: boolean;
+  browserEnabled?: boolean;
+  browserHeadless?: boolean;
+  browserExecutablePath?: string;
+  cuaEnabled?: boolean;
+  cuaAllowSystemInput?: boolean;
   /** Empty clears the saved proxy and reconnects directly. */
   httpProxy?: string;
   /** Context ceiling in K tokens (8–1024, step 1). */
@@ -721,6 +749,12 @@ export interface TaskCard {
   task: string;
   /** `pending` | `running` | `waiting_user` | `interrupted` | `completed` | `failed`. */
   status: string;
+  /** The worker is using a capability right now (`cua` or `browser`). */
+  capability?: "cua" | "browser" | null;
+  /** True while a desktop/browser action is in flight. */
+  capabilityActive?: boolean;
+  /** The application named by the current capability call, when known. */
+  capabilityApp?: string | null;
 }
 
 /**

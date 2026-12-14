@@ -2,8 +2,11 @@
 //! recurrence scheduler. Tauri and Axum only adapt transport around this crate.
 
 pub mod agent_class;
+pub mod browser;
+pub mod capability;
 pub mod chat;
 pub mod config;
+pub mod cua;
 pub mod db;
 pub mod events;
 pub mod history;

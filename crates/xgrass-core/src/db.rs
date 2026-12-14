@@ -161,6 +161,11 @@ impl Db {
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
+                "browserEnabled" => settings.browser_enabled = Some(value != "0"),
+                "browserHeadless" => settings.browser_headless = Some(value != "0"),
+                "browserExecutablePath" => settings.browser_executable_path = Some(value),
+                "cuaEnabled" => settings.cua_enabled = Some(value != "0"),
+                "cuaAllowSystemInput" => settings.cua_allow_system_input = Some(value != "0"),
                 // An empty value is meaningful here: it records an explicit
                 // switch-off so the environment proxy does not come back.
                 "httpProxy" => settings.http_proxy = Some(value),
@@ -216,6 +221,23 @@ impl Db {
         );
         push_field(&mut fields, "webSearchMode", &settings.web_search_mode);
         push_field(&mut fields, "webSearchApiKey", &settings.web_search_api_key);
+        if let Some(value) = settings.browser_enabled {
+            fields.push(("browserEnabled", bool_field(value)));
+        }
+        if let Some(value) = settings.browser_headless {
+            fields.push(("browserHeadless", bool_field(value)));
+        }
+        push_field(
+            &mut fields,
+            "browserExecutablePath",
+            &settings.browser_executable_path,
+        );
+        if let Some(value) = settings.cua_enabled {
+            fields.push(("cuaEnabled", bool_field(value)));
+        }
+        if let Some(value) = settings.cua_allow_system_input {
+            fields.push(("cuaAllowSystemInput", bool_field(value)));
+        }
         // Keep an explicit blank so switching the proxy off stays off.
         if let Some(value) = settings.http_proxy.as_deref() {
             fields.push(("httpProxy", value.trim().to_string()));
@@ -500,6 +522,14 @@ fn configure_journal(conn: &Connection, path: &Path) -> Result<(), String> {
 fn push_field(fields: &mut Vec<(&'static str, String)>, key: &'static str, value: &Option<String>) {
     if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         fields.push((key, value.to_string()));
+    }
+}
+
+fn bool_field(value: bool) -> String {
+    if value {
+        "1".into()
+    } else {
+        "0".into()
     }
 }
 

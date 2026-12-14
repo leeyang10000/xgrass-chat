@@ -37,10 +37,16 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/cua-driver"],
     "windows": {
       "nsis": {
         "installMode": "perMachine",
         "startMenuFolder": "Xgrass Chat"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libatspi2.0-0 | libatspi2.0-0t64", "libx11-6", "libxtst6"]
       }
     },
     "icon": [

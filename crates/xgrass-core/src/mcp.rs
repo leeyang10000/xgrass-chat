@@ -132,6 +132,9 @@ impl McpManager {
             Ok(Some((_, doc))) => {
                 if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
                     for (name, server) in map {
+                        if crate::capability::is_reserved_server(name) {
+                            continue;
+                        }
                         let transport = match server
                             .get("type")
                             .and_then(Value::as_str)
@@ -306,11 +309,12 @@ impl McpManager {
             .and_then(Value::as_object)
             .map(|map| {
                 map.iter()
-                    .filter(|(_, server)| {
-                        server
-                            .get("enabled")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true)
+                    .filter(|(name, server)| {
+                        !crate::capability::is_reserved_server(name)
+                            && server
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true)
                     })
                     .map(|(name, _)| name.clone())
                     .collect()
@@ -558,6 +562,11 @@ fn validate_server_name(name: &str) -> Result<(), String> {
     {
         return Err("MCP 服务器名只能包含字母、数字、- 和 _".into());
     }
+    if crate::capability::is_reserved_server(name) {
+        return Err(format!(
+            "MCP 服务器名 {name} 是内置能力保留名（浏览器/电脑操作），请换一个名字"
+        ));
+    }
     Ok(())
 }
 
@@ -706,6 +715,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("unknown MCP server"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_builtin_server_names_are_rejected() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = McpManager::new(dir.clone());
+        for name in ["playwright", "cua-driver"] {
+            let error = manager
+                .save_server(McpServerInput {
+                    name: name.into(),
+                    transport: "stdio".into(),
+                    enabled: Some(true),
+                    command: "node".into(),
+                    args: vec![],
+                    cwd: None,
+                    env: vec![],
+                    url: String::new(),
+                    headers: vec![],
+                })
+                .unwrap_err();
+            assert!(error.contains("保留名"), "{error}");
+        }
+        assert!(!dir.join(".xgrass-chat/mcp.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -117,6 +117,9 @@ jobs:
       - name: Install UI dependencies
         run: pnpm --dir ui install --frozen-lockfile
 
+      - name: Fetch pinned Cua Driver sidecar
+        run: node scripts/fetch-cua-driver.mjs
+
       - name: Build and release
         uses: tauri-apps/tauri-action@v0
         env:

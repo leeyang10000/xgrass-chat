@@ -3,6 +3,7 @@ import {
   BookOpen,
   Bot,
   Info,
+  Laptop,
   Monitor,
   Moon,
   Network,
@@ -32,6 +33,7 @@ import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
 import { SearchSection } from "./models/SearchSection";
 import { GeneralSection } from "./GeneralSection";
+import { CapabilitiesSection } from "./CapabilitiesSection";
 import { SkillsSection } from "./SkillsSection";
 import { McpSection } from "./McpSection";
 import { ProxySection } from "./ProxySection";
@@ -51,6 +53,7 @@ type SettingsSection =
   | "model"
   | "search"
   | "general"
+  | "capabilities"
   | "proxy"
   | "skills"
   | "mcp"
@@ -179,6 +182,15 @@ export function SettingsDialog({
             <button
               type="button"
               className="dialog-nav-item"
+              aria-current={section === "capabilities" ? "page" : undefined}
+              onClick={() => setSection("capabilities")}
+            >
+              <Laptop size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.capabilities")}</span>
+            </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
               aria-current={section === "proxy" ? "page" : undefined}
               onClick={() => setSection("proxy")}
             >
@@ -236,6 +248,14 @@ export function SettingsDialog({
                 />
               ) : section === "proxy" ? (
                 <ProxySection settings={view} onSaved={setView} />
+              ) : section === "capabilities" ? (
+                <CapabilitiesSection
+                  settings={view}
+                  onSaved={(next) => {
+                    setView(next);
+                    onSettingsSaved?.(next);
+                  }}
+                />
               ) : section === "search" ? (
                 <SearchSection settings={view} onSaved={setView} />
               ) : (

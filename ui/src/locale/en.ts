@@ -133,6 +133,49 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.proxy": "Proxy",
   "settings.nav.skills": "Skills",
   "settings.nav.mcp": "MCP",
+  "settings.nav.capabilities": "Browser & Desktop",
+  "settings.capabilities.title": "Worker browser & desktop control",
+  "settings.capabilities.hint":
+    "These capabilities are only available to workers, never to the lead. The lead can ask a worker to use them, but cannot open a browser or control the desktop itself.",
+  "settings.capabilities.browser.title": "Browser",
+  "settings.capabilities.browser.hint":
+    "Give each worker task its own isolated Chromium through Playwright. Cookies, downloads and pages never outlive the task.",
+  "settings.capabilities.browser.headless": "Run headless",
+  "settings.capabilities.browser.headlessHint":
+    "Recommended. Turn this off to watch the browser window while a task runs.",
+  "settings.capabilities.browser.status": "Components",
+  "settings.capabilities.browser.state.not-installed": "Not installed",
+  "settings.capabilities.browser.state.installing":
+    "Installing… this can take several minutes",
+  "settings.capabilities.browser.state.ready": "Ready",
+  "settings.capabilities.browser.state.failed": "Install failed",
+  "settings.capabilities.browser.install": "Install",
+  "settings.capabilities.browser.recheck": "Re-check",
+  "settings.capabilities.browser.retryStarted":
+    "Installation started or verified.",
+  "settings.capabilities.browser.executable": "Browser executable (optional)",
+  "settings.capabilities.browser.executablePlaceholder":
+    "System Chrome/Chromium/Edge path; empty uses the bundled Chromium",
+  "settings.capabilities.browser.executableHint":
+    "On Linux, point this at a system Chrome/Chromium when the bundled build is missing shared libraries.",
+  "settings.capabilities.cua.title": "Desktop control",
+  "settings.capabilities.cua.hint":
+    "Let workers observe and operate desktop applications. Every first action in an app is approved by you; the desktop is exclusive, one task at a time.",
+  "settings.capabilities.cua.systemInput": "Allow real keyboard and mouse",
+  "settings.capabilities.cua.systemInputHint":
+    "Off by default. Turn on only when a task truly needs real input (scroll, drag, coordinate clicks); it affects your actual desktop.",
+  "settings.capabilities.cua.status": "Driver",
+  "settings.capabilities.cua.check": "Check",
+  "settings.capabilities.cua.state.not-installed": "Not installed",
+  "settings.capabilities.cua.state.installing": "Installing…",
+  "settings.capabilities.cua.state.ready": "Ready",
+  "settings.capabilities.cua.state.limited": "Ready with limits",
+  "settings.capabilities.cua.state.failed": "Install failed",
+  "settings.capabilities.cua.state.unavailable": "Unavailable on this system",
+  "settings.capabilities.cua.allowed": "Allowed applications (this session)",
+  "settings.capabilities.cua.revoke": "Revoke all",
+  "settings.capabilities.cua.platformHint":
+    "Windows 10/11, macOS 14+, and Linux with X11/XWayland are supported. Native Wayland can usually read the accessibility tree but may refuse screenshots or input; the task will be told what is unavailable.",
   "settings.loading": "Loading settings…",
   "settings.error": "Failed to load settings. Try again.",
 
@@ -378,6 +421,9 @@ export const en: Record<LocaleKey, string> = {
 
   "task.open": "Open",
   "task.interrupt": "Interrupt",
+  "task.cuaActive": "AI is controlling your computer",
+  "task.cuaStop": "Stop control",
+  "task.cuaStopHint": "Stop the desktop action and ask the worker to wrap up.",
   "task.interruptPrompt": "Interrupt task “{title}”? The running round stops or wraps up according to the General setting.",
   "task.interrupting": "Interrupting…",
   "task.confirmInterrupt": "Confirm interrupt",

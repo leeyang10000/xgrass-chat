@@ -134,6 +134,48 @@ export const zh = {
   "settings.nav.proxy": "代理",
   "settings.nav.skills": "技能",
   "settings.nav.mcp": "MCP",
+  "settings.nav.capabilities": "浏览器与桌面",
+  "settings.capabilities.title": "子智能体的浏览器与桌面操作",
+  "settings.capabilities.hint":
+    "这些能力只给子智能体（worker），主智能体永远看不到。主智能体可以要求子智能体使用它们，但不能自己打开网页或操作桌面。",
+  "settings.capabilities.browser.title": "浏览器",
+  "settings.capabilities.browser.hint":
+    "每个子任务通过 Playwright 获得独立的 Chromium；Cookie、下载和页面不会跨任务保留。",
+  "settings.capabilities.browser.headless": "无头运行",
+  "settings.capabilities.browser.headlessHint":
+    "推荐开启。关闭后可以在任务运行时看到浏览器窗口。",
+  "settings.capabilities.browser.status": "组件状态",
+  "settings.capabilities.browser.state.not-installed": "未安装",
+  "settings.capabilities.browser.state.installing":
+    "正在安装… 可能需要几分钟",
+  "settings.capabilities.browser.state.ready": "就绪",
+  "settings.capabilities.browser.state.failed": "安装失败",
+  "settings.capabilities.browser.install": "安装",
+  "settings.capabilities.browser.recheck": "重新检查",
+  "settings.capabilities.browser.retryStarted": "已开始安装或已检查完成。",
+  "settings.capabilities.browser.executable": "浏览器可执行文件（可选）",
+  "settings.capabilities.browser.executablePlaceholder":
+    "系统 Chrome/Chromium/Edge 路径；留空使用内置 Chromium",
+  "settings.capabilities.browser.executableHint":
+    "Linux 上如果内置 Chromium 缺少系统共享库，可以指向系统 Chrome/Chromium。",
+  "settings.capabilities.cua.title": "电脑操作",
+  "settings.capabilities.cua.hint":
+    "允许子智能体观察并操作桌面应用。首次操作某个应用需要你审批；桌面同一时刻只交给一个任务。",
+  "settings.capabilities.cua.systemInput": "允许真实键盘和鼠标",
+  "settings.capabilities.cua.systemInputHint":
+    "默认关闭。只有任务确实需要真实输入（滚动、拖拽、坐标点击）时才打开；它会直接影响你的真实桌面。",
+  "settings.capabilities.cua.status": "驱动状态",
+  "settings.capabilities.cua.check": "检查",
+  "settings.capabilities.cua.state.not-installed": "未安装",
+  "settings.capabilities.cua.state.installing": "正在安装…",
+  "settings.capabilities.cua.state.ready": "就绪",
+  "settings.capabilities.cua.state.limited": "可用但受限",
+  "settings.capabilities.cua.state.failed": "安装失败",
+  "settings.capabilities.cua.state.unavailable": "此系统不可用",
+  "settings.capabilities.cua.allowed": "已授权的应用（仅本次运行）",
+  "settings.capabilities.cua.revoke": "全部撤销",
+  "settings.capabilities.cua.platformHint":
+    "支持 Windows 10/11、macOS 14+、以及 X11/XWayland 的 Linux。原生 Wayland 通常能读无障碍树，但截图或输入可能被拒绝；任务会被告知哪些能力不可用。",
   "settings.loading": "正在读取设置…",
   "settings.error": "读取设置失败，请重试。",
 
@@ -379,6 +421,9 @@ export const zh = {
 
   "task.open": "打开",
   "task.interrupt": "中断",
+  "task.cuaActive": "AI 正在控制你的电脑",
+  "task.cuaStop": "停止操作",
+  "task.cuaStopHint": "停止桌面操作，并让子智能体收尾。",
   "task.interruptPrompt": "中断任务「{title}」？正在执行的一轮会按通用设置停止或收尾。",
   "task.interrupting": "中断中…",
   "task.confirmInterrupt": "确认中断",

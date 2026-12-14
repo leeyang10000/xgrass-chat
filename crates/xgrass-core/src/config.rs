@@ -85,6 +85,16 @@ pub struct Config {
     /// `speed` / `balanced` / `quality`.
     pub web_search_mode: String,
     pub web_search_api_key: Option<String>,
+    /// Worker-only per-task browser. Off by default.
+    pub browser_enabled: bool,
+    /// Start Chromium headless (default true).
+    pub browser_headless: bool,
+    /// Optional system Chrome/Chromium executable.
+    pub browser_executable_path: Option<String>,
+    /// Worker-only desktop control (CUA). Off by default.
+    pub cua_enabled: bool,
+    /// Allow real system keyboard/mouse input. Off by default.
+    pub cua_allow_system_input: bool,
     /// User-selected context ceiling in K tokens. The effective window is the
     /// smaller of this and the model's window (configured, detected or
     /// catalog, with a 262,144 default).
@@ -177,6 +187,11 @@ impl Config {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            browser_enabled: false,
+            browser_headless: true,
+            browser_executable_path: None,
+            cua_enabled: false,
+            cua_allow_system_input: false,
             context_size_k: 262,
             http_proxy,
             retry_mode: None,
@@ -414,6 +429,11 @@ mod tests {
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
             web_search_api_key: None,
+            browser_enabled: false,
+            browser_headless: true,
+            browser_executable_path: None,
+            cua_enabled: false,
+            cua_allow_system_input: false,
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,

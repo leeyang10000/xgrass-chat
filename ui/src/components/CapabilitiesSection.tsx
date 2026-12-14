@@ -1,0 +1,333 @@
+import { useEffect, useRef, useState } from "react";
+import { useLocale } from "../lib/locale";
+import { transport } from "../transport";
+import type { SettingsView } from "../types";
+import { SettingsSwitch } from "./SettingsSwitch";
+
+/**
+ * Worker-only capabilities: the per-task browser and desktop control.
+ * Everything here is off by default and only ever reaches workers.
+ */
+export function CapabilitiesSection({
+  settings,
+  onSaved,
+}: {
+  settings: SettingsView;
+  onSaved: (settings: SettingsView) => void;
+}) {
+  const { t } = useLocale();
+  const [browserEnabled, setBrowserEnabled] = useState(
+    settings.browserEnabled ?? false,
+  );
+  const [browserHeadless, setBrowserHeadless] = useState(
+    settings.browserHeadless ?? true,
+  );
+  const [executablePath, setExecutablePath] = useState(
+    settings.browserExecutablePath || "",
+  );
+  const [cuaEnabled, setCuaEnabled] = useState(settings.cuaEnabled ?? false);
+  const [cuaSystemInput, setCuaSystemInput] = useState(
+    settings.cuaAllowSystemInput ?? false,
+  );
+  const [cuaStatus, setCuaStatus] = useState(settings.cuaStatus);
+  const [allowedApps, setAllowedApps] = useState(settings.cuaAllowedApps ?? []);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [status, setStatus] = useState(settings.browserStatus);
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    setBrowserEnabled(settings.browserEnabled ?? false);
+    setBrowserHeadless(settings.browserHeadless ?? true);
+    setExecutablePath(settings.browserExecutablePath || "");
+    setCuaEnabled(settings.cuaEnabled ?? false);
+    setCuaSystemInput(settings.cuaAllowSystemInput ?? false);
+    setStatus(settings.browserStatus);
+    setCuaStatus(settings.cuaStatus);
+    setAllowedApps(settings.cuaAllowedApps ?? []);
+  }, [
+    settings.browserEnabled,
+    settings.browserHeadless,
+    settings.browserExecutablePath,
+    settings.cuaEnabled,
+    settings.cuaAllowSystemInput,
+    settings.browserStatus,
+    settings.cuaStatus,
+    settings.cuaAllowedApps,
+  ]);
+
+  // Poll while the installer runs so the status line settles without a reopen.
+  useEffect(() => {
+    if (status?.state !== "installing" && cuaStatus?.state !== "installing") {
+      return;
+    }
+    let disposed = false;
+    const timer = window.setInterval(() => {
+      void transport
+        .getSettings()
+        .then((next) => {
+          if (disposed) return;
+          setStatus(next.browserStatus);
+          setCuaStatus(next.cuaStatus);
+          if (
+            next.browserStatus?.state !== "installing" &&
+            next.cuaStatus?.state !== "installing"
+          ) {
+            window.clearInterval(timer);
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [status?.state, cuaStatus?.state]);
+
+  const persist = async (
+    patch: Parameters<typeof transport.applySettings>[0],
+  ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const saved = await transport.applySettings(patch);
+      onSaved(saved);
+      setStatus(saved.browserStatus);
+      setBrowserEnabled(saved.browserEnabled ?? false);
+      setBrowserHeadless(saved.browserHeadless ?? true);
+      setExecutablePath(saved.browserExecutablePath || "");
+      setCuaEnabled(saved.cuaEnabled ?? false);
+      setCuaSystemInput(saved.cuaAllowSystemInput ?? false);
+      setCuaStatus(saved.cuaStatus);
+      setAllowedApps(saved.cuaAllowedApps ?? []);
+    } catch (saveError) {
+      setError((saveError as Error)?.message || String(saveError));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const state = status?.state || "not-installed";
+  const statusLabel = t(`settings.capabilities.browser.state.${state}`);
+
+  return (
+    <div className="settings-form">
+      <section className="settings-section">
+        <h3 className="settings-section-title">
+          {t("settings.capabilities.title")}
+        </h3>
+        <p className="settings-hint">{t("settings.capabilities.hint")}</p>
+
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">
+              {t("settings.capabilities.browser.title")}
+            </h3>
+            <p className="settings-hint">
+              {t("settings.capabilities.browser.hint")}
+            </p>
+          </div>
+          <SettingsSwitch
+            checked={browserEnabled}
+            disabled={busy}
+            label={t("settings.capabilities.browser.title")}
+            onChange={(next) => {
+              setBrowserEnabled(next);
+              void persist({ browserEnabled: next });
+            }}
+          />
+        </div>
+
+        {browserEnabled ? (
+          <>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.browser.headless")}
+                </h3>
+                <p className="settings-hint">
+                  {t("settings.capabilities.browser.headlessHint")}
+                </p>
+              </div>
+              <SettingsSwitch
+                checked={browserHeadless}
+                disabled={busy}
+                label={t("settings.capabilities.browser.headless")}
+                onChange={(next) => {
+                  setBrowserHeadless(next);
+                  void persist({ browserHeadless: next });
+                }}
+              />
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.browser.status")}
+                </h3>
+                <p className="settings-hint">
+                  {statusLabel}
+                  {status?.reason ? ` — ${status.reason}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="settings-cancel"
+                disabled={busy || state === "installing"}
+                onClick={() =>
+                  void persist({
+                    browserEnabled: true,
+                    browserExecutablePath: executablePath.trim(),
+                  }).then(() => setNotice(t("settings.capabilities.browser.retryStarted")))
+                }
+              >
+                {state === "ready"
+                  ? t("settings.capabilities.browser.recheck")
+                  : t("settings.capabilities.browser.install")}
+              </button>
+            </div>
+
+            <label className="settings-field">
+              <span>{t("settings.capabilities.browser.executable")}</span>
+              <input
+                value={executablePath}
+                placeholder={t("settings.capabilities.browser.executablePlaceholder")}
+                spellCheck={false}
+                onChange={(event) => setExecutablePath(event.target.value)}
+                onBlur={() => {
+                  if (executablePath !== (settings.browserExecutablePath || "")) {
+                    void persist({
+                      browserExecutablePath: executablePath.trim(),
+                    });
+                  }
+                }}
+              />
+            </label>
+            <p className="settings-hint">
+              {t("settings.capabilities.browser.executableHint")}
+            </p>
+          </>
+        ) : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">
+              {t("settings.capabilities.cua.title")}
+            </h3>
+            <p className="settings-hint">
+              {t("settings.capabilities.cua.hint")}
+            </p>
+          </div>
+          <SettingsSwitch
+            checked={cuaEnabled}
+            disabled={busy}
+            label={t("settings.capabilities.cua.title")}
+            onChange={(next) => {
+              setCuaEnabled(next);
+              void persist({ cuaEnabled: next });
+            }}
+          />
+        </div>
+
+        {cuaEnabled ? (
+          <>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.cua.systemInput")}
+                </h3>
+                <p className="settings-hint">
+                  {t("settings.capabilities.cua.systemInputHint")}
+                </p>
+              </div>
+              <SettingsSwitch
+                checked={cuaSystemInput}
+                disabled={busy}
+                label={t("settings.capabilities.cua.systemInput")}
+                onChange={(next) => {
+                  setCuaSystemInput(next);
+                  void persist({ cuaAllowSystemInput: next });
+                }}
+              />
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.cua.status")}
+                </h3>
+                <p className="settings-hint">
+                  {t(
+                    `settings.capabilities.cua.state.${cuaStatus?.state || "not-installed"}`,
+                  )}
+                  {cuaStatus?.reason ? ` — ${cuaStatus.reason}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="settings-cancel"
+                disabled={busy}
+                onClick={() => {
+                  void transport
+                    .checkCua()
+                    .then((next) => setCuaStatus(next))
+                    .catch(() => {});
+                }}
+              >
+                {t("settings.capabilities.cua.check")}
+              </button>
+            </div>
+            {cuaStatus?.notes?.length ? (
+              <ul className="settings-hint">
+                {cuaStatus.notes.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+            ) : null}
+            {allowedApps.length ? (
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.cua.allowed")}
+                  </h3>
+                  <ul className="settings-hint">
+                    {allowedApps.map((app) => (
+                      <li key={app}>{app}</li>
+                    ))}
+                  </ul>
+                </div>
+                <button
+                  type="button"
+                  className="settings-cancel"
+                  onClick={() => {
+                    void transport
+                      .revokeCua()
+                      .then((next) => {
+                        setCuaStatus(next);
+                        setAllowedApps([]);
+                      })
+                      .catch(() => {});
+                  }}
+                >
+                  {t("settings.capabilities.cua.revoke")}
+                </button>
+              </div>
+            ) : null}
+            <p className="settings-hint">
+              {t("settings.capabilities.cua.platformHint")}
+            </p>
+          </>
+        ) : null}
+      </section>
+
+      {error ? <div className="settings-error">{error}</div> : null}
+      {notice ? <p className="settings-hint settings-notice">{notice}</p> : null}
+    </div>
+  );
+}
