@@ -98,18 +98,17 @@ fn ensure_task_workspace(workdir: &Path, task_id: i64) -> Result<PathBuf, String
     Ok(dir)
 }
 
-/// Per-task cwd rules. The sandbox root stays the whole workspace; this only
-/// tells the worker where new files belong.
+/// Per-task cwd rules: read the whole workspace, write only this task directory.
 fn task_workspace_prompt(task_dir: &Path, workdir: &Path) -> String {
     format!(
         "Task workspace:\n\
          - Your working directory for this task is `{task_dir}`.\n\
-         - Put new files there by default: a relative `write`, `edit` or `bash` path resolves \
-         inside `{task_dir}`. Use an existing absolute path when the user or lead asked you to \
-         edit that file.\n\
-         - The entire workspace `{workdir}` is shared with the lead and the other tasks. You may \
-         read and write anywhere under it; use that absolute path for shared files, uploads and \
-         files another task created.\n\
+         - You may read anywhere under `{workdir}`: other tasks, uploads and user files. Pass an \
+         absolute path to `read`, `glob` or `grep`.\n\
+         - You may write only inside `{task_dir}`. A relative `write`, `edit` or `bash` path \
+         resolves here. Do not write into another task's directory or the workspace root.\n\
+         - When the task cites a file from another task, read it, write the updated copy in \
+         `{task_dir}`, and `present` that new path. Do not overwrite the original.\n\
          - `glob` and `grep` default to your working directory. Pass the workspace path to search \
          the whole tree.",
         task_dir = task_dir.display(),
@@ -488,8 +487,8 @@ impl SubAgentRuntime {
     ) -> Result<(), String> {
         let session_id = session.header().id.clone();
         let workdir = PathBuf::from(&self.cwd);
-        // The task directory is the worker's relative-path cwd; the sandbox
-        // root stays the shared workdir so siblings and uploads stay reachable.
+        // The task directory is cwd and the write fence; reads still reach
+        // the shared workdir (siblings, uploads).
         let task_dir = ensure_task_workspace(&workdir, task.id)?;
         self.classes.set_task_status(task.id, "running")?;
         self.classes.set_sub_agent_status(sub.id, "working")?;
@@ -2042,7 +2041,9 @@ mod tests {
         assert!(prompt.contains("overrides any report or briefing template"));
         assert!(prompt.contains("Task workspace:"));
         assert!(prompt.contains(&task_dir.display().to_string()));
-        assert!(prompt.contains("The entire workspace `/work` is shared"));
+        assert!(prompt.contains("You may read anywhere under `/work`"));
+        assert!(prompt.contains("You may write only inside"));
+        assert!(prompt.contains("Do not overwrite the original"));
         assert!(prompt.contains("`glob` and `grep` default to your working directory"));
         assert!(prompt.ends_with("## Skills\n"));
     }

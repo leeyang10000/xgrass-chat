@@ -328,7 +328,7 @@ impl Tool for DispatchTaskTool {
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
-                    "task": { "type": "string", "description": "The user's goal and proportional depth for a single task, in plain language. Match the user's intent: for a casual question, request a quick check (1-2 sources) and a direct 2-4 sentence answer with no report sections or tables; request a structured report or multi-source comparison only when the user explicitly asked for one. Include essential context from chat/memory, not curl/python steps, workspace paths or a markdown file for notes." },
+                    "task": { "type": "string", "description": "The user's goal and proportional depth for a single task, in plain language. Match the user's intent: for a casual question, request a quick check (1-2 sources) and a direct 2-4 sentence answer with no report sections or tables; request a structured report or multi-source comparison only when the user explicitly asked for one. Include essential context from chat/memory, not curl/python steps or a markdown file for notes. When this work relates to a prior task in the chat, name that task_id (or its title) and the presented / summary.files paths to reuse." },
                     "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                     "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
                     "tasks": {
@@ -338,7 +338,7 @@ impl Tool for DispatchTaskTool {
                             "type": "object",
                             "properties": {
                                 "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                                "task": { "type": "string", "description": "The user's goal and proportional depth for this task, in plain language. Keep casual checks brief; reserve structured reports for explicit report requests." },
+                                "task": { "type": "string", "description": "The user's goal and proportional depth for this task, in plain language. Keep casual checks brief; reserve structured reports for explicit report requests. When related to a prior task, name that task_id and the deliverable paths to reuse." },
                                 "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                                 "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." }
                             },
@@ -411,7 +411,7 @@ impl Tool for SendSubagentTool {
                         "enum": ["interrupt"],
                         "description": "interrupt the current task; message is ignored. Use only when the user asks to stop, never to revise or retarget a task."
                     },
-                    "message": { "type": "string", "description": "What the user wants next and the target depth, in plain language. To revise a live task, state the changed goal, method, skill or model and tell the worker to adjust in place, keeping unfinished useful work. Deepen one step at a time around the user's follow-up rather than jumping to a full report unless asked. Note: if the instance's previous task already completed, this starts a fresh worker session — include a brief 1-sentence baseline of the subject and prior finding from the chat so the follow-up is self-contained. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." }
+                    "message": { "type": "string", "description": "What the user wants next and the target depth, in plain language. To revise a live task, state the changed goal, method, skill or model and tell the worker to adjust in place, keeping unfinished useful work. Deepen one step at a time around the user's follow-up rather than jumping to a full report unless asked. Note: if the instance's previous task already completed, this starts a fresh worker session — include a brief 1-sentence baseline of the subject and prior finding, plus that task_id and any presented / summary.files paths to reuse, so the follow-up is self-contained. Do not include shell steps or instructions to store notes in a file. Required unless action is interrupt." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -741,6 +741,10 @@ mod tests {
         assert!(dispatch_args.contains("proportional depth"));
         assert!(dispatch_args.contains("2-4 sentence"));
         assert!(dispatch_args.contains("reserve structured reports for explicit report requests"));
+        assert!(dispatch_args.contains("relates to a prior task"));
+        assert!(dispatch_args.contains("task_id"));
+        assert!(dispatch_args.contains("presented / summary.files paths to reuse"));
+        assert!(!dispatch_args.contains("workspace paths or a markdown file"));
 
         let send = SendSubagentTool::new(Arc::new(StubBackend)).schema();
         let message = send.parameters["properties"]["message"]["description"]
@@ -748,7 +752,10 @@ mod tests {
             .unwrap_or_default();
         assert!(message.contains("Deepen one step at a time"));
         assert!(message.contains("starts a fresh worker session"));
-        assert!(message.contains("prior finding from the chat"));
+        assert!(message.contains("prior finding"));
+        assert!(message.contains("task_id"));
+        assert!(message.contains("presented / summary.files paths to reuse"));
+        assert!(!message.contains("workspace paths or instructions"));
         assert!(send
             .description
             .contains("Never interrupt and dispatch a replacement"));
