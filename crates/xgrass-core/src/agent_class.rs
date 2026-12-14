@@ -64,6 +64,8 @@ pub struct SubAgentRecord {
 }
 
 /// One dispatched task. `session_id` is set when the child session is created.
+/// `provider`/`model` pin the worker route chosen at dispatch; a resumed task
+/// keeps the same route.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -73,6 +75,8 @@ pub struct TaskRecord {
     pub task: String,
     pub status: String,
     pub session_id: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -441,17 +445,22 @@ impl ClassStore {
         class_id: i64,
         sub_agent_id: i64,
         task: &str,
+        model: Option<(&str, &str)>,
     ) -> Result<TaskRecord, String> {
         let task = task.trim();
         if task.is_empty() {
             return Err("task text must not be empty".into());
         }
         let now = now();
+        let (provider, model) = match model {
+            Some((provider, model)) => (Some(provider.trim()), Some(model.trim())),
+            None => (None, None),
+        };
         let conn = self.db.connection();
         conn.execute(
-            "INSERT INTO tasks (class_id, sub_agent_id, task, status, session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'pending', NULL, ?4, ?5)",
-            params![class_id, sub_agent_id, task, now, now],
+            "INSERT INTO tasks (class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', NULL, ?4, ?5, ?6, ?7)",
+            params![class_id, sub_agent_id, task, provider, model, now, now],
         )
         .map_err(|e| format!("create task: {e}"))?;
         let id = conn.last_insert_rowid();
@@ -462,7 +471,7 @@ impl ClassStore {
     pub fn get_task(&self, id: i64) -> Result<TaskRecord, String> {
         let conn = self.db.connection();
         conn.query_row(
-            "SELECT id, class_id, sub_agent_id, task, status, session_id, created_at, updated_at FROM tasks WHERE id = ?1",
+            "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE id = ?1",
             params![id],
             task_from_row,
         )
@@ -473,7 +482,7 @@ impl ClassStore {
 
     pub fn list_tasks(&self, filter: TaskFilter) -> Result<Vec<TaskRecord>, String> {
         let mut sql = String::from(
-            "SELECT id, class_id, sub_agent_id, task, status, session_id, created_at, updated_at FROM tasks WHERE 1 = 1",
+            "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE 1 = 1",
         );
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(sub_agent_id) = filter.sub_agent_id {
@@ -510,7 +519,7 @@ impl ClassStore {
     ) -> Result<Option<TaskRecord>, String> {
         let conn = self.db.connection();
         conn.query_row(
-            "SELECT id, class_id, sub_agent_id, task, status, session_id, created_at, updated_at FROM tasks WHERE sub_agent_id = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE sub_agent_id = ?1 ORDER BY id DESC LIMIT 1",
             params![sub_agent_id],
             task_from_row,
         )
@@ -572,8 +581,10 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         task: row.get(3)?,
         status: row.get(4)?,
         session_id: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
+        provider: row.get(6)?,
+        model: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -699,10 +710,17 @@ mod tests {
         assert_eq!(renamed.name, "writer");
 
         let task = store
-            .create_task(class.id, instance.id, "write the report")
+            .create_task(
+                class.id,
+                instance.id,
+                "write the report",
+                Some(("test", "good-model")),
+            )
             .unwrap();
         assert_eq!(task.status, "pending");
         assert!(task.session_id.is_none());
+        assert_eq!(task.provider.as_deref(), Some("test"));
+        assert_eq!(task.model.as_deref(), Some("good-model"));
         store.set_task_session(task.id, "session-1").unwrap();
         store.set_task_status(task.id, "running").unwrap();
         let latest = store

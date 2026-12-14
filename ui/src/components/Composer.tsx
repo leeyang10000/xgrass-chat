@@ -14,7 +14,6 @@ import {
 import type {
   ApprovalAsk,
   PlanReviewAsk,
-  ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
   SkillInfo,
@@ -33,7 +32,6 @@ import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
 import { MentionMenu } from "./composer/MentionMenu";
-import { ModelPicker } from "./composer/ModelPicker";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
@@ -139,10 +137,6 @@ export function Composer({
   files,
   mentions,
   queue,
-  providers,
-  modelBusy,
-  thinking,
-  thinkingBusy,
   busySend,
   skills,
   stats,
@@ -154,8 +148,6 @@ export function Composer({
   onQueueSend,
   onSend,
   onStop,
-  onSelectModel,
-  onThinkingChange,
   focusSignal,
   approval,
   onAnswerApproval,
@@ -173,10 +165,6 @@ export function Composer({
   files: File[];
   mentions: WorkspaceMention[];
   queue: QueuedMessage[];
-  providers: ProvidersPayload | null;
-  modelBusy: boolean;
-  thinking: string;
-  thinkingBusy: boolean;
   busySend: "queue" | "now";
   skills: SkillInfo[];
   stats: SessionStats;
@@ -189,8 +177,6 @@ export function Composer({
   /** `command` overrides the visible draft, used to wrap a Plan-mode message. */
   onSend: (alternate?: boolean, command?: string) => void;
   onStop: () => void;
-  onSelectModel: (provider: string, model: string) => Promise<boolean>;
-  onThinkingChange: (thinking: string | null) => Promise<boolean>;
   focusSignal: number;
   approval?: ApprovalAsk | null;
   onAnswerApproval: (allowed: boolean) => void;
@@ -618,17 +604,7 @@ export function Composer({
     </button>
   );
 
-  const modelPicker = (
-    <ModelPicker
-      providers={providers}
-      thinking={thinking}
-      busy={modelBusy}
-      thinkingBusy={thinkingBusy}
-      onSelect={onSelectModel}
-      onThinking={onThinkingChange}
-    />
-  );
-
+  // The model seat moved to Settings; the composer only keeps the plan chip.
   // The idle mic occupies the primary send seat; while a run is active it
   // demotes to a secondary outlined button beside send/stop.
   const micPrimary = !running && !canSend;
@@ -1034,7 +1010,6 @@ export function Composer({
         <div className="composer-toolbar">
           <div className="toolbar-left">
             <AddMenu onAddFiles={pickFiles} onAddPlan={startPlan} />
-            {modelPicker}
             {planActive ? planChip : null}
           </div>
           <div className="toolbar-right">

@@ -9,10 +9,15 @@ use crate::llm::ToolSchema;
 use crate::tool::{Tool, ToolContext, ToolOutcome};
 
 /// One item in a `dispatch_task` call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DispatchTaskRequest {
     pub sub_agent_id: i64,
     pub task: String,
+    /// Worker route chosen from `read_work_models`; both halves travel
+    /// together. `None` uses the first enabled worker model, else the chat
+    /// model.
+    pub provider: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Persistence/orchestration seam the shell provides. The lead never touches
@@ -239,7 +244,8 @@ impl DispatchTaskTool {
     }
 
     /// Accept the single-task shorthand or a `tasks` array. Every entry names
-    /// an instance and the user's goal for that instance.
+    /// an instance and the user's goal for that instance. `provider` and
+    /// `model` optionally pin the worker route from `read_work_models`.
     fn requests(args: &Value) -> Result<Vec<DispatchTaskRequest>, String> {
         if let Some(items) = args.get("tasks").and_then(Value::as_array) {
             if items.is_empty() {
@@ -259,9 +265,13 @@ impl DispatchTaskTool {
                         .map(str::trim)
                         .filter(|task| !task.is_empty())
                         .ok_or_else(|| format!("tasks[{index}] is missing task"))?;
+                    let (provider, model) =
+                        route_args(item).map_err(|message| format!("tasks[{index}]: {message}"))?;
                     Ok(DispatchTaskRequest {
                         sub_agent_id,
                         task: task.to_string(),
+                        provider,
+                        model,
                     })
                 })
                 .collect();
@@ -276,10 +286,35 @@ impl DispatchTaskTool {
             .map(str::trim)
             .filter(|task| !task.is_empty())
             .ok_or_else(|| "missing task".to_string())?;
+        let (provider, model) = route_args(args)?;
         Ok(vec![DispatchTaskRequest {
             sub_agent_id,
             task: task.to_string(),
+            provider,
+            model,
         }])
+    }
+}
+
+/// Read the optional `provider` + `model` pair. Half a pair is an error: the
+/// backend must never guess which half the lead meant.
+fn route_args(args: &Value) -> Result<(Option<String>, Option<String>), String> {
+    let provider = args
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    match (provider, model) {
+        (Some(provider), Some(model)) => Ok((Some(provider), Some(model))),
+        (None, None) => Ok((None, None)),
+        _ => Err("provider and model must be given together".into()),
     }
 }
 
@@ -288,12 +323,14 @@ impl Tool for DispatchTaskTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "dispatch_task",
-            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array; every task starts in parallel on different instances (the same instance stays FIFO). A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
+            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array; every task starts in parallel on different instances (the same instance stays FIFO). Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
                     "task": { "type": "string", "description": "The user's goal and proportional depth for a single task, in plain language. Match the user's intent: for a casual question, request a quick check (1-2 sources) and a direct 2-4 sentence answer with no report sections or tables; request a structured report or multi-source comparison only when the user explicitly asked for one. Include essential context from chat/memory, not curl/python steps, workspace paths or a markdown file for notes." },
+                    "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
+                    "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
                     "tasks": {
                         "type": "array",
                         "description": "Several parallel tasks. Use this instead of sub_agent_id/task when handing work to multiple instances or giving one instance more than one goal.",
@@ -301,7 +338,9 @@ impl Tool for DispatchTaskTool {
                             "type": "object",
                             "properties": {
                                 "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                                "task": { "type": "string", "description": "The user's goal and proportional depth for this task, in plain language. Keep casual checks brief; reserve structured reports for explicit report requests." }
+                                "task": { "type": "string", "description": "The user's goal and proportional depth for this task, in plain language. Keep casual checks brief; reserve structured reports for explicit report requests." },
+                                "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
+                                "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." }
                             },
                             "required": ["sub_agent_id", "task"]
                         }
@@ -361,18 +400,18 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a sub-agent, continue an interrupted task or interrupt its current task. With a live loop the message is delivered immediately: a working worker picks it up at its next step, a sleeping one at its next turn. With no live loop, an interrupted or waiting task is reopened on the same task id, child session and task directory; any other case becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately).",
+            "Send a message to a sub-agent, continue an interrupted task or interrupt its current task. To revise a task that is still running, queued or interrupted (change the goal, method, skill, model or redo it), send it a message here with its `task_id`; the same task, child session and directory continue. Never interrupt and dispatch a replacement task just to change it. With a live loop the message is delivered immediately: a working worker picks it up at its next step, a sleeping one at its next turn. With no live loop, an interrupted or waiting task is reopened on the same task id, child session and task directory; any other case becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately); use it only when the user explicitly wants the task stopped.",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "task_id": { "type": "number", "description": "Optional task id to continue. When the user asks to resume an interrupted task, pass its id. Omit it to resume the latest task when that task is interrupted or waiting; otherwise new work is dispatched." },
+                    "task_id": { "type": "number", "description": "Optional task id to continue or revise. Pass it whenever the user revises a task that is running, queued, interrupted or waiting. Omit it only when the latest task is the interrupted one being continued; otherwise new work is dispatched." },
                     "action": {
                         "type": "string",
                         "enum": ["interrupt"],
-                        "description": "interrupt the current task; message is ignored."
+                        "description": "interrupt the current task; message is ignored. Use only when the user asks to stop, never to revise or retarget a task."
                     },
-                    "message": { "type": "string", "description": "What the user wants next and the target depth, in plain language. Deepen one step at a time around the user's follow-up rather than jumping to a full report unless asked. Note: if the instance's previous task already completed, this starts a fresh worker session — include a brief 1-sentence baseline of the subject and prior finding from the chat so the follow-up is self-contained. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." }
+                    "message": { "type": "string", "description": "What the user wants next and the target depth, in plain language. To revise a live task, state the changed goal, method, skill or model and tell the worker to adjust in place, keeping unfinished useful work. Deepen one step at a time around the user's follow-up rather than jumping to a full report unless asked. Note: if the instance's previous task already completed, this starts a fresh worker session — include a brief 1-sentence baseline of the subject and prior finding from the chat so the follow-up is self-contained. Do not include shell steps, workspace paths or instructions to store notes in a file. Required unless action is interrupt." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -537,6 +576,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_forwards_a_worker_route_from_the_lead() {
+        let single = DispatchTaskTool::requests(&json!({
+            "sub_agent_id": 1,
+            "task": "查天气",
+            "provider": "p",
+            "model": "fast"
+        }))
+        .unwrap();
+        assert_eq!(single[0].provider.as_deref(), Some("p"));
+        assert_eq!(single[0].model.as_deref(), Some("fast"));
+
+        let batch = DispatchTaskTool::requests(&json!({
+            "tasks": [
+                { "sub_agent_id": 1, "task": "a", "provider": "p", "model": "fast" },
+                { "sub_agent_id": 2, "task": "b" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(batch[1].provider, None);
+        assert_eq!(batch[1].model, None);
+
+        // Half a pair is refused instead of letting the backend guess.
+        let error = DispatchTaskTool::requests(&json!({
+            "sub_agent_id": 1,
+            "task": "a",
+            "provider": "p"
+        }))
+        .unwrap_err();
+        assert!(error.contains("together"));
+    }
+
+    #[test]
+    fn dispatch_schema_points_the_lead_at_read_work_models() {
+        let schema = DispatchTaskTool::new(Arc::new(StubBackend)).schema();
+        let description = schema.parameters.to_string();
+        assert!(description.contains("provider"));
+        assert!(description.contains("model"));
+        assert!(schema.description.contains("read_work_models"));
+    }
+
+    #[tokio::test]
     async fn successful_dispatch_concludes_the_turn() {
         let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
             .execute(&ctx(), json!({ "sub_agent_id": 1, "task": "查天气" }))
@@ -669,6 +749,13 @@ mod tests {
         assert!(message.contains("Deepen one step at a time"));
         assert!(message.contains("starts a fresh worker session"));
         assert!(message.contains("prior finding from the chat"));
+        assert!(send
+            .description
+            .contains("Never interrupt and dispatch a replacement"));
+        let action = send.parameters["properties"]["action"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(action.contains("never to revise"));
     }
 
     #[tokio::test]

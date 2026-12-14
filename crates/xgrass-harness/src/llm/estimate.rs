@@ -30,7 +30,13 @@ const MCP_RESOURCE_TOOLS: [&str; 3] = [
 ];
 
 /// Lead orchestration schemas declared on the parent agent only.
-const SUBAGENT_TOOLS: [&str; 4] = ["agent_class", "sub_agent", "dispatch_task", "send_subagent"];
+const SUBAGENT_TOOLS: [&str; 5] = [
+    "agent_class",
+    "sub_agent",
+    "dispatch_task",
+    "send_subagent",
+    "read_work_models",
+];
 
 /// Rendered system prompt split into the two rows that live inside it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

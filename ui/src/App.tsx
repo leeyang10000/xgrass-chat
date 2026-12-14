@@ -13,7 +13,6 @@ import type {
   Entry,
   PlanModeState,
   PlanReviewAsk,
-  ProvidersPayload,
   QuestionAnswer,
   QuestionAsk,
   ScheduleRecord,
@@ -254,7 +253,6 @@ export default function App() {
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [terminalsOpen, setTerminalsOpen] = useState(false);
-  const [thinking, setThinking] = useState("off");
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     DEFAULT_TRANSCRIPT_VIEW_MODE,
@@ -265,10 +263,7 @@ export default function App() {
   const [foldedReplies, setFoldedReplies] = useState<FoldedReplies>(
     DEFAULT_FOLDED_REPLIES,
   );
-  const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
-  const [modelBusy, setModelBusy] = useState(false);
-  const [thinkingBusy, setThinkingBusy] = useState(false);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
   const approval = approvalQueue[0] ?? null;
   const [questionQueue, setQuestionQueue] = useState<QuestionAsk[]>([]);
@@ -334,7 +329,6 @@ export default function App() {
         transport.providers(),
         transport.meta(),
       ]);
-      setThinking(settings.thinking);
       setBusySend(normalizeBusySend(settings.busySend));
       applyTranscriptSettings(settings);
       setSkills(meta.skills ?? []);
@@ -343,22 +337,18 @@ export default function App() {
         saveChatFontSize(settings.fontSize);
       }
       // A catalog route may store no models of its own. If nothing is
-      // selected yet, pick the first inherited id so the composer can send.
+      // selected yet, pick the first inherited id so the chat model is set.
       const active = loaded.providers.find(
         (provider) => provider.id === loaded.activeProvider,
       );
       const first = active ? resolveProviderModels(active)[0] : undefined;
       if (active && !loaded.activeModel && first) {
         try {
-          const selected = await transport.selectModel(active.id, first.id);
-          setProviders(selected);
-          if (selected.thinking !== undefined) setThinking(selected.thinking);
-          return;
+          await transport.selectModel(active.id, first.id);
         } catch {
-          // The inherited list still shows; the user can pick a model.
+          // The inherited list still shows; the user can pick a model in Settings.
         }
       }
-      setProviders(loaded);
     } catch {
       // The transcript's own boot error already reports a broken backend.
     }
@@ -1538,43 +1528,6 @@ export default function App() {
     [beginImmediate, commitQueue, launch, running, scheduleTranscriptFollow],
   );
 
-  const selectModel = useCallback(
-    async (provider: string, model: string) => {
-      if (modelBusy) return false;
-      setModelBusy(true);
-      try {
-        const next = await transport.selectModel(provider, model);
-        setProviders(next);
-        if (next.thinking !== undefined) setThinking(next.thinking);
-        return true;
-      } catch {
-        return false;
-      } finally {
-        setModelBusy(false);
-      }
-    },
-    [modelBusy],
-  );
-
-  const changeThinking = useCallback(
-    async (level: string | null) => {
-      if (thinkingBusy) return false;
-      setThinkingBusy(true);
-      try {
-        const saved = await transport.applySettings(
-          level === null ? { thinkingClear: true } : { thinking: level },
-        );
-        setThinking(saved.thinking);
-        return true;
-      } catch {
-        return false;
-      } finally {
-        setThinkingBusy(false);
-      }
-    },
-    [thinkingBusy],
-  );
-
   const loadOlder = useCallback(async () => {
     if (!hasOlderRef.current || olderLoadingRef.current) return;
     const before = olderBeforeSeqRef.current;
@@ -1741,10 +1694,6 @@ export default function App() {
         files={files}
         mentions={mentions}
         queue={queue}
-        providers={providers}
-        modelBusy={modelBusy}
-        thinking={thinking}
-        thinkingBusy={thinkingBusy}
         busySend={busySend}
         skills={skills}
         stats={sessionStats}
@@ -1756,8 +1705,6 @@ export default function App() {
         onQueueSend={sendQueued}
         onSend={submit}
         onStop={stop}
-        onSelectModel={selectModel}
-        onThinkingChange={changeThinking}
         focusSignal={focusSignal}
         approval={approval}
         onAnswerApproval={answerApproval}

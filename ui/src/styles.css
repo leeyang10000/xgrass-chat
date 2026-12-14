@@ -1657,6 +1657,140 @@ html.tauri .topbar {
   cursor: default;
 }
 
+/* ---------------------------------------------------------- role models */
+
+.role-models {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.role-models-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.role-models-head .settings-section-title {
+  margin: 0;
+}
+
+.role-models-row {
+  gap: 12px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.role-models-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.role-models-worker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--border);
+}
+
+.role-models-worker-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.role-models-count {
+  color: var(--tertiary);
+  font-size: 11px;
+}
+
+.role-models-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 4px;
+}
+
+.role-models-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.role-models-group-title {
+  color: var(--tertiary);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.role-models-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  color: var(--secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.role-models-option:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.role-models-option-on {
+  color: var(--text);
+}
+
+.role-models-option input {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.role-models-option input:disabled {
+  cursor: default;
+}
+
+.role-models-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.role-models-tag {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: 9.5px;
+  line-height: 1.6;
+}
+
+.role-models-busy {
+  margin-left: auto;
+  color: var(--tertiary);
+  font-size: 10.5px;
+}
+
 .models-add-card {
   display: flex;
   flex-direction: column;
@@ -1724,15 +1858,6 @@ html.tauri .topbar {
   background: var(--bg-soft);
   color: var(--tertiary);
   font-size: 11.5px;
-}
-
-.models-footer {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  margin-top: 6px;
-  padding-top: 14px;
-  border-top: 0.5px solid var(--border);
 }
 
 .settings-hint {
@@ -3099,8 +3224,11 @@ html.tauri .topbar {
   align-items: center;
   border: 0.5px solid var(--border-strong);
   border-radius: 999px;
+  background: transparent;
   color: var(--secondary);
+  font: inherit;
   font-size: 11.5px;
+  cursor: pointer;
   transition: border-color 100ms ease, color 100ms ease, background 100ms ease;
 }
 
@@ -3111,6 +3239,53 @@ html.tauri .topbar {
 }
 
 /* ------------------------------------------------------------ task card */
+
+.task-card {
+  padding: 8px 10px 8px 12px;
+  cursor: default;
+}
+
+.task-card-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-card-open:focus-visible {
+  outline: none;
+}
+
+.task-card:focus-within {
+  box-shadow: var(--focus-ring);
+}
+
+.task-card-interrupt {
+  flex: none;
+  height: 27px;
+  padding: 0 11px;
+  border: 0.5px solid color-mix(in srgb, var(--red) 34%, var(--border-strong));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--red);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 100ms ease, border-color 100ms ease;
+}
+
+.task-card-interrupt:hover {
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+  border-color: var(--red);
+}
 
 .task-card[data-live] .plan-file-icon {
   animation: task-card-pulse 1.6s ease-in-out infinite;

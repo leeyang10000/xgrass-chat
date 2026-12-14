@@ -8,6 +8,7 @@ import {
   Network,
   Palette as PaletteIcon,
   Plug,
+  Search,
   SlidersHorizontal,
   Sun,
   X,
@@ -29,6 +30,7 @@ import { transport } from "../transport";
 import { BrandMark } from "../brand/BrandMark";
 import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
+import { SearchSection } from "./models/SearchSection";
 import { GeneralSection } from "./GeneralSection";
 import { SkillsSection } from "./SkillsSection";
 import { McpSection } from "./McpSection";
@@ -47,6 +49,7 @@ const THEME_OPTIONS: Array<{
 type SettingsSection =
   | "appearance"
   | "model"
+  | "search"
   | "general"
   | "proxy"
   | "skills"
@@ -158,6 +161,15 @@ export function SettingsDialog({
             <button
               type="button"
               className="dialog-nav-item"
+              aria-current={section === "search" ? "page" : undefined}
+              onClick={() => setSection("search")}
+            >
+              <Search size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.search")}</span>
+            </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
               aria-current={section === "general" ? "page" : undefined}
               onClick={() => setSection("general")}
             >
@@ -224,10 +236,11 @@ export function SettingsDialog({
                 />
               ) : section === "proxy" ? (
                 <ProxySection settings={view} onSaved={setView} />
+              ) : section === "search" ? (
+                <SearchSection settings={view} onSaved={setView} />
               ) : (
                 <ModelsSection
                   payload={providers}
-                  settings={view}
                   onProvidersChange={setProviders}
                   onSettingsSaved={setView}
                 />

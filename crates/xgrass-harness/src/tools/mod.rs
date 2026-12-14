@@ -10,6 +10,7 @@ pub mod product;
 pub mod sandbox_gate;
 pub mod search;
 pub mod shell;
+pub mod work_models;
 pub mod worker;
 
 use std::sync::Arc;

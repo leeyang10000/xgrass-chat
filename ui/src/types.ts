@@ -109,6 +109,8 @@ export interface SettingsView {
   foldedReplies?: string | null;
   /** Context ceiling in K tokens; the effective window is the smaller of this and the model's. */
   contextSizeK?: number;
+  /** Worker routes the lead may dispatch with; empty means the chat model only. */
+  workerModels?: WorkerModelRef[];
   webSearchProvider?: string | null;
   webSearchMode?: string | null;
   webSearchHasKey: boolean;
@@ -195,10 +197,18 @@ export interface ProviderInput {
 
 export type EnvStatus = Record<string, boolean>;
 
+/** One provider/model route the lead may hand to a worker task. */
+export interface WorkerModelRef {
+  provider: string;
+  model: string;
+}
+
 export interface ProvidersPayload {
   providers: ProviderView[];
   activeProvider?: string | null;
   activeModel?: string | null;
+  /** Worker routes enabled in Settings; empty means the chat model only. */
+  workerModels?: WorkerModelRef[];
   /** The effective effort id, or empty when the model applies its own default. */
   thinking?: string;
   /** The active model's resolved effort menu; empty when it offers none. */

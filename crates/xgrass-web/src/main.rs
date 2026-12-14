@@ -90,7 +90,9 @@ async fn main() {
         .route("/api/settings", get(get_settings).post(apply_settings))
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/select", post(select_model))
+        .route("/api/providers/worker-models", post(set_worker_models))
         .route("/api/providers/{id}", delete(delete_provider))
+        .route("/api/sub-agents/{id}/interrupt", post(interrupt_subagent))
         .route("/api/mcp", post(save_mcp))
         .route("/api/mcp/toggle", post(toggle_mcp))
         .route("/api/mcp/{name}", delete(delete_mcp))
@@ -711,6 +713,32 @@ async fn select_model(
         .select_model(&request.provider, &request.model)
         .await
     {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerModelsRequest {
+    #[serde(default)]
+    models: Vec<xgrass_core::WorkerModel>,
+}
+
+async fn set_worker_models(
+    State(state): State<AppState>,
+    Json(request): Json<WorkerModelsRequest>,
+) -> impl IntoResponse {
+    match state.service.set_worker_models(request.models) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn interrupt_subagent(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.service.interrupt_subagent(id).await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

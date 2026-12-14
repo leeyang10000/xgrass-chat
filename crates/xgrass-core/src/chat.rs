@@ -42,6 +42,7 @@ use xgrass_harness::session::{
     SurfaceOp,
 };
 use xgrass_harness::skills::{SkillCatalog, SkillTool};
+use xgrass_harness::subagent::SubagentBackend as _;
 use xgrass_harness::tool::ToolPipeline;
 use xgrass_harness::tools::fs::{ReadImageTool, ReadTool};
 use xgrass_harness::tools::memory::MemoryTool;
@@ -70,7 +71,7 @@ use crate::reasoning;
 use crate::sandbox_host::SandboxedEnv;
 use crate::schedule::ScheduleStore;
 use crate::settings::{
-    env_value, sanitize_api_key, Provider, ProviderInput, ProviderModel, Settings,
+    env_value, sanitize_api_key, Provider, ProviderInput, ProviderModel, Settings, WorkerModel,
 };
 use crate::web_backend::ConfigWebBackend;
 
@@ -344,7 +345,7 @@ type JobRegistryView = xgrass_harness::jobs::JobRegistry;
 struct Inner {
     runtime: RwLock<Runtime>,
     environment: Config,
-    settings: RwLock<Settings>,
+    settings: Arc<RwLock<Settings>>,
     db: Db,
     events: broadcast::Sender<ChatEvent>,
     schedules: ScheduleStore,
@@ -448,6 +449,9 @@ impl ChatService {
         let after_dispatch_wait =
             Arc::new(AtomicBool::new(settings.after_dispatch_name() == "wait"));
         let interrupt_stop = Arc::new(AtomicBool::new(settings.on_interrupt_name() == "stop"));
+        // One live settings cell shared by the service, the worker runtime and
+        // the lead's model tools. Worker-model saves write it without a rebuild.
+        let settings = Arc::new(RwLock::new(settings));
         let runtime = build_runtime(
             config,
             db.clone(),
@@ -468,6 +472,7 @@ impl ChatService {
             main_pool_tx.clone(),
             after_dispatch_wait.clone(),
             interrupt_stop.clone(),
+            settings.clone(),
             None,
         )
         .await?;
@@ -476,7 +481,7 @@ impl ChatService {
             inner: Arc::new(Inner {
                 runtime: RwLock::new(runtime),
                 environment,
-                settings: RwLock::new(settings),
+                settings,
                 db,
                 events,
                 schedules,
@@ -603,6 +608,7 @@ impl ChatService {
             "collapseTiming": stored.collapse_timing_name(),
             "foldedReplies": stored.folded_replies_name(),
             "contextSizeK": stored.context_size_k(),
+            "workerModels": stored.configured_worker_models(),
             "webSearchProvider": stored.web_search_provider_name(),
             "webSearchMode": stored.web_search_mode_name(),
             "webSearchHasKey": stored.web_search_has_key(),
@@ -827,6 +833,7 @@ impl ChatService {
             "providers": settings.provider_views(),
             "activeProvider": settings.active_provider,
             "activeModel": settings.active_model,
+            "workerModels": settings.configured_worker_models(),
             "thinking": runtime.reasoning.selected.clone().unwrap_or_default(),
             "reasoning": &runtime.reasoning,
         })
@@ -1093,8 +1100,81 @@ impl ChatService {
         if changed {
             settings.thinking = None;
         }
-        self.rebuild_with(settings).await?;
+        let mut config = self.inner.environment.clone();
+        settings.apply_to(&mut config)?;
+        let reasoning = resolve_config_reasoning(&config);
+        let route = route_for(&config)?;
+        let profile = profile_for(&config, &reasoning);
+        // Switching the chat model must not cancel the current turn or disturb
+        // a running worker. Patch only the lead's next-request route; live
+        // worker loops keep their own tokens and models.
+        {
+            let mut runtime = self.inner.runtime.write().expect("runtime lock");
+            runtime.config = config;
+            runtime.route = route;
+            runtime.profile = profile;
+            runtime.reasoning = reasoning;
+            runtime.system_prompt = main_system_prompt(&runtime.config);
+        }
+        Settings::save(&self.inner.db, &settings)?;
+        *self.inner.settings.write().expect("settings lock") = settings;
         Ok(self.providers())
+    }
+
+    /// Persist the worker-model list without rebuilding the runtime: checking
+    /// a worker model must never interrupt a running task or a live turn.
+    pub fn set_worker_models(&self, models: Vec<WorkerModel>) -> Result<Value, String> {
+        let mut settings = self.inner.settings.read().expect("settings lock").clone();
+        let mut normalized: Vec<WorkerModel> = Vec::new();
+        for entry in models {
+            let provider = entry.provider.trim();
+            let model = entry.model.trim();
+            if provider.is_empty() || model.is_empty() {
+                return Err("worker 模型必须同时包含提供商和模型".into());
+            }
+            let Some(row) = settings.provider(provider) else {
+                return Err(format!("提供商 {provider} 不存在"));
+            };
+            // A catalog route that stores no models inherits the built-in
+            // catalog; every other route serves exactly its own list.
+            let known = if row.source != "custom" && row.models.is_empty() {
+                crate::provider_catalog::model(provider, model).is_some()
+            } else {
+                row.models.iter().any(|entry| entry.id == model)
+            };
+            if !known {
+                return Err(format!("提供商 {provider} 不提供模型 {model}"));
+            }
+            if settings.route_profile(provider, model).is_none() {
+                return Err(format!("无法解析模型 {provider}/{model} 的 API 地址"));
+            }
+            let entry = WorkerModel::new(provider, model);
+            if !normalized.contains(&entry) {
+                normalized.push(entry);
+            }
+        }
+        settings.worker_models = normalized;
+        Settings::save(&self.inner.db, &settings)?;
+        *self.inner.settings.write().expect("settings lock") = settings;
+        Ok(self.providers())
+    }
+
+    /// Interrupt one live task the way the General `onInterrupt` setting says.
+    pub async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {
+        let subagents = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .subagents
+            .clone();
+        let result = subagents.interrupt(sub_agent_id).await?;
+        Ok(json!({
+            "subAgentId": sub_agent_id,
+            "interrupted": true,
+            "mode": subagents.interrupt_mode(),
+            "live": result.get("live").cloned().unwrap_or(json!(false)),
+        }))
     }
 
     async fn reload(&self) -> Result<(), String> {
@@ -1152,6 +1232,7 @@ impl ChatService {
             self.inner.main_pool_tx.clone(),
             self.inner.after_dispatch_wait.clone(),
             self.inner.interrupt_stop.clone(),
+            self.inner.settings.clone(),
             Some(plan_active),
         )
         .await?;
@@ -2507,6 +2588,8 @@ pub(crate) struct PipelineEnv {
     pub(crate) approvals: ApprovalRegistry,
     pub(crate) questions: QuestionRegistry,
     pub(crate) plan_reviews: PlanReviewRegistry,
+    /// Live settings, read by `read_work_models`.
+    pub(crate) settings: Arc<RwLock<Settings>>,
 }
 
 /// Open a directory in the platform file manager. Windows uses
@@ -2594,12 +2677,69 @@ fn pipeline_env(runtime: &Runtime, inner: &Inner) -> PipelineEnv {
         approvals: inner.approvals.clone(),
         questions: inner.questions.clone(),
         plan_reviews: inner.plan_reviews.clone(),
+        settings: inner.settings.clone(),
     }
 }
 
 fn build_pipeline_from(runtime: &Runtime, inner: &Inner) -> ToolPipeline {
     let env = pipeline_env(runtime, inner);
     assemble_main_pipeline(&env, runtime.plan.clone(), runtime.orchestrator.clone())
+}
+
+/// Live snapshot for `read_work_models`: the chat route plus every route the
+/// user enabled, with display names resolved from the stored rows or catalog.
+struct SettingsWorkModels {
+    settings: Arc<RwLock<Settings>>,
+}
+
+fn work_model_view(settings: &Settings, entry: &WorkerModel) -> Value {
+    let name = settings
+        .provider(&entry.provider)
+        .and_then(|provider| provider.models.iter().find(|row| row.id == entry.model))
+        .map(|row| row.name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            crate::provider_catalog::model(&entry.provider, &entry.model)
+                .map(|row| row.name.clone())
+        })
+        .unwrap_or_else(|| entry.model.clone());
+    let provider_name = settings
+        .provider(&entry.provider)
+        .map(|provider| provider.display_name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| entry.provider.clone());
+    json!({
+        "provider": entry.provider,
+        "model": entry.model,
+        "name": name,
+        "providerName": provider_name,
+    })
+}
+
+impl xgrass_harness::tools::work_models::WorkModelCatalog for SettingsWorkModels {
+    fn work_models(&self) -> Value {
+        let settings = self.settings.read().expect("settings lock");
+        let chat = settings
+            .active_model()
+            .map(|(provider, model)| WorkerModel::new(provider.id.clone(), model))
+            .map(|entry| work_model_view(&settings, &entry));
+        let workers: Vec<Value> = settings
+            .worker_model_choices()
+            .iter()
+            .map(|entry| work_model_view(&settings, entry))
+            .collect();
+        let fallback = settings
+            .fallback_worker_model()
+            .map(|entry| work_model_view(&settings, &entry));
+        json!({
+            "chat": chat,
+            "workers": workers,
+            "fallback": fallback,
+            "workerListEmpty": settings.configured_worker_models().is_empty(),
+        })
+    }
 }
 
 /// The lead's tool surface: chat, memory, read-only file access for attachments
@@ -2637,6 +2777,11 @@ pub(crate) fn assemble_main_pipeline(
         },
     ))));
     pipeline.register(Arc::new(MemoryTool::new(Arc::new(env.memories.clone()))));
+    pipeline.register(Arc::new(
+        xgrass_harness::tools::work_models::ReadWorkModelsTool::new(Arc::new(SettingsWorkModels {
+            settings: env.settings.clone(),
+        })),
+    ));
     register_orchestrator_tools(&mut pipeline, orchestrator);
     pipeline
 }
@@ -3073,6 +3218,7 @@ async fn build_runtime(
     main_pool_tx: mpsc::UnboundedSender<()>,
     after_dispatch_wait: Arc<AtomicBool>,
     interrupt_stop: Arc<AtomicBool>,
+    settings: Arc<RwLock<Settings>>,
     initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
     let permission = config.permission;
@@ -3177,12 +3323,14 @@ async fn build_runtime(
         approvals: approvals.clone(),
         questions: questions.clone(),
         plan_reviews: plan_reviews.clone(),
+        settings: settings.clone(),
     };
     let subagents = Arc::new(crate::subagent_backend::SubAgentRuntime::new(
         env,
         route.clone(),
         profile.clone(),
         classes.clone(),
+        settings,
         session_id,
         main_pool,
         main_pool_tx,
@@ -4122,13 +4270,23 @@ fn main_system_prompt(config: &Config) -> String {
          the interrupted one.\n\
          - Use `dispatch_task` for new work. One call may list several tasks in `tasks`; they run \
          in parallel on different instances (the same instance stays FIFO). A task card appears in \
-         the transcript for each. Use `send_subagent` for follow-ups; the message is delivered \
+         the transcript for each. Call `read_work_models` first and pick each task's `provider` and \
+         `model` from its `workers` list by the task's difficulty and speed needs: a quick check may \
+         use a fast model, a deep report the strongest. Omit both only when any worker model is \
+         fine; an id outside that list is refused. The chat itself always stays on the chat model. \
+         Use `send_subagent` for follow-ups; the message is delivered \
          immediately, so a working worker sees it at its next step and a sleeping one starts its \
          next task in a fresh worker session (include a one-sentence baseline of the subject and \
          prior finding from this chat when following up after a completed task).\n\
+         - To change a task that is still running, queued, interrupted or waiting — its goal, \
+         method, skill, model, or to redo it — call `send_subagent` with that instance and `task_id`; \
+         the same task, child session and directory continue. Never interrupt a task and dispatch a \
+         replacement just to revise it. Changing the chat model or enabled worker models in Settings \
+         also must not stop a running worker; the next task simply uses the new route.\n\
          - To stop a running task, call `send_subagent` with `action: \"interrupt\"`; do not send \
-         a plain \"please stop\" message. The General interrupt setting decides whether the worker \
-         is asked to wrap up or stopped immediately.\n\
+         a plain \"please stop\" message. Use interrupt only when the user explicitly wants the task \
+         stopped, never to retarget or redo it. The General interrupt setting decides whether the \
+         worker is asked to wrap up or stopped immediately.\n\
          - The user's Stop cancels only your turn; live workers keep running. They stop only when \
          you call `send_subagent` with `action: \"interrupt\"`.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own. Do not wait, poll, \
@@ -4178,7 +4336,7 @@ fn main_system_prompt(config: &Config) -> String {
          24℃，12/19 起冷空气南下转冷），查一下 12/19 前后这波降温的具体最高/最低气温、持续天数及是否有降雨。只围绕这波降温用一两段话或简短列表说明，不要扩展成完整报告。\" \
          User says \"写一份深圳未来两周回暖趋势研究报告\" -> Tier 3 task with multi-source \
          verification, sections, tables and caveats.\
-         \n\ntool:orchestrator\nUse `agent_class`, `sub_agent`, `dispatch_task` and \
+         \n\ntool:orchestrator\nUse `agent_class`, `sub_agent`, `read_work_models`, `dispatch_task` and \
          `send_subagent` to run the worker fleet. Workers own their sessions and report through \
          summaries.",
         config.workdir.display(),
@@ -5474,6 +5632,11 @@ mod tests {
         assert!(prompt.contains("The workspace is still shared"));
         assert!(prompt.contains("`date`"));
         assert!(prompt.contains("tool:orchestrator"));
+        assert!(prompt.contains("read_work_models"));
+        assert!(prompt.contains("pick each task's `provider` and"));
+        assert!(prompt.contains("Never interrupt a task and dispatch a"));
+        assert!(prompt.contains("Use interrupt only when the user explicitly wants the task"));
+        assert!(prompt.contains("must not stop a running worker"));
         // Progressive task depth section and its progressive-disclosure rules.
         assert!(prompt.contains("## Task depth (progressive disclosure)"));
         assert!(prompt.contains("Tier 1 — Glance"));
@@ -5783,6 +5946,7 @@ mod tests {
             mpsc::unbounded_channel().0,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(RwLock::new(Settings::default())),
             None,
         )
         .await
@@ -5820,6 +5984,206 @@ mod tests {
         config.data_dir = data;
         let service = ChatService::new(config).await.unwrap();
         (service, root)
+    }
+
+    /// Give a test service one custom provider with `chat` and `fast` models.
+    fn install_test_worker_provider(service: &ChatService) {
+        let mut settings = service
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .clone();
+        settings.providers = vec![Provider {
+            id: "p".into(),
+            display_name: "Provider".into(),
+            base_url: "https://p.example/v1".into(),
+            models: vec![
+                ProviderModel {
+                    id: "chat".into(),
+                    name: "Chat".into(),
+                    ..ProviderModel::default()
+                },
+                ProviderModel {
+                    id: "fast".into(),
+                    name: "Fast".into(),
+                    ..ProviderModel::default()
+                },
+            ],
+            source: "custom".into(),
+            ..Provider::default()
+        }];
+        settings.active_provider = Some("p".into());
+        settings.active_model = Some("chat".into());
+        settings.worker_models = Vec::new();
+        Settings::save(&service.inner.db, &settings).unwrap();
+        *service.inner.settings.write().expect("settings lock") = settings;
+    }
+
+    #[test]
+    fn read_work_models_falls_back_to_the_chat_model() {
+        use xgrass_harness::tools::work_models::WorkModelCatalog as _;
+
+        let settings = Arc::new(RwLock::new(Settings {
+            providers: vec![Provider {
+                id: "p".into(),
+                display_name: "Provider".into(),
+                base_url: "https://p.example/v1".into(),
+                models: vec![
+                    ProviderModel {
+                        id: "chat".into(),
+                        name: "Chat".into(),
+                        ..ProviderModel::default()
+                    },
+                    ProviderModel {
+                        id: "fast".into(),
+                        name: "Fast".into(),
+                        ..ProviderModel::default()
+                    },
+                ],
+                source: "custom".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("p".into()),
+            active_model: Some("chat".into()),
+            ..Settings::default()
+        }));
+        let catalog = SettingsWorkModels {
+            settings: settings.clone(),
+        };
+        let value = catalog.work_models();
+        assert_eq!(value["chat"]["model"], "chat");
+        assert_eq!(value["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(value["workers"][0]["model"], "chat");
+        assert_eq!(value["fallback"]["model"], "chat");
+        assert_eq!(value["workerListEmpty"], true);
+
+        settings.write().unwrap().worker_models = vec![WorkerModel::new("p", "fast")];
+        let value = catalog.work_models();
+        assert_eq!(value["workers"].as_array().unwrap().len(), 2);
+        assert_eq!(value["fallback"]["model"], "fast");
+        assert_eq!(value["workerListEmpty"], false);
+    }
+
+    #[tokio::test]
+    async fn set_worker_models_persists_without_touching_the_live_runtime() {
+        let (service, root) = test_service("worker-models").await;
+        install_test_worker_provider(&service);
+
+        let saved = service
+            .set_worker_models(vec![WorkerModel::new("p", "fast")])
+            .unwrap();
+        assert_eq!(saved["workerModels"][0]["provider"], "p");
+        assert_eq!(saved["workerModels"][0]["model"], "fast");
+        assert_eq!(
+            service
+                .inner
+                .settings
+                .read()
+                .unwrap()
+                .configured_worker_models(),
+            vec![WorkerModel::new("p", "fast")]
+        );
+
+        // An unknown or unreachable model never becomes dispatchable.
+        assert!(service
+            .set_worker_models(vec![WorkerModel::new("p", "nope")])
+            .is_err());
+        assert_eq!(
+            service
+                .inner
+                .settings
+                .read()
+                .unwrap()
+                .configured_worker_models(),
+            vec![WorkerModel::new("p", "fast")]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn select_model_does_not_cancel_a_live_turn() {
+        let (service, root) = test_service("select-model-live").await;
+        install_test_worker_provider(&service);
+        service.inner.busy.store(true, Ordering::SeqCst);
+        let cancel = {
+            let runtime = service.inner.runtime.read().unwrap();
+            let token = runtime.cancel.lock().unwrap().clone();
+            token
+        };
+
+        service.select_model("p", "fast").await.unwrap();
+
+        assert!(!cancel.is_cancelled());
+        assert!(service.inner.busy.load(Ordering::SeqCst));
+        let runtime = service.inner.runtime.read().unwrap();
+        assert_eq!(runtime.config.model, "fast");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn dispatch_uses_the_enabled_worker_route_and_rejects_unknown_ones() {
+        let (service, root) = test_service("dispatch-route").await;
+        install_test_worker_provider(&service);
+        service
+            .set_worker_models(vec![WorkerModel::new("p", "fast")])
+            .unwrap();
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+
+        let chosen = runtime
+            .task_model(&xgrass_harness::tools::orchestrator::DispatchTaskRequest {
+                sub_agent_id: sub.id,
+                task: "查天气".into(),
+                provider: Some("p".into()),
+                model: Some("fast".into()),
+            })
+            .unwrap()
+            .expect("explicit route");
+        assert_eq!(chosen.model, "fast");
+
+        // Omitted routes use the first enabled worker model.
+        let fallback = runtime
+            .task_model(&xgrass_harness::tools::orchestrator::DispatchTaskRequest {
+                sub_agent_id: sub.id,
+                task: "查天气".into(),
+                provider: None,
+                model: None,
+            })
+            .unwrap()
+            .expect("fallback route");
+        assert_eq!(fallback.model, "fast");
+
+        let error = runtime
+            .task_model(&xgrass_harness::tools::orchestrator::DispatchTaskRequest {
+                sub_agent_id: sub.id,
+                task: "查天气".into(),
+                provider: Some("p".into()),
+                model: Some("unlisted".into()),
+            })
+            .unwrap_err();
+        assert!(error.contains("read_work_models"));
+
+        // The task row keeps the pair, so resume builds the same route.
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "查天气", Some(("p", "fast")))
+            .unwrap();
+        let (route, profile) = runtime.task_route(&task);
+        assert_eq!(route.id, "p");
+        assert_eq!(profile.id, "fast");
+        assert_eq!(route.base_url, "https://p.example/v1");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -5899,6 +6263,7 @@ mod tests {
                 "present",
                 "read",
                 "read_image",
+                "read_work_models",
                 "send_subagent",
                 "sub_agent",
             ]
@@ -6474,8 +6839,6 @@ mod tests {
 
     #[tokio::test]
     async fn interrupting_a_live_worker_stops_it_and_marks_the_task_interrupted() {
-        use xgrass_harness::subagent::SubagentBackend as _;
-
         let (service, root) = test_service("interrupt-stop").await;
         let class = service
             .inner
@@ -6490,7 +6853,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write the report")
+            .create_task(class.id, sub.id, "write the report", None)
             .unwrap();
         service
             .inner
@@ -6509,9 +6872,11 @@ mod tests {
         // an explicit interrupt must clear that and still stop the task.
         steering.store(true, Ordering::SeqCst);
 
-        let result = runtime.interrupt(sub.id).await.unwrap();
+        let result = service.interrupt_subagent(sub.id).await.unwrap();
 
+        assert_eq!(result["interrupted"], true);
         assert_eq!(result["live"], true);
+        assert_eq!(result["mode"], "stop");
         assert!(cancel.lock().unwrap().is_cancelled());
         assert!(!steering.load(Ordering::SeqCst));
         assert!(external.lock().unwrap().is_empty());
@@ -6553,7 +6918,7 @@ mod tests {
         let running = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write the report")
+            .create_task(class.id, sub.id, "write the report", None)
             .unwrap();
         service
             .inner
@@ -6563,12 +6928,17 @@ mod tests {
         let waiting = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "ask the user")
+            .create_task(class.id, sub.id, "ask the user", None)
             .unwrap();
         service
             .inner
             .classes
             .set_task_status(waiting.id, "waiting_user")
+            .unwrap();
+        let queued = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "queued behind it", None)
             .unwrap();
         service
             .inner
@@ -6588,6 +6958,10 @@ mod tests {
         );
         assert_eq!(
             service.inner.classes.get_task(waiting.id).unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            service.inner.classes.get_task(queued.id).unwrap().status,
             "interrupted"
         );
         assert_eq!(
@@ -6615,7 +6989,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write the report")
+            .create_task(class.id, sub.id, "write the report", None)
             .unwrap();
         service
             .inner
@@ -6680,7 +7054,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write the report")
+            .create_task(class.id, sub.id, "write the report", None)
             .unwrap();
         service
             .inner
@@ -6735,7 +7109,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write the report")
+            .create_task(class.id, sub.id, "write the report", None)
             .unwrap();
         service
             .inner
@@ -6867,6 +7241,7 @@ mod tests {
             route,
             profile,
             service.inner.classes.clone(),
+            Arc::new(RwLock::new(Settings::default())),
             service.inner.session_id.clone(),
             service.inner.main_pool.clone(),
             service.inner.main_pool_tx.clone(),
@@ -7019,6 +7394,7 @@ mod tests {
             route,
             profile,
             service.inner.classes.clone(),
+            Arc::new(RwLock::new(Settings::default())),
             service.inner.session_id.clone(),
             service.inner.main_pool.clone(),
             service.inner.main_pool_tx.clone(),
@@ -7137,7 +7513,7 @@ mod tests {
         let completed = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "第一版周报")
+            .create_task(class.id, sub.id, "第一版周报", None)
             .unwrap();
         drop(
             Session::create(sessions, SessionHeader::new("completed-session", Some(cwd))).unwrap(),
@@ -7191,7 +7567,7 @@ mod tests {
         let interrupted = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "没写完的周报")
+            .create_task(class.id, sub.id, "没写完的周报", None)
             .unwrap();
         drop(
             Session::create(
@@ -7214,7 +7590,7 @@ mod tests {
         let later = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "后来完成的任务")
+            .create_task(class.id, sub.id, "后来完成的任务", None)
             .unwrap();
         service
             .inner
@@ -7275,7 +7651,7 @@ mod tests {
         let first_task = service
             .inner
             .classes
-            .create_task(class.id, first.id, "one")
+            .create_task(class.id, first.id, "one", None)
             .unwrap();
         let second = service
             .inner
@@ -7285,7 +7661,7 @@ mod tests {
         let second_task = service
             .inner
             .classes
-            .create_task(class.id, second.id, "two")
+            .create_task(class.id, second.id, "two", None)
             .unwrap();
         let first_status = service
             .inner
@@ -7370,7 +7746,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write the report")
+            .create_task(class.id, sub.id, "write the report", None)
             .unwrap();
         let (orchestrator, cancel) = {
             let runtime = service.inner.runtime.read().unwrap();
@@ -7404,7 +7780,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "finish the report")
+            .create_task(class.id, sub.id, "finish the report", None)
             .unwrap();
         service
             .inner
@@ -7424,7 +7800,7 @@ mod tests {
         let waiting = service
             .inner
             .classes
-            .create_task(class.id, waiting_sub.id, "answer the question")
+            .create_task(class.id, waiting_sub.id, "answer the question", None)
             .unwrap();
         service
             .inner
@@ -7439,7 +7815,7 @@ mod tests {
         let queued = service
             .inner
             .classes
-            .create_task(class.id, waiting_sub.id, "stays queued")
+            .create_task(class.id, waiting_sub.id, "stays queued", None)
             .unwrap();
 
         service.start();
@@ -7505,7 +7881,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "finish the report")
+            .create_task(class.id, sub.id, "finish the report", None)
             .unwrap();
 
         // The crash left a child session behind and the task still `running`.
@@ -7536,7 +7912,7 @@ mod tests {
         let leftover = service
             .inner
             .classes
-            .create_task(class.id, leftover_sub.id, "never got a session")
+            .create_task(class.id, leftover_sub.id, "never got a session", None)
             .unwrap();
         service
             .inner
@@ -7587,7 +7963,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "finish the report")
+            .create_task(class.id, sub.id, "finish the report", None)
             .unwrap();
         service
             .inner
@@ -7666,7 +8042,12 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "write a long report about the quarter")
+            .create_task(
+                class.id,
+                sub.id,
+                "write a long report about the quarter",
+                None,
+            )
             .unwrap();
         service.inner.busy.store(true, Ordering::SeqCst);
         {
@@ -7710,7 +8091,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "draft the email")
+            .create_task(class.id, sub.id, "draft the email", None)
             .unwrap();
         let notice = pooled_notice(
             PoolNoticeKind::AskUser,
@@ -7770,7 +8151,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "inspect the tree")
+            .create_task(class.id, sub.id, "inspect the tree", None)
             .unwrap();
         let preview = service.task_preview(task.id).unwrap();
         assert_eq!(preview["task"]["id"], task.id);
@@ -7848,7 +8229,7 @@ mod tests {
         let task = service
             .inner
             .classes
-            .create_task(class.id, sub.id, "inspect the tree")
+            .create_task(class.id, sub.id, "inspect the tree", None)
             .unwrap();
 
         let child_id = "child-history-citations";

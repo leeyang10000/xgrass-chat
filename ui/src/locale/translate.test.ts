@@ -4,6 +4,8 @@ import { normalizeLocale, translate } from "./translate.ts";
 
 test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.nav.about"), "About");
+  assert.equal(translate("en", "settings.nav.search"), "Search");
+  assert.equal(translate("zh", "settings.nav.search"), "搜索");
   assert.equal(translate("en", "settings.nav.general"), "General");
   assert.equal(translate("en", "settings.nav.skills"), "Skills");
   assert.equal(translate("en", "settings.nav.mcp"), "MCP");
@@ -88,6 +90,10 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "tool.interruptTask.running"), "Interrupting task");
   assert.equal(translate("zh", "task.status.interrupted"), "已中断");
   assert.equal(translate("en", "task.status.interrupted"), "Interrupted");
+  assert.equal(translate("zh", "task.interrupt"), "中断");
+  assert.equal(translate("en", "task.confirmInterrupt"), "Confirm interrupt");
+  assert.equal(translate("zh", "roleModels.chat"), "对话模型");
+  assert.equal(translate("en", "roleModels.worker"), "Worker models");
 });
 
 test("unknown locales fall back to Chinese", () => {

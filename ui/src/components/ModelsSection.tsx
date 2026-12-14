@@ -9,18 +9,16 @@ import { transport } from "../transport";
 import { useLocale } from "../lib/locale";
 import { AddProviderCard } from "./models/AddProviderCard";
 import { ProviderEditor } from "./models/ProviderEditor";
-import { SearchSection } from "./models/SearchSection";
+import { RoleModelsSection } from "./models/RoleModelsSection";
 import { catalogDefaultModel } from "./models/providerCatalog";
 
 /** The model settings pane: provider rows, one inline editor, add card. */
 export function ModelsSection({
   payload,
-  settings,
   onProvidersChange,
   onSettingsSaved,
 }: {
   payload: ProvidersPayload;
-  settings: SettingsView;
   onProvidersChange: (payload: ProvidersPayload) => void;
   onSettingsSaved: (settings: SettingsView) => void;
 }) {
@@ -231,7 +229,11 @@ export function ModelsSection({
         </button>
       )}
 
-      <SearchSection settings={settings} onSaved={onSettingsSaved} />
+      <RoleModelsSection
+        payload={payload}
+        onProvidersChange={onProvidersChange}
+        onSettingsSaved={onSettingsSaved}
+      />
     </div>
   );
 }

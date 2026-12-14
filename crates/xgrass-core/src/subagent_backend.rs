@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -38,6 +38,7 @@ use crate::chat::{
 };
 use crate::events::ChatEvent;
 use crate::sandbox_host::CwdScopedHost;
+use crate::settings::{Settings, WorkerModel};
 
 /// Maximum live worker loops across every instance.
 const MAX_CONCURRENCY: usize = 8;
@@ -195,6 +196,9 @@ pub struct SubAgentRuntime {
     route: ProviderRoute,
     profile: ModelProfile,
     classes: ClassStore,
+    /// Live settings handle: worker routes may change without rebuilding the
+    /// runtime, so a task reads the current list at dispatch and start time.
+    settings: Arc<RwLock<Settings>>,
     parent_session: Arc<Mutex<Option<String>>>,
     main_pool: MainPool,
     main_pool_tx: mpsc::UnboundedSender<()>,
@@ -220,6 +224,7 @@ impl SubAgentRuntime {
         route: ProviderRoute,
         profile: ModelProfile,
         classes: ClassStore,
+        settings: Arc<RwLock<Settings>>,
         parent_session: Arc<Mutex<Option<String>>>,
         main_pool: MainPool,
         main_pool_tx: mpsc::UnboundedSender<()>,
@@ -235,6 +240,7 @@ impl SubAgentRuntime {
             route,
             profile,
             classes,
+            settings,
             parent_session,
             main_pool,
             main_pool_tx,
@@ -274,6 +280,8 @@ impl SubAgentRuntime {
             "className": class.name,
             "task": task.task,
             "status": task.status,
+            "provider": task.provider,
+            "model": task.model,
         })
     }
 
@@ -434,6 +442,47 @@ impl SubAgentRuntime {
         }
     }
 
+    /// The route a task runs on: its pinned provider/model when still
+    /// resolvable, otherwise the chat route. Resuming keeps the row's model.
+    pub(crate) fn task_route(&self, task: &TaskRecord) -> (ProviderRoute, ModelProfile) {
+        if let (Some(provider), Some(model)) = (task.provider.as_deref(), task.model.as_deref()) {
+            let resolved = self
+                .settings
+                .read()
+                .ok()
+                .and_then(|settings| settings.route_profile(provider, model));
+            if let Some(pair) = resolved {
+                return pair;
+            }
+            warn!(
+                "task {} model {provider}/{model} is no longer available; using the chat model",
+                task.id
+            );
+        }
+        (self.route.clone(), self.profile.clone())
+    }
+
+    /// The reasoning effort for a task's own model. A task on the chat model
+    /// keeps the user's explicit chat choice; another model starts at its own
+    /// default so an effort chosen for a different model never travels.
+    fn task_effort(&self, task: &TaskRecord) -> Option<String> {
+        let (Some(provider), Some(model)) = (task.provider.as_deref(), task.model.as_deref())
+        else {
+            return chat_effort(&self.env.config);
+        };
+        if provider == self.env.config.provider && model == self.env.config.model {
+            return chat_effort(&self.env.config);
+        }
+        let settings = self.settings.read().ok()?;
+        let overrides = settings
+            .provider(provider)
+            .and_then(|row| row.models.iter().find(|entry| entry.id == model))
+            .and_then(|entry| entry.reasoning_efforts.clone());
+        crate::reasoning::resolve(provider, model, overrides.as_ref(), None)
+            .ok()
+            .and_then(|resolved| resolved.wire)
+    }
+
     /// Build and launch one worker loop for `session`. `initial` seeds the
     /// child's external inbox; a fresh task sends its task text, a resumed one
     /// sends the "continue" nudge and relies on the replayed log.
@@ -524,29 +573,21 @@ impl SubAgentRuntime {
             &workdir,
         );
         let task_host = Arc::new(CwdScopedHost::new(&task_dir, self.env.host.clone()));
+        // A task pinned to a worker route builds its own loop on that model;
+        // an unpinned or no-longer-available pair falls back to the chat route.
+        let (route, profile) = self.task_route(&task);
         let mut agent = AgentLoop::new(
             session,
             self.env.llm.clone(),
-            self.route.clone(),
-            self.profile.clone(),
+            route.clone(),
+            profile.clone(),
             pipeline,
             task_host.clone() as Arc<dyn HostFs>,
             task_host as Arc<dyn HostShell>,
             system_prompt,
             sink,
         );
-        let effort = crate::reasoning::resolve(
-            &self.env.config.provider,
-            &self.env.config.model,
-            self.env.config.reasoning_efforts.as_ref(),
-            self.env
-                .config
-                .thinking_explicit
-                .then_some(self.env.config.thinking),
-        )
-        .ok()
-        .and_then(|resolved| resolved.wire);
-        agent.set_reasoning_effort(effort);
+        agent.set_reasoning_effort(self.task_effort(&task));
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
         if class.tools.iter().any(|tool| tool == "memory") {
             agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
@@ -555,8 +596,8 @@ impl SubAgentRuntime {
             self.env.config.data_dir.clone(),
             self.env.runtime.clone(),
             self.env.llm.clone(),
-            self.route.clone(),
-            self.profile.clone(),
+            route,
+            profile,
         )));
         agent.set_external_inbox(external.clone());
         if let Some((message, mode)) = initial {
@@ -841,7 +882,7 @@ impl SubagentBackend for SubAgentRuntime {
         // Detached fallback (tests construct the runtime without an Arc).
         let sub = self.classes.get_sub_agent(sub_agent_id)?;
         let class = self.classes.get_class(sub.class_id)?;
-        let created = self.classes.create_task(class.id, sub.id, task)?;
+        let created = self.classes.create_task(class.id, sub.id, task, None)?;
         let task = self.classes.get_task(created.id)?;
         Ok(json!({
             "taskId": task.id,
@@ -947,10 +988,37 @@ impl SubAgentRuntime {
             vec![DispatchTaskRequest {
                 sub_agent_id,
                 task: task.to_string(),
+                provider: None,
+                model: None,
             }],
             false,
         )
         .await
+    }
+
+    /// Validate a request's route against the live settings and fill the
+    /// fallback when the lead omitted one. An explicit pair must be one of
+    /// `read_work_models`' choices; only half a pair is always an error.
+    pub(crate) fn task_model(
+        &self,
+        request: &DispatchTaskRequest,
+    ) -> Result<Option<WorkerModel>, String> {
+        let settings = self
+            .settings
+            .read()
+            .map_err(|_| "settings lock".to_string())?;
+        match (request.provider.as_deref(), request.model.as_deref()) {
+            (None, None) => Ok(settings.fallback_worker_model()),
+            (Some(provider), Some(model)) => {
+                if !settings.allows_worker_route(provider, model) {
+                    return Err(format!(
+                        "worker model {provider}/{model} is not enabled in Settings; call read_work_models and pick one of its workers"
+                    ));
+                }
+                Ok(Some(WorkerModel::new(provider, model)))
+            }
+            _ => Err("provider and model must be given together".into()),
+        }
     }
 
     /// Create every task in one batch, then pump once so different instances
@@ -964,11 +1032,24 @@ impl SubAgentRuntime {
         if requests.is_empty() {
             return Err("dispatch needs at least one task".into());
         }
+        // Validate the whole batch before writing any row, so one bad route
+        // cannot leave half of a parallel dispatch queued forever.
+        let models = requests
+            .iter()
+            .map(|request| self.task_model(request))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut ids = Vec::with_capacity(requests.len());
-        for request in &requests {
+        for (request, model) in requests.iter().zip(models) {
             let sub = self.classes.get_sub_agent(request.sub_agent_id)?;
             let class = self.classes.get_class(sub.class_id)?;
-            let created = self.classes.create_task(class.id, sub.id, &request.task)?;
+            let created = self.classes.create_task(
+                class.id,
+                sub.id,
+                &request.task,
+                model
+                    .as_ref()
+                    .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
+            )?;
             ids.push(created.id);
         }
         self.pump()?;
@@ -1200,7 +1281,9 @@ impl SubAgentRuntime {
     }
 
     /// Settle every task an instance still claims to be running when its loop
-    /// is already gone (a crash, or a stop that raced task startup).
+    /// is already gone (a crash, or a stop that raced task startup). A queued
+    /// `pending` task is cancelled too: the user interrupting a card expects a
+    /// queued task never to start.
     fn settle_tasks_for(&self, sub_agent_id: i64) -> Result<(), String> {
         let mut tasks = self.classes.list_tasks(TaskFilter {
             sub_agent_id: Some(sub_agent_id),
@@ -1210,6 +1293,11 @@ impl SubAgentRuntime {
         tasks.extend(self.classes.list_tasks(TaskFilter {
             sub_agent_id: Some(sub_agent_id),
             status: Some("waiting_user".into()),
+            ..TaskFilter::default()
+        })?);
+        tasks.extend(self.classes.list_tasks(TaskFilter {
+            sub_agent_id: Some(sub_agent_id),
+            status: Some("pending".into()),
             ..TaskFilter::default()
         })?);
         if tasks.is_empty() {
@@ -1511,6 +1599,19 @@ fn worker_sink(
         }
         let _ = events.send(ChatEvent::Subagent { agent });
     })
+}
+
+/// The effort the chat model sends: the user's explicit level when it is still
+/// valid, otherwise the model's default.
+fn chat_effort(config: &crate::config::Config) -> Option<String> {
+    crate::reasoning::resolve(
+        &config.provider,
+        &config.model,
+        config.reasoning_efforts.as_ref(),
+        config.thinking_explicit.then_some(config.thinking),
+    )
+    .ok()
+    .and_then(|resolved| resolved.wire)
 }
 
 /// The `code`/`message` of the last turn's failure, when it ended as an error.
@@ -1914,7 +2015,9 @@ mod tests {
             .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
             .unwrap();
         let sub = classes.create_sub_agent(class.id, "agent-1").unwrap();
-        let task = classes.create_task(class.id, sub.id, "write it").unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "write it", None)
+            .unwrap();
         let (events, mut rx) = tokio::sync::broadcast::channel(8);
         let progress = Arc::new(RunProgress::default());
         let tools = WorkerTaskTools {
@@ -1967,7 +2070,9 @@ mod tests {
             )
             .unwrap();
         let sub = classes.create_sub_agent(class.id, "agent-1").unwrap();
-        let task = classes.create_task(class.id, sub.id, "write it").unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "write it", None)
+            .unwrap();
         let (events, _) = tokio::sync::broadcast::channel(8);
         let progress = Arc::new(RunProgress::default());
         let tools = WorkerTaskTools {

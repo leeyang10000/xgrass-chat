@@ -127,6 +127,7 @@ pub const PLAN_READ_ONLY_TOOLS: &[&str] = &[
     "date",
     "glob",
     "grep",
+    "read_work_models",
     "web_search",
     "web_fetch",
     "browse_documents",

@@ -18,6 +18,7 @@ import type {
   SettingsInput,
   SettingsView,
   TaskPreviewPayload,
+  WorkerModelRef,
   WorkspaceEntry,
   WorkspaceMention,
 } from "./types";
@@ -445,6 +446,30 @@ export const transport = {
     return request<ProvidersPayload>("/api/providers/select", {
       method: "POST",
       body: JSON.stringify({ provider, model }),
+    });
+  },
+
+  /**
+   * Persist the worker-model list. The backend writes SQLite only: checking a
+   * route never rebuilds the runtime or interrupts a running task.
+   */
+  async setWorkerModels(models: WorkerModelRef[]): Promise<ProvidersPayload> {
+    if (isTauri) return invoke<ProvidersPayload>("chat_set_worker_models", { models });
+    return request<ProvidersPayload>("/api/providers/worker-models", {
+      method: "POST",
+      body: JSON.stringify({ models }),
+    });
+  },
+
+  /** Stop a live task according to the General interrupt setting. */
+  async interruptSubagent(subAgentId: number): Promise<void> {
+    if (isTauri) {
+      await invoke("chat_interrupt_subagent", { subAgentId });
+      return;
+    }
+    await request(`/api/sub-agents/${subAgentId}/interrupt`, {
+      method: "POST",
+      body: "{}",
     });
   },
 

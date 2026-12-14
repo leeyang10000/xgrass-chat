@@ -80,6 +80,28 @@ pub struct ProviderInput {
     pub retry_mode: Option<String>,
 }
 
+/// One provider/model route the lead may pick for a worker task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkerModel {
+    pub provider: String,
+    pub model: String,
+}
+
+impl WorkerModel {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+
+    /// Whether both halves of the route are set.
+    pub fn is_set(&self) -> bool {
+        !self.provider.trim().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
 /// The provider shape returned to the two shells: never includes the key.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +186,9 @@ pub struct Settings {
     pub providers: Vec<Provider>,
     pub active_provider: Option<String>,
     pub active_model: Option<String>,
+    /// Provider/model routes the lead may hand to a worker task. Empty means
+    /// the chat model is the only worker model.
+    pub worker_models: Vec<WorkerModel>,
     pub workdir: Option<String>,
     pub thinking: Option<String>,
     /// Input-only flag: clear the saved effort so the model's default applies.
@@ -491,6 +516,53 @@ impl Settings {
             .filter(|model| !model.trim().is_empty())
             .or_else(|| provider.models.first().map(|entry| entry.id.as_str()))?;
         Some((provider, model))
+    }
+
+    /// The worker routes the user enabled, dropping blank entries and pairs
+    /// whose provider no longer exists (a deleted route must not be dispatchable).
+    pub fn configured_worker_models(&self) -> Vec<WorkerModel> {
+        let mut seen = std::collections::HashSet::new();
+        self.worker_models
+            .iter()
+            .map(|entry| WorkerModel::new(entry.provider.trim(), entry.model.trim()))
+            .filter(|entry| entry.is_set())
+            .filter(|entry| self.provider(&entry.provider).is_some())
+            .filter(|entry| seen.insert((entry.provider.clone(), entry.model.clone())))
+            .collect()
+    }
+
+    /// Every route `read_work_models` and `dispatch_task` accept: the
+    /// configured worker models plus the chat model.
+    pub fn worker_model_choices(&self) -> Vec<WorkerModel> {
+        let mut choices = self.configured_worker_models();
+        if let Some((provider, model)) = self.active_model() {
+            let chat = WorkerModel::new(provider.id.clone(), model);
+            if !choices.iter().any(|entry| entry == &chat) {
+                choices.push(chat);
+            }
+        }
+        choices
+    }
+
+    /// Whether the lead may dispatch to this exact provider/model.
+    pub fn allows_worker_route(&self, provider: &str, model: &str) -> bool {
+        let provider = provider.trim();
+        let model = model.trim();
+        self.worker_model_choices()
+            .iter()
+            .any(|entry| entry.provider == provider && entry.model == model)
+    }
+
+    /// The model a task runs on when the lead did not name one: the first
+    /// configured worker route, otherwise the chat model.
+    pub fn fallback_worker_model(&self) -> Option<WorkerModel> {
+        self.configured_worker_models()
+            .into_iter()
+            .next()
+            .or_else(|| {
+                self.active_model()
+                    .map(|(provider, model)| WorkerModel::new(provider.id.clone(), model))
+            })
     }
 
     /// Demote the old built-in DeepSeek row to a catalog entry and repair a
@@ -1175,6 +1247,74 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(settings.on_crash_tasks_name(), "stop");
+    }
+
+    #[test]
+    fn worker_models_fall_back_to_the_chat_model_and_drop_deleted_providers() {
+        let provider = Provider {
+            id: "p".into(),
+            display_name: "Provider".into(),
+            base_url: "https://p.example/v1".into(),
+            models: vec![
+                ProviderModel {
+                    id: "chat".into(),
+                    name: "Chat".into(),
+                    ..ProviderModel::default()
+                },
+                ProviderModel {
+                    id: "fast".into(),
+                    name: "Fast".into(),
+                    ..ProviderModel::default()
+                },
+            ],
+            source: "custom".into(),
+            ..Provider::default()
+        };
+        let mut settings = Settings {
+            providers: vec![provider],
+            active_provider: Some("p".into()),
+            active_model: Some("chat".into()),
+            ..Settings::default()
+        };
+
+        // No worker selection: the chat model is the only worker route.
+        assert!(settings.configured_worker_models().is_empty());
+        assert_eq!(
+            settings.worker_model_choices(),
+            vec![WorkerModel::new("p", "chat")]
+        );
+        let fallback = settings.fallback_worker_model().expect("chat fallback");
+        assert_eq!(
+            (fallback.provider.as_str(), fallback.model.as_str()),
+            ("p", "chat")
+        );
+        assert!(settings.allows_worker_route("p", "chat"));
+        assert!(!settings.allows_worker_route("p", "fast"));
+
+        // A deleted provider is not dispatchable, and chat stays available.
+        settings.worker_models = vec![
+            WorkerModel::new("p", "fast"),
+            WorkerModel::new("gone", "m"),
+            WorkerModel::new("p", "chat"),
+        ];
+        assert_eq!(
+            settings.configured_worker_models(),
+            vec![WorkerModel::new("p", "fast"), WorkerModel::new("p", "chat")]
+        );
+        assert_eq!(
+            settings
+                .fallback_worker_model()
+                .expect("first worker")
+                .model,
+            "fast"
+        );
+        assert!(settings.allows_worker_route("p", "fast"));
+        assert!(!settings.allows_worker_route("gone", "m"));
+        // The chat route is not repeated in the choices list.
+        assert_eq!(
+            settings.worker_model_choices(),
+            settings.configured_worker_models()
+        );
     }
 
     #[test]

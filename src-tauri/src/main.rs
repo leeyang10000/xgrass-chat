@@ -13,7 +13,7 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast;
 use xgrass_core::{
     AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
-    WorkspaceMention,
+    WorkerModel, WorkspaceMention,
 };
 
 mod screenshot;
@@ -391,6 +391,22 @@ async fn chat_select_model(
     model: String,
 ) -> Result<Value, String> {
     state.service.select_model(&provider, &model).await
+}
+
+#[tauri::command]
+fn chat_set_worker_models(
+    state: State<'_, AppState>,
+    models: Vec<WorkerModel>,
+) -> Result<Value, String> {
+    state.service.set_worker_models(models)
+}
+
+#[tauri::command]
+async fn chat_interrupt_subagent(
+    state: State<'_, AppState>,
+    sub_agent_id: i64,
+) -> Result<Value, String> {
+    state.service.interrupt_subagent(sub_agent_id).await
 }
 
 #[tauri::command]
@@ -1584,6 +1600,8 @@ fn main() {
             chat_save_provider,
             chat_delete_provider,
             chat_select_model,
+            chat_set_worker_models,
+            chat_interrupt_subagent,
             chat_save_mcp,
             chat_toggle_mcp,
             chat_delete_mcp,

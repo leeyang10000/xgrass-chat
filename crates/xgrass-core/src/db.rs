@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     task TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     session_id TEXT,
+    provider TEXT,
+    model TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -100,6 +102,10 @@ impl Db {
         configure_journal(&conn, path)?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| format!("create database schema {}: {e}", path.display()))?;
+        // Tasks gained an optional worker route after the first release; add
+        // the columns to older databases instead of dropping task history.
+        add_column_if_missing(&conn, "tasks", "provider", "TEXT")?;
+        add_column_if_missing(&conn, "tasks", "model", "TEXT")?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -165,6 +171,12 @@ impl Db {
                 }
                 "activeProvider" => settings.active_provider = Some(value),
                 "activeModel" => settings.active_model = Some(value),
+                "workerModels" => {
+                    match serde_json::from_str::<Vec<crate::settings::WorkerModel>>(&value) {
+                        Ok(models) => settings.worker_models = models,
+                        Err(error) => warn!("skip invalid workerModels setting: {error}"),
+                    }
+                }
                 "providers" => match serde_json::from_str::<Vec<Provider>>(&value) {
                     Ok(providers) => settings.providers = providers,
                     Err(error) => warn!("skip invalid providers setting: {error}"),
@@ -213,6 +225,11 @@ impl Db {
         }
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);
+        if !settings.worker_models.is_empty() {
+            let worker_models = serde_json::to_string(&settings.worker_models)
+                .map_err(|e| format!("serialize worker models: {e}"))?;
+            fields.push(("workerModels", worker_models));
+        }
         if settings.providers.is_empty() {
             push_field(&mut fields, "provider", &settings.provider);
             push_field(&mut fields, "model", &settings.model);
@@ -437,8 +454,24 @@ impl Db {
     }
 }
 
-/// Prefer WAL so the scheduler and a turn can write together. Creating the
-/// `-wal`/`-shm` sidecars is what fails on this Windows profile (and any
+/// Add a nullable column when an older database predates it. SQLite has no
+/// `ADD COLUMN IF NOT EXISTS`; a duplicate-column error means it is already
+/// there, which is the normal path for every launch after the upgrade.
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<(), String> {
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}");
+    match conn.execute(&sql, []) {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string().contains("duplicate column name") => Ok(()),
+        Err(error) => Err(format!("add {table}.{column}: {error}")),
+    }
+}
+
+/// Prefer WAL so the scheduler and a turn can write together. Creating the/// `-wal`/`-shm` sidecars is what fails on this Windows profile (and any
 /// folder the process cannot create files in); fall back rather than crash
 /// the whole app at setup.
 fn configure_journal(conn: &Connection, path: &Path) -> Result<(), String> {
@@ -503,6 +536,10 @@ mod tests {
             }],
             active_provider: Some("deepseek".into()),
             active_model: Some("deepseek-chat".into()),
+            worker_models: vec![crate::settings::WorkerModel::new(
+                "deepseek",
+                "deepseek-chat",
+            )],
             theme: Some("dark".into()),
             palette: Some("warm".into()),
             locale: Some("en".into()),
@@ -532,6 +569,13 @@ mod tests {
         );
         assert_eq!(loaded.providers.len(), 1);
         assert_eq!(loaded.providers[0].api_key.as_deref(), Some("sk-test"));
+        assert_eq!(
+            loaded.worker_models,
+            vec![crate::settings::WorkerModel::new(
+                "deepseek",
+                "deepseek-chat"
+            )]
+        );
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.after_dispatch_name(), "wait");

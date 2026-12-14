@@ -8,3 +8,13 @@ export function taskStatusKey(status: string): string {
   if (status === "sleeping") return "task.status.sleeping";
   return "task.status.working";
 }
+
+/**
+ * Whether a task still has a live slot or a queued run. Only these statuses
+ * offer the card's interrupt action; a settled card must never show it.
+ */
+export function isLiveTaskStatus(status: string): boolean {
+  return (
+    status === "pending" || status === "running" || status === "waiting_user"
+  );
+}
