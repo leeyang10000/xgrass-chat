@@ -94,6 +94,10 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "task.confirmInterrupt"), "Confirm interrupt");
   assert.equal(translate("zh", "roleModels.chat"), "对话模型");
   assert.equal(translate("en", "roleModels.worker"), "Worker models");
+  assert.equal(translate("zh", "roleModels.add"), "添加");
+  assert.equal(translate("en", "roleModels.remove"), "Remove");
+  assert.equal(translate("zh", "roleModels.none"), "未添加，使用对话模型");
+  assert.equal(translate("en", "roleModels.addPlaceholder"), "Choose a model to enable");
 });
 
 test("unknown locales fall back to Chinese", () => {

@@ -1679,28 +1679,43 @@ html.tauri .topbar {
   margin: 0;
 }
 
-.role-models-row {
-  gap: 12px;
-  align-items: flex-start;
-  flex-wrap: wrap;
-}
-
-.role-models-controls {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  margin-left: auto;
-}
-
-.role-models-worker {
+.role-models-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding-top: 10px;
-  border-top: 0.5px solid var(--border);
+  gap: 8px;
+  padding: 10px;
+  border: 0.5px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft);
+}
+
+.role-models-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.role-models-chat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.role-models .role-models-model {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.role-models .role-models-effort {
+  width: 132px;
+  min-width: 132px;
+}
+
+.role-models-worker-row .role-models-effort {
+  width: 100%;
+  min-width: 0;
 }
 
 .role-models-worker-head {
@@ -1715,68 +1730,82 @@ html.tauri .topbar {
   font-size: 11px;
 }
 
-.role-models-groups {
+.role-models-add {
   display: flex;
-  flex-direction: column;
-  gap: 9px;
-  margin-top: 4px;
-}
-
-.role-models-group {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.role-models-group-title {
-  color: var(--tertiary);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.role-models-option {
-  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  min-height: 26px;
-  padding: 2px 7px;
-  border-radius: 7px;
+  gap: 7px;
+}
+
+.role-models-add-button {
+  flex: none;
+  height: 31px;
+  padding: 0 12px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
   color: var(--secondary);
   font-size: 12px;
   cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
 }
 
-.role-models-option:hover {
+.role-models-add-button:hover:not(:disabled) {
+  border-color: var(--blue-border);
   background: var(--hover);
   color: var(--text);
 }
 
-.role-models-option-on {
-  color: var(--text);
+.role-models-add-button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
-.role-models-option input {
-  flex: none;
-  width: 13px;
-  height: 13px;
-  accent-color: var(--blue);
-  cursor: pointer;
-}
-
-.role-models-option input:disabled {
+.role-models-add-button:disabled {
+  opacity: 0.5;
   cursor: default;
 }
 
-.role-models-option-name {
+.role-models-empty {
+  padding: 2px 0;
+}
+
+.role-models-workers {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.role-models-worker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 132px auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 8px;
+  transition: background-color 100ms ease;
+}
+
+.role-models-worker-row:hover {
+  background: var(--hover);
+}
+
+.role-models-worker-name {
+  min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--text);
+  font-size: 12px;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .role-models-tag {
-  margin-left: auto;
+  display: inline-flex;
+  margin-left: 6px;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--blue-soft);
@@ -1785,10 +1814,34 @@ html.tauri .topbar {
   line-height: 1.6;
 }
 
-.role-models-busy {
-  margin-left: auto;
+.role-models-remove {
+  grid-column: 3;
+  justify-self: end;
+  height: 26px;
+  padding: 0 9px;
+  border: 0.5px solid transparent;
+  border-radius: 999px;
+  background: transparent;
   color: var(--tertiary);
-  font-size: 10.5px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.role-models-remove:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--red) 26%, transparent);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+  color: var(--red);
+}
+
+.role-models-remove:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.role-models-remove:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .models-add-card {

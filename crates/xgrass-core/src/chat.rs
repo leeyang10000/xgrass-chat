@@ -1148,9 +1148,38 @@ impl ChatService {
             if settings.route_profile(provider, model).is_none() {
                 return Err(format!("无法解析模型 {provider}/{model} 的 API 地址"));
             }
-            let entry = WorkerModel::new(provider, model);
-            if !normalized.contains(&entry) {
-                normalized.push(entry);
+            // An empty level means the model's default; anything else must be
+            // one of the levels `resolve` would offer this exact model.
+            let thinking = match entry.thinking_level() {
+                None => None,
+                Some(level) => {
+                    let Some(parsed) = crate::config::parse_thinking(level) else {
+                        return Err(format!(
+                            "模型 {provider}/{model} 不支持思考等级 \"{level}\""
+                        ));
+                    };
+                    let overrides = row
+                        .models
+                        .iter()
+                        .find(|entry| entry.id == model)
+                        .and_then(|entry| entry.reasoning_efforts.as_ref());
+                    crate::reasoning::resolve(provider, model, overrides, Some(parsed))?;
+                    Some(parsed.as_str().to_string())
+                }
+            };
+            let entry = WorkerModel {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                thinking,
+            };
+            match normalized
+                .iter_mut()
+                .find(|item| item.provider == entry.provider && item.model == entry.model)
+            {
+                // The UI sends the whole list, so a repeat is an edit of that
+                // row's level rather than a second registration.
+                Some(existing) => existing.thinking = entry.thinking,
+                None => normalized.push(entry),
             }
         }
         settings.worker_models = normalized;
@@ -2715,6 +2744,7 @@ fn work_model_view(settings: &Settings, entry: &WorkerModel) -> Value {
         "model": entry.model,
         "name": name,
         "providerName": provider_name,
+        "thinking": entry.thinking_level(),
     })
 }
 
@@ -5094,6 +5124,8 @@ fn copy_dir_contents(from: &Path, to: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::config::ThinkingLevel;
+    use crate::reasoning::ModelReasoningEfforts;
+    use std::collections::BTreeMap;
     use xgrass_harness::llm::{
         FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, StreamChunk,
     };
@@ -6063,6 +6095,16 @@ mod tests {
         assert_eq!(value["workers"].as_array().unwrap().len(), 2);
         assert_eq!(value["fallback"]["model"], "fast");
         assert_eq!(value["workerListEmpty"], false);
+        assert!(value["workers"][0]["thinking"].is_null());
+
+        // The level the user stored travels with the worker row.
+        settings.write().unwrap().worker_models = vec![WorkerModel {
+            provider: "p".into(),
+            model: "fast".into(),
+            thinking: Some("high".into()),
+        }];
+        let value = catalog.work_models();
+        assert_eq!(value["workers"][0]["thinking"], "high");
     }
 
     #[tokio::test]
@@ -6098,6 +6140,75 @@ mod tests {
                 .configured_worker_models(),
             vec![WorkerModel::new("p", "fast")]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn set_worker_models_stores_a_validated_level_and_refuses_the_rest() {
+        let (service, root) = test_service("worker-levels").await;
+        install_test_worker_provider(&service);
+        // Declare levels on `fast` so an effort can be validated.
+        {
+            let mut settings = service.inner.settings.read().unwrap().clone();
+            settings.providers[0].models[1].reasoning_efforts =
+                Some(ModelReasoningEfforts::Levels(BTreeMap::from([
+                    ("low".into(), Some("low".into())),
+                    ("high".into(), Some("high".into())),
+                ])));
+            *service.inner.settings.write().unwrap() = settings;
+        }
+        let entry = |thinking: Option<&str>| WorkerModel {
+            provider: "p".into(),
+            model: "fast".into(),
+            thinking: thinking.map(str::to_string),
+        };
+
+        let saved = service
+            .set_worker_models(vec![entry(Some("high"))])
+            .unwrap();
+        assert_eq!(saved["workerModels"][0]["thinking"], "high");
+        assert_eq!(
+            service
+                .inner
+                .settings
+                .read()
+                .unwrap()
+                .configured_worker_models()[0]
+                .thinking
+                .as_deref(),
+            Some("high")
+        );
+
+        // A level this model does not offer never reaches storage.
+        let error = service
+            .set_worker_models(vec![entry(Some("max"))])
+            .unwrap_err();
+        assert!(error.contains("max"), "{error}");
+        assert_eq!(
+            service
+                .inner
+                .settings
+                .read()
+                .unwrap()
+                .configured_worker_models()[0]
+                .thinking
+                .as_deref(),
+            Some("high")
+        );
+
+        // A blank level means the model's default, and editing the same route
+        // updates its row instead of appending a duplicate.
+        let saved = service.set_worker_models(vec![entry(Some("  "))]).unwrap();
+        assert_eq!(saved["workerModels"].as_array().unwrap().len(), 1);
+        assert!(saved["workerModels"][0]["thinking"].is_null());
+        let configured = service
+            .inner
+            .settings
+            .read()
+            .unwrap()
+            .configured_worker_models();
+        assert_eq!(configured.len(), 1);
+        assert!(configured[0].thinking.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

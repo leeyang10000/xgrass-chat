@@ -86,6 +86,10 @@ pub struct ProviderInput {
 pub struct WorkerModel {
     pub provider: String,
     pub model: String,
+    /// Explicit reasoning level for this route; absent or blank means the
+    /// model's own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 impl WorkerModel {
@@ -93,7 +97,16 @@ impl WorkerModel {
         Self {
             provider: provider.into(),
             model: model.into(),
+            thinking: None,
         }
+    }
+
+    /// The stored level with surrounding whitespace removed; blank is default.
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.thinking
+            .as_deref()
+            .map(str::trim)
+            .filter(|level| !level.is_empty())
     }
 
     /// Whether both halves of the route are set.
@@ -524,10 +537,24 @@ impl Settings {
         let mut seen = std::collections::HashSet::new();
         self.worker_models
             .iter()
-            .map(|entry| WorkerModel::new(entry.provider.trim(), entry.model.trim()))
-            .filter(|entry| entry.is_set())
-            .filter(|entry| self.provider(&entry.provider).is_some())
-            .filter(|entry| seen.insert((entry.provider.clone(), entry.model.clone())))
+            .filter_map(|entry| {
+                let provider = entry.provider.trim();
+                let model = entry.model.trim();
+                if provider.is_empty() || model.is_empty() {
+                    return None;
+                }
+                if self.provider(provider).is_none() {
+                    return None;
+                }
+                if !seen.insert((provider.to_string(), model.to_string())) {
+                    return None;
+                }
+                Some(WorkerModel {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    thinking: entry.thinking_level().map(str::to_string),
+                })
+            })
             .collect()
     }
 
@@ -537,7 +564,10 @@ impl Settings {
         let mut choices = self.configured_worker_models();
         if let Some((provider, model)) = self.active_model() {
             let chat = WorkerModel::new(provider.id.clone(), model);
-            if !choices.iter().any(|entry| entry == &chat) {
+            if !choices
+                .iter()
+                .any(|entry| entry.provider == chat.provider && entry.model == chat.model)
+            {
                 choices.push(chat);
             }
         }
@@ -1315,6 +1345,30 @@ mod tests {
             settings.worker_model_choices(),
             settings.configured_worker_models()
         );
+
+        // A stored level survives normalization, and a blank one is default.
+        settings.worker_models = vec![WorkerModel {
+            provider: " p ".into(),
+            model: " fast ".into(),
+            thinking: Some(" high ".into()),
+        }];
+        let configured = settings.configured_worker_models();
+        assert_eq!(
+            configured,
+            vec![WorkerModel {
+                provider: "p".into(),
+                model: "fast".into(),
+                thinking: Some("high".into()),
+            }]
+        );
+        assert_eq!(
+            settings
+                .fallback_worker_model()
+                .and_then(|entry| entry.thinking),
+            Some("high".into())
+        );
+        settings.worker_models[0].thinking = Some("   ".into());
+        assert!(settings.configured_worker_models()[0].thinking.is_none());
     }
 
     #[test]

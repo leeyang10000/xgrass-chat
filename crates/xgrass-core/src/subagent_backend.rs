@@ -462,25 +462,17 @@ impl SubAgentRuntime {
         (self.route.clone(), self.profile.clone())
     }
 
-    /// The reasoning effort for a task's own model. A task on the chat model
-    /// keeps the user's explicit chat choice; another model starts at its own
-    /// default so an effort chosen for a different model never travels.
+    /// The reasoning effort for a task's own route: the level the user stored
+    /// on that worker row, else the model's default. An unpinned task or a
+    /// route that is not an enabled worker uses the chat choice.
     fn task_effort(&self, task: &TaskRecord) -> Option<String> {
-        let (Some(provider), Some(model)) = (task.provider.as_deref(), task.model.as_deref())
-        else {
-            return chat_effort(&self.env.config);
-        };
-        if provider == self.env.config.provider && model == self.env.config.model {
-            return chat_effort(&self.env.config);
-        }
-        let settings = self.settings.read().ok()?;
-        let overrides = settings
-            .provider(provider)
-            .and_then(|row| row.models.iter().find(|entry| entry.id == model))
-            .and_then(|entry| entry.reasoning_efforts.clone());
-        crate::reasoning::resolve(provider, model, overrides.as_ref(), None)
-            .ok()
-            .and_then(|resolved| resolved.wire)
+        let settings = self.settings.read().ok();
+        effort_for_route(
+            &self.env.config,
+            settings.as_deref(),
+            task.provider.as_deref(),
+            task.model.as_deref(),
+        )
     }
 
     /// Build and launch one worker loop for `session`. `initial` seeds the
@@ -1614,6 +1606,53 @@ fn chat_effort(config: &crate::config::Config) -> Option<String> {
     .and_then(|resolved| resolved.wire)
 }
 
+/// The effort a task pinned to `provider`/`model` sends.
+///
+/// An enabled worker row's own `thinking` wins, including when that row is
+/// the chat model. An unpinned task, a route the user no longer enables, or a
+/// model that no longer resolves (it starts on the chat model) uses the chat
+/// choice.
+fn effort_for_route(
+    config: &crate::config::Config,
+    settings: Option<&Settings>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
+    let (Some(provider), Some(model)) = (provider, model) else {
+        return chat_effort(config);
+    };
+    let provider = provider.trim();
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return chat_effort(config);
+    }
+    let Some(settings) = settings else {
+        return chat_effort(config);
+    };
+    // A route whose model no longer resolves starts on the chat model, so it
+    // takes the chat effort with it.
+    if settings.route_profile(provider, model).is_none() {
+        return chat_effort(config);
+    }
+    let Some(entry) = settings
+        .configured_worker_models()
+        .into_iter()
+        .find(|entry| entry.provider == provider && entry.model == model)
+    else {
+        return chat_effort(config);
+    };
+    let requested = entry
+        .thinking_level()
+        .and_then(crate::config::parse_thinking);
+    let overrides = settings
+        .provider(provider)
+        .and_then(|row| row.models.iter().find(|entry| entry.id == model))
+        .and_then(|entry| entry.reasoning_efforts.clone());
+    crate::reasoning::resolve(provider, model, overrides.as_ref(), requested)
+        .ok()
+        .and_then(|resolved| resolved.wire)
+}
+
 /// The `code`/`message` of the last turn's failure, when it ended as an error.
 fn last_turn_error(agent: &AgentLoop) -> Option<(String, String)> {
     let reason = agent
@@ -2129,6 +2168,114 @@ mod tests {
         notify.notify_waiters();
         wait_for_task_ids(&[1, 2], &finished, &notify).await;
         assert_eq!(finished.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_worker_route_uses_its_own_level_instead_of_the_chat_level() {
+        use crate::config::{Config, ThinkingLevel};
+        use crate::reasoning::ModelReasoningEfforts;
+        use crate::settings::{Provider, ProviderModel};
+
+        let levels = Some(ModelReasoningEfforts::Levels(
+            [
+                ("low".to_string(), Some("low".to_string())),
+                ("high".to_string(), Some("high".to_string())),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let mut settings = Settings {
+            providers: vec![Provider {
+                id: "p".into(),
+                display_name: "Provider".into(),
+                base_url: "https://p.example/v1".into(),
+                models: vec![
+                    ProviderModel {
+                        id: "chat".into(),
+                        name: "Chat".into(),
+                        reasoning_efforts: levels.clone(),
+                        ..ProviderModel::default()
+                    },
+                    ProviderModel {
+                        id: "fast".into(),
+                        name: "Fast".into(),
+                        reasoning_efforts: levels.clone(),
+                        ..ProviderModel::default()
+                    },
+                ],
+                source: "custom".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("p".into()),
+            active_model: Some("chat".into()),
+            worker_models: vec![WorkerModel {
+                provider: "p".into(),
+                model: "fast".into(),
+                thinking: Some("high".into()),
+            }],
+            ..Settings::default()
+        };
+        let config = Config {
+            provider: "p".into(),
+            api_key: None,
+            base_url: String::new(),
+            model: "chat".into(),
+            thinking: ThinkingLevel::Low,
+            thinking_explicit: true,
+            reasoning_efforts: levels,
+            context_window: None,
+            detected_context_window: None,
+            permission: xgrass_sandbox::SandboxMode::WorkspaceWrite,
+            workdir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: String::new(),
+            web_search_api_key: None,
+            context_size_k: 0,
+            http_proxy: None,
+            retry_mode: None,
+        };
+
+        // The worker's own stored level wins over the chat's explicit one.
+        assert_eq!(
+            effort_for_route(&config, Some(&settings), Some("p"), Some("fast")),
+            Some("high".into())
+        );
+        // An unpinned task, or a chat-route task that is not an enabled
+        // worker, keeps the chat choice.
+        assert_eq!(
+            effort_for_route(&config, Some(&settings), None, None),
+            Some("low".into())
+        );
+        assert_eq!(
+            effort_for_route(&config, Some(&settings), Some("p"), Some("chat")),
+            Some("low".into())
+        );
+        // Enabling the chat model as a worker gives that row its own level.
+        settings.worker_models.push(WorkerModel {
+            provider: "p".into(),
+            model: "chat".into(),
+            thinking: Some("high".into()),
+        });
+        assert_eq!(
+            effort_for_route(&config, Some(&settings), Some("p"), Some("chat")),
+            Some("high".into())
+        );
+        settings.worker_models.pop();
+        // Without a stored level the worker starts at the model default, not
+        // at the chat request's level.
+        settings.worker_models[0].thinking = None;
+        assert_eq!(
+            effort_for_route(&config, Some(&settings), Some("p"), Some("fast")),
+            None
+        );
+        // A route the user removed falls back to the chat model.
+        settings.worker_models.clear();
+        assert_eq!(
+            effort_for_route(&config, Some(&settings), Some("p"), Some("fast")),
+            Some("low".into())
+        );
     }
 
     #[test]

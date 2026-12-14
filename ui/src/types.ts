@@ -201,6 +201,8 @@ export type EnvStatus = Record<string, boolean>;
 export interface WorkerModelRef {
   provider: string;
   model: string;
+  /** Explicit reasoning level for this route; absent means the model default. */
+  thinking?: string;
 }
 
 export interface ProvidersPayload {

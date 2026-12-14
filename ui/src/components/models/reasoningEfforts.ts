@@ -94,6 +94,47 @@ export function catalogReasoningEntries(
   ]);
 }
 
+/** Picker labels for the seven levels, mirroring `reasoning::level_name`. */
+const LEVEL_LABELS: Record<string, string> = {
+  off: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+
+/** One selectable level on a model row. */
+export interface EffortOption {
+  id: string;
+  name: string;
+}
+
+/**
+ * A stored model row's selectable levels: its own declaration when it has one,
+ * otherwise the built-in catalog's. A row that force-disables reasoning offers
+ * none.
+ * @param providerId - provider route id.
+ * @param model - the resolved model row.
+ * @returns the picker levels in declaration order.
+ */
+export function modelEffortOptions(
+  providerId: string,
+  model: ProviderModel,
+): EffortOption[] {
+  if (isReasoningDisabled(model.reasoningEfforts)) return [];
+  const entries =
+    readEntries(model.reasoningEfforts) ?? catalogReasoningEntries(providerId, model.id);
+  if (!entries) return [];
+  const catalog =
+    catalogModel(providerId, model.id.trim())?.reasoning?.efforts ?? [];
+  return entries.map(([id]) => ({
+    id,
+    name: catalog.find((effort) => effort.id === id)?.name ?? LEVEL_LABELS[id] ?? id,
+  }));
+}
+
 /**
  * Refuse a declaration the backend would refuse, so the card names the row
  * instead of failing at the write.

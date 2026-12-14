@@ -6,6 +6,7 @@ import {
   THINKING_LEVELS,
   catalogReasoningEntries,
   isReasoningDisabled,
+  modelEffortOptions,
   validateReasoningEfforts,
 } from "./reasoningEfforts.ts";
 
@@ -49,6 +50,30 @@ test("only false force-disables reasoning", () => {
   assert.equal(isReasoningDisabled(false), true);
   assert.equal(isReasoningDisabled(undefined), false);
   assert.equal(isReasoningDisabled({ high: "high" }), false);
+});
+
+test("a worker row offers its stored levels or the catalog's", () => {
+  assert.deepEqual(
+    modelEffortOptions("opencode-go", {
+      id: "beam-contributor",
+      name: "Beam",
+    }),
+    [
+      { id: "low", name: "Low" },
+      { id: "medium", name: "Medium" },
+      { id: "high", name: "High" },
+      { id: "xhigh", name: "XHigh" },
+      { id: "max", name: "Max" },
+    ],
+  );
+  assert.deepEqual(
+    modelEffortOptions("opencode-go", model({ low: "low", ultra: "ultra" })),
+    [
+      { id: "low", name: "Low" },
+      { id: "ultra", name: "ultra" },
+    ],
+  );
+  assert.deepEqual(modelEffortOptions("opencode-go", model(false)), []);
 });
 
 test("an absent or false declaration needs no levels", () => {
