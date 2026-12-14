@@ -35,6 +35,8 @@ import { MentionMenu } from "./composer/MentionMenu";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
+import { TaskListPanel } from "./TaskListPanel";
+import type { TaskCard } from "../types";
 import { ComposerStats } from "./ComposerStats";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
@@ -137,6 +139,7 @@ export function Composer({
   files,
   mentions,
   queue,
+  tasks = [],
   busySend,
   skills,
   stats,
@@ -165,6 +168,8 @@ export function Composer({
   files: File[];
   mentions: WorkspaceMention[];
   queue: QueuedMessage[];
+  /** Sub-agent tasks running right now (the main agent task list). */
+  tasks?: TaskCard[];
   busySend: "queue" | "now";
   skills: SkillInfo[];
   stats: SessionStats;
@@ -667,6 +672,7 @@ export function Composer({
   return (
     <footer className="composer-wrap">
       {dragging ? <DropOverlay disabled={blocked} /> : null}
+      {tasks.length > 0 ? <TaskListPanel tasks={tasks} /> : null}
       {queue.length > 0 ? (
         <QueuePanel
           messages={queue}

@@ -7274,3 +7274,222 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   line-height: 1.55;
   white-space: pre-wrap;
 }
+
+/* ------------------------------------------------- task / todo list panel */
+/* Ported from deepseek-harness TodoPanel + StateDot. */
+
+.task-list-panel .queue-title {
+  flex: none;
+}
+
+.task-list-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-list-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  margin: 0;
+  padding: 0 8px 8px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.task-list-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 5px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+}
+
+.task-list-item-button {
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.task-list-item-button:hover {
+  background: var(--hover);
+}
+
+.task-list-item-button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* 16px glyph slot, like deepseek-harness. */
+.task-list-mark {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  color: var(--tertiary);
+}
+
+/* Solid states paint one 6px core inside a 10px slot. */
+.todo-dot::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.todo-dot[data-state="done"] {
+  color: var(--green, #3fb950);
+}
+
+/* Ongoing: ported from deepseek-harness StateDot. A quiet full ring sits behind
+   a breathing arc while the whole glyph turns once per 1.5s. */
+.todo-spinner {
+  width: 14px;
+  height: 14px;
+  margin: 1px;
+  --todo-stroke: 1.17px;
+  --todo-inset: 0.875px;
+}
+
+.todo-spinner-track,
+.todo-spinner-arc {
+  position: absolute;
+  box-sizing: border-box;
+  border: var(--todo-stroke) solid currentColor;
+  border-radius: 50%;
+}
+
+.todo-spinner-track {
+  inset: var(--todo-inset);
+  opacity: 0.25;
+}
+
+.todo-spinner-rotor {
+  position: absolute;
+  inset: 0;
+  animation: todo-spinner-rotate 1.5s linear infinite;
+}
+
+.todo-spinner-clip {
+  position: absolute;
+  top: 0;
+  width: 50%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.todo-spinner-clip[data-side="left"] {
+  left: 0;
+}
+
+.todo-spinner-clip[data-side="right"] {
+  right: 0;
+}
+
+.todo-spinner-arc {
+  top: var(--todo-inset);
+  width: calc(200% - 2 * var(--todo-inset));
+  height: calc(100% - 2 * var(--todo-inset));
+}
+
+.todo-spinner-clip[data-side="left"] .todo-spinner-arc {
+  left: var(--todo-inset);
+  border-color: currentColor transparent transparent currentColor;
+  transform: rotate(81deg);
+  animation: todo-spinner-breathe-left 1.5s ease-in-out infinite;
+}
+
+.todo-spinner-clip[data-side="right"] .todo-spinner-arc {
+  right: var(--todo-inset);
+  border-color: currentColor currentColor transparent transparent;
+  transform: rotate(-81deg);
+  animation: todo-spinner-breathe-right 1.5s ease-in-out infinite;
+}
+
+@keyframes todo-spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes todo-spinner-breathe-left {
+  0%, 100% {
+    transform: rotate(99deg);
+  }
+  50% {
+    transform: rotate(62.5deg);
+  }
+}
+
+@keyframes todo-spinner-breathe-right {
+  0%, 100% {
+    transform: rotate(-99deg);
+  }
+  50% {
+    transform: rotate(-62.5deg);
+  }
+}
+.task-list-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-list-text-wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-list-meta {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-list-row[data-status="cancelled"] {
+  opacity: 0.55;
+}
+
+/* Inside the sub-agent popup the panel is flat, not a floating composer card. */
+.task-preview-body .task-list-panel {
+  max-width: none;
+  margin: 0 0 14px;
+  box-shadow: none;
+}
+
+@keyframes task-list-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .todo-spinner-rotor,
+  .todo-spinner-arc {
+    animation: none;
+  }
+}

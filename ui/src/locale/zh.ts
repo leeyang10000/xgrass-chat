@@ -456,6 +456,12 @@ export const zh = {
   "queue.send": "立即发送",
   "queue.interjectHint": "Cmd/Ctrl+Enter 插话发送全部排队消息",
   "queue.resumeHint": "Enter 发送下一条排队消息",
+  "tasklist.title": "任务",
+  "tasklist.running": "{count} 进行中",
+  "todolist.title": "待办清单",
+  "todolist.inProgress": "{count} 进行中",
+  "todolist.pending": "{count} 待处理",
+  "todolist.completed": "{count} 已完成",
 
   "approval.waiting": "等待审批",
   "approval.requestPermission": "请求权限 {permissions}",

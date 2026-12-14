@@ -456,6 +456,12 @@ export const en: Record<LocaleKey, string> = {
   "queue.send": "Send now",
   "queue.interjectHint": "Cmd/Ctrl+Enter to interject and send all queued messages",
   "queue.resumeHint": "Enter to send the next queued message",
+  "tasklist.title": "Tasks",
+  "tasklist.running": "{count} in progress",
+  "todolist.title": "To-do list",
+  "todolist.inProgress": "{count} in progress",
+  "todolist.pending": "{count} pending",
+  "todolist.completed": "{count} completed",
 
   "approval.waiting": "Waiting for approval",
   "approval.requestPermission": "Requests permission {permissions}",

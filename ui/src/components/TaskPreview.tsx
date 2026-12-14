@@ -8,6 +8,7 @@ import type {
   PresentedFile,
   QuestionSpec,
   TaskPreviewPayload,
+  TodoItem,
 } from "../types";
 import { historyToEntries } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
@@ -28,6 +29,7 @@ import {
 import { AssistantView } from "./AssistantView";
 import { Markdown } from "./Markdown";
 import { PresentedFiles } from "./PresentedFiles";
+import { TodoListPanel } from "./TodoListPanel";
 
 function summaryFiles(value: unknown): PresentedFile[] {
   if (!Array.isArray(value)) return [];
@@ -57,6 +59,29 @@ function catalogFromEntries(entries: Entry[], extra: Citation[] = []): Citation[
     catalog = mergeCitations(catalog, entry.citations);
   }
   return catalog;
+}
+
+/** The newest `todo_write` checklist in the child transcript, if any. */
+function latestTodos(entries: Entry[]): TodoItem[] {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.kind !== "assistant") continue;
+    for (let b = entry.blocks.length - 1; b >= 0; b--) {
+      const block = entry.blocks[b];
+      if (block.kind !== "process") continue;
+      for (let k = block.steps.length - 1; k >= 0; k--) {
+        const step = block.steps[k];
+        if (step.kind !== "tool" || step.name !== "todo_write") continue;
+        const raw = step.todos ?? step.details?.todos;
+        if (!Array.isArray(raw)) continue;
+        const items = (raw as TodoItem[]).filter(
+          (item) => item && typeof item.content === "string",
+        );
+        if (items.length > 0) return items;
+      }
+    }
+  }
+  return [];
 }
 
 /** A still-running task's last reply is live; history replay marks every row settled. */
@@ -391,6 +416,8 @@ export function TaskPreview({
     (entry) => entry.kind === "assistant" && entry.live && !entry.finalized,
   );
 
+  const todos = useMemo(() => latestTodos(entries), [entries]);
+
   useEffect(() => {
     if (!live) return;
     setNow(Date.now());
@@ -494,6 +521,7 @@ export function TaskPreview({
                 <h4>{t("task.task")}</h4>
                 <div className="task-preview-task-text">{task.task}</div>
               </section>
+              {todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
               <section className="task-preview-chat">
                 <h4>{t("task.execution")}</h4>
                 <div className="task-preview-transcript">

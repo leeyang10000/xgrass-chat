@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { TaskCard as TaskCardModel } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
@@ -245,6 +246,17 @@ export default function App() {
   const [files, setFiles] = useState<File[]>([]);
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
+  // Main-agent task list: only sub-agent tasks that are running right now.
+  const activeTasks = useMemo(() => {
+    const byId = new Map<number, TaskCardModel>();
+    for (const entry of entries) {
+      if (entry.kind !== "assistant") continue;
+      for (const card of entry.taskCards) byId.set(card.taskId, card);
+    }
+    return Array.from(byId.values()).filter(
+      (card) => card.status === "running" || card.status === "waiting_user",
+    );
+  }, [entries]);
   const [running, setRunning] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -1709,6 +1721,7 @@ export default function App() {
         files={files}
         mentions={mentions}
         queue={queue}
+        tasks={activeTasks}
         busySend={busySend}
         skills={skills}
         stats={sessionStats}
