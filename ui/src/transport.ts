@@ -158,6 +158,19 @@ export const transport = {
     });
   },
 
+  /** Reveal a workspace or uploads file in the platform file manager. */
+  async revealPath(path: string): Promise<void> {
+    if (!path) throw new Error("No file path");
+    if (isTauri) {
+      await invoke("chat_reveal_path", { path });
+      return;
+    }
+    await request("/api/attachment/reveal", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+  },
+
   /** A URL the webview can load for an attachment path from history. */
   attachmentSrc(path: string): string {
     if (!path) return "";

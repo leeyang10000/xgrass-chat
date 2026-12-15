@@ -18,6 +18,9 @@ import type {
   TextBlock,
   TodoItem,
   TurnBlock,
+  WorkspaceChangedFile,
+  WorkspaceChangesSummary,
+  WorkspaceFileDiff,
 } from "./types";
 import { citationsFromDetails, mergeCitations } from "./citations.ts";
 import { planCardFromTool } from "./plan.ts";
@@ -193,6 +196,96 @@ function taskReportFromRecord(raw: unknown): TaskReportCard | undefined {
   };
 }
 
+function workspaceDiffFromRecord(raw: unknown): WorkspaceFileDiff | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.kind !== "string") return undefined;
+  const hunks = Array.isArray(record.hunks)
+    ? record.hunks.flatMap((entry) => {
+        if (!entry || typeof entry !== "object") return [];
+        const hunk = entry as Record<string, unknown>;
+        if (!Array.isArray(hunk.lines)) return [];
+        const lines = hunk.lines.filter(
+          (line): line is string => typeof line === "string",
+        );
+        return [
+          {
+            oldStart: typeof hunk.oldStart === "number" ? hunk.oldStart : 1,
+            oldLines: typeof hunk.oldLines === "number" ? hunk.oldLines : 0,
+            newStart: typeof hunk.newStart === "number" ? hunk.newStart : 1,
+            newLines: typeof hunk.newLines === "number" ? hunk.newLines : 0,
+            lines,
+          },
+        ];
+      })
+    : [];
+  return {
+    kind: record.kind,
+    before: Boolean(record.before),
+    after: Boolean(record.after),
+    hunks,
+    coarse: Boolean(record.coarse),
+  };
+}
+
+function workspaceFileFromRecord(raw: unknown): WorkspaceChangedFile | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.path !== "string" || typeof record.display !== "string") {
+    return undefined;
+  }
+  return {
+    path: record.path,
+    display: record.display,
+    added: typeof record.added === "number" ? record.added : 0,
+    deleted: typeof record.deleted === "number" ? record.deleted : 0,
+    ...(record.binary === true ? { binary: true } : {}),
+    ...(record.oversized === true ? { oversized: true } : {}),
+    ...(record.diff ? { diff: workspaceDiffFromRecord(record.diff) ?? null } : {}),
+  };
+}
+
+/** Validate and normalize a stored `workspaceChanges` summary. */
+export function workspaceChangesFromRecord(
+  raw: unknown,
+): WorkspaceChangesSummary | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const files = Array.isArray(record.files)
+    ? record.files
+        .map(workspaceFileFromRecord)
+        .filter((file): file is WorkspaceChangedFile => Boolean(file))
+    : [];
+  if (files.length === 0) return undefined;
+  return {
+    turn: typeof record.turn === "number" ? record.turn : 0,
+    cwd: typeof record.cwd === "string" ? record.cwd : "",
+    files,
+    total: typeof record.total === "number" ? record.total : files.length,
+    added:
+      typeof record.added === "number"
+        ? record.added
+        : files.reduce((sum, file) => sum + file.added, 0),
+    deleted:
+      typeof record.deleted === "number"
+        ? record.deleted
+        : files.reduce((sum, file) => sum + file.deleted, 0),
+    snapshot:
+      record.snapshot && typeof record.snapshot === "object"
+        ? {
+            before:
+              typeof (record.snapshot as Record<string, unknown>).before === "string"
+                ? ((record.snapshot as Record<string, unknown>).before as string)
+                : "",
+            after:
+              typeof (record.snapshot as Record<string, unknown>).after === "string"
+                ? ((record.snapshot as Record<string, unknown>).after as string)
+                : "",
+          }
+        : null,
+  };
+}
+
 /**
  * One stored assistant message is one thinking/tool run followed by its reply.
  * Grouping keeps consecutive messages in one turn, but never reorders their
@@ -209,6 +302,7 @@ function messageBlocks(
   taskCards: TaskCard[];
   taskReports: TaskReportCard[];
   presented: PresentedFile[];
+  workspaceChanges: WorkspaceChangesSummary[];
   citations: Citation[];
 } {
   const blocks: TurnBlock[] = [];
@@ -216,8 +310,11 @@ function messageBlocks(
   const planCards: PlanCard[] = [];
   const taskCards: TaskCard[] = [];
   const taskReports: TaskReportCard[] = [];
+  const workspaceChanges: WorkspaceChangesSummary[] = [];
   const report = item.taskReport ? taskReportFromRecord(item.taskReport) : undefined;
   if (report) taskReports.push(report);
+  const changes = workspaceChangesFromRecord(item.workspaceChanges);
+  if (changes) workspaceChanges.push(changes);
   let presented: PresentedFile[] = [];
   let citations: Citation[] = [];
   const steps: Step[] = [];
@@ -273,7 +370,16 @@ function messageBlocks(
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }
 
-  return { blocks, cards, planCards, taskCards, taskReports, presented, citations };
+  return {
+    blocks,
+    cards,
+    planCards,
+    taskCards,
+    taskReports,
+    presented,
+    workspaceChanges,
+    citations,
+  };
 }
 
 function toolStep(tool: HistoryTool): Step {
@@ -354,6 +460,7 @@ export function historyToEntries(
           taskCards: [],
           taskReports: [],
           presented: [],
+          workspaceChanges: [],
           citations: [],
           live: false,
           startedAt,
@@ -410,8 +517,16 @@ export function historyToEntries(
     }
 
     const entryIndex = index++;
-    const { blocks, cards, planCards, taskCards, taskReports, presented, citations } =
-      messageBlocks(item, entryIndex, prefix);
+    const {
+      blocks,
+      cards,
+      planCards,
+      taskCards,
+      taskReports,
+      presented,
+      workspaceChanges,
+      citations,
+    } = messageBlocks(item, entryIndex, prefix);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
     const usage = item.usage;
@@ -462,6 +577,10 @@ export function historyToEntries(
           ),
         ],
         presented: mergePresentedFiles(previous.presented, presented),
+        workspaceChanges: [
+          ...(previous.workspaceChanges ?? []),
+          ...workspaceChanges,
+        ],
         citations: mergeCitations(previous.citations, citations),
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
@@ -480,6 +599,7 @@ export function historyToEntries(
       taskCards,
       taskReports,
       presented,
+      workspaceChanges,
       citations,
       live: false,
       startedAt,

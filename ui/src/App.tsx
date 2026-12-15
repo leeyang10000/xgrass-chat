@@ -5,7 +5,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
-import { historyToEntries, taskCardsFromDetails } from "./history";
+import {
+  historyToEntries,
+  taskCardsFromDetails,
+  workspaceChangesFromRecord,
+} from "./history";
 import type {
   ApprovalAsk,
   AssistantEntry,
@@ -55,6 +59,7 @@ import {
   addPresentedFiles,
   addTaskCard,
   addTaskReport,
+  addWorkspaceChanges,
   appendText,
   appendThinking,
   applyContextUsage,
@@ -825,6 +830,7 @@ export default function App() {
         case "subagent-report": {
           const files = presentedFromDetails({ files: event.files });
           const report = event.task_report;
+          const changes = workspaceChangesFromRecord(event.workspace_changes);
           setEntries((previous) => {
             // The dispatch card stays on its own row and only flips status.
             const withCard = updateTaskCardEntry(previous, event.task_id, {
@@ -853,7 +859,10 @@ export default function App() {
                 blocks: [{ kind: "text", id: uid("text"), text: event.summary }],
               };
             }
-            return [...withCard, addPresentedFiles(entry, files)];
+            return [
+              ...withCard,
+              addWorkspaceChanges(addPresentedFiles(entry, files), changes),
+            ];
           });
           break;
         }

@@ -51,6 +51,8 @@ struct WorkerReport {
     title: String,
     summary: String,
     files: Vec<Value>,
+    /// Every `workspace/changes` event of this child session merged by path.
+    workspace_changes: Option<xgrass_harness::workspace_changes::WorkspaceChangesSummary>,
 }
 
 /// Per-task completion flags and report shared with the worker tools.
@@ -752,6 +754,10 @@ impl SubAgentRuntime {
         self.classes.set_task_status(task.id, "running")?;
         self.classes.set_sub_agent_status(sub.id, "working")?;
 
+        let workspace_changes = Arc::new(xgrass_harness::workspace_changes::TurnRecorder::new(
+            task_dir.clone(),
+            Some(self.env.runtime.clone()),
+        ));
         let progress = Arc::new(RunProgress::default());
         let task_tools = Arc::new(WorkerTaskTools {
             classes: self.classes.clone(),
@@ -791,6 +797,7 @@ impl SubAgentRuntime {
             asker,
             task_tools.clone(),
             task_tools,
+            Some(workspace_changes.clone()),
         );
 
         let cancel = Arc::new(Mutex::new(CancellationToken::new()));
@@ -847,6 +854,7 @@ impl SubAgentRuntime {
         );
         agent.set_reasoning_effort(self.task_effort(&task));
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
+        agent.set_workspace_changes(workspace_changes);
         if class.tools.iter().any(|tool| tool == "memory") {
             agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
         }
@@ -1129,12 +1137,23 @@ impl SubAgentRuntime {
             .map(|report| json!(report.files))
             .unwrap_or_else(|| json!([]));
         let citations = crate::history::harvest_citations(agent.session().events());
+        let merged_changes = report
+            .as_ref()
+            .and_then(|report| report.workspace_changes.clone())
+            .or_else(|| {
+                xgrass_harness::workspace_changes::merge_session_events(agent.session().events())
+            });
+        let workspace_changes = merged_changes
+            .as_ref()
+            .and_then(|summary| serde_json::to_value(summary).ok())
+            .unwrap_or(Value::Null);
         let task_report = self.task_report(task_id, task_status, &title, &summary, &citations);
         let _ = self.env.events.send(ChatEvent::SubagentReport {
             summary: summary.clone(),
             files: files.clone(),
             task_id,
             task_report: task_report.clone(),
+            workspace_changes: workspace_changes.clone(),
         });
         queue_parent_report(
             &self.pending_log,
@@ -1144,6 +1163,7 @@ impl SubAgentRuntime {
                 .map(|report| report.files.as_slice())
                 .unwrap_or(&[]),
             &task_report,
+            &workspace_changes,
         );
         let _ = self.main_pool_tx.send(());
         let finished = report
@@ -1153,6 +1173,7 @@ impl SubAgentRuntime {
                     "title": report.title,
                     "summary": report.summary,
                     "files": report.files,
+                    "workspaceChanges": workspace_changes,
                     "status": "completed",
                 })
             })
@@ -1706,6 +1727,7 @@ impl SummaryBackend for WorkerTaskTools {
             title: title.to_string(),
             summary: summary.to_string(),
             files: files.clone(),
+            workspace_changes: None,
         });
         // TaskPreview folds the report from this event; the lead transcript gets
         // its copy once the task really completes (see `finish_task`).
@@ -1962,6 +1984,9 @@ fn worker_sink(
                     "capabilityActive": false,
                 })
             }
+            AgentEvent::WorkspaceChanges { summary } => {
+                json!({ "status": "working", "event": "workspace-changes", "workspaceChanges": summary })
+            }
             AgentEvent::Error { message } => {
                 json!({ "status": "working", "event": "error", "message": message })
             }
@@ -2103,6 +2128,8 @@ async fn wait_for_task_ids(ids: &[i64], finished: &Mutex<HashMap<i64, Value>>, n
 fn take_report(progress: &RunProgress, agent: &AgentLoop) -> Option<WorkerReport> {
     let mut report = progress.report.lock().expect("worker report lock").take()?;
     report.files = merge_files(report.files, child_presented_files(agent));
+    report.workspace_changes =
+        xgrass_harness::workspace_changes::merge_session_events(agent.session().events());
     Some(report)
 }
 
@@ -2183,6 +2210,7 @@ fn queue_parent_report(
     summary: &str,
     files: &[Value],
     task_report: &Value,
+    workspace_changes: &Value,
 ) {
     let mut content = vec![ContentBlock::text(summary)];
     let mut pending = pending_log.lock().expect("pending log lock");
@@ -2197,7 +2225,12 @@ fn queue_parent_report(
         let message = report_message(content);
         pending.push(PendingRecord::Surface(
             "assistant/message".into(),
-            json!({ "message": message, "stopReason": "stop", "taskReport": task_report }),
+            json!({
+                "message": message,
+                "stopReason": "stop",
+                "taskReport": task_report,
+                "workspaceChanges": workspace_changes,
+            }),
         ));
         return;
     }
@@ -2210,7 +2243,12 @@ fn queue_parent_report(
     let message = report_message(content);
     pending.push(PendingRecord::Surface(
         "assistant/message".into(),
-        json!({ "message": message, "stopReason": "stop", "taskReport": task_report }),
+        json!({
+            "message": message,
+            "stopReason": "stop",
+            "taskReport": task_report,
+            "workspaceChanges": workspace_changes,
+        }),
     ));
     let result = Message::tool_result(
         &call_id,
@@ -2814,11 +2852,25 @@ mod tests {
             "title": "夜班结果",
             "summary": "## 夜班结果\n\n全部完成。",
         });
+        let workspace_changes = json!({
+            "turn": 0,
+            "cwd": "/work",
+            "files": [{
+                "path": "tank.html",
+                "display": "tank.html",
+                "added": 503,
+                "deleted": 0
+            }],
+            "total": 1,
+            "added": 503,
+            "deleted": 0
+        });
         queue_parent_report(
             &pending,
             "## 夜班结果\n\n全部完成。",
             &[json!({ "path": "/tmp/夜班.md", "description": "夜班安排" })],
             &task_report,
+            &workspace_changes,
         );
         let queued = pending.lock().unwrap();
         assert_eq!(queued.len(), 2);
@@ -2829,6 +2881,8 @@ mod tests {
         assert_eq!(data["taskReport"]["taskId"], 7);
         assert_eq!(data["taskReport"]["title"], "夜班结果");
         assert_eq!(data["taskReport"]["status"], "completed");
+        assert_eq!(data["workspaceChanges"]["files"][0]["path"], "tank.html");
+        assert_eq!(data["workspaceChanges"]["added"], 503);
         let message: Message = serde_json::from_value(data["message"].clone()).unwrap();
         let Message::Assistant { content, .. } = message else {
             panic!("expected assistant message");
@@ -2858,6 +2912,33 @@ mod tests {
         assert_eq!(tool_call_id, call);
         assert_eq!(data["meta"]["files"][0]["path"], "/tmp/夜班.md");
         assert_eq!(data["meta"]["taskReport"]["taskId"], 7);
+    }
+
+    #[test]
+    fn subagent_report_events_carry_the_merged_workspace_changes() {
+        let event = ChatEvent::SubagentReport {
+            summary: "done".into(),
+            files: json!([]),
+            task_id: 7,
+            task_report: json!({ "taskId": 7 }),
+            workspace_changes: json!({
+                "turn": 0,
+                "cwd": "/work/tasks/7",
+                "files": [{
+                    "path": "tank.html",
+                    "display": "tank.html",
+                    "added": 503,
+                    "deleted": 0
+                }],
+                "total": 1,
+                "added": 503,
+                "deleted": 0
+            }),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "subagent-report");
+        assert_eq!(value["workspace_changes"]["files"][0]["path"], "tank.html");
+        assert_eq!(value["workspace_changes"]["added"], 503);
     }
 
     #[test]

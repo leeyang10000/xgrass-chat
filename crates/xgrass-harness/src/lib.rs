@@ -17,6 +17,7 @@ pub mod skills;
 pub mod subagent;
 pub mod tool;
 pub mod tools;
+pub mod workspace_changes;
 
 pub use agent::{
     turn_end_reason_value, AgentEvent, AgentLoop, CancelCause, EventSink, SendMode, TurnEndReason,
@@ -66,3 +67,8 @@ pub use tools::product::{
 pub use tools::sandbox_gate::{SandboxApproval, SandboxEscalationGate, SandboxEscalationRequest};
 pub use tools::worker::{PromoteBackend, PromoteTool, SummaryBackend, SummaryTool};
 pub use tools::{builtin_pipeline, register_builtin_tools, BuiltinToolOptions};
+pub use workspace_changes::{
+    merge_session_events, TurnRecorder, WorkspaceChangedFile, WorkspaceChangesGate,
+    WorkspaceChangesLimits, WorkspaceChangesSummary, WorkspaceDiffHunk, WorkspaceFileDiff,
+    WorkspaceSnapshot,
+};

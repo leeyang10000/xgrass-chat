@@ -477,6 +477,12 @@ fn chat_open_path(state: State<'_, AppState>, path: String) -> Result<Value, Str
     state.service.open_path(&path)
 }
 
+/// Reveal a workspace or uploads file in the platform file manager.
+#[tauri::command]
+fn chat_reveal_path(state: State<'_, AppState>, path: String) -> Result<Value, String> {
+    state.service.reveal_path(&path)
+}
+
 #[tauri::command]
 fn chat_appearance(
     state: State<'_, AppState>,
@@ -1628,6 +1634,7 @@ fn main() {
             chat_open_skills_dir,
             chat_open_url,
             chat_open_path,
+            chat_reveal_path,
             chat_appearance,
             chat_autostart_enabled,
             chat_set_autostart,

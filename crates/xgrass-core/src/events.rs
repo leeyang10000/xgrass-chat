@@ -194,6 +194,9 @@ pub enum ChatEvent {
         files: Value,
         task_id: i64,
         task_report: Value,
+        /// Merged `workspace/changes` summary across the child's turns; `null`
+        /// when the worker changed no files.
+        workspace_changes: Value,
     },
     McpToolsLoaded {
         server: String,

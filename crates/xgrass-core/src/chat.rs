@@ -926,6 +926,13 @@ impl ChatService {
         Ok(json!({ "ok": true }))
     }
 
+    /// Reveal a workspace or uploads file in the platform file manager.
+    pub fn reveal_path(&self, path: &str) -> Result<Value, String> {
+        let path = self.attachment_path(path)?;
+        reveal_in_file_manager(&path)?;
+        Ok(json!({ "ok": true }))
+    }
+
     pub fn providers(&self) -> Value {
         let runtime = self.inner.runtime.read().expect("runtime lock");
         let settings = self.inner.settings.read().expect("settings lock");
@@ -2734,6 +2741,24 @@ fn open_in_file_manager(dir: &Path) -> Result<(), String> {
     open_external(dir.as_os_str()).map_err(|error| format!("打开 {} 失败：{error}", dir.display()))
 }
 
+/// Reveal a file by opening its containing folder. Keeping this beside
+/// [`open_in_file_manager`] lets the UI use one cross-platform entry point.
+fn reveal_in_file_manager(file: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return std::process::Command::new("open")
+            .arg("-R")
+            .arg(file)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("打开 {} 失败：{error}", file.display()));
+    }
+    let dir = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(file);
+    open_in_file_manager(dir)
+}
+
 /// Reject anything that is not an absolute `http` or `https` URL.
 fn parse_http_url(url: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "链接无效".to_string())?;
@@ -2936,6 +2961,7 @@ pub(crate) fn assemble_worker_pipeline(
     asker: Arc<dyn QuestionAsker>,
     summary: Arc<dyn SummaryBackend>,
     promote: Arc<dyn PromoteBackend>,
+    workspace_changes: Option<Arc<xgrass_harness::workspace_changes::TurnRecorder>>,
 ) -> ToolPipeline {
     // Two independent switches: the user setting and the class pseudo tool.
     // `open_task_browser` already enforces both, but the pipeline re-checks so
@@ -2954,6 +2980,7 @@ pub(crate) fn assemble_worker_pipeline(
         pwsh: cfg!(windows),
         read_image: env.supports_images,
         jobs: Some(jobs.clone()),
+        workspace_changes,
     });
     pipeline.add_gate(Arc::new(SandboxEscalationGate::new(Arc::new(
         AutoDenyApproval {
@@ -3378,6 +3405,7 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
             let _ = events.send(ChatEvent::StepStart { turn, step });
         }
         AgentEvent::StepEnd { .. } => {}
+        AgentEvent::WorkspaceChanges { .. } => {}
     }
 }
 
@@ -6641,6 +6669,7 @@ mod tests {
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
+            None,
         );
         let names: Vec<String> = disabled
             .schemas()
@@ -6664,6 +6693,7 @@ mod tests {
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
+            None,
         );
         let names: Vec<String> = without
             .schemas()
@@ -6682,6 +6712,7 @@ mod tests {
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
+            None,
         );
         let names: Vec<String> = with
             .schemas()
@@ -6740,6 +6771,7 @@ mod tests {
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
+            None,
         );
         let names: Vec<String> = pipeline
             .schemas()

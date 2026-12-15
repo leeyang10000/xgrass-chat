@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use crate::jobs::JobRegistry;
 use crate::tool::ToolPipeline;
+use crate::workspace_changes::{TurnRecorder, WorkspaceChangesGate};
 
 /// Which optional tools a composition registers.
 #[derive(Clone, Default)]
@@ -27,6 +28,9 @@ pub struct BuiltinToolOptions {
     pub read_image: bool,
     /// Jobs registry enabling background shells and the `job_*` tools.
     pub jobs: Option<Arc<JobRegistry>>,
+    /// Shared turn recorder whose gate captures file-tool targets before they
+    /// mutate files.
+    pub workspace_changes: Option<Arc<TurnRecorder>>,
 }
 
 impl BuiltinToolOptions {
@@ -36,6 +40,7 @@ impl BuiltinToolOptions {
             pwsh: cfg!(windows),
             read_image: false,
             jobs: None,
+            workspace_changes: None,
         }
     }
 }
@@ -46,6 +51,9 @@ pub fn register_builtin_tools(pipeline: &mut ToolPipeline, options: BuiltinToolO
     pipeline.register(Arc::new(fs::WriteTool));
     pipeline.register(Arc::new(fs::EditTool));
     pipeline.register(Arc::new(fs::ApplyPatchTool));
+    if let Some(recorder) = options.workspace_changes.clone() {
+        pipeline.add_gate(Arc::new(WorkspaceChangesGate::new(recorder)));
+    }
     pipeline.register(Arc::new(present::PresentTool));
     pipeline.register(Arc::new(search::GlobTool));
     pipeline.register(Arc::new(search::GrepTool));

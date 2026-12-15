@@ -23,6 +23,7 @@ import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
 import { PresentedFiles } from "./PresentedFiles";
+import { ChangedFiles } from "./ChangedFiles";
 import { TaskCard as TaskCardView } from "./TaskCard";
 import { TaskReportCard as TaskReportCardView } from "./TaskReportCard";
 import {
@@ -369,6 +370,15 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
+      {(entry.workspaceChanges ?? []).map((changes, index) => (
+        <div
+          className="card-row card-row-stretch"
+          key={`workspace-changes-${changes.turn}-${index}`}
+        >
+          <ChangedFiles changes={changes} />
+        </div>
+      ))}
+
       {aborted ? (
         <div className="stopped-note">
           <span className="stopped-pill">{t("run.aborted")}</span>
@@ -392,6 +402,7 @@ export const AssistantView = memo(function AssistantView({
       !text.trim() &&
       stepCount === 0 &&
       entry.taskReports.length === 0 &&
+      (entry.workspaceChanges?.length ?? 0) === 0 &&
       !entry.error &&
       !aborted ? (
         <div className="turn-error">{t("turn.empty")}</div>

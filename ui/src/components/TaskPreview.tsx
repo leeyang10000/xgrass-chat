@@ -10,12 +10,13 @@ import type {
   TaskPreviewPayload,
   TodoItem,
 } from "../types";
-import { historyToEntries } from "../history";
+import { historyToEntries, workspaceChangesFromRecord } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
 import { taskStatusKey } from "../lib/taskStatus";
 import { transport } from "../transport";
 import {
+  addWorkspaceChanges,
   appendText,
   appendThinking,
   continueLatestAssistant,
@@ -344,6 +345,13 @@ export function TaskPreview({
               ...assistant,
               error: message,
             }));
+          }
+          case "workspace-changes": {
+            const changes = workspaceChangesFromRecord(agent.workspaceChanges);
+            if (!changes) return previous;
+            return withLatestAssistant(previous, (assistant) =>
+              addWorkspaceChanges(assistant, changes),
+            );
           }
           case "turn-end": {
             return withLatestAssistant(previous, (assistant) => ({

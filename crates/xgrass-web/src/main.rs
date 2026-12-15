@@ -85,6 +85,7 @@ async fn main() {
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/attachment/open", post(open_path))
+        .route("/api/attachment/reveal", post(reveal_path))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -525,6 +526,16 @@ async fn open_path(
     Json(request): Json<OpenPathRequest>,
 ) -> impl IntoResponse {
     match state.service.open_path(&request.path) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn reveal_path(
+    State(state): State<AppState>,
+    Json(request): Json<OpenPathRequest>,
+) -> impl IntoResponse {
+    match state.service.reveal_path(&request.path) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

@@ -28,6 +28,7 @@ use crate::llm::{
 };
 use crate::memory::MemorySnapshot;
 use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
+use crate::workspace_changes::TurnRecorder;
 use crate::tool::{
     tool_result_event_data, ToolCallRequest, ToolContext, ToolOutcome, ToolPipeline,
 };
@@ -130,6 +131,10 @@ pub enum AgentEvent {
     Mode {
         active: bool,
         pending: bool,
+    },
+    /// A non-empty turn-end workspace change summary was recorded.
+    WorkspaceChanges {
+        summary: Value,
     },
     /// A compaction pass started (prune and/or checkpoint summarization).
     CompactionStart {
@@ -241,6 +246,9 @@ pub struct AgentLoop {
     memory: Option<Arc<dyn MemorySnapshot>>,
     /// Background sink for the markdown snapshot of each compaction.
     archiver: Option<Arc<dyn CompactionArchiver>>,
+    /// Per-turn workspace change recorder; snapshots on TurnStart and records
+    /// a `workspace/changes` event on TurnEnd when files changed.
+    workspace_changes: Option<Arc<TurnRecorder>>,
 }
 
 impl AgentLoop {
@@ -296,6 +304,7 @@ impl AgentLoop {
             base_system_prompt,
             memory: None,
             archiver: None,
+            workspace_changes: None,
         }
     }
 
@@ -352,6 +361,12 @@ impl AgentLoop {
     /// Attach the sink that archives each compacted transcript.
     pub fn set_compaction_archiver(&mut self, archiver: Arc<dyn CompactionArchiver>) {
         self.archiver = Some(archiver);
+    }
+
+    /// Attach the workspace change recorder shared with the pipeline's
+    /// [`crate::workspace_changes::WorkspaceChangesGate`].
+    pub fn set_workspace_changes(&mut self, recorder: Arc<TurnRecorder>) {
+        self.workspace_changes = Some(recorder);
     }
 
     /// Replace the reasoning effort between turns.
@@ -469,7 +484,18 @@ impl AgentLoop {
             self.step = 0;
             self.append("turn/start", json!({ "turn": turn }), false)?;
             self.emit(AgentEvent::TurnStart { turn });
+            if let Some(recorder) = self.workspace_changes.clone() {
+                recorder.start_turn(turn).await;
+            }
             let reason = self.run_turn(turn).await;
+            if let Some(recorder) = self.workspace_changes.clone() {
+                if let Some(summary) = recorder.finish_turn(turn).await {
+                    if let Ok(value) = serde_json::to_value(&summary) {
+                        let _ = self.append("workspace/changes", value.clone(), false);
+                        self.emit(AgentEvent::WorkspaceChanges { summary: value });
+                    }
+                }
+            }
             let reason_value =
                 serde_json::to_value(&reason).unwrap_or_else(|_| json!({ "kind": "error" }));
             self.append(
@@ -2662,6 +2688,84 @@ mod tests {
             .unwrap()
             .iter()
             .any(|tool| tool["name"] == "late"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn workspace_changes_are_logged_only_for_turns_that_changed_files() {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-agent-ws-changes-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = SessionStoreConfig::new(root.join("sessions"));
+        let session = Session::create(config, SessionHeader::new("s1", None)).unwrap();
+        let mut runtime = LlmRuntime::new();
+        runtime.register(Arc::new(FakeAdapter {
+            responses: Mutex::new(vec![
+                tool_response(
+                    "call-1",
+                    "write",
+                    r#"{"file_path":"note.txt","content":"one\ntwo"}"#,
+                ),
+                text_response("done"),
+                text_response("nothing else"),
+            ]),
+        }));
+        let recorder = Arc::new(crate::workspace_changes::TurnRecorder::new(&root, None));
+        let mut pipeline = ToolPipeline::new();
+        pipeline.register(Arc::new(crate::tools::fs::WriteTool));
+        pipeline.add_gate(Arc::new(crate::workspace_changes::WorkspaceChangesGate::new(
+            recorder.clone(),
+        )));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let mut agent = AgentLoop::new(
+            session,
+            Arc::new(runtime),
+            ProviderRoute {
+                id: "fake".into(),
+                api: "fake".into(),
+                base_url: "http://localhost".into(),
+                ..Default::default()
+            },
+            ModelProfile {
+                id: "fake-model".into(),
+                context_window: Some(1000),
+                ..Default::default()
+            },
+            pipeline,
+            Arc::new(StdHostFs::new(&root)),
+            Arc::new(StdHostShell::default()),
+            "You are a test.",
+            sink,
+        );
+        agent.set_workspace_changes(recorder);
+        agent.followup(Message::user("write a file"));
+        agent.followup(Message::user("say nothing"));
+        agent.run().await.unwrap();
+        let changes: Vec<&Value> = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "workspace/changes")
+            .map(|event| &event.data)
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["files"][0]["path"], "note.txt");
+        assert_eq!(changes[0]["files"][0]["added"], 2);
+        assert_eq!(changes[0]["added"], 2);
+        let emitted = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::WorkspaceChanges { .. }))
+            .count();
+        assert_eq!(emitted, 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

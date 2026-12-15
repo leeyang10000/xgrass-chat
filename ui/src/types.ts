@@ -443,6 +443,8 @@ export type HistoryItem =
       usage?: HistoryUsage | null;
       /** Completion card from a worker report; never merged into another turn. */
       taskReport?: TaskReportCard | null;
+      /** Changed-files summary attached to this turn or worker report. */
+      workspaceChanges?: WorkspaceChangesSummary | null;
     };
 
 export interface HistoryPayload {
@@ -578,6 +580,7 @@ export type ChatEvent =
       files: PresentedFile[];
       task_id: number;
       task_report: TaskReportCard;
+      workspace_changes?: WorkspaceChangesSummary | null;
     }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
@@ -841,6 +844,49 @@ export interface PresentedFile {
   description?: string;
 }
 
+/** One unified-diff hunk with three context lines. */
+export interface WorkspaceDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  /** Hunk body in order, each line prefixed with `+`, `-`, or a space. */
+  lines: string[];
+}
+
+/** Embedded before/after comparison for one changed file. */
+export interface WorkspaceFileDiff {
+  kind: "text" | "binary" | "oversized" | string;
+  before?: boolean;
+  after?: boolean;
+  hunks?: WorkspaceDiffHunk[];
+  coarse?: boolean;
+}
+
+/** One file changed during an agent turn. */
+export interface WorkspaceChangedFile {
+  /** Path relative to the working directory, or absolute outside it. */
+  path: string;
+  /** Sort key and display label, always slash-separated. */
+  display: string;
+  added: number;
+  deleted: number;
+  binary?: boolean;
+  oversized?: boolean;
+  diff?: WorkspaceFileDiff | null;
+}
+
+/** Files changed during one turn or merged across a worker task's turns. */
+export interface WorkspaceChangesSummary {
+  turn: number;
+  cwd: string;
+  files: WorkspaceChangedFile[];
+  total: number;
+  added: number;
+  deleted: number;
+  snapshot?: { before: string; after: string } | null;
+}
+
 /** One settled `ask_user_question` result shown inside its process tool row. */
 export interface QuestionResult {
   id: string;
@@ -915,6 +961,8 @@ export interface AssistantEntry {
   taskReports: TaskReportCard[];
   /** Files declared by `present`, in declaration order with later paths winning. */
   presented: PresentedFile[];
+  /** Changed-files summaries attached to this assistant row (one per turn). */
+  workspaceChanges?: WorkspaceChangesSummary[];
   /** Web sources gathered this turn, numbered from 1 and deduped by URL. */
   citations: Citation[];
   live: boolean;

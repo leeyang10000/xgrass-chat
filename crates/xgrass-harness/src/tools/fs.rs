@@ -464,6 +464,25 @@ impl Tool for ApplyPatchTool {
     }
 }
 
+/// Every path an `apply_patch` input touches, including the move target of an
+/// update. Invalid patches yield their parse error so callers can skip capture.
+pub(crate) fn patch_paths(input: &str) -> Result<Vec<String>, String> {
+    let operations = parse_patch(input)?;
+    let mut paths = Vec::new();
+    for operation in operations {
+        match operation {
+            PatchOp::Add { path, .. } | PatchOp::Delete { path } => paths.push(path),
+            PatchOp::Update { path, move_to, .. } => {
+                paths.push(path);
+                if let Some(target) = move_to {
+                    paths.push(target);
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
 enum PatchOp {
     Add {
         path: String,

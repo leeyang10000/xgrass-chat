@@ -2,8 +2,9 @@
 //!
 //! The desktop app does not bundle interpreters. On the first launch it
 //! installs the official standalone `uv`, a CPython environment with the
-//! document libraries, Node LTS and a static `ffmpeg`. Shells and the `read` tool share this
-//! layout, so the model can call `python`, `node`, `ffmpeg` and `uv` directly.
+//! document libraries, Node LTS, a static `ffmpeg` and a portable `git`. Shells
+//! and the `read` tool share this layout, so the model can call `python`, `node`,
+//! `ffmpeg`, `git` and `uv` directly.
 //!
 //! A failed install only logs: the app still starts, and document extraction
 //! reports a clear "runtime not ready" error until a later attempt succeeds.
@@ -19,7 +20,7 @@ use xgrass_harness::host::RuntimePaths;
 
 /// Bump when the layout or pinned packages change; an older marker reruns the
 /// setup.
-pub const RUNTIME_VERSION: &str = "2";
+pub const RUNTIME_VERSION: &str = "3";
 
 /// Document libraries, pinned so a later upstream release cannot break the
 /// extractor between app starts.
@@ -37,6 +38,14 @@ pub const PYTHON_VERSION: &str = "3.12";
 /// copied out of the wheel into `runtime/ffmpeg` so `ffmpeg` is a plain command.
 pub const FFMPEG_PACKAGE: &str = "imageio-ffmpeg==0.6.0";
 
+/// Pinned Git for Windows / dugite-native release. `latest` would silently
+/// change the archive between app starts; bump these together with
+/// [`RUNTIME_VERSION`] when upgrading.
+pub const GIT_WINDOWS_RELEASE: &str = "v2.47.1.windows.1";
+pub const GIT_WINDOWS_VERSION: &str = "2.47.1";
+pub const GIT_DUGITE_RELEASE: &str = "v2.56.1-1";
+pub const GIT_DUGITE_VERSION: &str = "v2.56.1-43cd244";
+
 /// Directories under `data_dir/runtime`.
 #[derive(Debug, Clone)]
 pub struct RuntimeLayout {
@@ -45,6 +54,7 @@ pub struct RuntimeLayout {
     pub venv_dir: PathBuf,
     pub node_dir: PathBuf,
     pub ffmpeg_dir: PathBuf,
+    pub git_dir: PathBuf,
     pub python_install_dir: PathBuf,
 }
 
@@ -57,6 +67,7 @@ impl RuntimeLayout {
             venv_dir: root.join("venv"),
             node_dir: root.join("node"),
             ffmpeg_dir: root.join("ffmpeg"),
+            git_dir: root.join("git"),
             python_install_dir: root.join("python"),
             root,
         }
@@ -94,6 +105,9 @@ impl RuntimeLayout {
                 self.node_dir.clone(),
                 self.node_dir.join("bin"),
                 self.ffmpeg_dir.clone(),
+                self.git_dir.clone(),
+                self.git_dir.join("bin"),
+                self.git_dir.join("cmd"),
             ],
             virtual_env: Some(self.venv_dir.clone()),
         }
@@ -182,6 +196,10 @@ fn install(layout: &RuntimeLayout) -> Result<(), String> {
     ensure_python(layout, &uv)?;
     ensure_node(layout)?;
     ensure_ffmpeg(layout, &uv)?;
+    // Git backs workspace change summaries; a failed download only logs (via
+    // `spawn_ensure`) and leaves the marker unwritten so a later launch
+    // retries, while change summaries fall back to file-tool captures.
+    ensure_git(layout)?;
     fs::write(layout.marker(), RUNTIME_VERSION)
         .map_err(|error| format!("write runtime marker: {error}"))?;
     Ok(())
@@ -380,6 +398,66 @@ fn ensure_ffmpeg(layout: &RuntimeLayout, uv: &Path) -> Result<(), String> {
         )
     })?;
     Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn git_file_name() -> &'static str {
+    if cfg!(windows) {
+        "git.exe"
+    } else {
+        "git"
+    }
+}
+
+/// Install a portable git for the current platform under `runtime/git`.
+/// Windows uses the official MinGit zip (`cmd/git.exe`); macOS and Linux use
+/// dugite-native's `bin/git` tarball so the system `/usr/bin/git` Xcode stub is
+/// never relied on. The binary is already on the shell `PATH` through
+/// [`RuntimeLayout::paths`].
+fn ensure_git(layout: &RuntimeLayout) -> Result<(), String> {
+    if find_executable(&layout.git_dir, "git").is_some() {
+        return Ok(());
+    }
+    let url = git_archive_url()?;
+    fs::create_dir_all(&layout.git_dir)
+        .map_err(|error| format!("create {}: {error}", layout.git_dir.display()))?;
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let archive = layout.root.join(format!("git-download.{extension}"));
+    download(&url, &archive)?;
+    extract(&archive, &layout.git_dir)?;
+    let _ = fs::remove_file(&archive);
+    flatten_single_dir(&layout.git_dir)?;
+    if find_executable(&layout.git_dir, "git").is_none() {
+        return Err(format!("git binary missing after extracting {url}"));
+    }
+    Ok(())
+}
+
+/// Pinned download URL for the current platform's portable git archive.
+fn git_archive_url() -> Result<String, String> {
+    if cfg!(windows) {
+        let asset = match std::env::consts::ARCH {
+            "x86_64" => format!("MinGit-{GIT_WINDOWS_VERSION}-64-bit.zip"),
+            "aarch64" => format!("MinGit-{GIT_WINDOWS_VERSION}-arm64.zip"),
+            arch => return Err(format!("unsupported architecture for git: {arch}")),
+        };
+        return Ok(format!(
+            "https://github.com/git-for-windows/git/releases/download/{GIT_WINDOWS_RELEASE}/{asset}"
+        ));
+    }
+    let platform = match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "ubuntu",
+        os => return Err(format!("unsupported platform for git: {os}")),
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        arch => return Err(format!("unsupported architecture for git: {arch}")),
+    };
+    Ok(format!(
+        "https://github.com/desktop/dugite-native/releases/download/{GIT_DUGITE_RELEASE}/dugite-native-{GIT_DUGITE_VERSION}-{platform}-{arch}.tar.gz"
+    ))
 }
 
 fn latest_node_lts() -> Result<String, String> {
@@ -690,6 +768,11 @@ mod tests {
         assert!(paths.bin_dirs.contains(&layout.uv_dir));
         assert!(paths.bin_dirs.contains(&layout.ffmpeg_dir));
         assert_eq!(layout.ffmpeg_dir, data_dir.join("runtime").join("ffmpeg"));
+        assert_eq!(layout.git_dir, data_dir.join("runtime").join("git"));
+        assert!(paths.bin_dirs.contains(&layout.git_dir));
+        assert!(paths.bin_dirs.contains(&layout.git_dir.join("bin")));
+        assert!(paths.bin_dirs.contains(&layout.git_dir.join("cmd")));
+        assert_eq!(RUNTIME_VERSION, "3");
         assert!(paths.bin_dirs.contains(&layout.venv_bin_dir()));
         assert_eq!(
             paths.virtual_env.as_deref(),
@@ -725,6 +808,29 @@ mod tests {
         // The package must stay pinned so an upstream release cannot change
         // the binary between app starts.
         assert!(FFMPEG_PACKAGE.contains("=="));
+    }
+
+    #[test]
+    fn git_file_name_and_pinned_release_follow_the_platform() {
+        assert_eq!(
+            git_file_name(),
+            if cfg!(windows) { "git.exe" } else { "git" }
+        );
+        assert!(!GIT_WINDOWS_RELEASE.contains("latest"));
+        assert!(!GIT_DUGITE_RELEASE.contains("latest"));
+        let url = git_archive_url().unwrap();
+        assert!(url.contains(GIT_WINDOWS_RELEASE) || url.contains(GIT_DUGITE_RELEASE));
+    }
+
+    #[test]
+    fn git_is_skipped_when_the_binary_already_exists() {
+        let data_dir = temp_dir();
+        let layout = RuntimeLayout::for_data_dir(&data_dir);
+        fs::create_dir_all(&layout.git_dir).unwrap();
+        let binary = layout.git_dir.join(git_file_name());
+        fs::write(&binary, b"stub").unwrap();
+        assert_eq!(ensure_git(&layout).unwrap(), ());
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]

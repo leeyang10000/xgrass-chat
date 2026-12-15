@@ -20,6 +20,7 @@ import type {
   ToolStep,
   TodoItem,
   TurnBlock,
+  WorkspaceChangesSummary,
 } from "./types.ts";
 import { mergePresentedFiles } from "./present.ts";
 
@@ -41,6 +42,7 @@ export function newAssistant(startedAt = Date.now()): AssistantEntry {
     taskCards: [],
     taskReports: [],
     presented: [],
+    workspaceChanges: [],
     citations: [],
     live: true,
     startedAt,
@@ -95,6 +97,34 @@ export function addTaskReport(
   const taskReports = [...assistant.taskReports];
   taskReports[index] = report;
   return { ...assistant, taskReports };
+}
+
+/** Attach one merged or per-turn changed-files summary to an assistant row. */
+export function addWorkspaceChanges(
+  assistant: AssistantEntry,
+  changes: WorkspaceChangesSummary | null | undefined,
+): AssistantEntry {
+  if (!changes || !Array.isArray(changes.files) || changes.files.length === 0) {
+    return assistant;
+  }
+  const current = assistant.workspaceChanges ?? [];
+  const duplicate = current.some(
+    (entry) =>
+      entry.turn === changes.turn &&
+      entry.cwd === changes.cwd &&
+      entry.added === changes.added &&
+      entry.deleted === changes.deleted &&
+      entry.total === changes.total &&
+      entry.files.length === changes.files.length &&
+      entry.files.every(
+        (file, index) =>
+          file.path === changes.files[index]?.path &&
+          file.added === changes.files[index]?.added &&
+          file.deleted === changes.files[index]?.deleted,
+      ),
+  );
+  if (duplicate) return assistant;
+  return { ...assistant, workspaceChanges: [...current, changes] };
 }
 
 /** Register files declared by `present` on the turn that owns the tool call. */

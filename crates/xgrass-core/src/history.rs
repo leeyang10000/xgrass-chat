@@ -145,6 +145,10 @@ enum TranscriptItem {
         /// row instead of merging into a neighboring assistant turn.
         #[serde(skip_serializing_if = "Option::is_none")]
         task_report: Option<Value>,
+        /// Workspace changes this turn (or its worker report) made, embedded
+        /// so reloaded transcripts still render the changed-files card/diff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_changes: Option<Value>,
     },
 }
 
@@ -384,6 +388,7 @@ fn transcript_items(
 ) -> Vec<TranscriptItem> {
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut last_assistant: Option<usize> = None;
+    let mut last_assistant_by_turn: HashMap<u64, usize> = HashMap::new();
     let mut timings: std::collections::BTreeMap<(u64, u64), Value> =
         std::collections::BTreeMap::new();
     for event in events {
@@ -545,8 +550,17 @@ fn transcript_items(
                     error: None,
                     usage,
                     task_report: event.data.get("taskReport").cloned(),
+                    workspace_changes: event
+                        .data
+                        .get("workspaceChanges")
+                        .filter(|value| !value.is_null())
+                        .cloned(),
                 });
-                last_assistant = Some(items.len() - 1);
+                let index = items.len() - 1;
+                if turn > 0 {
+                    last_assistant_by_turn.insert(turn, index);
+                }
+                last_assistant = Some(index);
             }
             "tool/result" => {
                 let Some(value) = event.data.get("message") else {
@@ -591,6 +605,27 @@ fn transcript_items(
                 }
             }
             _ => {}
+        }
+    }
+
+    // `workspace/changes` is a log-only event appended at turn end; attach the
+    // latest summary for each turn to that turn's assistant row. The child
+    // transcript preview reads these cards from here.
+    for event in events {
+        if event.kind != "workspace/changes" {
+            continue;
+        }
+        let Some(turn) = event.data.get("turn").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(index) = last_assistant_by_turn.get(&turn).copied() else {
+            continue;
+        };
+        if let Some(TranscriptItem::Assistant {
+            workspace_changes, ..
+        }) = items.get_mut(index)
+        {
+            *workspace_changes = Some(event.data.clone());
         }
     }
 
@@ -1298,6 +1333,71 @@ mod tests {
             item["tools"][0]["details"]["files"][0]["path"],
             "/tmp/夜班.md"
         );
+    }
+
+    #[test]
+    fn history_rebuilds_changed_files_for_report_rows_and_child_turns() {
+        let changes = json!({
+            "turn": 1,
+            "cwd": "/work/tasks/1",
+            "files": [{
+                "path": "tank.html",
+                "display": "tank.html",
+                "added": 503,
+                "deleted": 0,
+                "diff": {
+                    "kind": "text",
+                    "before": false,
+                    "after": true,
+                    "hunks": [{
+                        "oldStart": 1,
+                        "oldLines": 0,
+                        "newStart": 1,
+                        "newLines": 1,
+                        "lines": ["+<h1>tank</h1>"]
+                    }]
+                }
+            }],
+            "total": 1,
+            "added": 503,
+            "deleted": 0
+        });
+        // Parent report row: persisted workspaceChanges on assistant/message.
+        let parent = vec![event(
+            0,
+            "assistant/message",
+            json!({
+                "stopReason": "stop",
+                "message": Message::assistant(vec![ContentBlock::text("done")], "subagent", "report"),
+                "workspaceChanges": changes.clone(),
+            }),
+        )];
+        let built = build(&parent, &[0], &[]);
+        assert_eq!(built["messages"][0]["workspaceChanges"]["files"][0]["path"], "tank.html");
+        assert_eq!(built["messages"][0]["workspaceChanges"]["added"], 503);
+
+        // Child transcript: log-only workspace/changes attaches to its turn.
+        let child = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("build")).unwrap(),
+            ),
+            event(
+                1,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "stop",
+                    "message": Message::assistant(vec![ContentBlock::text("built")], "p", "m"),
+                }),
+            ),
+            event(2, "workspace/changes", changes),
+        ];
+        let built = build(&child, &[0, 1], &[]);
+        assert_eq!(built["messages"][1]["workspaceChanges"]["files"][0]["display"], "tank.html");
+        assert_eq!(built["messages"][1]["workspaceChanges"]["files"][0]["added"], 503);
     }
 
     #[test]
