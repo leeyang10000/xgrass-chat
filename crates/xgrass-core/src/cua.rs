@@ -798,12 +798,14 @@ impl CuaRuntime {
         if self.telemetry_off.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .args(["telemetry", "disable"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        hide_windows_console(&mut command);
+        let _ = command.status();
     }
 
     /// The process-wide manager. `text_only` is fixed for the process lifetime
@@ -1115,6 +1117,7 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<(), String> {
     } else {
         command.arg("-xzf");
     }
+    hide_windows_console(&mut command);
     let status = command
         .arg(archive)
         .arg("-C")
@@ -1127,6 +1130,17 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Keep console-subsystem helpers (`tar.exe`, `cua-driver.exe`, ...) from
+/// opening a visible Windows Terminal window when launched from the GUI app.
+#[cfg(windows)]
+fn hide_windows_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_windows_console(_command: &mut Command) {}
 
 fn find_binary(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;

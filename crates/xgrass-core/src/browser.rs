@@ -572,7 +572,8 @@ impl BrowserRuntime {
         let npm = self.npm_cli()?;
         let package = format!("@playwright/mcp@{PLAYWRIGHT_MCP_VERSION}");
 
-        let output = Command::new(&node)
+        let mut command = Command::new(&node);
+        command
             .arg(&npm)
             .args([
                 "install",
@@ -583,7 +584,9 @@ impl BrowserRuntime {
                 &package,
             ])
             .env("PLAYWRIGHT_BROWSERS_PATH", &self.layout.browsers_dir)
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        hide_windows_console(&mut command);
+        let output = command
             .output()
             .map_err(|error| format!("run npm install: {error}"))?;
         if !output.status.success() {
@@ -608,11 +611,14 @@ impl BrowserRuntime {
                     playwright_cli.display()
                 ));
             }
-            let output = Command::new(&node)
+            let mut command = Command::new(&node);
+            command
                 .arg(&playwright_cli)
                 .args(["install", "chromium"])
                 .env("PLAYWRIGHT_BROWSERS_PATH", &self.layout.browsers_dir)
-                .stdin(Stdio::null())
+                .stdin(Stdio::null());
+            hide_windows_console(&mut command);
+            let output = command
                 .output()
                 .map_err(|error| format!("run playwright install: {error}"))?;
             if !output.status.success() {
@@ -647,6 +653,7 @@ await browser.close();
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        hide_windows_console(&mut command);
         if let Some(path) = executable_path
             .map(str::trim)
             .filter(|path| !path.is_empty())
@@ -861,6 +868,17 @@ impl TaskBrowser {
         }
     }
 }
+
+/// Keep console-subsystem helpers (`node.exe`, `tar.exe`, ...) from opening a
+/// visible Windows Terminal window when launched from the GUI app.
+#[cfg(windows)]
+fn hide_windows_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_windows_console(_command: &mut Command) {}
 
 fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
     let mut last = None;

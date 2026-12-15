@@ -238,7 +238,21 @@ fn spawn_stdio(
         wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
     }
     wrap.wrap(KillOnDrop);
-    TokioChildProcess::new(wrap)
+    // Pipe stderr so the child never inherits (or attaches to) a console
+    // handle; drain it in the background so a chatty server cannot block.
+    let (transport, stderr) = TokioChildProcess::builder(wrap)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(target: "xgrass::mcp", stderr = %line, "MCP server stderr");
+            }
+        });
+    }
+    Ok(transport)
 }
 
 /// Event reported when a server's tool set changes.
