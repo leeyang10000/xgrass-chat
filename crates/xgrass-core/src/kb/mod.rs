@@ -1872,7 +1872,7 @@ fn fallback_description(pages: &[Page]) -> String {
 }
 
 /// Listing description for a pre-summarized archive: the body of its
-/// `## 摘要` section, collapsed and truncated.
+/// `## Summary` (or legacy `## 摘要`) section, collapsed and truncated.
 fn markdown_summary(markdown: &str) -> String {
     let mut lines = Vec::new();
     let mut inside = false;
@@ -1881,7 +1881,7 @@ fn markdown_summary(markdown: &str) -> String {
             if inside {
                 break;
             }
-            if level == 2 && title == "摘要" {
+            if level == 2 && (title == "Summary" || title == "摘要") {
                 inside = true;
             }
             continue;
@@ -2703,6 +2703,14 @@ mod tests {
             .unwrap();
         assert_eq!(again["name"], "compact abc · Chat_1");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markdown_summary_supports_english_archive_headings() {
+        let markdown = "# Chat · 2026-12-12\n\n## Metadata\n\n- session_id: s1\n\n## Summary\n\nhandoff summary\n\n## Conversation\n\n### Turn 1\n\n#### User\n\nhello\n\n#### Assistant\n\nanswer\n";
+        assert_eq!(markdown_summary(markdown), "handoff summary");
+        let legacy = "# Chat · 2026-12-12\n\n## 元信息\n\n- session_id: s1\n\n## 摘要\n\n旧摘要\n\n## 对话\n";
+        assert_eq!(markdown_summary(legacy), "旧摘要");
     }
 
     #[tokio::test]

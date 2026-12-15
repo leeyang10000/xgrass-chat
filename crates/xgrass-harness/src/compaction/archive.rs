@@ -78,7 +78,7 @@ pub fn build_archive(session: &Session, outcome: &CompactionOutcome) -> Option<C
 
     let mut markdown = String::new();
     let _ = writeln!(markdown, "# {title} · {date}");
-    markdown.push_str("\n## 元信息\n\n");
+    markdown.push_str("\n## Metadata\n\n");
     let _ = writeln!(markdown, "- session_id: {}", session.id());
     let _ = writeln!(markdown, "- compaction_id: {}", outcome.compaction_id);
     let _ = writeln!(markdown, "- time: {time}");
@@ -86,19 +86,19 @@ pub fn build_archive(session: &Session, outcome: &CompactionOutcome) -> Option<C
     let _ = writeln!(markdown, "- model: {model}");
     let _ = writeln!(markdown, "- shadowed tokens: {shadowed_tokens}");
     let _ = writeln!(markdown, "- cwd: {}", session.cwd().unwrap_or_default());
-    markdown.push_str("\n## 摘要\n\n");
+    markdown.push_str("\n## Summary\n\n");
     markdown.push_str(outcome.summary.trim());
-    markdown.push_str("\n\n## 对话\n");
+    markdown.push_str("\n\n## Conversation\n");
     if rounds.is_empty() {
-        markdown.push_str("\n_本次压缩没有可保留的纯对话轮次。_\n");
+        markdown.push_str("\n_No plain conversation turns were kept in this compaction._\n");
     } else {
         for (index, round) in rounds.iter().enumerate() {
-            let _ = writeln!(markdown, "\n### 第 {} 轮", index + 1);
-            markdown.push_str("\n#### 用户\n\n");
+            let _ = writeln!(markdown, "\n### Turn {}", index + 1);
+            markdown.push_str("\n#### User\n\n");
             markdown.push_str(round.user.trim());
             markdown.push('\n');
             if !round.assistant.is_empty() {
-                markdown.push_str("\n#### 助手\n\n");
+                markdown.push_str("\n#### Assistant\n\n");
                 markdown.push_str(&round.assistant.join("\n\n"));
                 markdown.push('\n');
             }
@@ -305,7 +305,10 @@ mod tests {
         add_summary(&mut session);
 
         let archive = build_archive(&session, &outcome("handoff")).unwrap();
-        assert!(archive.markdown.contains("### 第 1 轮"));
+        assert!(archive.markdown.contains("## Metadata"));
+        assert!(archive.markdown.contains("## Summary"));
+        assert!(archive.markdown.contains("## Conversation"));
+        assert!(archive.markdown.contains("### Turn 1"));
         assert!(archive.markdown.contains("hello"));
         assert!(archive.markdown.contains("visible answer"));
         assert!(!archive.markdown.contains("next question"));
@@ -337,7 +340,7 @@ mod tests {
         );
         add_summary(&mut session);
         let archive = build_archive(&session, &outcome("handoff")).unwrap();
-        assert!(archive.markdown.contains("#### 用户"));
-        assert!(!archive.markdown.contains("#### 助手"));
+        assert!(archive.markdown.contains("#### User"));
+        assert!(!archive.markdown.contains("#### Assistant"));
     }
 }

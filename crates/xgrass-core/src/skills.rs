@@ -89,7 +89,7 @@ pub fn create(config: &Config, raw_name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("创建 {} 失败：{error}", dir.display()))?;
     let template = format!(
-        "---\nname: {name}\ndescription: TODO: 说明什么时候使用这个技能。\n---\n\n# {name}\n\n在这里写下技能步骤。引用文件时使用相对本目录的路径。\n"
+        "---\nname: {name}\ndescription: TODO: Describe when to use this skill.\n---\n\n# {name}\n\nWrite the skill steps here. Use paths relative to this directory when referencing files.\n"
     );
     std::fs::write(&path, template)
         .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
@@ -227,6 +227,8 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("name: release-notes"));
         assert!(text.contains("description:"));
+        assert!(text.contains("TODO: Describe when to use this skill."));
+        assert!(text.contains("Write the skill steps here."));
         assert!(create(&config, "release-notes").is_err());
         assert!(create(&config, "Bad Name").is_err());
         assert!(create(&config, "trailing-").is_err());

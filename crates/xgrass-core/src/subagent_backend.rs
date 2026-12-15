@@ -448,7 +448,7 @@ impl SubAgentRuntime {
         self.reopen_task(
             task,
             session_id,
-            "上次应用异常退出，任务被中断。请检查已完成的部分，从停下的地方继续完成原任务；完成后调用 `summary`。如果有可复用的 class 改进，再调用 `promote`。",
+            "The app exited unexpectedly last time and the task was interrupted. Check the finished work, resume the original task from where it stopped, and call `summary` when done. If there is a reusable class improvement, call `promote` as well.",
         )
     }
 
@@ -606,7 +606,7 @@ impl SubAgentRuntime {
         }
         if !self.env.browser.try_reserve_slot() {
             return Err(format!(
-                "浏览器并发已达上限 {}，本任务暂不挂载浏览器；请等其它任务完成后重试",
+                "browser concurrency limit reached ({}) — no browser is attached to this task; retry after another task finishes",
                 crate::browser::MAX_LIVE_BROWSERS
             ));
         }
@@ -1574,7 +1574,7 @@ impl SubAgentRuntime {
             .push((
                 agent_message(
                     "lead",
-                    "用户要求停止当前任务。不要再开始新的步骤，立刻收尾：调用 `summary` 说明任务已被用户中断以及已经完成的部分。如果有可复用的 class 改进，再调用 `promote`。",
+                    "The user asked to stop the current task. Do not start any new steps; wrap up now: call `summary` to explain that the task was interrupted by the user and what was already completed. If there is a reusable class improvement, call `promote` as well.",
                 ),
                 SendMode::NextStep,
             ));
@@ -2059,9 +2059,9 @@ fn failure_summary(outcome: &str, error: Option<(String, String)>) -> String {
     match error {
         Some((code, message)) if !message.trim().is_empty() => {
             if code.trim().is_empty() {
-                format!("任务失败：{message}")
+                format!("Task failed: {message}")
             } else {
-                format!("任务失败（{code}）：{message}")
+                format!("Task failed ({code}): {message}")
             }
         }
         _ => format!("Task failed ({outcome})."),
@@ -2737,7 +2737,7 @@ mod tests {
                 "error",
                 Some(("TRANSPORT".into(), "error decoding response body".into())),
             ),
-            "任务失败（TRANSPORT）：error decoding response body"
+            "Task failed (TRANSPORT): error decoding response body"
         );
         assert_eq!(failure_summary("error", None), "Task failed (error).");
         assert_eq!(
