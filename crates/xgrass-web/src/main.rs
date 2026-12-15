@@ -249,6 +249,8 @@ async fn compact(State(state): State<AppState>) -> impl IntoResponse {
 struct ApprovalAnswer {
     request_id: String,
     allowed: bool,
+    #[serde(default)]
+    always: bool,
 }
 
 async fn answer_approval(
@@ -257,7 +259,7 @@ async fn answer_approval(
 ) -> impl IntoResponse {
     match state
         .service
-        .answer_approval(&answer.request_id, answer.allowed)
+        .answer_approval(&answer.request_id, answer.allowed, answer.always)
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(error) => (

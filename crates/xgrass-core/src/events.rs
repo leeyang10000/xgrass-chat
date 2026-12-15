@@ -142,6 +142,9 @@ pub enum ChatEvent {
         justification: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        /// Whether the UI may offer "Always allow" (desktop apps and browser
+        /// origins). Sandbox escalations stay one-shot.
+        rememberable: bool,
     },
     /// The `ask_user_question` tool wants the user to pick or type an answer.
     /// The composer shows a question card and replies with

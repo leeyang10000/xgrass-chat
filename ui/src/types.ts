@@ -119,6 +119,10 @@ export interface SettingsView {
   browserHeadless?: boolean;
   browserExecutablePath?: string | null;
   browserPersistLogin?: boolean;
+  /** Browser consent policy: always (default) or ask. */
+  browserAutoApprove?: "always" | "ask";
+  /** Browser origins remembered by "Always allow". */
+  browserAlwaysAllowOrigins?: string[];
   /** True while a worker browser holds the profile, so Settings cannot clear it. */
   browserProfileBusy?: boolean;
   browserStatus?: {
@@ -130,6 +134,10 @@ export interface SettingsView {
   /** Worker-only desktop control (CUA). */
   cuaEnabled?: boolean;
   cuaAllowSystemInput?: boolean;
+  /** Desktop consent policy: ask (default) or always. */
+  cuaAutoApprove?: "always" | "ask";
+  /** Applications remembered by "Always allow". */
+  cuaAlwaysAllowApps?: string[];
   cuaStatus?: {
     state: string;
     ready: boolean;
@@ -159,8 +167,10 @@ export interface SettingsInput {
   browserHeadless?: boolean;
   browserExecutablePath?: string;
   browserPersistLogin?: boolean;
+  browserAutoApprove?: "always" | "ask";
   cuaEnabled?: boolean;
   cuaAllowSystemInput?: boolean;
+  cuaAutoApprove?: "always" | "ask";
   /** Empty clears the saved proxy and reconnects directly. */
   httpProxy?: string;
   /** Context ceiling in K tokens (8–1024, step 1). */
@@ -554,6 +564,7 @@ export type ChatEvent =
       permissions: string;
       justification: string;
       command?: string | null;
+      rememberable?: boolean;
     }
   | {
       type: "question-ask";
@@ -691,13 +702,15 @@ export interface JobView {
   output?: string | null;
 }
 
-/** One pending sandbox escalation shown as a composer overlay. */
+/** One pending approval shown as a composer overlay. */
 export interface ApprovalAsk {
   requestId: string;
   toolName: string;
   permissions: string;
   justification: string;
   command?: string;
+  /** Desktop/browser approvals allow "Always allow"; sandbox does not. */
+  rememberable?: boolean;
 }
 
 export interface QuestionOption {

@@ -94,7 +94,25 @@ pub struct WorkspaceMention {
     pub kind: String,
 }
 
-type ApprovalRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+/// How the user answered one approval card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Deny,
+    Allow,
+    Always,
+}
+
+impl ApprovalDecision {
+    pub fn allowed(self) -> bool {
+        !matches!(self, Self::Deny)
+    }
+
+    pub fn always(self) -> bool {
+        matches!(self, Self::Always)
+    }
+}
+
+pub type ApprovalRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
 type QuestionRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionReply>>>>;
 type PlanReviewRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<PlanReviewOutcome>>>>;
 
@@ -525,6 +543,10 @@ impl ChatService {
                 cua,
             }),
         };
+        service
+            .inner
+            .cua
+            .attach_settings(service.inner.settings.clone(), service.inner.db.clone());
         if service
             .inner
             .settings
@@ -676,6 +698,8 @@ impl ChatService {
             "browserHeadless": stored.browser_headless(),
             "browserExecutablePath": stored.browser_executable_path(),
             "browserPersistLogin": stored.browser_persist_login(),
+            "browserAutoApprove": stored.browser_auto_approve_name(),
+            "browserAlwaysAllowOrigins": stored.browser_always_allow_origins,
             "browserProfileBusy": self.inner.browser.active_tasks() > 0,
             "browserStatus": self
                 .inner
@@ -684,6 +708,8 @@ impl ChatService {
                 .view(),
             "cuaEnabled": stored.cua_enabled(),
             "cuaAllowSystemInput": stored.cua_allow_system_input(),
+            "cuaAutoApprove": stored.cua_auto_approve_name(),
+            "cuaAlwaysAllowApps": stored.cua_always_allow_apps,
             "cuaStatus": self.inner.cua.status().view(),
             "cuaAllowedApps": self.inner.cua.allowed_apps(),
             "httpProxy": stored.http_proxy,
@@ -696,9 +722,10 @@ impl ChatService {
         self.inner.cua.status().view()
     }
 
-    /// Forget every session-level desktop grant.
+    /// Forget every desktop grant: session scopes and the persisted allow list.
     pub fn revoke_cua(&self) -> Value {
         self.inner.cua.revoke_all();
+        self.inner.cua.revoke_persistent();
         self.inner.cua.status().view()
     }
 
@@ -792,6 +819,7 @@ impl ChatService {
                 runtime.profile.context_window = Some(window);
                 window
             };
+            self.inner.cua.apply_settings(&settings);
             *self.inner.settings.write().expect("settings lock") = settings;
             let _ = self.inner.events.send(ChatEvent::Context {
                 input_tokens: None,
@@ -827,6 +855,8 @@ impl ChatService {
         settings.apply_to(&mut probe)?;
         crate::chat::sync_workspace(&previous, &probe.workdir)?;
         self.rebuild_with(settings).await?;
+        let stored = self.inner.settings.read().expect("settings lock").clone();
+        self.inner.cua.apply_settings(&stored);
         Ok(self.settings())
     }
 
@@ -1921,16 +1951,28 @@ impl ChatService {
         })
     }
 
-    pub fn answer_approval(&self, request_id: &str, allowed: bool) -> Result<(), String> {
+    pub fn answer_approval(
+        &self,
+        request_id: &str,
+        allowed: bool,
+        always: bool,
+    ) -> Result<(), String> {
         let sender = self
             .inner
             .approvals
             .lock()
             .expect("approvals lock")
             .remove(request_id);
+        let decision = if !allowed {
+            ApprovalDecision::Deny
+        } else if always {
+            ApprovalDecision::Always
+        } else {
+            ApprovalDecision::Allow
+        };
         match sender {
             Some(sender) => sender
-                .send(allowed)
+                .send(decision)
                 .map_err(|_| "审批请求已失效".to_string()),
             None => Err("审批请求不存在或已失效".to_string()),
         }
@@ -2728,6 +2770,8 @@ pub(crate) struct PipelineEnv {
     pub(crate) plan_reviews: PlanReviewRegistry,
     /// Live settings, read by `read_work_models`.
     pub(crate) settings: Arc<RwLock<Settings>>,
+    /// Shared database for persisting "Always allow" lists.
+    pub(crate) db: Db,
     /// Shared browser install state for worker tasks.
     pub(crate) browser: Arc<crate::browser::BrowserRuntime>,
     /// Process-wide desktop control backend.
@@ -2838,6 +2882,7 @@ fn pipeline_env(runtime: &Runtime, inner: &Inner) -> PipelineEnv {
         questions: inner.questions.clone(),
         plan_reviews: inner.plan_reviews.clone(),
         settings: inner.settings.clone(),
+        db: inner.db.clone(),
         browser: runtime.browser.clone(),
         cua: runtime.cua.clone(),
     }
@@ -3050,6 +3095,13 @@ pub(crate) fn assemble_worker_pipeline(
                 filter: crate::browser::browser_tool_filter(),
             },
         ));
+        pipeline.add_gate(Arc::new(crate::browser::BrowserConsentGate::new(
+            env.settings.clone(),
+            env.db.clone(),
+            env.events.clone(),
+            env.approvals.clone(),
+            task_name.to_string(),
+        )));
     }
     pipeline.add_dynamic(env.mcp.dynamic_provider_for(class.mcp.clone()));
     // One gate for both managers: the class's own servers plus the built-in
@@ -3504,7 +3556,7 @@ async fn build_runtime(
     let plan_active = initial_mode.unwrap_or(false);
     let plan = Arc::new(PlanMode::new(plan_active));
     let todos: Arc<dyn TodoBackend> = Arc::new(UiTodoBackend {
-        inner: Arc::new(DbTodoStore { db }),
+        inner: Arc::new(DbTodoStore { db: db.clone() }),
         events: events.clone(),
     });
 
@@ -3553,6 +3605,7 @@ async fn build_runtime(
         questions: questions.clone(),
         plan_reviews: plan_reviews.clone(),
         settings: settings.clone(),
+        db: db.clone(),
         browser: browser.clone(),
         cua: cua.clone(),
     };
@@ -3907,8 +3960,12 @@ impl SandboxApproval for UiSandboxApproval {
             permissions: request.requested_mode,
             justification: request.justification,
             command: None,
+            rememberable: false,
         });
-        rx.await.unwrap_or(false)
+        matches!(
+            rx.await.unwrap_or(ApprovalDecision::Deny),
+            ApprovalDecision::Allow | ApprovalDecision::Always
+        )
     }
 
     fn begin_escalation(&self, call_id: &str) {
@@ -6617,6 +6674,10 @@ mod tests {
         let view = service.settings();
         assert_eq!(view["browserPersistLogin"], true);
         assert_eq!(view["browserProfileBusy"], false);
+        assert_eq!(view["browserAutoApprove"], "always");
+        assert_eq!(view["browserAlwaysAllowOrigins"], json!([]));
+        assert_eq!(view["cuaAutoApprove"], "ask");
+        assert_eq!(view["cuaAlwaysAllowApps"], json!([]));
         assert!(service.inner.browser.try_reserve_slot());
         assert_eq!(service.settings()["browserProfileBusy"], true);
         let error = service.clear_browser_profile().unwrap_err();
@@ -6624,6 +6685,100 @@ mod tests {
         service.inner.browser.release_slot();
         service.clear_browser_profile().unwrap();
         assert_eq!(service.settings()["browserProfileBusy"], false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn settings_view_returns_policies_and_allow_lists() {
+        let (service, root) = test_service("approval-settings-view").await;
+        let mut settings = service.inner.settings.read().unwrap().clone();
+        settings.browser_auto_approve = Some("ask".into());
+        settings.browser_always_allow_origins = vec!["https://example.com".into()];
+        settings.cua_auto_approve = Some("always".into());
+        settings.cua_always_allow_apps = vec!["C:\\Windows\\notepad.exe".into()];
+        Settings::save(&service.inner.db, &settings).unwrap();
+        *service.inner.settings.write().unwrap() = settings;
+        service.inner.cua.apply_settings(
+            &service.inner.settings.read().unwrap().clone(),
+        );
+        let view = service.settings();
+        assert_eq!(view["browserAutoApprove"], "ask");
+        assert_eq!(
+            view["browserAlwaysAllowOrigins"],
+            json!(["https://example.com"])
+        );
+        assert_eq!(view["cuaAutoApprove"], "always");
+        assert_eq!(
+            view["cuaAlwaysAllowApps"],
+            json!(["C:\\Windows\\notepad.exe"])
+        );
+        assert_eq!(view["cuaAllowedApps"], json!(["C:\\Windows\\notepad.exe"]));
+
+        // Revoke clears session grants and the persisted allow list.
+        service.revoke_cua();
+        let view = service.settings();
+        assert_eq!(view["cuaAlwaysAllowApps"], json!([]));
+        assert_eq!(view["cuaAllowedApps"], json!([]));
+        assert!(service
+            .inner
+            .db
+            .load_settings()
+            .unwrap()
+            .cua_always_allow_apps
+            .is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn sandbox_approval_stays_one_shot_and_ignores_always() {
+        let (service, root) = test_service("sandbox-approval").await;
+        let host = service
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .host
+            .clone();
+        let approval = UiSandboxApproval {
+            host,
+            events: service.inner.events.clone(),
+            approvals: service.inner.approvals.clone(),
+        };
+        let mut rx = service.subscribe();
+        let task = tokio::spawn(async move {
+            approval
+                .approve(SandboxEscalationRequest {
+                    call_id: "c1".into(),
+                    tool_name: "bash".into(),
+                    current_mode: "workspace-write".into(),
+                    requested_mode: "danger-full-access".into(),
+                    justification: "need network".into(),
+                })
+                .await
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ChatEvent::ApprovalAsk {
+            request_id,
+            rememberable,
+            ..
+        } = event
+        else {
+            panic!("expected approval ask");
+        };
+        assert!(!rememberable);
+        service.answer_approval(&request_id, true, true).unwrap();
+        // Sandbox treats Always as this one call's allow, without persistence.
+        assert!(task.await.unwrap());
+        assert!(service
+            .inner
+            .settings
+            .read()
+            .unwrap()
+            .cua_always_allow_apps
+            .is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

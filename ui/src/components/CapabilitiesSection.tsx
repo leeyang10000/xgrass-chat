@@ -28,9 +28,15 @@ export function CapabilitiesSection({
   const [persistLogin, setPersistLogin] = useState(
     settings.browserPersistLogin ?? true,
   );
+  const [browserAutoApprove, setBrowserAutoApprove] = useState<"always" | "ask">(
+    settings.browserAutoApprove === "ask" ? "ask" : "always",
+  );
   const [cuaEnabled, setCuaEnabled] = useState(settings.cuaEnabled ?? false);
   const [cuaSystemInput, setCuaSystemInput] = useState(
     settings.cuaAllowSystemInput ?? false,
+  );
+  const [cuaAutoApprove, setCuaAutoApprove] = useState<"always" | "ask">(
+    settings.cuaAutoApprove === "always" ? "always" : "ask",
   );
   const [cuaStatus, setCuaStatus] = useState(settings.cuaStatus);
   const [allowedApps, setAllowedApps] = useState(settings.cuaAllowedApps ?? []);
@@ -48,8 +54,14 @@ export function CapabilitiesSection({
     setBrowserHeadless(settings.browserHeadless ?? true);
     setExecutablePath(settings.browserExecutablePath || "");
     setPersistLogin(settings.browserPersistLogin ?? true);
+    setBrowserAutoApprove(
+      settings.browserAutoApprove === "ask" ? "ask" : "always",
+    );
     setCuaEnabled(settings.cuaEnabled ?? false);
     setCuaSystemInput(settings.cuaAllowSystemInput ?? false);
+    setCuaAutoApprove(
+      settings.cuaAutoApprove === "always" ? "always" : "ask",
+    );
     setStatus(settings.browserStatus);
     setProfileBusy(settings.browserProfileBusy ?? false);
     setCuaStatus(settings.cuaStatus);
@@ -59,9 +71,11 @@ export function CapabilitiesSection({
     settings.browserHeadless,
     settings.browserExecutablePath,
     settings.browserPersistLogin,
+    settings.browserAutoApprove,
     settings.browserProfileBusy,
     settings.cuaEnabled,
     settings.cuaAllowSystemInput,
+    settings.cuaAutoApprove,
     settings.browserStatus,
     settings.cuaStatus,
     settings.cuaAllowedApps,
@@ -111,9 +125,15 @@ export function CapabilitiesSection({
       setBrowserHeadless(saved.browserHeadless ?? true);
       setExecutablePath(saved.browserExecutablePath || "");
       setPersistLogin(saved.browserPersistLogin ?? true);
+      setBrowserAutoApprove(
+        saved.browserAutoApprove === "ask" ? "ask" : "always",
+      );
       setProfileBusy(saved.browserProfileBusy ?? false);
       setCuaEnabled(saved.cuaEnabled ?? false);
       setCuaSystemInput(saved.cuaAllowSystemInput ?? false);
+      setCuaAutoApprove(
+        saved.cuaAutoApprove === "always" ? "always" : "ask",
+      );
       setCuaStatus(saved.cuaStatus);
       setAllowedApps(saved.cuaAllowedApps ?? []);
     } catch (saveError) {
@@ -180,6 +200,35 @@ export function CapabilitiesSection({
 
         {browserEnabled ? (
           <>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
+                  {t("settings.capabilities.browser.autoApprove")}
+                </h3>
+                <p className="settings-hint">
+                  {t("settings.capabilities.browser.autoApproveHint")}
+                </p>
+              </div>
+              <select
+                className="settings-select"
+                aria-label={t("settings.capabilities.browser.autoApprove")}
+                value={browserAutoApprove}
+                disabled={busy}
+                onChange={(event) => {
+                  const next = event.target.value === "ask" ? "ask" : "always";
+                  setBrowserAutoApprove(next);
+                  void persist({ browserAutoApprove: next });
+                }}
+              >
+                <option value="always">
+                  {t("settings.capabilities.autoApprove.always")}
+                </option>
+                <option value="ask">
+                  {t("settings.capabilities.autoApprove.ask")}
+                </option>
+              </select>
+            </div>
+
             <div className="settings-row">
               <div className="settings-row-text">
                 <h3 className="settings-row-title">
@@ -315,6 +364,34 @@ export function CapabilitiesSection({
             <div className="settings-row">
               <div className="settings-row-text">
                 <h3 className="settings-row-title">
+                  {t("settings.capabilities.cua.autoApprove")}
+                </h3>
+                <p className="settings-hint">
+                  {t("settings.capabilities.cua.autoApproveHint")}
+                </p>
+              </div>
+              <select
+                className="settings-select"
+                aria-label={t("settings.capabilities.cua.autoApprove")}
+                value={cuaAutoApprove}
+                disabled={busy}
+                onChange={(event) => {
+                  const next = event.target.value === "always" ? "always" : "ask";
+                  setCuaAutoApprove(next);
+                  void persist({ cuaAutoApprove: next });
+                }}
+              >
+                <option value="ask">
+                  {t("settings.capabilities.autoApprove.ask")}
+                </option>
+                <option value="always">
+                  {t("settings.capabilities.autoApprove.always")}
+                </option>
+              </select>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <h3 className="settings-row-title">
                   {t("settings.capabilities.cua.systemInput")}
                 </h3>
                 <p className="settings-hint">
@@ -382,9 +459,16 @@ export function CapabilitiesSection({
                   onClick={() => {
                     void transport
                       .revokeCua()
-                      .then((next) => {
+                      .then(async (next) => {
                         setCuaStatus(next);
                         setAllowedApps([]);
+                        try {
+                          const saved = await transport.getSettings();
+                          onSaved(saved);
+                          setAllowedApps(saved.cuaAllowedApps ?? []);
+                        } catch {
+                          /* status already updated */
+                        }
                       })
                       .catch(() => {});
                   }}

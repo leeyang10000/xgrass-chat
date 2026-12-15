@@ -184,7 +184,7 @@ export function Composer({
   onStop: () => void;
   focusSignal: number;
   approval?: ApprovalAsk | null;
-  onAnswerApproval: (allowed: boolean) => void;
+  onAnswerApproval: (allowed: boolean, always?: boolean) => void;
   planReview?: PlanReviewAsk | null;
   onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
   question?: QuestionAsk | null;
@@ -812,20 +812,31 @@ export function Composer({
                 <pre className="approval-command">{approval.command}</pre>
               ) : null}
               <div className="approval-actions">
-                <button
-                  type="button"
-                  className="approval-deny"
-                  onClick={() => onAnswerApproval(false)}
-                >
-                  {t("approval.deny")}
-                </button>
-                <button
-                  type="button"
-                  className="approval-allow"
-                  onClick={() => onAnswerApproval(true)}
-                >
-                  {t("approval.allowOnce")}
-                </button>
+                {approval.rememberable ? (
+                  <button
+                    type="button"
+                    className="approval-always"
+                    onClick={() => onAnswerApproval(true, true)}
+                  >
+                    {t("approval.alwaysAllow")}
+                  </button>
+                ) : null}
+                <div className="approval-buttons">
+                  <button
+                    type="button"
+                    className="approval-deny"
+                    onClick={() => onAnswerApproval(false)}
+                  >
+                    {t("approval.deny")}
+                  </button>
+                  <button
+                    type="button"
+                    className="approval-allow"
+                    onClick={() => onAnswerApproval(true)}
+                  >
+                    {t("approval.allowOnce")}
+                  </button>
+                </div>
               </div>
             </div>
           ) : planReview ? (

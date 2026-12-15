@@ -167,8 +167,20 @@ impl Db {
                 "browserPersistLogin" => {
                     settings.browser_persist_login = Some(value != "0")
                 }
+                "browserAutoApprove" => settings.browser_auto_approve = Some(value),
+                "browserAlwaysAllowOrigins" => {
+                    match serde_json::from_str::<Vec<String>>(&value) {
+                        Ok(origins) => settings.browser_always_allow_origins = origins,
+                        Err(error) => warn!("skip invalid browserAlwaysAllowOrigins setting: {error}"),
+                    }
+                }
                 "cuaEnabled" => settings.cua_enabled = Some(value != "0"),
                 "cuaAllowSystemInput" => settings.cua_allow_system_input = Some(value != "0"),
+                "cuaAutoApprove" => settings.cua_auto_approve = Some(value),
+                "cuaAlwaysAllowApps" => match serde_json::from_str::<Vec<String>>(&value) {
+                    Ok(apps) => settings.cua_always_allow_apps = apps,
+                    Err(error) => warn!("skip invalid cuaAlwaysAllowApps setting: {error}"),
+                },
                 // An empty value is meaningful here: it records an explicit
                 // switch-off so the environment proxy does not come back.
                 "httpProxy" => settings.http_proxy = Some(value),
@@ -238,11 +250,23 @@ impl Db {
         if let Some(value) = settings.browser_persist_login {
             fields.push(("browserPersistLogin", bool_field(value)));
         }
+        push_field(&mut fields, "browserAutoApprove", &settings.browser_auto_approve);
+        {
+            let origins = serde_json::to_string(&settings.browser_always_allow_origins)
+                .map_err(|e| format!("serialize browser always-allow origins: {e}"))?;
+            fields.push(("browserAlwaysAllowOrigins", origins));
+        }
         if let Some(value) = settings.cua_enabled {
             fields.push(("cuaEnabled", bool_field(value)));
         }
         if let Some(value) = settings.cua_allow_system_input {
             fields.push(("cuaAllowSystemInput", bool_field(value)));
+        }
+        push_field(&mut fields, "cuaAutoApprove", &settings.cua_auto_approve);
+        {
+            let apps = serde_json::to_string(&settings.cua_always_allow_apps)
+                .map_err(|e| format!("serialize cua always-allow apps: {e}"))?;
+            fields.push(("cuaAlwaysAllowApps", apps));
         }
         // Keep an explicit blank so switching the proxy off stays off.
         if let Some(value) = settings.http_proxy.as_deref() {
@@ -594,6 +618,10 @@ mod tests {
             web_search_api_key: Some("sk-search".into()),
             context_size_k: Some(64),
             http_proxy: Some("socks5://127.0.0.1:1080".into()),
+            browser_auto_approve: Some("ask".into()),
+            browser_always_allow_origins: vec!["https://example.com".into()],
+            cua_auto_approve: Some("always".into()),
+            cua_always_allow_apps: vec!["C:\\Windows\\notepad.exe".into()],
             ..Settings::default()
         };
         db.save_settings(&settings).unwrap();
@@ -624,6 +652,16 @@ mod tests {
         assert_eq!(loaded.collapse_timing_name(), "next-input");
         assert_eq!(loaded.folded_replies_name(), "final");
         assert_eq!(loaded.context_size_k(), 64);
+        assert_eq!(loaded.browser_auto_approve_name(), "ask");
+        assert_eq!(
+            loaded.browser_always_allow_origins,
+            vec!["https://example.com".to_string()]
+        );
+        assert_eq!(loaded.cua_auto_approve_name(), "always");
+        assert_eq!(
+            loaded.cua_always_allow_apps,
+            vec!["C:\\Windows\\notepad.exe".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

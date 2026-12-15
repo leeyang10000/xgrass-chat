@@ -221,15 +221,19 @@ export const transport = {
     if (data && data.ok === false) throw new Error(data.error || "压缩失败");
   },
 
-  /** Resolve one pending sandbox escalation from the composer overlay. */
-  async answerApproval(requestId: string, allowed: boolean): Promise<void> {
+  /** Resolve one pending approval from the composer overlay. */
+  async answerApproval(
+    requestId: string,
+    allowed: boolean,
+    always = false,
+  ): Promise<void> {
     if (isTauri) {
-      await invoke("chat_answer_approval", { requestId, allowed });
+      await invoke("chat_answer_approval", { requestId, allowed, always });
       return;
     }
     await request("/api/approval", {
       method: "POST",
-      body: JSON.stringify({ requestId, allowed }),
+      body: JSON.stringify({ requestId, allowed, always }),
     });
   },
 

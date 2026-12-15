@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -21,7 +22,10 @@ use xgrass_harness::mcp::{
 };
 use xgrass_harness::tool::{ToolCallRequest, ToolContext, ToolGate, ToolOutcome};
 
+use crate::chat::{ApprovalDecision, ApprovalRegistry};
+use crate::db::Db;
 use crate::events::ChatEvent;
+use crate::settings::Settings;
 
 /// Pinned Cua Driver release.
 ///
@@ -155,14 +159,26 @@ pub struct CuaRuntime {
     pub(crate) shared: Arc<CuaShared>,
 }
 
+#[derive(Clone)]
+struct CuaSettingsStore {
+    settings: Arc<RwLock<Settings>>,
+    db: Db,
+}
+
 /// State shared by the gate, the task runtime and the app-exit sweep.
 pub struct CuaShared {
-    approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    approvals: ApprovalRegistry,
     events: tokio::sync::broadcast::Sender<ChatEvent>,
     /// `(task_id, app identity) -> allowed`. Session-scoped and revocable.
     allowed: Mutex<HashMap<(i64, String), bool>>,
     /// `pid` -> stable identity learned from `list_apps` / `list_windows`.
     apps: Mutex<HashMap<String, String>>,
+    /// Global `cuaAutoApprove == always`: allow without prompting.
+    auto_approve: AtomicBool,
+    /// Persistent stable application identities chosen with "Always allow".
+    always_allow: Mutex<BTreeSet<String>>,
+    /// Where "Always allow" updates are saved. Absent in unit probes.
+    store: Mutex<Option<CuaSettingsStore>>,
     lease: Mutex<Option<Lease>>,
     lease_notify: Notify,
 }
@@ -175,7 +191,7 @@ struct Lease {
 
 impl CuaShared {
     fn new(
-        approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+        approvals: ApprovalRegistry,
         events: tokio::sync::broadcast::Sender<ChatEvent>,
     ) -> Self {
         Self {
@@ -183,8 +199,73 @@ impl CuaShared {
             events,
             allowed: Mutex::new(HashMap::new()),
             apps: Mutex::new(HashMap::new()),
+            auto_approve: AtomicBool::new(false),
+            always_allow: Mutex::new(BTreeSet::new()),
+            store: Mutex::new(None),
             lease: Mutex::new(None),
             lease_notify: Notify::new(),
+        }
+    }
+
+    /// Connect the shared runtime to the saved settings cell so the Settings
+    /// pane, the gate and the database stay in sync.
+    fn attach_settings(&self, settings: Arc<RwLock<Settings>>, db: Db) {
+        let snapshot = settings.read().expect("settings lock").clone();
+        *self.store.lock().expect("cua store lock") = Some(CuaSettingsStore { settings, db });
+        self.apply_settings(&snapshot);
+    }
+
+    fn apply_settings(&self, settings: &Settings) {
+        self.auto_approve.store(
+            settings.cua_auto_approve_name() == "always",
+            Ordering::SeqCst,
+        );
+        let mut allow = self.always_allow.lock().expect("cua allow lock");
+        *allow = settings
+            .cua_always_allow_apps
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.auto_approve.load(Ordering::SeqCst)
+    }
+
+    fn is_always_allowed(&self, stable_identity: &str) -> bool {
+        self.always_allow
+            .lock()
+            .expect("cua allow lock")
+            .contains(stable_identity)
+    }
+
+    fn persist_always(&self, stable_identity: &str) {
+        let list: Vec<String> = {
+            let mut allow = self.always_allow.lock().expect("cua allow lock");
+            allow.insert(stable_identity.to_string());
+            allow.iter().cloned().collect()
+        };
+        self.write_allow_list(list);
+    }
+
+    fn revoke_persistent(&self) {
+        self.always_allow
+            .lock()
+            .expect("cua allow lock")
+            .clear();
+        self.write_allow_list(Vec::new());
+    }
+
+    fn write_allow_list(&self, list: Vec<String>) {
+        let Some(store) = self.store.lock().expect("cua store lock").clone() else {
+            return;
+        };
+        let mut settings = store.settings.write().expect("settings lock");
+        settings.cua_always_allow_apps = list;
+        if let Err(error) = Settings::save(&store.db, &settings) {
+            warn!("cua: save always-allow list failed: {error}");
         }
     }
 
@@ -271,8 +352,8 @@ impl CuaShared {
         self.allowed.lock().expect("cua consent lock").clear();
     }
 
-    /// Application identities currently allowed for some live task. Shown in
-    /// Settings (session-scoped; nothing is persisted).
+    /// Application identities currently allowed for some live task plus the
+    /// persistent always-allow list. Shown in Settings.
     pub fn allowed_identities(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .allowed
@@ -282,6 +363,13 @@ impl CuaShared {
             .filter(|(_, allowed)| **allowed)
             .map(|((_, identity), _)| identity.clone())
             .collect();
+        names.extend(
+            self.always_allow
+                .lock()
+                .expect("cua allow lock")
+                .iter()
+                .cloned(),
+        );
         names.sort();
         names.dedup();
         names
@@ -386,7 +474,12 @@ impl CuaShared {
         }
     }
 
-    async fn ask_user(&self, task_name: &str, identity: &str, system_input: bool) -> bool {
+    async fn ask_user(
+        &self,
+        task_name: &str,
+        identity: &str,
+        system_input: bool,
+    ) -> ApprovalDecision {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.approvals
@@ -410,16 +503,34 @@ impl CuaShared {
             },
             justification,
             command: None,
+            rememberable: true,
         });
         let result = tokio::time::timeout(CONSENT_TIMEOUT, rx).await;
-        if result.is_err() {
-            self.approvals
-                .lock()
-                .expect("approvals lock")
-                .remove(&request_id);
+        match result {
+            Ok(Ok(decision)) => decision,
+            _ => {
+                self.approvals
+                    .lock()
+                    .expect("approvals lock")
+                    .remove(&request_id);
+                ApprovalDecision::Deny
+            }
         }
-        matches!(result, Ok(Ok(true)))
     }
+}
+
+/// Drop the ` (pid N)` suffix from a learned app identity so the persistent
+/// allow list survives Chrome (or any app) restarting with a new pid.
+fn stable_identity(identity: &str) -> &str {
+    if let Some(index) = identity.rfind(" (pid ") {
+        let digits = &identity[index + 6..];
+        if let Some(digits) = digits.strip_suffix(')') {
+            if !digits.is_empty() && digits.chars().all(|character| character.is_ascii_digit()) {
+                return identity[..index].trim_end();
+            }
+        }
+    }
+    identity
 }
 
 /// Per-task gate: desktop lease, consent and the system-input second grant.
@@ -566,6 +677,10 @@ impl ToolGate for CuaConsentGate {
             ));
         }
 
+        let stable = stable_identity(&identity).to_string();
+        if self.shared.auto_approve() || self.shared.is_always_allowed(&stable) {
+            return Ok(());
+        }
         match self.shared.is_allowed(self.task_id, &identity) {
             Some(true) => return Ok(()),
             Some(false) => {
@@ -579,19 +694,28 @@ impl ToolGate for CuaConsentGate {
             }
             None => {}
         }
-        let allowed = self
+        let decision = self
             .shared
             .ask_user(&self.task_name, &identity, system_input)
             .await;
-        self.shared.remember(self.task_id, &identity, allowed);
-        if allowed {
-            Ok(())
-        } else {
-            Err(ToolOutcome::failure(
-                &call.name,
-                "USER_DENIED",
-                format!("The user declined desktop access to {identity}. Do not retry; report the blocked step."),
-            ))
+        match decision {
+            ApprovalDecision::Deny => {
+                self.shared.remember(self.task_id, &identity, false);
+                Err(ToolOutcome::failure(
+                    &call.name,
+                    "USER_DENIED",
+                    format!("The user declined desktop access to {identity}. Do not retry; report the blocked step."),
+                ))
+            }
+            ApprovalDecision::Allow => {
+                self.shared.remember(self.task_id, &identity, true);
+                Ok(())
+            }
+            ApprovalDecision::Always => {
+                self.shared.remember(self.task_id, &identity, true);
+                self.shared.persist_always(&stable);
+                Ok(())
+            }
         }
     }
 
@@ -621,7 +745,7 @@ impl ToolGate for CuaConsentGate {
 impl CuaRuntime {
     pub fn new(
         data_dir: &Path,
-        approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+        approvals: ApprovalRegistry,
         events: tokio::sync::broadcast::Sender<ChatEvent>,
     ) -> Self {
         Self {
@@ -899,12 +1023,24 @@ impl CuaRuntime {
         }
     }
 
+    pub fn attach_settings(&self, settings: Arc<RwLock<Settings>>, db: Db) {
+        self.shared.attach_settings(settings, db);
+    }
+
+    pub fn apply_settings(&self, settings: &Settings) {
+        self.shared.apply_settings(settings);
+    }
+
     pub fn allowed_apps(&self) -> Vec<String> {
         self.shared.allowed_identities()
     }
 
     pub fn revoke_all(&self) {
         self.shared.revoke_all();
+    }
+
+    pub fn revoke_persistent(&self) {
+        self.shared.revoke_persistent();
     }
 
     /// Release any keys/buttons the driver still holds and run its lifecycle
@@ -1196,7 +1332,7 @@ fn find_binary(dir: &Path) -> Option<PathBuf> {
 pub fn probe(data_dir: &Path) -> Value {
     let runtime = CuaRuntime::new(
         data_dir,
-        Arc::new(Mutex::new(HashMap::new())),
+        ApprovalRegistry::default(),
         tokio::sync::broadcast::channel(1).0,
     );
     runtime.status().view()
@@ -1514,5 +1650,203 @@ mod tests {
         assert_eq!(shared.lease_holder().unwrap().0, 1);
         shared.release_lease(1);
         assert!(shared.lease_holder().is_none());
+    }
+
+    fn temp_shared_with_store() -> (PathBuf, Db, Arc<RwLock<Settings>>) {
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        (dir, db, settings)
+    }
+
+    #[test]
+    fn stable_identity_strips_only_the_pid_suffix() {
+        assert_eq!(
+            stable_identity("C:\\Program Files\\Chrome\\chrome.exe (pid 1234)"),
+            "C:\\Program Files\\Chrome\\chrome.exe"
+        );
+        assert_eq!(
+            stable_identity("bundle_id:com.apple.Safari"),
+            "bundle_id:com.apple.Safari"
+        );
+        assert_eq!(stable_identity("pid:42"), "pid:42");
+    }
+
+    #[tokio::test]
+    async fn global_always_allows_without_prompt_but_checks_system_input() {
+        let shared = test_shared();
+        shared.apply_settings(&Settings {
+            cua_auto_approve: Some("always".into()),
+            ..Settings::default()
+        });
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let mut args = json!({ "pid": 42 });
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            gate.before(
+                &test_ctx(),
+                &ToolCallRequest {
+                    id: "c1".into(),
+                    name: "mcp__cua-driver__get_window_state".into(),
+                    arguments: "{}".into(),
+                },
+                &mut args,
+            ),
+        )
+        .await
+        .expect("global always must not wait for approval");
+        assert!(result.is_ok());
+        assert_eq!(
+            denied_code(&gate, "mcp__cua-driver__scroll", json!({}))
+                .await
+                .as_deref(),
+            Some("SYSTEM_INPUT_DENIED")
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_stable_identity_allows_without_prompt_across_pids() {
+        let shared = test_shared();
+        shared.apply_settings(&Settings {
+            cua_always_allow_apps: vec!["C:\\Windows\\notepad.exe".into()],
+            ..Settings::default()
+        });
+        shared.learn_apps(
+            r#"{"apps":[{"pid":99,"executable":"C:\\Windows\\notepad.exe","name":"Notepad"}]}"#,
+        );
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let mut args = json!({ "pid": 99 });
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            gate.before(
+                &test_ctx(),
+                &ToolCallRequest {
+                    id: "c1".into(),
+                    name: "mcp__cua-driver__get_window_state".into(),
+                    arguments: "{}".into(),
+                },
+                &mut args,
+            ),
+        )
+        .await
+        .expect("persistent allow hit must not prompt");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn always_allow_persists_stable_identity_without_pid() {
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let shared = Arc::new(CuaShared::new(approvals.clone(), events));
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        shared.attach_settings(settings.clone(), db.clone());
+        shared.learn_apps(
+            r#"{"apps":[{"pid":42,"executable":"C:\\Windows\\notepad.exe","name":"Notepad"}]}"#,
+        );
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let call = ToolCallRequest {
+            id: "c1".into(),
+            name: "mcp__cua-driver__get_window_state".into(),
+            arguments: r#"{"pid":42}"#.into(),
+        };
+        let ctx = test_ctx();
+        let task = tokio::spawn(async move {
+            let mut args = json!({ "pid": 42 });
+            gate.before(&ctx, &call, &mut args).await
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ChatEvent::ApprovalAsk {
+            request_id,
+            rememberable,
+            ..
+        } = event
+        else {
+            panic!("expected approval ask");
+        };
+        assert!(rememberable);
+        approvals
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+            .unwrap()
+            .send(ApprovalDecision::Always)
+            .unwrap();
+        assert!(task.await.unwrap().is_ok());
+        let expected = vec!["C:\\Windows\\notepad.exe".to_string()];
+        assert_eq!(settings.read().unwrap().cua_always_allow_apps, expected);
+        assert_eq!(db.load_settings().unwrap().cua_always_allow_apps, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allow_once_is_still_session_scoped() {
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let shared = Arc::new(CuaShared::new(approvals.clone(), events));
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        shared.attach_settings(settings.clone(), db.clone());
+        shared.learn_apps(
+            r#"{"apps":[{"pid":42,"executable":"C:\\Windows\\notepad.exe","name":"Notepad"}]}"#,
+        );
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let call = ToolCallRequest {
+            id: "c1".into(),
+            name: "mcp__cua-driver__get_window_state".into(),
+            arguments: r#"{"pid":42}"#.into(),
+        };
+        let ctx = test_ctx();
+        let task = tokio::spawn(async move {
+            let mut args = json!({ "pid": 42 });
+            gate.before(&ctx, &call, &mut args).await
+        });
+        let ChatEvent::ApprovalAsk { request_id, .. } =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected approval ask");
+        };
+        approvals
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+            .unwrap()
+            .send(ApprovalDecision::Allow)
+            .unwrap();
+        assert!(task.await.unwrap().is_ok());
+        assert!(settings.read().unwrap().cua_always_allow_apps.is_empty());
+        assert!(db.load_settings().unwrap().cua_always_allow_apps.is_empty());
+        assert_eq!(
+            shared.is_allowed(1, "C:\\Windows\\notepad.exe (pid 42)"),
+            Some(true)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn revoke_persistent_clears_memory_and_disk() {
+        let (_dir, db, settings) = temp_shared_with_store();
+        let shared = test_shared();
+        shared.attach_settings(settings.clone(), db.clone());
+        shared.persist_always("C:\\Windows\\notepad.exe");
+        assert_eq!(
+            settings.read().unwrap().cua_always_allow_apps,
+            vec!["C:\\Windows\\notepad.exe".to_string()]
+        );
+        shared.revoke_persistent();
+        assert!(!shared.is_always_allowed("C:\\Windows\\notepad.exe"));
+        assert!(settings.read().unwrap().cua_always_allow_apps.is_empty());
+        assert!(db.load_settings().unwrap().cua_always_allow_apps.is_empty());
     }
 }

@@ -141,6 +141,11 @@ export const zh = {
   "settings.capabilities.browser.title": "浏览器",
   "settings.capabilities.browser.hint":
     "子任务通过 Playwright 使用独立 Chromium，同一时间最多两台。开启“记住登录”时使用 xgrass 自己的浏览器资料（不是你的日常 Chrome）；每台关闭时都会保存登录，后关的会覆盖先关的。多页面请用标签页；第一次登录请关闭无头运行。",
+  "settings.capabilities.autoApprove.always": "总是允许",
+  "settings.capabilities.autoApprove.ask": "询问用户",
+  "settings.capabilities.browser.autoApprove": "网页操作授权",
+  "settings.capabilities.browser.autoApproveHint":
+    "总是允许：直接操作网页，不弹窗。询问用户：每个站点首次访问前弹窗，可在弹窗中选择总是允许以跨任务记住该站点。",
   "settings.capabilities.browser.headless": "无头运行",
   "settings.capabilities.browser.headlessHint":
     "推荐开启。关闭后可以在任务运行时看到浏览器窗口，也方便第一次手动登录。",
@@ -167,7 +172,10 @@ export const zh = {
     "Linux 上如果内置 Chromium 缺少系统共享库，可以指向系统 Chrome/Chromium。",
   "settings.capabilities.cua.title": "电脑操作",
   "settings.capabilities.cua.hint":
-    "允许子智能体观察并操作桌面应用。首次操作某个应用需要你审批；桌面同一时刻只交给一个任务。",
+    "允许子智能体观察并操作桌面应用。桌面同一时刻只交给一个任务。",
+  "settings.capabilities.cua.autoApprove": "桌面操作授权",
+  "settings.capabilities.cua.autoApproveHint":
+    "询问用户（默认）：首次操作未记住的应用时弹窗，可在弹窗中选择总是允许以跨任务记住该应用。总是允许：不再弹窗；真实键盘和鼠标开关仍独立生效。",
   "settings.capabilities.cua.systemInput": "允许真实键盘和鼠标",
   "settings.capabilities.cua.systemInputHint":
     "默认关闭。只有任务确实需要真实输入（滚动、拖拽、坐标点击）时才打开；它会直接影响你的真实桌面。",
@@ -179,7 +187,7 @@ export const zh = {
   "settings.capabilities.cua.state.limited": "可用但受限",
   "settings.capabilities.cua.state.failed": "安装失败",
   "settings.capabilities.cua.state.unavailable": "此系统不可用",
-  "settings.capabilities.cua.allowed": "已授权的应用（仅本次运行）",
+  "settings.capabilities.cua.allowed": "已授权的应用",
   "settings.capabilities.cua.revoke": "全部撤销",
   "settings.capabilities.cua.platformHint":
     "支持 Windows 10/11、macOS 14+、以及 X11/XWayland 的 Linux。原生 Wayland 通常能读无障碍树，但截图或输入可能被拒绝；任务会被告知哪些能力不可用。",
@@ -496,6 +504,7 @@ export const zh = {
   "approval.requestPermission": "请求权限 {permissions}",
   "approval.deny": "拒绝",
   "approval.allowOnce": "允许一次",
+  "approval.alwaysAllow": "总是允许",
 
   "attachment.previewName": "预览 {name}",
   "attachment.removeName": "移除 {name}",

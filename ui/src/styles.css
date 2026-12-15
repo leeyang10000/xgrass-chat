@@ -4267,10 +4267,19 @@ html.tauri .topbar {
 
 .approval-actions {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
+.approval-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.approval-always,
 .approval-deny,
 .approval-allow {
   height: 28px;
@@ -4281,12 +4290,14 @@ html.tauri .topbar {
   transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
 }
 
+.approval-always,
 .approval-deny {
   border: 0.5px solid var(--border-strong);
   background: transparent;
   color: var(--secondary);
 }
 
+.approval-always:hover,
 .approval-deny:hover {
   background: var(--hover);
   color: var(--text);
@@ -4302,6 +4313,7 @@ html.tauri .topbar {
   background: var(--blue-strong);
 }
 
+.approval-always:focus-visible,
 .approval-deny:focus-visible,
 .approval-allow:focus-visible {
   outline: none;

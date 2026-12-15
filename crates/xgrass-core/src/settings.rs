@@ -262,10 +262,20 @@ pub struct Settings {
     /// Remember worker browser logins across tasks in xgrass's own profile.
     /// Absent means true.
     pub browser_persist_login: Option<bool>,
+    /// Browser consent policy: `always` (default) or `ask`.
+    pub browser_auto_approve: Option<String>,
+    /// Browser origins the user chose "Always allow" for. JSON string array in
+    /// SQLite; stable `scheme://host[:port]` values.
+    pub browser_always_allow_origins: Vec<String>,
     /// Worker-only desktop control (CUA). Off by default.
     pub cua_enabled: Option<bool>,
     /// Second-level grant for real system keyboard/mouse actions. Off by default.
     pub cua_allow_system_input: Option<bool>,
+    /// Desktop consent policy: `ask` (default) or `always`.
+    pub cua_auto_approve: Option<String>,
+    /// Stable application identities the user chose "Always allow" for. JSON
+    /// string array in SQLite; pid suffixes are stripped.
+    pub cua_always_allow_apps: Vec<String>,
     /// User-selected context ceiling in K tokens (8–1024, step 1).
     pub context_size_k: Option<u32>,
     /// Work-details presentation: `compact`, `standard`, `detailed` or
@@ -414,6 +424,25 @@ impl Settings {
         if let Some(value) = patch.cua_allow_system_input {
             self.cua_allow_system_input = Some(value);
         }
+        if let Some(value) = nonempty(&patch.browser_auto_approve) {
+            if matches!(value.as_str(), "always" | "ask") {
+                self.browser_auto_approve = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.cua_auto_approve) {
+            if matches!(value.as_str(), "always" | "ask") {
+                self.cua_auto_approve = Some(value);
+            }
+        }
+        // Empty arrays mean "not in this patch" (serde default); the dedicated
+        // revoke endpoints clear the persisted allow lists.
+        if !patch.browser_always_allow_origins.is_empty() {
+            self.browser_always_allow_origins =
+                normalize_string_list(patch.browser_always_allow_origins);
+        }
+        if !patch.cua_always_allow_apps.is_empty() {
+            self.cua_always_allow_apps = normalize_string_list(patch.cua_always_allow_apps);
+        }
         if let Some(value) = patch.context_size_k {
             self.context_size_k = Some(normalize_context_size_k(value));
         }
@@ -488,6 +517,22 @@ impl Settings {
     /// CUA itself is off.
     pub fn cua_allow_system_input(&self) -> bool {
         self.cua_enabled() && self.cua_allow_system_input.unwrap_or(false)
+    }
+
+    /// Browser consent policy, defaulting to `always` (no prompt).
+    pub fn browser_auto_approve_name(&self) -> &'static str {
+        match self.browser_auto_approve.as_deref() {
+            Some("ask") => "ask",
+            _ => "always",
+        }
+    }
+
+    /// Desktop control consent policy, defaulting to `ask`.
+    pub fn cua_auto_approve_name(&self) -> &'static str {
+        match self.cua_auto_approve.as_deref() {
+            Some("always") => "always",
+            _ => "ask",
+        }
     }
 
     /// The effective busy-send behavior, defaulting to `queue`.
@@ -924,6 +969,23 @@ fn merge_field(target: &mut Option<String>, value: Option<String>) {
 /// Clamp the context ceiling to the 8–1024 K range the settings field accepts.
 fn normalize_context_size_k(value: u32) -> u32 {
     value.clamp(8, 1024)
+}
+
+/// Trim, drop blanks and dedupe a persisted identity list while keeping order.
+fn normalize_string_list(values: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    values
+        .into_iter()
+        .filter_map(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .filter(|value| seen.insert(value.clone()))
+        .collect()
 }
 
 /// The API-key environment names for a stored route. Rows written before the
@@ -2007,6 +2069,66 @@ mod tests {
         let loaded = Settings::load(&db).unwrap();
         assert_eq!(loaded.browser_persist_login, Some(false));
         assert!(!loaded.browser_persist_login());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_approve_policies_and_always_allow_lists_merge_and_round_trip() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.browser_auto_approve_name(), "always");
+        assert_eq!(settings.cua_auto_approve_name(), "ask");
+
+        settings.merge(Settings {
+            browser_auto_approve: Some("ask".into()),
+            cua_auto_approve: Some("always".into()),
+            browser_always_allow_origins: vec![
+                "https://example.com".into(),
+                " https://example.com ".into(),
+                "https://docs.example.org".into(),
+                "".into(),
+            ],
+            cua_always_allow_apps: vec![
+                "C:\\Windows\\notepad.exe".into(),
+                "C:\\Windows\\notepad.exe".into(),
+            ],
+            ..Settings::default()
+        });
+        assert_eq!(settings.browser_auto_approve_name(), "ask");
+        assert_eq!(settings.cua_auto_approve_name(), "always");
+        assert_eq!(
+            settings.browser_always_allow_origins,
+            vec![
+                "https://example.com".to_string(),
+                "https://docs.example.org".to_string()
+            ]
+        );
+        assert_eq!(
+            settings.cua_always_allow_apps,
+            vec!["C:\\Windows\\notepad.exe".to_string()]
+        );
+
+        // Unknown policy values are ignored and unrelated patches keep lists.
+        settings.merge(Settings {
+            cua_auto_approve: Some("bogus".into()),
+            theme: Some("dark".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.cua_auto_approve_name(), "always");
+        assert_eq!(settings.browser_always_allow_origins.len(), 2);
+        assert_eq!(settings.cua_always_allow_apps.len(), 1);
+
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        Settings::save(&db, &settings).unwrap();
+        let loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.browser_auto_approve_name(), "ask");
+        assert_eq!(loaded.cua_auto_approve_name(), "always");
+        assert_eq!(loaded.browser_always_allow_origins.len(), 2);
+        assert_eq!(
+            loaded.cua_always_allow_apps,
+            vec!["C:\\Windows\\notepad.exe".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -140,6 +140,11 @@ export const en: Record<LocaleKey, string> = {
   "settings.capabilities.browser.title": "Browser",
   "settings.capabilities.browser.hint":
     "Give workers their own Chromium through Playwright, at most two at a time. With logins remembered, xgrass uses its own browser profile (not your everyday Chrome); each browser saves its logins when it closes, and the one that closes last wins. Use tabs for multiple sites. Turn off headless for the first login.",
+  "settings.capabilities.autoApprove.always": "Always allow",
+  "settings.capabilities.autoApprove.ask": "Ask user",
+  "settings.capabilities.browser.autoApprove": "Browser permission",
+  "settings.capabilities.browser.autoApproveHint":
+    "Always allow: operate websites without prompting. Ask user: prompt before the first visit to each site; choose Always allow in the card to remember it across tasks.",
   "settings.capabilities.browser.headless": "Run headless",
   "settings.capabilities.browser.headlessHint":
     "Recommended. Turn this off to watch the browser window while a task runs and to log in the first time.",
@@ -167,7 +172,10 @@ export const en: Record<LocaleKey, string> = {
     "On Linux, point this at a system Chrome/Chromium when the bundled build is missing shared libraries.",
   "settings.capabilities.cua.title": "Desktop control",
   "settings.capabilities.cua.hint":
-    "Let workers observe and operate desktop applications. Every first action in an app is approved by you; the desktop is exclusive, one task at a time.",
+    "Let workers observe and operate desktop applications. The desktop is exclusive, one task at a time.",
+  "settings.capabilities.cua.autoApprove": "Desktop permission",
+  "settings.capabilities.cua.autoApproveHint":
+    "Ask user (default): prompt the first time a task touches an app you have not remembered; choose Always allow in the card to remember it across tasks. Always allow: never prompt; the real keyboard and mouse switch still applies independently.",
   "settings.capabilities.cua.systemInput": "Allow real keyboard and mouse",
   "settings.capabilities.cua.systemInputHint":
     "Off by default. Turn on only when a task truly needs real input (scroll, drag, coordinate clicks); it affects your actual desktop.",
@@ -179,7 +187,7 @@ export const en: Record<LocaleKey, string> = {
   "settings.capabilities.cua.state.limited": "Ready with limits",
   "settings.capabilities.cua.state.failed": "Install failed",
   "settings.capabilities.cua.state.unavailable": "Unavailable on this system",
-  "settings.capabilities.cua.allowed": "Allowed applications (this session)",
+  "settings.capabilities.cua.allowed": "Allowed applications",
   "settings.capabilities.cua.revoke": "Revoke all",
   "settings.capabilities.cua.platformHint":
     "Windows 10/11, macOS 14+, and Linux with X11/XWayland are supported. Native Wayland can usually read the accessibility tree but may refuse screenshots or input; the task will be told what is unavailable.",
@@ -496,6 +504,7 @@ export const en: Record<LocaleKey, string> = {
   "approval.requestPermission": "Requests permission {permissions}",
   "approval.deny": "Deny",
   "approval.allowOnce": "Allow once",
+  "approval.alwaysAllow": "Always allow",
 
   "attachment.previewName": "Preview {name}",
   "attachment.removeName": "Remove {name}",

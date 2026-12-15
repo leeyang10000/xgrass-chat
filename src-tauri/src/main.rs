@@ -170,8 +170,11 @@ fn chat_answer_approval(
     state: State<'_, AppState>,
     request_id: String,
     allowed: bool,
+    always: Option<bool>,
 ) -> Result<(), String> {
-    state.service.answer_approval(&request_id, allowed)
+    state
+        .service
+        .answer_approval(&request_id, allowed, always.unwrap_or(false))
 }
 
 #[tauri::command]

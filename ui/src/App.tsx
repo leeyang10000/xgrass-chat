@@ -757,6 +757,7 @@ export default function App() {
               permissions: event.permissions,
               justification: event.justification,
               command: event.command ?? undefined,
+              rememberable: Boolean(event.rememberable),
             },
           ]);
           break;
@@ -1460,13 +1461,13 @@ export default function App() {
   };
 
   const answerApproval = useCallback(
-    (allowed: boolean) => {
+    (allowed: boolean, always = false) => {
       const request = approval;
       if (!request || answeredApprovalRef.current === request.requestId) return;
       answeredApprovalRef.current = request.requestId;
       setApprovalQueue((queue) => queue.filter((item) => item.requestId !== request.requestId));
       setFocusSignal((value) => value + 1);
-      transport.answerApproval(request.requestId, allowed).catch(() => {
+      transport.answerApproval(request.requestId, allowed, allowed && always).catch(() => {
         // The run may have been aborted; nothing else to announce.
       });
     },

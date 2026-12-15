@@ -11,19 +11,29 @@
 //! copy back (replacing the seed whole) when the browser has closed. Writes are
 //! serialized by [`BrowserRuntime::commit_lock`]; the last close wins.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{json, Value};
+use tokio::sync::{broadcast, oneshot};
 use tracing::{info, warn};
 use xgrass_harness::mcp::{McpServerConfig, McpTransport};
+use xgrass_harness::tool::{ToolCallRequest, ToolContext, ToolGate, ToolOutcome};
 
+use crate::chat::{ApprovalDecision, ApprovalRegistry};
+use crate::db::Db;
+use crate::events::ChatEvent;
 use crate::runtime::{ensure_node_runtime, find_named_file, RuntimeLayout};
+use crate::settings::Settings;
+
+const BROWSER_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Pinned Playwright MCP release.
 ///
@@ -869,6 +879,212 @@ impl TaskBrowser {
     }
 }
 
+/// Parse `scheme://host[:port]` from a browser URL. Non-http(s) URLs and
+/// opaque origins return `None` so the gate falls back to the last origin.
+pub fn browser_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+fn raw_browser_tool(name: &str) -> Option<&str> {
+    name.strip_prefix("mcp__playwright__")
+}
+
+/// Per-task browser consent gate: asks by origin when the global policy is
+/// `ask`, remembers the task's last navigated origin and persists "Always allow"
+/// origins with the rest of settings.
+pub struct BrowserConsentGate {
+    settings: Arc<RwLock<Settings>>,
+    db: Db,
+    events: broadcast::Sender<ChatEvent>,
+    approvals: ApprovalRegistry,
+    task_name: String,
+    last_origin: Mutex<Option<String>>,
+    /// `origin -> allowed` for this task.
+    session: Mutex<HashMap<String, bool>>,
+}
+
+impl BrowserConsentGate {
+    pub fn new(
+        settings: Arc<RwLock<Settings>>,
+        db: Db,
+        events: broadcast::Sender<ChatEvent>,
+        approvals: ApprovalRegistry,
+        task_name: String,
+    ) -> Self {
+        Self {
+            settings,
+            db,
+            events,
+            approvals,
+            task_name,
+            last_origin: Mutex::new(None),
+            session: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn identity(&self, arguments: &Value) -> String {
+        arguments
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(browser_origin)
+            .or_else(|| self.last_origin.lock().expect("browser origin lock").clone())
+            .unwrap_or_else(|| "browser".into())
+    }
+
+    fn decision_allowed(&self, identity: &str) -> Option<bool> {
+        self.session
+            .lock()
+            .expect("browser consent lock")
+            .get(identity)
+            .copied()
+    }
+
+    fn remember(&self, identity: &str, allowed: bool) {
+        self.session
+            .lock()
+            .expect("browser consent lock")
+            .insert(identity.to_string(), allowed);
+    }
+
+    fn persist_origin(&self, origin: &str) {
+        let mut settings = self.settings.write().expect("settings lock");
+        if !settings
+            .browser_always_allow_origins
+            .iter()
+            .any(|value| value == origin)
+        {
+            settings.browser_always_allow_origins.push(origin.to_string());
+            settings.browser_always_allow_origins.sort();
+        }
+        if let Err(error) = Settings::save(&self.db, &settings) {
+            warn!("browser: save always-allow origins failed: {error}");
+        }
+    }
+
+    async fn ask_user(&self, origin: &str) -> ApprovalDecision {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.approvals
+            .lock()
+            .expect("approvals lock")
+            .insert(request_id.clone(), tx);
+        let _ = self.events.send(ChatEvent::ApprovalAsk {
+            request_id: request_id.clone(),
+            tool_name: "浏览器".into(),
+            permissions: origin.to_string(),
+            justification: format!("任务「{}」请求访问 {origin}。", self.task_name),
+            command: None,
+            rememberable: true,
+        });
+        match tokio::time::timeout(BROWSER_CONSENT_TIMEOUT, rx).await {
+            Ok(Ok(decision)) => decision,
+            _ => {
+                self.approvals
+                    .lock()
+                    .expect("approvals lock")
+                    .remove(&request_id);
+                ApprovalDecision::Deny
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ToolGate for BrowserConsentGate {
+    async fn before(
+        &self,
+        _ctx: &ToolContext,
+        call: &ToolCallRequest,
+        arguments: &mut Value,
+    ) -> Result<(), ToolOutcome> {
+        let Some(tool) = raw_browser_tool(&call.name) else {
+            return Ok(());
+        };
+        if tool == "load_tools" {
+            return Ok(());
+        }
+        let identity = self.identity(arguments);
+        let (policy_always, persisted) = {
+            let settings = self.settings.read().expect("settings lock");
+            (
+                settings.browser_auto_approve_name() == "always",
+                settings
+                    .browser_always_allow_origins
+                    .iter()
+                    .any(|origin| origin == &identity),
+            )
+        };
+        if policy_always || persisted {
+            return Ok(());
+        }
+        match self.decision_allowed(&identity) {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(ToolOutcome::failure(
+                    &call.name,
+                    "USER_DENIED",
+                    format!(
+                        "The user declined browser access to {identity} for this task. Do not ask again; stop and report that this step needs approval."
+                    ),
+                ))
+            }
+            None => {}
+        }
+        let decision = self.ask_user(&identity).await;
+        match decision {
+            ApprovalDecision::Deny => {
+                self.remember(&identity, false);
+                Err(ToolOutcome::failure(
+                    &call.name,
+                    "USER_DENIED",
+                    format!("The user declined browser access to {identity}. Do not retry; report the blocked step."),
+                ))
+            }
+            ApprovalDecision::Allow => {
+                self.remember(&identity, true);
+                Ok(())
+            }
+            ApprovalDecision::Always => {
+                self.remember(&identity, true);
+                self.persist_origin(&identity);
+                Ok(())
+            }
+        }
+    }
+
+    async fn after(
+        &self,
+        _ctx: &ToolContext,
+        call: &ToolCallRequest,
+        outcome: ToolOutcome,
+    ) -> ToolOutcome {
+        if raw_browser_tool(&call.name).is_some() && !outcome.is_error {
+            if let Ok(value) = serde_json::from_str::<Value>(&call.arguments) {
+                if let Some(origin) = value
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(browser_origin)
+                {
+                    *self.last_origin.lock().expect("browser origin lock") = Some(origin);
+                }
+            }
+        }
+        outcome
+    }
+}
+
 /// Keep console-subsystem helpers (`node.exe`, `tar.exe`, ...) from opening a
 /// visible Windows Terminal window when launched from the GUI app.
 #[cfg(windows)]
@@ -1506,6 +1722,194 @@ rl.on('line', (line) => {
         assert!(!layout.profile_live_root.join("12").exists());
         assert!(!layout.profile_dir.join("SingletonLock").exists());
         assert!(runtime.layout().profile_dir.join("Default/Cookies").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn browser_gate_env(
+        auto_approve: Option<&str>,
+    ) -> (PathBuf, Arc<RwLock<Settings>>, Db) {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            browser_auto_approve: auto_approve.map(str::to_string),
+            ..Settings::default()
+        }));
+        (dir, settings, db)
+    }
+
+    fn browser_test_ctx() -> ToolContext {
+        let root = std::env::temp_dir();
+        ToolContext {
+            call_id: "c1".into(),
+            cwd: root.clone(),
+            host: Arc::new(xgrass_harness::host::StdHostFs::new(&root)),
+            shell: Arc::new(xgrass_harness::host::StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        }
+    }
+
+    fn browser_call(name: &str, arguments: Value) -> ToolCallRequest {
+        ToolCallRequest {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+        }
+    }
+
+    #[test]
+    fn browser_origin_keeps_scheme_host_and_port() {
+        assert_eq!(
+            browser_origin("https://Example.com/path?q=1").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            browser_origin("http://localhost:3000/a").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(browser_origin("about:blank"), None);
+        assert_eq!(browser_origin("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn browser_default_always_does_not_intercept() {
+        let (dir, settings, db) = browser_gate_env(None);
+        let (events, _rx) = broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gate = BrowserConsentGate::new(settings, db, events, approvals, "task".into());
+        let mut args = json!({ "url": "https://example.com/start" });
+        let call = browser_call(
+            "mcp__playwright__browser_navigate",
+            json!({ "url": "https://example.com/start" }),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            gate.before(&browser_test_ctx(), &call, &mut args),
+        )
+        .await
+        .expect("default always policy must not prompt");
+        assert!(result.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_ask_uses_origin_and_always_persists_it() {
+        let (dir, settings, db) = browser_gate_env(Some("ask"));
+        let (events, mut rx) = broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gate = BrowserConsentGate::new(
+            settings.clone(),
+            db.clone(),
+            events,
+            approvals.clone(),
+            "task".into(),
+        );
+        let ctx = browser_test_ctx();
+        // load_tools is plumbing and never prompts.
+        let mut load_args = json!({});
+        let load = tokio::time::timeout(
+            Duration::from_millis(200),
+            gate.before(
+                &ctx,
+                &browser_call("mcp__playwright__load_tools", json!({})),
+                &mut load_args,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(load.is_ok());
+
+        let url = "https://example.com:8443/path?q=1";
+        let call = browser_call("mcp__playwright__browser_navigate", json!({ "url": url }));
+        let task = tokio::spawn(async move {
+            let mut args = json!({ "url": url });
+            gate.before(&ctx, &call, &mut args).await
+        });
+        let ChatEvent::ApprovalAsk {
+            request_id,
+            tool_name,
+            permissions,
+            rememberable,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected approval ask");
+        };
+        assert_eq!(tool_name, "浏览器");
+        assert_eq!(permissions, "https://example.com:8443");
+        assert!(rememberable);
+        approvals
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+            .unwrap()
+            .send(ApprovalDecision::Always)
+            .unwrap();
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(
+            settings.read().unwrap().browser_always_allow_origins,
+            vec!["https://example.com:8443".to_string()]
+        );
+        assert_eq!(
+            db.load_settings().unwrap().browser_always_allow_origins,
+            vec!["https://example.com:8443".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_without_url_falls_back_to_last_learned_origin() {
+        let (dir, settings, db) = browser_gate_env(Some("ask"));
+        let (events, mut rx) = broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let gate = BrowserConsentGate::new(
+            settings,
+            db,
+            events,
+            approvals.clone(),
+            "task".into(),
+        );
+        let ctx = browser_test_ctx();
+        let nav_call = browser_call(
+            "mcp__playwright__browser_navigate",
+            json!({ "url": "https://docs.example.org/page" }),
+        );
+        let outcome = gate
+            .after(&ctx, &nav_call, ToolOutcome::success("ok"))
+            .await;
+        assert!(!outcome.is_error);
+
+        let click_call = browser_call("mcp__playwright__browser_click", json!({}));
+        let task = tokio::spawn(async move {
+            let mut args = json!({});
+            gate.before(&ctx, &click_call, &mut args).await
+        });
+        let ChatEvent::ApprovalAsk {
+            request_id,
+            tool_name,
+            permissions,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected approval ask");
+        };
+        assert_eq!(tool_name, "浏览器");
+        assert_eq!(permissions, "https://docs.example.org");
+        approvals
+            .lock()
+            .unwrap()
+            .remove(&request_id)
+            .unwrap()
+            .send(ApprovalDecision::Allow)
+            .unwrap();
+        assert!(task.await.unwrap().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
