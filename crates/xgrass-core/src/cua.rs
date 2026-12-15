@@ -44,6 +44,11 @@ const CUA_DIR: &str = "cua-driver";
 const LEASE_WAIT: Duration = Duration::from_secs(30);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 const PRELOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Set when the Windows sidecar binary could not be stamped to the host
+/// integrity level. Desktop control then stays at Medium and UIPI blocks
+/// foreground/restore actions against a High host.
+#[cfg(windows)]
+static CUA_INTEGRITY_STAMP_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// One pinned release asset: (asset name, sha256).
 struct CuaAsset {
@@ -289,12 +294,20 @@ impl CuaShared {
                 let mut lease = self.lease.lock().expect("cua lease lock");
                 match lease.as_ref() {
                     Some(current) if current.task_id != task_id => {}
-                    Some(_) => return Ok(()),
+                    Some(_) => {
+                        allow_driver_foreground();
+                        return Ok(());
+                    }
                     None => {
                         *lease = Some(Lease {
                             task_id,
                             task_name: task_name.to_string(),
                         });
+                        // DSH restores with ShowWindowAsync + SetForegroundWindow
+                        // from its helper. Windows only lets the current
+                        // foreground process hand that right to another PID;
+                        // grant it while Xgrass is in front.
+                        allow_driver_foreground();
                         return Ok(());
                     }
                 }
@@ -855,6 +868,25 @@ impl CuaRuntime {
             })
     }
 
+    /// Match the sidecar binary's mandatory integrity label to this process so
+    /// a High host does not spawn a Medium driver (UIPI would then block
+    /// restore / Alt+Tab against the host itself).
+    #[cfg(windows)]
+    fn ensure_sidecar_integrity(&self) {
+        if let Some(binary) = self.installed_binary() {
+            match xgrass_sandbox::match_file_integrity_to_process(&binary) {
+                Ok(()) => CUA_INTEGRITY_STAMP_FAILED.store(false, Ordering::SeqCst),
+                Err(error) => {
+                    CUA_INTEGRITY_STAMP_FAILED.store(true, Ordering::SeqCst);
+                    warn!(
+                        path = %binary.display(),
+                        "cua: could not match cua-driver integrity to the host: {error}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Cheap status: installed binary plus platform preconditions in the
     /// environment. Permission grants are reported as notes, not hard checks.
     pub fn status(&self) -> CuaStatus {
@@ -887,6 +919,10 @@ impl CuaRuntime {
                 notes: Vec::new(),
             };
         }
+        // Stamp before notes/prompt are built so a High host does not claim
+        // matching IL while the sidecar is still Medium.
+        #[cfg(windows)]
+        self.ensure_sidecar_integrity();
         let (state, reason, notes) = platform_preconditions();
         CuaStatus {
             state,
@@ -1014,6 +1050,8 @@ impl CuaRuntime {
         let binary = self
             .installed_binary()
             .ok_or_else(|| "cua-driver is not installed".to_string())?;
+        #[cfg(windows)]
+        self.ensure_sidecar_integrity();
         self.disable_telemetry_once(&binary);
         let args = vec!["mcp".to_string(), "--direct".to_string()];
         // Do not pass `--text-only`: images that the driver returns are kept
@@ -1041,6 +1079,7 @@ impl CuaRuntime {
             Arc::new(McpManager::new(vec![config], sink).with_timeout(Duration::from_secs(60)));
         *manager = Some((text_only, created.clone()));
         *self.cached.write().expect("cua cached lock") = Some((text_only, created.clone()));
+        allow_driver_foreground();
         Ok(created)
     }
 
@@ -1187,6 +1226,19 @@ fn cua_tool_filter() -> McpToolFilter {
     }
 }
 
+/// Let cua-driver call `SetForegroundWindow` while Xgrass holds the desktop.
+/// Integrity matching is still required: UIPI blocks a Medium driver even
+/// with this grant. No-op off Windows.
+fn allow_driver_foreground() {
+    #[cfg(windows)]
+    {
+        const ASFW_ANY: u32 = u32::MAX;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(ASFW_ANY);
+        }
+    }
+}
+
 fn platform_preconditions() -> (&'static str, Option<String>, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
@@ -1220,10 +1272,26 @@ fn platform_preconditions() -> (&'static str, Option<String>, Vec<String>) {
     }
     #[cfg(windows)]
     {
-        let mut notes = vec![
-            "Elevated (administrator) apps cannot be controlled by a non-elevated app; run both at the same privilege level.".into(),
-            "UWP keyboard input and WPF/WinUI background mouse input are not supported by the driver.".into(),
-        ];
+        const HIGH_INTEGRITY_RID: u32 = 0x3000;
+        let host_rid = xgrass_sandbox::process_integrity_rid().ok();
+        let host_high = host_rid.is_some_and(|rid| rid >= HIGH_INTEGRITY_RID);
+        let mut notes = Vec::new();
+        if host_high {
+            if CUA_INTEGRITY_STAMP_FAILED.load(Ordering::SeqCst) {
+                notes.push(
+                    "Xgrass Chat is running elevated (High integrity) but cua-driver could not be stamped to High, so it runs at Medium; Windows UIPI blocks real input and foreground activation against elevated apps. Do not retry Alt+Tab, bring_to_front, or restore from minimize; report the blocked step instead.".into(),
+                );
+            } else {
+                notes.push(
+                    "Xgrass Chat is running elevated (High integrity); desktop control runs at High with the host.".into(),
+                );
+            }
+        } else {
+            notes.push(
+                "Elevated (administrator) apps cannot be controlled by a non-elevated app; run both at the same privilege level.".into(),
+            );
+        }
+        notes.push("UWP keyboard input and WPF/WinUI background mouse input are not supported by the driver.".into());
         notes.push("If the desktop is locked, actions will fail until it is unlocked.".into());
         return ("ready", None, notes);
     }
@@ -1383,7 +1451,10 @@ pub fn probe(data_dir: &Path) -> Value {
 pub fn platform_note() -> String {
     let (state, reason, notes) = platform_preconditions();
     if state == "ready" {
-        return String::new();
+        if notes.is_empty() {
+            return String::new();
+        }
+        return format!("- Platform notes: {}\n", notes.join(" "));
     }
     format!(
         "- This platform is {state}{}. {}\n",
@@ -1402,6 +1473,40 @@ pub fn raw_tool_name(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowing_driver_foreground_does_not_panic() {
+        allow_driver_foreground();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_platform_notes_depend_on_host_integrity_and_stamp() {
+        let rid = xgrass_sandbox::process_integrity_rid().unwrap();
+        CUA_INTEGRITY_STAMP_FAILED.store(true, Ordering::SeqCst);
+        let notes = platform_preconditions().2;
+        if rid >= 0x3000 {
+            assert!(
+                notes.iter().any(|note| note.contains("UIPI")),
+                "High host with a failed stamp must warn about UIPI: {notes:?}"
+            );
+        } else {
+            assert!(
+                notes
+                    .iter()
+                    .any(|note| note.contains("same privilege level")),
+                "non-High host keeps the generic elevation note: {notes:?}"
+            );
+        }
+        CUA_INTEGRITY_STAMP_FAILED.store(false, Ordering::SeqCst);
+        let notes = platform_preconditions().2;
+        if rid >= 0x3000 {
+            assert!(
+                notes.iter().any(|note| note.contains("runs at High")),
+                "High host after a successful stamp: {notes:?}"
+            );
+        }
+    }
 
     #[test]
     fn tool_filter_hides_management_and_history() {

@@ -30,12 +30,12 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AddMandatoryAce, CopySid, CreateRestrictedToken, CreateWellKnownSid, EqualSid, GetLengthSid,
-    GetTokenInformation, InitializeAcl, IsValidSid, SetTokenInformation, TokenDefaultDacl,
-    TokenGroups, TokenIntegrityLevel, WinLowLabelSid, WinWorldSid, ACL, ACL_REVISION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    LABEL_SECURITY_INFORMATION, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, WRITE_RESTRICTED,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, InitializeAcl, IsValidSid,
+    SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, WinHighLabelSid,
+    WinLowLabelSid, WinMediumLabelSid, WinWorldSid, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION,
+    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::JobObjects::{
@@ -72,6 +72,9 @@ const DELETE: u32 = 0x0001_0000;
 const GRANT_MASK: u32 = (FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD) & !STANDARD_RIGHTS_WRITE;
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const SECURITY_MAX_SID_SIZE: usize = 68;
+const INTEGRITY_LEVEL_LOW: u32 = 0x1000;
+const INTEGRITY_LEVEL_MEDIUM: u32 = 0x2000;
+const INTEGRITY_LEVEL_HIGH: u32 = 0x3000;
 /// `STATUS_DLL_INIT_FAILED` as an `i32` exit code.
 const STATUS_DLL_INIT_FAILED: i32 = 0xC000_0142u32 as i32;
 
@@ -928,6 +931,170 @@ fn token_information(
 }
 
 // ---------------------------------------------------------------------------
+// Mandatory integrity labels
+// ---------------------------------------------------------------------------
+
+/// Read the integrity level RID of the current process token (0x2000 Medium,
+/// 0x3000 High on the systems this app runs on).
+pub fn process_integrity_rid() -> Result<u32, String> {
+    let mut token: HANDLE = null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return Err(format!(
+            "windows-acl: OpenProcessToken(query integrity): {}",
+            last_error()
+        ));
+    }
+    let token = Handle::new(token);
+    let buffer = token_information(token.raw(), TokenIntegrityLevel)?;
+    if buffer.len() < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
+        return Err("windows-acl: TokenIntegrityLevel buffer is too small".into());
+    }
+    let label =
+        unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    sid_integrity_rid(label.Label.Sid)
+        .ok_or_else(|| "windows-acl: the process token has no integrity SID".into())
+}
+
+/// Read the explicit mandatory-label RID on `path`, if it has one. An unlabeled
+/// object is effectively Medium on Windows.
+pub fn file_integrity_rid(path: &Path) -> Result<Option<u32>, String> {
+    let wide = wide_os(path.as_os_str());
+    let mut owner: *mut c_void = null_mut();
+    let mut group: *mut c_void = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut sacl: *mut ACL = null_mut();
+    let mut descriptor: *mut c_void = null_mut();
+    let read = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            &mut sacl,
+            &mut descriptor,
+        )
+    };
+    if read != 0 {
+        return Err(format!(
+            "windows-acl: GetNamedSecurityInfoW(label {}): {read}",
+            path.display()
+        ));
+    }
+    let _descriptor = Descriptor(descriptor);
+    Ok(label_rid_from_acl(sacl))
+}
+
+/// Match `path`'s mandatory integrity label to the current process so a child
+/// spawned from a High host does not silently drop to Medium (UIPI would then
+/// block desktop control against the High host itself).
+pub fn match_file_integrity_to_process(path: &Path) -> Result<(), String> {
+    let process_rid = process_integrity_rid()?;
+    let file_rid = file_integrity_rid(path)?.unwrap_or(INTEGRITY_LEVEL_MEDIUM);
+    if file_rid == process_rid {
+        return Ok(());
+    }
+    let Some(sid_type) = label_sid_type_for_rid(process_rid)? else {
+        // Never stamp Low onto the sidecar; a lower host already yields a
+        // matching (or lower) child integrity.
+        return Ok(());
+    };
+    let label = Sid::well_known(sid_type)?;
+    let label_acl = Acl(build_file_mandatory_label_acl(&label)?);
+    let wide = wide_os(path.as_os_str());
+    let applied = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            label_acl.0,
+        )
+    };
+    if applied != 0 {
+        return Err(format!(
+            "windows-acl: SetNamedSecurityInfoW(match integrity {}): {applied}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn label_sid_type_for_rid(rid: u32) -> Result<Option<i32>, String> {
+    match rid {
+        INTEGRITY_LEVEL_MEDIUM => Ok(Some(WinMediumLabelSid)),
+        INTEGRITY_LEVEL_HIGH => Ok(Some(WinHighLabelSid)),
+        rid if rid <= INTEGRITY_LEVEL_LOW => Ok(None),
+        other => Err(format!(
+            "windows-acl: unsupported process integrity level 0x{other:x}"
+        )),
+    }
+}
+
+fn sid_integrity_rid(sid: *mut c_void) -> Option<u32> {
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return None;
+    }
+    unsafe {
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() {
+            return None;
+        }
+        let count = *count_ptr as u32;
+        if count == 0 {
+            return None;
+        }
+        let rid_ptr = GetSidSubAuthority(sid, count - 1);
+        if rid_ptr.is_null() {
+            return None;
+        }
+        Some(*rid_ptr)
+    }
+}
+
+fn label_rid_from_acl(acl: *const ACL) -> Option<u32> {
+    if acl.is_null() {
+        return None;
+    }
+    let header = unsafe { std::ptr::read_unaligned(acl) };
+    let acl_size = header.AclSize as usize;
+    let ace_count = header.AceCount as usize;
+    if !(8..=1_048_576).contains(&acl_size) {
+        return None;
+    }
+    let base = acl as *const u8;
+    let mut offset = 8usize;
+    for _ in 0..ace_count {
+        if offset + 4 > acl_size {
+            return None;
+        }
+        let ace_size =
+            unsafe { std::ptr::read_unaligned(base.add(offset + 2) as *const u16) } as usize;
+        if ace_size < 8 || offset + ace_size > acl_size {
+            return None;
+        }
+        let ace_type = unsafe { *base.add(offset) };
+        // ACE header (8 bytes) + at least a 12-byte label SID.
+        if ace_type == SYSTEM_MANDATORY_LABEL_ACE_TYPE && ace_size >= 8 + 12 {
+            let sid = unsafe { base.add(offset + 8) as *mut c_void };
+            if let Some(rid) = sid_integrity_rid(sid) {
+                return Some(rid);
+            }
+        }
+        offset += ace_size;
+    }
+    None
+}
+
+fn build_file_mandatory_label_acl(sid: &Sid) -> Result<*mut ACL, String> {
+    build_mandatory_label_acl_with(sid, 0)
+}
+
+// ---------------------------------------------------------------------------
 // ACL materialization
 // ---------------------------------------------------------------------------
 
@@ -1094,6 +1261,10 @@ fn build_low_label_acl(low: &Sid) -> Result<*mut ACL, String> {
 }
 
 fn build_mandatory_label_acl(sid: &Sid) -> Result<*mut ACL, String> {
+    build_mandatory_label_acl_with(sid, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+}
+
+fn build_mandatory_label_acl_with(sid: &Sid, ace_flags: u32) -> Result<*mut ACL, String> {
     let sid_length = unsafe { GetLengthSid(sid.raw()) };
     if sid_length == 0 {
         return Err(win_fail("GetLengthSid"));
@@ -1111,7 +1282,7 @@ fn build_mandatory_label_acl(sid: &Sid) -> Result<*mut ACL, String> {
         AddMandatoryAce(
             acl,
             ACL_REVISION,
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            ace_flags,
             TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
             sid.raw(),
         )
@@ -1427,6 +1598,56 @@ mod tests {
             build_command_line(Path::new("bash.exe"), &["-c".into(), "echo hi".into()]),
             "bash.exe -c \"echo hi\""
         );
+    }
+
+    #[test]
+    fn integrity_rid_mapping_and_noop_match() {
+        let medium = Sid::well_known(WinMediumLabelSid).unwrap();
+        let high = Sid::well_known(WinHighLabelSid).unwrap();
+        assert_eq!(
+            sid_integrity_rid(medium.raw()),
+            Some(INTEGRITY_LEVEL_MEDIUM)
+        );
+        assert_eq!(sid_integrity_rid(high.raw()), Some(INTEGRITY_LEVEL_HIGH));
+        assert_eq!(
+            label_sid_type_for_rid(INTEGRITY_LEVEL_MEDIUM).unwrap(),
+            Some(WinMediumLabelSid)
+        );
+        assert_eq!(
+            label_sid_type_for_rid(INTEGRITY_LEVEL_HIGH).unwrap(),
+            Some(WinHighLabelSid)
+        );
+        // Low hosts must never stamp Low onto the sidecar.
+        assert_eq!(label_sid_type_for_rid(INTEGRITY_LEVEL_LOW).unwrap(), None);
+
+        let process_rid = process_integrity_rid().unwrap();
+        let base = std::env::temp_dir().join(format!("xgrass-il-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("cua-driver.exe");
+        std::fs::write(&path, b"not-a-real-exe").unwrap();
+        match_file_integrity_to_process(&path).unwrap();
+        let effective = file_integrity_rid(&path)
+            .unwrap()
+            .unwrap_or(INTEGRITY_LEVEL_MEDIUM);
+        if matches!(process_rid, INTEGRITY_LEVEL_MEDIUM | INTEGRITY_LEVEL_HIGH) {
+            assert_eq!(effective, process_rid);
+        }
+        // A second call at the matching level is a no-op.
+        match_file_integrity_to_process(&path).unwrap();
+        assert_eq!(
+            file_integrity_rid(&path)
+                .unwrap()
+                .unwrap_or(INTEGRITY_LEVEL_MEDIUM),
+            effective
+        );
+        if process_rid == INTEGRITY_LEVEL_HIGH {
+            assert_eq!(
+                file_integrity_rid(&path).unwrap(),
+                Some(INTEGRITY_LEVEL_HIGH),
+                "a High host must stamp the target to High"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn cmd_spec(workspace: &Path, args: &[&str]) -> CommandSpec {

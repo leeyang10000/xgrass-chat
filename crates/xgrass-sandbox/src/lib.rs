@@ -28,6 +28,8 @@ pub use containment::{canonical_key, is_path_under};
 pub use error::{ExecError, ExecErrorKind};
 pub use exec::{CommandSpec, ExecOutput};
 pub use mode::SandboxMode;
+#[cfg(windows)]
+pub use windows::{file_integrity_rid, match_file_integrity_to_process, process_integrity_rid};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
