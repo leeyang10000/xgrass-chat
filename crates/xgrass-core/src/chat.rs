@@ -476,7 +476,11 @@ impl ChatService {
         // One live settings cell shared by the service, the worker runtime and
         // the lead's model tools. Worker-model saves write it without a rebuild.
         let settings = Arc::new(RwLock::new(settings));
-        let browser = Arc::new(crate::browser::BrowserRuntime::new(&config.data_dir));
+        let browser = Arc::new(crate::browser::BrowserRuntime::new(
+            &config.data_dir,
+            approvals.clone(),
+            events.clone(),
+        ));
         let cua = Arc::new(crate::cua::CuaRuntime::new(
             &config.data_dir,
             approvals.clone(),
@@ -3100,6 +3104,8 @@ pub(crate) fn assemble_worker_pipeline(
             env.db.clone(),
             env.events.clone(),
             env.approvals.clone(),
+            env.browser.pending_requests(),
+            task_id,
             task_name.to_string(),
         )));
     }
@@ -6210,7 +6216,11 @@ mod tests {
         )));
         let (wakeup_tx, _wakeup_rx) = mpsc::unbounded_channel();
         let session_id = Arc::new(Mutex::new(Some(session_id_text.to_string())));
-        let browser = Arc::new(crate::browser::BrowserRuntime::new(&config.data_dir));
+        let browser = Arc::new(crate::browser::BrowserRuntime::new(
+            &config.data_dir,
+            approvals.clone(),
+            events.clone(),
+        ));
         let cua = Arc::new(crate::cua::CuaRuntime::new(
             &config.data_dir,
             approvals.clone(),
@@ -7645,6 +7655,213 @@ mod tests {
             "running"
         );
         assert_eq!(runtime.interrupt_mode(), "message");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn cua_wait_ctx() -> xgrass_harness::tool::ToolContext {
+        let root = std::env::temp_dir();
+        xgrass_harness::tool::ToolContext {
+            call_id: "c1".into(),
+            cwd: root.clone(),
+            host: Arc::new(xgrass_harness::host::StdHostFs::new(&root)),
+            shell: Arc::new(xgrass_harness::host::StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        }
+    }
+
+    /// Spawn a CUA consent wait for one task and return its join handle plus
+    /// the request id announced by `ApprovalAsk`.
+    async fn spawn_cua_consent_wait(
+        service: &ChatService,
+        task_id: i64,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), xgrass_harness::tool::ToolOutcome>>,
+        broadcast::Receiver<ChatEvent>,
+        String,
+    ) {
+        use xgrass_harness::tool::ToolGate as _;
+
+        let cua = service.inner.runtime.read().unwrap().cua.clone();
+        let gate = Arc::new(crate::cua::CuaConsentGate::new(
+            cua.shared.clone(),
+            task_id,
+            "task".into(),
+            false,
+        ));
+        let mut events = service.subscribe();
+        let task = tokio::spawn(async move {
+            let ctx = cua_wait_ctx();
+            let call = xgrass_harness::tool::ToolCallRequest {
+                id: "c1".into(),
+                name: "mcp__cua-driver__get_window_state".into(),
+                arguments: r#"{"pid":42}"#.into(),
+            };
+            let mut args = json!({ "pid": 42 });
+            gate.before(&ctx, &call, &mut args).await
+        });
+        // Wait until the consent request is registered and announced.
+        let ask_id = loop {
+            match tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ChatEvent::ApprovalAsk { request_id, .. } => break request_id,
+                _ => continue,
+            }
+        };
+        (task, events, ask_id)
+    }
+
+    #[tokio::test]
+    async fn message_mode_interrupt_unblocks_pending_cua_consent() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("interrupt-cua-message").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "open the app", None)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        let (runtime, _, _) = test_worker_runtime(&service);
+        let (external, cancel, _steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        service.inner.interrupt_stop.store(false, Ordering::SeqCst);
+
+        let (waiter, mut events, ask_id) = spawn_cua_consent_wait(&service, task.id).await;
+        let started = Instant::now();
+        runtime.interrupt(sub.id).await.unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("pending CUA consent ignored message-mode interrupt")
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap_err().error.map(|info| info.code).as_deref(),
+            Some("USER_DENIED")
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Message mode leaves the loop alive and queues the wrap-up step.
+        assert!(!cancel.lock().unwrap().is_cancelled());
+        {
+            let inbox = external.lock().unwrap();
+            assert_eq!(inbox.len(), 1);
+            assert_eq!(inbox[0].1, SendMode::NextStep);
+            assert!(inbox[0]
+                .0
+                .text("\n")
+                .contains("The user asked to stop the current task"));
+        }
+        assert_eq!(runtime.interrupt_mode(), "message");
+        assert_eq!(
+            service.inner.classes.get_task(task.id).unwrap().status,
+            "running"
+        );
+        let dismissed = loop {
+            match tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ChatEvent::ApprovalDismiss { request_id } => break request_id,
+                _ => continue,
+            }
+        };
+        assert_eq!(dismissed, ask_id);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn stop_mode_interrupt_unblocks_pending_cua_consent_and_marks_interrupted() {
+        use xgrass_harness::subagent::SubagentBackend as _;
+
+        let (service, root) = test_service("interrupt-cua-stop").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "open the app", None)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        let (runtime, _, _) = test_worker_runtime(&service);
+        let (_external, cancel, _steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        service.inner.interrupt_stop.store(true, Ordering::SeqCst);
+
+        let (waiter, mut events, ask_id) = spawn_cua_consent_wait(&service, task.id).await;
+        runtime.interrupt(sub.id).await.unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("pending CUA consent ignored stop-mode interrupt")
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap_err().error.map(|info| info.code).as_deref(),
+            Some("USER_DENIED")
+        );
+        assert!(cancel.lock().unwrap().is_cancelled());
+        assert_eq!(runtime.interrupt_mode(), "stop");
+        assert_eq!(
+            service.inner.classes.get_task(task.id).unwrap().status,
+            "interrupted"
+        );
+        let mut dismissed = false;
+        let mut interrupted = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(dismissed && interrupted) {
+                match events.recv().await.unwrap() {
+                    ChatEvent::ApprovalDismiss { request_id } => {
+                        assert_eq!(request_id, ask_id);
+                        dismissed = true;
+                    }
+                    ChatEvent::Subagent { agent }
+                        if agent["taskId"] == task.id && agent["status"] == "interrupted" =>
+                    {
+                        interrupted = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("stop interrupt did not emit dismiss + interrupted events");
         let _ = std::fs::remove_dir_all(root);
     }
 

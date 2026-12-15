@@ -567,6 +567,10 @@ export type ChatEvent =
       rememberable?: boolean;
     }
   | {
+      type: "approval-dismiss";
+      request_id: string;
+    }
+  | {
       type: "question-ask";
       request_id: string;
       questions: QuestionSpec[];

@@ -146,6 +146,11 @@ pub enum ChatEvent {
         /// origins). Sandbox escalations stay one-shot.
         rememberable: bool,
     },
+    /// A pending approval was cancelled without a user answer (for example the
+    /// task was interrupted). The composer drops the overlay for this request.
+    ApprovalDismiss {
+        request_id: String,
+    },
     /// The `ask_user_question` tool wants the user to pick or type an answer.
     /// The composer shows a question card and replies with
     /// [`ChatService::answer_question`](crate::agent::ChatService::answer_question).

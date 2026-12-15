@@ -1610,6 +1610,12 @@ impl SubAgentRuntime {
     /// interrupted; `message` asks the worker to wrap up on its own and leaves
     /// the task running until it reports.
     fn interrupt_handle(&self, handle: LiveHandle) {
+        // Any pending desktop/browser consent belongs to this task and must
+        // fail now, otherwise the wait ignores the interrupt and parks the
+        // worker for up to two minutes. Sandbox approvals are not tracked here.
+        let task_id = handle.task_id.load(Ordering::SeqCst);
+        self.env.cua.shared.fail_pending_for(task_id);
+        self.env.browser.fail_pending_for(task_id);
         // A follow-up send may have a steering cancel in flight. An explicit
         // interrupt must win, otherwise the worker would be revived.
         handle.steering.store(false, Ordering::SeqCst);
@@ -1635,6 +1641,8 @@ impl SubAgentRuntime {
     /// General "tell it to wrap up" setting.
     fn stop_handle(&self, handle: LiveHandle) {
         let task_id = handle.task_id.load(Ordering::SeqCst);
+        self.env.cua.shared.fail_pending_for(task_id);
+        self.env.browser.fail_pending_for(task_id);
         handle.steering.store(false, Ordering::SeqCst);
         handle.cancel_token().cancel();
         self.resolve_pending_for(handle.sub_agent_id);

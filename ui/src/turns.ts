@@ -5,6 +5,7 @@ import {
 } from "./metrics.ts";
 import type { ContextUsage } from "./metrics.ts";
 import type {
+  ApprovalAsk,
   AssistantEntry,
   Entry,
   InjectStep,
@@ -23,6 +24,7 @@ import type {
   WorkspaceChangesSummary,
 } from "./types.ts";
 import { mergePresentedFiles } from "./present.ts";
+import { isTerminalTaskStatus } from "./lib/taskStatus.ts";
 
 let count = 0;
 
@@ -78,9 +80,26 @@ export function updateTaskCard(
 ): AssistantEntry {
   const index = assistant.taskCards.findIndex((value) => value.taskId === taskId);
   if (index === -1) return assistant;
+  const current = assistant.taskCards[index];
+  const { status: patchStatus, ...rest } = patch;
+  // A settled card stays settled: late worker events may still refresh its
+  // capability badges, but must not flip it back to working/waiting_user.
+  const status =
+    patchStatus !== undefined && !isTerminalTaskStatus(current.status)
+      ? patchStatus
+      : current.status;
+  if (Object.keys(rest).length === 0 && status === current.status) {
+    return assistant;
+  }
   const taskCards = [...assistant.taskCards];
-  taskCards[index] = { ...taskCards[index], ...patch };
+  taskCards[index] = { ...current, ...rest, status };
   return { ...assistant, taskCards };
+}
+
+/** Drop one pending approval overlay when its request is dismissed. */
+export function dismissApproval(queue: ApprovalAsk[], requestId: string): ApprovalAsk[] {
+  if (!queue.some((item) => item.requestId === requestId)) return queue;
+  return queue.filter((item) => item.requestId !== requestId);
 }
 
 /** Append one completed worker report card without touching the dispatch cards. */

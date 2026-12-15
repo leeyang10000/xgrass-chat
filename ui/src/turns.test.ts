@@ -12,6 +12,7 @@ import {
   applyTodo,
   bindQuestionAsk,
   continueLatestAssistant,
+  dismissApproval,
   dropEmptyLiveAssistants,
   newAssistant,
   settleQuestionAsk,
@@ -233,6 +234,74 @@ test("dispatch_task cards are added once and updated by task id", () => {
   assert.equal(assistant.taskCards[0]?.status, "waiting_user");
   const settled = updateTaskCard(assistant, 7, { status: "completed" });
   assert.equal(settled.taskCards[0]?.status, "completed");
+});
+
+test("a terminal task card ignores late working and waiting_user status patches", () => {
+  for (const terminal of ["interrupted", "completed", "failed"] as const) {
+    let assistant = addTaskCard(newAssistant(), {
+      taskId: 7,
+      sessionId: "s1",
+      subAgentId: 1,
+      subAgentName: "agent-1",
+      classId: 2,
+      className: "worker",
+      task: "open the app",
+      status: terminal,
+    });
+    assistant = updateTaskCard(assistant, 7, { status: "working" });
+    assert.equal(assistant.taskCards[0]?.status, terminal);
+    assistant = updateTaskCard(assistant, 7, {
+      status: "waiting_user",
+      capability: "cua",
+      capabilityActive: true,
+      capabilityApp: "Calculator",
+    });
+    assert.equal(assistant.taskCards[0]?.status, terminal);
+    // Live capability badges still refresh on a settled card.
+    assert.equal(assistant.taskCards[0]?.capability, "cua");
+    assert.equal(assistant.taskCards[0]?.capabilityActive, true);
+    assert.equal(assistant.taskCards[0]?.capabilityApp, "Calculator");
+  }
+});
+
+test("a live working card still accepts status changes", () => {
+  let assistant = addTaskCard(newAssistant(), {
+    taskId: 7,
+    sessionId: "s1",
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "open the app",
+    status: "running",
+  });
+  assistant = updateTaskCard(assistant, 7, { status: "working" });
+  assert.equal(assistant.taskCards[0]?.status, "working");
+  assistant = updateTaskCard(assistant, 7, { status: "interrupted" });
+  assert.equal(assistant.taskCards[0]?.status, "interrupted");
+});
+
+test("approval dismiss removes only the dismissed request from the overlay queue", () => {
+  const queue = [
+    {
+      requestId: "req-1",
+      toolName: "电脑操作",
+      permissions: "desktop",
+      justification: "任务「t」请求操作应用 Calculator。",
+    },
+    {
+      requestId: "req-2",
+      toolName: "浏览器",
+      permissions: "https://example.com",
+      justification: "任务「t」请求访问 https://example.com。",
+    },
+  ];
+  const next = dismissApproval(queue, "req-1");
+  assert.deepEqual(
+    next.map((item) => item.requestId),
+    ["req-2"],
+  );
+  assert.equal(dismissApproval(next, "missing"), next);
 });
 
 test("a task update for an unknown task id is a no-op", () => {

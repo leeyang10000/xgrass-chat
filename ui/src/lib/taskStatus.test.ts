@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   isLiveTaskStatus,
   isRunningTaskStatus,
+  isTerminalTaskStatus,
   taskStatusKey,
 } from "./taskStatus.ts";
 
@@ -21,6 +22,15 @@ test("the composer task list keeps working cards", () => {
   }
   assert.equal(isRunningTaskStatus("pending"), false);
   assert.equal(isRunningTaskStatus("completed"), false);
+});
+
+test("terminal task statuses stay sticky on dispatch cards", () => {
+  for (const status of ["interrupted", "completed", "failed"]) {
+    assert.equal(isTerminalTaskStatus(status), true, status);
+  }
+  for (const status of ["pending", "running", "working", "waiting_user", undefined]) {
+    assert.equal(isTerminalTaskStatus(status), false, String(status));
+  }
 });
 
 test("task cards map every settled status to its own label", () => {

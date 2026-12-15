@@ -70,6 +70,7 @@ import {
   assistantSteps,
   assistantText,
   bindQuestionAsk,
+  dismissApproval,
   dropEmptyLiveAssistants,
   finishThinking,
   jobToolStep,
@@ -760,6 +761,10 @@ export default function App() {
               rememberable: Boolean(event.rememberable),
             },
           ]);
+          break;
+
+        case "approval-dismiss":
+          setApprovalQueue((queue) => dismissApproval(queue, event.request_id));
           break;
 
         case "mode":

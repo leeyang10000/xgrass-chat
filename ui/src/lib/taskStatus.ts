@@ -28,3 +28,11 @@ export function isRunningTaskStatus(status: string): boolean {
 export function isLiveTaskStatus(status: string): boolean {
   return status === "pending" || isRunningTaskStatus(status);
 }
+
+/**
+ * Terminal statuses are sticky on a dispatch card: a late live event from the
+ * worker (for example `working` or `waiting_user`) must not revive them.
+ */
+export function isTerminalTaskStatus(status: string | undefined): boolean {
+  return status === "interrupted" || status === "completed" || status === "failed";
+}

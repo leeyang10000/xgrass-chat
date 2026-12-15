@@ -171,6 +171,8 @@ pub struct CuaShared {
     events: tokio::sync::broadcast::Sender<ChatEvent>,
     /// `(task_id, app identity) -> allowed`. Session-scoped and revocable.
     allowed: Mutex<HashMap<(i64, String), bool>>,
+    /// `task_id -> request_id` for consent prompts still waiting on the user.
+    pending: Mutex<HashMap<i64, String>>,
     /// `pid` -> stable identity learned from `list_apps` / `list_windows`.
     apps: Mutex<HashMap<String, String>>,
     /// Global `cuaAutoApprove == always`: allow without prompting.
@@ -198,6 +200,7 @@ impl CuaShared {
             approvals,
             events,
             allowed: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             apps: Mutex::new(HashMap::new()),
             auto_approve: AtomicBool::new(false),
             always_allow: Mutex::new(BTreeSet::new()),
@@ -352,6 +355,38 @@ impl CuaShared {
         self.allowed.lock().expect("cua consent lock").clear();
     }
 
+    fn clear_pending(&self, task_id: i64, request_id: &str) {
+        let mut pending = self.pending.lock().expect("cua pending lock");
+        if pending
+            .get(&task_id)
+            .is_some_and(|current| current == request_id)
+        {
+            pending.remove(&task_id);
+        }
+    }
+
+    /// Fail this task's pending desktop consent immediately. Called on every
+    /// interrupt so the worker cannot stay parked on a 120s consent wait.
+    pub fn fail_pending_for(&self, task_id: i64) {
+        let request_id = self
+            .pending
+            .lock()
+            .expect("cua pending lock")
+            .remove(&task_id);
+        let Some(request_id) = request_id else {
+            return;
+        };
+        if let Some(sender) = self
+            .approvals
+            .lock()
+            .expect("approvals lock")
+            .remove(&request_id)
+        {
+            let _ = sender.send(ApprovalDecision::Deny);
+        }
+        let _ = self.events.send(ChatEvent::ApprovalDismiss { request_id });
+    }
+
     /// Application identities currently allowed for some live task plus the
     /// persistent always-allow list. Shown in Settings.
     pub fn allowed_identities(&self) -> Vec<String> {
@@ -476,6 +511,7 @@ impl CuaShared {
 
     async fn ask_user(
         &self,
+        task_id: i64,
         task_name: &str,
         identity: &str,
         system_input: bool,
@@ -486,6 +522,10 @@ impl CuaShared {
             .lock()
             .expect("approvals lock")
             .insert(request_id.clone(), tx);
+        self.pending
+            .lock()
+            .expect("cua pending lock")
+            .insert(task_id, request_id.clone());
         let justification = if system_input {
             format!(
                 "任务「{task_name}」请求用真实键盘/鼠标操作 {identity}。这会直接影响你当前的桌面。"
@@ -506,6 +546,7 @@ impl CuaShared {
             rememberable: true,
         });
         let result = tokio::time::timeout(CONSENT_TIMEOUT, rx).await;
+        self.clear_pending(task_id, &request_id);
         match result {
             Ok(Ok(decision)) => decision,
             _ => {
@@ -696,7 +737,7 @@ impl ToolGate for CuaConsentGate {
         }
         let decision = self
             .shared
-            .ask_user(&self.task_name, &identity, system_input)
+            .ask_user(self.task_id, &self.task_name, &identity, system_input)
             .await;
         match decision {
             ApprovalDecision::Deny => {
@@ -1832,6 +1873,55 @@ mod tests {
             Some(true)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fail_pending_for_denies_cua_wait_and_dismisses_only_its_request() {
+        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let shared = Arc::new(CuaShared::new(approvals.clone(), events));
+        let waiter = {
+            let shared = shared.clone();
+            tokio::spawn(async move { shared.ask_user(42, "task", "app:calc", false).await })
+        };
+        let ChatEvent::ApprovalAsk { request_id, .. } =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected approval ask");
+        };
+        // A sandbox-shaped approval in the same registry must stay untouched.
+        let (sandbox_tx, mut sandbox_rx) = oneshot::channel();
+        approvals
+            .lock()
+            .unwrap()
+            .insert("sandbox-request".into(), sandbox_tx);
+
+        let started = Instant::now();
+        shared.fail_pending_for(42);
+        let decision = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("cua consent wait ignored interrupt")
+            .unwrap();
+        assert_eq!(decision, ApprovalDecision::Deny);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let ChatEvent::ApprovalDismiss {
+            request_id: dismissed,
+        } = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected approval dismiss");
+        };
+        assert_eq!(dismissed, request_id);
+        assert!(approvals.lock().unwrap().contains_key("sandbox-request"));
+        assert!(sandbox_rx.try_recv().is_err());
+        // Another task's interrupt is a no-op for this pending map.
+        shared.fail_pending_for(99);
     }
 
     #[tokio::test]

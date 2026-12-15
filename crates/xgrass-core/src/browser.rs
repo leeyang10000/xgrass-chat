@@ -166,10 +166,18 @@ pub struct BrowserRuntime {
     /// Serializes profile write-backs so two closing browsers never copy into
     /// the seed at the same time.
     commit_lock: Mutex<()>,
+    approvals: ApprovalRegistry,
+    events: broadcast::Sender<ChatEvent>,
+    /// `task_id -> request_id` for origin consent prompts still waiting.
+    pending: Arc<Mutex<HashMap<i64, String>>>,
 }
 
 impl BrowserRuntime {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(
+        data_dir: &Path,
+        approvals: ApprovalRegistry,
+        events: broadcast::Sender<ChatEvent>,
+    ) -> Self {
         let runtime = Self {
             data_dir: data_dir.to_path_buf(),
             layout: BrowserLayout::for_data_dir(data_dir),
@@ -177,9 +185,38 @@ impl BrowserRuntime {
             installing: AtomicBool::new(false),
             active_tasks: std::sync::atomic::AtomicUsize::new(0),
             commit_lock: Mutex::new(()),
+            approvals,
+            events,
+            pending: Arc::new(Mutex::new(HashMap::new())),
         };
         runtime.cleanup_stale_live();
         runtime
+    }
+
+    /// Shared pending-consent map handed to [`BrowserConsentGate`].
+    pub(crate) fn pending_requests(&self) -> Arc<Mutex<HashMap<i64, String>>> {
+        self.pending.clone()
+    }
+
+    /// Fail this task's pending browser consent immediately, mirroring CUA.
+    pub fn fail_pending_for(&self, task_id: i64) {
+        let request_id = self
+            .pending
+            .lock()
+            .expect("browser pending lock")
+            .remove(&task_id);
+        let Some(request_id) = request_id else {
+            return;
+        };
+        if let Some(sender) = self
+            .approvals
+            .lock()
+            .expect("approvals lock")
+            .remove(&request_id)
+        {
+            let _ = sender.send(ApprovalDecision::Deny);
+        }
+        let _ = self.events.send(ChatEvent::ApprovalDismiss { request_id });
     }
 
     /// Reserve one live-browser slot. Returns false at the cap.
@@ -909,6 +946,8 @@ pub struct BrowserConsentGate {
     db: Db,
     events: broadcast::Sender<ChatEvent>,
     approvals: ApprovalRegistry,
+    pending: Arc<Mutex<HashMap<i64, String>>>,
+    task_id: i64,
     task_name: String,
     last_origin: Mutex<Option<String>>,
     /// `origin -> allowed` for this task.
@@ -916,11 +955,14 @@ pub struct BrowserConsentGate {
 }
 
 impl BrowserConsentGate {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Arc<RwLock<Settings>>,
         db: Db,
         events: broadcast::Sender<ChatEvent>,
         approvals: ApprovalRegistry,
+        pending: Arc<Mutex<HashMap<i64, String>>>,
+        task_id: i64,
         task_name: String,
     ) -> Self {
         Self {
@@ -928,9 +970,21 @@ impl BrowserConsentGate {
             db,
             events,
             approvals,
+            pending,
+            task_id,
             task_name,
             last_origin: Mutex::new(None),
             session: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn clear_pending(&self, request_id: &str) {
+        let mut pending = self.pending.lock().expect("browser pending lock");
+        if pending
+            .get(&self.task_id)
+            .is_some_and(|current| current == request_id)
+        {
+            pending.remove(&self.task_id);
         }
     }
 
@@ -980,6 +1034,10 @@ impl BrowserConsentGate {
             .lock()
             .expect("approvals lock")
             .insert(request_id.clone(), tx);
+        self.pending
+            .lock()
+            .expect("browser pending lock")
+            .insert(self.task_id, request_id.clone());
         let _ = self.events.send(ChatEvent::ApprovalAsk {
             request_id: request_id.clone(),
             tool_name: "浏览器".into(),
@@ -988,7 +1046,9 @@ impl BrowserConsentGate {
             command: None,
             rememberable: true,
         });
-        match tokio::time::timeout(BROWSER_CONSENT_TIMEOUT, rx).await {
+        let result = tokio::time::timeout(BROWSER_CONSENT_TIMEOUT, rx).await;
+        self.clear_pending(&request_id);
+        match result {
             Ok(Ok(decision)) => decision,
             _ => {
                 self.approvals
@@ -1311,6 +1371,18 @@ mod tests {
         std::env::temp_dir().join(format!("xgrass-browser-{}", uuid::Uuid::new_v4()))
     }
 
+    fn test_runtime(data_dir: &Path) -> BrowserRuntime {
+        BrowserRuntime::new(
+            data_dir,
+            Arc::new(Mutex::new(HashMap::new())),
+            broadcast::channel(8).0,
+        )
+    }
+
+    fn pending_map() -> Arc<Mutex<HashMap<i64, String>>> {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
     fn install_fake_components(runtime: &BrowserRuntime) {
         std::fs::create_dir_all(
             runtime
@@ -1373,7 +1445,7 @@ mod tests {
     #[test]
     fn status_starts_not_installed_in_a_fresh_data_dir() {
         let dir = std::env::temp_dir().join(format!("xgrass-browser-{}", uuid::Uuid::new_v4()));
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         let status = runtime.status(None);
         assert_eq!(status.state, "not-installed");
         assert!(!status.ready());
@@ -1383,7 +1455,7 @@ mod tests {
     #[test]
     fn live_browser_slots_stop_at_the_cap() {
         let dir = std::env::temp_dir().join(format!("xgrass-browser-{}", uuid::Uuid::new_v4()));
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         assert!(runtime.try_reserve_slot());
         assert!(runtime.try_reserve_slot());
         assert!(!runtime.try_reserve_slot());
@@ -1484,7 +1556,7 @@ rl.on('line', (line) => {
     #[test]
     fn playwright_config_is_isolated_and_task_scoped() {
         let dir = temp_dir();
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         install_fake_components(&runtime);
         let task = dir.join("tasks/1");
         let config = runtime
@@ -1526,7 +1598,7 @@ rl.on('line', (line) => {
     #[test]
     fn playwright_config_uses_the_live_profile_directory() {
         let dir = temp_dir();
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         install_fake_components(&runtime);
         let task = dir.join("tasks/7");
         let live = runtime.layout().live_profile_dir(7);
@@ -1554,7 +1626,7 @@ rl.on('line', (line) => {
     #[test]
     fn cloning_the_seed_copies_logins_and_skips_caches() {
         let dir = temp_dir();
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         let seed = runtime.layout().profile_dir.clone();
         for kept in [
             "Default/Network/Cookies",
@@ -1610,7 +1682,7 @@ rl.on('line', (line) => {
     #[test]
     fn cloning_without_a_seed_creates_an_empty_profile_copy() {
         let dir = temp_dir();
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         let live = runtime.layout().live_profile_dir(1);
         runtime.clone_seed_to(&live).unwrap();
         assert!(runtime.layout().profile_dir.is_dir());
@@ -1621,7 +1693,7 @@ rl.on('line', (line) => {
     #[tokio::test]
     async fn both_persistent_browsers_write_back_and_the_later_close_overwrites() {
         let dir = temp_dir();
-        let runtime = Arc::new(BrowserRuntime::new(&dir));
+        let runtime = Arc::new(test_runtime(&dir));
         let seed = runtime.layout().profile_dir.clone();
         write_file(&seed.join("Default/Preferences"), "base");
         assert!(runtime.try_reserve_slot());
@@ -1666,7 +1738,7 @@ rl.on('line', (line) => {
     #[tokio::test]
     async fn isolated_task_browser_closes_without_touching_the_seed() {
         let dir = temp_dir();
-        let runtime = Arc::new(BrowserRuntime::new(&dir));
+        let runtime = Arc::new(test_runtime(&dir));
         let seed = runtime.layout().profile_dir.clone();
         write_file(&seed.join("Default/Preferences"), "base");
         assert!(runtime.try_reserve_slot());
@@ -1689,7 +1761,7 @@ rl.on('line', (line) => {
     #[tokio::test]
     async fn clear_profile_refuses_while_a_browser_is_live() {
         let dir = temp_dir();
-        let runtime = Arc::new(BrowserRuntime::new(&dir));
+        let runtime = Arc::new(test_runtime(&dir));
         let seed = runtime.layout().profile_dir.clone();
         write_file(&seed.join("Default/Cookies"), "cookie");
         let live = runtime.layout().live_profile_dir(4);
@@ -1718,7 +1790,7 @@ rl.on('line', (line) => {
         write_file(&layout.profile_live_root.join("12/Default/Cookies"), "x");
         write_file(&layout.profile_dir.join("SingletonLock"), "stale");
         write_file(&layout.profile_dir.join("Default/Cookies"), "saved");
-        let runtime = BrowserRuntime::new(&dir);
+        let runtime = test_runtime(&dir);
         assert!(!layout.profile_live_root.join("12").exists());
         assert!(!layout.profile_dir.join("SingletonLock").exists());
         assert!(runtime.layout().profile_dir.join("Default/Cookies").is_file());
@@ -1777,7 +1849,15 @@ rl.on('line', (line) => {
         let (dir, settings, db) = browser_gate_env(None);
         let (events, _rx) = broadcast::channel(8);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
-        let gate = BrowserConsentGate::new(settings, db, events, approvals, "task".into());
+        let gate = BrowserConsentGate::new(
+            settings,
+            db,
+            events,
+            approvals,
+            pending_map(),
+            1,
+            "task".into(),
+        );
         let mut args = json!({ "url": "https://example.com/start" });
         let call = browser_call(
             "mcp__playwright__browser_navigate",
@@ -1803,6 +1883,8 @@ rl.on('line', (line) => {
             db.clone(),
             events,
             approvals.clone(),
+            pending_map(),
+            1,
             "task".into(),
         );
         let ctx = browser_test_ctx();
@@ -1871,6 +1953,8 @@ rl.on('line', (line) => {
             db,
             events,
             approvals.clone(),
+            pending_map(),
+            1,
             "task".into(),
         );
         let ctx = browser_test_ctx();
@@ -1910,6 +1994,66 @@ rl.on('line', (line) => {
             .send(ApprovalDecision::Allow)
             .unwrap();
         assert!(task.await.unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fail_pending_for_denies_browser_origin_wait_and_dismisses_only_its_request() {
+        let (dir, settings, db) = browser_gate_env(Some("ask"));
+        let (events, mut rx) = broadcast::channel(8);
+        let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = BrowserRuntime::new(&dir, approvals.clone(), events.clone());
+        let gate = BrowserConsentGate::new(
+            settings,
+            db,
+            events,
+            approvals.clone(),
+            runtime.pending_requests(),
+            7,
+            "task".into(),
+        );
+        let ctx = browser_test_ctx();
+        let url = "https://example.com:8443/path";
+        let call = browser_call("mcp__playwright__browser_navigate", json!({ "url": url }));
+        let task = tokio::spawn(async move {
+            let mut args = json!({ "url": url });
+            gate.before(&ctx, &call, &mut args).await
+        });
+        let ChatEvent::ApprovalAsk { request_id, .. } =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected approval ask");
+        };
+        let (sandbox_tx, mut sandbox_rx) = oneshot::channel();
+        approvals
+            .lock()
+            .unwrap()
+            .insert("sandbox-request".into(), sandbox_tx);
+
+        runtime.fail_pending_for(7);
+        let outcome = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("browser consent wait ignored interrupt")
+            .unwrap();
+        let code = outcome.unwrap_err().error.map(|info| info.code);
+        assert_eq!(code.as_deref(), Some("USER_DENIED"));
+
+        let ChatEvent::ApprovalDismiss {
+            request_id: dismissed,
+        } = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected approval dismiss");
+        };
+        assert_eq!(dismissed, request_id);
+        assert!(approvals.lock().unwrap().contains_key("sandbox-request"));
+        assert!(sandbox_rx.try_recv().is_err());
+        runtime.fail_pending_for(99);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
