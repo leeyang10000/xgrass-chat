@@ -325,11 +325,21 @@ impl CuaShared {
     fn learn_apps(&self, text: &str) {
         let mut cache = self.apps.lock().expect("cua apps lock");
         if let Ok(value) = serde_json::from_str::<Value>(text) {
-            if let Some(apps) = value
+            // launch_app returns pid + executable/name at the top level *and* a
+            // windows array (same shape as list_windows). Prefer the top-level
+            // record so the consent key stays the executable, not a window title.
+            let apps: Vec<&Value> = if value.get("pid").is_some() {
+                vec![&value]
+            } else if let Some(apps) = value
                 .get("apps")
                 .and_then(Value::as_array)
                 .or_else(|| value.get("windows").and_then(Value::as_array))
             {
+                apps.iter().collect()
+            } else {
+                Vec::new()
+            };
+            if !apps.is_empty() {
                 for app in apps {
                     let Some(pid) = app
                         .get("pid")
@@ -344,6 +354,7 @@ impl CuaShared {
                         .or_else(|| app.get("bundle_id").and_then(Value::as_str))
                         .or_else(|| app.get("aumid").and_then(Value::as_str))
                         .or_else(|| app.get("name").and_then(Value::as_str))
+                        .or_else(|| app.get("app_name").and_then(Value::as_str))
                         .unwrap_or("unknown app");
                     cache.insert(pid.to_string(), format!("{label} (pid {pid})"));
                 }
@@ -514,12 +525,22 @@ impl ToolGate for CuaConsentGate {
                 ToolOutcome::failure(&call.name, code, message)
             })?;
 
-        // Bound accessibility reads like DSH: a full tree can be tens of
-        // thousands of elements, which no text model can use.
-        if tool == "get_window_state" {
-            if let Some(object) = arguments.as_object_mut() {
-                object.entry("max_elements").or_insert_with(|| json!(2000));
-                object.entry("max_depth").or_insert_with(|| json!(25));
+        // Keep reads lean by default: the driver already caps the window tree
+        // (250 elements) and we skip screenshots unless the caller opts in.
+        // Desktop captures are still capped at 1280 px to bound token cost.
+        if let Some(object) = arguments.as_object_mut() {
+            match tool.as_str() {
+                "get_window_state" => {
+                    object
+                        .entry("include_screenshot")
+                        .or_insert_with(|| json!(false));
+                }
+                "get_desktop_state" => {
+                    object
+                        .entry("max_image_dimension")
+                        .or_insert_with(|| json!(1280));
+                }
+                _ => {}
             }
         }
         let system_input = needs_system_input(&tool, arguments);
@@ -581,7 +602,9 @@ impl ToolGate for CuaConsentGate {
         outcome: ToolOutcome,
     ) -> ToolOutcome {
         if let Some(tool) = raw_tool(&call.name) {
-            if matches!(tool.as_str(), "list_apps" | "list_windows") && !outcome.is_error {
+            if matches!(tool.as_str(), "list_apps" | "list_windows" | "launch_app")
+                && !outcome.is_error
+            {
                 let text = outcome
                     .content
                     .iter()
@@ -1243,6 +1266,7 @@ mod tests {
             tokio::sync::broadcast::channel(1).0,
         );
         assert_eq!(shared.identity(&json!({})), "desktop");
+        assert_eq!(shared.identity(&json!({ "pid": 42 })), "pid:42");
         assert_eq!(
             shared.identity(&json!({ "bundle_id": "com.apple.Safari" })),
             "bundle_id:com.apple.Safari"
@@ -1253,6 +1277,30 @@ mod tests {
         assert_eq!(
             shared.identity(&json!({ "pid": 42 })),
             "C:\\Windows\\notepad.exe (pid 42)"
+        );
+    }
+
+    #[test]
+    fn learn_apps_prefers_launch_app_top_level_over_windows() {
+        let shared = test_shared();
+        shared.learn_apps(
+            r#"{"pid":42,"executable":"C:\\Windows\\notepad.exe","name":"Notepad","windows":[{"pid":42,"app_name":"Notepad","title":"Untitled - Notepad"}]}"#,
+        );
+        assert_eq!(
+            shared.identity(&json!({ "pid": 42 })),
+            "C:\\Windows\\notepad.exe (pid 42)"
+        );
+    }
+
+    #[test]
+    fn learn_apps_reads_list_windows_app_name() {
+        let shared = test_shared();
+        shared.learn_apps(
+            r#"{"windows":[{"pid":7,"app_name":"Calculator","title":"Calculator"}]}"#,
+        );
+        assert_eq!(
+            shared.identity(&json!({ "pid": 7 })),
+            "Calculator (pid 7)"
         );
     }
 
@@ -1270,6 +1318,42 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             tokio::sync::broadcast::channel(1).0,
         ))
+    }
+
+    fn test_ctx() -> ToolContext {
+        let root = std::env::temp_dir();
+        ToolContext {
+            call_id: "c1".into(),
+            cwd: root.clone(),
+            host: Arc::new(xgrass_harness::host::StdHostFs::new(&root)),
+            shell: Arc::new(xgrass_harness::host::StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        }
+    }
+
+    async fn authorized_args(
+        gate: &CuaConsentGate,
+        shared: &CuaShared,
+        name: &str,
+        args: Value,
+    ) -> Value {
+        use xgrass_harness::tool::ToolGate;
+        let mut args = args;
+        let identity = shared.identity(&args);
+        shared.remember(1, &identity, true);
+        gate.before(
+            &test_ctx(),
+            &ToolCallRequest {
+                id: "c1".into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+            &mut args,
+        )
+        .await
+        .unwrap();
+        args
     }
 
     async fn denied_code(gate: &CuaConsentGate, name: &str, args: Value) -> Option<String> {
@@ -1313,6 +1397,75 @@ mod tests {
                 .await
                 .as_deref(),
             Some("SYSTEM_INPUT_DENIED")
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_defaults_get_window_state_to_no_screenshot_and_driver_tree_caps() {
+        let shared = test_shared();
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let args = authorized_args(
+            &gate,
+            &shared,
+            "mcp__cua-driver__get_window_state",
+            json!({ "pid": 42 }),
+        )
+        .await;
+        assert_eq!(args.get("include_screenshot"), Some(&json!(false)));
+        assert!(args.get("max_elements").is_none(), "{args}");
+        assert!(args.get("max_depth").is_none(), "{args}");
+    }
+
+    #[tokio::test]
+    async fn gate_keeps_caller_screenshot_and_element_overrides() {
+        let shared = test_shared();
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let args = authorized_args(
+            &gate,
+            &shared,
+            "mcp__cua-driver__get_window_state",
+            json!({ "pid": 42, "include_screenshot": true, "max_elements": 500 }),
+        )
+        .await;
+        assert_eq!(args.get("include_screenshot"), Some(&json!(true)));
+        assert_eq!(args.get("max_elements"), Some(&json!(500)));
+    }
+
+    #[tokio::test]
+    async fn gate_caps_desktop_capture_dimension() {
+        let shared = test_shared();
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let args = authorized_args(
+            &gate,
+            &shared,
+            "mcp__cua-driver__get_desktop_state",
+            json!({}),
+        )
+        .await;
+        assert_eq!(args.get("max_image_dimension"), Some(&json!(1280)));
+    }
+
+    #[tokio::test]
+    async fn after_learns_launch_app_identity() {
+        let shared = test_shared();
+        let gate = CuaConsentGate::new(shared.clone(), 1, "task".into(), false);
+        let outcome = gate
+            .after(
+                &test_ctx(),
+                &ToolCallRequest {
+                    id: "c1".into(),
+                    name: "mcp__cua-driver__launch_app".into(),
+                    arguments: "{}".into(),
+                },
+                ToolOutcome::success(
+                    r#"{"pid":42,"executable":"C:\\Windows\\notepad.exe","name":"Notepad","windows":[{"pid":42,"app_name":"Notepad","title":"Untitled - Notepad"}]}"#,
+                ),
+            )
+            .await;
+        assert!(!outcome.is_error);
+        assert_eq!(
+            shared.identity(&json!({ "pid": 42 })),
+            "C:\\Windows\\notepad.exe (pid 42)"
         );
     }
 

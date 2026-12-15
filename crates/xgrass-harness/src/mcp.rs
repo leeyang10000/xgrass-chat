@@ -1071,10 +1071,24 @@ impl McpManager {
             }
         }
         if let Some(structured) = result.structured_content {
-            let text = serde_json::to_string_pretty(&structured)
-                .unwrap_or_else(|_| structured.to_string());
-            blocks.push(ContentBlock::text(text.clone()));
-            error_text.push(text);
+            // cua-driver's snapshot tools already put the snapshot_id, element
+            // tokens and tree/diff text in the text block; the structured copy
+            // is the same payload again as pretty JSON.
+            let duplicate_cua_snapshot = server == "cua-driver"
+                && result.is_error != Some(true)
+                && matches!(
+                    tool,
+                    "get_window_state" | "get_desktop_state" | "run_steps"
+                )
+                && blocks
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { .. }));
+            if !duplicate_cua_snapshot {
+                let text = serde_json::to_string_pretty(&structured)
+                    .unwrap_or_else(|_| structured.to_string());
+                blocks.push(ContentBlock::text(text.clone()));
+                error_text.push(text);
+            }
         }
         if result.is_error == Some(true) {
             return Err(if error_text.is_empty() {
@@ -1846,6 +1860,105 @@ rl.on('line', (line) => {
             .flatten()
             .count();
         assert_eq!(saved, 1);
+        manager.shutdown().await;
+        drop(manager);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn call_tool_blocks_dedups_cua_snapshot_structured_content() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("xgrass-mcp-cua-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = dir.join("cua-mcp.js");
+        std::fs::write(
+            &server,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', (line) => {
+  let request;
+  try { request = JSON.parse(line); } catch { return; }
+  const id = request.id;
+  if (request.method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: {
+      protocolVersion: '2025-06-18', capabilities: { tools: {} },
+      serverInfo: { name: 'cua-fake', version: '1.0.0' }
+    }});
+  } else if (request.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id, result: { tools: [{
+      name: 'get_window_state', description: 'Read window', inputSchema: { type: 'object', properties: {} }
+    }]}});
+  } else if (request.method === 'tools/call') {
+    const args = request.params && request.params.arguments || {};
+    if (args.fail) {
+      send({ jsonrpc: '2.0', id, result: {
+        isError: true,
+        content: [{ type: 'text', text: 'tool failed' }],
+        structuredContent: { snapshot_id: 's9', detail: 'structured secret' }
+      }});
+      return;
+    }
+    send({ jsonrpc: '2.0', id, result: {
+      content: [{ type: 'text', text: 'snapshot_id=s1 element_token s1:1\n- Window' }],
+      structuredContent: { snapshot_id: 's1', tree_markdown: '- Window', elements_complete: true }
+    }});
+  } else if (id !== undefined) {
+    send({ jsonrpc: '2.0', id, result: {} });
+  }
+});
+"#,
+        )
+        .unwrap();
+        let events: McpEventSink = Arc::new(|_| {});
+        let config = |name: &str| McpServerConfig {
+            name: name.into(),
+            transport: McpTransport::Stdio {
+                command: "node".into(),
+                args: vec![server.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+                remove_env: BTreeSet::new(),
+                cwd: Some(dir.clone()),
+            },
+        };
+        let manager = Arc::new(McpManager::new(
+            vec![config("cua-driver"), config("playwright")],
+            events,
+        ));
+        manager.load_tools("cua-driver").await.unwrap();
+        manager.load_tools("playwright").await.unwrap();
+
+        let blocks = manager
+            .call_tool_blocks("cua-driver", "get_window_state", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let text = blocks[0].as_text().unwrap();
+        assert!(text.contains("snapshot_id=s1"), "{text}");
+        assert!(!text.contains("tree_markdown"), "{text}");
+
+        let blocks = manager
+            .call_tool_blocks("playwright", "get_window_state", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        let texts: Vec<&str> = blocks.iter().filter_map(ContentBlock::as_text).collect();
+        assert!(texts[1].contains("tree_markdown"), "{texts:?}");
+
+        let error = manager
+            .call_tool_blocks("cua-driver", "get_window_state", json!({ "fail": true }))
+            .await
+            .unwrap_err();
+        assert!(error.contains("tool failed"), "{error}");
+        assert!(error.contains("structured secret"), "{error}");
+
         manager.shutdown().await;
         drop(manager);
         let _ = std::fs::remove_dir_all(&dir);
