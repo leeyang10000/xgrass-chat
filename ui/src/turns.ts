@@ -156,6 +156,22 @@ export function assistantText(assistant: AssistantEntry): string {
   return text;
 }
 
+/** True when the row carries no visible reply, process step, card or artifact. */
+export function isEmptyAssistant(assistant: AssistantEntry): boolean {
+  return (
+    assistantText(assistant).length === 0 &&
+    assistantSteps(assistant).length === 0 &&
+    assistant.cards.length === 0 &&
+    assistant.planCards.length === 0 &&
+    assistant.taskCards.length === 0 &&
+    assistant.taskReports.length === 0 &&
+    assistant.presented.length === 0 &&
+    (assistant.workspaceChanges?.length ?? 0) === 0 &&
+    assistant.citations.length === 0 &&
+    !assistant.error
+  );
+}
+
 /** A new process group opens after a reply (or at the start of the turn). */
 function ensureProcess(blocks: TurnBlock[]): TurnBlock[] {
   const last = blocks[blocks.length - 1];
@@ -478,6 +494,24 @@ export function liveAssistantIndex(entries: Entry[]): number {
     if (entry.kind === "assistant" && entry.live && !entry.finalized) return index;
   }
   return -1;
+}
+
+/**
+ * Remove empty live rows left behind by late stream events. Settled rows stay
+ * even when empty so an explicit interruption or error is still visible.
+ */
+export function dropEmptyLiveAssistants(entries: Entry[]): Entry[] {
+  let changed = false;
+  const next = entries.filter((entry) => {
+    const emptyLive =
+      entry.kind === "assistant" &&
+      entry.live &&
+      !entry.finalized &&
+      isEmptyAssistant(entry);
+    if (emptyLive) changed = true;
+    return !emptyLive;
+  });
+  return changed ? next : entries;
 }
 
 /** The newest assistant row, whether it is still streaming or already settled. */

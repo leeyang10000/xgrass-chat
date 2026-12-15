@@ -70,6 +70,7 @@ import {
   assistantSteps,
   assistantText,
   bindQuestionAsk,
+  dropEmptyLiveAssistants,
   finishThinking,
   jobToolStep,
   liveAssistantIndex,
@@ -409,16 +410,20 @@ export default function App() {
     if (pending.length === 0) return;
     pendingDeltasRef.current = [];
     setEntries((previous) =>
-      withLiveAssistant(previous, (assistant) => {
-        let next = assistant;
-        for (const chunk of pending) {
-          next =
-            chunk.kind === "text"
-              ? appendText(next, chunk.delta)
-              : appendThinking(next, chunk.delta);
-        }
-        return next;
-      }),
+      withLiveAssistant(
+        previous,
+        (assistant) => {
+          let next = assistant;
+          for (const chunk of pending) {
+            next =
+              chunk.kind === "text"
+                ? appendText(next, chunk.delta)
+                : appendThinking(next, chunk.delta);
+          }
+          return next;
+        },
+        false,
+      ),
     );
     scheduleTranscriptFollow();
   }, [scheduleTranscriptFollow]);
@@ -706,27 +711,38 @@ export default function App() {
 
         case "thinking-start":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => startThinking(assistant)),
+            withLiveAssistant(
+              previous,
+              (assistant) => startThinking(assistant),
+              false,
+            ),
           );
           break;
 
         case "thinking-end":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => finishThinking(assistant)),
+            withLiveAssistant(
+              previous,
+              (assistant) => finishThinking(assistant),
+              false,
+            ),
           );
           break;
 
         case "context-inject":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) =>
-              pushInject(assistant, {
-                kind: "inject",
-                id: uid("inject"),
-                producer: event.producer,
-                label: event.label,
-                form: event.form,
-                text: event.text,
-              }),
+            withLiveAssistant(
+              previous,
+              (assistant) =>
+                pushInject(assistant, {
+                  kind: "inject",
+                  id: uid("inject"),
+                  producer: event.producer,
+                  label: event.label,
+                  form: event.form,
+                  text: event.text,
+                }),
+              false,
             ),
           );
           break;
@@ -833,8 +849,11 @@ export default function App() {
           const report = event.task_report;
           const changes = workspaceChangesFromRecord(event.workspace_changes);
           setEntries((previous) => {
+            // A late stream event may have left an empty live row after the
+            // dispatch card; drop it before appending the report row.
+            const cleaned = dropEmptyLiveAssistants(previous);
             // The dispatch card stays on its own row and only flips status.
-            const withCard = updateTaskCardEntry(previous, event.task_id, {
+            const withCard = updateTaskCardEntry(cleaned, event.task_id, {
               status:
                 report?.status === "failed"
                   ? "failed"
@@ -907,29 +926,35 @@ export default function App() {
 
         case "tool-start":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) =>
-              startTool(assistant, {
-                kind: "tool",
-                id: event.tool_call_id,
-                name: event.tool_name,
-                args: event.args || {},
-                content: "",
-                isError: false,
-                running: true,
-                details: null,
-              }),
+            withLiveAssistant(
+              previous,
+              (assistant) =>
+                startTool(assistant, {
+                  kind: "tool",
+                  id: event.tool_call_id,
+                  name: event.tool_name,
+                  args: event.args || {},
+                  content: "",
+                  isError: false,
+                  running: true,
+                  details: null,
+                }),
+              false,
             ),
           );
           break;
 
         case "tool-update":
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) =>
-              updateTool(assistant, event.tool_call_id, (step) => ({
-                ...step,
-                content: event.text || step.content,
-                args: event.args || step.args,
-              })),
+            withLiveAssistant(
+              previous,
+              (assistant) =>
+                updateTool(assistant, event.tool_call_id, (step) => ({
+                  ...step,
+                  content: event.text || step.content,
+                  args: event.args || step.args,
+                })),
+              false,
             ),
           );
           break;
@@ -944,28 +969,32 @@ export default function App() {
           const citations = citationsFromDetails(event.details);
           const taskCards = taskCardsFromDetails(event.details);
           setEntries((previous) =>
-            withLiveAssistant(previous, (assistant) => {
-              const next = updateTool(assistant, event.tool_call_id, (step) => ({
-                ...step,
-                content: event.content || step.content,
-                isError: Boolean(event.is_error),
-                running: false,
-                details: event.details || step.details,
-                ask: undefined,
-              }));
-              const withSchedule = schedule ? addCard(next, schedule) : next;
-              const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
-              const withTasks = taskCards.reduce(addTaskCard, withPlan);
-              const withFiles =
-                presented.length > 0
-                  ? addPresentedFiles(withTasks, presented)
-                  : withTasks;
-              if (citations.length === 0) return withFiles;
-              const merged = mergeCitations(withFiles.citations, citations);
-              return merged === withFiles.citations
-                ? withFiles
-                : { ...withFiles, citations: merged };
-            }),
+            withLiveAssistant(
+              previous,
+              (assistant) => {
+                const next = updateTool(assistant, event.tool_call_id, (step) => ({
+                  ...step,
+                  content: event.content || step.content,
+                  isError: Boolean(event.is_error),
+                  running: false,
+                  details: event.details || step.details,
+                  ask: undefined,
+                }));
+                const withSchedule = schedule ? addCard(next, schedule) : next;
+                const withPlan = planCard ? addPlanCard(withSchedule, planCard) : withSchedule;
+                const withTasks = taskCards.reduce(addTaskCard, withPlan);
+                const withFiles =
+                  presented.length > 0
+                    ? addPresentedFiles(withTasks, presented)
+                    : withTasks;
+                if (citations.length === 0) return withFiles;
+                const merged = mergeCitations(withFiles.citations, citations);
+                return merged === withFiles.citations
+                  ? withFiles
+                  : { ...withFiles, citations: merged };
+              },
+              false,
+            ),
           );
           break;
         }
@@ -978,7 +1007,11 @@ export default function App() {
             // the turn into a separate card.
             const step = jobToolStep(event.job);
             return liveAssistantIndex(previous) !== -1
-              ? withLiveAssistant(previous, (assistant) => startTool(assistant, step))
+              ? withLiveAssistant(
+                  previous,
+                  (assistant) => startTool(assistant, step),
+                  false,
+                )
               : withLatestAssistant(previous, (assistant) => startTool(assistant, step));
           });
           break;
@@ -1024,15 +1057,12 @@ export default function App() {
 
         case "error":
           setEntries((previous) =>
-            withLiveAssistant(
-              previous,
-              (assistant) => ({
-                ...assistant,
-                error: event.log_path
-                  ? `${event.message}\n${event.log_path}`
-                  : event.message,
-              }),
-            ),
+            withLatestAssistant(previous, (assistant) => ({
+              ...assistant,
+              error: event.log_path
+                ? `${event.message}\n${event.log_path}`
+                : event.message,
+            })),
           );
           break;
 
@@ -1042,7 +1072,7 @@ export default function App() {
           );
           setEntries((previous) =>
             withLiveAssistant(
-              previous,
+              dropEmptyLiveAssistants(previous),
               (assistant) => {
                 const produced =
                   assistantText(assistant).trim().length > 0 ||
@@ -1160,6 +1190,14 @@ export default function App() {
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
+  }, [running]);
+
+  // A run that has stopped must never keep an empty live assistant on screen.
+  // The row painted by launch() while running stays untouched because the
+  // effect skips while the run is active.
+  useEffect(() => {
+    if (running) return;
+    setEntries((previous) => dropEmptyLiveAssistants(previous));
   }, [running]);
 
   // A confirmed desktop screenshot arrives as a name + id; Rust keeps the

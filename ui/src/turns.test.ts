@@ -4,6 +4,7 @@ import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
   addTaskCard,
   addTaskReport,
+  appendText,
   appendThinking,
   applyContextUsage,
   applyDoneUsage,
@@ -11,13 +12,16 @@ import {
   applyTodo,
   bindQuestionAsk,
   continueLatestAssistant,
+  dropEmptyLiveAssistants,
   newAssistant,
   settleQuestionAsk,
   settleSubagent,
   startContinuedTurn,
+  startThinking,
   startTool,
   updateTaskCard,
   withLatestAssistant,
+  withLiveAssistant,
 } from "./turns.ts";
 import type { AssistantEntry, Entry, ToolStep } from "./types";
 
@@ -528,4 +532,147 @@ test("a user row after the settled assistant opens a fresh assistant for the nex
   assert.notEqual(second.id, first.id);
   // The new row is timed from the user prompt, not from subscribe time.
   assert.equal(second.startedAt, 1);
+});
+
+test("withLiveAssistant create=false never opens a ghost row when no live turn exists", () => {
+  const settled: Entry = { ...newAssistant(), live: false, finalized: true };
+  const entries: Entry[] = [settled];
+  const next = withLiveAssistant(
+    entries,
+    (assistant) =>
+      startTool(assistant, {
+        kind: "tool",
+        id: "t1",
+        name: "bash",
+        args: {},
+        content: "",
+        isError: false,
+        running: true,
+      }),
+    false,
+  );
+  assert.equal(next, entries);
+  assert.equal(next.length, 1);
+  assert.equal(assistantAt(next, 0).live, false);
+
+  const empty: Entry[] = [];
+  assert.deepEqual(
+    withLiveAssistant(empty, (assistant) => startThinking(assistant), false),
+    [],
+  );
+});
+
+test("dropEmptyLiveAssistants only removes empty live rows", () => {
+  const emptyLive = newAssistant();
+  const thinking = startThinking(newAssistant());
+  const withText = appendText(newAssistant(), "hello");
+  const withTool = startTool(newAssistant(), {
+    kind: "tool",
+    id: "t1",
+    name: "bash",
+    args: {},
+    content: "",
+    isError: false,
+    running: true,
+  });
+  const settledEmpty: Entry = { ...newAssistant(), live: false, finalized: true };
+  const settledWithContent: Entry = {
+    ...appendText(newAssistant(), "done"),
+    live: false,
+    finalized: true,
+  };
+  const liveWithError: Entry = { ...newAssistant(), error: "send failed" };
+  const entries: Entry[] = [
+    emptyLive,
+    thinking,
+    withText,
+    withTool,
+    settledEmpty,
+    settledWithContent,
+    liveWithError,
+  ];
+  const next = dropEmptyLiveAssistants(entries);
+  assert.deepEqual(
+    next.map((entry) => (entry as AssistantEntry).id),
+    [
+      thinking.id,
+      withText.id,
+      withTool.id,
+      (settledEmpty as AssistantEntry).id,
+      (settledWithContent as AssistantEntry).id,
+      (liveWithError as AssistantEntry).id,
+    ],
+  );
+  assert.equal(next.includes(emptyLive), false);
+  assert.equal(next.includes(settledEmpty), true);
+
+  const stable: Entry[] = [thinking, withText, settledEmpty];
+  assert.equal(dropEmptyLiveAssistants(stable), stable);
+});
+
+test("a report follows the dispatch card once an empty live row is dropped", () => {
+  const dispatch: AssistantEntry = {
+    ...addTaskCard(
+      assistantWith({
+        kind: "tool",
+        id: "t1",
+        name: "dispatch_task",
+        args: { sub_agent_id: 1, task: "write a report" },
+        content: "queued",
+        isError: false,
+        running: false,
+      }),
+      {
+        taskId: 7,
+        sessionId: "s1",
+        subAgentId: 1,
+        subAgentName: "agent-1",
+        classId: 2,
+        className: "worker",
+        task: "write a report",
+        status: "running",
+      },
+    ),
+    live: false,
+    finalized: true,
+  };
+  const ghost = newAssistant();
+  const entries: Entry[] = [dispatch, ghost];
+
+  // The subagent-report path first drops the ghost row, flips the dispatch
+  // card, then appends its own settled report row.
+  const cleaned = dropEmptyLiveAssistants(entries);
+  const withCard = cleaned.map((entry) =>
+    entry.kind === "assistant" && entry.id === dispatch.id
+      ? updateTaskCard(entry, 7, { status: "completed" })
+      : entry,
+  );
+  const reportEntry = addTaskReport(
+    { ...newAssistant(), live: false, finalized: true, stopReason: "stop" },
+    {
+      taskId: 7,
+      subAgentId: 1,
+      subAgentName: "agent-1",
+      task: "write a report",
+      summary: "report summary",
+      status: "completed",
+    },
+  );
+  const next = [...withCard, reportEntry];
+
+  assert.equal(next.length, 2);
+  const first = assistantAt(next, 0);
+  const second = assistantAt(next, 1);
+  assert.equal(first.id, dispatch.id);
+  assert.equal(first.taskCards[0]?.status, "completed");
+  assert.equal(first.live, false);
+  assert.equal(second.taskReports[0]?.taskId, 7);
+  assert.equal(second.live, false);
+  assert.equal(
+    next.some(
+      (entry) =>
+        entry.kind === "assistant" && entry.live && !entry.finalized,
+    ),
+    false,
+  );
 });
