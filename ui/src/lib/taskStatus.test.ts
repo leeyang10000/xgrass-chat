@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isLiveTaskStatus, taskStatusKey } from "./taskStatus.ts";
+import {
+  isLiveTaskStatus,
+  isRunningTaskStatus,
+  taskStatusKey,
+} from "./taskStatus.ts";
 
 test("only live task statuses offer the interrupt action", () => {
-  for (const status of ["pending", "running", "waiting_user"]) {
+  for (const status of ["pending", "running", "working", "waiting_user"]) {
     assert.equal(isLiveTaskStatus(status), true, status);
   }
   for (const status of ["completed", "failed", "interrupted", "sleeping"]) {
@@ -11,7 +15,16 @@ test("only live task statuses offer the interrupt action", () => {
   }
 });
 
+test("the composer task list keeps working cards", () => {
+  for (const status of ["running", "working", "waiting_user"]) {
+    assert.equal(isRunningTaskStatus(status), true, status);
+  }
+  assert.equal(isRunningTaskStatus("pending"), false);
+  assert.equal(isRunningTaskStatus("completed"), false);
+});
+
 test("task cards map every settled status to its own label", () => {
+  assert.equal(taskStatusKey("working"), "task.status.working");
   assert.equal(taskStatusKey("completed"), "task.status.completed");
   assert.equal(taskStatusKey("failed"), "task.status.failed");
   assert.equal(taskStatusKey("interrupted"), "task.status.interrupted");

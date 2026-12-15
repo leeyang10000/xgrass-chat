@@ -429,8 +429,6 @@ export const en: Record<LocaleKey, string> = {
   "task.open": "Open",
   "task.interrupt": "Interrupt",
   "task.cuaActive": "AI is controlling your computer",
-  "task.cuaStop": "Stop control",
-  "task.cuaStopHint": "Stop the desktop action and ask the worker to wrap up.",
   "task.interruptPrompt": "Interrupt task “{title}”? The running round stops or wraps up according to the General setting.",
   "task.interrupting": "Interrupting…",
   "task.confirmInterrupt": "Confirm interrupt",

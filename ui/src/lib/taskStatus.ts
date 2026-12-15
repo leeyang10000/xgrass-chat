@@ -10,11 +10,21 @@ export function taskStatusKey(status: string): string {
 }
 
 /**
+ * Statuses that still occupy the composer task list. `working` is the live
+ * wire value workers emit; `running` is the SQLite status at dispatch.
+ */
+export function isRunningTaskStatus(status: string): boolean {
+  return (
+    status === "running" ||
+    status === "working" ||
+    status === "waiting_user"
+  );
+}
+
+/**
  * Whether a task still has a live slot or a queued run. Only these statuses
  * offer the card's interrupt action; a settled card must never show it.
  */
 export function isLiveTaskStatus(status: string): boolean {
-  return (
-    status === "pending" || status === "running" || status === "waiting_user"
-  );
+  return status === "pending" || isRunningTaskStatus(status);
 }

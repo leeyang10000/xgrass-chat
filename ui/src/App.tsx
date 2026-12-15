@@ -33,6 +33,7 @@ import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
+import { isRunningTaskStatus } from "./lib/taskStatus";
 import { takeScreenshotCrop } from "./lib/screenshot";
 import {
   DEFAULT_COLLAPSE_TIMING,
@@ -258,8 +259,8 @@ export default function App() {
       if (entry.kind !== "assistant") continue;
       for (const card of entry.taskCards) byId.set(card.taskId, card);
     }
-    return Array.from(byId.values()).filter(
-      (card) => card.status === "running" || card.status === "waiting_user",
+    return Array.from(byId.values()).filter((card) =>
+      isRunningTaskStatus(card.status),
     );
   }, [entries]);
   const [running, setRunning] = useState(false);

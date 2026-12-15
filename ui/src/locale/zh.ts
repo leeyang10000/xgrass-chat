@@ -429,8 +429,6 @@ export const zh = {
   "task.open": "打开",
   "task.interrupt": "中断",
   "task.cuaActive": "AI 正在控制你的电脑",
-  "task.cuaStop": "停止操作",
-  "task.cuaStopHint": "停止桌面操作，并让子智能体收尾。",
   "task.interruptPrompt": "中断任务「{title}」？正在执行的一轮会按通用设置停止或收尾。",
   "task.interrupting": "中断中…",
   "task.confirmInterrupt": "确认中断",

@@ -12,10 +12,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
+#[cfg(unix)]
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, Tool as McpTool};
 use rmcp::service::RunningService;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+#[cfg(windows)]
+use rmcp::transport::async_rw::AsyncRwTransport;
+#[cfg(unix)]
+use rmcp::transport::TokioChildProcess;
+use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Map, Value};
 
@@ -199,66 +204,468 @@ fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
 /// Spawn one stdio MCP server in its own process tree.
 ///
 /// The browser server is `node`, which spawns Chromium; killing only the direct
-/// child leaves `chrome.exe` behind. `process-wrap` gives us a whole-tree
-/// primitive on both platforms:
-/// - Windows: a Job Object with kill-on-close, so the Chromium children die
-///   with the node process even if it crashes;
-/// - Unix: a dedicated process group killed as a unit.
+/// child leaves `chrome.exe` behind. Both platforms use a whole-tree primitive:
+/// - Windows: `CreateProcessW` with `CREATE_NO_WINDOW | CREATE_SUSPENDED` and a
+///   hidden `STARTUPINFOEXW`, assigned to a kill-on-close Job Object before the
+///   main thread is resumed;
+/// - Unix: `process-wrap`'s dedicated process group killed as a unit.
 ///
-/// `KillOnDrop` covers a dropped future (cancel/steering) in addition to
-/// `RunningService::cancel`.
+/// The Windows path cannot go through `tokio::process::Command` because it does
+/// not expose `STARTUPINFO.wShowWindow`; without `STARTF_USESHOWWINDOW` +
+/// `SW_HIDE`, Windows 11 may still surface the default Windows Terminal host.
 fn spawn_stdio(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     remove_env: &BTreeSet<String>,
     cwd: Option<&Path>,
-) -> std::io::Result<TokioChildProcess> {
-    let mut wrap = CommandWrap::with_new(command, |process| {
-        process.args(args);
-        process.envs(env);
-        for name in remove_env {
-            process.env_remove(name);
-        }
-        if let Some(cwd) = cwd {
-            process.current_dir(cwd);
-        }
-        #[cfg(windows)]
-        {
-            process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-    });
-    // `JobObject` needs `KillOnDrop` registered to get the job's kill-on-close
-    // limit; `CreationFlags` keeps the console window hidden. JobObject
-    // rewrites creation flags from the CreationFlags wrapper, so it has to be
-    // registered after it and must see CREATE_NO_WINDOW itself.
+) -> std::io::Result<StdioChildProcess> {
     #[cfg(windows)]
     {
-        use process_wrap::tokio::{CreationFlags, JobObject};
-        use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
-        wrap.wrap(CreationFlags(PROCESS_CREATION_FLAGS(0x0800_0000)));
-        wrap.wrap(JobObject);
+        let (transport, job, stderr) =
+            windows_stdio::spawn_hidden(command, args, env, remove_env, cwd)?;
+        drain_stderr(stderr);
+        Ok(StdioChildProcess { transport, job })
     }
     #[cfg(unix)]
     {
-        wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
-    }
-    wrap.wrap(KillOnDrop);
-    // Pipe stderr so the child never inherits (or attaches to) a console
-    // handle; drain it in the background so a chatty server cannot block.
-    let (transport, stderr) = TokioChildProcess::builder(wrap)
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(stderr) = stderr {
-        tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(target: "xgrass::mcp", stderr = %line, "MCP server stderr");
+        let mut wrap = CommandWrap::with_new(command, |process| {
+            process.args(args);
+            process.envs(env);
+            for name in remove_env {
+                process.env_remove(name);
+            }
+            if let Some(cwd) = cwd {
+                process.current_dir(cwd);
             }
         });
+        wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
+        wrap.wrap(KillOnDrop);
+        let (transport, stderr) = TokioChildProcess::builder(wrap)
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(stderr) = stderr {
+            drain_stderr(stderr);
+        }
+        Ok(StdioChildProcess { transport })
     }
-    Ok(transport)
+}
+
+fn drain_stderr(stderr: tokio::process::ChildStderr) {
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tracing::debug!(target: "xgrass::mcp", stderr = %line, "MCP server stderr");
+        }
+    });
+}
+
+/// Stdio transport that owns its child process tree. `RunningService::cancel`
+/// closes the transport, and dropping it also kills the whole tree on Windows.
+struct StdioChildProcess {
+    #[cfg(windows)]
+    transport: AsyncRwTransport<
+        RoleClient,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStdin,
+    >,
+    #[cfg(windows)]
+    job: windows_stdio::JobGuard,
+    #[cfg(unix)]
+    transport: TokioChildProcess,
+}
+
+impl Transport<RoleClient> for StdioChildProcess {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        Transport::send(&mut self.transport, item)
+    }
+
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<RoleClient>>> + Send
+    {
+        Transport::receive(&mut self.transport)
+    }
+
+    fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        async move {
+            Transport::close(&mut self.transport).await?;
+            #[cfg(windows)]
+            self.job.terminate();
+            Ok(())
+        }
+    }
+}
+
+/// Hidden, console-less stdio spawn on Windows.
+///
+/// `rmcp`'s `TokioChildProcess` calls `CommandWrap::spawn()` (we verified the
+/// wrapper hooks run), but `tokio::process::Command` on stable Rust has no way
+/// to set `STARTUPINFO.wShowWindow`. `process-wrap`'s `JobObject` wrapper also
+/// rewrites creation flags from its own `CreationFlags` wrapper, so a flag set
+/// outside it can be dropped. Creating the process directly with
+/// `CreateProcessW` lets us pass the exact flags and `STARTUPINFOEXW` below,
+/// and assign the still-suspended child to the Job Object before resuming it.
+#[cfg(windows)]
+mod windows_stdio {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    use rmcp::transport::async_rw::AsyncRwTransport;
+    use rmcp::RoleClient;
+    use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+    };
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+        ResumeThread, TerminateProcess, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS,
+        PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        STARTUPINFOW, STARTUPINFOW_FLAGS,
+    };
+
+    /// `CREATE_NO_WINDOW` must survive process creation: the suspended child is
+    /// associated with the kill-on-close Job Object and then resumed by us, so
+    /// no wrapper can rewrite these flags afterwards.
+    pub(super) const HIDDEN_CREATION_FLAGS: PROCESS_CREATION_FLAGS = PROCESS_CREATION_FLAGS(
+        CREATE_NO_WINDOW.0
+            | CREATE_SUSPENDED.0
+            | CREATE_UNICODE_ENVIRONMENT.0
+            | EXTENDED_STARTUPINFO_PRESENT.0,
+    );
+
+    /// `STARTF_USESHOWWINDOW` + `SW_HIDE` (0), matching the sandbox exec path.
+    pub(super) const HIDDEN_SHOW_WINDOW: u16 = 0;
+    pub(super) const HIDDEN_STARTUP_FLAGS: STARTUPINFOW_FLAGS =
+        STARTUPINFOW_FLAGS(STARTF_USESHOWWINDOW.0 | STARTF_USESTDHANDLES.0);
+
+    fn owned_handle(handle: HANDLE) -> OwnedHandle {
+        // SAFETY: the Win32 call returned a valid owned handle.
+        unsafe { OwnedHandle::from_raw_handle(handle.0) }
+    }
+
+    fn win_handle(handle: &OwnedHandle) -> HANDLE {
+        HANDLE(handle.as_raw_handle())
+    }
+
+    /// A Job Object whose last handle closing terminates every process in it.
+    pub(super) struct JobGuard {
+        job: OwnedHandle,
+    }
+
+    impl JobGuard {
+        pub(super) fn terminate(&self) {
+            // SAFETY: `job` is a live Job Object handle we own.
+            let _ = unsafe { TerminateJobObject(win_handle(&self.job), 1) };
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    struct AttributeList {
+        list: LPPROC_THREAD_ATTRIBUTE_LIST,
+        // Backing storage must stay alive for as long as `list` is used.
+        _buffer: Vec<usize>,
+    }
+
+    impl Drop for AttributeList {
+        fn drop(&mut self) {
+            // SAFETY: initialized by `InitializeProcThreadAttributeList`.
+            unsafe { DeleteProcThreadAttributeList(self.list) };
+        }
+    }
+
+    fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+        let mut read = HANDLE::default();
+        let mut write = HANDLE::default();
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: windows::core::BOOL(1),
+        };
+        // SAFETY: all pointers are valid for the duration of the call.
+        unsafe { CreatePipe(&mut read, &mut write, Some(&attributes), 0) }
+            .map_err(io::Error::other)?;
+        Ok((owned_handle(read), owned_handle(write)))
+    }
+
+    fn clear_inherit(handle: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: `handle` is a valid handle we own.
+        unsafe {
+            SetHandleInformation(
+                win_handle(handle),
+                HANDLE_FLAG_INHERIT.0,
+                HANDLE_FLAGS(0),
+            )
+        }
+        .map_err(io::Error::other)
+    }
+
+    /// Build a full Unicode environment block from the parent environment plus
+    /// the per-server overrides/removals.
+    fn environment_block(
+        env: &BTreeMap<String, String>,
+        remove_env: &BTreeSet<String>,
+    ) -> Vec<u16> {
+        let removed = |name: &OsStr| {
+            remove_env
+                .iter()
+                .any(|removed| name.to_string_lossy().eq_ignore_ascii_case(removed))
+        };
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(name, _)| !removed(name))
+            .collect();
+        for (name, value) in env {
+            vars.retain(|(existing, _)| {
+                !existing.to_string_lossy().eq_ignore_ascii_case(name)
+            });
+            vars.push((OsString::from(name), OsString::from(value)));
+        }
+        vars.sort_by(|left, right| {
+            left.0
+                .to_string_lossy()
+                .to_uppercase()
+                .cmp(&right.0.to_string_lossy().to_uppercase())
+        });
+        let mut block = Vec::new();
+        for (name, value) in vars {
+            block.extend(name.encode_wide());
+            block.push('=' as u16);
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn append_quoted(arg: &OsStr, output: &mut Vec<u16>) {
+        let text = arg.to_string_lossy();
+        let needs_quotes = text.is_empty()
+            || text
+                .chars()
+                .any(|ch| matches!(ch, ' ' | '\t' | '"'));
+        if !needs_quotes {
+            output.extend(text.encode_utf16());
+            return;
+        }
+        output.push('"' as u16);
+        let mut backslashes = 0usize;
+        for ch in text.chars() {
+            match ch {
+                '\\' => {
+                    backslashes += 1;
+                    output.push('\\' as u16);
+                }
+                '"' => {
+                    for _ in 0..=backslashes {
+                        output.push('\\' as u16);
+                    }
+                    backslashes = 0;
+                    output.push('"' as u16);
+                }
+                other => {
+                    backslashes = 0;
+                    let mut buffer = [0u16; 2];
+                    output.extend_from_slice(other.encode_utf16(&mut buffer));
+                }
+            }
+        }
+        for _ in 0..backslashes {
+            output.push('\\' as u16);
+        }
+        output.push('"' as u16);
+    }
+
+    fn command_line(command: &str, args: &[String]) -> Vec<u16> {
+        let mut line = Vec::new();
+        append_quoted(OsStr::new(command), &mut line);
+        for arg in args {
+            line.push(' ' as u16);
+            append_quoted(OsStr::new(arg), &mut line);
+        }
+        line.push(0);
+        line
+    }
+
+    pub(super) fn spawn_hidden(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        remove_env: &BTreeSet<String>,
+        cwd: Option<&Path>,
+    ) -> io::Result<(
+        AsyncRwTransport<RoleClient, ChildStdout, ChildStdin>,
+        JobGuard,
+        ChildStderr,
+    )> {
+        // SAFETY: null name/attributes create an anonymous job.
+        let job_raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+            .map_err(io::Error::other)?;
+        let job = owned_handle(job_raw);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `limits` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        unsafe {
+            SetInformationJobObject(
+                win_handle(&job),
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .map_err(io::Error::other)?;
+
+        // Child ends stay inheritable; parent ends must not leak into the child.
+        let (child_stdin, parent_stdin) = create_pipe()?;
+        let (parent_stdout, child_stdout) = create_pipe()?;
+        let (parent_stderr, child_stderr) = create_pipe()?;
+        clear_inherit(&parent_stdin)?;
+        clear_inherit(&parent_stdout)?;
+        clear_inherit(&parent_stderr)?;
+
+        let mut line = command_line(command, args);
+        let mut environment = environment_block(env, remove_env);
+        let cwd_wide = cwd.map(|path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        });
+        let cwd_ptr = cwd_wide
+            .as_ref()
+            .map_or(PCWSTR::null(), |wide| PCWSTR(wide.as_ptr()));
+
+        let child_handles = [
+            win_handle(&child_stdin),
+            win_handle(&child_stdout),
+            win_handle(&child_stderr),
+        ];
+        let mut attribute_size = 0usize;
+        // First call sizes the opaque attribute list and is expected to fail.
+        let _ = unsafe {
+            InitializeProcThreadAttributeList(None, 1, None, &mut attribute_size)
+        };
+        if attribute_size == 0 {
+            return Err(io::Error::other(
+                "InitializeProcThreadAttributeList failed to report a size",
+            ));
+        }
+        let mut attribute_buffer =
+            vec![0usize; attribute_size.div_ceil(size_of::<usize>())];
+        let attribute_list =
+            LPPROC_THREAD_ATTRIBUTE_LIST(attribute_buffer.as_mut_ptr() as *mut c_void);
+        // SAFETY: buffer is sized from the first call and suitably aligned.
+        unsafe {
+            InitializeProcThreadAttributeList(
+                Some(attribute_list),
+                1,
+                None,
+                &mut attribute_size,
+            )
+        }
+        .map_err(io::Error::other)?;
+        let attributes = AttributeList {
+            list: attribute_list,
+            _buffer: attribute_buffer,
+        };
+        // Only our three stdio handles are inherited, never the host console or
+        // another MCP server's pipes.
+        unsafe {
+            UpdateProcThreadAttribute(
+                attributes.list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(child_handles.as_ptr() as *const c_void),
+                size_of::<[HANDLE; 3]>(),
+                None,
+                None,
+            )
+        }
+        .map_err(io::Error::other)?;
+
+        let mut startup = STARTUPINFOW::default();
+        startup.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.dwFlags = HIDDEN_STARTUP_FLAGS;
+        startup.wShowWindow = HIDDEN_SHOW_WINDOW;
+        startup.hStdInput = child_handles[0];
+        startup.hStdOutput = child_handles[1];
+        startup.hStdError = child_handles[2];
+        let startup_ex = STARTUPINFOEXW {
+            StartupInfo: startup,
+            lpAttributeList: attributes.list,
+        };
+        let mut process_info = unsafe { std::mem::zeroed::<PROCESS_INFORMATION>() };
+        // SAFETY: all pointers reference live buffers for the duration of the
+        // call; the child starts suspended so it can join the job first.
+        unsafe {
+            CreateProcessW(
+                None,
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                true,
+                HIDDEN_CREATION_FLAGS,
+                Some(environment.as_mut_ptr() as *const c_void),
+                cwd_ptr,
+                &startup_ex as *const STARTUPINFOEXW as *const STARTUPINFOW,
+                &mut process_info,
+            )
+        }
+        .map_err(io::Error::other)?;
+
+        let process = owned_handle(process_info.hProcess);
+        let thread = owned_handle(process_info.hThread);
+        // The child now owns its pipe ends; close our copies.
+        drop(child_stdin);
+        drop(child_stdout);
+        drop(child_stderr);
+
+        if let Err(error) =
+            unsafe { AssignProcessToJobObject(win_handle(&job), win_handle(&process)) }
+        {
+            let _ = unsafe { TerminateProcess(win_handle(&process), 1) };
+            return Err(io::Error::other(error));
+        }
+        if unsafe { ResumeThread(win_handle(&thread)) } == u32::MAX {
+            let error = io::Error::last_os_error();
+            let _ = unsafe { TerminateJobObject(win_handle(&job), 1) };
+            return Err(error);
+        }
+        drop(thread);
+        drop(process);
+
+        let stdin = ChildStdin::from_std(std::process::ChildStdin::from(parent_stdin))?;
+        let stdout = ChildStdout::from_std(std::process::ChildStdout::from(parent_stdout))?;
+        let stderr = ChildStderr::from_std(std::process::ChildStderr::from(parent_stderr))?;
+        let transport = AsyncRwTransport::new(stdout, stdin);
+        Ok((transport, JobGuard { job }, stderr))
+    }
 }
 
 /// Event reported when a server's tool set changes.
@@ -1186,6 +1593,40 @@ mod tests {
             McpTransport::Sse { url, .. } if url.contains("example.test/sse")
         )));
         assert!(configs.iter().any(|config| config.name == "explicit"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mcp_spawn_keeps_no_window_and_hides_startup() {
+        use windows::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+        };
+        let flags = windows_stdio::HIDDEN_CREATION_FLAGS;
+        assert!(flags.contains(CREATE_NO_WINDOW));
+        assert!(flags.contains(CREATE_SUSPENDED));
+        // JobObject must not be able to clear CREATE_NO_WINDOW (0x08000000).
+        assert_eq!(flags.0 & 0x0800_0000, 0x0800_0000);
+        let startup = windows_stdio::HIDDEN_STARTUP_FLAGS;
+        assert!(startup.contains(STARTF_USESHOWWINDOW));
+        assert!(startup.contains(STARTF_USESTDHANDLES));
+        assert_eq!(windows_stdio::HIDDEN_SHOW_WINDOW, 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mcp_spawn_hidden_runs_a_console_child() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let (transport, job, stderr) = windows_stdio::spawn_hidden(
+            "cmd.exe",
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            None,
+        )
+        .expect("spawn hidden cmd");
+        drop(stderr);
+        drop(transport);
+        drop(job);
     }
 
     #[test]

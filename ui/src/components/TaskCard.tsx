@@ -69,20 +69,6 @@ export function TaskCard({ card }: { card: TaskCardModel }) {
             </span>
           </span>
         </button>
-        {card.capabilityActive && card.capability === "cua" ? (
-          <button
-            type="button"
-            className="task-card-interrupt"
-            title={t("task.cuaStopHint")}
-            onClick={(event) => {
-              event.stopPropagation();
-              setError("");
-              setConfirming(true);
-            }}
-          >
-            {t("task.cuaStop")}
-          </button>
-        ) : null}
         {live ? (
           <button
             type="button"
