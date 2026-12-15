@@ -451,10 +451,18 @@ impl Tool for SendSubagentTool {
             .await
         {
             Ok(value) => {
-                let card = value.get("taskCard").cloned();
+                let cards = value
+                    .get("taskCards")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .or_else(|| value.get("taskCard").cloned().map(|card| vec![card]))
+                    .unwrap_or_default();
                 let mut outcome = output(value);
-                if let Some(card) = card {
-                    outcome = outcome.with_meta(json!({ "taskCard": card }));
+                if let Some(first) = cards.first().cloned() {
+                    outcome = outcome.with_meta(json!({
+                        "taskCards": cards,
+                        "taskCard": first,
+                    }));
                 }
                 // Delivery or a fresh task hands the turn to the worker; the
                 // lead has nothing left to do until it reports back.
@@ -686,7 +694,9 @@ mod tests {
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["taskId"], 31);
         assert_eq!(value["resumed"], true);
-        assert_eq!(outcome.meta.unwrap()["taskCard"]["taskId"], 31);
+        let meta = outcome.meta.unwrap();
+        assert_eq!(meta["taskCard"]["taskId"], 31);
+        assert_eq!(meta["taskCards"][0]["taskId"], 31);
     }
 
     #[tokio::test]

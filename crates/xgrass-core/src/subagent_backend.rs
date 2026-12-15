@@ -371,6 +371,15 @@ impl SubAgentRuntime {
         })
     }
 
+    /// Full task card for an existing task, used by follow-up deliveries so the
+    /// current assistant turn can render the same card again.
+    fn task_card_for(&self, task_id: i64) -> Result<Value, String> {
+        let task = self.classes.get_task(task_id)?;
+        let sub = self.classes.get_sub_agent(task.sub_agent_id)?;
+        let class = self.classes.get_class(task.class_id)?;
+        Ok(self.task_card(&task, &sub, &class))
+    }
+
     /// The completion card published with a worker report: the dispatch card
     /// plus the worker's summary title/markdown, the settled status and the
     /// sources the child gathered while working.
@@ -1253,13 +1262,18 @@ impl SubagentBackend for SubAgentRuntime {
                 "text": message,
             }),
         });
-        Ok(json!({
+        let mut value = json!({
             "subAgentId": sub_agent_id,
             "delivered": true,
             "mode": mode,
             "taskId": task_id,
             "message": message,
-        }))
+        });
+        if let Ok(card) = self.task_card_for(task_id) {
+            value["taskCard"] = card.clone();
+            value["taskCards"] = json!([card]);
+        }
+        Ok(value)
     }
 
     async fn interrupt(&self, sub_agent_id: i64) -> Result<Value, String> {
@@ -1474,7 +1488,8 @@ impl SubAgentRuntime {
         self.dispatch(sub_agent_id, message).await
     }
 
-    /// Start a resumed task without creating a task card or a task row.
+    /// Reopen a resumed task without creating a task row, and return the same
+    /// task card so the current assistant turn shows it running again.
     fn resume_delivery(
         self: &Arc<Self>,
         task: &TaskRecord,
@@ -1483,10 +1498,8 @@ impl SubAgentRuntime {
         mode: &str,
     ) -> Result<Value, String> {
         self.resume_interrupted(task, session_id, message)?;
-        // `start_child` already emitted the Subagent event that flips the
-        // existing card to running. No `taskCard` here: the resumed task must
-        // not look like a freshly dispatched one on a new transcript row.
         let task = self.classes.get_task(task.id)?;
+        let card = self.task_card_for(task.id)?;
         Ok(json!({
             "subAgentId": task.sub_agent_id,
             "delivered": true,
@@ -1495,6 +1508,8 @@ impl SubAgentRuntime {
             "taskId": task.id,
             "status": task.status,
             "message": message,
+            "taskCard": card.clone(),
+            "taskCards": [card],
         }))
     }
 

@@ -223,14 +223,20 @@ fn spawn_stdio(
         if let Some(cwd) = cwd {
             process.current_dir(cwd);
         }
+        #[cfg(windows)]
+        {
+            process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
     });
     // `JobObject` needs `KillOnDrop` registered to get the job's kill-on-close
-    // limit; `CreationFlags` keeps the console window hidden.
+    // limit; `CreationFlags` keeps the console window hidden. JobObject
+    // rewrites creation flags from the CreationFlags wrapper, so it has to be
+    // registered after it and must see CREATE_NO_WINDOW itself.
     #[cfg(windows)]
     {
         use process_wrap::tokio::{CreationFlags, JobObject};
-        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-        wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
+        use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
+        wrap.wrap(CreationFlags(PROCESS_CREATION_FLAGS(0x0800_0000)));
         wrap.wrap(JobObject);
     }
     #[cfg(unix)]

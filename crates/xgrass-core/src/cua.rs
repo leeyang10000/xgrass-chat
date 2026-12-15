@@ -1118,15 +1118,22 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<(), String> {
         command.arg("-xzf");
     }
     hide_windows_console(&mut command);
-    let status = command
+    let output = command
         .arg(archive)
         .arg("-C")
         .arg(destination)
         .stdin(Stdio::null())
-        .status()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|error| format!("run tar: {error}"))?;
-    if !status.success() {
-        return Err(format!("tar failed for {}", archive.display()));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            return Err(format!("tar failed for {}", archive.display()));
+        }
+        return Err(format!("tar failed for {}: {detail}", archive.display()));
     }
     Ok(())
 }

@@ -7898,7 +7898,15 @@ mod tests {
         assert_eq!(result["taskId"], task_id);
         assert_eq!(result["resumed"], true);
         assert_eq!(result["status"], "running");
-        assert!(result.get("taskCard").is_none());
+        let card = &result["taskCard"];
+        assert_eq!(card["taskId"], task_id);
+        assert_eq!(card["subAgentId"], sub.id);
+        assert_eq!(card["subAgentName"], "agent-1");
+        assert_eq!(card["classId"], class.id);
+        assert_eq!(card["className"], "worker");
+        assert_eq!(card["task"], "写周报");
+        assert_eq!(card["status"], "running");
+        assert_eq!(result["taskCards"][0], card.clone());
 
         let task = service.inner.classes.get_task(task_id).unwrap();
         assert_eq!(task.status, "running");
@@ -7914,6 +7922,55 @@ mod tests {
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].id, task_id);
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, task_id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_live_send_returns_the_full_task_card() {
+        let (service, root) = test_service("live-send-task-card").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, _, _) = test_worker_runtime(&service);
+
+        let dispatched = runtime.dispatch(sub.id, "打开浏览器查天气").await.unwrap();
+        let task_id = dispatched["taskId"].as_i64().expect("task id");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.test_live_state(sub.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker never started");
+
+        let result = runtime
+            .deliver(sub.id, Some(task_id), "改用 Edge 完成", "now")
+            .await
+            .unwrap();
+        assert_eq!(result["delivered"], true);
+        assert_eq!(result["taskId"], task_id);
+        let card = &result["taskCard"];
+        assert_eq!(card["taskId"], task_id);
+        assert_eq!(card["subAgentId"], sub.id);
+        assert_eq!(card["subAgentName"], "agent-1");
+        assert_eq!(card["classId"], class.id);
+        assert_eq!(card["className"], "worker");
+        assert_eq!(card["task"], "打开浏览器查天气");
+        assert_eq!(card["status"], "running");
+        assert!(card.get("provider").is_some());
+        assert!(card.get("model").is_some());
+        assert_eq!(result["taskCards"][0], card.clone());
+        assert_eq!(card, &dispatched["taskCard"]);
 
         runtime.stop_subagent(sub.id);
         wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, task_id).await;
