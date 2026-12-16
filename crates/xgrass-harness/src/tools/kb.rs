@@ -86,7 +86,7 @@ fn failure(tool: &str, error: KbError) -> ToolOutcome {
         "errorCode": error.code,
         "next_steps": {
             "summary": error.message,
-            "options": ["Check the arguments and retry the call"]
+            "options": ["Fix the arguments and retry once"]
         }
     });
     ToolOutcome::failure(

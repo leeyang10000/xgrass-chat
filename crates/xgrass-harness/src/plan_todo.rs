@@ -560,7 +560,7 @@ impl Tool for TodoWriteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "todo_write",
-            "Update the task checklist. New lists need at least two items. Use merge to update existing ids and cancelled to drop an item from the checklist.",
+            "Update the task checklist. New lists need at least two items. Use merge to update existing ids and cancelled to drop an item from the checklist. Skip it for one- or two-step work; use it when there are 3 or more real steps.",
             json!({
                 "type": "object",
                 "properties": {
@@ -987,6 +987,12 @@ mod tests {
             .contains("Use a different test."));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn todo_description_limits_use_to_multistep_work() {
+        let tool = TodoWriteTool::new(Arc::new(MemoryTodoStore::new()));
+        assert!(tool.schema().description.contains("3 or more real steps"));
     }
 
     #[tokio::test]

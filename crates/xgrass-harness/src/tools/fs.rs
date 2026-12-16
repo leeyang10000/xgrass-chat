@@ -82,7 +82,7 @@ impl Tool for ReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "read",
-            "Read a text file as line-numbered content. PDF, DOCX, XLSX and PPTX files are converted to text by the bundled Python runtime; use `read_image` for images.",
+            "Read a text file as line-numbered content. PDF, DOCX, XLSX and PPTX files are converted to text by the bundled Python runtime; use `read_image` for images. For a large file pass `offset` and `limit` to read just the range you need. The line-number prefix is not part of the file; never include it in `edit` or `apply_patch` text.",
             json!({
                 "type": "object",
                 "properties": {
@@ -281,7 +281,7 @@ impl Tool for WriteTool {
     fn schema(&self) -> ToolSchema {
         sandboxed_schema(
             "write",
-            "Create or fully replace a UTF-8 text file.",
+            "Create a new file or deliberately replace one completely. For changes to an existing file prefer `edit` or `apply_patch`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -324,7 +324,7 @@ impl Tool for EditTool {
     fn schema(&self) -> ToolSchema {
         sandboxed_schema(
             "edit",
-            "Edit an existing UTF-8 text file by replacing literal text.",
+            "Edit an existing UTF-8 text file by replacing literal text. Read the file first. `old_string` must match exactly, including whitespace and indentation, and be unique: add surrounding lines when it is not.",
             json!({
                 "type": "object",
                 "properties": {
@@ -435,7 +435,7 @@ impl Tool for ApplyPatchTool {
     fn schema(&self) -> ToolSchema {
         sandboxed_schema(
             "apply_patch",
-            "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions.",
+            "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions. Context lines must match the current file exactly. Operations run in order and stop at the first failure: each file is written whole or not at all, but files applied before the failure stay changed. If it fails, re-read that region once and resubmit only the failed file and the ones after it, never the whole patch.",
             json!({
                 "type": "object",
                 "properties": {
@@ -455,9 +455,23 @@ impl Tool for ApplyPatchTool {
             Ok(operations) => operations,
             Err(message) => return ToolOutcome::failure("apply_patch", "PATCH_INVALID", message),
         };
+        let mut applied: Vec<String> = Vec::new();
         for operation in operations {
-            if let Err(message) = apply_operation(ctx, &operation).await {
-                return ToolOutcome::failure("apply_patch", "PATCH_FAILED", message);
+            match apply_operation(ctx, &operation).await {
+                Ok(()) => applied.push(operation_path(&operation)),
+                Err(message) => {
+                    let note = if applied.is_empty() {
+                        "No earlier operation in this patch was applied.".to_string()
+                    } else {
+                        format!("Already applied, do not resend: {}.", applied.join(", "))
+                    };
+                    let message = message.strip_suffix('.').unwrap_or(&message);
+                    return ToolOutcome::failure(
+                        "apply_patch",
+                        "PATCH_FAILED",
+                        format!("{message}. {note}"),
+                    );
+                }
             }
         }
         ToolOutcome::success("Applied patch")
@@ -496,6 +510,13 @@ enum PatchOp {
         move_to: Option<String>,
         hunks: Vec<Hunk>,
     },
+}
+
+fn operation_path(operation: &PatchOp) -> String {
+    match operation {
+        PatchOp::Add { path, .. } | PatchOp::Delete { path } => path.clone(),
+        PatchOp::Update { path, move_to, .. } => move_to.clone().unwrap_or_else(|| path.clone()),
+    }
 }
 
 struct Hunk {
@@ -881,6 +902,49 @@ mod tests {
         );
         assert!(!dir.join("two.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_failure_names_operations_that_already_applied() {
+        let dir = root();
+        let patch = "*** Begin Patch\n*** Add File: first.txt\n+ok\n*** Update File: missing.txt\n@@\n-old\n+new\n*** End Patch";
+        let outcome = ApplyPatchTool
+            .execute(&ctx(&dir), json!({ "input": patch }))
+            .await;
+        let reason = outcome.error.unwrap().reason.unwrap();
+        assert!(reason.contains("Already applied"), "{reason}");
+        assert!(reason.contains("first.txt"), "{reason}");
+        assert!(dir.join("first.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_failure_on_first_operation_says_none_applied() {
+        let dir = root();
+        let patch = "*** Begin Patch\n*** Update File: missing.txt\n@@\n-old\n+new\n*** End Patch";
+        let outcome = ApplyPatchTool
+            .execute(&ctx(&dir), json!({ "input": patch }))
+            .await;
+        let reason = outcome.error.unwrap().reason.unwrap();
+        assert!(reason.contains("No earlier operation"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coding_tool_descriptions_guide_selection_and_edits() {
+        assert!(ReadTool
+            .schema()
+            .description
+            .contains("line-number prefix is not part of the file"));
+        assert!(WriteTool
+            .schema()
+            .description
+            .contains("prefer `edit` or `apply_patch`"));
+        assert!(EditTool.schema().description.contains("must match exactly"));
+        assert!(ApplyPatchTool
+            .schema()
+            .description
+            .contains("Context lines must match"));
     }
 
     #[tokio::test]

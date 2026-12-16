@@ -25,7 +25,7 @@ impl Tool for GlobTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "glob",
-            "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result is sampled across top-level entries and reports where the complete list was saved.",
+            "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result is sampled across top-level entries and reports where the complete list was saved. Prefer this over find or grep in the shell, and run independent searches in the same message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -134,7 +134,7 @@ impl Tool for GrepTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "grep",
-            "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+            "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved. Prefer this over find or grep in the shell, and run independent searches in the same message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -362,6 +362,12 @@ mod tests {
         std::fs::write(dir.join("src/b.js"), "alpha\n").unwrap();
         std::fs::write(dir.join(".hidden/c.ts"), "alpha\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn search_tool_descriptions_encourage_parallel_preferred_searches() {
+        assert!(GrepTool.schema().description.contains("same message"));
+        assert!(GlobTool.schema().description.contains("same message"));
     }
 
     #[tokio::test]

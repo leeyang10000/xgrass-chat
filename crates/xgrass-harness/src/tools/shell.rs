@@ -55,7 +55,7 @@ impl Tool for BashTool {
     fn schema(&self) -> ToolSchema {
         shell_schema(
             "bash",
-            "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
+            "Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Do not use it to read or edit files (use `read`, `grep`, `glob`, `edit`); use it for builds, tests, git inspection and scripts. Avoid interactive commands; set `timeoutMs` for slow builds. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
             self.jobs.is_some(),
         )
     }
@@ -70,7 +70,7 @@ impl Tool for PwshTool {
     fn schema(&self) -> ToolSchema {
         shell_schema(
             "pwsh",
-            "Execute a PowerShell command (`pwsh -Command`) and return its stdout/stderr. Each call runs in a fresh pwsh process; pass `workdir` instead of using `cd`. Paths use native Windows form (`C:\\...`); read environment variables with `$env:NAME`. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. On Windows a force-killed command settles as `[exit code: 1]` without a signal marker; treat it as an interruption, not a command failure. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
+            "Execute a PowerShell command (`pwsh -Command`) and return its stdout/stderr. Each call runs in a fresh pwsh process; pass `workdir` instead of using `cd`. Paths use native Windows form (`C:\\...`); read environment variables with `$env:NAME`. Do not use it to read or edit files (use `read`, `grep`, `glob`, `edit`); use it for builds, tests, git inspection and scripts. Avoid interactive commands; set `timeoutMs` for slow builds. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. On Windows a force-killed command settles as `[exit code: 1]` without a signal marker; treat it as an interruption, not a command failure. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
             self.jobs.is_some(),
         )
     }
@@ -493,6 +493,18 @@ mod tests {
         assert!(outcome.is_error);
         assert_eq!(outcome.error.unwrap().code, "EXIT_CODE");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_tool_descriptions_steer_file_work_to_file_tools() {
+        assert!(BashTool::default()
+            .schema()
+            .description
+            .contains("Do not use it to read or edit files"));
+        assert!(PwshTool::default()
+            .schema()
+            .description
+            .contains("Do not use it to read or edit files"));
     }
 
     #[cfg(unix)]

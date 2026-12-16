@@ -42,7 +42,7 @@ impl Tool for SummaryTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "summary",
-            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. This call completes the task. If the task produced a reusable class improvement, strongly prefer calling promote right after; otherwise stop here and do not call promote.",
+            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. This call completes the task: call no other tool after it, except `promote` in the same message when the task produced a reusable class improvement. Call it only when every requested part is done, or the parts not done are listed in the markdown with the reason.",
             json!({
                 "type": "object",
                 "properties": {
@@ -195,10 +195,11 @@ mod tests {
             .description
             .contains("matched to the task's requested depth"));
         assert!(schema.description.contains("This call completes the task"));
+        assert!(schema.description.contains("call no other tool after it"));
         assert!(schema
             .description
-            .contains("strongly prefer calling promote"));
-        assert!(schema.description.contains("do not call promote"));
+            .contains("except `promote` in the same message"));
+        assert!(schema.description.contains("reusable class improvement"));
         let summary = schema.parameters["properties"]["summary"]["description"]
             .as_str()
             .unwrap_or_default();

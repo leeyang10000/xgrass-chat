@@ -85,7 +85,7 @@ impl Tool for PresentTool {
                 Err(error) => {
                     let message = match error.code {
                         FileErrorCode::NotFound => format!(
-                            "Cannot present {path}: file not found. Check the path, create the file if needed, and retry."
+                            "Cannot present {path}: file not found. Check the path, create the file if needed, and retry once."
                         ),
                         _ => format!("Cannot present {path}: {}", error.message),
                     };

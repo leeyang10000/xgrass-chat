@@ -124,6 +124,7 @@ fn task_workspace_prompt(task_dir: &Path, workdir: &Path) -> String {
 /// created before them still inherit them.
 fn compose_worker_system_prompt(
     class_prompt: &str,
+    tools: &[String],
     skills_prompt: &str,
     task_dir: &Path,
     workdir: &Path,
@@ -131,7 +132,7 @@ fn compose_worker_system_prompt(
 ) -> String {
     format!(
         "{class_prompt}\n\n{}\n\n{}\n\n{skills_prompt}{capabilities}",
-        crate::chat::worker_delivery_rules(),
+        crate::chat::worker_delivery_rules(tools),
         task_workspace_prompt(task_dir, workdir),
     )
 }
@@ -172,8 +173,10 @@ fn capability_prompt(settings: &Settings, class: &ClassRecord) -> String {
              `close` closes one. Playwright acts only on the current tab, so call `browser_tabs` \
              with `list` or `select` before acting on another site's tab, and do not carelessly \
              close a tab you just logged in to.\n\
-             - Prefer `browser_snapshot` for reading a page; snapshot again after each action \
-             instead of guessing. Use a screenshot only when this model can view images.\n\
+             - Prefer `browser_snapshot` for reading a page. Snapshot again only when you need \
+             the new page state: batch the clicks and fills you can predict, and skip the \
+             snapshot when the previous one already shows your next target. Use a screenshot only \
+             when this model can view images.\n\
              - Clicking and submitting are not reversible. Unless the task explicitly asks for it, \
              do not submit orders, send messages, delete data, or accept legal terms.\n\
              - Stop and use `ask_user_question` at a login, captcha or 2FA wall. Never try to \
@@ -847,6 +850,7 @@ impl SubAgentRuntime {
         };
         let system_prompt = compose_worker_system_prompt(
             &class.system_prompt,
+            &class.tools,
             &xgrass_harness::skills::format_skills_for_system_prompt(
                 &class_skill_catalog(&class).skills,
             ),
@@ -2472,8 +2476,13 @@ mod tests {
     fn spawn_overlay_adds_delivery_rules_and_the_task_dir_to_existing_classes() {
         let workdir = Path::new("/work");
         let task_dir = task_workspace_dir(workdir, 12);
+        let tools: Vec<String> = ["edit", "apply_patch", "write", "todo_write"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
         let prompt = compose_worker_system_prompt(
             "class prompt for weather-fetch-2",
+            &tools,
             "## Skills\n",
             &task_dir,
             workdir,
@@ -2485,6 +2494,8 @@ mod tests {
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(prompt.contains("The lead chat shows your `summary`"));
         assert!(prompt.contains("overrides any report or briefing template"));
+        assert!(prompt.contains("Working efficiently:"));
+        assert!(prompt.contains("Coding and file changes"));
         assert!(prompt.contains("Task workspace:"));
         assert!(prompt.contains(&task_dir.display().to_string()));
         assert!(prompt.contains("You may read anywhere under `/work`"));
@@ -2561,6 +2572,14 @@ mod tests {
         };
         let prompt = capability_prompt(&settings, &class);
         assert!(prompt.contains("browser_tabs"), "{prompt}");
+        assert!(
+            prompt.contains("Snapshot again only when you need the new page state"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("snapshot again after each action"),
+            "{prompt}"
+        );
         assert!(prompt.contains("everyday Chrome"), "{prompt}");
         assert!(prompt.contains("closes last"), "{prompt}");
         assert!(prompt.contains("remembered across tasks"), "{prompt}");

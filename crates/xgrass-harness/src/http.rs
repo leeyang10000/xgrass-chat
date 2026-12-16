@@ -44,7 +44,8 @@ pub fn build(proxy: Option<&str>) -> Result<Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("xgrass/", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = proxy.map(str::trim).filter(|value| !value.is_empty()) {
-        let proxy = reqwest::Proxy::all(proxy).map_err(|error| format!("代理地址无效：{error}"))?;
+        let proxy = reqwest::Proxy::all(proxy)
+            .map_err(|error| format!("invalid proxy address: {error}"))?;
         builder = builder.proxy(proxy);
     } else {
         // Without this reqwest would still pick up HTTP_PROXY from the
