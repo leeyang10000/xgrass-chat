@@ -92,6 +92,8 @@ export interface SettingsView {
   busySend?: string | null;
   /** After `dispatch_task`: `wait` for the reports or `continue` immediately. */
   afterDispatch?: string | null;
+  /** How dispatched tasks run: `parallel` (different sub-agents together) or `serial` (one at a time). */
+  multiTask?: string | null;
   /** Tasks a crash left unfinished: `stop` (mark interrupted) or `continue`. */
   onCrashTasks?: string | null;
   /** Interrupting a live worker: `stop` (cancel) or `message` (ask it to wrap up). */
@@ -265,6 +267,7 @@ export interface AppearanceInput {
   locale?: string;
   busySend?: string;
   afterDispatch?: string;
+  multiTask?: string;
   onCrashTasks?: string;
   onInterrupt?: string;
   imageRead?: string;

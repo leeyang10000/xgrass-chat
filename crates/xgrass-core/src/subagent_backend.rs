@@ -435,7 +435,19 @@ impl SubAgentRuntime {
                 .keys()
                 .copied()
                 .collect();
-            if live_ids.len() >= MAX_CONCURRENCY {
+            // `serial` keeps a single task live; `parallel` lets different
+            // instances run together up to the global cap. Read live so a
+            // settings change applies to the next task that starts.
+            let limit = match self
+                .settings
+                .read()
+                .expect("settings lock")
+                .multi_task_name()
+            {
+                "serial" => 1,
+                _ => MAX_CONCURRENCY,
+            };
+            if live_ids.len() >= limit {
                 break;
             }
             let pending = self.classes.list_tasks(TaskFilter {

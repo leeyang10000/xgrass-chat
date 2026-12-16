@@ -1,6 +1,10 @@
 //! Shared core for the two Xgrass shells: one harness conversation, one
 //! recurrence scheduler. Tauri and Axum only adapt transport around this crate.
 
+// `ChatService::settings` builds one large `json!` object; each new field
+// adds macro recursion depth.
+#![recursion_limit = "256"]
+
 pub mod agent_class;
 pub mod browser;
 pub mod capability;

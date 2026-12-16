@@ -203,6 +203,7 @@ struct AppearanceRequest {
     folded_replies: Option<String>,
     image_read: Option<String>,
     screenshot_shortcut: Option<String>,
+    multi_task: Option<String>,
 }
 
 async fn apply_appearance(
@@ -223,6 +224,7 @@ async fn apply_appearance(
         request.folded_replies,
         request.image_read,
         request.screenshot_shortcut,
+        request.multi_task,
     ) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),

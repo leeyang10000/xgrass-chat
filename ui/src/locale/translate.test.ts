@@ -76,6 +76,10 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "agent.onCrashTasks.continue"), "Continue");
   assert.equal(translate("zh", "agent.onInterrupt"), "中断任务");
   assert.equal(translate("en", "agent.onInterrupt.stop"), "Stop now");
+  assert.equal(translate("zh", "agent.multiTask"), "多任务处理");
+  assert.equal(translate("zh", "agent.multiTask.serial"), "串行");
+  assert.equal(translate("zh", "agent.multiTask.parallel"), "并行");
+  assert.equal(translate("en", "agent.multiTask.serial"), "Serial");
   assert.equal(translate("zh", "agent.imageRead"), "读取图片方式");
   assert.equal(translate("en", "agent.imageRead.direct"), "Inline");
   assert.equal(translate("zh", "agent.imageRead.tool"), "工具读");

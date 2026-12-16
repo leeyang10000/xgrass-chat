@@ -502,6 +502,7 @@ fn chat_appearance(
     folded_replies: Option<String>,
     image_read: Option<String>,
     screenshot_shortcut: Option<String>,
+    multi_task: Option<String>,
 ) -> Result<Value, String> {
     state.service.save_appearance(
         theme,
@@ -517,6 +518,7 @@ fn chat_appearance(
         folded_replies,
         image_read,
         screenshot_shortcut,
+        multi_task,
     )
 }
 

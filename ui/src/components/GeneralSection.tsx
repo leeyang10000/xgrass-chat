@@ -96,6 +96,11 @@ export function GeneralSection({
   );
   const [busySaving, setBusySaving] = useState(false);
   const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
+  const [multiTask, setMultiTask] = useState<"parallel" | "serial">(
+    settings.multiTask === "serial" ? "serial" : "parallel",
+  );
+  const [multiTaskSaving, setMultiTaskSaving] = useState(false);
+  const [multiTaskError, setMultiTaskError] = useState("");
   const [onCrashTasksSaving, setOnCrashTasksSaving] = useState(false);
   const [onInterruptSaving, setOnInterruptSaving] = useState(false);
   const [imageReadSaving, setImageReadSaving] = useState(false);
@@ -140,6 +145,10 @@ export function GeneralSection({
   useEffect(() => {
     setAfterDispatch(settings.afterDispatch === "wait" ? "wait" : "continue");
   }, [settings.afterDispatch]);
+
+  useEffect(() => {
+    setMultiTask(settings.multiTask === "serial" ? "serial" : "parallel");
+  }, [settings.multiTask]);
 
   useEffect(() => {
     setOnCrashTasks(settings.onCrashTasks === "continue" ? "continue" : "stop");
@@ -316,6 +325,23 @@ export function GeneralSection({
       setAfterDispatchError(errorText(saveError));
     } finally {
       setAfterDispatchSaving(false);
+    }
+  };
+
+  const saveMultiTask = async (next: "parallel" | "serial") => {
+    if (multiTaskSaving || next === multiTask) return;
+    const previous = multiTask;
+    setMultiTask(next);
+    setMultiTaskSaving(true);
+    setMultiTaskError("");
+    try {
+      const saved = await transport.saveAppearance({ multiTask: next });
+      onSaved({ ...settings, multiTask: saved.multiTask ?? next });
+    } catch (saveError) {
+      setMultiTask(previous);
+      setMultiTaskError(errorText(saveError));
+    } finally {
+      setMultiTaskSaving(false);
     }
   };
 
@@ -503,6 +529,30 @@ export function GeneralSection({
         </div>
         {afterDispatchError ? (
           <div className="settings-error">{afterDispatchError}</div>
+        ) : null}
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("agent.multiTask")}</h3>
+            <p className="settings-hint">{t("agent.multiTaskHint")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("agent.multiTask")}
+            value={multiTask}
+            disabled={multiTaskSaving}
+            onChange={(event) =>
+              void saveMultiTask(event.target.value === "serial" ? "serial" : "parallel")
+            }
+          >
+            <option value="serial">{t("agent.multiTask.serial")}</option>
+            <option value="parallel">{t("agent.multiTask.parallel")}</option>
+          </select>
+        </div>
+        {multiTaskError ? (
+          <div className="settings-error">{multiTaskError}</div>
         ) : null}
       </section>
 

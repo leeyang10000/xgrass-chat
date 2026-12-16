@@ -150,6 +150,7 @@ impl Db {
                 "locale" => settings.locale = Some(value),
                 "busySend" => settings.busy_send = Some(value),
                 "afterDispatch" => settings.after_dispatch = Some(value),
+                "multiTask" => settings.multi_task = Some(value),
                 "onCrashTasks" => settings.on_crash_tasks = Some(value),
                 "onInterrupt" => settings.on_interrupt = Some(value),
                 "imageRead" => settings.image_read = Some(value),
@@ -217,6 +218,7 @@ impl Db {
         push_field(&mut fields, "locale", &settings.locale);
         push_field(&mut fields, "busySend", &settings.busy_send);
         push_field(&mut fields, "afterDispatch", &settings.after_dispatch);
+        push_field(&mut fields, "multiTask", &settings.multi_task);
         push_field(&mut fields, "onCrashTasks", &settings.on_crash_tasks);
         push_field(&mut fields, "onInterrupt", &settings.on_interrupt);
         push_field(&mut fields, "imageRead", &settings.image_read);

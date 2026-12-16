@@ -1317,6 +1317,7 @@ fn persist_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
             None,
             None,
             Some(shortcut.to_string()),
+            None,
         )
         .map(|_| ())
 }

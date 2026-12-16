@@ -685,6 +685,7 @@ impl ChatService {
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
             "afterDispatch": stored.after_dispatch_name(),
+            "multiTask": stored.multi_task_name(),
             "onCrashTasks": stored.on_crash_tasks_name(),
             "onInterrupt": stored.on_interrupt_name(),
             "imageRead": stored.image_read_name(),
@@ -754,6 +755,7 @@ impl ChatService {
         folded_replies: Option<String>,
         image_read: Option<String>,
         screenshot_shortcut: Option<String>,
+        multi_task: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -770,6 +772,7 @@ impl ChatService {
             folded_replies,
             image_read,
             screenshot_shortcut,
+            multi_task,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -7724,6 +7727,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
@@ -7735,6 +7739,7 @@ mod tests {
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -7763,6 +7768,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
@@ -7778,6 +7784,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -7811,6 +7818,7 @@ mod tests {
                 None,
                 Some("direct".into()),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
@@ -7829,6 +7837,7 @@ mod tests {
                 None,
                 None,
                 Some("tool".into()),
+                None,
                 None,
             )
             .unwrap();
@@ -7856,6 +7865,7 @@ mod tests {
                 None,
                 None,
                 Some("Control+Shift+S".into()),
+                None,
             )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
@@ -7876,6 +7886,7 @@ mod tests {
                 None,
                 None,
                 Some("  ".into()),
+                None,
             )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
@@ -8055,6 +8066,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -9040,6 +9052,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let class = service
@@ -9168,6 +9181,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,

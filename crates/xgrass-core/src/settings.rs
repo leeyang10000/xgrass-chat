@@ -222,6 +222,10 @@ pub struct Settings {
     /// What the lead does after `dispatch_task`: `wait` for the workers to
     /// finish, or `continue` and hand the composer back immediately.
     pub after_dispatch: Option<String>,
+    /// How dispatched tasks are scheduled: `parallel` runs different
+    /// sub-agents at the same time, `serial` runs one task at a time and
+    /// queues the rest. Absent means parallel.
+    pub multi_task: Option<String>,
     /// What a start does with tasks an unclean shutdown left `running` or
     /// `waiting_user`: `continue` reopens each child session, `stop` marks
     /// them interrupted. Absent means stop.
@@ -326,6 +330,11 @@ impl Settings {
         if let Some(value) = nonempty(&patch.after_dispatch) {
             if matches!(value.as_str(), "wait" | "continue") {
                 self.after_dispatch = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.multi_task) {
+            if matches!(value.as_str(), "parallel" | "serial") {
+                self.multi_task = Some(value);
             }
         }
         if let Some(value) = nonempty(&patch.on_crash_tasks) {
@@ -548,6 +557,14 @@ impl Settings {
         match self.after_dispatch.as_deref() {
             Some("wait") => "wait",
             _ => "continue",
+        }
+    }
+
+    /// The effective multi-task scheduling mode, defaulting to `parallel`.
+    pub fn multi_task_name(&self) -> &'static str {
+        match self.multi_task.as_deref() {
+            Some("serial") => "serial",
+            _ => "parallel",
         }
     }
 
@@ -1365,6 +1382,31 @@ mod tests {
         });
         assert_eq!(settings.busy_send_name(), "now");
         assert_eq!(settings.font_size_px(), 16);
+    }
+
+    #[test]
+    fn multi_task_defaults_to_parallel_and_accepts_serial() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.multi_task_name(), "parallel");
+
+        settings.merge(Settings {
+            multi_task: Some("serial".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.multi_task_name(), "serial");
+
+        // An unknown value is ignored and keeps the saved choice.
+        settings.merge(Settings {
+            multi_task: Some("bogus".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.multi_task_name(), "serial");
+
+        settings.merge(Settings {
+            multi_task: Some("parallel".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.multi_task_name(), "parallel");
     }
 
     #[test]
