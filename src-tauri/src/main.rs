@@ -722,8 +722,44 @@ fn hide_dock(app: &tauri::AppHandle) {
 #[cfg(not(target_os = "macos"))]
 fn hide_dock(_app: &tauri::AppHandle) {}
 
+/// Rounds that finished while the window was out of sight. Shown as a Dock
+/// badge and a number beside the menu bar tray icon (macOS), and in the tray
+/// tooltip everywhere; cleared once the window is back in front.
+static UNREAD_DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn set_unread(app: &tauri::AppHandle, count: u32) {
+    UNREAD_DONE.store(count, std::sync::atomic::Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_badge_count(if count == 0 { None } else { Some(count as i64) });
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(slot) = state.tray.lock() {
+            if let Some(tray) = slot.as_ref() {
+                #[cfg(target_os = "macos")]
+                {
+                    let title = if count == 0 { None } else { Some(count.to_string()) };
+                    let _ = tray.set_title(title);
+                }
+                let tooltip = if count == 0 {
+                    "Xgrass Chat".to_string()
+                } else {
+                    format!("Xgrass Chat ({count})")
+                };
+                let _ = tray.set_tooltip(Some(tooltip));
+            }
+        }
+    }
+}
+
+fn clear_unread(app: &tauri::AppHandle) {
+    if UNREAD_DONE.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        set_unread(app, 0);
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     restore_dock(app);
+    clear_unread(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -1420,6 +1456,7 @@ fn notify_round_done(app: &tauri::AppHandle) {
     } else {
         ("Xgrass Chat", "回复已完成")
     };
+    set_unread(app, UNREAD_DONE.load(std::sync::atomic::Ordering::SeqCst) + 1);
     // Taskbar flash (Windows), Dock bounce (macOS) or urgency hint (Linux).
     // It needs no notification permission, so it still reaches the user when
     // toasts are muted (Focus Assist, Do Not Disturb) or no notification
@@ -1434,6 +1471,22 @@ fn notify_round_done(app: &tauri::AppHandle) {
     // worker threads.
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // macOS only shows toasts after the user grants permission, and the
+        // plugin never asks on its own: without this the call is a silent
+        // no-op. Ask once while the state is undecided.
+        let notification = app.notification();
+        let mut state = notification.permission_state();
+        if matches!(
+            state,
+            Ok(tauri_plugin_notification::PermissionState::Prompt
+                | tauri_plugin_notification::PermissionState::PromptWithRationale)
+        ) {
+            state = notification.request_permission();
+        }
+        if matches!(state, Ok(tauri_plugin_notification::PermissionState::Denied)) {
+            eprintln!("notification skipped: permission denied by the user");
+            return;
+        }
         if let Err(error) = app.notification().builder().title(title).body(body).show() {
             eprintln!("notification failed: {error}");
         }
@@ -1613,6 +1666,11 @@ fn main() {
                     // stale full-screen window behind.
                     api.prevent_close();
                     screenshot::cancel(window.app_handle());
+                }
+            }
+            if window.label() == "main" {
+                if let tauri::WindowEvent::Focused(true) = event {
+                    clear_unread(window.app_handle());
                 }
             }
             if window.label() == screenshot::WINDOW_LABEL {
