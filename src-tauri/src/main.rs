@@ -692,7 +692,38 @@ fn window_chrome(window: tauri::WebviewWindow) -> WindowChrome {
     }
 }
 
+/// Switch the macOS app back to a regular activation policy so the Dock icon
+/// returns with the window. No-op on other platforms.
+#[cfg(target_os = "macos")]
+fn restore_dock(app: &tauri::AppHandle) {
+    if let Err(error) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
+        tray_log(
+            app,
+            &format!("set Regular activation policy failed: {error}"),
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore_dock(_app: &tauri::AppHandle) {}
+
+/// Drop the macOS Dock icon once the main window is hidden, leaving only the
+/// menu bar tray (Accessory policy). No-op on other platforms.
+#[cfg(target_os = "macos")]
+fn hide_dock(app: &tauri::AppHandle) {
+    if let Err(error) = app.set_activation_policy(tauri::ActivationPolicy::Accessory) {
+        tray_log(
+            app,
+            &format!("set Accessory activation policy failed: {error}"),
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hide_dock(_app: &tauri::AppHandle) {}
+
 fn show_main_window(app: &tauri::AppHandle) {
+    restore_dock(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -1574,6 +1605,9 @@ fn main() {
                 if window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
+                    // Accessory must be set after hiding: AppKit rejects the
+                    // switch while the window is still visible.
+                    hide_dock(window.app_handle());
                 } else if window.label() == screenshot::WINDOW_LABEL {
                     // Alt+F4 on the overlay must hide it instead of leaving a
                     // stale full-screen window behind.

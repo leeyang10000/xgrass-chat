@@ -36,7 +36,7 @@ pnpm --dir ui dev             # 终端 2
 npm run tauri dev
 ```
 
-桌面端带系统托盘：左键托盘图标显示/隐藏窗口，右键菜单可显示窗口或退出；关闭窗口时隐藏到托盘而不是退出。debug 与 release 都使用 Windows GUI subsystem，不显示控制台黑框。
+桌面端带系统托盘：左键托盘图标显示/隐藏窗口，右键菜单可显示窗口或退出；关闭窗口时隐藏到托盘而不是退出。macOS 关窗口后 Dock 图标也去掉，只留菜单栏托盘，从托盘再次打开时 Dock 图标恢复。debug 与 release 都使用 Windows GUI subsystem，不显示控制台黑框。
 
 ## 桌面安装包
 
