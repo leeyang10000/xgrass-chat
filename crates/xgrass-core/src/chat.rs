@@ -4819,7 +4819,15 @@ entire task in your reasoning. If the task has several parts, name them in one l
 handle them one at a time.\n\
 - Keep reasoning to what the next call needs: do not re-check a conclusion that is already \
 confirmed, list every alternative, or draft the final answer in your reasoning. Write the \
-answer directly into `summary`.\n",
+answer directly into `summary`.\n\
+- Reasoning budget: think for at most a few short paragraphs before each tool call or \
+before `summary`. A long uninterrupted reasoning stretch risks the model stream being cut \
+off and losing all of it. If you notice yourself deliberating for long (weighing many \
+options, re-deriving, re-verifying), stop and commit now: pick the simplest reasonable \
+option, make the tool call, and let its result correct you. Never try to settle every \
+detail, edge case or design question by thinking alone; test it with a tool call, or \
+list it as open in `summary`. For a long write or edit, do the work in several smaller \
+calls instead of one huge one.\n",
     );
     if has_coding {
         rules.push_str(
@@ -6224,6 +6232,8 @@ mod tests {
         assert!(rules.contains("instead of planning the entire task in your reasoning"));
         assert!(rules.contains("handle them one at a time"));
         assert!(rules.contains("Keep reasoning to what the next call needs"));
+        assert!(rules.contains("Reasoning budget: think for at most a few short paragraphs"));
+        assert!(rules.contains("pick the simplest reasonable option, make the tool call"));
         assert!(rules.contains("When you already know what to read, put independent read-only calls"));
         assert!(rules.contains("a short checklist, one line per item"));
         assert!(!rules.contains("in your head"));
