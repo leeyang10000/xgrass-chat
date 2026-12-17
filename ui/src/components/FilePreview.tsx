@@ -35,6 +35,24 @@ export const PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 /** Code/text previews stop at this many characters. */
 const TEXT_MAX_CHARS = 40_000;
 
+/**
+ * The HTML preview frame is sandboxed without `allow-same-origin`, so its
+ * origin is opaque and touching `localStorage` / `sessionStorage` throws a
+ * SecurityError. A page that reads them at top level (e.g. a saved best
+ * score) would abort its whole script and render dead. This shim, injected
+ * ahead of the page's own scripts, backs both with in-memory storage.
+ */
+const STORAGE_SHIM = `<style>:where(html,body){margin:0}</style><script>(function(){function make(){var d={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(d,k)?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}}['localStorage','sessionStorage'].forEach(function(n){try{void window[n].getItem('x')}catch(e){try{Object.defineProperty(window,n,{value:make(),configurable:true})}catch(_){}}})})();</script>`;
+
+function withStorageShim(html: string): string {
+  const head = /<head[^>]*>/i.exec(html);
+  if (head) {
+    const at = head.index + head[0].length;
+    return html.slice(0, at) + STORAGE_SHIM + html.slice(at);
+  }
+  return STORAGE_SHIM + html;
+}
+
 export function formatBytes(size: number): string {
   if (!Number.isFinite(size) || size <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -131,7 +149,7 @@ function TextPreview({
       <iframe
         className="attachment-preview-html"
         sandbox="allow-scripts"
-        srcDoc={fullText}
+        srcDoc={withStorageShim(fullText)}
         title={name}
       />
     );

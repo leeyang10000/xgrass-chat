@@ -4712,7 +4712,7 @@ html.dialog-open .topbar {
   width: min(92vw, 980px);
   height: min(88vh, 860px);
   overflow: hidden;
-  border: 0.5px solid var(--border-strong);
+  border: 0;
   border-radius: 14px;
   background: var(--surface);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.32);
