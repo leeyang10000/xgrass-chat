@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "scripts": {
     "tauri": "tauri",
+    "pretauri": "node scripts/fetch-cua-driver.mjs",
     "dev": "cargo run -p xgrass-web",
     "ui:dev": "pnpm --dir ui dev",
     "ui:build": "pnpm --dir ui build",

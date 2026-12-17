@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -98,6 +98,15 @@ async function findBinary(dir) {
   return null;
 }
 
+function useEnvProxy() {
+  return Boolean(
+    process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy,
+  );
+}
+
 async function main() {
   const key = platformKey();
   const spec = ASSETS[key];
@@ -107,6 +116,16 @@ async function main() {
   if (!force && (await stat(target).catch(() => null))) {
     console.log(`cua-driver already present at ${target}`);
     return;
+  }
+  // Node's fetch ignores HTTP(S)_PROXY unless NODE_USE_ENV_PROXY is set
+  // before startup. Re-exec so `tauri dev` behind a local proxy can pull
+  // the sidecar without extra flags.
+  if (useEnvProxy() && process.env.NODE_USE_ENV_PROXY !== "1") {
+    const result = spawnSync(process.execPath, process.argv.slice(1), {
+      stdio: "inherit",
+      env: { ...process.env, NODE_USE_ENV_PROXY: "1" },
+    });
+    process.exit(result.status ?? 1);
   }
   const url = `https://github.com/trycua/cua/releases/download/cua-driver-rs-v${VERSION}/${spec.asset}`;
   const temp = await mkdtemp(join(tmpdir(), "xgrass-cua-"));

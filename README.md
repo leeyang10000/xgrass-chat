@@ -65,14 +65,14 @@ Windows 安装包按 per-machine 安装：需要管理员权限，默认装到 `
 
 ### 电脑操作（CUA）sidecar
 
-“电脑操作”使用上游 [Cua Driver](https://github.com/trycua/cua)（MIT）的固定版本二进制，不把 `cua-perception`（含 AGPL 组件）打进安装包。开发机和发布机在构建前先运行：
+“电脑操作”使用上游 [Cua Driver](https://github.com/trycua/cua)（MIT）的固定版本二进制，不把 `cua-perception`（含 AGPL 组件）打进安装包。`npm run tauri dev` / `tauri build` 会先拉取 sidecar；也可手动运行：
 
 ```bash
 node scripts/fetch-cua-driver.mjs          # 下载固定版本并校验 SHA-256
 node scripts/fetch-cua-driver.mjs --force  # 强制重新下载
 ```
 
-脚本把二进制放到 `src-tauri/binaries/cua-driver-<target-triple>[.exe]`。运行时优先查找安装目录旁的 `cua-driver`，其次 `binaries/`、`resources/`，也支持环境变量 `XGRASS_CUA_DRIVER` 指向自定义路径。升级版本时同时修改 `scripts/fetch-cua-driver.mjs` 和 `crates/xgrass-core/src/cua.rs` 中的版本与哈希。需要代理时：
+脚本把二进制放到 `src-tauri/binaries/cua-driver-<target-triple>[.exe]`（该目录 gitignore）。运行时优先查找安装目录旁的 `cua-driver`，其次 `binaries/`、`resources/`，也支持环境变量 `XGRASS_CUA_DRIVER` 指向自定义路径。升级版本时同时修改 `scripts/fetch-cua-driver.mjs` 和 `crates/xgrass-core/src/cua.rs` 中的版本与哈希。脚本会读取 `HTTPS_PROXY`；也可显式指定：
 
 ```bash
 # Node 24：让 fetch 走环境代理
