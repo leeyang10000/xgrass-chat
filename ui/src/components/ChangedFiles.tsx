@@ -23,6 +23,9 @@ import {
 import { FileDiff, FileDiffContent } from "./FileDiff";
 import { HoverCard } from "./HoverCard";
 
+/** Hover git-diff popover is kept but not shown. Flip to re-enable. */
+const SHOW_DIFF_HOVER = false;
+
 /** Hover preview: muted absolute path above the unified diff (no hunk headers). */
 function ChangedFilePreview({
   file,
@@ -125,6 +128,7 @@ function ChangedFileRow({
       <HoverCard
         widthAnchorRef={widthAnchorRef}
         openDelayMs={500}
+        disabled={!SHOW_DIFF_HOVER}
         anchor={row}
         content={<ChangedFilePreview file={file} cwd={cwd} />}
       />
@@ -195,6 +199,7 @@ export function ChangedFiles({
           <HoverCard
             widthAnchorRef={cardRef}
             openDelayMs={500}
+            disabled={!SHOW_DIFF_HOVER}
             anchor={header}
             content={<ChangedFilePreview file={singleFile} cwd={changes.cwd} />}
           />
