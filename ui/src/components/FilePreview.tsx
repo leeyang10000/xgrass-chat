@@ -97,12 +97,20 @@ function TextPreview({
 }) {
   const { t } = useLocale();
   const loaded = useSyncExternalStore(subscribeGrammarLoaded, grammarLoadCount, grammarLoadCount);
-  const text = useMemo(() => {
-    const decoded = provided ?? new TextDecoder("utf-8").decode(bytes);
-    return decoded.length > TEXT_MAX_CHARS
-      ? `${decoded.slice(0, TEXT_MAX_CHARS)}\n\n…`
-      : decoded;
-  }, [bytes, provided]);
+  const fullText = useMemo(
+    () => provided ?? new TextDecoder("utf-8").decode(bytes),
+    [bytes, provided],
+  );
+  // Truncation only applies to the source / markdown views. An HTML preview
+  // must receive the whole document: cutting it mid-`<script>` leaves the
+  // frame with broken JS, so the page renders but never runs.
+  const text = useMemo(
+    () =>
+      fullText.length > TEXT_MAX_CHARS
+        ? `${fullText.slice(0, TEXT_MAX_CHARS)}\n\n…`
+        : fullText,
+    [fullText],
+  );
   const extension = extensionOf(name);
   const markdown = MARKDOWN_EXTENSIONS.has(extension);
   const html = HTML_EXTENSIONS.has(extension);
@@ -123,7 +131,7 @@ function TextPreview({
       <iframe
         className="attachment-preview-html"
         sandbox="allow-scripts"
-        srcDoc={text}
+        srcDoc={fullText}
         title={name}
       />
     );

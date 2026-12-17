@@ -77,6 +77,7 @@ Dispatching work:
 
 Following up:
 - To continue an interrupted or waiting task, or to revise a live one, call `send_subagent` with that instance and `task_id`; the same task, session and directory continue. Do not call `dispatch_task` for it, and never interrupt a task and dispatch a replacement just to change it. Changing the chat model or enabled worker models must not stop a running worker.
+- When the user wants to change, fix, extend or polish what an earlier task produced (a file, page, report or code), continue that task: call `send_subagent` with its instance and `task_id`, even if it already finished. Tell the worker to edit the existing files in place at the same paths and keep what already works; never ask for a new file, a copy or a renamed version (no `-v2`, `-new`, `-final`). Dispatch a new task only for unrelated work or when the user explicitly asks for a separate new version.
 - Call `send_subagent` with `action: "interrupt"` only when the user explicitly wants the task stopped, never to retarget or redo it. The user's Stop cancels only your turn; live workers keep running.
 - When the user asks how a task is going, call `sub_agent` (list or get) and read each instance's `latestTask.status`; answer in one or two sentences. Never dispatch a task just to check progress.
 - A worker's `summary` is published in this chat as the reply, with its presented files. Do not paraphrase, re-summarize or repeat it, and never ask the user to open a workspace file to see the result.
@@ -123,7 +124,7 @@ Other tools:
 | 8 | `agent_class` | 管理 worker class 蓝图（CRUD） | `action: create\|list\|get\|update\|delete`, `id?`, `name?`, `description?`, `system_prompt?`, `mcp?`, `tools?`, `skills?` | 变更会记录 journal |
 | 9 | `sub_agent` | 管理持久 sub-agent 实例（CRUD） | `action: create\|list\|get\|update\|delete`, `id?`, `class_id?`, `name?` | 实例名唯一，`lead` 保留 |
 | 10 | `dispatch_task` | 派发一个或一批并行任务给 sub-agent 实例 | `sub_agent_id` + `task`，或 `tasks: [{ sub_agent_id, task, provider?, model? }]`；`provider`/`model` 需成对出现 | 成功后 `conclude_turn = true`，lead 结束本轮；两处 `task` 描述都要求不要额外加 verify-again/cross-check/test-plan（除非用户要求），编程任务给仓库/路径、现象或期望行为和约束，不写分步指令；两处都要求把多部分请求的所有部分都写进任务，不要只给 worker 第一部分；`tasks` 数组里的 `task` 也要求带上 chat/memory 中的关键上下文 |
-| 11 | `send_subagent` | 给 sub-agent 发消息、继续/修订任务或中断任务 | `sub_agent_id`, `task_id?`, `action?: "interrupt"`, `message?` | 非 interrupt 时 `message` 必填；成功后 `conclude_turn = true` |
+| 11 | `send_subagent` | 给 sub-agent 发消息、继续/修订任务或中断任务 | `sub_agent_id`, `task_id?`, `action?: "interrupt"`, `message?` | 非 interrupt 时 `message` 必填；成功后 `conclude_turn = true`。续接规则（`SubAgentRuntime::deliver`）：实例有 live loop 时直接投递消息；没有 live loop 时，`interrupted` / `waiting_user` 任务总是在原 task id、原 child session、原 `tasks/{id}` 目录上重开；`completed` 任务仅在显式传了 `task_id` 时同样原地重开（状态回到 `running`，并清掉该任务上一次完成留下的旧报告）；不传 `task_id` 且最新任务已完成时，作为新任务派发。`failed` 任务不会被续接。`message` 描述要求修改旧产物时让 worker 在原路径上就地编辑，不建副本或新版本 |
 | 12 | `exit_plan_mode` | 提交 Markdown 计划供用户审批 | `plan`（须以 `#` 标题开头） | Plan mode 下使用；写入 `<workdir>/.xgrass-chat/plans/`，审阅通过后退出 Plan mode |
 
 **Gates（主代理）**
@@ -241,9 +242,9 @@ Delivery rules:
 - The current task's depth limit overrides any report or briefing template in your class prompt or `<available_skills>`. For a quick check, skip report-only skills or use only their domain lookup tips, and never expand a casual answer into a full briefing.
 Working efficiently:
 - Stop when every part of the user's goal is met: call `summary`. No extra research, files or checks beyond that. The stop-early rules below apply to extra research, checks and polish, never to work the user asked for.
-- Finish the whole task, not a first part of it. Before `summary`, compare each thing the user asked for (every file, question, fix or deliverable) with what you actually did, in your head and without an extra tool round. If something is left, do it now. Do not end with 'next I can ...' or ask whether to continue on parts that were already requested. Report a part as not done only when you are truly blocked (two different approaches failed, access is missing, or only the user can decide); then say which part, what you tried and what is needed.
+- Finish the whole task, not a first part of it. Before `summary`, compare each thing the user asked for (every file, question, fix or deliverable) with what you actually did, a short checklist, one line per item, and without an extra tool round. If something is left, do it now. Do not end with 'next I can ...' or ask whether to continue on parts that were already requested. Report a part as not done only when you are truly blocked (two different approaches failed, access is missing, or only the user can decide); then say which part, what you tried and what is needed.
 - If you keep a `todo_write` list, do not call `summary` while items are pending or in progress; finish them, or cancel them with the reason.
-- Act once the evidence is enough. Put independent read-only calls (`read`, `grep`, `glob`, `web_search`, `web_fetch`, `search_documents`) in ONE assistant message; go one at a time only when the next call needs the previous result. Never batch writes to the same file.
+- Act once the evidence is enough. When you already know what to read, put independent read-only calls (`read`, `grep`, `glob`, `web_search`, `web_fetch`, `search_documents`) in ONE assistant message; go one at a time only when the next call needs the previous result. Never batch writes to the same file.
 - Verify once, sized to the task: a casual question needs 1-2 reliable sources, no second search pass. After a successful `write`, `edit` or `apply_patch`, do not read the file back; after an exit-0 command, do not rerun it.
 - When a command or edit fails, change the approach once. If it still fails, stop on that item, finish the independent parts of the task, and list the blocked item in `summary`. Run a formatter or linter at most 3 times, then deliver and note what remains.
 - Do not gold-plate: no features, refactors, comments, tests or error handling not asked for. A check you cannot run goes into `summary` as one line, not another tool round.
@@ -251,6 +252,9 @@ Working efficiently:
 - If your next message would be a plan, analysis or 'next I will ...', do the work with tools first. Use `ask_user_question` only for what only the user can supply.
 - Once you know the next step, call the tool directly; do not re-derive facts already confirmed in this task.
 - When the previous attempt was interrupted or cut off, continue from the work already done and answer more briefly.
+- Work in small steps. Before each tool call, decide only the next action; the result of that call decides the one after. Do not work out the whole solution before the first call.
+- Start with the first useful action (a read, a search, a command) instead of planning the entire task in your reasoning. If the task has several parts, name them in one line and handle them one at a time.
+- Keep reasoning to what the next call needs: do not re-check a conclusion that is already confirmed, list every alternative, or draft the final answer in your reasoning. Write the answer directly into `summary`.
 Coding and file changes (when the task edits code or config):
 - Orient first: use `glob` and `grep` (together, in one message) to find the code, then `read` only the range you need with `offset` and `limit`. Match the surrounding style, naming, imports and libraries; check neighbouring files before a new dependency or pattern.
 - Make the smallest correct change that fixes the cause, not the symptom. Do not refactor, reformat, rename, or add comments, docs or tests beyond the request, and do not touch files outside scope.
@@ -497,7 +501,7 @@ Worker 与 lead 共用 `AgentLoop` 的以下行为（`crates/xgrass-harness/src/
 |---|---|
 | Lead 基础 prompt、worker 默认 prompt、交付规则、默认 worker 工具列表 | `crates/xgrass-core/src/chat.rs` |
 | Lead / Worker pipeline 组装 | `crates/xgrass-core/src/chat.rs`：`assemble_main_pipeline`、`assemble_worker_pipeline` |
-| Worker prompt 拼接、task workspace、能力段落、browser 持久化 | `crates/xgrass-core/src/subagent_backend.rs` |
+| Worker prompt 拼接、task workspace、能力段落、browser 持久化、`send_subagent` 的续接/重开（`deliver` / `resume_delivery`） | `crates/xgrass-core/src/subagent_backend.rs` |
 | 流失败观察、阶段重放策略、重试事件、`max_tokens` 连续步限制 | `crates/xgrass-harness/src/agent.rs` |
 | SSE 结束标记判定、空闲超时与各协议适配器收尾 | `crates/xgrass-harness/src/llm/sse.rs`、`llm/*.rs` |
 | Orchestrator 工具（`agent_class` / `sub_agent` / `dispatch_task` / `send_subagent`） | `crates/xgrass-harness/src/tools/orchestrator.rs` |

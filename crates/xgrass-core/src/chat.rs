@@ -4612,6 +4612,12 @@ fn main_system_prompt(config: &Config) -> String {
          continue. Do not call `dispatch_task` for it, and never interrupt a task and dispatch \
          a replacement just to change it. Changing the chat model or enabled worker models must \
          not stop a running worker.\n\
+         - When the user wants to change, fix, extend or polish what an earlier task produced \
+         (a file, page, report or code), continue that task: call `send_subagent` with its \
+         instance and `task_id`, even if it already finished. Tell the worker to edit the \
+         existing files in place at the same paths and keep what already works; never ask for a \
+         new file, a copy or a renamed version (no `-v2`, `-new`, `-final`). Dispatch a new task \
+         only for unrelated work or when the user explicitly asks for a separate new version.\n\
          - Call `send_subagent` with `action: \"interrupt\"` only when the user explicitly wants \
          the task stopped, never to retarget or redo it. The user's Stop cancels only your turn; \
          live workers keep running.\n\
@@ -4766,7 +4772,7 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
      polish, never to work the user asked for.\n\
      - Finish the whole task, not a first part of it. Before `summary`, compare each thing the \
      user asked for (every file, question, fix or deliverable) with what you actually did, in \
-     your head and without an extra tool round. If something is left, do it now. Do not end \
+     a short checklist, one line per item, and without an extra tool round. If something is left, do it now. Do not end \
      with 'next I can ...' or ask whether to continue on parts that were already requested. \
      Report a part as not done only when you are truly blocked (two different approaches \
      failed, access is missing, or only the user can decide); then say which part, what you \
@@ -4779,7 +4785,7 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
         );
     }
     rules.push_str(
-        "- Act once the evidence is enough. Put independent read-only calls (`read`, `grep`, `glob`, \
+        "- Act once the evidence is enough. When you already know what to read, put independent read-only calls (`read`, `grep`, `glob`, \
      `web_search`, `web_fetch`, `search_documents`) in ONE assistant message; go one at a time \
      only when the next call needs the previous result. Never batch writes to the same file.\n\
      - Verify once, sized to the task: a casual question needs 1-2 reliable sources, no second \
@@ -4805,7 +4811,15 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
          - Once you know the next step, call the tool directly; do not re-derive facts already \
          confirmed in this task.\n\
          - When the previous attempt was interrupted or cut off, continue from the work already \
-         done and answer more briefly.\n",
+         done and answer more briefly.\n\
+- Work in small steps. Before each tool call, decide only the next action; the result of \
+that call decides the one after. Do not work out the whole solution before the first call.\n\
+- Start with the first useful action (a read, a search, a command) instead of planning the \
+entire task in your reasoning. If the task has several parts, name them in one line and \
+handle them one at a time.\n\
+- Keep reasoning to what the next call needs: do not re-check a conclusion that is already \
+confirmed, list every alternative, or draft the final answer in your reasoning. Write the \
+answer directly into `summary`.\n",
     );
     if has_coding {
         rules.push_str(
@@ -6093,6 +6107,11 @@ mod tests {
         assert!(prompt.contains("When the new work relates to a"));
         assert!(prompt.contains("name that `task_id`"));
         assert!(prompt.contains("`summary.files` paths to reuse"));
+        // Revising an earlier task's output continues that task, in place.
+        assert!(prompt.contains("continue that task: call `send_subagent` with its"));
+        assert!(prompt.contains("even if it already finished"));
+        assert!(prompt.contains("edit the existing files in place at the same paths"));
+        assert!(prompt.contains("never ask for a new file, a copy or a renamed version"));
         assert!(prompt.contains("`date`"));
         for tool in [
             "agent_class",
@@ -6199,6 +6218,15 @@ mod tests {
             "When the previous attempt was interrupted or cut off, continue from the work already done"
         ));
         assert!(rules.contains("answer more briefly"));
+        assert!(rules.contains("Work in small steps"));
+        assert!(rules.contains("decide only the next action"));
+        assert!(rules.contains("Do not work out the whole solution before the first call"));
+        assert!(rules.contains("instead of planning the entire task in your reasoning"));
+        assert!(rules.contains("handle them one at a time"));
+        assert!(rules.contains("Keep reasoning to what the next call needs"));
+        assert!(rules.contains("When you already know what to read, put independent read-only calls"));
+        assert!(rules.contains("a short checklist, one line per item"));
+        assert!(!rules.contains("in your head"));
         assert!(rules.contains("what is left unverified or not done, and why"));
     }
 
@@ -8894,6 +8922,75 @@ mod tests {
 
         runtime.stop_subagent(sub.id);
         wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, new_id).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_task_id_reopens_a_completed_task_in_place() {
+        let (service, root) = test_service("resume-completed-task-id").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, cwd, sessions) = test_worker_runtime(&service);
+
+        let completed = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "第一版周报", None)
+            .unwrap();
+        drop(
+            Session::create(sessions, SessionHeader::new("completed-session", Some(cwd))).unwrap(),
+        );
+        service
+            .inner
+            .classes
+            .set_task_session(completed.id, "completed-session")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(completed.id, "completed")
+            .unwrap();
+
+        // Naming the finished task revises it in place: same task id, same child
+        // session, no new task row.
+        let result = runtime
+            .deliver(sub.id, Some(completed.id), "标题改成月报", "now")
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], completed.id);
+        assert_eq!(result["resumed"], true);
+        let reopened = service.inner.classes.get_task(completed.id).unwrap();
+        assert_eq!(reopened.status, "running");
+        assert_eq!(reopened.session_id.as_deref(), Some("completed-session"));
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .list_tasks(TaskFilter {
+                    sub_agent_id: Some(sub.id),
+                    ..TaskFilter::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(
+            runtime.as_ref(),
+            &service.inner.classes,
+            sub.id,
+            completed.id,
+        )
+        .await;
         let _ = std::fs::remove_dir_all(root);
     }
 

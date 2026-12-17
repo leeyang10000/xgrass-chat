@@ -1529,7 +1529,13 @@ impl SubAgentRuntime {
             None => self.classes.latest_task_for_sub_agent(sub_agent_id)?,
         };
         if let Some(task) = target {
-            let resumable = matches!(task.status.as_str(), "interrupted" | "waiting_user");
+            // An interrupted or waiting task is always reopened. A completed one
+            // is reopened only when the caller named it with `task_id`: that is a
+            // request to revise its output in place, on the same session and
+            // `tasks/{id}` directory. Without a `task_id` a send after completion
+            // still dispatches new work.
+            let resumable = matches!(task.status.as_str(), "interrupted" | "waiting_user")
+                || (task_id.is_some() && task.status == "completed");
             if let Some(session_id) = task.session_id.as_deref() {
                 if resumable {
                     return self.resume_delivery(&task, session_id, message, mode);
@@ -1549,6 +1555,12 @@ impl SubAgentRuntime {
         mode: &str,
     ) -> Result<Value, String> {
         self.resume_interrupted(task, session_id, message)?;
+        // A reopened task that had finished must not leave its old report for a
+        // waiting dispatch to pick up; the next finish writes a fresh one.
+        self.finished
+            .lock()
+            .expect("finished tasks lock")
+            .remove(&task.id);
         let task = self.classes.get_task(task.id)?;
         let card = self.task_card_for(task.id)?;
         Ok(json!({
