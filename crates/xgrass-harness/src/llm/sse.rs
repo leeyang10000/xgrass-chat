@@ -22,6 +22,87 @@ pub(crate) trait SseParser: Send {
     fn is_done(&self) -> bool {
         false
     }
+    /// Whether the stream saw any terminal signal (finish reason, `[DONE]`,
+    /// or the protocol's end event). A clean EOF without one is premature.
+    fn has_terminal_signal(&self) -> bool {
+        self.is_done()
+    }
+}
+
+/// Error text used when an HTTP response body ends before any end marker.
+pub(crate) const PREMATURE_EOF_MESSAGE: &str = "stream closed before end marker";
+
+/// Transport failure for a response body that closed without an end marker.
+pub(crate) fn premature_eof_failure() -> LlmFailure {
+    LlmFailure::new(codes::TRANSPORT, PREMATURE_EOF_MESSAGE)
+}
+
+/// Default idle timeout when explicitly enabled without a numeric value.
+/// Wide on purpose: hidden reasoning models can stay silent for minutes.
+pub(crate) const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
+
+/// `XGRASS_SSE_IDLE_TIMEOUT_MS` (or `XGRASS_STREAM_IDLE_TIMEOUT_MS`) configures
+/// the per-stream idle timeout. Unset, empty, `0` and `off` keep it disabled;
+/// `default`/`on` select the wide ten-minute default.
+pub(crate) fn configured_stream_idle_timeout() -> Option<Duration> {
+    let raw = ["XGRASS_SSE_IDLE_TIMEOUT_MS", "XGRASS_STREAM_IDLE_TIMEOUT_MS"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok())?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "0" || raw.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("on") {
+        return Some(Duration::from_millis(DEFAULT_STREAM_IDLE_TIMEOUT_MS));
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+}
+
+/// Resets a per-stream timer whenever bytes arrive; poll it while the body is
+/// idle. With no timeout configured it never wakes.
+pub(crate) struct IdleWatch {
+    timeout: Option<Duration>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl IdleWatch {
+    pub(crate) fn new(timeout: Option<Duration>) -> Self {
+        let mut watch = Self {
+            timeout,
+            sleep: None,
+        };
+        watch.reset();
+        watch
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.sleep = self.timeout.map(|duration| {
+            Box::pin(tokio::time::sleep(duration)) as Pin<Box<tokio::time::Sleep>>
+        });
+    }
+
+    pub(crate) fn poll_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        match self.sleep.as_mut() {
+            Some(sleep) => sleep.as_mut().poll(cx).is_ready(),
+            None => false,
+        }
+    }
+
+    /// The failure reason when the idle timer fires.
+    pub(crate) fn failure(&self) -> FinishReason {
+        FinishReason::Error {
+            failure: LlmFailure::new(
+                codes::TRANSPORT,
+                format!(
+                    "stream idle for {} ms",
+                    self.timeout.unwrap_or_default().as_millis()
+                ),
+            ),
+        }
+    }
 }
 
 type InnerStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>;
@@ -68,6 +149,7 @@ pub(crate) struct SseStream<P> {
     line: Vec<u8>,
     done: bool,
     cancel: CancellationWaker,
+    idle: IdleWatch,
 }
 
 impl<P: SseParser> SseStream<P> {
@@ -89,7 +171,14 @@ impl<P: SseParser> SseStream<P> {
             line: Vec::new(),
             done: false,
             cancel: CancellationWaker::new(cancel),
+            idle: IdleWatch::new(configured_stream_idle_timeout()),
         }
+    }
+
+    /// Override the idle timeout for this stream.
+    pub(crate) fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle = IdleWatch::new(timeout);
+        self
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Result<(), LlmError> {
@@ -116,22 +205,16 @@ impl<P: SseParser> SseStream<P> {
             return Ok(());
         }
         if payload == "[DONE]" {
-            if !self.parser.is_done() {
-                self.parser.finish(out, None);
-            }
+            let forced = if self.parser.has_terminal_signal() {
+                None
+            } else {
+                Some(FinishReason::Stop)
+            };
+            self.parser.finish(out, forced);
+            self.done = true;
             return Ok(());
         }
         self.parser.line(payload, out)
-    }
-
-    fn finish(&mut self) {
-        if self.done {
-            return;
-        }
-        let mut out = Vec::new();
-        self.parser.finish(&mut out, None);
-        self.queue.extend(out);
-        self.done = true;
     }
 
     fn abort(&mut self) {
@@ -170,6 +253,14 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
                     if self.cancel.poll_cancelled(cx) {
                         continue;
                     }
+                    if self.idle.poll_expired(cx) {
+                        let forced = self.idle.failure();
+                        let mut out = Vec::new();
+                        self.parser.finish(&mut out, Some(forced));
+                        self.queue.extend(out);
+                        self.done = true;
+                        continue;
+                    }
                     return Poll::Pending;
                 }
                 Poll::Ready(None) => {
@@ -180,7 +271,19 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
                         let _ = self.process_line(line.trim_end_matches('\r'), &mut out);
                         self.queue.extend(out);
                     }
-                    self.finish();
+                    if !self.done {
+                        let forced = if self.parser.has_terminal_signal() {
+                            None
+                        } else {
+                            Some(FinishReason::Error {
+                                failure: premature_eof_failure(),
+                            })
+                        };
+                        let mut out = Vec::new();
+                        self.parser.finish(&mut out, forced);
+                        self.queue.extend(out);
+                        self.done = true;
+                    }
                 }
                 Poll::Ready(Some(Err(error))) => {
                     let mut out = Vec::new();
@@ -194,6 +297,7 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
                     self.done = true;
                 }
                 Poll::Ready(Some(Ok(bytes))) => {
+                    self.idle.reset();
                     if let Err(error) = self.feed(&bytes) {
                         let mut out = Vec::new();
                         self.parser.finish(
@@ -204,7 +308,7 @@ impl<P: SseParser + Unpin> Stream for SseStream<P> {
                         );
                         self.queue.extend(out);
                         self.done = true;
-                    } else if self.parser.is_done() {
+                    } else if !self.done && self.parser.is_done() {
                         let mut out = Vec::new();
                         self.parser.finish(&mut out, None);
                         self.queue.extend(out);

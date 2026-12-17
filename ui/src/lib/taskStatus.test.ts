@@ -8,7 +8,7 @@ import {
 } from "./taskStatus.ts";
 
 test("only live task statuses offer the interrupt action", () => {
-  for (const status of ["pending", "running", "working", "waiting_user"]) {
+  for (const status of ["pending", "running", "working", "retrying", "waiting_user"]) {
     assert.equal(isLiveTaskStatus(status), true, status);
   }
   for (const status of ["completed", "failed", "interrupted", "sleeping"]) {
@@ -17,7 +17,7 @@ test("only live task statuses offer the interrupt action", () => {
 });
 
 test("the composer task list keeps working cards", () => {
-  for (const status of ["running", "working", "waiting_user"]) {
+  for (const status of ["running", "working", "retrying", "waiting_user"]) {
     assert.equal(isRunningTaskStatus(status), true, status);
   }
   assert.equal(isRunningTaskStatus("pending"), false);
@@ -35,6 +35,7 @@ test("terminal task statuses stay sticky on dispatch cards", () => {
 
 test("task cards map every settled status to its own label", () => {
   assert.equal(taskStatusKey("working"), "task.status.working");
+  assert.equal(taskStatusKey("retrying"), "task.status.retrying");
   assert.equal(taskStatusKey("completed"), "task.status.completed");
   assert.equal(taskStatusKey("failed"), "task.status.failed");
   assert.equal(taskStatusKey("interrupted"), "task.status.interrupted");

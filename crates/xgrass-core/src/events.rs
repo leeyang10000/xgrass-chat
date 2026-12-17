@@ -213,6 +213,15 @@ pub enum ChatEvent {
     TurnStart {
         turn: u64,
     },
+    /// A failed model step is about to be replayed.
+    Retry {
+        turn: u64,
+        step: u64,
+        attempt: usize,
+        max_attempts: usize,
+        phase: String,
+        reason: String,
+    },
     /// One model call started inside a turn. The footer counts steps from it
     /// and reveals its readings once the first step exists.
     StepStart {

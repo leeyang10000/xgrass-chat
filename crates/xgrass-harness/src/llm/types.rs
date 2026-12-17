@@ -581,6 +581,9 @@ pub struct GenerateOptions {
     pub session_id: Option<String>,
     /// Provider-neutral auxiliary request purpose.
     pub purpose: Option<String>,
+    /// Optional idle timeout for one response stream. `None` leaves the
+    /// adapter/env default in charge.
+    pub stream_idle_timeout: Option<std::time::Duration>,
 }
 
 impl GenerateOptions {
@@ -600,6 +603,7 @@ impl GenerateOptions {
             cancel: None,
             session_id: None,
             purpose: None,
+            stream_idle_timeout: None,
         }
     }
 }
@@ -676,6 +680,8 @@ pub mod codes {
     /// The provider rejected the request because it exceeded the context
     /// window. Recoverable by compacting the conversation.
     pub const CONTEXT_WINDOW_EXCEEDED: &str = "CONTEXT_WINDOW_EXCEEDED";
+    /// Consecutive output-limit steps produced neither text nor tool calls.
+    pub const OUTPUT_LIMIT: &str = "OUTPUT_LIMIT";
 }
 
 /// JSON-schema for an empty object (`{}`), the common tool parameter shape.

@@ -9,7 +9,10 @@ use futures::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::{send_with_retry, CancellationWaker};
+use crate::llm::sse::{
+    configured_stream_idle_timeout, premature_eof_failure, send_with_retry, CancellationWaker,
+    IdleWatch,
+};
 use crate::llm::{
     codes, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message, ModelProfile,
     ProviderRoute, StreamChunk, TokenUsage, ToolSchema,
@@ -54,6 +57,9 @@ impl LlmAdapter for OpenAiCompletionsAdapter {
             request = request.header("x-opencode-session", session_header);
         }
 
+        let idle_timeout = options
+            .stream_idle_timeout
+            .or_else(configured_stream_idle_timeout);
         let response = send_with_retry(
             request,
             &route.id,
@@ -61,7 +67,7 @@ impl LlmAdapter for OpenAiCompletionsAdapter {
             options.cancel.as_ref(),
         )
         .await?;
-        finish_response(route, response, options.cancel)
+        finish_response(route, response, options.cancel, idle_timeout)
     }
 }
 
@@ -96,6 +102,9 @@ pub(crate) async fn request_chat_stream(
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
+    let idle_timeout = options
+        .stream_idle_timeout
+        .or_else(configured_stream_idle_timeout);
     let response = send_with_retry(
         request,
         &route.id,
@@ -103,13 +112,14 @@ pub(crate) async fn request_chat_stream(
         options.cancel.as_ref(),
     )
     .await?;
-    finish_response(route, response, options.cancel)
+    finish_response(route, response, options.cancel, idle_timeout)
 }
 
 fn finish_response(
     route: &ProviderRoute,
     response: reqwest::Response,
     cancel: Option<tokio_util::sync::CancellationToken>,
+    idle_timeout: Option<std::time::Duration>,
 ) -> Result<LlmStream, LlmError> {
     let status = response.status();
     if !status.is_success() {
@@ -135,6 +145,7 @@ fn finish_response(
         queue: VecDeque::new(),
         done: false,
         cancel: CancellationWaker::new(cancel),
+        idle: IdleWatch::new(idle_timeout),
     }))
 }
 
@@ -528,10 +539,18 @@ impl Parser {
         if let Some(usage) = self.usage.take() {
             out.push(StreamChunk::Usage { usage });
         }
-        let reason = forced.unwrap_or_else(|| match self.finish_reason.as_deref() {
-            Some("tool_calls") => FinishReason::ToolCalls,
-            Some("length") => FinishReason::MaxTokens,
-            _ => FinishReason::Stop,
+        let reason = forced.unwrap_or_else(|| {
+            if self.finish_reason.is_none() && !self.saw_done {
+                FinishReason::Error {
+                    failure: premature_eof_failure(),
+                }
+            } else {
+                match self.finish_reason.as_deref() {
+                    Some("tool_calls") => FinishReason::ToolCalls,
+                    Some("length") => FinishReason::MaxTokens,
+                    _ => FinishReason::Stop,
+                }
+            }
         });
         out.push(StreamChunk::Finish {
             reason,
@@ -574,6 +593,7 @@ struct OpenAiChunkStream {
     queue: VecDeque<StreamChunk>,
     done: bool,
     cancel: CancellationWaker,
+    idle: IdleWatch,
 }
 
 impl Stream for OpenAiChunkStream {
@@ -604,6 +624,14 @@ impl Stream for OpenAiChunkStream {
                     if self.cancel.poll_cancelled(cx) {
                         continue;
                     }
+                    if self.idle.poll_expired(cx) {
+                        let forced = self.idle.failure();
+                        let mut out = Vec::new();
+                        self.parser.finish(&mut out, Some(forced));
+                        self.queue.extend(out);
+                        self.done = true;
+                        continue;
+                    }
                     return Poll::Pending;
                 }
                 Poll::Ready(None) => {
@@ -626,28 +654,31 @@ impl Stream for OpenAiChunkStream {
                     self.queue.extend(out);
                     self.done = true;
                 }
-                Poll::Ready(Some(Ok(bytes))) => match self.parser.feed(&bytes) {
-                    Ok(chunks) => {
-                        self.queue.extend(chunks);
-                        if self.parser.saw_done {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    self.idle.reset();
+                    match self.parser.feed(&bytes) {
+                        Ok(chunks) => {
+                            self.queue.extend(chunks);
+                            if self.parser.saw_done {
+                                let mut out = Vec::new();
+                                self.parser.finish(&mut out, None);
+                                self.queue.extend(out);
+                                self.done = true;
+                            }
+                        }
+                        Err(error) => {
                             let mut out = Vec::new();
-                            self.parser.finish(&mut out, None);
+                            self.parser.finish(
+                                &mut out,
+                                Some(FinishReason::Error {
+                                    failure: error.failure.clone(),
+                                }),
+                            );
                             self.queue.extend(out);
                             self.done = true;
                         }
                     }
-                    Err(error) => {
-                        let mut out = Vec::new();
-                        self.parser.finish(
-                            &mut out,
-                            Some(FinishReason::Error {
-                                failure: error.failure.clone(),
-                            }),
-                        );
-                        self.queue.extend(out);
-                        self.done = true;
-                    }
-                },
+                }
             }
         }
     }
@@ -699,6 +730,32 @@ mod tests {
         assert_eq!(usage.input_tokens, 6);
         assert_eq!(usage.cache_read_tokens, Some(4));
         assert_eq!(usage.output_tokens, 2);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn clean_eof_without_terminal_marker_is_a_transport_error() {
+        let chunks = chunks_from(&[
+            r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Error { failure },
+                ..
+            }) if failure.code == codes::TRANSPORT
+                && failure.message.contains("closed before end marker")
+        ));
+        // A finish_reason without [DONE] is still a terminal signal.
+        let chunks = chunks_from(&[
+            r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+        ]);
         assert!(matches!(
             chunks.last(),
             Some(StreamChunk::Finish {

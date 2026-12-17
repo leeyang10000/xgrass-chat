@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::{post_json, SseParser, SseStream};
+use crate::llm::sse::{
+    configured_stream_idle_timeout, post_json, premature_eof_failure, SseParser, SseStream,
+};
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -63,6 +65,9 @@ impl LlmAdapter for GoogleAdapter {
         for (name, value) in &route.headers {
             headers.push((name.clone(), value.clone()));
         }
+        let idle_timeout = options
+            .stream_idle_timeout
+            .or_else(configured_stream_idle_timeout);
         let response = post_json(
             &url,
             &body,
@@ -72,11 +77,10 @@ impl LlmAdapter for GoogleAdapter {
             options.cancel.as_ref(),
         )
         .await?;
-        Ok(Box::pin(SseStream::new(
-            response,
-            GoogleParser::default(),
-            options.cancel,
-        )))
+        Ok(Box::pin(
+            SseStream::new(response, GoogleParser::default(), options.cancel)
+                .with_idle_timeout(idle_timeout),
+        ))
     }
 }
 
@@ -463,7 +467,11 @@ impl SseParser for GoogleParser {
             });
         }
         let reason = forced.unwrap_or_else(|| {
-            if self.tool_calls > 0 {
+            if !self.saw_finish {
+                FinishReason::Error {
+                    failure: premature_eof_failure(),
+                }
+            } else if self.tool_calls > 0 {
                 FinishReason::ToolCalls
             } else {
                 match self.finish_reason.as_deref() {
@@ -480,6 +488,10 @@ impl SseParser for GoogleParser {
     }
 
     fn is_done(&self) -> bool {
+        self.saw_finish
+    }
+
+    fn has_terminal_signal(&self) -> bool {
         self.saw_finish
     }
 }
@@ -529,6 +541,31 @@ mod tests {
             body["contents"][2]["parts"][0]["functionResponse"]["name"],
             "read"
         );
+    }
+
+    #[test]
+    fn clean_eof_without_finish_reason_is_a_transport_error() {
+        let chunks = parse(&[
+            r#"{"candidates":[{"content":{"parts":[{"text":"plan","thought":true}]}}]}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Error { failure },
+                ..
+            }) if failure.code == codes::TRANSPORT
+                && failure.message.contains("closed before end marker")
+        ));
+        let chunks = parse(&[
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::{post_json, stop_reason, SseParser, SseStream};
+use crate::llm::sse::{
+    configured_stream_idle_timeout, post_json, premature_eof_failure, stop_reason, SseParser,
+    SseStream,
+};
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -48,6 +51,9 @@ impl LlmAdapter for AnthropicMessagesAdapter {
         for (name, value) in &route.headers {
             headers.push((name.clone(), value.clone()));
         }
+        let idle_timeout = options
+            .stream_idle_timeout
+            .or_else(configured_stream_idle_timeout);
         let response = post_json(
             &url,
             &body,
@@ -57,11 +63,10 @@ impl LlmAdapter for AnthropicMessagesAdapter {
             options.cancel.as_ref(),
         )
         .await?;
-        Ok(Box::pin(SseStream::new(
-            response,
-            AnthropicParser::default(),
-            options.cancel,
-        )))
+        Ok(Box::pin(
+            SseStream::new(response, AnthropicParser::default(), options.cancel)
+                .with_idle_timeout(idle_timeout),
+        ))
     }
 }
 
@@ -459,14 +464,27 @@ impl SseParser for AnthropicParser {
                 usage: self.usage.clone(),
             });
         }
+        let reason = forced.unwrap_or_else(|| {
+            if self.finish_reason.is_none() && !self.saw_message_stop {
+                FinishReason::Error {
+                    failure: premature_eof_failure(),
+                }
+            } else {
+                stop_reason(self.finish_reason.as_deref(), false)
+            }
+        });
         out.push(StreamChunk::Finish {
-            reason: forced.unwrap_or_else(|| stop_reason(self.finish_reason.as_deref(), false)),
+            reason,
             replay_state: None,
         });
     }
 
     fn is_done(&self) -> bool {
         self.saw_message_stop
+    }
+
+    fn has_terminal_signal(&self) -> bool {
+        self.saw_message_stop || self.finish_reason.is_some()
     }
 }
 
@@ -543,6 +561,35 @@ mod tests {
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["tools"][0]["input_schema"], json!({}));
         assert!(body["max_tokens"].as_u64().unwrap() >= 1024);
+    }
+
+    #[test]
+    fn clean_eof_before_message_stop_is_a_transport_error() {
+        let chunks = parse(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Error { failure },
+                ..
+            }) if failure.code == codes::TRANSPORT
+                && failure.message.contains("closed before end marker")
+        ));
+        let chunks = parse(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            })
+        ));
     }
 
     #[test]

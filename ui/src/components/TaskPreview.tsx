@@ -119,6 +119,10 @@ export function TaskPreview({
   const [catalog, setCatalog] = useState<Citation[]>([]);
   const [now, setNow] = useState(() => Date.now());
   const [error, setError] = useState("");
+  const [retry, setRetry] = useState<{
+    attempt: number;
+    maxAttempts: number;
+  } | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -182,6 +186,7 @@ export function TaskPreview({
         return;
       }
       if (event.type === "subagent-settled") {
+        setRetry(null);
         const reason =
           typeof event.agent.stopReason === "string" ? event.agent.stopReason : "";
         setPayload((current) =>
@@ -221,6 +226,32 @@ export function TaskPreview({
       const kind = typeof agent.event === "string" ? agent.event : "";
       if (!kind) return;
       const turn = typeof agent.turn === "number" ? agent.turn : 0;
+      if (kind === "retry") {
+        setRetry({
+          attempt: typeof agent.attempt === "number" ? agent.attempt : 0,
+          maxAttempts:
+            typeof agent.maxAttempts === "number" ? agent.maxAttempts : 1,
+        });
+        setPayload((current) =>
+          current
+            ? { ...current, task: { ...current.task, status: "retrying" } }
+            : current,
+        );
+        return;
+      }
+      setRetry(null);
+      if (
+        kind === "turn-start" ||
+        kind === "text-delta" ||
+        kind === "tool-start" ||
+        kind === "tool-end"
+      ) {
+        setPayload((current) =>
+          current && current.task.status === "retrying"
+            ? { ...current, task: { ...current.task, status: "running" } }
+            : current,
+        );
+      }
       if (kind === "waiting-user") {
         const questions = Array.isArray(agent.questions)
           ? (agent.questions as QuestionSpec[])
@@ -538,6 +569,14 @@ export function TaskPreview({
                       {t("task.noTranscript")}
                     </div>
                   )}
+                  {retry ? (
+                    <div className="attachment-preview-note task-preview-retry">
+                      {t("task.retryingDetail", {
+                        attempt: retry.attempt,
+                        max: retry.maxAttempts,
+                      })}
+                    </div>
+                  ) : null}
                   {pendingQuestion ? (
                     <div className="task-preview-question">
                       <span className="task-preview-question-head">

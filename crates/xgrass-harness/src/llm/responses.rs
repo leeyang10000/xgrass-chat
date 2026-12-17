@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::{post_json, SseParser, SseStream};
+use crate::llm::sse::{
+    configured_stream_idle_timeout, post_json, premature_eof_failure, SseParser, SseStream,
+};
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -78,6 +80,9 @@ impl LlmAdapter for ResponsesAdapter {
         for (name, value) in &route.headers {
             headers.push((name.clone(), value.clone()));
         }
+        let idle_timeout = options
+            .stream_idle_timeout
+            .or_else(configured_stream_idle_timeout);
         let response = post_json(
             &url,
             &body,
@@ -87,11 +92,10 @@ impl LlmAdapter for ResponsesAdapter {
             options.cancel.as_ref(),
         )
         .await?;
-        Ok(Box::pin(SseStream::new(
-            response,
-            ResponsesParser::default(),
-            options.cancel,
-        )))
+        Ok(Box::pin(
+            SseStream::new(response, ResponsesParser::default(), options.cancel)
+                .with_idle_timeout(idle_timeout),
+        ))
     }
 }
 
@@ -493,7 +497,11 @@ impl SseParser for ResponsesParser {
             });
         }
         let reason = forced.unwrap_or_else(|| {
-            if has_tools {
+            if self.finish_reason.is_none() && !self.saw_terminal {
+                FinishReason::Error {
+                    failure: premature_eof_failure(),
+                }
+            } else if has_tools {
                 FinishReason::ToolCalls
             } else if self.incomplete_reason.as_deref() == Some("max_output_tokens") {
                 FinishReason::MaxTokens
@@ -509,6 +517,10 @@ impl SseParser for ResponsesParser {
 
     fn is_done(&self) -> bool {
         self.saw_terminal
+    }
+
+    fn has_terminal_signal(&self) -> bool {
+        self.saw_terminal || self.finish_reason.is_some()
     }
 }
 
@@ -611,6 +623,33 @@ mod tests {
             resolve_url(&ResponsesKind::Codex, "https://chatgpt.com/backend-api"),
             "https://chatgpt.com/backend-api/codex/responses"
         );
+    }
+
+    #[test]
+    fn clean_eof_before_response_completed_is_a_transport_error() {
+        let chunks = parse(&[
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"i1","type":"reasoning"}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"i1","output_index":0,"delta":"plan"}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Error { failure },
+                ..
+            }) if failure.code == codes::TRANSPORT
+                && failure.message.contains("closed before end marker")
+        ));
+        let chunks = parse(&[
+            r#"{"type":"response.output_text.delta","output_index":0,"item_id":"i1","delta":"hi"}"#,
+            r#"{"type":"response.completed","response":{}}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            })
+        ));
     }
 
     #[test]

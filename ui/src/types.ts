@@ -602,6 +602,15 @@ export type ChatEvent =
     }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }
+  | {
+      type: "retry";
+      turn: number;
+      step: number;
+      attempt: number;
+      max_attempts: number;
+      phase: string;
+      reason: string;
+    }
   | { type: "step-start"; turn: number; step: number }
   | { type: "compaction-start"; turn: number; step: number }
   | {

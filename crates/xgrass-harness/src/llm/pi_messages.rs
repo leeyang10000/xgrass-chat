@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::{post_json, SseParser, SseStream};
+use crate::llm::sse::{
+    configured_stream_idle_timeout, post_json, premature_eof_failure, SseParser, SseStream,
+};
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -42,6 +44,9 @@ impl LlmAdapter for PiMessagesAdapter {
         for (name, value) in &route.headers {
             headers.push((name.clone(), value.clone()));
         }
+        let idle_timeout = options
+            .stream_idle_timeout
+            .or_else(configured_stream_idle_timeout);
         let response = post_json(
             &url,
             &body,
@@ -51,11 +56,10 @@ impl LlmAdapter for PiMessagesAdapter {
             options.cancel.as_ref(),
         )
         .await?;
-        Ok(Box::pin(SseStream::new(
-            response,
-            PiParser::default(),
-            options.cancel,
-        )))
+        Ok(Box::pin(
+            SseStream::new(response, PiParser::default(), options.cancel)
+                .with_idle_timeout(idle_timeout),
+        ))
     }
 }
 
@@ -440,16 +444,27 @@ impl SseParser for PiParser {
                 usage: self.usage.clone(),
             });
         }
+        let reason = forced.unwrap_or_else(|| {
+            if !self.saw_terminal && self.finish_reason.is_none() {
+                FinishReason::Error {
+                    failure: premature_eof_failure(),
+                }
+            } else {
+                self.finish_reason.clone().unwrap_or(FinishReason::Stop)
+            }
+        });
         out.push(StreamChunk::Finish {
-            reason: forced
-                .or_else(|| self.finish_reason.clone())
-                .unwrap_or(FinishReason::Stop),
+            reason,
             replay_state: None,
         });
     }
 
     fn is_done(&self) -> bool {
         self.saw_terminal
+    }
+
+    fn has_terminal_signal(&self) -> bool {
+        self.saw_terminal || self.finish_reason.is_some()
     }
 }
 
@@ -533,6 +548,34 @@ mod tests {
         assert_eq!(body["context"]["messages"][0]["role"], "user");
         assert_eq!(body["options"]["maxTokens"], 100);
         assert_eq!(body["options"]["reasoning"], "high");
+    }
+
+    #[test]
+    fn clean_eof_before_done_is_a_transport_error() {
+        let chunks = parse(&[
+            r#"{"type":"thinking_start","contentIndex":0}"#,
+            r#"{"type":"thinking_delta","contentIndex":0,"delta":"plan"}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Error { failure },
+                ..
+            }) if failure.code == codes::TRANSPORT
+                && failure.message.contains("closed before end marker")
+        ));
+        let chunks = parse(&[
+            r#"{"type":"text_start","contentIndex":0}"#,
+            r#"{"type":"text_delta","contentIndex":0,"delta":"hi"}"#,
+            r#"{"type":"done","reason":"stop"}"#,
+        ]);
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            })
+        ));
     }
 
     #[test]

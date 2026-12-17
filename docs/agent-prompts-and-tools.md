@@ -163,7 +163,8 @@ Other tools:
 - **Plan mode**：worker pipeline 使用一个新的、默认关闭的 `PlanMode`；系统提示词只包含「Plan mode 是用户选择的模式，只有出现 `## Plan mode` 段落才生效」的说明，不会注入激活段落。
 - **临时 developer 消息**（不是 system prompt，但影响当次任务）：
   - 浏览器不可用/预加载失败时注入 `browser-capability` 提示；
-  - 桌面控制不可用时注入 `cua-capability` 提示，要求报告被阻塞的步骤而不是假装操作。
+  - 桌面控制不可用时注入 `cua-capability` 提示，要求报告被阻塞的步骤而不是假装操作；
+  - 请求级收敛提醒（`source.kind` 为 `stream-convergence` 或 `max-tokens-continuation`）只在对应的重放/续步请求里临时追加，不写入 surface 历史，也不显示为用户消息。
 
 ### 3.2 默认 Worker System Prompt（`worker_system_prompt`）
 
@@ -248,6 +249,8 @@ Working efficiently:
 - Do not gold-plate: no features, refactors, comments, tests or error handling not asked for. A check you cannot run goes into `summary` as one line, not another tool round.
 - Use `todo_write` only for 3 or more real steps; `promote` only for a genuinely reusable class improvement.
 - If your next message would be a plan, analysis or 'next I will ...', do the work with tools first. Use `ask_user_question` only for what only the user can supply.
+- Once you know the next step, call the tool directly; do not re-derive facts already confirmed in this task.
+- When the previous attempt was interrupted or cut off, continue from the work already done and answer more briefly.
 Coding and file changes (when the task edits code or config):
 - Orient first: use `glob` and `grep` (together, in one message) to find the code, then `read` only the range you need with `offset` and `limit`. Match the surrounding style, naming, imports and libraries; check neighbouring files before a new dependency or pattern.
 - Make the smallest correct change that fixes the cause, not the symptom. Do not refactor, reformat, rename, or add comments, docs or tests beyond the request, and do not touch files outside scope.
@@ -261,6 +264,8 @@ Coding and file changes (when the task edits code or config):
 - When the task names an existing deliverable, read it and write the updated file in this task directory, then `present` that new path; do not overwrite the original.
 - The lead chat shows your `summary` and presented files directly. Never ask the lead or the user to open a workspace file to read the result.
 ```
+
+> 当前 `worker_system_prompt` 无论 class 的工具白名单如何都会输出 `Runtime` 与 `Knowledge base` 段落；未按工具是否可用裁剪，属于已评估但暂未改动的提示词长度项。
 
 ### 3.4 任务工作区规则（`task_workspace_prompt`）
 
@@ -444,6 +449,25 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
   - 参数：`no_change`、`rationale`（必填），以及可选 `system_prompt`、`mcp`、`tools`、`skill: { name, description?, content? }`。
   - 限制：只能修改系统提示词、MCP 白名单、工具白名单或一个 skill；不能把单次任务的输出长度/报告模板固化进通用 class；不能借 `promote` 授予保留能力 `browser` / `cua` 或保留 MCP server `playwright` / `cua-driver`；修改从下一次任务开始生效。
 
+### 3.8 流中断、重放与输出上限
+
+Worker 与 lead 共用 `AgentLoop` 的以下行为（`crates/xgrass-harness/src/agent.rs`、`llm/sse.rs` 及各适配器）：
+
+- **提前关闭判定**：响应体干净结束但未收到终止信号时，适配器返回 `FinishReason::Error`，错误码 `TRANSPORT`，消息为 `stream closed before end marker`，不再当作正常 `Stop`。各协议认可的终止信号：
+  - `openai-completions` / `mistral-conversations`：任意 `finish_reason` 或 `[DONE]`；
+  - `anthropic-messages`：`message_delta.stop_reason` 或 `message_stop`；
+  - `openai-responses` / `azure-openai-responses` / `openai-codex-responses`：`response.completed` / `response.incomplete` / `error` / `response.failed` 或已设置的 `finish_reason`；
+  - `google-generative-ai` / `google-vertex`：带 `finishReason` 的 chunk；
+  - `bedrock-converse-stream`：`messageStop` 事件；
+  - `pi-messages`：`done` / `error` 事件。
+- **观察事件**：流失败时写入非 surface、ignorable 的 `xgrass/stream-failure` 日志事件，不进入模型历史。字段：`turn`、`step`、`attempt`（0 为首次请求，1 起为第几次重放）、`phase`（`before-first-token` / `reasoning` / `text` / `tool-arguments`）、`reasoningChars`、`durationMs`、`firstTokenMs`、`silenceMs`、`errorCode`、`error`、`sawFinishReasonOrDone`。
+- **重放策略**：
+  - `before-first-token` 或 `text` 阶段：按原样重放同一步，最多 3 次（`TRANSPORT_RETRIES`），退避基准 1 / 2 / 4 秒并加 ±20% 抖动；错误带 `provider_retry_after_ms` 时优先使用该等待时间。
+  - `reasoning` 或 `tool-arguments` 阶段：第一次重放前，仅在这一次请求的 `options.messages` 末尾临时追加一条 `Message::Developer`（`source.kind = "stream-convergence"`）收敛提醒，要求简短思考、直接调用工具或给出结论、不重新推演已确认事实；不写入 surface 历史。之后若再次在思考阶段被切断，立即以带原因的 `TRANSPORT` 错误失败，消息包含 `model was cut off twice in a row while reasoning, stopped retrying` 及阶段、尝试次数、耗时、首 token、静默时长和 reasoning 字符数，不再继续重放。
+- **重放可见性**：每次重放前发出 `AgentEvent::Retry { turn, step, attempt, max_attempts, phase, reason }`。主对话映射为 `ChatEvent::Retry`；worker 的 `worker_sink` 映射为 `ChatEvent::Subagent`，其中 `event: "retry"`、`status: "retrying"`、`attempt`、`maxAttempts`、`phase`、`reason`，前端任务卡/TaskPreview 显示「正在重试…」。失败任务摘要通过 `failure_summary` 带上最后一步的错误码与消息。
+- **空闲超时（默认关闭）**：`SseStream`、`OpenAiChunkStream`、`BedrockStream` 共用 `IdleWatch`。未设置 `XGRASS_SSE_IDLE_TIMEOUT_MS`（或 `XGRASS_STREAM_IDLE_TIMEOUT_MS`）时不启用；设为 `off`/`0`/空也不启用；设为正整数时以毫秒为单位；设为 `default`/`on` 使用 600000 ms（10 分钟）宽默认值。超时以 `TRANSPORT` 错误 `stream idle for {ms} ms` 结束并按同一套重放策略处理；用户取消仍优先于超时。`AgentLoop::set_stream_idle_timeout` / `GenerateOptions.stream_idle_timeout` 可在代码内覆盖。
+- **max_tokens 用完**：`step` 遇到 `finish_reason = length` 且本步没有可见文本、没有工具调用时返回 `StepResult::EmptyMaxTokens`。`run_turn` 统计连续次数：第 1 次续步前追加 `source.kind = "max-tokens-continuation"` 的请求级提醒（上一步在输出上限处被截断，请更简短地给出结论或直接调用工具）；第 2 次连续出现时停止续步，以错误码 `OUTPUT_LIMIT` 失败，消息说明连续在输出上限处截断而没有文本或工具调用。出现文本/工具调用或其它结果会重置连续计数。`openai-completions` / `openai-responses` 使用 `options.max_tokens.or(profile.max_tokens)`，`anthropic-messages` 同样默认该值并在启用 thinking 时取 `max(requested, budget + 1024)`，`bedrock-converse-stream` 同样使用 `options.max_tokens.or(profile.max_tokens)`；`google-*` 当前只发送 `options.max_tokens`。worker 未调用 `set_max_tokens`，因此实际使用 `ModelProfile.max_tokens`（由模型目录 `model_max_tokens` 默认值 8192 与上下文窗口取小得到）。本策略不修改该上限；推理 token 是否计入上限由各协议决定（例如 Anthropic 的 thinking budget 位于 `max_tokens` 内）。
+
 ---
 
 ## 4. Main Agent 与 Sub-Agent 的关键差异
@@ -474,6 +498,8 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 | Lead 基础 prompt、worker 默认 prompt、交付规则、默认 worker 工具列表 | `crates/xgrass-core/src/chat.rs` |
 | Lead / Worker pipeline 组装 | `crates/xgrass-core/src/chat.rs`：`assemble_main_pipeline`、`assemble_worker_pipeline` |
 | Worker prompt 拼接、task workspace、能力段落、browser 持久化 | `crates/xgrass-core/src/subagent_backend.rs` |
+| 流失败观察、阶段重放策略、重试事件、`max_tokens` 连续步限制 | `crates/xgrass-harness/src/agent.rs` |
+| SSE 结束标记判定、空闲超时与各协议适配器收尾 | `crates/xgrass-harness/src/llm/sse.rs`、`llm/*.rs` |
 | Orchestrator 工具（`agent_class` / `sub_agent` / `dispatch_task` / `send_subagent`） | `crates/xgrass-harness/src/tools/orchestrator.rs` |
 | `read_work_models` | `crates/xgrass-harness/src/tools/work_models.rs` |
 | `summary` / `promote` | `crates/xgrass-harness/src/tools/worker.rs` |

@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde_json::{json, Map, Value};
 
-use crate::llm::sse::{send_with_retry, CancellationWaker};
+use crate::llm::sse::{
+    configured_stream_idle_timeout, premature_eof_failure, send_with_retry, CancellationWaker,
+    IdleWatch,
+};
 use crate::llm::{
     codes, ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, Message,
     ModelProfile, ProviderRoute, StreamChunk, TokenUsage,
@@ -57,6 +60,9 @@ impl LlmAdapter for BedrockConverseAdapter {
         for (name, value) in &route.headers {
             request = request.header(name.as_str(), value.as_str());
         }
+        let idle_timeout = options
+            .stream_idle_timeout
+            .or_else(configured_stream_idle_timeout);
         let response = send_with_retry(
             request,
             &route.id,
@@ -76,6 +82,7 @@ impl LlmAdapter for BedrockConverseAdapter {
             queue: VecDeque::new(),
             done: false,
             cancel: CancellationWaker::new(options.cancel),
+            idle: IdleWatch::new(idle_timeout),
         }))
     }
 }
@@ -531,11 +538,21 @@ impl BedrockParser {
                 usage: self.usage.clone(),
             });
         }
-        let reason = forced.unwrap_or_else(|| match self.finish_reason.as_deref() {
-            Some("tool_use") => FinishReason::ToolCalls,
-            Some("max_tokens") => FinishReason::MaxTokens,
-            Some("content_filtered") | Some("guardrail_intervened") => FinishReason::Stop,
-            _ => FinishReason::Stop,
+        let reason = forced.unwrap_or_else(|| {
+            if !self.saw_stop {
+                FinishReason::Error {
+                    failure: premature_eof_failure(),
+                }
+            } else {
+                match self.finish_reason.as_deref() {
+                    Some("tool_use") => FinishReason::ToolCalls,
+                    Some("max_tokens") => FinishReason::MaxTokens,
+                    Some("content_filtered") | Some("guardrail_intervened") => {
+                        FinishReason::Stop
+                    }
+                    _ => FinishReason::Stop,
+                }
+            }
         });
         out.push(StreamChunk::Finish {
             reason,
@@ -567,6 +584,7 @@ struct BedrockStream {
     queue: VecDeque<StreamChunk>,
     done: bool,
     cancel: CancellationWaker,
+    idle: IdleWatch,
 }
 
 impl BedrockStream {
@@ -679,6 +697,14 @@ impl Stream for BedrockStream {
                     if self.cancel.poll_cancelled(cx) {
                         continue;
                     }
+                    if self.idle.poll_expired(cx) {
+                        let forced = self.idle.failure();
+                        let mut out = Vec::new();
+                        self.parser.finish(&mut out, Some(forced));
+                        self.queue.extend(out);
+                        self.done = true;
+                        continue;
+                    }
                     return Poll::Pending;
                 }
                 Poll::Ready(None) => {
@@ -702,6 +728,7 @@ impl Stream for BedrockStream {
                     self.done = true;
                 }
                 Poll::Ready(Some(Ok(bytes))) => {
+                    self.idle.reset();
                     self.buffer.extend_from_slice(&bytes);
                     if let Err(error) = self.feed() {
                         let mut out = Vec::new();
@@ -728,6 +755,38 @@ impl Stream for BedrockStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_eof_before_message_stop_is_a_transport_error() {
+        let mut parser = BedrockParser::default();
+        let mut out = Vec::new();
+        parser.finish(&mut out, None);
+        assert!(matches!(
+            out.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Error { failure },
+                ..
+            }) if failure.code == codes::TRANSPORT
+                && failure.message.contains("closed before end marker")
+        ));
+        let mut parser = BedrockParser::default();
+        let mut out = Vec::new();
+        parser
+            .event(
+                "messageStop",
+                &json!({ "stopReason": "end_turn" }),
+                &mut out,
+            )
+            .unwrap();
+        parser.finish(&mut out, None);
+        assert!(matches!(
+            out.last(),
+            Some(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn body_uses_converse_content_blocks() {

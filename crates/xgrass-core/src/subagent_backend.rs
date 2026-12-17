@@ -1952,6 +1952,25 @@ fn worker_sink(
             AgentEvent::TurnStart { turn } => {
                 json!({ "status": "working", "event": "turn-start", "turn": turn })
             }
+            AgentEvent::Retry {
+                turn,
+                step,
+                attempt,
+                max_attempts,
+                phase,
+                reason,
+            } => {
+                json!({
+                    "status": "retrying",
+                    "event": "retry",
+                    "turn": turn,
+                    "step": step,
+                    "attempt": attempt,
+                    "maxAttempts": max_attempts,
+                    "phase": phase.as_str(),
+                    "reason": reason,
+                })
+            }
             AgentEvent::TurnEnd { turn, reason } => {
                 json!({
                     "status": "sleeping",
@@ -2896,6 +2915,31 @@ mod tests {
             Some(("TRANSPORT".into(), "error decoding response body".into()))
         );
         assert_eq!(turn_end_error(&json!({ "kind": "completed" })), None);
+    }
+
+    #[test]
+    fn worker_sink_forwards_retry_events_as_retrying() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        sink(AgentEvent::Retry {
+            turn: 1,
+            step: 2,
+            attempt: 1,
+            max_attempts: 1,
+            phase: xgrass_harness::agent::StreamPhase::Reasoning,
+            reason: "error decoding response body".into(),
+        });
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("subagent event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["event"], "retry");
+        assert_eq!(agent["status"], "retrying");
+        assert_eq!(agent["attempt"], 1);
+        assert_eq!(agent["maxAttempts"], 1);
+        assert_eq!(agent["phase"], "reasoning");
+        assert_eq!(agent["reason"], "error decoding response body");
+        assert_eq!(agent["name"], "worker-1");
+        assert_eq!(agent["taskId"], 9);
     }
 
     #[test]

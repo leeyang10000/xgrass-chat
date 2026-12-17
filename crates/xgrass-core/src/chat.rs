@@ -3271,6 +3271,23 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
         AgentEvent::TurnStart { turn } => {
             let _ = events.send(ChatEvent::TurnStart { turn });
         }
+        AgentEvent::Retry {
+            turn,
+            step,
+            attempt,
+            max_attempts,
+            phase,
+            reason,
+        } => {
+            let _ = events.send(ChatEvent::Retry {
+                turn,
+                step,
+                attempt,
+                max_attempts,
+                phase: phase.as_str().to_string(),
+                reason,
+            });
+        }
         AgentEvent::CompactionStart { turn, step } => {
             let _ = events.send(ChatEvent::CompactionStart { turn, step });
         }
@@ -4784,7 +4801,11 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
     }
     rules.push_str(
         "- If your next message would be a plan, analysis or 'next I will ...', do the work with \
-         tools first. Use `ask_user_question` only for what only the user can supply.\n",
+         tools first. Use `ask_user_question` only for what only the user can supply.\n\
+         - Once you know the next step, call the tool directly; do not re-derive facts already \
+         confirmed in this task.\n\
+         - When the previous attempt was interrupted or cut off, continue from the work already \
+         done and answer more briefly.\n",
     );
     if has_coding {
         rules.push_str(
@@ -6172,6 +6193,12 @@ mod tests {
         assert!(rules.contains("If you keep a `todo_write` list, do not call `summary`"));
         assert!(rules.contains("stop on that item, finish the independent parts of the task"));
         assert!(rules.contains("after two failed fixes, stop on that item"));
+        assert!(rules.contains("Once you know the next step, call the tool directly"));
+        assert!(rules.contains("do not re-derive facts already confirmed in this task"));
+        assert!(rules.contains(
+            "When the previous attempt was interrupted or cut off, continue from the work already done"
+        ));
+        assert!(rules.contains("answer more briefly"));
         assert!(rules.contains("what is left unverified or not done, and why"));
     }
 

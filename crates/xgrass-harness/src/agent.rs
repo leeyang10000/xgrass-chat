@@ -118,6 +118,15 @@ pub enum AgentEvent {
         decode_ms: Option<u64>,
         duration_ms: u64,
     },
+    /// A failed step is about to replay because of a transport failure.
+    Retry {
+        turn: u64,
+        step: u64,
+        attempt: usize,
+        max_attempts: usize,
+        phase: StreamPhase,
+        reason: String,
+    },
     /// Heuristic composition of the request that just went out, for the
     /// occupancy panel. Not billed tokens.
     ContextBreakdown {
@@ -194,12 +203,78 @@ const TRANSPORT_BACKOFF: [Duration; TRANSPORT_RETRIES] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
+/// Consecutive `length` steps with no text and no tool calls before the turn
+/// fails instead of continuing forever.
+const MAX_EMPTY_MAX_TOKENS_STEPS: u32 = 2;
+
+/// Request-only developer reminder appended before the first replay after a
+/// reasoning or tool-argument cut-off.
+const STREAM_CONVERGENCE_SOURCE: &str = "stream-convergence";
+/// Request-only developer reminder appended before continuing an empty
+/// `length` step.
+const MAX_TOKENS_CONTINUATION_SOURCE: &str = "max-tokens-continuation";
+
+/// Which part of the response had started when the stream failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StreamPhase {
+    BeforeFirstToken,
+    Reasoning,
+    Text,
+    ToolArguments,
+}
+
+impl StreamPhase {
+    /// Stable wire/log label for this phase.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BeforeFirstToken => "before-first-token",
+            Self::Reasoning => "reasoning",
+            Self::Text => "text",
+            Self::ToolArguments => "tool-arguments",
+        }
+    }
+}
+
+/// Facts recorded for one failed stream attempt, used both for the non-surface
+/// observation event and for the retry policy.
+#[derive(Clone, Debug)]
+struct StreamFailureObservation {
+    phase: StreamPhase,
+    reasoning_chars: usize,
+    duration_ms: u64,
+    first_token_ms: Option<u64>,
+    silence_ms: u64,
+    error_code: String,
+    error_message: String,
+    saw_terminal_signal: bool,
+    attempt: usize,
+}
+
+impl StreamFailureObservation {
+    fn from_error(error: &LlmError, attempt: usize) -> Self {
+        Self {
+            phase: StreamPhase::BeforeFirstToken,
+            reasoning_chars: 0,
+            duration_ms: 0,
+            first_token_ms: None,
+            silence_ms: 0,
+            error_code: error.code_str().to_string(),
+            error_message: error.failure.message.clone(),
+            saw_terminal_signal: false,
+            attempt,
+        }
+    }
+}
 
 /// Outcome of one model step.
 enum StepResult {
     Completed,
     Continued,
     MaxTokens,
+    /// `finish_reason` was `length` and the step produced neither visible text
+    /// nor a tool call.
+    EmptyMaxTokens,
     Concluded,
 }
 
@@ -237,6 +312,12 @@ pub struct AgentLoop {
     /// Delays between transport retries of one step. Kept as a field so tests
     /// can shrink the schedule without changing production behavior.
     transport_backoff: [Duration; TRANSPORT_RETRIES],
+    /// Observation of the latest failed step attempt, consumed by the retry
+    /// loop to pick the phase-aware policy.
+    last_stream_observation: Option<StreamFailureObservation>,
+    /// Optional per-stream idle timeout; `None` leaves adapters on their
+    /// environment default (off unless configured).
+    stream_idle_timeout: Option<Duration>,
     /// Rebuilds the route of the last model that actually answered, so
     /// compaction does not summarize with a model that has not replied yet.
     summary_route_resolver: Option<SummaryRouteResolver>,
@@ -300,6 +381,8 @@ impl AgentLoop {
             tools_initialized: false,
             last_billed_input: None,
             transport_backoff: TRANSPORT_BACKOFF,
+            last_stream_observation: None,
+            stream_idle_timeout: None,
             summary_route_resolver: None,
             base_system_prompt,
             memory: None,
@@ -382,6 +465,11 @@ impl AgentLoop {
     /// Set temperature.
     pub fn set_temperature(&mut self, temperature: Option<f64>) {
         self.temperature = temperature;
+    }
+
+    /// Set an explicit per-stream idle timeout (`None` keeps the env default).
+    pub fn set_stream_idle_timeout(&mut self, timeout: Option<Duration>) {
+        self.stream_idle_timeout = timeout;
     }
 
     /// Replace the base system prompt; it is logged at the next step of a
@@ -532,6 +620,8 @@ impl AgentLoop {
         let mut pending = Vec::new();
         let mut step = 0u64;
         let mut reason = TurnEndReason::Completed;
+        let mut empty_max_tokens_streak = 0u32;
+        let mut reminder: Option<Message> = None;
         loop {
             step += 1;
             self.step = step;
@@ -544,22 +634,48 @@ impl AgentLoop {
                 self.admit_user_messages(turn, step, &pending);
                 pending.clear();
             }
-            let result = self.step_with_overflow_retry(turn, step).await;
+            let result = self
+                .step_with_overflow_retry(turn, step, reminder.take())
+                .await;
             self.append("step/end", json!({ "turn": turn, "step": step }), false)
                 .ok();
             self.emit(AgentEvent::StepEnd { turn, step });
             match result {
                 Ok(StepResult::MaxTokens) => {
+                    empty_max_tokens_streak = 0;
+                    reason = TurnEndReason::MaxTokens;
+                }
+                Ok(StepResult::EmptyMaxTokens) => {
+                    empty_max_tokens_streak += 1;
+                    if empty_max_tokens_streak >= MAX_EMPTY_MAX_TOKENS_STEPS {
+                        let message = format!(
+                            "model hit the output token limit {empty_max_tokens_streak} times in a row without producing text or tool calls; stopped continuing"
+                        );
+                        let error = LlmError::code(codes::OUTPUT_LIMIT, message);
+                        reason = TurnEndReason::Error {
+                            error: error.failure.clone(),
+                        };
+                        self.emit(AgentEvent::Error {
+                            message: error.failure.message.clone(),
+                        });
+                        break;
+                    }
+                    reminder = Some(max_tokens_continuation_reminder(
+                        empty_max_tokens_streak,
+                    ));
                     reason = TurnEndReason::MaxTokens;
                 }
                 Ok(StepResult::Completed) => {
+                    empty_max_tokens_streak = 0;
                     reason = TurnEndReason::Completed;
                 }
                 Ok(StepResult::Concluded) => {
                     reason = TurnEndReason::Completed;
                     break;
                 }
-                Ok(StepResult::Continued) => {}
+                Ok(StepResult::Continued) => {
+                    empty_max_tokens_streak = 0;
+                }
                 Err(error) => {
                     reason = TurnEndReason::Error {
                         error: error.failure.clone(),
@@ -611,7 +727,14 @@ impl AgentLoop {
         }
     }
 
-    async fn step(&mut self, turn: u64, step: u64) -> Result<StepResult, LlmError> {
+    async fn step(
+        &mut self,
+        turn: u64,
+        step: u64,
+        transport_attempt: usize,
+        request_reminder: Option<&Message>,
+    ) -> Result<StepResult, LlmError> {
+        self.last_stream_observation = None;
         if let Some(plan) = self.plan.clone() {
             let _ = plan.apply_at_step_boundary();
             let active = plan.active();
@@ -635,7 +758,12 @@ impl AgentLoop {
         self.log_request_context(turn, step)?;
 
         self.track_tool_changes(turn, step, &tools)?;
-        let messages = self.session.derive_messages();
+        let mut messages = self.session.derive_messages();
+        if let Some(reminder) = request_reminder {
+            // Request-only notice: never written to the surface log, so it is
+            // gone from later steps and never shown as a user message.
+            messages.push(reminder.clone());
+        }
         let mut options = GenerateOptions::new(self.route.id.clone(), self.profile.id.clone());
         options.reasoning_effort = self.reasoning_effort.clone();
         options.messages = messages;
@@ -648,6 +776,7 @@ impl AgentLoop {
         options.max_tokens = self.max_tokens;
         options.session_id = Some(self.session.id().to_string());
         options.cancel = Some(self.cancel.clone());
+        options.stream_idle_timeout = self.stream_idle_timeout;
 
         let started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
@@ -658,6 +787,10 @@ impl AgentLoop {
         let mut records = Vec::new();
         let mut blocks: BTreeMap<u32, BlockAccum> = BTreeMap::new();
         let mut order: Vec<u32> = Vec::new();
+        let mut last_chunk_at: Option<Instant> = None;
+        let mut last_phase = StreamPhase::BeforeFirstToken;
+        let mut reasoning_chars = 0usize;
+        let mut saw_terminal_signal = false;
 
         // A cancel can arrive while the provider is still opening the HTTP
         // stream. Race the connect against the token too, not just `next()`.
@@ -680,6 +813,20 @@ impl AgentLoop {
                 if error.code_str() == codes::ABORTED && self.cancel.is_cancelled() {
                     return Ok(StepResult::Completed);
                 }
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let observation = StreamFailureObservation {
+                    phase: StreamPhase::BeforeFirstToken,
+                    reasoning_chars: 0,
+                    duration_ms,
+                    first_token_ms: None,
+                    silence_ms: duration_ms,
+                    error_code: error.code_str().to_string(),
+                    error_message: error.failure.message.clone(),
+                    saw_terminal_signal: false,
+                    attempt: transport_attempt,
+                };
+                self.record_stream_failure(turn, step, &observation)?;
+                self.last_stream_observation = Some(observation);
                 self.emit(AgentEvent::Error {
                     message: error.failure.message.clone(),
                 });
@@ -718,6 +865,7 @@ impl AgentLoop {
                     break;
                 }
             };
+            last_chunk_at = Some(Instant::now());
             if first_token_at.is_none()
                 && matches!(
                     chunk,
@@ -748,6 +896,7 @@ impl AgentLoop {
                     }
                 }
                 StreamChunk::TextDelta { index, text } => {
+                    last_phase = StreamPhase::Text;
                     let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
                         block_type: "text".into(),
                         text: String::new(),
@@ -763,6 +912,8 @@ impl AgentLoop {
                     });
                 }
                 StreamChunk::ReasoningDelta { index, text } => {
+                    last_phase = StreamPhase::Reasoning;
+                    reasoning_chars += text.chars().count();
                     let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
                         block_type: "reasoning".into(),
                         text: String::new(),
@@ -783,6 +934,7 @@ impl AgentLoop {
                     name,
                     arguments_delta,
                 } => {
+                    last_phase = StreamPhase::ToolArguments;
                     let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
                         block_type: "tool-call".into(),
                         text: String::new(),
@@ -828,14 +980,24 @@ impl AgentLoop {
                     });
                 }
                 StreamChunk::Finish { reason, .. } => {
+                    if !matches!(
+                        reason,
+                        FinishReason::Error { .. } | FinishReason::Aborted { .. }
+                    ) {
+                        saw_terminal_signal = true;
+                    }
                     finish_reason = Some(reason.clone());
                 }
             }
         }
 
+        let ended_at = Instant::now();
         let reason = finish_reason.unwrap_or(FinishReason::Stop);
-        let duration_ms = started.elapsed().as_millis() as u64;
+        let duration_ms = ended_at.duration_since(started).as_millis() as u64;
         let decode_ms = first_token_at.map(|at| at.elapsed().as_millis() as u64);
+        let silence_ms = ended_at
+            .duration_since(last_chunk_at.unwrap_or(started))
+            .as_millis() as u64;
 
         // Close any blocks that the adapter did not explicitly close.
         let content = assemble_blocks(&mut blocks, &order);
@@ -843,6 +1005,22 @@ impl AgentLoop {
 
         match &reason {
             FinishReason::Error { failure } | FinishReason::Aborted { failure } => {
+                let cancelled = interrupted && self.cancel.is_cancelled();
+                if !cancelled {
+                    let observation = StreamFailureObservation {
+                        phase: last_phase,
+                        reasoning_chars,
+                        duration_ms,
+                        first_token_ms,
+                        silence_ms,
+                        error_code: failure.code.clone(),
+                        error_message: failure.message.clone(),
+                        saw_terminal_signal,
+                        attempt: transport_attempt,
+                    };
+                    self.record_stream_failure(turn, step, &observation)?;
+                    self.last_stream_observation = Some(observation);
+                }
                 if interrupted && !content.is_empty() {
                     let message =
                         Message::assistant(content, self.route.id.clone(), self.profile.id.clone());
@@ -893,6 +1071,15 @@ impl AgentLoop {
         self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
 
         if matches!(reason, FinishReason::MaxTokens) {
+            let has_text = content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text } if !text.trim().is_empty())
+            });
+            let has_tool_call = content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+            if !has_text && !has_tool_call {
+                return Ok(StepResult::EmptyMaxTokens);
+            }
             return Ok(StepResult::MaxTokens);
         }
         if let FinishReason::Aborted { .. } = reason {
@@ -1170,11 +1357,18 @@ impl AgentLoop {
         &mut self,
         turn: u64,
         step: u64,
+        reminder: Option<Message>,
     ) -> Result<StepResult, LlmError> {
         let mut overflow_retries = 0u32;
         let mut transport_retries = 0usize;
+        let mut thinking_breaks = 0u32;
+        let mut pending_reminder = reminder;
         loop {
-            match self.step(turn, step).await {
+            let request_reminder = pending_reminder.take();
+            match self
+                .step(turn, step, transport_retries, request_reminder.as_ref())
+                .await
+            {
                 Err(error)
                     if error.code_str() == codes::CONTEXT_WINDOW_EXCEEDED
                         && overflow_retries < self.overflow_retry_limit() =>
@@ -1193,11 +1387,55 @@ impl AgentLoop {
                     if error.code_str() == codes::TRANSPORT
                         && transport_retries < TRANSPORT_RETRIES =>
                 {
-                    let delay = self.transport_backoff[transport_retries];
+                    let observation = self
+                        .last_stream_observation
+                        .take()
+                        .unwrap_or_else(|| StreamFailureObservation::from_error(&error, transport_retries));
+                    let thinking_phase = matches!(
+                        observation.phase,
+                        StreamPhase::Reasoning | StreamPhase::ToolArguments
+                    );
+                    if thinking_phase {
+                        thinking_breaks += 1;
+                        if thinking_breaks >= 2 {
+                            let message = format!(
+                                "model was cut off twice in a row while reasoning, stopped retrying (phase={}, attempts={}, durationMs={}, firstTokenMs={}, silenceMs={}, reasoningChars={})",
+                                observation.phase.as_str(),
+                                transport_retries + 1,
+                                observation.duration_ms,
+                                observation
+                                    .first_token_ms
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_else(|| "none".into()),
+                                observation.silence_ms,
+                                observation.reasoning_chars,
+                            );
+                            return Err(LlmError::code(codes::TRANSPORT, message));
+                        }
+                    }
+                    let delay = self.transport_retry_delay(transport_retries, &error);
                     transport_retries += 1;
                     tracing::warn!(
-                        "turn {turn} step {step}: transport failure, retry {transport_retries}/{TRANSPORT_RETRIES} in {delay:?}: {error}"
+                        "turn {turn} step {step}: transport failure, retry {transport_retries}/{TRANSPORT_RETRIES} in {delay:?} (phase {}): {error}",
+                        observation.phase.as_str()
                     );
+                    let (attempt, max_attempts) = if thinking_phase {
+                        (thinking_breaks as usize, 1)
+                    } else {
+                        (transport_retries, TRANSPORT_RETRIES)
+                    };
+                    self.emit(AgentEvent::Retry {
+                        turn,
+                        step,
+                        attempt,
+                        max_attempts,
+                        phase: observation.phase,
+                        reason: error.failure.message.clone(),
+                    });
+                    if thinking_phase {
+                        pending_reminder =
+                            Some(stream_convergence_reminder(observation.phase));
+                    }
                     tokio::select! {
                         biased;
                         // A cancel during backoff closes the step normally so
@@ -1209,6 +1447,52 @@ impl AgentLoop {
                 other => return other,
             }
         }
+    }
+
+    /// Delay before replaying one failed transport attempt. `Retry-After` wins
+    /// when the provider sent it; otherwise the schedule is jittered ±20%.
+    fn transport_retry_delay(&self, retry_index: usize, error: &LlmError) -> Duration {
+        if let Some(millis) = error.failure.provider_retry_after_ms {
+            return Duration::from_millis(millis);
+        }
+        let base = self
+            .transport_backoff
+            .get(retry_index)
+            .copied()
+            .unwrap_or_else(|| {
+                self.transport_backoff
+                    .last()
+                    .copied()
+                    .unwrap_or(Duration::ZERO)
+            });
+        jitter(base)
+    }
+
+    /// Append a non-surface observation of the failed stream attempt.
+    fn record_stream_failure(
+        &mut self,
+        turn: u64,
+        step: u64,
+        observation: &StreamFailureObservation,
+    ) -> Result<(), LlmError> {
+        self.append(
+            "xgrass/stream-failure",
+            json!({
+                "turn": turn,
+                "step": step,
+                "attempt": observation.attempt,
+                "phase": observation.phase.as_str(),
+                "reasoningChars": observation.reasoning_chars,
+                "durationMs": observation.duration_ms,
+                "firstTokenMs": observation.first_token_ms,
+                "silenceMs": observation.silence_ms,
+                "errorCode": observation.error_code,
+                "error": observation.error_message,
+                "sawFinishReasonOrDone": observation.saw_terminal_signal,
+            }),
+            true,
+        )?;
+        Ok(())
     }
 
     fn overflow_retry_limit(&self) -> u32 {
@@ -1496,6 +1780,50 @@ fn session_error(error: SessionError) -> LlmError {
     LlmError::code("SESSION_IO", error.to_string())
 }
 
+/// Add ±20% jitter to a retry delay. A zero delay stays zero so tests can run
+/// the production schedule without waiting.
+fn jitter(base: Duration) -> Duration {
+    if base.is_zero() {
+        return base;
+    }
+    let base_ms = base.as_millis() as u64;
+    let spread = (base_ms / 5).max(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let offset = nanos % (spread * 2 + 1);
+    Duration::from_millis(base_ms.saturating_sub(spread).saturating_add(offset))
+}
+
+/// Request-only developer reminder used before the one replay allowed after a
+/// reasoning or tool-argument cut-off.
+fn stream_convergence_reminder(phase: StreamPhase) -> Message {
+    let text = match phase {
+        StreamPhase::ToolArguments => {
+            "The previous attempt was interrupted while writing tool arguments. Keep reasoning brief, call the tool directly with complete arguments, and do not re-derive facts already confirmed in this task."
+        }
+        _ => {
+            "The previous attempt was interrupted during reasoning. Keep reasoning brief, call tools directly or give the conclusion, and do not re-derive facts already confirmed in this task."
+        }
+    };
+    Message::developer(
+        vec![ContentBlock::text(text)],
+        STREAM_CONVERGENCE_SOURCE,
+    )
+}
+
+/// Request-only developer reminder used before continuing after an empty
+/// output-limit step.
+fn max_tokens_continuation_reminder(empty_steps: u32) -> Message {
+    Message::developer(
+        vec![ContentBlock::text(format!(
+            "The previous step was cut off at the output token limit before producing any text or tool call (consecutive empty limit steps: {empty_steps}). Continue more briefly: give a concise conclusion or make the planned tool call without re-deriving facts already confirmed."
+        ))],
+        MAX_TOKENS_CONTINUATION_SOURCE,
+    )
+}
+
 struct BlockAccum {
     block_type: String,
     text: String,
@@ -1614,6 +1942,76 @@ mod tests {
             let chunks = responses.remove(0);
             Ok(Box::pin(stream::iter(chunks)))
         }
+    }
+
+    /// Like `FlakyAdapter`, but keeps the messages of every request so tests
+    /// can inspect request-only reminders and replay contents.
+    struct RecordingAdapter {
+        responses: Mutex<Vec<Vec<Result<StreamChunk, LlmError>>>>,
+        requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl RecordingAdapter {
+        fn new(responses: Vec<Vec<Result<StreamChunk, LlmError>>>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmAdapter for RecordingAdapter {
+        fn api(&self) -> &'static str {
+            "fake"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            options: GenerateOptions,
+        ) -> Result<crate::llm::LlmStream, LlmError> {
+            self.requests.lock().unwrap().push(options.messages);
+            let mut responses = self.responses.lock().unwrap();
+            let chunks = responses.remove(0);
+            Ok(Box::pin(stream::iter(chunks)))
+        }
+    }
+
+    fn reasoning_then_error(text: &str, failure: LlmError) -> Vec<Result<StreamChunk, LlmError>> {
+        vec![
+            Ok(StreamChunk::BlockStart {
+                index: 0,
+                block_type: "reasoning".into(),
+            }),
+            Ok(StreamChunk::ReasoningDelta {
+                index: 0,
+                text: text.into(),
+            }),
+            Err(failure),
+        ]
+    }
+
+    fn empty_max_tokens_response(text: &str) -> Vec<Result<StreamChunk, LlmError>> {
+        vec![
+            Ok(StreamChunk::BlockStart {
+                index: 0,
+                block_type: "reasoning".into(),
+            }),
+            Ok(StreamChunk::ReasoningDelta {
+                index: 0,
+                text: text.into(),
+            }),
+            Ok(StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::reasoning(text),
+            }),
+            Ok(StreamChunk::Finish {
+                reason: FinishReason::MaxTokens,
+                replay_state: None,
+            }),
+        ]
     }
 
     fn text_response(text: &str) -> Vec<StreamChunk> {
@@ -2182,6 +2580,266 @@ mod tests {
         assert_eq!(
             end.data["reason"]["error"]["message"],
             "error decoding response body"
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_break_retry_adds_a_request_only_convergence_reminder() {
+        let failure = LlmError::code(codes::TRANSPORT, "error decoding response body");
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_then_error("long private reasoning", failure),
+            text_response("recovered").into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("thinking-break-reminder", adapter.clone());
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let requests = adapter.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].iter().any(|message| {
+            message.source().kind == STREAM_CONVERGENCE_SOURCE
+        }));
+        let reminder = requests[1]
+            .iter()
+            .find(|message| message.source().kind == STREAM_CONVERGENCE_SOURCE)
+            .expect("second request carries the convergence reminder");
+        assert_eq!(reminder.role(), "developer");
+        let reminder_text = reminder.text("\n");
+        assert!(reminder_text.contains("interrupted during reasoning"));
+        assert!(reminder_text.contains("Keep reasoning brief"));
+        assert!(reminder_text.contains("do not re-derive facts already confirmed"));
+
+        // The failed attempt's reasoning and the reminder stay out of the
+        // surface history: only the user message and the recovered reply.
+        let derived = agent.session().derive_messages();
+        assert_eq!(
+            derived.last().map(|message| message.text("")).as_deref(),
+            Some("recovered")
+        );
+        assert!(derived.iter().all(|message| {
+            let text = message.text("\n");
+            !text.contains("long private reasoning")
+                && !text.contains("interrupted during reasoning")
+                && message.source().kind != STREAM_CONVERGENCE_SOURCE
+        }));
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Retry {
+                attempt: 1,
+                max_attempts: 1,
+                phase: StreamPhase::Reasoning,
+                ..
+            }
+        )));
+        assert!(events.iter().any(
+            |event| matches!(event, AgentEvent::Error { message } if message == "error decoding response body")
+        ));
+
+        let session_events = agent.session().events();
+        assert_eq!(
+            session_events
+                .iter()
+                .filter(|event| event.kind == "assistant/attempt")
+                .count(),
+            1
+        );
+        assert_eq!(
+            session_events
+                .iter()
+                .filter(|event| event.kind == "assistant/message")
+                .count(),
+            1
+        );
+        let observation = session_events
+            .iter()
+            .find(|event| event.kind == "xgrass/stream-failure")
+            .expect("stream failure observation");
+        assert_eq!(observation.data["phase"], "reasoning");
+        assert_eq!(observation.data["attempt"], 0);
+        assert_eq!(observation.data["errorCode"], "TRANSPORT");
+        assert_eq!(observation.data["error"], "error decoding response body");
+        assert_eq!(
+            observation.data["reasoningChars"],
+            "long private reasoning".chars().count()
+        );
+        assert_eq!(observation.data["sawFinishReasonOrDone"], false);
+        assert!(observation.data["durationMs"].is_u64());
+        assert!(observation.data["silenceMs"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn second_thinking_break_stops_retrying_with_a_reason() {
+        let failure = || LlmError::code(codes::TRANSPORT, "error decoding response body");
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_then_error("first thought", failure()),
+            reasoning_then_error("second thought", failure()),
+            text_response("must not be requested")
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("thinking-break-twice", adapter.clone());
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        let session_events = agent.session().events();
+        assert_eq!(
+            session_events
+                .iter()
+                .filter(|event| event.kind == "assistant/attempt")
+                .count(),
+            2
+        );
+        assert_eq!(
+            session_events
+                .iter()
+                .filter(|event| event.kind == "assistant/message")
+                .count(),
+            0
+        );
+        let end = session_events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "error");
+        assert_eq!(end.data["reason"]["error"]["code"], "TRANSPORT");
+        let message = end.data["reason"]["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.contains("cut off twice in a row while reasoning"));
+        assert!(message.contains("stopped retrying"));
+        assert!(message.contains("phase=reasoning"));
+        assert!(message.contains("durationMs="));
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Retry { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn before_first_token_transport_failure_replays_without_a_reminder() {
+        let failure = || LlmError::code(codes::TRANSPORT, "error decoding response body");
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            vec![Err(failure())],
+            text_response("ok").into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("before-first-token", adapter.clone());
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let requests = adapter.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].iter().all(|message| {
+            message.source().kind != STREAM_CONVERGENCE_SOURCE
+                && message.source().kind != MAX_TOKENS_CONTINUATION_SOURCE
+        }));
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Retry {
+                attempt: 1,
+                max_attempts: TRANSPORT_RETRIES,
+                phase: StreamPhase::BeforeFirstToken,
+                ..
+            }
+        )));
+        let session_events = agent.session().events();
+        let observation = session_events
+            .iter()
+            .find(|event| event.kind == "xgrass/stream-failure")
+            .expect("stream failure observation");
+        assert_eq!(observation.data["phase"], "before-first-token");
+        assert_eq!(observation.data["reasoningChars"], 0);
+    }
+
+    #[tokio::test]
+    async fn consecutive_empty_max_tokens_steps_stop_with_a_reason() {
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            empty_max_tokens_response("thinking one"),
+            empty_max_tokens_response("thinking two"),
+            text_response("must not be requested")
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        ]));
+        let (mut agent, _events) = setup_adapter("empty-max-tokens", adapter.clone());
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let requests = adapter.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].iter().any(|message| {
+            message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE
+        }));
+        let reminder = requests[1]
+            .iter()
+            .find(|message| message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE)
+            .expect("continuation reminder before the second limit step");
+        assert_eq!(reminder.role(), "developer");
+        assert!(reminder.text("\n").contains("output token limit"));
+        assert!(reminder.text("\n").contains("more briefly"));
+
+        let session_events = agent.session().events();
+        assert_eq!(
+            session_events
+                .iter()
+                .filter(|event| event.kind == "step/start")
+                .count(),
+            2
+        );
+        let end = session_events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "error");
+        assert_eq!(end.data["reason"]["error"]["code"], codes::OUTPUT_LIMIT);
+        let message = end.data["reason"]["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.contains("output token limit"));
+        assert!(message.contains("without producing text or tool calls"));
+        assert!(message.contains("stopped continuing"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_max_tokens_step_recovers_on_the_next_step() {
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            empty_max_tokens_response("brief thinking"),
+            text_response("done").into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, _events) = setup_adapter("empty-max-tokens-recover", adapter.clone());
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let requests = adapter.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].iter().any(|message| {
+            message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE
+        }));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "completed");
+        assert_eq!(
+            agent.session().derive_messages().last().unwrap().text(""),
+            "done"
         );
     }
 

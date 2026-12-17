@@ -6,6 +6,7 @@ export function taskStatusKey(status: string): string {
   if (status === "waiting_user") return "task.status.waitingUser";
   if (status === "interrupted") return "task.status.interrupted";
   if (status === "sleeping") return "task.status.sleeping";
+  if (status === "retrying") return "task.status.retrying";
   return "task.status.working";
 }
 
@@ -17,6 +18,7 @@ export function isRunningTaskStatus(status: string): boolean {
   return (
     status === "running" ||
     status === "working" ||
+    status === "retrying" ||
     status === "waiting_user"
   );
 }
