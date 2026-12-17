@@ -1677,6 +1677,27 @@ export default function App() {
     }
   }, [entries, loadOlder]);
 
+  // First paint of the restored history must land on the latest message.
+  // Late layout (images, highlighted code) keeps growing the list, so repeat
+  // the jump for a moment unless the user has already scrolled away.
+  useLayoutEffect(() => {
+    if (!loaded) return;
+    const jump = () => {
+      const node = transcriptRef.current;
+      if (node && followRef.current) node.scrollTop = node.scrollHeight;
+    };
+    jump();
+    const frame = window.requestAnimationFrame(() => {
+      jump();
+      window.requestAnimationFrame(jump);
+    });
+    const timer = window.setTimeout(jump, 300);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [loaded]);
+
   const handleScroll = () => {
     const node = transcriptRef.current;
     if (!node) return;
