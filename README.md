@@ -149,7 +149,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 <workdir>/tasks/{id}/        # 每个 task 的默认 cwd（新文件默认落在这里）
 ```
 
-worker 可读整个 `<workdir>`（兄弟任务、uploads、用户文件）；文件工具的写入只允许自己的 `tasks/{id}/`。相对路径和未指定 `workdir` 的 `bash`/`pwsh` 默认解析到该目录；`glob`/`grep` 也默认在那里，传工作区绝对路径即可搜索整棵树。
+worker 可读写整个 `<workdir>`：所有任务的产物、uploads 和用户文件都共享，可就地修改，不另存副本；写入范围仍受沙箱限制，`<workdir>` 之外一律拒绝，只读模式下不能写。相对路径和未指定 `workdir` 的 `bash`/`pwsh` 默认解析到自己的 `tasks/{id}/`，新文件默认落在这里；`glob`/`grep` 也默认在那里，传工作区绝对路径即可搜索整棵树。
 
 设置弹窗（顶栏齿轮）分「外观」「模型」两栏。外观保存亮/暗/跟随主题与六套配色；模型页是提供商列表：从目录添加的提供商（包括 DeepSeek）都可编辑、可删除，另有自定义 OpenAI Completions 兼容 API；保存提供商或切换模型会立即重建 provider / model / tools / system prompt。工作目录可在模型页底部设置，也可点输入框工具栏左侧的目录 chip 快速修改；模型与推理等级改在输入框发送按钮左侧的两级菜单里选择。API Key 按提供商保存在 `xgrass.db`，读接口只返回 `hasApiKey`。没有提供商时发送会提示先在设置中添加；旧版数据库里的内置 DeepSeek 行会在启动时降为可删除的目录条目，已有密钥、地址和模型保持不变。
 

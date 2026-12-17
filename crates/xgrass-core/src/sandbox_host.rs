@@ -122,11 +122,6 @@ impl SandboxedEnv {
             .any(|root| is_path_under(key, root))
     }
 
-    /// Temp and approved escalations skip the task-directory write fence.
-    fn write_exempt(&self, path: &Path) -> bool {
-        let key = canonical_key(path);
-        self.is_escalated() || self.is_harness_temp(&key)
-    }
 
     fn map_exec_error(error: ExecError) -> ExecutionError {
         let code = match error.kind {
@@ -144,8 +139,9 @@ impl SandboxedEnv {
 /// A task-scoped view over a shared [`SandboxedEnv`].
 ///
 /// Relative paths and a shell's default cwd resolve to `cwd` (the task
-/// directory). Reads may use any path under the shared workspace; writes are
-/// fenced to this task directory (plus harness temp / an approved escalation).
+/// directory). Reads and writes may use any path under the shared workspace, so
+/// tasks can revise each other's output in place; the sandbox fence still
+/// denies writes outside the workspace (and every write in read-only mode).
 pub struct CwdScopedHost {
     cwd: PathBuf,
     inner: Arc<SandboxedEnv>,
@@ -169,24 +165,6 @@ impl CwdScopedHost {
         self.absolute_path(path).to_string_lossy().into_owned()
     }
 
-    fn fence_task_write(&self, path: &Path) -> Result<(), FileError> {
-        if self.inner.write_exempt(path) {
-            return Ok(());
-        }
-        let key = canonical_key(path);
-        let root = canonical_key(&self.cwd);
-        if is_path_under(&key, &root) {
-            return Ok(());
-        }
-        Err(FileError::new(
-            FileErrorCode::PermissionDenied,
-            format!(
-                "[sandbox: writes are limited to this task directory ({})]",
-                self.cwd.display()
-            ),
-        )
-        .with_path(path))
-    }
 }
 
 #[async_trait]
@@ -227,39 +205,32 @@ impl HostFs for CwdScopedHost {
 
     async fn write_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.write_file(&absolute, content).await
     }
 
     async fn write_new_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.write_new_file(&absolute, content).await
     }
 
     async fn append_file(&self, path: &str, content: &[u8]) -> Result<(), FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.append_file(&absolute, content).await
     }
 
     fn open_append_file(&self, path: &str) -> Result<Box<dyn AppendFile>, FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.open_append_file(&absolute)
     }
 
     async fn truncate_file(&self, path: &str) -> Result<(), FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.truncate_file(&absolute).await
     }
 
     async fn rename_file(&self, from: &str, to: &str) -> Result<(), FileError> {
         let from = self.absolute(from);
         let to = self.absolute(to);
-        self.fence_task_write(Path::new(&from))?;
-        self.fence_task_write(Path::new(&to))?;
         self.inner.rename_file(&from, &to).await
     }
 
@@ -287,13 +258,11 @@ impl HostFs for CwdScopedHost {
 
     async fn create_dir(&self, path: &str) -> Result<(), FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.create_dir(&absolute).await
     }
 
     async fn remove(&self, path: &str) -> Result<(), FileError> {
         let absolute = self.absolute(path);
-        self.fence_task_write(Path::new(&absolute))?;
         self.inner.remove(&absolute).await
     }
 
@@ -785,7 +754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_scoped_host_resolves_relative_paths_in_the_task_dir() {
+    async fn task_scoped_host_resolves_relative_paths_in_the_task_dir_and_shares_the_workspace() {
         let dir = temp_dir();
         let workspace = dir.join("workspace");
         let task = workspace.join("tasks").join("12");
@@ -801,7 +770,8 @@ mod tests {
             "ok"
         );
 
-        // Sibling / parent writes are denied; the rest of the workspace stays readable.
+        // Every task's output is shared: a sibling task's file and the parent
+        // directory are readable and writable in place.
         let sibling = workspace.join("tasks").join("sibling.txt");
         std::fs::write(&sibling, b"from-other-task").unwrap();
         assert_eq!(
@@ -811,32 +781,26 @@ mod tests {
                 .unwrap(),
             "from-other-task"
         );
-        let parent_write = scoped.write_file("../sibling.txt", b"shared").await.unwrap_err();
-        assert_eq!(parent_write.code, FileErrorCode::PermissionDenied);
-        assert!(parent_write
-            .message
-            .contains("writes are limited to this task directory"));
-        assert_eq!(
-            std::fs::read_to_string(&sibling).unwrap(),
-            "from-other-task"
-        );
+        scoped.write_file("../sibling.txt", b"shared").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "shared");
+
+        let other_task = workspace.join("tasks").join("13").join("out.txt");
+        std::fs::create_dir_all(other_task.parent().unwrap()).unwrap();
+        std::fs::write(&other_task, b"before").unwrap();
+        scoped
+            .write_file(&other_task.to_string_lossy(), b"after")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&other_task).unwrap(), "after");
 
         let shared = workspace.join("uploads").join("file.txt");
         std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
         std::fs::write(&shared, b"upload").unwrap();
-        assert_eq!(
-            scoped
-                .read_text_file(&shared.to_string_lossy())
-                .await
-                .unwrap(),
-            "upload"
-        );
-        let upload_write = scoped
+        scoped
             .write_file(&shared.to_string_lossy(), b"overwrite")
             .await
-            .unwrap_err();
-        assert_eq!(upload_write.code, FileErrorCode::PermissionDenied);
-        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "upload");
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "overwrite");
 
         // Outside the sandbox root is still denied.
         let outside = std::env::temp_dir()

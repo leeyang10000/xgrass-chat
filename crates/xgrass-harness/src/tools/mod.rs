@@ -5,6 +5,7 @@ pub mod fs;
 pub mod kb;
 pub mod memory;
 pub mod orchestrator;
+pub mod path_lock;
 pub mod present;
 pub mod product;
 pub mod sandbox_gate;

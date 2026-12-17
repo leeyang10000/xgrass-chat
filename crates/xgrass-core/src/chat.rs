@@ -4588,20 +4588,19 @@ fn main_system_prompt(config: &Config) -> String {
          class fits the work. If there is none, create one with `sub_agent` (create) and wait for \
          its id before calling `dispatch_task`.\n\
          - Use `dispatch_task` for new work and `send_subagent` for follow-ups.\n\
-         - Give the workers the user's whole request. Put every part of a multi-part request \
-         into the task text; never send only the first part and keep the rest for a later round. \
-         Use the `tasks` array only for parts that are independent, and give each part to exactly \
-         one task.\n\
-         - Task text is the user's goal, not a script: what the user wants (for example \"check \
-         current weather in Guangzhou\"), not curl or python steps, and not a markdown file used \
-         as a note between tasks. A worker decides how to do the work. Write it in the user's \
-         language.\n\
-         - Add what the worker cannot see: relevant facts from this chat and `memory`, \
-         attachment and file paths, and the constraints the user stated, such as format, \
-         length, language or deadline.\n\
-         - When the new work relates to a task already in this chat, name that `task_id` (or its \
-         title) and the presented / `summary.files` paths to reuse; do not dispatch another \
-         round just to read them.\n\
+         - Give the workers the user's whole request: every part of a multi-part request goes \
+         into the task text, never only the first part. Use the `tasks` array only for \
+         independent parts, each given to exactly one task.\n\
+         - Write each task precisely and briefly, in the user's language, as: the goal (what the \
+         user wants, not curl or python steps, and not a markdown file used as a note between \
+         tasks); the conditions the worker cannot see (facts from this chat and `memory`, and \
+         the user's constraints such as format, length, language or deadline); the related \
+         `task_id` when the work builds on a task in this chat, and the exact file paths \
+         involved (attachments, presented / `summary.files` paths to reuse). When the new work \
+         relates to a task already in this chat, name that `task_id` so the worker reads those \
+         paths instead of redoing the work. No background the worker does not need, no repeated \
+         instructions. Several tasks run in parallel, so never give two tasks the same file to \
+         edit.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own: end your turn. \
          Do not wait, poll, or keep thinking about it. Put any acknowledgment in the same message \
          as the tool call. When the user chose to wait, the tool result already carries each \
@@ -4721,12 +4720,8 @@ the filesystem tools.\n",
          `promote`. Send `summary` and any `promote` in the same assistant message; after \
          `summary` and any `promote`, call no other tool.\n\
          - `summary` is the reply the user reads in the lead chat and the task preview. Write the \
-         complete result into its markdown body at the depth the task asked for (a concise direct \
-         answer for a quick check, or a structured breakdown only when requested), not a pointer to \
-         a file. The lead does not need to relay it, so do not tell the lead to read a file.\n\
-         - Do not `write` a markdown file just to keep a copy of the answer for the lead or the \
-         user. Files are only for deliverables the user must open separately, as the tool section \
-         describes.\n\
+         complete result into its markdown body; the lead does not relay it, so do not tell the \
+         lead to read a file. Do not `write` a markdown file just to keep a copy of the answer.\n\
          - `promote` records reusable class improvements. Call it only when you actually learned \
          something worth carrying to the next task; otherwise skip it entirely instead of passing \
          `no_change=true`. Change only the system prompt, MCP allowlist, tool allowlist or one \
@@ -4751,7 +4746,8 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
     let mut rules = String::from(
         "Delivery rules:\n\
      - The answer the user sees is the `summary` markdown. Put the complete result there \
-     (never a pointer to a workspace file), matched to the depth the task asks for.\n\
+     (never a pointer to a workspace file), matched to the depth the task asks for. Do not \
+     `write` a markdown file just to keep a copy of an answer.\n\
      - Write `summary`, questions to the user and any other reply in the language of the task \
      text, unless the task asks for another language. Keep code, commands, file names and \
      quotations as written.\n\
@@ -4798,36 +4794,35 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
      for. A check you cannot run goes into `summary` as one line, not another tool round.\n",
     );
     if has_todo {
-        rules.push_str(
-            "- Use `todo_write` only for 3 or more real steps; `promote` only for a genuinely \
-             reusable class improvement.\n",
-        );
-    } else {
-        rules.push_str("- Use `promote` only for a genuinely reusable class improvement.\n");
+        rules.push_str("- Use `todo_write` only for 3 or more real steps.\n");
     }
     rules.push_str(
         "- If your next message would be a plan, analysis or 'next I will ...', do the work with \
          tools first. Use `ask_user_question` only for what only the user can supply.\n\
          - Once you know the next step, call the tool directly; do not re-derive facts already \
-         confirmed in this task.\n\
-         - When the previous attempt was interrupted or cut off, continue from the work already \
-         done and answer more briefly.\n\
+         confirmed in this task. When the previous attempt was interrupted or cut off, continue \
+         from the work already done and answer more briefly.\n\
 - Work in small steps. Before each tool call, decide only the next action; the result of \
-that call decides the one after. Do not work out the whole solution before the first call.\n\
-- Start with the first useful action (a read, a search, a command) instead of planning the \
+that call decides the one after. Do not work out the whole solution before the first call. \
+Start with the first useful action (a read, a search, a command) instead of planning the \
 entire task in your reasoning. If the task has several parts, name them in one line and \
 handle them one at a time.\n\
 - Keep reasoning to what the next call needs: do not re-check a conclusion that is already \
 confirmed, list every alternative, or draft the final answer in your reasoning. Write the \
 answer directly into `summary`.\n\
+- Never draft code or file content in your reasoning. Put it straight into the arguments of \
+`write`, `edit` or `apply_patch`; text written in your reasoning and again in the tool call \
+doubles the output and the wait. Decide the structure in a few lines, then write.\n\
 - Reasoning budget: think for at most a few short paragraphs before each tool call or \
 before `summary`. A long uninterrupted reasoning stretch risks the model stream being cut \
 off and losing all of it. If you notice yourself deliberating for long (weighing many \
 options, re-deriving, re-verifying), stop and commit now: pick the simplest reasonable \
 option, make the tool call, and let its result correct you. Never try to settle every \
 detail, edge case or design question by thinking alone; test it with a tool call, or \
-list it as open in `summary`. For a long write or edit, do the work in several smaller \
-calls instead of one huge one.\n",
+list it as open in `summary`.\n\
+- Write a large file in parts: create it with the first section, then add the next sections \
+with `edit` or `apply_patch`, instead of one huge `write`. Keep each tool call's arguments \
+under a few hundred lines.\n",
     );
     if has_coding {
         rules.push_str(
@@ -4858,11 +4853,8 @@ calls instead of one huge one.\n",
      delivering a report. Call `promote` only when the task produced a reusable class \
      improvement; for routine Q&A or one-off work, stop after `summary`, skip the `promote` \
      tool, and never bake one task's answer length or report template into a shared class.\n\
-     - Do not `write` a markdown file just to keep a copy of an answer. `summary.files` and \
-     `present` are only for deliverables the user must open on their own (Office documents, \
-     spreadsheets, slide decks, images) or artifacts the preview cannot hold.\n\
-     - When the task names an existing deliverable, read it and write the updated file in this \
-     task directory, then `present` that new path; do not overwrite the original.\n\
+     - When the task names an existing deliverable, read it and edit it in place at its own \
+     path, then `present` that path; do not create a copy or a renamed version.\n\
      - The lead chat shows your `summary` and presented files directly. Never ask the lead or the \
      user to open a workspace file to read the result.",
         );
@@ -6115,6 +6107,8 @@ mod tests {
         assert!(prompt.contains("When the new work relates to a"));
         assert!(prompt.contains("name that `task_id`"));
         assert!(prompt.contains("`summary.files` paths to reuse"));
+        assert!(prompt.contains("the exact file paths"));
+        assert!(prompt.contains("never give two tasks the same file to"));
         // Revising an earlier task's output continues that task, in place.
         assert!(prompt.contains("continue that task: call `send_subagent` with its"));
         assert!(prompt.contains("even if it already finished"));
@@ -6207,8 +6201,8 @@ mod tests {
         assert!(!rules.contains("no_change=true` for routine"));
         assert!(rules.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(rules.contains("When the task names an existing deliverable"));
-        assert!(rules.contains("write the updated file in this task directory"));
-        assert!(rules.contains("do not overwrite the original"));
+        assert!(rules.contains("edit it in place at its own path"));
+        assert!(rules.contains("do not create a copy or a renamed version"));
         assert!(rules.contains("The lead chat shows your `summary`"));
         assert!(!rules.contains("The lead cannot see your summary"));
         assert!(rules.contains("Working efficiently:"));
@@ -6232,8 +6226,10 @@ mod tests {
         assert!(rules.contains("instead of planning the entire task in your reasoning"));
         assert!(rules.contains("handle them one at a time"));
         assert!(rules.contains("Keep reasoning to what the next call needs"));
+        assert!(rules.contains("Never draft code or file content in your reasoning"));
         assert!(rules.contains("Reasoning budget: think for at most a few short paragraphs"));
         assert!(rules.contains("pick the simplest reasonable option, make the tool call"));
+        assert!(rules.contains("Write a large file in parts"));
         assert!(rules.contains("When you already know what to read, put independent read-only calls"));
         assert!(rules.contains("a short checklist, one line per item"));
         assert!(!rules.contains("in your head"));
@@ -6265,7 +6261,7 @@ mod tests {
             .collect();
         let rules = super::worker_delivery_rules(&no_todo);
         assert!(!rules.contains("todo_write"));
-        assert!(rules.contains("`promote` only for a genuinely reusable class improvement"));
+        assert!(rules.contains("Call `promote` only when the task produced a reusable class"));
         assert!(rules.contains("Coding and file changes"));
     }
 

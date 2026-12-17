@@ -359,6 +359,9 @@ impl Tool for EditTool {
                 "old_string must not be empty",
             );
         }
+        // Parallel workers share one workspace: hold the file's lock from the
+        // read to the write so a concurrent edit cannot be silently dropped.
+        let _guard = super::path_lock::lock(&ctx.host.absolute_path(path)).await;
         let text = match ctx.host.read_text_file(path).await {
             Ok(text) => text,
             Err(error) => {
@@ -455,6 +458,24 @@ impl Tool for ApplyPatchTool {
             Ok(operations) => operations,
             Err(message) => return ToolOutcome::failure("apply_patch", "PATCH_INVALID", message),
         };
+        // Lock every file the patch touches, in a fixed order, before the
+        // first read; concurrent patches on the same file then run one at a time.
+        let touched: Vec<std::path::PathBuf> = operations
+            .iter()
+            .flat_map(|operation| match operation {
+                PatchOp::Add { path, .. } | PatchOp::Delete { path } => {
+                    vec![ctx.host.absolute_path(path)]
+                }
+                PatchOp::Update { path, move_to, .. } => {
+                    let mut paths = vec![ctx.host.absolute_path(path)];
+                    if let Some(target) = move_to {
+                        paths.push(ctx.host.absolute_path(target));
+                    }
+                    paths
+                }
+            })
+            .collect();
+        let _guards = super::path_lock::lock_many(&touched).await;
         let mut applied: Vec<String> = Vec::new();
         for operation in operations {
             match apply_operation(ctx, &operation).await {
@@ -885,6 +906,68 @@ mod tests {
             std::fs::read_to_string(dir.join("b.txt")).unwrap(),
             "hi world\nhi"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_edits_to_one_file_all_land() {
+        let dir = root();
+        let lines: Vec<String> = (0..24).map(|index| format!("line-{index}-old")).collect();
+        std::fs::write(dir.join("shared.txt"), lines.join("\n")).unwrap();
+        let mut tasks = Vec::new();
+        for index in 0..24 {
+            let dir = dir.clone();
+            tasks.push(tokio::spawn(async move {
+                EditTool
+                    .execute(
+                        &ctx(&dir),
+                        json!({
+                            "file_path": dir.join("shared.txt").to_string_lossy(),
+                            "old_string": format!("line-{index}-old"),
+                            "new_string": format!("line-{index}-new"),
+                        }),
+                    )
+                    .await
+            }));
+        }
+        for task in tasks {
+            let outcome = task.await.unwrap();
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        }
+        let text = std::fs::read_to_string(dir.join("shared.txt")).unwrap();
+        for index in 0..24 {
+            assert!(text.contains(&format!("line-{index}-new")), "lost edit {index}");
+            assert!(!text.contains(&format!("line-{index}-old")), "stale line {index}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_patches_to_one_file_all_land() {
+        let dir = root();
+        let lines: Vec<String> = (0..12).map(|index| format!("row-{index}-old")).collect();
+        std::fs::write(dir.join("table.txt"), format!("{}\n", lines.join("\n"))).unwrap();
+        let mut tasks = Vec::new();
+        for index in 0..12 {
+            let dir = dir.clone();
+            tasks.push(tokio::spawn(async move {
+                let patch = format!(
+                    "*** Begin Patch\n*** Update File: {}\n@@\n-row-{index}-old\n+row-{index}-new\n*** End Patch",
+                    dir.join("table.txt").to_string_lossy()
+                );
+                ApplyPatchTool
+                    .execute(&ctx(&dir), json!({ "input": patch }))
+                    .await
+            }));
+        }
+        for task in tasks {
+            let outcome = task.await.unwrap();
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        }
+        let text = std::fs::read_to_string(dir.join("table.txt")).unwrap();
+        for index in 0..12 {
+            assert!(text.contains(&format!("row-{index}-new")), "lost patch {index}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

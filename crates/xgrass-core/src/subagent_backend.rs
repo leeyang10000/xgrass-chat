@@ -110,10 +110,15 @@ fn task_workspace_prompt(task_dir: &Path, workdir: &Path) -> String {
          - Your working directory for this task is `{task_dir}`.\n\
          - You may read anywhere under `{workdir}`: other tasks, uploads and user files. Pass an \
          absolute path to `read`, `glob` or `grep`.\n\
-         - You may write only inside `{task_dir}`. A relative `write`, `edit` or `bash` path \
-         resolves here. Do not write into another task's directory or the workspace root.\n\
-         - When the task cites a file from another task, read it, write the updated copy in \
-         `{task_dir}`, and `present` that new path. Do not overwrite the original.\n\
+         - You may also write anywhere under `{workdir}`: every task's output is shared. A \
+         relative `write`, `edit` or `bash` path resolves to `{task_dir}`, so new files land there \
+         by default.\n\
+         - When the task cites a file from another task or from the workspace, edit it in place \
+         at its own path (absolute path) and `present` that path; do not make a copy or a renamed \
+         version. Keep unrelated files untouched.\n\
+         - Other tasks may be editing the workspace at the same time. `edit` and `apply_patch` \
+         serialize writes to one file, but a shell command (`sed -i`, redirection) does not: use \
+         `edit` or `apply_patch` for files another task may touch, and re-read before editing.\n\
          - `glob` and `grep` default to your working directory. Pass the workspace path to search \
          the whole tree.",
         task_dir = task_dir.display(),
@@ -745,8 +750,8 @@ impl SubAgentRuntime {
     ) -> Result<(), String> {
         let session_id = session.header().id.clone();
         let workdir = PathBuf::from(&self.cwd);
-        // The task directory is cwd and the write fence; reads still reach
-        // the shared workdir (siblings, uploads).
+        // The task directory is the default cwd for new files; reads and
+        // writes reach the whole shared workdir (siblings, uploads).
         let task_dir = ensure_task_workspace(&workdir, task.id)?;
         let (task_browser, browser_note) = match self.open_task_browser(&class, task.id, &task_dir)
         {
@@ -2695,8 +2700,11 @@ mod tests {
         assert!(prompt.contains("Task workspace:"));
         assert!(prompt.contains(&task_dir.display().to_string()));
         assert!(prompt.contains("You may read anywhere under `/work`"));
-        assert!(prompt.contains("You may write only inside"));
-        assert!(prompt.contains("Do not overwrite the original"));
+        assert!(prompt.contains("You may also write anywhere under `/work`"));
+        assert!(prompt.contains("edit it in place"));
+        assert!(prompt.contains("serialize writes to one file"));
+        assert!(!prompt.contains("You may write only inside"));
+        assert!(!prompt.contains("Do not overwrite the original"));
         assert!(prompt.contains("`glob` and `grep` default to your working directory"));
         assert!(prompt.ends_with("## Skills\n"));
     }
