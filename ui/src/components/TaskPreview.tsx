@@ -13,12 +13,18 @@ import type {
 import { historyToEntries, workspaceChangesFromRecord } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
+import {
+  TranscriptPreferencesProvider,
+  usePresentationPolicy,
+} from "../lib/presentation-context";
 import { taskStatusKey } from "../lib/taskStatus";
+import type { ContextUsage } from "../metrics";
 import { transport } from "../transport";
 import {
   addWorkspaceChanges,
   appendText,
   appendThinking,
+  applyContextUsage,
   continueLatestAssistant,
   finishThinking,
   startContinuedTurn,
@@ -31,6 +37,7 @@ import { AssistantView } from "./AssistantView";
 import { Markdown } from "./Markdown";
 import { PresentedFiles } from "./PresentedFiles";
 import { TodoListPanel } from "./TodoListPanel";
+import { UserRow } from "./UserRow";
 
 function summaryFiles(value: unknown): PresentedFile[] {
   if (!Array.isArray(value)) return [];
@@ -108,6 +115,7 @@ export function TaskPreview({
   onClose: () => void;
 }) {
   const { t } = useLocale();
+  const presentationPolicy = usePresentationPolicy();
   const [payload, setPayload] = useState<TaskPreviewPayload | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [summary, setSummary] = useState<{
@@ -240,11 +248,22 @@ export function TaskPreview({
         return;
       }
       setRetry(null);
+      if (kind === "message") {
+        setPayload((current) =>
+          current &&
+          (current.task.status === "completed" ||
+            current.task.status === "interrupted" ||
+            current.task.status === "failed")
+            ? { ...current, task: { ...current.task, status: "running" } }
+            : current,
+        );
+      }
       if (
         kind === "turn-start" ||
         kind === "text-delta" ||
         kind === "tool-start" ||
-        kind === "tool-end"
+        kind === "tool-end" ||
+        kind === "context"
       ) {
         setPayload((current) =>
           current && current.task.status === "retrying"
@@ -370,6 +389,10 @@ export function TaskPreview({
                 : { ...updated, citations: merged };
             });
           }
+          case "context":
+            return withLatestAssistant(previous, (assistant) =>
+              applyContextUsage(assistant, agent as unknown as ContextUsage),
+            );
           case "error": {
             const message = typeof agent.message === "string" ? agent.message : "";
             return continueLatestAssistant(previous, (assistant) => ({
@@ -464,15 +487,16 @@ export function TaskPreview({
     return () => window.clearInterval(timer);
   }, [live]);
 
+  const taskText = task?.task ?? "";
   const transcript = useMemo(() => {
     if (entries.length === 0) return null;
+    const firstUserId = entries.find((entry) => entry.kind === "user")?.id;
     return entries.map((entry) => {
       if (entry.kind === "user") {
-        return (
-          <div key={entry.id} className="task-preview-user">
-            {entry.text}
-          </div>
-        );
+        if (entry.id === firstUserId && entry.text.trim() === taskText.trim()) {
+          return null;
+        }
+        return <UserRow key={entry.id} entry={entry} history />;
       }
       if (entry.kind === "assistant") {
         return (
@@ -481,7 +505,6 @@ export function TaskPreview({
             entry={entry}
             now={now}
             history
-            embedded
             latest={entry === entries[entries.length - 1]}
             sessionCitations={catalog}
           />
@@ -489,7 +512,7 @@ export function TaskPreview({
       }
       return null;
     });
-  }, [entries, catalog, now]);
+  }, [entries, catalog, now, taskText]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -558,55 +581,66 @@ export function TaskPreview({
               </section>
               <section className="task-preview-task">
                 <h4>{t("task.task")}</h4>
-                <div className="task-preview-task-text">{task.task}</div>
+                <div className="task-preview-task-text" data-text-interaction-source="">
+                  {task.task}
+                </div>
               </section>
               {todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
               <section className="task-preview-chat">
                 <h4>{t("task.execution")}</h4>
-                <div className="task-preview-transcript">
-                  {transcript ?? (
-                    <div className="attachment-preview-note">
-                      {t("task.noTranscript")}
-                    </div>
-                  )}
-                  {retry ? (
-                    <div className="attachment-preview-note task-preview-retry">
-                      {t("task.retryingDetail", {
-                        attempt: retry.attempt,
-                        max: retry.maxAttempts,
-                      })}
-                    </div>
-                  ) : null}
-                  {pendingQuestion ? (
-                    <div className="task-preview-question">
-                      <span className="task-preview-question-head">
-                        {t("task.waitingUser")}
-                      </span>
-                      {pendingQuestion.questions.map((question) => (
-                        <div key={question.id}>
-                          {question.header ? (
-                            <strong>{question.header}: </strong>
-                          ) : null}
-                          {question.question}
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                  {summary ? (
-                    <div className="task-preview-summary">
-                      {summary.title ? <h5>{summary.title}</h5> : null}
-                      <Markdown
-                        text={summary.text}
-                        citations={catalog.length > 0 ? catalog : summary.citations}
-                      />
-                      {summary.files.length > 0 ? (
-                        <div className="task-preview-files">
-                          <PresentedFiles files={summary.files} />
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
+                <TranscriptPreferencesProvider
+                  value={{
+                    transcriptView: presentationPolicy.mode,
+                    collapseTiming: presentationPolicy.collapseTiming,
+                    foldedReplies: "final",
+                  }}
+                >
+                  <div className="task-preview-transcript">
+                    {transcript ?? (
+                      <div className="attachment-preview-note">
+                        {t("task.noTranscript")}
+                      </div>
+                    )}
+                    {retry ? (
+                      <div className="attachment-preview-note task-preview-retry">
+                        {t("task.retryingDetail", {
+                          attempt: retry.attempt,
+                          max: retry.maxAttempts,
+                        })}
+                      </div>
+                    ) : null}
+                    {pendingQuestion ? (
+                      <div className="task-preview-question">
+                        <span className="task-preview-question-head">
+                          {t("task.waitingUser")}
+                        </span>
+                        {pendingQuestion.questions.map((question) => (
+                          <div key={question.id}>
+                            {question.header ? (
+                              <strong>{question.header}: </strong>
+                            ) : null}
+                            {question.question}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    {summary ? (
+                      <div className="task-preview-summary">
+                        {summary.title ? <h5>{summary.title}</h5> : null}
+                        <Markdown
+                          text={summary.text}
+                          citations={catalog.length > 0 ? catalog : summary.citations}
+                          textInteractionSource
+                        />
+                        {summary.files.length > 0 ? (
+                          <div className="task-preview-files">
+                            <PresentedFiles files={summary.files} />
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </TranscriptPreferencesProvider>
               </section>
             </>
           ) : null}

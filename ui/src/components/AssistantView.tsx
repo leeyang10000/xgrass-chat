@@ -11,6 +11,7 @@ import type {
   AssistantEntry,
   Citation,
   ProcessBlock,
+  TurnBlock,
 } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
@@ -37,6 +38,29 @@ import {
 const EMPTY_EDGES = { up: false, down: false };
 
 /**
+ * Text that ran between process groups belongs in the preceding group when
+ * the policy hides non-final replies. The last text block stays outside as
+ * the answer.
+ */
+function textsOwnedByProcess(
+  blocks: readonly TurnBlock[],
+  processIndex: number,
+  lastTextIndex: number,
+  foldNonFinal: boolean,
+): number[] {
+  if (!foldNonFinal) return [];
+  const owned: number[] = [];
+  for (let index = processIndex + 1; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (block.kind === "process") break;
+    if (block.kind !== "text") continue;
+    if (index === lastTextIndex) break;
+    owned.push(index);
+  }
+  return owned;
+}
+
+/**
  * One reply block. While it is the live tail, only the drained prefix reaches
  * Markdown so a burst of deltas grows a few characters per frame instead of
  * landing whole. The ledger still holds the full `text` for copy and usage.
@@ -51,7 +75,14 @@ function ReplyMarkdown({
   citations: readonly Citation[];
 }) {
   const shown = useDrainedText(text, streaming, { mode: "pace" });
-  return <Markdown text={shown} streaming={streaming} citations={citations} />;
+  return (
+    <Markdown
+      text={shown}
+      streaming={streaming}
+      citations={citations}
+      textInteractionSource={!streaming}
+    />
+  );
 }
 
 /** The capped process body with top/bottom fades while it can scroll. */
@@ -138,15 +169,12 @@ export const AssistantView = memo(function AssistantView({
   now,
   latest,
   history,
-  embedded,
   sessionCitations,
 }: {
   entry: AssistantEntry;
   now: number;
   latest?: boolean;
   history?: boolean;
-  /** Overlay previews drop the main-chat actions bar, which reserves height. */
-  embedded?: boolean;
   /** Fallback catalogue when this round's own sources were gathered earlier. */
   sessionCitations?: readonly Citation[];
 }) {
@@ -207,7 +235,22 @@ export const AssistantView = memo(function AssistantView({
         : !live;
   // Verbose never folds; every other mode folds once the process row is closed.
   const folded = policy.foldCompletedTurns && !live && !processOpen;
-  const finalReplyOnly = folded && policy.foldedReplies === "final";
+  const foldNonFinal = policy.foldedReplies === "final";
+  const finalReplyOnly = folded && foldNonFinal;
+  const processOwnedText = new Set<number>();
+  if (foldNonFinal) {
+    for (let index = 0; index < blocks.length; index += 1) {
+      if (blocks[index].kind !== "process") continue;
+      for (const owned of textsOwnedByProcess(
+        blocks,
+        index,
+        lastTextIndex,
+        true,
+      )) {
+        processOwnedText.add(owned);
+      }
+    }
+  }
   // One alignment row per card kind: schedules stay left, plan files stretch
   // across the column like a DSH file row, and answered questions already live
   // inside their `ask_user_question` process step.
@@ -302,6 +345,21 @@ export const AssistantView = memo(function AssistantView({
           ) : null}
           <ProcessBody open={open} follow={live && open}>
             <StepRows steps={block.steps} />
+            {textsOwnedByProcess(blocks, index, lastTextIndex, foldNonFinal).map(
+              (textIndex) => {
+                const text = blocks[textIndex];
+                if (text.kind !== "text") return null;
+                return (
+                  <div key={text.id} className="assistant-content process-reply">
+                    <ReplyMarkdown
+                      text={text.text}
+                      streaming={false}
+                      citations={citations}
+                    />
+                  </div>
+                );
+              },
+            )}
           </ProcessBody>
         </div>
         {index === lastProcessIndex ? cards : null}
@@ -351,7 +409,8 @@ export const AssistantView = memo(function AssistantView({
       {blocks.map((block, index) =>
         block.kind === "process" ? (
           renderProcess(block, index)
-        ) : finalReplyOnly && index !== lastTextIndex ? null : (
+        ) : processOwnedText.has(index) ||
+          (finalReplyOnly && index !== lastTextIndex) ? null : (
           <div key={block.id} className="assistant-content">
             <ReplyMarkdown
               text={block.text}
@@ -408,7 +467,7 @@ export const AssistantView = memo(function AssistantView({
         <div className="turn-error">{t("turn.empty")}</div>
       ) : null}
 
-      {!live && !embedded ? (
+      {!live ? (
         <MessageActions
           text={stripCitationLinks(copyText)}
           timestamp={entry.startedAt}

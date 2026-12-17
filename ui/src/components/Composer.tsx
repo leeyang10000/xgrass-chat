@@ -25,6 +25,7 @@ import {
   filterBuiltinCommands,
   isComposerCommand,
   slashQuery,
+  stripSlashToken,
   type BuiltinSlashCommand,
 } from "../skills";
 import { mentionQuery, stripMentionQuery } from "../mentions";
@@ -32,6 +33,7 @@ import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
 import { MentionMenu } from "./composer/MentionMenu";
+import { QuotePreview } from "./QuotePreview";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
@@ -138,6 +140,7 @@ export function Composer({
   value,
   files,
   mentions,
+  quotes,
   queue,
   tasks = [],
   busySend,
@@ -146,6 +149,7 @@ export function Composer({
   onChange,
   onFilesChange,
   onMentionsChange,
+  onQuotesChange,
   onQueueEdit,
   onQueueRemove,
   onQueueSend,
@@ -167,6 +171,7 @@ export function Composer({
   value: string;
   files: File[];
   mentions: WorkspaceMention[];
+  quotes: string[];
   queue: QueuedMessage[];
   /** Sub-agent tasks running right now (the main agent task list). */
   tasks?: TaskCard[];
@@ -176,6 +181,7 @@ export function Composer({
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
   onMentionsChange: (mentions: WorkspaceMention[]) => void;
+  onQuotesChange: (quotes: string[]) => void;
   onQueueEdit: (id: string, text: string) => void;
   onQueueRemove: (id: string) => void;
   onQueueSend: (id: string) => void;
@@ -357,7 +363,11 @@ export function Composer({
     };
   }, []);
 
-  const canSend = Boolean(value.trim()) || files.length > 0 || mentions.length > 0;
+  const canSend =
+    Boolean(value.trim()) ||
+    files.length > 0 ||
+    mentions.length > 0 ||
+    quotes.length > 0;
   // A sandbox approval or the question overlay replaces the input row.
   const blocked = Boolean(approval || question);
   const dragging = dragDepth > 0;
@@ -433,24 +443,27 @@ export function Composer({
   const chooseBuiltin = (command: BuiltinSlashCommand) => {
     setSlashClosed(false);
     setSlashIndex(0);
-    setCaret(0);
-    if (command.name === "plan") {
-      // Picking /plan enters Plan immediately; the textarea then edits only
-      // the task description. Already in Plan, just drop the draft.
-      if (!planActive) onEnterPlan();
-      onChange("");
-    } else if (command.name === "agent") {
-      // /agent only leaves Plan. When Agent is already active there is nothing
-      // to switch, so just drop the draft without sending a message.
-      if (planActive) onExitPlan();
-      onChange("");
-    } else {
+    if (command.name === "compact") {
       // /compact takes no argument and runs now, exactly like typing it.
+      setCaret(0);
       onChange("");
       onSend(false, "/compact");
       return;
     }
-    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+    // Keep any task text after the command token; picking /plan from
+    // `/plan 改一下…` must not throw the description away.
+    const rest = stripSlashToken(value);
+    if (command.name === "plan") {
+      if (!planActive) onEnterPlan();
+    } else if (planActive) {
+      onExitPlan();
+    }
+    onChange(rest);
+    setCaret(rest.length);
+    requestAnimationFrame(() => {
+      textarea.current?.setSelectionRange(rest.length, rest.length);
+      textarea.current?.focus({ preventScroll: true });
+    });
   };
 
   const chooseMention = (entry: WorkspaceEntry) => {
@@ -479,6 +492,11 @@ export function Composer({
         (item) => item.path !== mention.path || item.kind !== mention.kind,
       ),
     );
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
+
+  const removeQuote = (index: number) => {
+    onQuotesChange(quotes.filter((_, at) => at !== index));
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
   };
 
@@ -670,7 +688,7 @@ export function Composer({
 
 
   return (
-    <footer className="composer-wrap">
+    <footer className="composer-wrap" data-text-interaction-exclude="">
       {dragging ? <DropOverlay disabled={blocked} /> : null}
       {tasks.length > 0 ? <TaskListPanel tasks={tasks} /> : null}
       {queue.length > 0 ? (
@@ -851,8 +869,18 @@ export function Composer({
             <>
               <label className="input-wrap">
               <span className="sr-only">{t("composer.message")}</span>
-              {files.length > 0 || mentions.length > 0 ? (
+              {files.length > 0 || mentions.length > 0 || quotes.length > 0 ? (
                 <span className="input-chips">
+                  {quotes.map((quote, index) => (
+                    <QuotePreview
+                      key={`quote-${index}`}
+                      text={quote}
+                      removal={{
+                        label: t("quote.remove"),
+                        onRemove: () => removeQuote(index),
+                      }}
+                    />
+                  ))}
                   <Attachments files={files} onRemove={removeFile} />
                   {mentions.map((mention) => (
                     <span

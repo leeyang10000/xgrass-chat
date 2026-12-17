@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import type { RefObject } from "react";
 import {
   Check,
   ChevronDown,
@@ -19,16 +20,38 @@ import {
   resolveWorkspacePath,
   visibleChangedFiles,
 } from "../workspace-changes";
-import { FileDiff } from "./FileDiff";
+import { FileDiff, FileDiffContent } from "./FileDiff";
+import { HoverCard } from "./HoverCard";
+
+/** Hover preview: muted absolute path above the unified diff (no hunk headers). */
+function ChangedFilePreview({
+  file,
+  cwd,
+}: {
+  file: WorkspaceChangedFile;
+  cwd: string;
+}) {
+  const absolutePath = resolveWorkspacePath(cwd, file.path);
+  return (
+    <div className="changed-file-preview" data-changes-hover-preview="">
+      <div className="changed-file-preview-path" title={absolutePath}>
+        {absolutePath}
+      </div>
+      <FileDiffContent file={file} split={false} hideHunkHeaders />
+    </div>
+  );
+}
 
 function ChangedFileRow({
   file,
   cwd,
   onPreview,
+  widthAnchorRef,
 }: {
   file: WorkspaceChangedFile;
   cwd: string;
   onPreview: () => void;
+  widthAnchorRef?: RefObject<HTMLDivElement | null>;
 }) {
   const { t } = useLocale();
   const absolutePath = resolveWorkspacePath(cwd, file.path);
@@ -48,8 +71,8 @@ function ChangedFileRow({
         </span>
       </>
     );
-  return (
-    <li className="changed-file-row">
+  const row = (
+    <>
       <button
         type="button"
         className="changed-file-main"
@@ -95,6 +118,16 @@ function ChangedFileRow({
           <FolderOpen size={13} strokeWidth={1.8} aria-hidden="true" />
         </button>
       </span>
+    </>
+  );
+  return (
+    <li className="changed-file-row">
+      <HoverCard
+        widthAnchorRef={widthAnchorRef}
+        openDelayMs={500}
+        anchor={row}
+        content={<ChangedFilePreview file={file} cwd={cwd} />}
+      />
     </li>
   );
 }
@@ -110,6 +143,7 @@ export function ChangedFiles({
   changes: WorkspaceChangesSummary;
 }) {
   const { t } = useLocale();
+  const cardRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [openFile, setOpenFile] = useState<WorkspaceChangedFile | null>(null);
   const files = changes.files || [];
@@ -119,13 +153,8 @@ export function ChangedFiles({
   const foldable = files.length > 4;
   const rows = visibleChangedFiles(files, expanded);
   const first = files[0];
-  return (
-    <>
-      <div
-        className="changed-files-card"
-        data-changed-files
-        data-single={count === 1 || undefined}
-      >
+  const singleFile = count === 1 ? first : undefined;
+  const header = (
         <div className="changed-files-head">
           <span className="changed-files-tile" aria-hidden="true">
             <FileCode2 size={18} strokeWidth={1.7} />
@@ -153,12 +182,32 @@ export function ChangedFiles({
             </button>
           ) : null}
         </div>
+  );
+  return (
+    <>
+      <div
+        ref={cardRef}
+        className="changed-files-card"
+        data-changed-files
+        data-single={count === 1 || undefined}
+      >
+        {singleFile ? (
+          <HoverCard
+            widthAnchorRef={cardRef}
+            openDelayMs={500}
+            anchor={header}
+            content={<ChangedFilePreview file={singleFile} cwd={changes.cwd} />}
+          />
+        ) : (
+          header
+        )}
         <ul className="changed-files-list">
           {rows.map((file) => (
             <ChangedFileRow
               key={file.path}
               file={file}
               cwd={changes.cwd}
+              widthAnchorRef={cardRef}
               onPreview={() => setOpenFile(file)}
             />
           ))}

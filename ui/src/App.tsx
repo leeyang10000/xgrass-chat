@@ -28,9 +28,12 @@ import type {
   WorkspaceMention,
 } from "./types";
 import { extractDraft } from "./mentions";
+import { addContextUsage } from "./metrics";
+import { formatBodyWithQuotes } from "./quotes";
 import { parseCompactCommand, parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
 import { Composer } from "./components/Composer";
+import { QuoteSelection } from "./components/QuoteSelection";
 import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
 import { isRunningTaskStatus } from "./lib/taskStatus";
@@ -253,6 +256,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
+  const [quotes, setQuotes] = useState<string[]>([]);
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
   // Main-agent task list: only sub-agent tasks that are running right now.
   const activeTasks = useMemo(() => {
@@ -468,6 +472,7 @@ export default function App() {
         setDraft("");
         setFiles([]);
         setMentions([]);
+        setQuotes([]);
         followRef.current = true;
         setShowBack(false);
         scheduleTranscriptFollow();
@@ -874,7 +879,10 @@ export default function App() {
               live: false,
               finalized: true,
               stopReason: "stop",
-              durationMs: 0,
+              durationMs: event.duration_ms ?? 0,
+              ...(event.usage
+                ? { metrics: addContextUsage(undefined, event.usage) }
+                : {}),
             };
             if (report) {
               entry = addTaskReport(entry, report);
@@ -1281,6 +1289,7 @@ export default function App() {
     setDraft("");
     setFiles([]);
     setMentions([]);
+    setQuotes([]);
     setFocusSignal((value) => value + 1);
   };
 
@@ -1305,6 +1314,7 @@ export default function App() {
       setDraft("");
       setFiles([]);
       setMentions([]);
+      setQuotes([]);
       followRef.current = true;
       setShowBack(false);
       scheduleTranscriptFollow();
@@ -1358,6 +1368,7 @@ export default function App() {
         setDraft("");
         setFiles([]);
         setMentions([]);
+        setQuotes([]);
         followRef.current = true;
         setShowBack(false);
         scheduleTranscriptFollow();
@@ -1391,15 +1402,25 @@ export default function App() {
         return;
       }
       const picked = files;
+      const prefixedQuotes = quotes;
+      setQuotes([]);
+      setFiles([]);
       void (async () => {
         if (mode.active !== command.active) await changeMode(command.active);
         const extracted = extractDraft(command.text, mentions);
-        deliver(extracted.text, picked, extracted.mentions, alternate, command.active);
+        deliver(
+          formatBodyWithQuotes(prefixedQuotes, extracted.text),
+          picked,
+          extracted.mentions,
+          alternate,
+          command.active,
+        );
       })();
       return;
     }
 
     const extracted = extractDraft(text, mentions);
+    const quotedText = formatBodyWithQuotes(quotes, extracted.text);
     const picked = files;
     const compact = parseCompactCommand(text);
     if (compact) {
@@ -1407,6 +1428,7 @@ export default function App() {
       // sense while idle; a busy agent is never interrupted by it.
       setDraft("");
       setMentions([]);
+      setQuotes([]);
       if (compact.usage) {
         setEntries((previous) => [
           ...previous,
@@ -1451,11 +1473,11 @@ export default function App() {
       // A mode switch picked just before sending must land before the backend
       // starts the run, otherwise the first step uses the previous policy.
       void pendingMode.finally(() =>
-        deliver(extracted.text, picked, extracted.mentions, alternate),
+        deliver(quotedText, picked, extracted.mentions, alternate),
       );
       return;
     }
-    deliver(extracted.text, picked, extracted.mentions, alternate);
+    deliver(quotedText, picked, extracted.mentions, alternate);
   };
 
   const stop = () => {
@@ -1769,11 +1791,16 @@ export default function App() {
         </div>
       ) : null}
 
+      <QuoteSelection
+        onQuote={(text) => setQuotes((current) => [...current, text])}
+      />
+
       <Composer
         running={running}
         value={draft}
         files={files}
         mentions={mentions}
+        quotes={quotes}
         queue={queue}
         tasks={activeTasks}
         busySend={busySend}
@@ -1782,6 +1809,7 @@ export default function App() {
         onChange={setDraft}
         onFilesChange={setFiles}
         onMentionsChange={setMentions}
+        onQuotesChange={setQuotes}
         onQueueEdit={editQueued}
         onQueueRemove={removeQueued}
         onQueueSend={sendQueued}

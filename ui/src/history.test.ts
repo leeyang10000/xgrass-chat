@@ -573,6 +573,39 @@ test("a persisted worker report replays on its own completion-card row", () => {
   );
 });
 
+test("a worker report row restores aggregated child usage and duration", () => {
+  const report = {
+    taskId: 7,
+    subAgentId: 3,
+    subAgentName: "agent-1",
+    task: "写夜班安排",
+    status: "completed",
+    summary: "完成",
+  };
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        text: "完成",
+        taskReport: report,
+        usage: {
+          inputTokens: 12,
+          outputTokens: 4,
+          totalTokens: 16,
+          durationMs: 3_200,
+        },
+      }),
+    ]),
+  );
+  assert.equal(entries.length, 1);
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.durationMs, 3_200);
+  assert.equal(entry.metrics?.inputTokens, 12);
+  assert.equal(entry.metrics?.outputTokens, 4);
+  assert.equal(entry.metrics?.totalTokens, 16);
+});
+
 test("a persisted worker report restores its citation catalog", () => {
   const report = {
     taskId: 8,

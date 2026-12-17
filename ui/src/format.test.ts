@@ -69,6 +69,61 @@ test("JSON previews prefer readable fields before the first values", () => {
   assert.equal(parseJsonResult("plain text"), undefined);
 });
 
+test("write and edit rows put filename and counts in the title", () => {
+  const write = toolPresentation(
+    "write",
+    { file_path: "src/foo.txt", content: "a\nb" },
+    false,
+    "Wrote 3 bytes",
+    t,
+  );
+  assert.equal(write.title, "写入 foo.txt (+2)");
+  assert.equal(write.summary, "a");
+  assert.equal(
+    toolPresentation(
+      "write",
+      { file_path: "src/foo.txt", content: "a" },
+      true,
+      "",
+      t,
+    ).title,
+    "正在写入 foo.txt",
+  );
+  const edit = toolPresentation(
+    "edit",
+    { file_path: "src/foo.txt", old_string: "a\nb", new_string: "c" },
+    false,
+    "",
+    t,
+  );
+  assert.equal(edit.title, "修改 foo.txt (+1 −2)");
+  assert.equal(edit.summary, "c");
+});
+
+test("apply_patch presents intended edits instead of Applied patch", () => {
+  const single = toolPresentation(
+    "apply_patch",
+    { input: "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch" },
+    false,
+    "Applied patch",
+    t,
+  );
+  assert.equal(single.title, "修改 a.txt (+1 −0)");
+  assert.notEqual(single.summary, "Applied patch");
+  const multi = toolPresentation(
+    "apply_patch",
+    {
+      input:
+        "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** Update File: b.txt\n@@\n-x\n+y\n*** End Patch",
+    },
+    false,
+    "Applied patch",
+    t,
+  );
+  assert.equal(multi.title, "修改了 2 个文件");
+  assert.equal(multi.summary, "+2 −1");
+});
+
 test("memory and coordinator tools leave the default branch", () => {
   const memory = toolPresentation(
     "memory",

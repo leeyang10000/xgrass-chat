@@ -9,7 +9,9 @@ import { transport } from "../transport";
 import { extensionOf, hasImageExtension } from "../preview";
 import { FilePreview, formatBytes } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
+import { QuotePreview } from "./QuotePreview";
 import { ScheduleCard } from "./ScheduleCard";
+import { parseQuotedMessage } from "../quotes";
 
 const CODE_EXTENSIONS = new Set([
   "ts", "tsx", "js", "jsx", "rs", "py", "go", "java", "c", "cc", "cpp", "h", "hpp",
@@ -94,6 +96,7 @@ export function UserRow({
     src: string;
   } | null>(null);
   const attachments = entry.attachments || [];
+  const quoted = parseQuotedMessage(entry.text);
   return (
     <>
     <div className="user-row" data-history={history || undefined}>
@@ -111,15 +114,24 @@ export function UserRow({
           </div>
         ) : null}
         {entry.text.trim() || entry.plan ? (
-          <div className={`user-bubble${entry.plan ? " user-bubble-plan" : ""}`}>
+          <div
+            className={`user-bubble${entry.plan ? " user-bubble-plan" : ""}${
+              quoted.quotes.length > 0 ? " user-bubble-quoted" : ""
+            }`}
+          >
             {entry.plan ? (
               <span className="composer-chip composer-chip-plan user-plan-chip">
                 <ListTodo size={12} strokeWidth={1.9} aria-hidden="true" />
                 <span className="composer-chip-name">{t("plan.modeChip")}</span>
               </span>
             ) : null}
-            {entry.text.trim() ? (
-              <span className="user-bubble-text">{entry.text}</span>
+            {quoted.quotes.map((quote, index) => (
+              <QuotePreview key={`quote-${index}`} text={quote} />
+            ))}
+            {quoted.body.trim() ? (
+              <span className="user-bubble-text" data-text-interaction-source="">
+                {quoted.body}
+              </span>
             ) : null}
           </div>
         ) : null}

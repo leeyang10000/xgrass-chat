@@ -205,6 +205,11 @@ pub enum ChatEvent {
         /// Merged `workspace/changes` summary across the child's turns; `null`
         /// when the worker changed no files.
         workspace_changes: Value,
+        /// Aggregated child token usage, with the same snake_case buckets as
+        /// [`ChatEvent::Context`].
+        usage: Value,
+        /// Wall-clock duration from task creation to settlement.
+        duration_ms: u64,
     },
     McpToolsLoaded {
         server: String,

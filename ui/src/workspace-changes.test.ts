@@ -8,6 +8,7 @@ import {
   formatChangeCount,
   hunkRows,
   resolveWorkspacePath,
+  splitRows,
   visibleChangedFiles,
 } from "./workspace-changes.ts";
 import type { WorkspaceChangesSummary } from "./types.ts";
@@ -72,6 +73,28 @@ test("unified hunks number both sides", () => {
       ["del", 3, undefined, "old"],
       ["add", undefined, 3, "new"],
       ["context", 4, 4, "tail"],
+    ],
+  );
+});
+
+test("split rows pair deletions and additions and leave extra additions blank", () => {
+  const rows = splitRows({
+    oldStart: 1,
+    oldLines: 4,
+    newStart: 1,
+    newLines: 4,
+    lines: [" a", "-b", "+B", "+c", " d"],
+  });
+  assert.deepEqual(
+    rows.map((row) => ({
+      left: row.left ? [row.left.no, row.left.kind, row.left.text] : null,
+      right: row.right ? [row.right.no, row.right.kind, row.right.text] : null,
+    })),
+    [
+      { left: [1, "context", "a"], right: [1, "context", "a"] },
+      { left: [2, "del", "b"], right: [2, "add", "B"] },
+      { left: null, right: [3, "add", "c"] },
+      { left: [3, "context", "d"], right: [4, "context", "d"] },
     ],
   );
 });

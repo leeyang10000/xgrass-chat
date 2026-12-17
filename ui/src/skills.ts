@@ -1,18 +1,22 @@
 import type { SkillInfo } from "./types";
 
 /**
- * The draft query when the composer should show its `/` skill menu: the whole
- * draft is `/` followed by a name fragment with no whitespace yet. Returns
- * `null` once the user typed an argument or a space.
+ * The first-token query when the composer should show its `/` menu. Keeps the
+ * menu open while the draft starts with `/`, so `/plan 改一下…` still filters
+ * as `plan`. Extra text after the first token is ignored until a command is
+ * chosen. A slash inside the token is a path, not a command name.
  */
 export function slashQuery(draft: string): string | null {
   if (!draft.startsWith("/")) return null;
-  const rest = draft.slice(1);
-  if (!rest) return "";
-  if (/\s/.test(rest)) return null;
-  // A slash inside the fragment is a path, not a skill name.
-  if (rest.includes("/")) return null;
-  return rest;
+  const token = draft.slice(1).split(/\s/, 1)[0] ?? "";
+  if (token.includes("/")) return null;
+  return token;
+}
+
+/** Strip a leading `/command` token and its following whitespace from a draft. */
+export function stripSlashToken(draft: string): string {
+  if (!draft.startsWith("/")) return draft;
+  return draft.replace(/^\/\S*\s*/, "");
 }
 
 /** Filter candidates by name or description, case-insensitively. */

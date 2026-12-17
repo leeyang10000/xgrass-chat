@@ -105,12 +105,16 @@ export function TurnUsagePanel({
     .filter((value): value is string => Boolean(value && value.trim()))
     .join(" / ");
   const decodeMs = metrics.decodeMs;
-  const timingKnown = typeof decodeMs === "number";
-  const tokensPerSecond = timingKnown
-    ? decodeMs > 0
-      ? output / (decodeMs / 1000)
-      : 0
-    : null;
+  const totalMs =
+    typeof durationMs === "number" && durationMs > 0 ? durationMs : null;
+  const tokensPerSecond =
+    typeof decodeMs === "number"
+      ? decodeMs > 0
+        ? output / (decodeMs / 1000)
+        : 0
+      : totalMs !== null
+        ? output / (totalMs / 1000)
+        : null;
 
   return (
     <span className={css.root}>
@@ -165,30 +169,26 @@ export function TurnUsagePanel({
                 <dd>{formatExactTokens(billedInput)}</dd>
                 <dt>{t("usage.total")}</dt>
                 <dd>{formatExactTokens(total)}</dd>
-                {typeof durationMs === "number" && durationMs > 0 ? (
-                  <>
-                    <dt>{t("usage.totalTime")}</dt>
-                    <dd>{formatMetricsDuration(durationMs)}</dd>
-                  </>
-                ) : null}
-                {typeof metrics.firstTokenMs === "number" ? (
-                  <>
-                    <dt>{t("usage.firstToken")}</dt>
-                    <dd>{formatMetricsDuration(metrics.firstTokenMs)}</dd>
-                  </>
-                ) : null}
+                <dt>{t("usage.totalTime")}</dt>
+                <dd>{totalMs !== null ? formatMetricsDuration(totalMs) : "—"}</dd>
+                <dt>{t("usage.firstToken")}</dt>
+                <dd>
+                  {typeof metrics.firstTokenMs === "number"
+                    ? formatMetricsDuration(metrics.firstTokenMs)
+                    : "—"}
+                </dd>
                 {typeof decodeMs === "number" ? (
                   <>
                     <dt>{t("usage.decode")}</dt>
                     <dd>{formatMetricsDuration(decodeMs)}</dd>
                   </>
                 ) : null}
-                {tokensPerSecond !== null ? (
-                  <>
-                    <dt>{t("usage.rate")}</dt>
-                    <dd>{formatTokensPerSecond(tokensPerSecond)} t/s</dd>
-                  </>
-                ) : null}
+                <dt>{t("usage.rate")}</dt>
+                <dd>
+                  {tokensPerSecond !== null
+                    ? `${formatTokensPerSecond(tokensPerSecond)} t/s`
+                    : "—"}
+                </dd>
               </dl>
             </div>,
             document.body,

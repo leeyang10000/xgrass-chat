@@ -1,6 +1,12 @@
 import type { IconName } from "./icons";
 import type { Translator } from "./locale/translate";
 import { fileBasename } from "./present.ts";
+import {
+  editFilePreview,
+  patchFileName,
+  previewPatch,
+  writeFilePreview,
+} from "./patch-preview.ts";
 
 export function toDate(value: number | string | null | undefined): Date {
   if (typeof value === "number") return new Date(value);
@@ -207,6 +213,14 @@ function toolTitle(running: boolean, key: string, t: Translator): string {
   return t(running ? `${key}.running` : key);
 }
 
+/** First string-valued field among `keys`, allowing an intentional empty string. */
+function stringField(value: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    if (typeof value[key] === "string") return value[key] as string;
+  }
+  return "";
+}
+
 export function toolPresentation(
   name: string,
   args: Record<string, unknown> | undefined,
@@ -246,10 +260,111 @@ export function toolPresentation(
         title: toolTitle(running, "tool.webSearch", t),
         summary: shortText(value.query || resultPreview(resultText)),
       };
-    case "write":
-      return { title: toolTitle(running, "tool.write", t), summary: shortText(path) };
-    case "edit":
-      return { title: toolTitle(running, "tool.edit", t), summary: shortText(path) };
+    case "write": {
+      const name = typeof path === "string" ? fileBasename(path) : "";
+      const content = stringField(value, "content", "text");
+      const preview = writeFilePreview(content);
+      const counts = `+${preview.added}`;
+      if (!name) {
+        return {
+          title: toolTitle(running, "tool.write", t),
+          summary:
+            shortText(preview.firstChange) ||
+            (content ? counts : running ? "…" : ""),
+        };
+      }
+      if (running) {
+        return {
+          title: t("tool.writeFile.running", { name }),
+          summary:
+            shortText(preview.firstChange) ||
+            (content ? counts : "…"),
+        };
+      }
+      return {
+        title: t("tool.writeFile", { name, added: preview.added }),
+        summary: shortText(preview.firstChange) || counts,
+      };
+    }
+    case "edit": {
+      const name = typeof path === "string" ? fileBasename(path) : "";
+      const hasEditArgs =
+        "old_string" in value ||
+        "new_string" in value ||
+        "oldText" in value ||
+        "newText" in value ||
+        "new_text" in value;
+      const oldText = stringField(value, "old_string", "oldText", "old_str");
+      const newText = stringField(
+        value,
+        "new_string",
+        "newText",
+        "new_text",
+        "new_str",
+      );
+      const preview = hasEditArgs ? editFilePreview(oldText, newText) : null;
+      const counts = preview ? `+${preview.added} −${preview.deleted}` : "";
+      if (!name) {
+        return {
+          title: toolTitle(running, "tool.edit", t),
+          summary: preview ? shortText(preview.firstChange) || counts : "",
+        };
+      }
+      if (running) {
+        return {
+          title: t("tool.editFile.running", { name }),
+          summary: preview ? shortText(preview.firstChange) || counts : "…",
+        };
+      }
+      return {
+        title: t("tool.editFile", {
+          name,
+          added: preview?.added ?? 0,
+          deleted: preview?.deleted ?? 0,
+        }),
+        summary: preview ? shortText(preview.firstChange) || counts : shortText(path),
+      };
+    }
+    case "apply_patch": {
+      const input = stringField(value, "input");
+      if (!input.trim()) {
+        return {
+          title: toolTitle(running, "tool.edit", t),
+          summary: running ? "…" : t("diff.none"),
+        };
+      }
+      const preview = previewPatch(input);
+      const count = preview.files.length;
+      if (count === 1) {
+        const file = preview.files[0];
+        const name = patchFileName(file);
+        const counts = `+${file.added} −${file.deleted}`;
+        return {
+          title: running
+            ? t("tool.editFile.running", { name })
+            : t("tool.editFile", {
+                name,
+                added: file.added,
+                deleted: file.deleted,
+              }),
+          summary: shortText(file.firstChange) || counts,
+        };
+      }
+      if (count > 1) {
+        return {
+          title: t(running ? "tool.patchFiles.running" : "tool.patchFiles", {
+            count,
+          }),
+          summary: `+${preview.added} −${preview.deleted}`,
+        };
+      }
+      return {
+        title: toolTitle(running, "tool.edit", t),
+        summary: preview.error
+          ? shortText(preview.error)
+          : shortText(resultPreview(resultText)) || t("diff.none"),
+      };
+    }
     case "present": {
       const files = Array.isArray(value.files) ? value.files : [];
       const names = files
@@ -423,6 +538,7 @@ export function iconForTool(name: string): IconName {
       return "wrench";
     case "write":
     case "edit":
+    case "apply_patch":
       return "edit";
     case "present":
       return "list";

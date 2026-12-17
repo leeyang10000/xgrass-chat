@@ -11,6 +11,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde_json::Map;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -488,27 +491,31 @@ impl SubAgentRuntime {
         self.reopen_task(
             task,
             session_id,
-            "The app exited unexpectedly last time and the task was interrupted. Check the finished work, resume the original task from where it stopped, and call `summary` when done. If there is a reusable class improvement, call `promote` as well.",
+            agent_message(
+                "lead",
+                "The app exited unexpectedly last time and the task was interrupted. Check the finished work, resume the original task from where it stopped, and call `summary` when done. If there is a reusable class improvement, call `promote` as well.",
+            ),
         )
     }
 
-    /// Reopen an interrupted or waiting task because the user asked to
-    /// continue it. The user's message becomes the next-turn nudge; the task
-    /// id, child session and `tasks/{id}` directory all stay the same.
+    /// Reopen an interrupted, waiting or completed task because the user asked
+    /// to continue it. The user's message is appended as a real user turn (the
+    /// same shape live `send` uses); the task id, child session and
+    /// `tasks/{id}` directory all stay the same.
     fn resume_interrupted(
         self: &Arc<Self>,
         task: &TaskRecord,
         session_id: &str,
         message: &str,
     ) -> Result<(), String> {
-        self.reopen_task(task, session_id, message)
+        self.reopen_task(task, session_id, Message::user(message))
     }
 
     fn reopen_task(
         self: &Arc<Self>,
         task: &TaskRecord,
         session_id: &str,
-        nudge: &str,
+        first: Message,
     ) -> Result<(), String> {
         let mut session = Session::open(self.session_store.clone(), Some(&self.cwd), session_id)
             .map_err(|error| format!("reopen task {} session {session_id}: {error}", task.id))?;
@@ -520,7 +527,7 @@ impl SubAgentRuntime {
             sub,
             class,
             session,
-            Some((agent_message("lead", nudge), SendMode::NextTurn)),
+            Some((first, SendMode::NextTurn)),
         )
     }
 
@@ -1177,6 +1184,13 @@ impl SubAgentRuntime {
             .as_ref()
             .and_then(|summary| serde_json::to_value(summary).ok())
             .unwrap_or(Value::Null);
+        let usage = summarize_child_usage(agent.session().events());
+        let duration_ms = self
+            .classes
+            .get_task(task_id)
+            .ok()
+            .map(|task| elapsed_since_rfc3339_ms(&task.created_at))
+            .unwrap_or(0);
         let task_report = self.task_report(task_id, task_status, &title, &summary, &citations);
         let _ = self.env.events.send(ChatEvent::SubagentReport {
             summary: summary.clone(),
@@ -1184,6 +1198,8 @@ impl SubAgentRuntime {
             task_id,
             task_report: task_report.clone(),
             workspace_changes: workspace_changes.clone(),
+            usage: usage.clone(),
+            duration_ms,
         });
         queue_parent_report(
             &self.pending_log,
@@ -1194,6 +1210,8 @@ impl SubAgentRuntime {
                 .unwrap_or(&[]),
             &task_report,
             &workspace_changes,
+            &usage,
+            duration_ms,
         );
         let _ = self.main_pool_tx.send(());
         let finished = report
@@ -1561,6 +1579,22 @@ impl SubAgentRuntime {
             .lock()
             .expect("finished tasks lock")
             .remove(&task.id);
+        let name = self
+            .classes
+            .get_sub_agent(task.sub_agent_id)
+            .map(|sub| sub.name)
+            .unwrap_or_default();
+        let _ = self.env.events.send(ChatEvent::Subagent {
+            agent: json!({
+                "name": name,
+                "subAgentId": task.sub_agent_id,
+                "taskId": task.id,
+                "childId": session_id,
+                "status": "working",
+                "event": "message",
+                "text": message,
+            }),
+        });
         let task = self.classes.get_task(task.id)?;
         let card = self.task_card_for(task.id)?;
         Ok(json!({
@@ -1946,6 +1980,93 @@ fn stop_reason(reason: &TurnEndReason) -> &'static str {
     }
 }
 
+/// One worker `Usage` event reshaped like the lead's `context` note so the
+/// TaskPreview usage chip can fold it with the same helper.
+fn worker_usage_payload(usage: &xgrass_harness::llm::TokenUsage) -> Value {
+    let mut payload = Map::new();
+    payload.insert("status".into(), json!("working"));
+    payload.insert("event".into(), json!("context"));
+    payload.insert("input_tokens".into(), json!(usage.input_tokens));
+    if let Some(value) = usage.cache_read_tokens {
+        payload.insert("cache_read_tokens".into(), json!(value));
+    }
+    if let Some(value) = usage.cache_write_tokens {
+        payload.insert("cache_write_tokens".into(), json!(value));
+    }
+    if let Some(value) = usage.total_tokens {
+        payload.insert("total_tokens".into(), json!(value));
+    }
+    payload.insert("output_tokens".into(), json!(usage.output_tokens));
+    Value::Object(payload)
+}
+
+/// Sum the child session's per-message usage across routes into one usage
+/// note shaped like the lead `context` event (snake_case token buckets).
+fn summarize_child_usage(events: &[xgrass_harness::session::SessionEvent]) -> Value {
+    let totals = xgrass_harness::session::aggregate_usage(events);
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_write_tokens = 0u64;
+    let mut route: Option<(String, String)> = None;
+    let mut mixed_route = false;
+    for ((provider, model), usage) in totals {
+        input_tokens += usage.input_tokens;
+        output_tokens += usage.output_tokens;
+        cache_read_tokens += usage.cache_read_tokens;
+        cache_write_tokens += usage.cache_write_tokens;
+        if provider.is_empty() && model.is_empty() {
+            continue;
+        }
+        let current = (provider, model);
+        match &route {
+            None => route = Some(current),
+            Some(existing) if existing != &current => mixed_route = true,
+            _ => {}
+        }
+    }
+    let total_tokens = input_tokens
+        + output_tokens
+        + cache_read_tokens
+        + cache_write_tokens;
+    let mut usage = Map::new();
+    usage.insert("input_tokens".into(), json!(input_tokens));
+    usage.insert("output_tokens".into(), json!(output_tokens));
+    usage.insert("cache_read_tokens".into(), json!(cache_read_tokens));
+    usage.insert("cache_write_tokens".into(), json!(cache_write_tokens));
+    usage.insert("total_tokens".into(), json!(total_tokens));
+    if let Some((provider, model)) = route.filter(|_| !mixed_route) {
+        if !provider.is_empty() {
+            usage.insert("provider".into(), json!(provider));
+        }
+        if !model.is_empty() {
+            usage.insert("model".into(), json!(model));
+        }
+    }
+    Value::Object(usage)
+}
+
+/// Wall-clock milliseconds from an RFC 3339 task timestamp to now.
+fn elapsed_since_rfc3339_ms(created_at: &str) -> u64 {
+    let Ok(created) = DateTime::parse_from_rfc3339(created_at) else {
+        return 0;
+    };
+    Utc::now()
+        .signed_duration_since(created.with_timezone(&Utc))
+        .num_milliseconds()
+        .max(0) as u64
+}
+
+/// Persist the aggregated usage with the wall duration on the parent report
+/// row so a reload renders the same usage chip.
+fn persisted_task_usage(usage: &Value, duration_ms: u64) -> Value {
+    let mut record = usage.clone();
+    if let Some(object) = record.as_object_mut() {
+        object.insert("duration_ms".into(), json!(duration_ms));
+    }
+    record
+}
+
 fn worker_sink(
     events: tokio::sync::broadcast::Sender<ChatEvent>,
     name: String,
@@ -2055,6 +2176,33 @@ fn worker_sink(
             }
             AgentEvent::WorkspaceChanges { summary } => {
                 json!({ "status": "working", "event": "workspace-changes", "workspaceChanges": summary })
+            }
+            AgentEvent::Usage { usage } => worker_usage_payload(&usage),
+            AgentEvent::Timing {
+                first_token_ms,
+                decode_ms,
+                duration_ms,
+                provider,
+                model,
+                ..
+            } => {
+                let mut payload = Map::new();
+                payload.insert("status".into(), json!("working"));
+                payload.insert("event".into(), json!("context"));
+                if let Some(value) = first_token_ms {
+                    payload.insert("first_token_ms".into(), json!(value));
+                }
+                if let Some(value) = decode_ms {
+                    payload.insert("decode_ms".into(), json!(value));
+                }
+                payload.insert("duration_ms".into(), json!(duration_ms));
+                if !provider.is_empty() {
+                    payload.insert("provider".into(), json!(provider));
+                }
+                if !model.is_empty() {
+                    payload.insert("model".into(), json!(model));
+                }
+                Value::Object(payload)
             }
             AgentEvent::Error { message } => {
                 json!({ "status": "working", "event": "error", "message": message })
@@ -2280,8 +2428,11 @@ fn queue_parent_report(
     files: &[Value],
     task_report: &Value,
     workspace_changes: &Value,
+    usage: &Value,
+    duration_ms: u64,
 ) {
     let mut content = vec![ContentBlock::text(summary)];
+    let task_usage = persisted_task_usage(usage, duration_ms);
     let mut pending = pending_log.lock().expect("pending log lock");
     let report_message = |content| Message::Assistant {
         id: uuid::Uuid::new_v4().to_string(),
@@ -2299,6 +2450,7 @@ fn queue_parent_report(
                 "stopReason": "stop",
                 "taskReport": task_report,
                 "workspaceChanges": workspace_changes,
+                "taskUsage": task_usage,
             }),
         ));
         return;
@@ -2317,6 +2469,7 @@ fn queue_parent_report(
             "stopReason": "stop",
             "taskReport": task_report,
             "workspaceChanges": workspace_changes,
+            "taskUsage": task_usage,
         }),
     ));
     let result = Message::tool_result(
@@ -2955,6 +3108,57 @@ mod tests {
     }
 
     #[test]
+    fn worker_sink_forwards_usage_as_context_events() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        sink(AgentEvent::Usage {
+            usage: xgrass_harness::llm::TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+                total_tokens: Some(20),
+                cache_read_tokens: Some(3),
+                cache_write_tokens: Some(1),
+                reasoning_tokens: None,
+            },
+        });
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("subagent event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["event"], "context");
+        assert_eq!(agent["status"], "working");
+        assert_eq!(agent["input_tokens"], 12);
+        assert_eq!(agent["output_tokens"], 4);
+        assert_eq!(agent["cache_read_tokens"], 3);
+        assert_eq!(agent["cache_write_tokens"], 1);
+        assert_eq!(agent["total_tokens"], 20);
+        assert_eq!(agent["taskId"], 9);
+    }
+
+    #[test]
+    fn worker_sink_forwards_timing_as_context_events() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        sink(AgentEvent::Timing {
+            turn: 1,
+            step: 0,
+            provider: "p".into(),
+            model: "m".into(),
+            first_token_ms: Some(160),
+            decode_ms: Some(800),
+            duration_ms: 1_200,
+        });
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("subagent event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["event"], "context");
+        assert_eq!(agent["first_token_ms"], 160);
+        assert_eq!(agent["decode_ms"], 800);
+        assert_eq!(agent["duration_ms"], 1_200);
+        assert_eq!(agent["provider"], "p");
+        assert_eq!(agent["model"], "m");
+    }
+
+    #[test]
     fn a_completion_card_carries_the_harvested_citations() {
         let mut card = json!({ "taskId": 7, "status": "running" });
         apply_task_report(
@@ -3017,6 +3221,12 @@ mod tests {
             &[json!({ "path": "/tmp/夜班.md", "description": "夜班安排" })],
             &task_report,
             &workspace_changes,
+            &json!({
+                "input_tokens": 12,
+                "output_tokens": 4,
+                "total_tokens": 16
+            }),
+            3_200,
         );
         let queued = pending.lock().unwrap();
         assert_eq!(queued.len(), 2);
@@ -3029,6 +3239,9 @@ mod tests {
         assert_eq!(data["taskReport"]["status"], "completed");
         assert_eq!(data["workspaceChanges"]["files"][0]["path"], "tank.html");
         assert_eq!(data["workspaceChanges"]["added"], 503);
+        assert_eq!(data["taskUsage"]["input_tokens"], 12);
+        assert_eq!(data["taskUsage"]["output_tokens"], 4);
+        assert_eq!(data["taskUsage"]["duration_ms"], 3_200);
         let message: Message = serde_json::from_value(data["message"].clone()).unwrap();
         let Message::Assistant { content, .. } = message else {
             panic!("expected assistant message");
@@ -3080,11 +3293,15 @@ mod tests {
                 "added": 503,
                 "deleted": 0
             }),
+            usage: json!({ "input_tokens": 12, "output_tokens": 4 }),
+            duration_ms: 3_200,
         };
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["type"], "subagent-report");
         assert_eq!(value["workspace_changes"]["files"][0]["path"], "tank.html");
         assert_eq!(value["workspace_changes"]["added"], 503);
+        assert_eq!(value["usage"]["input_tokens"], 12);
+        assert_eq!(value["duration_ms"], 3_200);
     }
 
     #[test]

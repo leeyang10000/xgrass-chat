@@ -27,6 +27,7 @@
   --radius: 18px;
   --window-chrome-radius: 0px;
   --window-radius: 0px;
+  --dialog-mask: rgba(9, 11, 15, 0.45);
   --chat-font-size: 14px;
   --mono: "SFMono-Regular", "Cascadia Code", "Consolas", "Liberation Mono", monospace;
   --sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "IBM Plex Sans",
@@ -281,6 +282,13 @@ body {
   height: 100%;
 }
 
+/* WebView2 paints its default white behind the page. Give the root the theme
+   background so any sub-pixel gap at the window edge shows the theme colour
+   instead of a white line. */
+html {
+  background: var(--bg);
+}
+
 body {
   margin: 0;
   overflow: hidden;
@@ -332,6 +340,18 @@ html.tauri #root,
 html.tauri .app {
   border-radius: var(--window-radius);
   overflow: hidden;
+}
+
+/* While the settings mask is open the overlay is a full-window `position:
+   fixed` layer. Nested CSS radii on html/body/#root clip that layer to a
+   circular arc that does not match DWM / AppKit's continuous corners, which
+   leaves undimmed crescents. Drop the CSS clip and let the native window
+   mask the overlay. */
+html.tauri.dialog-open,
+html.tauri.dialog-open body,
+html.tauri.dialog-open #root,
+html.tauri.dialog-open .app {
+  border-radius: 0;
 }
 
 /* ---------------------------------------------------------------- top bar */
@@ -429,6 +449,21 @@ html.tauri .topbar {
   padding-right: 0;
 }
 
+/* The mask is portaled into `.app` so it shares that stacking context and
+   paints over the titlebar. Native drag regions must be removed (not only
+   restyled) or WebView2 keeps a hole the dim cannot cover. */
+html.dialog-open .app {
+  position: relative;
+  isolation: isolate;
+}
+
+html.dialog-open .topbar {
+  position: relative;
+  z-index: 0;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
 .window-btn-close {
   width: 46px;
   height: 100%;
@@ -489,14 +524,25 @@ html.tauri .topbar {
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 100;
   display: grid;
   place-items: center;
   padding: 24px;
-  background: rgba(9, 11, 15, 0.45);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: var(--dialog-mask);
   animation: overlay-in 140ms ease both;
+}
+
+/* Keep the mask window-fixed even when portaled into `.app`: an absolute
+   overlay inherits `.app`'s overflow clip and leaves a 1px undimmed strip
+   along the top edge under WebView2. Extend it 1px past the viewport so
+   sub-pixel rounding can never expose the titlebar. */
+.app > .dialog-overlay {
+  position: fixed;
+  top: -1px;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding-top: 25px;
 }
 
 .dialog-card {
@@ -2393,6 +2439,10 @@ html.tauri .topbar {
   display: none;
 }
 
+.process-section .assistant-content.process-reply {
+  margin-top: 8px;
+}
+
 .process {
   display: flex;
   flex-direction: column;
@@ -3526,27 +3576,16 @@ html.tauri .topbar {
   min-width: 0;
 }
 
-.task-preview-user {
-  align-self: flex-end;
-  max-width: 86%;
-  padding: 8px 11px;
-  border-radius: 12px 12px 4px 12px;
-  background: var(--blue-soft);
-  color: var(--text);
-  font-size: 12.5px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 /* The overlay transcript is one compact flow: the flex gap, not the
    main-chat turn margins, separates rows. */
-.task-preview-transcript .turn {
+.task-preview-transcript .turn,
+.task-preview-transcript .user-row {
   max-width: 100%;
   margin-top: 0;
 }
 
-.task-preview-transcript .turn + .turn {
+.task-preview-transcript .turn + .turn,
+.task-preview-transcript .user-row + .turn {
   margin-top: 0;
 }
 
@@ -7819,4 +7858,419 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   .todo-spinner-arc {
     animation: none;
   }
+}
+
+/* --------------------------------------------------- window-clipped masks */
+
+html.tauri .attachment-preview-overlay {
+  border-radius: var(--window-radius);
+  overflow: hidden;
+}
+
+/* ------------------------------------------------------------- text quotes */
+
+.quote-preview {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  box-sizing: border-box;
+  max-width: min(80%, 300px);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  vertical-align: baseline;
+  color: var(--blue);
+  font-size: var(--chat-font-size, 14px);
+  line-height: calc(20px + var(--dsh-content-font-delta, 0px));
+}
+
+.quote-preview-text {
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quote-preview-marker,
+.quote-preview-remove {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  color: inherit;
+  user-select: none;
+}
+
+.quote-preview-marker {
+  pointer-events: none;
+}
+
+.quote-preview-remove {
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+}
+
+.quote-preview-remove:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.quote-preview-mark,
+.quote-preview-close {
+  grid-area: 1 / 1;
+  transition: opacity 120ms ease;
+}
+
+.quote-preview-close {
+  opacity: 0;
+}
+
+.quote-preview[data-removable]:focus-within .quote-preview-mark {
+  opacity: 0;
+}
+
+.quote-preview[data-removable]:focus-within .quote-preview-close {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .quote-preview[data-removable]:hover .quote-preview-mark {
+    opacity: 0;
+  }
+
+  .quote-preview[data-removable]:hover .quote-preview-close {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  .quote-preview[data-removable] .quote-preview-mark {
+    opacity: 0;
+  }
+
+  .quote-preview[data-removable] .quote-preview-close {
+    opacity: 1;
+  }
+}
+
+.user-bubble-quoted {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  white-space: normal;
+}
+
+.user-bubble-quoted .quote-preview {
+  max-width: min(100%, 300px);
+  white-space: nowrap;
+}
+
+.user-bubble-quoted .user-bubble-text {
+  white-space: pre-wrap;
+}
+
+.quote-selection-bar {
+  position: fixed;
+  z-index: 70;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+
+.quote-selection-action {
+  padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.quote-selection-action:hover,
+.quote-selection-action:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+/* ------------------------------------------------------------- hover card */
+
+.hover-card-root {
+  display: block;
+  min-width: 0;
+}
+
+.hover-card-portal {
+  display: contents;
+}
+
+.hover-card-preview {
+  position: fixed;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.22);
+  opacity: 1;
+  transition: opacity 100ms linear;
+}
+
+@starting-style {
+  .hover-card-preview {
+    opacity: 0;
+  }
+}
+
+.hover-card-preview[data-closing] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hover-card-preview {
+    transition: none;
+  }
+}
+
+.changed-files-card > .hover-card-root,
+.changed-files-card > .hover-card-root > .changed-files-head {
+  width: 100%;
+}
+
+.changed-file-row > .hover-card-root {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+}
+
+.changed-file-row > .hover-card-root > .changed-file-main {
+  flex: 1 1 auto;
+  width: auto;
+}
+
+.changed-file-preview {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.changed-file-preview-path {
+  flex: none;
+  padding: 9px 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 0.5px solid var(--border);
+  color: var(--tertiary);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.changed-file-preview .file-diff-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 6px 0 10px;
+  overflow: auto;
+  background: var(--code-bg);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.changed-file-preview .file-diff-hunk {
+  margin-bottom: 6px;
+}
+
+.changed-file-preview .file-diff-note {
+  padding: 4px 12px 6px;
+}
+
+/* ------------------------------------------------------ split file diff */
+
+.file-diff-body:has(.file-diff-content[data-diff-view="split"]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.file-diff-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.file-diff-content > .file-diff-hunk,
+.file-diff-content > .file-diff-note {
+  flex: none;
+}
+
+.file-diff-content[data-diff-view="split"] {
+  overflow: hidden;
+}
+
+.file-diff-columns {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.file-diff-column {
+  display: grid;
+  grid-template-columns: minmax(max-content, 100%);
+  align-content: start;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: none;
+}
+
+.file-diff-column + .file-diff-column {
+  border-left: 0.5px solid var(--border);
+}
+
+.diff-split-line {
+  display: grid;
+  grid-template-columns: 3.5em max-content;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  height: 22px;
+  line-height: 22px;
+  white-space: pre;
+}
+
+.diff-split-line .file-diff-text {
+  padding-right: 16px;
+  color: var(--secondary);
+}
+
+.diff-split-line.diff-cell-empty {
+  background: color-mix(in srgb, var(--hover) 55%, transparent);
+}
+
+.diff-split-line.diff-cell-add {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+
+.diff-split-line.diff-cell-del {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+
+.diff-split-line.diff-cell-add .file-diff-no {
+  background: color-mix(in srgb, var(--green) 24%, transparent);
+  color: var(--green);
+  box-shadow: inset 3px 0 0 var(--green);
+}
+
+.diff-split-line.diff-cell-del .file-diff-no {
+  background: color-mix(in srgb, var(--red) 24%, transparent);
+  color: var(--red);
+  box-shadow: inset 3px 0 0 var(--red);
+}
+
+.diff-split-line.diff-cell-add .file-diff-text,
+.diff-split-line.diff-cell-del .file-diff-text {
+  color: var(--text);
+}
+
+/* --------------------------------------------------- edit process rows */
+
+.process-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 300px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.process-diff-hunk {
+  display: flex;
+  flex-direction: column;
+}
+
+.process-diff-row {
+  display: grid;
+  grid-template-columns: 3.2em 3.2em 1.2em minmax(0, 1fr);
+  min-height: 18px;
+  white-space: pre;
+}
+
+.process-diff-no {
+  padding-right: 8px;
+  color: var(--caption);
+  text-align: right;
+  user-select: none;
+}
+
+.process-diff-sign {
+  color: var(--tertiary);
+  text-align: center;
+  user-select: none;
+}
+
+.process-diff-text {
+  padding-right: 10px;
+  color: var(--text);
+  white-space: pre;
+}
+
+.process-diff-row.diff-add {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+
+.process-diff-row.diff-del {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}
+
+.process-diff-row.diff-add .process-diff-sign {
+  color: var(--green);
+}
+
+.process-diff-row.diff-del .process-diff-sign {
+  color: var(--red);
+}
+
+.tool-edit-body {
+  gap: 8px;
+}
+
+.tool-edit-file {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tool-edit-body .tool-result {
+  color: var(--red);
+  white-space: pre-wrap;
 }

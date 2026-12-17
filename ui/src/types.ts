@@ -599,6 +599,20 @@ export type ChatEvent =
       task_id: number;
       task_report: TaskReportCard;
       workspace_changes?: WorkspaceChangesSummary | null;
+      /** Aggregated child token buckets; shaped like a `context` event. */
+      usage?: {
+        input_tokens?: number;
+        cache_read_tokens?: number;
+        cache_write_tokens?: number;
+        total_tokens?: number;
+        output_tokens?: number;
+        provider?: string;
+        model?: string;
+        first_token_ms?: number;
+        decode_ms?: number;
+      };
+      /** Wall-clock duration from task creation to settlement. */
+      duration_ms?: number;
     }
   | { type: "mcp-tools-loaded"; server: string; tools: string[] }
   | { type: "turn-start"; turn: number }

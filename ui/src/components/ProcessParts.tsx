@@ -8,6 +8,7 @@ import type {
   TodoItem,
   TodoStatus,
   ToolStep,
+  WorkspaceDiffHunk,
 } from "../types";
 import {
   formatDuration,
@@ -19,6 +20,12 @@ import {
   toolPresentation,
 } from "../format";
 import { firstLine, lastLine } from "../reasoning";
+import {
+  editFilePreview,
+  previewPatch,
+  writeFilePreview,
+} from "../patch-preview";
+import { hunkRows } from "../workspace-changes";
 import { Chevron, Icon, type IconName } from "../icons";
 import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
@@ -167,7 +174,10 @@ const ThinkingRow = memo(
           ) : undefined
         }
       >
-        <div className={css.thinkBody} data-text-interaction-source>
+        <div
+          className={css.thinkBody}
+          data-text-interaction-source={step.running ? undefined : ""}
+        >
           <Markdown text={body} variant="compact" streaming={step.running} />
           <button
             type="button"
@@ -199,27 +209,38 @@ function stringArg(args: Record<string, unknown>, ...keys: string[]): string {
   return "";
 }
 
-function DiffBody({ text }: { text: string }) {
+/** Exact string argument, preserving intentional empty/whitespace content. */
+function rawStringArg(args: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string") return value;
+  }
+  return "";
+}
+
+/** Unified line-numbered renderer shared by write/edit/apply_patch bodies. */
+function ProcessDiff({ hunks }: { hunks: WorkspaceDiffHunk[] }) {
   return (
-    <pre className="tool-diff">
-      {text.split("\n").map((line, index) => {
-        const kind =
-          line.startsWith("+++") || line.startsWith("---")
-            ? "meta"
-            : line.startsWith("+")
-              ? "add"
-              : line.startsWith("-")
-                ? "del"
-                : line.startsWith("@@")
-                  ? "hunk"
-                  : "context";
-        return (
-          <span key={index} className={`diff-line diff-${kind}`}>
-            {line || " "}
-          </span>
-        );
-      })}
-    </pre>
+    <div className="process-diff">
+      {hunks.map((hunk, hunkIndex) =>
+        /* Keep separate hunks visually separated by a small gap. */
+        <div key={hunkIndex} className="process-diff-hunk">
+          {hunkRows(hunk).map((row, rowIndex) => (
+            <div
+              key={rowIndex}
+              className={`process-diff-row diff-line diff-${row.kind}`}
+            >
+              <span className="process-diff-no">{row.oldNo ?? ""}</span>
+              <span className="process-diff-no">{row.newNo ?? ""}</span>
+              <span className="process-diff-sign">
+                {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
+              </span>
+              <span className="process-diff-text">{row.text || " "}</span>
+            </div>
+          ))}
+        </div>,
+      )}
+    </div>
   );
 }
 
@@ -448,32 +469,96 @@ function ToolBody({ step }: { step: ToolStep }) {
     );
   }
 
-  if (name === "write" || name === "edit") {
-    const content = stringArg(step.args, "content", "text", "newText", "new_string");
+  if (name === "write") {
+    const content = rawStringArg(step.args, "content", "text");
+    const preview = writeFilePreview(content);
     return (
-      <div className="tool-file">
+      <div className="tool-file tool-edit-body">
         {path ? <div className="tool-path">{path}</div> : null}
-        {patch ? (
-          <DiffBody text={patch} />
+        {preview.hunks.length > 0 ? (
+          <ProcessDiff hunks={preview.hunks} />
+        ) : step.running ? (
+          <pre>…</pre>
         ) : (
-          <>
-            {content ? (
-              <pre>{content}</pre>
-            ) : (
-              <>
-                <span className="body-label">{t("process.body.args")}</span>
-                <pre>{JSON.stringify(step.args, null, 2)}</pre>
-              </>
-            )}
-            {step.content ? (
-              <>
-                <span className="body-label">{t("process.body.output")}</span>
-                <pre>{step.content}</pre>
-              </>
-            ) : null}
-            {!content && !step.content && step.running ? <pre>…</pre> : null}
-          </>
+          <div className="tool-caption">{t("diff.unchanged")}</div>
         )}
+        {step.isError && step.content ? (
+          <pre className="tool-result">{step.content}</pre>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (name === "edit") {
+    const oldText = rawStringArg(step.args, "old_string", "oldText", "old_str");
+    const newText = rawStringArg(
+      step.args,
+      "new_string",
+      "newText",
+      "new_text",
+      "new_str",
+    );
+    const preview = editFilePreview(oldText, newText);
+    return (
+      <div className="tool-file tool-edit-body">
+        {path ? <div className="tool-path">{path}</div> : null}
+        {preview.hunks.length > 0 ? (
+          <ProcessDiff hunks={preview.hunks} />
+        ) : patch ? (
+          <pre className="tool-diff">{patch}</pre>
+        ) : step.running ? (
+          <pre>…</pre>
+        ) : null}
+        {step.isError && step.content ? (
+          <pre className="tool-result">{step.content}</pre>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (name === "apply_patch") {
+    const input = rawStringArg(step.args, "input");
+    const preview = previewPatch(input);
+    if (preview.files.length > 0) {
+      return (
+        <div className="tool-file tool-edit-body">
+          {preview.files.map((file, index) => (
+            <div key={`${file.path}-${index}`} className="tool-edit-file">
+              <div className="tool-path">
+                {file.moveTo ? `${file.path} → ${file.moveTo}` : file.path}
+              </div>
+              {file.hunks.length > 0 ? (
+                <ProcessDiff hunks={file.hunks} />
+              ) : (
+                <div className="tool-caption">
+                  {file.kind === "delete" ? t("diff.deleted") : t("diff.unchanged")}
+                </div>
+              )}
+            </div>
+          ))}
+          {step.isError && step.content ? (
+            <pre className="tool-result">{step.content}</pre>
+          ) : null}
+        </div>
+      );
+    }
+    return (
+      <div className="tool-file tool-edit-body">
+        {input ? (
+          <>
+            {preview.error ? (
+              <div className="tool-caption">{preview.error}</div>
+            ) : null}
+            <pre className="tool-diff">{input}</pre>
+          </>
+        ) : step.running ? (
+          <pre>…</pre>
+        ) : step.content ? (
+          <pre>{step.content}</pre>
+        ) : null}
+        {step.isError && step.content && input ? (
+          <pre className="tool-result">{step.content}</pre>
+        ) : null}
       </div>
     );
   }

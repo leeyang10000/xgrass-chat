@@ -171,6 +171,7 @@ export const MarkdownText = memo(function MarkdownText({
   omitHtml = false,
   citations,
   onImageClick,
+  textInteractionSource = false,
 }: {
   text: string;
   streaming?: boolean;
@@ -179,6 +180,7 @@ export const MarkdownText = memo(function MarkdownText({
   omitHtml?: boolean;
   citations?: readonly Citation[];
   onImageClick?: (src: string, alt: string) => void;
+  textInteractionSource?: boolean;
 }) {
   const streamRef = useRef<StreamingRenderer | null>(null);
   const streamLabelsRef = useRef<MarkdownLabels>(labels);
@@ -203,6 +205,7 @@ export const MarkdownText = memo(function MarkdownText({
   return (
     <div
       className={clsx("markdown", css.markdown, variant === "compact" && css.compact)}
+      data-text-interaction-source={textInteractionSource ? "" : undefined}
       data-markdown-variant={variant === "compact" ? variant : undefined}
       onCopy={(event) => {
         copyMarkdownSelection(event.nativeEvent, event.currentTarget);

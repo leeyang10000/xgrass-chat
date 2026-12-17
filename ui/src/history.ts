@@ -544,6 +544,10 @@ export function historyToEntries(
     const durationMs = usage?.durationMs ?? 0;
     const startedAt = roundStart ?? item.timestamp;
     const wallClock = Math.max(0, item.timestamp - startedAt);
+    const reportDurationMs =
+      item.taskReport && typeof usage?.durationMs === "number"
+        ? usage.durationMs
+        : null;
 
     const previous = entries[entries.length - 1];
     // A worker report is its own row: never fold it into the preceding reply
@@ -603,7 +607,12 @@ export function historyToEntries(
       citations,
       live: false,
       startedAt,
-      durationMs: wallClock > 0 ? wallClock : durationMs,
+      durationMs:
+        reportDurationMs !== null
+          ? reportDurationMs
+          : wallClock > 0
+            ? wallClock
+            : durationMs,
       stopReason: item.stopReason || "stop",
       error: item.error || undefined,
       finalized: true,

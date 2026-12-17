@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { filterSkills, slashQuery } from "./skills.ts";
+import { filterSkills, slashQuery, stripSlashToken } from "./skills.ts";
 import {
   filterBuiltinCommands,
   isComposerCommand,
@@ -14,13 +14,21 @@ const skills: SkillInfo[] = [
   { name: "release-notes", description: "Write release notes", disableModelInvocation: true },
 ];
 
-test("slash menu opens at the start of the draft and closes after a space", () => {
+test("slash menu stays open while the draft starts with a command token", () => {
   assert.equal(slashQuery("/"), "");
   assert.equal(slashQuery("/rev"), "rev");
-  assert.equal(slashQuery("/review the diff"), null);
+  assert.equal(slashQuery("/review the diff"), "review");
+  assert.equal(slashQuery("/plan 改一下2D版本的那个"), "plan");
   assert.equal(slashQuery("/usr/bin"), null);
   assert.equal(slashQuery("hello /rev"), null);
   assert.equal(slashQuery("https://example.com"), null);
+});
+
+test("choosing a builtin strips only its leading token", () => {
+  assert.equal(stripSlashToken("/plan 改一下"), "改一下");
+  assert.equal(stripSlashToken("/agent"), "");
+  assert.equal(stripSlashToken("/pl some task"), "some task");
+  assert.equal(stripSlashToken("plain"), "plain");
 });
 
 test("filter matches names and descriptions", () => {

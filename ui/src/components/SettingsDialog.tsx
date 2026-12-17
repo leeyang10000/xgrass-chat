@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BookOpen,
   Bot,
@@ -109,9 +110,30 @@ export function SettingsDialog({
     return () => document.removeEventListener("keydown", handleKey);
   }, [open, onOpenChange]);
 
+  // Flatten titlebar stacking and strip native drag regions: WebView2 keeps a
+  // compositor hole for `data-tauri-drag-region` that a sibling overlay cannot
+  // paint over. Restoring the attributes brings window dragging back.
+  useEffect(() => {
+    if (!open) return;
+    const root = document.documentElement;
+    root.classList.add("dialog-open");
+    const dragged = [...document.querySelectorAll("[data-tauri-drag-region]")];
+    for (const node of dragged) {
+      node.removeAttribute("data-tauri-drag-region");
+      (node as HTMLElement).style.setProperty("-webkit-app-region", "no-drag");
+    }
+    return () => {
+      root.classList.remove("dialog-open");
+      for (const node of dragged) {
+        node.setAttribute("data-tauri-drag-region", "");
+        (node as HTMLElement).style.removeProperty("-webkit-app-region");
+      }
+    };
+  }, [open]);
+
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div
       className="dialog-overlay"
       onMouseDown={(event) => {
@@ -273,7 +295,8 @@ export function SettingsDialog({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.querySelector(".app") ?? document.body,
   );
 }
 

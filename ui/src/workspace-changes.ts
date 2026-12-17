@@ -85,6 +85,50 @@ export function hunkRows(hunk: WorkspaceDiffHunk): UnifiedDiffRow[] {
   });
 }
 
+/** One side-by-side row: the old side, the new side, or both. */
+export interface SplitRow {
+  left?: { no: number; text: string; kind: "del" | "context" };
+  right?: { no: number; text: string; kind: "add" | "context" };
+}
+
+/**
+ * Pair a hunk's lines for the side-by-side view: each run of deletions is
+ * aligned with the following run of additions row by row, and context lines
+ * sit on both sides. A shorter side leaves an empty cell.
+ */
+export function splitRows(hunk: WorkspaceDiffHunk): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let dels: Array<NonNullable<SplitRow["left"]>> = [];
+  let adds: Array<NonNullable<SplitRow["right"]>> = [];
+  const flush = () => {
+    for (let index = 0; index < Math.max(dels.length, adds.length); index += 1) {
+      const left = dels[index];
+      const right = adds[index];
+      rows.push({
+        ...(left === undefined ? {} : { left }),
+        ...(right === undefined ? {} : { right }),
+      });
+    }
+    dels = [];
+    adds = [];
+  };
+  for (const row of hunkRows(hunk)) {
+    if (row.kind === "del") {
+      dels.push({ no: row.oldNo as number, text: row.text, kind: "del" });
+    } else if (row.kind === "add") {
+      adds.push({ no: row.newNo as number, text: row.text, kind: "add" });
+    } else {
+      flush();
+      rows.push({
+        left: { no: row.oldNo as number, text: row.text, kind: "context" },
+        right: { no: row.newNo as number, text: row.text, kind: "context" },
+      });
+    }
+  }
+  flush();
+  return rows;
+}
+
 /** Cap rendered rows across all hunks, returning how many lines were dropped. */
 export function cappedDiffRows(hunks: readonly WorkspaceDiffHunk[]): {
   hunks: Array<{ hunk: WorkspaceDiffHunk; rows: UnifiedDiffRow[] }>;

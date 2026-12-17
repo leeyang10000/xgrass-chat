@@ -13,6 +13,43 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Replay the usage stamped on a worker-report parent row. The record keeps
+/// the child's aggregated snake_case buckets plus the wall duration.
+fn task_usage_view(value: &Value) -> Option<UsageView> {
+    if !value.is_object() {
+        return None;
+    }
+    let number = |key: &str| value.get(key).and_then(Value::as_u64);
+    let input_tokens = number("input_tokens")?;
+    let output_tokens = number("output_tokens").unwrap_or(0);
+    let cache_read_tokens = number("cache_read_tokens");
+    let cache_write_tokens = number("cache_write_tokens");
+    let total_tokens = number("total_tokens").unwrap_or(
+        input_tokens
+            + output_tokens
+            + cache_read_tokens.unwrap_or(0)
+            + cache_write_tokens.unwrap_or(0),
+    );
+    Some(UsageView {
+        input_tokens,
+        cache_read_tokens: cache_read_tokens.filter(|value| *value > 0),
+        cache_write_tokens: cache_write_tokens.filter(|value| *value > 0),
+        total_tokens,
+        output_tokens,
+        provider: value
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        model: value
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        first_token_ms: number("first_token_ms"),
+        decode_ms: number("decode_ms"),
+        duration_ms: number("duration_ms"),
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolItem {
@@ -501,30 +538,38 @@ fn transcript_items(
                         _ => {}
                     }
                 }
-                let usage = event
-                    .data
-                    .get("usage")
-                    .and_then(|usage| {
-                        serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone())
-                            .ok()
-                    })
-                    .map(|usage| {
-                        let total = usage
-                            .total_tokens
-                            .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
-                        UsageView {
-                            input_tokens: usage.input_tokens,
-                            cache_read_tokens: usage.cache_read_tokens.filter(|value| *value > 0),
-                            cache_write_tokens: usage.cache_write_tokens.filter(|value| *value > 0),
-                            total_tokens: total,
-                            output_tokens: usage.output_tokens,
-                            provider: source.provider.clone(),
-                            model: source.model.clone(),
-                            first_token_ms: None,
-                            decode_ms: None,
-                            duration_ms: None,
-                        }
-                    });
+                let usage = if let Some(task_usage) = event.data.get("taskUsage") {
+                    task_usage_view(task_usage)
+                } else {
+                    event
+                        .data
+                        .get("usage")
+                        .and_then(|usage| {
+                            serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone())
+                                .ok()
+                        })
+                        .map(|usage| {
+                            let total = usage
+                                .total_tokens
+                                .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
+                            UsageView {
+                                input_tokens: usage.input_tokens,
+                                cache_read_tokens: usage
+                                    .cache_read_tokens
+                                    .filter(|value| *value > 0),
+                                cache_write_tokens: usage
+                                    .cache_write_tokens
+                                    .filter(|value| *value > 0),
+                                total_tokens: total,
+                                output_tokens: usage.output_tokens,
+                                provider: source.provider.clone(),
+                                model: source.model.clone(),
+                                first_token_ms: None,
+                                decode_ms: None,
+                                duration_ms: None,
+                            }
+                        })
+                };
                 let turn = event.data.get("turn").and_then(Value::as_u64).unwrap_or(0);
                 let step = event.data.get("step").and_then(Value::as_u64).unwrap_or(0);
                 let mut usage = usage;
@@ -1333,6 +1378,48 @@ mod tests {
             item["tools"][0]["details"]["files"][0]["path"],
             "/tmp/夜班.md"
         );
+    }
+
+    #[test]
+    fn a_persisted_worker_report_keeps_its_child_usage_and_duration() {
+        let events = vec![event(
+            0,
+            "assistant/message",
+            json!({
+                "stopReason": "stop",
+                "taskUsage": {
+                    "input_tokens": 12,
+                    "cache_read_tokens": 3,
+                    "output_tokens": 4,
+                    "total_tokens": 19,
+                    "provider": "p",
+                    "model": "m",
+                    "duration_ms": 3_200
+                },
+                "taskReport": {
+                    "taskId": 7,
+                    "subAgentName": "agent-1",
+                    "task": "写夜班安排",
+                    "status": "completed",
+                    "title": "夜班结果",
+                    "summary": "完成"
+                },
+                "message": Message::assistant(
+                    vec![ContentBlock::text("完成")],
+                    "subagent",
+                    "report",
+                ),
+            }),
+        )];
+        let built = build(&events, &[0], &[]);
+        let usage = &built["messages"][0]["usage"];
+        assert_eq!(usage["inputTokens"], 12);
+        assert_eq!(usage["cacheReadTokens"], 3);
+        assert_eq!(usage["outputTokens"], 4);
+        assert_eq!(usage["totalTokens"], 19);
+        assert_eq!(usage["provider"], "p");
+        assert_eq!(usage["model"], "m");
+        assert_eq!(usage["durationMs"], 3_200);
     }
 
     #[test]

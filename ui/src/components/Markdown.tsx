@@ -14,11 +14,13 @@ export const Markdown = memo(function Markdown({
   variant = "default",
   streaming = false,
   citations,
+  textInteractionSource = false,
 }: {
   text: string;
   variant?: "default" | "compact";
   streaming?: boolean;
   citations?: readonly Citation[];
+  textInteractionSource?: boolean;
 }) {
   const { t } = useLocale();
   const [preview, setPreview] = useState<{ src: string; alt: string } | null>(null);
@@ -49,6 +51,7 @@ export const Markdown = memo(function Markdown({
         variant={variant === "compact" ? "compact" : "body"}
         citations={citations}
         onImageClick={openImage}
+        textInteractionSource={textInteractionSource}
       />
       {preview ? (
         <ImageLightbox
