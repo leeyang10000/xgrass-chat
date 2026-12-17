@@ -18,6 +18,7 @@ import type {
   TextBlock,
   TodoItem,
   TurnBlock,
+  WorkerSummary,
   WorkspaceChangedFile,
   WorkspaceChangesSummary,
   WorkspaceFileDiff,
@@ -193,6 +194,32 @@ function taskReportFromRecord(raw: unknown): TaskReportCard | undefined {
     summary: typeof record.summary === "string" ? record.summary : "",
     ...(citations.length > 0 ? { citations } : {}),
     status: typeof record.status === "string" ? record.status : "completed",
+  };
+}
+
+/** Validate a worker summary stored on a history assistant row. */
+export function workerSummaryFromRecord(raw: unknown): WorkerSummary | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.summary !== "string") return undefined;
+  const files = Array.isArray(record.files)
+    ? record.files.flatMap((entry) => {
+        if (!entry || typeof entry !== "object") return [];
+        const file = entry as Record<string, unknown>;
+        if (typeof file.path !== "string") return [];
+        return [
+          {
+            path: file.path,
+            description:
+              typeof file.description === "string" ? file.description : undefined,
+          },
+        ];
+      })
+    : [];
+  return {
+    title: typeof record.title === "string" ? record.title : undefined,
+    summary: record.summary,
+    ...(files.length > 0 ? { files } : {}),
   };
 }
 
@@ -548,6 +575,7 @@ export function historyToEntries(
       item.taskReport && typeof usage?.durationMs === "number"
         ? usage.durationMs
         : null;
+    const workerSummary = workerSummaryFromRecord(item.workerSummary);
 
     const previous = entries[entries.length - 1];
     // A worker report is its own row: never fold it into the preceding reply
@@ -585,6 +613,7 @@ export function historyToEntries(
           ...(previous.workspaceChanges ?? []),
           ...workspaceChanges,
         ],
+        ...(workerSummary ? { workerSummary } : {}),
         citations: mergeCitations(previous.citations, citations),
         stopReason: item.stopReason || previous.stopReason,
         error: item.error || previous.error,
@@ -604,6 +633,7 @@ export function historyToEntries(
       taskReports,
       presented,
       workspaceChanges,
+      ...(workerSummary ? { workerSummary } : {}),
       citations,
       live: false,
       startedAt,

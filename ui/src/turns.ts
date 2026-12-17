@@ -186,6 +186,7 @@ export function isEmptyAssistant(assistant: AssistantEntry): boolean {
     assistant.taskReports.length === 0 &&
     assistant.presented.length === 0 &&
     (assistant.workspaceChanges?.length ?? 0) === 0 &&
+    !assistant.workerSummary &&
     assistant.citations.length === 0 &&
     !assistant.error
   );

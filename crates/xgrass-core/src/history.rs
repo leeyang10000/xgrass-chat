@@ -75,6 +75,31 @@ struct AttachmentRef {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WorkerSummaryView {
+    title: String,
+    summary: String,
+    files: Vec<Value>,
+}
+
+fn worker_summary_view(data: &Value) -> Option<WorkerSummaryView> {
+    let summary = data.get("summary").and_then(Value::as_str)?;
+    Some(WorkerSummaryView {
+        title: data
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        summary: summary.to_string(),
+        files: data
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UsageView {
     input_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,6 +211,10 @@ enum TranscriptItem {
         /// so reloaded transcripts still render the changed-files card/diff.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_changes: Option<Value>,
+        /// Worker `summary` published for this round, attached to the
+        /// preceding assistant reply in the child transcript.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worker_summary: Option<WorkerSummaryView>,
     },
 }
 
@@ -425,6 +454,7 @@ fn transcript_items(
 ) -> Vec<TranscriptItem> {
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut last_assistant: Option<usize> = None;
+    let mut last_round_assistant: Option<usize> = None;
     let mut last_assistant_by_turn: HashMap<u64, usize> = HashMap::new();
     let mut timings: std::collections::BTreeMap<(u64, u64), Value> =
         std::collections::BTreeMap::new();
@@ -439,10 +469,69 @@ fn transcript_items(
         }
     }
 
-    for seq in surface {
-        let Some(event) = events.get(*seq as usize) else {
+    let surface_set: std::collections::HashSet<u64> = surface.iter().copied().collect();
+    let first_surface = surface.iter().min().copied();
+    // A summary after the last displayed event still belongs to the last page
+    // round; the next human prompt starts the following (unpaged) round.
+    let page_end = surface
+        .iter()
+        .max()
+        .copied()
+        .map(|max_seq| {
+            events
+                .iter()
+                .filter(|event| event.seq > max_seq && is_human_user(event))
+                .map(|event| event.seq)
+                .min()
+                .unwrap_or(u64::MAX)
+        })
+        .unwrap_or(u64::MAX);
+    let summary_in_page = |seq: u64| match first_surface {
+        Some(start) => seq >= start && seq < page_end,
+        None => true,
+    };
+
+    for event in events {
+        if is_human_user(event) {
+            last_round_assistant = None;
+        }
+        if event.kind == "subagent/summary" {
+            if !summary_in_page(event.seq) {
+                continue;
+            }
+            let Some(summary) = worker_summary_view(&event.data) else {
+                continue;
+            };
+            if let Some(index) = last_round_assistant {
+                if let Some(TranscriptItem::Assistant { worker_summary, .. }) = items.get_mut(index)
+                {
+                    *worker_summary = Some(summary);
+                    continue;
+                }
+            }
+            // No assistant row to carry the summary (for example a minimal
+            // child log with only a prompt); synthesize a summary-only row so
+            // the report is never lost.
+            items.push(TranscriptItem::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                timestamp: event.time,
+                tools: Vec::new(),
+                stop_reason: "stop".into(),
+                error: None,
+                usage: None,
+                task_report: None,
+                workspace_changes: None,
+                worker_summary: Some(summary),
+            });
+            let index = items.len() - 1;
+            last_round_assistant = Some(index);
+            last_assistant = Some(index);
             continue;
-        };
+        }
+        if !surface_set.contains(&event.seq) {
+            continue;
+        }
         match event.kind.as_str() {
             "user/message" => {
                 let Ok(message) = serde_json::from_value::<Message>(event.data.clone()) else {
@@ -600,12 +689,14 @@ fn transcript_items(
                         .get("workspaceChanges")
                         .filter(|value| !value.is_null())
                         .cloned(),
+                    worker_summary: None,
                 });
                 let index = items.len() - 1;
                 if turn > 0 {
                     last_assistant_by_turn.insert(turn, index);
                 }
                 last_assistant = Some(index);
+                last_round_assistant = Some(index);
             }
             "tool/result" => {
                 let Some(value) = event.data.get("message") else {
@@ -640,7 +731,7 @@ fn transcript_items(
                     // Older `todo_write` results carry no meta, but the full
                     // merged checklist is logged right after the result.
                     if details.is_none() {
-                        if let Some(next) = events.get(*seq as usize + 1) {
+                        if let Some(next) = events.get(event.seq as usize + 1) {
                             if next.kind == "todo/write" {
                                 details = Some(next.data.clone());
                             }
@@ -2000,5 +2091,112 @@ mod tests {
         assert_eq!(stats["ttftSteps"], 2);
         assert_eq!(stats["decodeMs"], 750);
         assert_eq!(stats["decodeTokens"], 60);
+    }
+
+    #[test]
+    fn worker_summaries_stay_with_their_own_rounds_across_a_continue() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("first round")).unwrap(),
+            ),
+            event(
+                1,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("round one reply")],
+                        "worker",
+                        "model",
+                    ),
+                }),
+            ),
+            event(
+                2,
+                "subagent/summary",
+                json!({
+                    "title": "Round 1",
+                    "summary": "First done.",
+                    "files": [{ "path": "/tmp/one.md", "description": "One" }],
+                }),
+            ),
+            event(
+                3,
+                "user/message",
+                serde_json::to_value(Message::user("continue")).unwrap(),
+            ),
+            event(
+                4,
+                "assistant/message",
+                json!({
+                    "turn": 2,
+                    "step": 1,
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("round two reply")],
+                        "worker",
+                        "model",
+                    ),
+                }),
+            ),
+            event(
+                5,
+                "subagent/summary",
+                json!({
+                    "title": "Round 2",
+                    "summary": "Second done.",
+                    "files": [],
+                }),
+            ),
+        ];
+        // Summaries are log-only events and never enter the replay surface.
+        let built = build(&events, &[0, 1, 3, 4], &[]);
+        let messages = built["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["workerSummary"]["title"], "Round 1");
+        assert_eq!(messages[1]["workerSummary"]["summary"], "First done.");
+        assert_eq!(
+            messages[1]["workerSummary"]["files"][0]["path"],
+            "/tmp/one.md"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["text"], "continue");
+        assert_eq!(messages[3]["role"], "assistant");
+        assert_eq!(messages[3]["workerSummary"]["title"], "Round 2");
+        assert_eq!(messages[3]["workerSummary"]["summary"], "Second done.");
+        assert!(messages[3]["workerSummary"]["files"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_summary_without_a_preceding_assistant_gets_its_own_row() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("inspect")).unwrap(),
+            ),
+            event(
+                1,
+                "subagent/summary",
+                json!({ "title": "Only report", "summary": "All done.", "files": [] }),
+            ),
+        ];
+        let built = build(&events, &[0], &[]);
+        let messages = built["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["text"], "");
+        assert_eq!(messages[1]["workerSummary"]["title"], "Only report");
+        assert_eq!(messages[1]["workerSummary"]["summary"], "All done.");
     }
 }

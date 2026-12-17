@@ -9630,6 +9630,20 @@ mod tests {
             )
             .unwrap();
         session
+            .append_surface(
+                "assistant/message",
+                json!({
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("checking the tree")],
+                        "worker",
+                        "model",
+                    ),
+                }),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+        session
             .append(
                 "tool/result",
                 json!({
@@ -9656,8 +9670,14 @@ mod tests {
             .set_task_session(task.id, session_id)
             .unwrap();
         let preview = service.task_preview(task.id).unwrap();
-        assert_eq!(preview["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(preview["messages"].as_array().unwrap().len(), 2);
         assert_eq!(preview["messages"][0]["role"], "user");
+        assert_eq!(preview["messages"][1]["role"], "assistant");
+        assert_eq!(preview["messages"][1]["workerSummary"]["title"], "Report");
+        assert_eq!(
+            preview["messages"][1]["workerSummary"]["summary"],
+            "All done [1]"
+        );
         assert_eq!(preview["summary"]["summary"], "All done [1]");
         assert_eq!(preview["summary"]["citations"][0]["url"], "https://a.test");
         let _ = std::fs::remove_dir_all(root);

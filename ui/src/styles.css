@@ -3607,6 +3607,7 @@ html.dialog-open .topbar {
 }
 
 .task-preview-summary {
+  margin-top: 10px;
   padding: 12px 14px;
   border: 0.5px solid var(--border);
   border-radius: 10px;

@@ -332,6 +332,13 @@ export interface ReminderRef {
   prompt?: string | null;
 }
 
+/** One worker `subagent/summary` attached to the round that published it. */
+export interface WorkerSummary {
+  title?: string;
+  summary: string;
+  files?: PresentedFile[];
+}
+
 export interface HistoryTool {
   id: string;
   name: string;
@@ -458,6 +465,8 @@ export type HistoryItem =
       taskReport?: TaskReportCard | null;
       /** Changed-files summary attached to this turn or worker report. */
       workspaceChanges?: WorkspaceChangesSummary | null;
+      /** Worker summary published during this round. */
+      workerSummary?: WorkerSummary | null;
     };
 
 export interface HistoryPayload {
@@ -1006,6 +1015,8 @@ export interface AssistantEntry {
   presented: PresentedFile[];
   /** Changed-files summaries attached to this assistant row (one per turn). */
   workspaceChanges?: WorkspaceChangesSummary[];
+  /** Worker summary for this round, rendered after files and before actions. */
+  workerSummary?: WorkerSummary;
   /** Web sources gathered this turn, numbered from 1 and deduped by URL. */
   citations: Citation[];
   live: boolean;

@@ -202,6 +202,9 @@ export const AssistantView = memo(function AssistantView({
     ...entry.taskReports.map((report) =>
       [report.title?.trim(), report.summary.trim()].filter(Boolean).join("\n\n"),
     ),
+    [entry.workerSummary?.title?.trim(), entry.workerSummary?.summary.trim()]
+      .filter(Boolean)
+      .join("\n\n"),
   ]
     .filter((value) => value.trim())
     .join("\n\n");
@@ -438,6 +441,22 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ))}
 
+      {entry.workerSummary ? (
+        <div className="task-preview-summary">
+          {entry.workerSummary.title ? <h5>{entry.workerSummary.title}</h5> : null}
+          <Markdown
+            text={entry.workerSummary.summary}
+            citations={citations}
+            textInteractionSource
+          />
+          {(entry.workerSummary.files?.length ?? 0) > 0 ? (
+            <div className="task-preview-files">
+              <PresentedFiles files={entry.workerSummary.files ?? []} />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {aborted ? (
         <div className="stopped-note">
           <span className="stopped-pill">{t("run.aborted")}</span>
@@ -462,6 +481,7 @@ export const AssistantView = memo(function AssistantView({
       stepCount === 0 &&
       entry.taskReports.length === 0 &&
       (entry.workspaceChanges?.length ?? 0) === 0 &&
+      !entry.workerSummary &&
       !entry.error &&
       !aborted ? (
         <div className="turn-error">{t("turn.empty")}</div>

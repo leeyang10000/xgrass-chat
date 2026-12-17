@@ -9,6 +9,7 @@ import type {
   QuestionSpec,
   TaskPreviewPayload,
   TodoItem,
+  WorkerSummary,
 } from "../types";
 import { historyToEntries, workspaceChangesFromRecord } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
@@ -27,6 +28,8 @@ import {
   applyContextUsage,
   continueLatestAssistant,
   finishThinking,
+  latestAssistantIndex,
+  newAssistant,
   startContinuedTurn,
   startTool,
   uid,
@@ -34,8 +37,6 @@ import {
   withLatestAssistant,
 } from "../turns";
 import { AssistantView } from "./AssistantView";
-import { Markdown } from "./Markdown";
-import { PresentedFiles } from "./PresentedFiles";
 import { TodoListPanel } from "./TodoListPanel";
 import { UserRow } from "./UserRow";
 
@@ -118,12 +119,6 @@ export function TaskPreview({
   const presentationPolicy = usePresentationPolicy();
   const [payload, setPayload] = useState<TaskPreviewPayload | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
-  const [summary, setSummary] = useState<{
-    title: string;
-    text: string;
-    files: PresentedFile[];
-    citations: Citation[];
-  } | null>(null);
   const [catalog, setCatalog] = useState<Citation[]>([]);
   const [now, setNow] = useState(() => Date.now());
   const [error, setError] = useState("");
@@ -185,11 +180,30 @@ export function TaskPreview({
       }
       if (event.type === "subagent-summary") {
         const agent = event.agent;
-        setSummary({
-          title: typeof agent.title === "string" ? agent.title : "",
-          text: typeof agent.summary === "string" ? agent.summary : "",
+        const text = typeof agent.summary === "string" ? agent.summary : "";
+        if (!text) return;
+        const workerSummary: WorkerSummary = {
+          title: typeof agent.title === "string" ? agent.title : undefined,
+          summary: text,
           files: summaryFiles(agent.files),
-          citations: catalogRef.current,
+        };
+        setEntries((previous) => {
+          if (latestAssistantIndex(previous) === -1) {
+            return [
+              ...previous,
+              {
+                ...newAssistant(),
+                live: false,
+                finalized: true,
+                stopReason: "stop",
+                workerSummary,
+              },
+            ];
+          }
+          return withLatestAssistant(previous, (assistant) => ({
+            ...assistant,
+            workerSummary,
+          }));
         });
         return;
       }
@@ -429,10 +443,12 @@ export function TaskPreview({
         const data = await transport.taskPreview(taskId);
         if (cancelled) return;
         setPayload(data);
-        const entries = resumeIfRunning(
-          historyToEntries({ messages: data.messages, schedules: [] }).entries,
-          data.task.status,
-        );
+        const entries = [
+          ...resumeIfRunning(
+            historyToEntries({ messages: data.messages, schedules: [] }).entries,
+            data.task.status,
+          ),
+        ];
         const initialCatalog = catalogFromEntries(
           entries,
           summaryCitations(data.summary),
@@ -441,13 +457,29 @@ export function TaskPreview({
           catalogRef.current = initialCatalog;
           setCatalog(initialCatalog);
         }
-        if (data.summary && typeof data.summary.summary === "string") {
-          setSummary({
-            title:
-              typeof data.summary.title === "string" ? data.summary.title : "",
-            text: data.summary.summary,
-            files: summaryFiles(data.summary.files),
-            citations: initialCatalog,
+        const hasAttachedSummary = entries.some(
+          (entry) => entry.kind === "assistant" && entry.workerSummary,
+        );
+        if (
+          !hasAttachedSummary &&
+          data.summary &&
+          typeof data.summary.summary === "string"
+        ) {
+          // Older logs may lack the per-round summary event; keep the trailing
+          // payload fallback visible as one summary-only assistant row.
+          entries.push({
+            ...newAssistant(Date.now()),
+            live: false,
+            finalized: true,
+            stopReason: "stop",
+            workerSummary: {
+              title:
+                typeof data.summary.title === "string"
+                  ? data.summary.title
+                  : undefined,
+              summary: data.summary.summary,
+              files: summaryFiles(data.summary.files),
+            },
           });
         }
         setEntries(entries);
@@ -514,10 +546,16 @@ export function TaskPreview({
     });
   }, [entries, catalog, now, taskText]);
 
+  const summaryCount = entries.reduce(
+    (count, entry) =>
+      count + (entry.kind === "assistant" && entry.workerSummary ? 1 : 0),
+    0,
+  );
+
   useEffect(() => {
     const node = scrollRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [entries.length, summary, pendingQuestion]);
+  }, [entries.length, summaryCount, pendingQuestion]);
 
   return createPortal(
     <div
@@ -622,21 +660,6 @@ export function TaskPreview({
                             {question.question}
                           </div>
                         ))}
-                      </div>
-                    ) : null}
-                    {summary ? (
-                      <div className="task-preview-summary">
-                        {summary.title ? <h5>{summary.title}</h5> : null}
-                        <Markdown
-                          text={summary.text}
-                          citations={catalog.length > 0 ? catalog : summary.citations}
-                          textInteractionSource
-                        />
-                        {summary.files.length > 0 ? (
-                          <div className="task-preview-files">
-                            <PresentedFiles files={summary.files} />
-                          </div>
-                        ) : null}
                       </div>
                     ) : null}
                   </div>

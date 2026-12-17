@@ -916,6 +916,83 @@ test("a revised plan card replaces the previous round", () => {
   assert.equal(entry.planCards[0]?.path, "/plans/second.md");
 });
 
+test("worker summaries stay attached to their own rounds", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "first", timestamp: 1 },
+      assistant({
+        text: "round one",
+        timestamp: 2,
+        workerSummary: {
+          title: "Round 1",
+          summary: "First done.",
+          files: [{ path: "/tmp/one.md", description: "One" }],
+        },
+      }),
+      { role: "user", text: "continue", timestamp: 3 },
+      assistant({
+        text: "round two",
+        timestamp: 4,
+        workerSummary: { title: "Round 2", summary: "Second done.", files: [] },
+      }),
+    ]),
+  );
+
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ["user", "assistant", "user", "assistant"],
+  );
+  const first = entries[1];
+  assert.equal(first.kind, "assistant");
+  if (first.kind !== "assistant") return;
+  assert.equal(first.workerSummary?.title, "Round 1");
+  assert.equal(first.workerSummary?.summary, "First done.");
+  assert.deepEqual(first.workerSummary?.files, [
+    { path: "/tmp/one.md", description: "One" },
+  ]);
+
+  const second = entries[3];
+  assert.equal(second.kind, "assistant");
+  if (second.kind !== "assistant") return;
+  assert.equal(second.workerSummary?.title, "Round 2");
+  assert.equal(second.workerSummary?.summary, "Second done.");
+});
+
+test("merging consecutive assistant rows keeps the last worker summary", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        text: "first",
+        workerSummary: { title: "Early", summary: "one" },
+      }),
+      assistant({ text: "middle" }),
+      assistant({
+        text: "last",
+        workerSummary: { title: "Late", summary: "two" },
+      }),
+    ]),
+  );
+  assert.equal(entries.length, 1);
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.workerSummary?.title, "Late");
+  assert.equal(entry.workerSummary?.summary, "two");
+
+  const retained = historyToEntries(
+    payload([
+      assistant({
+        text: "first",
+        workerSummary: { title: "Only", summary: "kept" },
+      }),
+      assistant({ text: "second" }),
+    ]),
+  ).entries[0];
+  assert.equal(retained.kind, "assistant");
+  if (retained.kind !== "assistant") return;
+  assert.equal(retained.workerSummary?.summary, "kept");
+});
+
 test("a user row separates assistant turns", () => {
   const { entries } = historyToEntries(
     payload([
