@@ -578,6 +578,148 @@ export function clearAppActivity(
   return next;
 }
 
+export const TASKS_APP_KEY = "release:tasks";
+export const TASKS_ACTIVE_MESSAGE = "xgrass.tasksActive";
+export const TASKS_OPEN_PREVIEW_MESSAGE = "xgrass.openTaskPreview";
+
+export interface TasksOpenTaskPreview {
+  taskId: number;
+  focusSeq?: number;
+}
+
+export interface TasksActiveMessage {
+  type: typeof TASKS_ACTIVE_MESSAGE;
+  active: boolean;
+}
+
+export function tasksActiveMessage(active: boolean): TasksActiveMessage {
+  return { type: TASKS_ACTIVE_MESSAGE, active };
+}
+
+/** Positive safe integer or null; strings/floats/negatives/unsafe values reject. */
+export function positiveSafeTaskId(value: unknown): number | null {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0
+    ? value
+    : null;
+}
+
+/** Gateway origin of a record URL, or null for invalid/non-http(s) URLs. */
+export function gatewayOriginFromUrl(url: unknown): string | null {
+  if (typeof url !== "string" || !url.trim()) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.origin || parsed.origin === "null") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/** Validate the iframe payload `{type:"xgrass.openTaskPreview", taskId, focusSeq?}`. */
+export function parseTasksOpenPreviewPayload(
+  data: unknown,
+): TasksOpenTaskPreview | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const record = data as Record<string, unknown>;
+  if (record.type !== TASKS_OPEN_PREVIEW_MESSAGE) return null;
+  const taskId = positiveSafeTaskId(record.taskId);
+  if (taskId === null) return null;
+  if (record.focusSeq === undefined) return { taskId };
+  const focusSeq = positiveSafeTaskId(record.focusSeq);
+  if (focusSeq === null) return null;
+  return { taskId, focusSeq };
+}
+
+export interface TasksPreviewMessageContext {
+  /** Whether the record belongs to the currently selected (visible) tab. */
+  selected: boolean;
+  record: Pick<AppOpenRecord, "url" | "app"> | null | undefined;
+  /** `iframe.contentWindow` of the currently mounted frame for that instance. */
+  expectedSource: unknown;
+}
+
+export interface TasksPreviewMessageEvent {
+  source: unknown;
+  origin: unknown;
+  data: unknown;
+}
+
+/**
+ * Strict host-side validation for Tasks iframe preview requests. The gateway
+ * origin is shared by multiple apps, so origin alone (or app key alone) is
+ * never enough: the selected instance, builtin + release:tasks identity, the
+ * live iframe window, the record URL origin and payload must all agree.
+ */
+export function parseTasksPreviewMessage(
+  event: TasksPreviewMessageEvent | null | undefined,
+  context: TasksPreviewMessageContext | null | undefined,
+): TasksOpenTaskPreview | null {
+  if (!event || typeof event !== "object" || !context) return null;
+  if (context.selected !== true) return null;
+  const record = context.record;
+  if (!record || !record.app) return null;
+  if (record.app.builtin !== true) return null;
+  if (record.app.key !== TASKS_APP_KEY) return null;
+  if (!context.expectedSource || event.source !== context.expectedSource) {
+    return null;
+  }
+  const origin = gatewayOriginFromUrl(record.url);
+  if (!origin || typeof event.origin !== "string" || event.origin !== origin) {
+    return null;
+  }
+  return parseTasksOpenPreviewPayload(event.data);
+}
+
+/** Alias with the vocabulary used by callers/tests. */
+export const validateTasksPreviewMessage = parseTasksPreviewMessage;
+
+export interface TasksFocusSeqState {
+  /** Remembered in host memory only to detect a new app run; never printed. */
+  url: string | null;
+  maxSeq: number;
+}
+
+export function emptyTasksFocusSeqState(): TasksFocusSeqState {
+  return { url: null, maxSeq: 0 };
+}
+
+/**
+ * Accept a focus-path message's `focusSeq` once per app run. A changed run URL
+ * (stop/restart issues a fresh per-run capability) resets the high-water mark.
+ * Manual clicks carry no `focusSeq` and skip this filter entirely.
+ */
+export function acceptTasksFocusSeq(
+  state: TasksFocusSeqState,
+  recordUrl: string,
+  focusSeq: number,
+): { state: TasksFocusSeqState; accepted: boolean } {
+  if (
+    typeof focusSeq !== "number" ||
+    !Number.isSafeInteger(focusSeq) ||
+    focusSeq <= 0
+  ) {
+    return { state, accepted: false };
+  }
+  if (state.url !== recordUrl) {
+    return {
+      state: { url: recordUrl, maxSeq: focusSeq },
+      accepted: true,
+    };
+  }
+  if (focusSeq <= state.maxSeq) {
+    return { state, accepted: false };
+  }
+  return {
+    state: { url: recordUrl, maxSeq: focusSeq },
+    accepted: true,
+  };
+}
+
 /** Task ids already used by dev apps (fallback for the import task picker). */
 export function devTaskIds(apps: readonly AppSummary[]): number[] {
   const ids = new Set<number>();

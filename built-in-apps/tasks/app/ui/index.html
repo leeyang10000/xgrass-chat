@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tasks</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="tasks-shell">
+      <header class="tasks-head">
+        <div id="tasks-title" class="tasks-title">Tasks</div>
+        <nav class="tasks-views" role="tablist" aria-label="Views">
+          <button id="view-board-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="true" data-view="board"></button>
+          <button id="view-map-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="false" data-view="map"></button>
+        </nav>
+        <label class="tasks-search">
+          <input id="task-search" type="search" spellcheck="false" autocomplete="off" />
+        </label>
+        <button id="refresh-btn" class="tasks-btn" type="button"></button>
+      </header>
+      <div id="tasks-banner" class="tasks-banner" role="status" hidden></div>
+      <main class="tasks-main">
+        <section id="board-view" class="tasks-view" role="tabpanel">
+          <div id="board" class="tasks-board"></div>
+        </section>
+        <section id="map-view" class="tasks-view tasks-map-view" role="tabpanel" hidden>
+          <div class="tasks-map-toolbar">
+            <button id="zoom-out-btn" class="tasks-btn tasks-btn-small" type="button">−</button>
+            <span id="zoom-label" class="tasks-muted">100%</span>
+            <button id="zoom-in-btn" class="tasks-btn tasks-btn-small" type="button">+</button>
+            <button id="fit-btn" class="tasks-btn tasks-btn-small" type="button"></button>
+            <button id="reset-btn" class="tasks-btn tasks-btn-small" type="button"></button>
+            <span id="map-hint" class="tasks-muted tasks-map-hint"></span>
+          </div>
+          <div id="map-wrap" class="tasks-map-wrap">
+            <svg id="map-svg" class="tasks-map-svg" xmlns="http://www.w3.org/2000/svg" role="img"></svg>
+          </div>
+        </section>
+        <div id="state-view" class="tasks-state" hidden></div>
+      </main>
+      <div id="tasks-status" class="tasks-status" hidden></div>
+    </div>
+    <script src="lib.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

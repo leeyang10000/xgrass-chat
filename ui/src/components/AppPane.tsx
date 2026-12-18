@@ -1,13 +1,18 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { Puzzle, RefreshCw, X } from "lucide-react";
 import {
+  TASKS_APP_KEY,
   appEmojiIcon,
+  gatewayOriginFromUrl,
   isDevApp,
+  parseTasksPreviewMessage,
   splitRatioForKey,
   splitRatioFromPointer,
+  tasksActiveMessage,
   type AppActivityCache,
   type AppTabRecord,
+  type TasksOpenTaskPreview,
 } from "../apps";
 import type { AppActivityEvent } from "../types";
 import { useLocale } from "../lib/locale";
@@ -25,6 +30,10 @@ export interface AppPaneProps {
   onSelect: (instanceId: string) => void;
   onCloseTab: (instanceId: string) => void;
   onRefresh?: (instanceId: string) => Promise<void> | void;
+  /** Validated Tasks iframe request; `recordUrl` is only kept in memory. */
+  onOpenTaskPreview?: (
+    preview: TasksOpenTaskPreview & { recordUrl: string },
+  ) => void;
 }
 
 /**
@@ -89,6 +98,7 @@ export function AppPane({
   onSelect,
   onCloseTab,
   onRefresh,
+  onOpenTaskPreview,
 }: AppPaneProps) {
   const { t } = useLocale();
   const wrapRef = useRef<HTMLElement>(null);
@@ -102,6 +112,78 @@ export function AppPane({
   const [nonces, setNonces] = useState<Record<string, number>>({});
   const [errors, setErrors] = useState<Record<string, string | null>>({});
   const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
+  // Live iframe elements keyed by instanceId. Refreshing replaces the element
+  // (nonce key), so stale frames are removed/replaced and never validate.
+  const frameRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
+  const recordsRef = useRef(records);
+  const selectedKeyRef = useRef(selectedKey);
+  const onOpenTaskPreviewRef = useRef(onOpenTaskPreview);
+  recordsRef.current = records;
+  selectedKeyRef.current = selectedKey;
+  onOpenTaskPreviewRef.current = onOpenTaskPreview;
+
+  const sendTasksActive = (record: AppTabRecord, active: boolean) => {
+    if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) return;
+    const origin = gatewayOriginFromUrl(record.url);
+    if (!origin) return;
+    const frame = frameRefs.current.get(record.instanceId);
+    if (!frame || !frame.contentWindow) return;
+    try {
+      frame.contentWindow.postMessage(tasksActiveMessage(active), origin);
+    } catch {
+      // Invalid/unloaded frame: activation is display-only, never access.
+    }
+  };
+
+  // Activation follows the selected instance and is re-sent on frame load.
+  useEffect(() => {
+    for (const record of records) {
+      if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) continue;
+      const origin = gatewayOriginFromUrl(record.url);
+      if (!origin) continue;
+      const frame = frameRefs.current.get(record.instanceId);
+      if (!frame || !frame.contentWindow) continue;
+      try {
+        frame.contentWindow.postMessage(
+          tasksActiveMessage(record.instanceId === selectedKey),
+          origin,
+        );
+      } catch {
+        // ignore unloaded frame
+      }
+    }
+  }, [records, selectedKey]);
+
+  // Host-side preview bridge: only the selected, live, builtin release:tasks
+  // iframe from the expected gateway origin may request a preview.
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const selected = recordsRef.current.find(
+        (record) => record.instanceId === selectedKeyRef.current,
+      );
+      if (!selected) return;
+      const frame = frameRefs.current.get(selected.instanceId);
+      const parsed = parseTasksPreviewMessage(
+        {
+          source: event.source,
+          origin: event.origin,
+          data: event.data,
+        },
+        {
+          selected: true,
+          record: selected,
+          expectedSource: frame?.contentWindow ?? null,
+        },
+      );
+      if (!parsed) return;
+      onOpenTaskPreviewRef.current?.({
+        ...parsed,
+        recordUrl: selected.url,
+      });
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
 
   const current =
     records.find((record) => record.instanceId === selectedKey) ?? records[0];
@@ -327,11 +409,18 @@ export function AppPane({
               {error ? <div className="app-pane-error">{error}</div> : null}
               <iframe
                 key={`${record.url}-${nonces[instanceId] ?? 0}`}
+                ref={(node) => {
+                  if (node) frameRefs.current.set(instanceId, node);
+                  else frameRefs.current.delete(instanceId);
+                }}
                 className="app-pane-frame"
                 src={record.url}
                 title={t("apps.frameTitle", { name: record.app.name })}
                 sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
                 referrerPolicy="no-referrer"
+                onLoad={() =>
+                  sendTasksActive(record, record.instanceId === selectedKeyRef.current)
+                }
               />
             </div>
           );

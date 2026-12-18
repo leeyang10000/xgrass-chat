@@ -236,6 +236,8 @@ pub(crate) struct ManagerInner {
     pub browser_host: RwLock<Option<Arc<dyn crate::host::AppBrowserHost>>>,
     /// Narrow Library bridge attached by core.
     pub library_host: RwLock<Option<Arc<dyn crate::host::AppLibraryHost>>>,
+    /// Narrow read-only Tasks bridge attached by core.
+    pub tasks_host: RwLock<Option<Arc<dyn crate::host::AppTasksHost>>>,
     /// Latest host UI focus intent per running app run generation.
     pub focus: Mutex<HashMap<AppKey, FocusIntent>>,
     /// Wake channel for focus long-poll waiters.
@@ -342,6 +344,7 @@ impl AppManager {
             host_run_generation: AtomicU64::new(0),
             browser_host: RwLock::new(None),
             library_host: RwLock::new(None),
+            tasks_host: RwLock::new(None),
             focus: Mutex::new(HashMap::new()),
             focus_tx,
             host_access_tx,
@@ -370,6 +373,11 @@ impl AppManager {
         *self.inner.library_host.write().expect("library host lock") = Some(host);
     }
 
+    /// Attach the read-only Tasks bridge (cross-session task snapshot + focus).
+    pub fn attach_tasks(&self, host: Arc<dyn crate::host::AppTasksHost>) {
+        *self.inner.tasks_host.write().expect("tasks host lock") = Some(host);
+    }
+
     /// Whether a Library host bridge is attached. Worker injection skips the
     /// host MCP when this is false instead of falling back to PTY.
     pub fn has_library_host(&self) -> bool {
@@ -377,6 +385,16 @@ impl AppManager {
             .library_host
             .read()
             .expect("library host lock")
+            .is_some()
+    }
+
+    /// Whether a Tasks host bridge is attached. The Tasks host MCP is only
+    /// injected while this is true; it never falls back to another capability.
+    pub fn has_tasks_host(&self) -> bool {
+        self.inner
+            .tasks_host
+            .read()
+            .expect("tasks host lock")
             .is_some()
     }
 
@@ -671,7 +689,8 @@ impl AppManager {
     /// never secretly restarted by tools).
     pub async fn autostart_builtins(&self, start_browser: bool) -> Vec<(String, String)> {
         let mut failures = Vec::new();
-        let mut steps: Vec<(&str, bool)> = vec![("terminal", true), ("library", true)];
+        let mut steps: Vec<(&str, bool)> =
+            vec![("terminal", true), ("library", true), ("tasks", true)];
         if start_browser {
             steps.push(("browser", true));
         }
@@ -747,6 +766,7 @@ impl AppManager {
             for kind in [
                 crate::host::AccessKind::Browser,
                 crate::host::AccessKind::Library,
+                crate::host::AccessKind::Tasks,
             ] {
                 if let Some(entry) = access.get(&(key.clone(), kind)) {
                     if !fragment.is_empty() {
@@ -1181,10 +1201,12 @@ pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
     for kind in [
         crate::host::AccessKind::Browser,
         crate::host::AccessKind::Library,
+        crate::host::AccessKind::Tasks,
     ] {
         let declared = match kind {
             crate::host::AccessKind::Browser => app.manifest.host.browser,
             crate::host::AccessKind::Library => app.manifest.host.library,
+            crate::host::AccessKind::Tasks => app.manifest.host.tasks,
         };
         access.remove(&(key.clone(), kind));
         if declared {

@@ -77,6 +77,8 @@ pub(crate) struct AppRuntime {
     artifacts: Result<Arc<crate::artifacts::ArtifactStore>, String>,
     /// Host Browser bridge (local Chrome/Edge CDP); attached when available.
     browser_host: RwLock<Option<Arc<crate::browser_host::BrowserHost>>>,
+    /// Host Tasks bridge (read-only cross-session snapshot + invalidations).
+    tasks_host: RwLock<Option<Arc<crate::tasks_host::TasksHost>>>,
     /// True after the user (or a tool) manually stops the Browser app while
     /// automation is enabled; autostart must not silently restart it.
     browser_autostart_suppressed: std::sync::atomic::AtomicBool,
@@ -146,6 +148,7 @@ impl AppRuntime {
             library,
             artifacts,
             browser_host: RwLock::new(None),
+            tasks_host: RwLock::new(None),
             browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -190,6 +193,34 @@ impl AppRuntime {
 
     pub(crate) fn browser_host(&self) -> Option<Arc<crate::browser_host::BrowserHost>> {
         self.browser_host.read().expect("browser host lock").clone()
+    }
+
+    /// Mount the read-only Tasks bridge before built-ins autostart. Rebuilds
+    /// reuse the same host and event subscription, updating session paths and
+    /// clearing cached checklists instead of attaching a second listener.
+    pub(crate) fn mount_tasks_host(
+        &self,
+        data_dir: &Path,
+        workdir: &Path,
+        classes: crate::agent_class::ClassStore,
+    ) {
+        let existing = self.tasks_host.read().expect("tasks host lock").clone();
+        if let Some(host) = existing {
+            host.update_config(data_dir, workdir);
+            return;
+        }
+        let host = Arc::new(crate::tasks_host::TasksHost::new(
+            classes,
+            data_dir.to_path_buf(),
+            workdir.to_path_buf(),
+            self.events.clone(),
+        ));
+        self.manager.attach_tasks(host.clone());
+        *self.tasks_host.write().expect("tasks host lock") = Some(host);
+    }
+
+    pub(crate) fn tasks_host(&self) -> Option<Arc<crate::tasks_host::TasksHost>> {
+        self.tasks_host.read().expect("tasks host lock").clone()
     }
 
     /// Release the worker Browser tabs/subscriptions for a task that has
@@ -251,12 +282,7 @@ impl AppRuntime {
         key: &AppKey,
         source: Option<&str>,
     ) -> Result<AppOpenRecord, AppError> {
-        let record = self.manager.open_record(key)?;
-        // Record a focus intent only after confirming the app is running; this
-        // never starts anything and does not claim the UI has rendered it.
-        let _ = self.manager.publish_focus(key, "app", &key.as_string());
-        emit_app_open(&self.events, &record, source);
-        Ok(record)
+        show_running_app_record(&self.manager, &self.events, key, source)
     }
 
     fn mcp_event_sink(&self) -> McpEventSink {
@@ -386,6 +412,40 @@ impl AppRuntime {
                                     app_key: capability.key.clone(),
                                     server: name.clone(),
                                     library: self.library.clone(),
+                                });
+                                let tools = provider.tool_names();
+                                self.register_host_provider(
+                                    &mut injection,
+                                    capability,
+                                    name,
+                                    tools,
+                                    false,
+                                    provider,
+                                );
+                            }
+                            Some(HostKind::Tasks) => {
+                                let Some(tasks) = self.tasks_host() else {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host Tasks bridge is not attached; skipping host MCP server"
+                                    );
+                                    continue;
+                                };
+                                if !self.manager.has_tasks_host() {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host Tasks bridge is not attached to the manager; skipping host MCP server"
+                                    );
+                                    continue;
+                                }
+                                let provider = Arc::new(crate::tasks_host::TasksMcpProvider {
+                                    manager: self.manager.clone(),
+                                    app_key: capability.key.clone(),
+                                    server: name.clone(),
+                                    tasks,
+                                    events: self.events.clone(),
                                 });
                                 let tools = provider.tool_names();
                                 self.register_host_provider(
@@ -675,7 +735,9 @@ impl AppRuntime {
                 if host {
                     let names = match server.host_kind {
                         Some(HostKind::Pty) => pty_mcp_tool_names(&name),
-                        Some(HostKind::Library) => vec![format!("mcp__{name}__focus")],
+                        Some(HostKind::Library) | Some(HostKind::Tasks) => {
+                            vec![format!("mcp__{name}__focus")]
+                        }
                         Some(HostKind::Browser) => {
                             crate::browser_host::browser_mcp_tool_names(&name)
                         }
@@ -844,8 +906,11 @@ fn remove_loaded_tools(loaded: &Arc<Mutex<BTreeMap<String, Vec<String>>>>, serve
 }
 
 /// Resolve the bundled `built-in-apps/` directory:
-/// `XGRASS_BUILTIN_APPS` → `exe/resources/built-in-apps` → macOS
-/// `Contents/Resources/built-in-apps` → repo `built-in-apps/` in dev builds.
+/// `XGRASS_BUILTIN_APPS` → packaged `exe/resources/built-in-apps` (and macOS
+/// `Contents/Resources`) → the workspace `built-in-apps/` in cargo/dev builds
+/// → a leftover `exe/built-in-apps` sibling last. The sibling copy is not
+/// refreshed by cargo, so preferring the repo tree keeps newly bundled apps
+/// (for example Tasks) visible in `cargo run`.
 fn builtin_apps_dir() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os("XGRASS_BUILTIN_APPS") {
         if !value.is_empty() {
@@ -857,13 +922,9 @@ fn builtin_apps_dir() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("resources").join("built-in-apps"),
-                dir.join("built-in-apps"),
-            ] {
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
+            let packaged = dir.join("resources").join("built-in-apps");
+            if packaged.is_dir() {
+                return Some(packaged);
             }
             #[cfg(target_os = "macos")]
             {
@@ -878,7 +939,18 @@ fn builtin_apps_dir() -> Option<PathBuf> {
         .join("..")
         .join("..")
         .join("built-in-apps");
-    dev.is_dir().then_some(dev)
+    if dev.is_dir() {
+        return Some(dev);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("built-in-apps");
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+        }
+    }
+    None
 }
 
 struct HarnessPtyHost {
@@ -1270,6 +1342,22 @@ fn emit_app_open(
         app,
         source: source.map(str::to_string),
     });
+}
+
+/// Shared worker/UI "show already running app" path: confirms the app is
+/// running, publishes the generic `app` focus intent and emits `app-open`.
+pub(crate) fn show_running_app_record(
+    manager: &Arc<AppManager>,
+    events: &broadcast::Sender<ChatEvent>,
+    key: &AppKey,
+    source: Option<&str>,
+) -> Result<AppOpenRecord, AppError> {
+    let record = manager.open_record(key)?;
+    // Record a focus intent only after confirming the app is running; this
+    // never starts anything and does not claim the UI has rendered it.
+    let _ = manager.publish_focus(key, "app", &key.as_string());
+    emit_app_open(events, &record, source);
+    Ok(record)
 }
 
 struct ActivityToolContext {

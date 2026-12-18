@@ -1,0 +1,16 @@
+{
+  "id": "tasks",
+  "name": "Tasks",
+  "version": "0.1.1",
+  "description": "Built-in read-only Tasks: cross-session task board and SVG mind map with todo progress. Workers can only ask the host to focus a task; task writes and CRUD stay in the existing task model.",
+  "channel": "release",
+  "icon": "✅",
+  "category": "system",
+  "multiInstance": false,
+  "ui": { "type": "static", "entry": "ui/index.html" },
+  "host": { "tasks": true },
+  "mcp": [{ "name": "tasks", "command": "host", "args": [] }],
+  "skills": ["skills/tasks/SKILL.md"],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
+}

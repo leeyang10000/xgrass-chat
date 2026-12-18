@@ -168,12 +168,14 @@ pub struct HostSpec {
     pub browser: bool,
     #[serde(default)]
     pub library: bool,
+    #[serde(default)]
+    pub tasks: bool,
 }
 
 impl HostSpec {
     /// Whether any host capability is declared.
     pub fn any(&self) -> bool {
-        self.pty || self.browser || self.library
+        self.pty || self.browser || self.library || self.tasks
     }
 
     /// Whether the named capability kind is declared.
@@ -182,6 +184,7 @@ impl HostSpec {
             crate::host::HostKind::Pty => self.pty,
             crate::host::HostKind::Browser => self.browser,
             crate::host::HostKind::Library => self.library,
+            crate::host::HostKind::Tasks => self.tasks,
         }
     }
 }
@@ -454,7 +457,7 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
         if server.command.trim() == "host" {
             let Some(kind) = crate::host::HostKind::from_mcp_name(&server.name) else {
                 return Err(AppError::invalid_manifest(format!(
-                    "mcp server {:?} uses command \"host\" but host capabilities are only pty, browser and library",
+                    "mcp server {:?} uses command \"host\" but host capabilities are only pty, browser, library and tasks",
                     server.name
                 )));
             };
@@ -1112,7 +1115,7 @@ mod tests {
 
     #[test]
     fn host_capability_mcp_names_must_match_declared_kinds() {
-        // browser/library capabilities default false.
+        // browser/library/tasks capabilities default false.
         let mut value = base();
         value["mcp"] = json!([{ "name": "browser", "command": "host", "args": [] }]);
         let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
@@ -1123,6 +1126,19 @@ mod tests {
         assert!(parsed.manifest.host.browser);
         assert!(parsed.manifest.host.library);
         assert!(!parsed.manifest.host.pty);
+        assert!(!parsed.manifest.host.tasks);
+
+        // tasks requires host.tasks=true and matches the `tasks` MCP name.
+        let mut tasks = base();
+        tasks["mcp"] = json!([{ "name": "tasks", "command": "host", "args": [] }]);
+        let error = parse_manifest_str(&tasks.to_string(), None).unwrap_err();
+        assert!(error.message.contains("host.tasks"), "{}", error.message);
+        tasks["host"] = json!({ "tasks": true });
+        let parsed = parse_manifest_str(&tasks.to_string(), None).unwrap();
+        assert!(parsed.manifest.host.tasks);
+        assert!(parsed.manifest.host.any());
+        assert!(parsed.manifest.host.allows(crate::host::HostKind::Tasks));
+        assert!(!parsed.manifest.host.allows(crate::host::HostKind::Library));
 
         // The host MCP server name must equal the capability kind.
         for bad_name in ["svg", "host", "browser2", "pty"] {
@@ -1132,7 +1148,9 @@ mod tests {
             let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
             assert!(
                 error.message.contains("host")
-                    || error.message.contains("only pty, browser and library"),
+                    || error
+                        .message
+                        .contains("only pty, browser, library and tasks"),
                 "{bad_name}: {}",
                 error.message
             );

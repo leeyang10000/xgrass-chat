@@ -141,6 +141,8 @@ fn gateway_router(state: GatewayState) -> Router {
             "/apps/release/{id}/library/{*path}",
             any(library_host_release),
         )
+        .route("/apps/release/{id}/tasks/board", get(tasks_board_release))
+        .route("/apps/release/{id}/tasks/events", get(tasks_events_release))
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/{*path}", get(ui_dev_path))
@@ -1157,6 +1159,24 @@ fn host_error_response(error: AppError) -> Response {
     response
 }
 
+fn require_trusted_host_app(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Result<(), AppError> {
+    let trusted = app.channel == crate::types::AppChannel::Release
+        && app.task_id.is_none()
+        && app.builtin
+        && inner.trusted_builtin_ids.contains(&app.manifest.id)
+        && crate::catalog::builtin_marker_valid(&app.root_dir, &app.manifest.id);
+    if !trusted {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "app {} is not a trusted built-in release app for host capabilities",
+                app.key
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn host_route_app(
     inner: &Arc<ManagerInner>,
     key: Result<AppKey, AppError>,
@@ -1167,6 +1187,7 @@ fn host_route_app(
     let declared = match kind {
         crate::host::AccessKind::Browser => app.manifest.host.browser,
         crate::host::AccessKind::Library => app.manifest.host.library,
+        crate::host::AccessKind::Tasks => app.manifest.host.tasks,
     };
     if !declared {
         return Err(AppError::new(
@@ -1174,6 +1195,7 @@ fn host_route_app(
             format!("app {key} does not expose a host {}", kind.as_str()),
         ));
     }
+    require_trusted_host_app(inner, &app)?;
     Ok(app)
 }
 
@@ -1281,10 +1303,15 @@ async fn focus_release(
             Err(error) => return host_error_response(error),
         };
     let key = app.key.clone();
+    if let Err(error) = require_trusted_host_app(&state.inner, &app) {
+        return host_error_response(error);
+    }
     let kind = if app.manifest.host.browser {
         crate::host::AccessKind::Browser
     } else if app.manifest.host.library {
         crate::host::AccessKind::Library
+    } else if app.manifest.host.tasks {
+        crate::host::AccessKind::Tasks
     } else {
         return host_error_response(AppError::new(
             codes::NOT_FOUND,
@@ -1304,7 +1331,40 @@ async fn focus_release(
         .map(std::time::Duration::from_millis)
         .unwrap_or(FOCUS_WAIT)
         .min(std::time::Duration::from_secs(25));
-    let intent = crate::catalog::wait_focus_inner(&state.inner, &key, after, wait).await;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut access_rx = state.inner.host_access_tx.subscribe();
+    let intent = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        tokio::select! {
+            intent = crate::catalog::wait_focus_inner(&state.inner, &key, after, remaining) => {
+                break intent;
+            }
+            changed = access_rx.recv() => {
+                match changed {
+                    Ok(changed) if changed == key => {
+                        if let Err(error) = require_host_access(&state.inner, &key, kind, &headers) {
+                            return host_error_response(error);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Err(error) = require_host_access(&state.inner, &key, kind, &headers) {
+                            return host_error_response(error);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
+                }
+            }
+        }
+    };
+    // Re-check the runtime capability and running instance before returning
+    // data: the poll may have spanned a stop, restart or token rotation.
+    if let Err(error) = require_host_access(&state.inner, &key, kind, &headers) {
+        return host_error_response(error);
+    }
     let body = match intent {
         Some(intent) => json!({
             "intent": {
@@ -1775,6 +1835,222 @@ async fn library_host_release(
         }
         Err(error) => host_error_response(error),
     }
+}
+
+fn host_json_response(value: Value) -> Response {
+    let mut response = (StatusCode::OK, Json(value)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn tasks_board_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Tasks,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Tasks,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .tasks_host
+        .read()
+        .expect("tasks host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Tasks bridge is not available",
+        ));
+    };
+    let app_key = app.key.as_string();
+    let result = host.board(&app_key).await;
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Tasks,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    match result {
+        Ok(value) => host_json_response(value),
+        Err(error) => host_error_response(error),
+    }
+}
+
+struct TasksEventState {
+    inner: Arc<ManagerInner>,
+    key: AppKey,
+    token: String,
+    changes: tokio::sync::broadcast::Receiver<()>,
+    access: tokio::sync::broadcast::Receiver<AppKey>,
+    started: bool,
+}
+
+fn tasks_event(event: &str) -> Event {
+    Event::default().event(event).data("{}")
+}
+
+async fn tasks_events_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Tasks,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Tasks,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .tasks_host
+        .read()
+        .expect("tasks host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Tasks bridge is not available",
+        ));
+    };
+    let changes = match host.subscribe_changes(&app.key.as_string()) {
+        Ok(receiver) => receiver,
+        Err(error) => return host_error_response(error),
+    };
+    let token = provided_access_header(&headers, crate::host::AccessKind::Tasks)
+        .unwrap_or_default()
+        .to_string();
+    let initial = TasksEventState {
+        inner: state.inner.clone(),
+        key: app.key.clone(),
+        token,
+        changes,
+        access: state.inner.host_access_tx.subscribe(),
+        started: false,
+    };
+    let stream =
+        futures_util::stream::unfold(Some(initial), |state: Option<TasksEventState>| async move {
+            let mut state = state?;
+            if !state.started {
+                if !crate::catalog::host_access_valid(
+                    &state.inner,
+                    &state.key,
+                    crate::host::AccessKind::Tasks,
+                    Some(&state.token),
+                ) {
+                    return None;
+                }
+                state.started = true;
+                return Some((Ok::<Event, Infallible>(tasks_event("ready")), Some(state)));
+            }
+            loop {
+                if !crate::catalog::host_access_valid(
+                    &state.inner,
+                    &state.key,
+                    crate::host::AccessKind::Tasks,
+                    Some(&state.token),
+                ) {
+                    return None;
+                }
+                tokio::select! {
+                    changed = state.changes.recv() => {
+                        match changed {
+                            Ok(()) => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Tasks,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                                return Some((Ok(tasks_event("changed")), Some(state)));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Tasks,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                                return Some((Ok(tasks_event("changed")), Some(state)));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    access = state.access.recv() => {
+                        match access {
+                            Ok(changed) if changed == state.key => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Tasks,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Tasks,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        });
+    let mut response = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 async fn not_found() -> Response {
@@ -3974,6 +4250,620 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert!(open_url.starts_with("http://127.0.0.1:"));
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct MockTasksHost {
+        board: std::sync::Mutex<Value>,
+        changed: tokio::sync::broadcast::Sender<()>,
+    }
+
+    impl MockTasksHost {
+        fn new(board: Value) -> Self {
+            let (changed, _) = tokio::sync::broadcast::channel(8);
+            Self {
+                board: std::sync::Mutex::new(board),
+                changed,
+            }
+        }
+
+        fn set_board(&self, board: Value) {
+            *self.board.lock().unwrap() = board;
+        }
+    }
+
+    impl crate::host::AppTasksHost for MockTasksHost {
+        fn board<'a>(
+            &'a self,
+            _app_key: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            let value = self.board.lock().unwrap().clone();
+            Box::pin(async move { Ok(value) })
+        }
+
+        fn subscribe_changes(
+            &self,
+            _app_key: &str,
+        ) -> Result<tokio::sync::broadcast::Receiver<()>, AppError> {
+            Ok(self.changed.subscribe())
+        }
+    }
+
+    fn sample_tasks_board() -> Value {
+        json!({
+            "classes": [{ "id": 1, "name": "Research" }],
+            "subAgents": [{
+                "id": 4,
+                "classId": 1,
+                "name": "Reader",
+                "status": "working"
+            }],
+            "tasks": [{
+                "id": 12,
+                "classId": 1,
+                "subAgentId": 4,
+                "task": "核对资料",
+                "status": "running",
+                "createdAt": "2026-12-19T00:00:00Z",
+                "updatedAt": "2026-12-19T00:01:00Z",
+                "todos": [{
+                    "id": "a",
+                    "content": "核对来源",
+                    "status": "in_progress"
+                }]
+            }]
+        })
+    }
+
+    fn write_builtin_tasks_app(builtin: &Path, id: &str) {
+        let app = builtin.join(id).join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": id,
+                "name": if id == "tasks" { "Tasks" } else { id },
+                "version": "0.1.0",
+                "channel": "release",
+                "category": "system",
+                "multiInstance": false,
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "tasks": true },
+                "mcp": [{ "name": "tasks", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>tasks ui</h1>").unwrap();
+    }
+
+    async fn setup_builtin_tasks(
+        label: &str,
+        include_other: bool,
+    ) -> (Arc<AppManager>, PathBuf, String, String, Arc<MockTasksHost>) {
+        let root = temp_root(label);
+        let builtin = root.join("builtin");
+        write_builtin_tasks_app(&builtin, "tasks");
+        if include_other {
+            write_builtin_tasks_app(&builtin, "othertasks");
+        }
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        let host = Arc::new(MockTasksHost::new(sample_tasks_board()));
+        manager.attach_tasks(host.clone());
+        let key = AppKey::release("tasks");
+        manager.start(&key).await.unwrap();
+        let url = manager.open_record(&key).unwrap().url;
+        let token = url
+            .split('#')
+            .nth(1)
+            .and_then(|fragment| fragment.strip_prefix("tasksAccess="))
+            .expect("tasks access fragment")
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            !url.contains("tasksAccess=") || url.starts_with("http://127.0.0.1:"),
+            "{url}"
+        );
+        assert!(
+            !url.contains('?'),
+            "access token must be in the fragment, not query: {url}"
+        );
+        (manager, root, token, url, host)
+    }
+
+    #[tokio::test]
+    async fn host_tasks_routes_require_tokens_serve_board_and_reject_stopped_or_dev_routes() {
+        let (manager, root, token, _url, host) = setup_builtin_tasks("host-tasks", true).await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let base = format!("http://127.0.0.1:{port}/apps/release");
+        let board_url = format!("{base}/tasks/tasks/board");
+        let events_url = format!("{base}/tasks/tasks/events");
+
+        // Missing / wrong / query-string token and non-loopback headers.
+        let response = http.get(&board_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "unauthorized");
+        assert!(body.get("error").is_none());
+        assert!(body.get("message").is_some());
+        let response = http
+            .get(format!("{board_url}?tasksAccess={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", "wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &token)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &token)
+            .header("host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // Browser/Library headers never unlock Tasks.
+        let response = http
+            .get(&board_url)
+            .header("x-browser-access", &token)
+            .header("x-library-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid token returns the raw snapshot (no data wrapper, no store).
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(
+            response.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body, sample_tasks_board());
+        assert!(body.get("data").is_none());
+        let updated = json!({ "classes": [], "subAgents": [], "tasks": [] });
+        host.set_board(updated.clone());
+        let body: Value = http
+            .get(&board_url)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body, updated);
+
+        // Another trusted Tasks app has its own token; tokens are not portable.
+        let other_key = AppKey::release("othertasks");
+        manager.start(&other_key).await.unwrap();
+        let other_token = manager
+            .open_record(&other_key)
+            .unwrap()
+            .url
+            .split("#tasksAccess=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        assert_ne!(token, other_token);
+        let other_board = format!("{base}/othertasks/tasks/board");
+        let response = http
+            .get(&other_board)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &other_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&other_board)
+            .header("x-tasks-access", &other_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        // No dev route exists for the Tasks host capability.
+        for path in [
+            format!("http://127.0.0.1:{port}/apps/dev/7/tasks/tasks/board"),
+            format!("http://127.0.0.1:{port}/apps/dev/7/tasks/tasks/events"),
+        ] {
+            let response = http
+                .get(path)
+                .header("x-tasks-access", &token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        // Events route also validates before opening a stream.
+        let response = http.get(&events_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Stopped apps reject board/events; restart rotates the token and
+        // invalidates the old one.
+        let key = AppKey::release("tasks");
+        manager.stop(&key).await.unwrap();
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "app_stopped");
+        let response = http
+            .get(&events_url)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        manager.start(&key).await.unwrap();
+        let new_token = manager
+            .open_record(&key)
+            .unwrap()
+            .url
+            .split("#tasksAccess=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_ne!(token, new_token);
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&board_url)
+            .header("x-tasks-access", &new_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn host_tasks_routes_report_missing_bridge_diagnostic() {
+        let root = temp_root("host-tasks-missing");
+        let builtin = root.join("builtin");
+        write_builtin_tasks_app(&builtin, "tasks");
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        let key = AppKey::release("tasks");
+        manager.start(&key).await.unwrap();
+        let token = manager
+            .open_record(&key)
+            .unwrap()
+            .url
+            .split("#tasksAccess=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        for suffix in ["tasks/board", "tasks/events"] {
+            let response = http
+                .get(format!(
+                    "http://127.0.0.1:{port}/apps/release/tasks/{suffix}"
+                ))
+                .header("x-tasks-access", &token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["code"], "service_failed");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("bridge is not available"),
+                "{body}"
+            );
+        }
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn host_tasks_sse_sends_ready_changed_and_ends_on_stop_and_disconnect() {
+        use futures_util::StreamExt;
+        let (manager, root, token, _url, host) = setup_builtin_tasks("host-tasks-sse", false).await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let events_url = format!("http://127.0.0.1:{port}/apps/release/tasks/tasks/events");
+        let response = http
+            .get(&events_url)
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let ready = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let chunk = stream.next().await.expect("stream item").unwrap();
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                if buffer.contains("event: ready") && buffer.contains("data: {}") {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ready.is_ok(), "expected ready frame, got {buffer:?}");
+        assert!(buffer.contains("event: ready\ndata: {}\n\n"), "{buffer:?}");
+        assert!(host.changed.receiver_count() >= 1);
+
+        host.changed.send(()).unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let chunk = stream.next().await.expect("stream item").unwrap();
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                if buffer.contains("event: changed") {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(changed.is_ok(), "expected changed frame, got {buffer:?}");
+        assert!(
+            buffer.contains("event: changed\ndata: {}\n\n"),
+            "{buffer:?}"
+        );
+        // No chat events or snapshot payloads travel on the invalidation stream.
+        assert!(!buffer.contains("核对资料"));
+        assert!(!buffer.contains("payload"));
+        assert!(!buffer.contains("message"));
+
+        // Stopping the app ends the open stream and releases its subscription.
+        let key = AppKey::release("tasks");
+        manager.stop(&key).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream.next().await {
+                    None => break true,
+                    Some(Ok(chunk)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    }
+                    Some(Err(_)) => break true,
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "stream did not end after stop");
+        for _ in 0..100 {
+            if host.changed.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(host.changed.receiver_count(), 0);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn tasks_focus_long_poll_times_out_returns_latest_and_revokes_on_stop() {
+        let (manager, root, token, _url, _host) =
+            setup_builtin_tasks("host-tasks-focus", false).await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let url = format!("http://127.0.0.1:{port}/apps/release/tasks/focus");
+        let response = http.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&url)
+            .header("x-tasks-access", "wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&url)
+            .header("x-library-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Timeout with no intent yet.
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=30"))
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["intent"].is_null());
+
+        let key = AppKey::release("tasks");
+        let first = manager.publish_focus(&key, "task", "12").unwrap();
+        assert_eq!(first, 1);
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=500"))
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["intent"]["seq"], 1);
+        assert_eq!(body["intent"]["kind"], "task");
+        assert_eq!(body["intent"]["id"], "12");
+        // Waiting after the current sequence times out instead of repeating.
+        let body: Value = http
+            .get(format!("{url}?after=1&wait=30"))
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["intent"].is_null());
+
+        // Only the latest intent is retained; after=0 gets seq 2, after=1 too.
+        let second = manager.publish_focus(&key, "task", "13").unwrap();
+        assert_eq!(second, 2);
+        for after in [0u64, 1] {
+            let body: Value = http
+                .get(format!("{url}?after={after}&wait=300"))
+                .header("x-tasks-access", &token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(body["intent"]["seq"], 2);
+            assert_eq!(body["intent"]["id"], "13");
+        }
+
+        // Concurrent publish wakes a waiting long poll.
+        let token_clone = token.clone();
+        let url_clone = url.clone();
+        let waiter = tokio::spawn(async move {
+            let http = client();
+            let response = http
+                .get(format!("{url_clone}?after=2&wait=3000"))
+                .header("x-tasks-access", &token_clone)
+                .send()
+                .await
+                .unwrap();
+            response.json::<Value>().await.unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let third = manager.publish_focus(&key, "task", "14").unwrap();
+        assert_eq!(third, 3);
+        let body = waiter.await.unwrap();
+        assert_eq!(body["intent"]["seq"], 3);
+        assert_eq!(body["intent"]["kind"], "task");
+        assert_eq!(body["intent"]["id"], "14");
+
+        // Stopping revokes the run and wakes an in-flight long poll promptly.
+        let token_clone = token.clone();
+        let url_clone = url.clone();
+        let waiter = tokio::spawn(async move {
+            let http = client();
+            let started = tokio::time::Instant::now();
+            let response = http
+                .get(format!("{url_clone}?after=3&wait=5000"))
+                .header("x-tasks-access", &token_clone)
+                .send()
+                .await
+                .unwrap();
+            (response.status(), started.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        manager.stop(&key).await.unwrap();
+        let (status, elapsed) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("long poll should wake on stop")
+            .unwrap();
+        assert!(
+            status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::CONFLICT,
+            "{status}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+        // Restart issues a new token and clears the old focus intent.
+        manager.start(&key).await.unwrap();
+        let new_token = manager
+            .open_record(&key)
+            .unwrap()
+            .url
+            .split("#tasksAccess=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        let response = http
+            .get(format!("{url}?after=0&wait=30"))
+            .header("x-tasks-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=30"))
+            .header("x-tasks-access", &new_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["intent"].is_null());
+        let fresh = manager.publish_focus(&key, "task", "15").unwrap();
+        assert_eq!(fresh, 1);
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=300"))
+            .header("x-tasks-access", &new_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["intent"]["seq"], 1);
+        assert_eq!(body["intent"]["id"], "15");
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

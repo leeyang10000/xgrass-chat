@@ -11,7 +11,6 @@ import {
   Download,
   ExternalLink,
   LayoutGrid,
-  MoreHorizontal,
   Play,
   Puzzle,
   RefreshCw,
@@ -80,7 +79,6 @@ export function AppsLaunchpad({
   const { t } = useLocale();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
-  const [menuKey, setMenuKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmApp, setConfirmApp] = useState<AppSummary | null>(null);
@@ -92,12 +90,13 @@ export function AppsLaunchpad({
   );
   const [importTaskId, setImportTaskId] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const busyRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
+    busyRef.current = false;
     setQuery("");
     setCategory("");
-    setMenuKey(null);
     setBusyKey(null);
     setActionError(null);
     setConfirmApp(null);
@@ -135,9 +134,6 @@ export function AppsLaunchpad({
         event.preventDefault();
         setPendingImport(null);
         setImportError(null);
-      } else if (menuKey) {
-        event.preventDefault();
-        setMenuKey(null);
       } else {
         event.preventDefault();
         onClose();
@@ -145,7 +141,7 @@ export function AppsLaunchpad({
     };
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [open, confirmApp, pendingImport, menuKey, onClose]);
+  }, [open, confirmApp, pendingImport, onClose]);
 
   const categories = useMemo(() => appCategories(apps), [apps]);
   const filtered = useMemo(
@@ -155,15 +151,25 @@ export function AppsLaunchpad({
 
   if (!open) return null;
 
+  const beginBusy = (key: string): boolean => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    setBusyKey(key);
+    return true;
+  };
+
+  const endBusy = () => {
+    busyRef.current = false;
+    setBusyKey(null);
+  };
+
   const flashActionError = (message: string) => {
     setActionError(message);
   };
 
   const runStartStop = async (app: AppSummary) => {
-    if (busyKey) return;
-    setMenuKey(null);
+    if (!beginBusy(app.key)) return;
     setActionError(null);
-    setBusyKey(app.key);
     try {
       if (app.status === "running") {
         await transport.appsStop(app.key);
@@ -176,15 +182,13 @@ export function AppsLaunchpad({
         t("apps.actionFailed", { message: errorText(failure) }),
       );
     } finally {
-      setBusyKey(null);
+      endBusy();
     }
   };
 
   const runExport = async (app: AppSummary) => {
-    if (busyKey) return;
-    setMenuKey(null);
+    if (!beginBusy(app.key)) return;
     setActionError(null);
-    setBusyKey(app.key);
     try {
       await transport.appsExportZip(app.key);
     } catch (failure) {
@@ -193,14 +197,13 @@ export function AppsLaunchpad({
         flashActionError(t("apps.exportFailed", { message }));
       }
     } finally {
-      setBusyKey(null);
+      endBusy();
     }
   };
 
   const confirmUninstall = async () => {
     const app = confirmApp;
-    if (!app || busyKey) return;
-    setBusyKey(app.key);
+    if (!app || !beginBusy(app.key)) return;
     setActionError(null);
     try {
       await transport.appsUninstall(app.key, purgeData);
@@ -213,7 +216,7 @@ export function AppsLaunchpad({
         t("apps.uninstallFailed", { message: errorText(failure) }),
       );
     } finally {
-      setBusyKey(null);
+      endBusy();
     }
   };
 
@@ -238,7 +241,6 @@ export function AppsLaunchpad({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file || importing) return;
-    setMenuKey(null);
     setActionError(null);
     setImportError(null);
     setImporting(true);
@@ -268,27 +270,17 @@ export function AppsLaunchpad({
 
   const closeOnBackdrop = (event: MouseEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return;
-    closeMenus();
     onClose();
-  };
-
-  const closeMenus = () => {
-    if (menuKey) setMenuKey(null);
   };
 
   const hasActiveFilter = query.trim() !== "" || category !== "";
   const glyphFor = (app: AppSummary) => appGlyph(app);
+  const actionsBusy = busyKey !== null;
 
   return createPortal(
     <div
       className="dialog-overlay apps-launchpad-overlay"
       onMouseDown={closeOnBackdrop}
-      onClick={(event) => {
-        const target = event.target as HTMLElement | null;
-        if (!target?.closest(".app-card-menu, .app-card-more")) {
-          closeMenus();
-        }
-      }}
     >
       <div
         className="dialog-card apps-launchpad"
@@ -513,27 +505,16 @@ export function AppsLaunchpad({
                 const dev = isDevApp(app);
                 const running = app.status === "running";
                 const glyph = glyphFor(app);
-                const menuOpen = menuKey === app.key;
                 const busy = busyKey === app.key;
+                const description =
+                  app.description || t("apps.emptyDescription");
                 return (
                   <article
                     key={app.key}
                     className="app-card"
                     data-channel={app.channel}
                     data-status={app.status}
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      setMenuKey(app.key);
-                    }}
                   >
-                    {dev ? (
-                      <span
-                        className="app-dev-badge app-card-dev"
-                        title={t("apps.dev")}
-                      >
-                        {t("apps.dev")}
-                      </span>
-                    ) : null}
                     <button
                       type="button"
                       className="app-card-icon"
@@ -544,13 +525,18 @@ export function AppsLaunchpad({
                       {glyph ?? <Puzzle size={22} strokeWidth={1.6} aria-hidden="true" />}
                     </button>
                     <div className="app-card-main">
-                      <div className="app-card-name" title={app.name}>
-                        {app.name}
-                      </div>
-                      <div className="app-card-desc" title={app.description}>
-                        {app.description || t("apps.emptyDescription")}
-                      </div>
-                      <div className="app-card-meta">
+                      <div className="app-card-title-row">
+                        <span className="app-card-name" title={app.name}>
+                          {app.name}
+                        </span>
+                        {dev ? (
+                          <span
+                            className="app-dev-badge"
+                            title={t("apps.dev")}
+                          >
+                            {t("apps.dev")}
+                          </span>
+                        ) : null}
                         <span
                           className="app-status-pill"
                           data-status={app.status}
@@ -565,18 +551,21 @@ export function AppsLaunchpad({
                           </span>
                         ) : null}
                       </div>
+                      <div className="app-card-desc" title={description}>
+                        {description}
+                      </div>
                       {app.error ? (
                         <div className="app-card-error" title={app.error}>
                           {app.error}
                         </div>
                       ) : null}
                     </div>
-                    <div className="app-card-footer">
+                    <div className="app-card-actions">
                       <button
                         type="button"
-                        className="app-card-open"
+                        className="app-card-open apps-primary-btn"
                         onClick={() => onOpenApp(app.key)}
-                        disabled={busy}
+                        disabled={actionsBusy}
                       >
                         <ExternalLink
                           size={13}
@@ -587,83 +576,47 @@ export function AppsLaunchpad({
                       </button>
                       <button
                         type="button"
-                        className="app-card-more"
-                        aria-label={t("apps.menuLabel", { name: app.name })}
-                        aria-haspopup="menu"
-                        aria-expanded={menuOpen}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setMenuKey(menuOpen ? null : app.key);
-                        }}
+                        className="app-card-action"
+                        title={running ? t("apps.stop") : t("apps.start")}
+                        aria-label={running ? t("apps.stop") : t("apps.start")}
+                        aria-busy={busy || undefined}
+                        disabled={actionsBusy}
+                        onClick={() => void runStartStop(app)}
                       >
-                        <MoreHorizontal
-                          size={16}
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
+                        {running ? (
+                          <Square size={15} strokeWidth={1.8} aria-hidden="true" />
+                        ) : (
+                          <Play size={15} strokeWidth={1.8} aria-hidden="true" />
+                        )}
                       </button>
-                    </div>
-                    {menuOpen ? (
-                      <div
-                        className="app-card-menu"
-                        role="menu"
-                        onClick={(event) => event.stopPropagation()}
-                      >
+                      {appExportable(app) ? (
                         <button
                           type="button"
-                          role="menuitem"
+                          className="app-card-action"
+                          title={t("apps.export")}
+                          aria-label={t("apps.export")}
+                          disabled={actionsBusy}
+                          onClick={() => void runExport(app)}
+                        >
+                          <Download size={15} strokeWidth={1.8} aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {appUninstallable(app) ? (
+                        <button
+                          type="button"
+                          className="app-card-action app-card-action-danger"
+                          title={t("apps.uninstall")}
+                          aria-label={t("apps.uninstall")}
+                          disabled={actionsBusy}
                           onClick={() => {
-                            setMenuKey(null);
-                            onOpenApp(app.key);
+                            setPurgeData(false);
+                            setConfirmApp(app);
                           }}
                         >
-                          <ExternalLink size={13} aria-hidden="true" />
-                          <span>{t("apps.open")}</span>
+                          <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
                         </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={busy}
-                          onClick={() => void runStartStop(app)}
-                        >
-                          {running ? (
-                            <Square size={13} aria-hidden="true" />
-                          ) : (
-                            <Play size={13} aria-hidden="true" />
-                          )}
-                          <span>
-                            {running ? t("apps.stop") : t("apps.start")}
-                          </span>
-                        </button>
-                        {appExportable(app) ? (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={busy}
-                            onClick={() => void runExport(app)}
-                          >
-                            <Download size={13} aria-hidden="true" />
-                            <span>{t("apps.export")}</span>
-                          </button>
-                        ) : null}
-                        {appUninstallable(app) ? (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="apps-menu-danger"
-                            disabled={busy}
-                            onClick={() => {
-                              setMenuKey(null);
-                              setPurgeData(false);
-                              setConfirmApp(app);
-                            }}
-                          >
-                            <Trash2 size={13} aria-hidden="true" />
-                            <span>{t("apps.uninstall")}</span>
-                          </button>
-                        ) : null}
-                      </div>
-                    ) : null}
+                      ) : null}
+                    </div>
                   </article>
                 );
               })}

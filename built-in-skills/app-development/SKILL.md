@@ -133,16 +133,17 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
     ready. `path` must start with `/`. Default `timeoutMs` is 10000.
   - `dependsOn`: other service ids; started in topological order. Unknown ids,
     self-deps, and cycles fail.
-- `host`: `{ "pty": true }`, `{ "browser": true }`, `{ "library": true }`
-  are reserved for bundled built-in release apps (found in `built-in-apps/`).
-  Ordinary directory install, ZIP import, replace, dev apps and rescans can
-  never gain host permissions: public `host.pty` / `host.browser` /
-  `host.library` or `command: "host"` is rejected. `command: "host"` MCP
-  servers must be named exactly `pty`, `browser` or `library` and match the
-  declared `host.<kind>=true`. At runtime the host also verifies the trusted
-  bundled id list, release key, `.builtin` marker and declaration; a same-name
-  ordinary app never gets host permissions and is reported only as a
-  diagnostic.
+- `host`: `{ "pty": true }`, `{ "browser": true }`, `{ "library": true }`,
+  `{ "tasks": true }` are reserved for bundled built-in release apps (found in
+  `built-in-apps/`). Ordinary directory install, ZIP import, replace, dev apps
+  and rescans can never gain host permissions: public `host.pty` /
+  `host.browser` / `host.library` / `host.tasks` or `command: "host"` is
+  rejected. `command: "host"` MCP servers must be named exactly `pty`,
+  `browser`, `library` or `tasks` and match the declared
+  `host.<kind>=true`. At runtime the host also verifies the trusted bundled id
+  list, release key, `.builtin` marker and declaration; a same-name ordinary
+  app (including one whose string id is `tasks`) never gets host permissions
+  and is reported only as a diagnostic.
 - `mcp`: stdio MCP servers the running app exposes:
   - `{ "name": "tools", "command": "node", "args": ["mcp/server.js"], "env": {}, "managed": true }`
   - `name` unique and non-empty; `command` non-empty; `managed` defaults to
@@ -196,18 +197,32 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
 - **Read-only host settings**: GET a snapshot and subscribe over SSE. Write
   methods return 405.
 - **Built-in host capabilities**: only bundled built-in apps may declare
-  `host.pty` / `host.browser` / `host.library` and `command: "host"`. The built-in
-  Browser app (`release:browser`) exposes a task-scoped host Browser MCP
-  (local Edge/Chrome, never a downloaded Chromium) and the built-in Library app
-  (`release:library`) exposes shared KB documents/artifacts plus a focus-only
-  host MCP. Ordinary apps must use real stdio MCP servers.
+  `host.pty` / `host.browser` / `host.library` / `host.tasks` and
+  `command: "host"`. The built-in Browser app (`release:browser`) exposes a
+  task-scoped host Browser MCP (local Edge/Chrome, never a downloaded
+  Chromium); the built-in Library app (`release:library`) exposes shared KB
+  documents/artifacts plus a focus-only host MCP; and the built-in Tasks app
+  (`release:tasks`) is a read-only cross-session task board/mind map whose
+  host MCP `mcp__app-tasks-tasks__focus({taskId?: integer})` only brings
+  Tasks forward and optionally focuses an existing task id in the host
+  `TaskPreview` (it never returns or writes task text, checklists, history,
+  tokens or URLs). Ordinary apps must use real stdio MCP servers.
 - There is no other hidden protocol. Do not invent settings writes, arbitrary
   filesystem APIs, wildcard CORS, token forwarding to pages, or host-control
-  endpoints. Host Browser/Library routes live under
-  `/apps/release/{id}/browser/...` and `/apps/release/{id}/library/...` and are
-  protected by per-run access tokens delivered in the iframe URL fragment
-  (`#browserAccess=...` / `#libraryAccess=...`) and sent in dedicated headers;
-  they never fall through to static files or service proxies.
+  endpoints. Host Browser/Library/Tasks routes live under
+  `/apps/release/{id}/browser/...`, `/apps/release/{id}/library/...` and
+  `/apps/release/{id}/tasks/{board,events}` (plus the shared
+  `/apps/release/{id}/focus` long-poll) and are protected by per-run access
+  tokens delivered in the iframe URL fragment (`#browserAccess=...` /
+  `#libraryAccess=...` / `#tasksAccess=...`) and sent in dedicated headers
+  (`x-browser-access` / `x-library-access` / `x-tasks-access`); they never
+  fall through to static files or service proxies. Tasks snapshot scope is
+  read-only across sessions: all tasks plus only referenced classes/sub-agents
+  and each child session's latest non-empty `todo_write` checklist (unknown
+  todo statuses never count as completed); no task CRUD, no writes, no
+  standalone detail page. The Tasks iframe consumes `xgrass.tasksActive` and
+  sends `xgrass.openTaskPreview {taskId, focusSeq?}` to its parent; only the
+  selected trusted iframe from the matching origin may do so.
 
 ## 5. How the app talks to the host
 
@@ -647,14 +662,17 @@ task's own `dev` apps.
   guess ids or create a user tab for a missing worker session. `alive` only
   proves the shell process is alive; it does not prove a command completed and
   an unconfirmed exit code is unknown.
-- Host capabilities (`host.pty`, `host.browser`, `host.library`,
+- Host capabilities (`host.pty`, `host.browser`, `host.library`, `host.tasks`,
   `command: "host"`, `/pty` routes) are reserved for bundled built-in apps.
   Ordinary apps must use real stdio MCP servers. The built-in Library app
   reuses the same knowledge base and exposes only focus to workers; the
-  built-in Browser app is the one host CDP automation surface (local engine
-  only). Never add these permissions to a normal app.
-- Built-in apps (`.builtin` marker, for example Terminal, Library, Browser)
-  cannot be uninstalled, exported, or replaced by a directory/zip install.
+  built-in Tasks app exposes only a read-only snapshot/events/focus surface
+  and a focus-only host MCP (no task writes or CRUD); the built-in Browser app
+  is the one host CDP automation surface (local engine only). Never add these
+  permissions to a normal app.
+- Built-in apps (`.builtin` marker, for example Terminal, Library, Tasks,
+  Browser) cannot be uninstalled, exported, or replaced by a directory/zip
+  install.
 - Do not write `$XGRASS_HOME/apps`, release roots, or `.xgrass-chat` skills
   from the shell. Use the `app` tool and the task workspace.
 - Install/import/replace checks `xgrassChatVersionRequirement` (host version),
@@ -795,8 +813,8 @@ tasks/{taskId}/apps/hello-app/
    responses) and the static page calls it from its gateway origin.
 3. For worker capability, ship a real stdio MCP server under `app/` and list
    it in `mcp`. Do not use `command: "host"` or `host.pty` / `host.browser` /
-   `host.library` in an ordinary app; host capabilities are reserved for
-   bundled built-ins.
+   `host.library` / `host.tasks` in an ordinary app; host capabilities are
+   reserved for bundled built-ins.
 4. Reinstall with
    `{"action":"install","source":"apps/hello-app","replace":true}` and start
    with `{"action":"start","key":"dev:{taskId}:hello-app"}`. Use `open` to show

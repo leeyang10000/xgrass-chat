@@ -1,0 +1,1197 @@
+//! Host Tasks bridge for the built-in read-only Tasks app.
+//!
+//! The snapshot is a strict projection of the orchestration tables
+//! (`tasks`, referenced `classes` and `sub_agents`) plus each task's most
+//! recent non-empty `todo_write` checklist read from its child session log.
+//! Nothing here mutates tasks or exposes prompts, routes, history or tokens.
+//! Child history extraction is cached per session and verified against the
+//! session log path plus file length/mtime so unchanged refreshes do not
+//! re-parse JSONL/zstd logs.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+use xgrass_app::{codes, AppError, AppKey, AppTasksHost};
+use xgrass_harness::llm::{ContentBlock, Message, ToolSchema};
+use xgrass_harness::session::{log_path, read_session_events, SessionEvent, SessionStoreConfig};
+use xgrass_harness::tool::{DynamicTools, Tool, ToolContext, ToolOutcome};
+
+use crate::agent_class::{ClassStore, TaskFilter};
+use crate::events::ChatEvent;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TasksConfig {
+    data_dir: PathBuf,
+    workdir: PathBuf,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct CacheEntry {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    todos: Vec<Value>,
+}
+
+struct TodoCache {
+    entries: HashMap<String, CacheEntry>,
+    locks: HashMap<String, Arc<Mutex<()>>>,
+}
+
+impl TodoCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            locks: HashMap::new(),
+        }
+    }
+}
+
+/// Shared host bridge implementing [`AppTasksHost`]. Core attaches one
+/// instance to the app manager and reuses it across runtime rebuilds.
+pub(crate) struct TasksHost {
+    classes: ClassStore,
+    config: RwLock<TasksConfig>,
+    cache: Arc<Mutex<TodoCache>>,
+    invalidate_tx: broadcast::Sender<()>,
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    parse_count: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for TasksHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TasksHost").finish_non_exhaustive()
+    }
+}
+
+impl Drop for TasksHost {
+    fn drop(&mut self) {
+        if let Ok(mut listener) = self.listener.lock() {
+            if let Some(handle) = listener.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl TasksHost {
+    pub(crate) fn new(
+        classes: ClassStore,
+        data_dir: PathBuf,
+        workdir: PathBuf,
+        events: broadcast::Sender<ChatEvent>,
+    ) -> Self {
+        let (invalidate_tx, _) = broadcast::channel(64);
+        let mut receiver = events.subscribe();
+        let sender = invalidate_tx.clone();
+        let listener = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            handle.spawn(async move {
+                let mut pending_deadline: Option<tokio::time::Instant> = None;
+                loop {
+                    if let Some(deadline) = pending_deadline {
+                        tokio::select! {
+                            event = receiver.recv() => {
+                                match event {
+                                    Ok(event) if event_invalidates_tasks(&event) => {
+                                        // Keep the original deadline so a burst
+                                        // coalesces into one signal and cannot
+                                        // postpone it indefinitely.
+                                        let _ = &deadline;
+                                    }
+                                    Ok(_) => {}
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                            _ = tokio::time::sleep_until(deadline) => {
+                                let _ = sender.send(());
+                                pending_deadline = None;
+                            }
+                        }
+                    } else {
+                        match receiver.recv().await {
+                            Ok(event) if event_invalidates_tasks(&event) => {
+                                pending_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(120));
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            })
+        });
+        Self {
+            classes,
+            config: RwLock::new(TasksConfig { data_dir, workdir }),
+            cache: Arc::new(Mutex::new(TodoCache::new())),
+            invalidate_tx,
+            listener: Mutex::new(listener),
+            parse_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Configuration rebuild: update the session root/workdir and drop cached
+    /// checklists when either path changes. The event listener is reused, so a
+    /// rebuild never doubles subscriptions.
+    pub(crate) fn update_config(&self, data_dir: &Path, workdir: &Path) {
+        let mut changed = false;
+        {
+            let mut config = self.config.write().expect("tasks config lock");
+            if config.data_dir != data_dir || config.workdir != workdir {
+                config.data_dir = data_dir.to_path_buf();
+                config.workdir = workdir.to_path_buf();
+                changed = true;
+            }
+        }
+        if changed {
+            let mut cache = self.cache.lock().expect("tasks cache lock");
+            cache.entries.clear();
+        }
+    }
+
+    pub(crate) fn task_exists(&self, task_id: i64) -> Result<bool, AppError> {
+        self.classes.task_exists(task_id).map_err(|error| {
+            AppError::new(
+                codes::SERVICE_FAILED,
+                format!("read task {task_id}: {error}"),
+            )
+        })
+    }
+
+    pub(crate) async fn board_snapshot(&self) -> Result<Value, AppError> {
+        let config = self.config.read().expect("tasks config lock").clone();
+        let classes = self.classes.clone();
+        let cache = self.cache.clone();
+        let parse_count = self.parse_count.clone();
+        tokio::task::spawn_blocking(move || build_board(&classes, &config, &cache, &parse_count))
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    codes::SERVICE_FAILED,
+                    format!("tasks snapshot task failed: {error}"),
+                )
+            })?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_count(&self) -> usize {
+        self.parse_count.load(Ordering::SeqCst)
+    }
+}
+
+impl AppTasksHost for TasksHost {
+    fn board<'a>(
+        &'a self,
+        _app_key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>> {
+        Box::pin(self.board_snapshot())
+    }
+
+    fn subscribe_changes(&self, _app_key: &str) -> Result<broadcast::Receiver<()>, AppError> {
+        Ok(self.invalidate_tx.subscribe())
+    }
+}
+
+fn event_invalidates_tasks(event: &ChatEvent) -> bool {
+    match event {
+        ChatEvent::Subagent { agent } => match agent.get("event").and_then(Value::as_str) {
+            None | Some("") => true,
+            Some(
+                "waiting-user"
+                | "question-answered"
+                | "question-unanswered"
+                | "interrupted"
+                | "message",
+            ) => true,
+            Some("tool-end") => {
+                let tool = agent.get("tool").and_then(Value::as_str).unwrap_or("");
+                tool == "todo_write"
+                    || agent
+                        .get("details")
+                        .and_then(|details| details.get("todos"))
+                        .is_some_and(Value::is_array)
+            }
+            Some(_) => false,
+        },
+        ChatEvent::SubagentSettled { .. } | ChatEvent::SubagentSummary { .. } => true,
+        ChatEvent::ToolEnd { tool_name, .. } => matches!(
+            tool_name.as_str(),
+            "dispatch_task" | "send_subagent" | "sub_agent" | "agent_class"
+        ),
+        _ => false,
+    }
+}
+
+fn build_board(
+    classes: &ClassStore,
+    config: &TasksConfig,
+    cache: &Arc<Mutex<TodoCache>>,
+    parse_count: &Arc<AtomicUsize>,
+) -> Result<Value, AppError> {
+    let tasks = classes
+        .list_tasks(TaskFilter::default())
+        .map_err(|error| AppError::new(codes::SERVICE_FAILED, format!("read tasks: {error}")))?;
+    let all_classes = classes
+        .list_classes()
+        .map_err(|error| AppError::new(codes::SERVICE_FAILED, format!("read classes: {error}")))?;
+    let all_sub_agents = classes.list_sub_agents().map_err(|error| {
+        AppError::new(codes::SERVICE_FAILED, format!("read sub-agents: {error}"))
+    })?;
+    let class_by_id: HashMap<i64, _> = all_classes
+        .into_iter()
+        .map(|class| (class.id, class))
+        .collect();
+    let sub_by_id: HashMap<i64, _> = all_sub_agents
+        .into_iter()
+        .map(|sub| (sub.id, sub))
+        .collect();
+
+    let store = SessionStoreConfig::new(config.data_dir.join("sessions"));
+    let cwd = config.workdir.to_string_lossy().into_owned();
+    let mut referenced_classes: BTreeMap<i64, Value> = BTreeMap::new();
+    let mut referenced_subs: BTreeMap<i64, Value> = BTreeMap::new();
+    let mut tasks_out = Vec::with_capacity(tasks.len());
+
+    for task in tasks {
+        referenced_classes.entry(task.class_id).or_insert_with(|| {
+            let name = class_by_id
+                .get(&task.class_id)
+                .map(|class| class.name.clone())
+                .unwrap_or_else(|| format!("class {}", task.class_id));
+            json!({ "id": task.class_id, "name": name })
+        });
+        referenced_subs.entry(task.sub_agent_id).or_insert_with(|| {
+            match sub_by_id.get(&task.sub_agent_id) {
+                Some(sub) => json!({
+                    "id": sub.id,
+                    "classId": sub.class_id,
+                    "name": sub.name,
+                    "status": sub.status,
+                }),
+                None => json!({
+                    "id": task.sub_agent_id,
+                    "classId": task.class_id,
+                    "name": format!("sub-agent {}", task.sub_agent_id),
+                    "status": "deleted",
+                }),
+            }
+        });
+        let todos = match task.session_id.as_deref() {
+            Some(session_id) if !session_id.is_empty() => {
+                load_todos_cached(&store, &cwd, cache, parse_count, session_id, task.id)
+            }
+            _ => Vec::new(),
+        };
+        tasks_out.push(json!({
+            "id": task.id,
+            "classId": task.class_id,
+            "subAgentId": task.sub_agent_id,
+            "task": task.task,
+            "status": task.status,
+            "createdAt": task.created_at,
+            "updatedAt": task.updated_at,
+            "todos": todos,
+        }));
+    }
+
+    Ok(json!({
+        "classes": referenced_classes.into_values().collect::<Vec<_>>(),
+        "subAgents": referenced_subs.into_values().collect::<Vec<_>>(),
+        "tasks": tasks_out,
+    }))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn load_todos_cached(
+    store: &SessionStoreConfig,
+    cwd: &str,
+    cache: &Arc<Mutex<TodoCache>>,
+    parse_count: &Arc<AtomicUsize>,
+    session_id: &str,
+    task_id: i64,
+) -> Vec<Value> {
+    let path = log_path(store, Some(cwd), session_id);
+    let session_lock = {
+        let mut guard = cache.lock().expect("tasks cache lock");
+        guard
+            .locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _session_guard = session_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let stamp = file_stamp(&path);
+    {
+        let guard = cache.lock().expect("tasks cache lock");
+        if let Some(entry) = guard.entries.get(session_id) {
+            if entry.path == path && entry.stamp == stamp {
+                return entry.todos.clone();
+            }
+        }
+    }
+    // Never hold the cache lock (or a SQLite lock) across session file I/O.
+    let todos = match read_session_events(store, Some(cwd), session_id) {
+        Ok((_header, events)) => {
+            parse_count.fetch_add(1, Ordering::SeqCst);
+            extract_latest_todos(&events, task_id)
+        }
+        Err(_) => Vec::new(),
+    };
+    let stamp_after = file_stamp(&path);
+    {
+        let mut guard = cache.lock().expect("tasks cache lock");
+        guard.entries.insert(
+            session_id.to_string(),
+            CacheEntry {
+                path,
+                stamp: stamp_after,
+                todos: todos.clone(),
+            },
+        );
+    }
+    todos
+}
+
+/// Mirror `TaskPreview.tsx::latestTodos`: walk backwards for the newest
+/// executed `todo_write` whose checklist has at least one item with a string
+/// `content`. `details` is `tool/result.meta.todos`, with the legacy
+/// `todo/write` event immediately after a meta-less result as fallback.
+pub(crate) fn extract_latest_todos(events: &[SessionEvent], task_id: i64) -> Vec<Value> {
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    for event in events {
+        if event.kind != "assistant/message" {
+            continue;
+        }
+        let Some(message) = event.data.get("message") else {
+            continue;
+        };
+        let Ok(Message::Assistant { content, .. }) =
+            serde_json::from_value::<Message>(message.clone())
+        else {
+            continue;
+        };
+        for block in content {
+            if let ContentBlock::ToolCall { id, name, .. } = block {
+                call_names.insert(id, name);
+            }
+        }
+    }
+    let by_seq: HashMap<u64, &SessionEvent> =
+        events.iter().map(|event| (event.seq, event)).collect();
+    for event in events.iter().rev() {
+        if event.kind != "tool/result" {
+            continue;
+        }
+        let Some(message) = event.data.get("message") else {
+            continue;
+        };
+        let Ok(Message::Tool { tool_call_id, .. }) =
+            serde_json::from_value::<Message>(message.clone())
+        else {
+            continue;
+        };
+        if call_names.get(&tool_call_id).map(String::as_str) != Some("todo_write") {
+            continue;
+        }
+        let meta = event.data.get("meta");
+        let mut raw = meta.and_then(|meta| meta.get("todos"));
+        if meta.is_none() {
+            if let Some(next) = by_seq.get(&(event.seq + 1)) {
+                if next.kind == "todo/write" {
+                    raw = next.data.get("todos");
+                }
+            }
+        }
+        let Some(items) = raw.and_then(Value::as_array) else {
+            continue;
+        };
+        let mut todos = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let Some(content) = object.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{task_id}-{index}"));
+            let status = object
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|status| !status.is_empty())
+                .unwrap_or("pending");
+            todos.push(json!({
+                "id": id,
+                "content": content,
+                "status": status,
+            }));
+        }
+        if !todos.is_empty() {
+            return todos;
+        }
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Tasks host MCP provider: only `focus`
+
+pub(crate) struct TasksMcpProvider {
+    pub(crate) manager: Arc<xgrass_app::AppManager>,
+    pub(crate) app_key: AppKey,
+    pub(crate) server: String,
+    pub(crate) tasks: Arc<TasksHost>,
+    pub(crate) events: broadcast::Sender<ChatEvent>,
+}
+
+impl TasksMcpProvider {
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        vec![format!("mcp__{}__focus", self.server)]
+    }
+}
+
+impl DynamicTools for TasksMcpProvider {
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(TasksFocusTool {
+            manager: self.manager.clone(),
+            app_key: self.app_key.clone(),
+            server: self.server.clone(),
+            tasks: self.tasks.clone(),
+            events: self.events.clone(),
+        })]
+    }
+}
+
+struct TasksFocusTool {
+    manager: Arc<xgrass_app::AppManager>,
+    app_key: AppKey,
+    server: String,
+    tasks: Arc<TasksHost>,
+    events: broadcast::Sender<ChatEvent>,
+}
+
+#[async_trait]
+impl Tool for TasksFocusTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            format!("mcp__{}__focus", self.server),
+            "Show the built-in Tasks panel and optionally focus one task by numeric id. Display only: it never returns task text, checklists, history or access tokens.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "taskId": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Positive task id to focus; omit to just bring the Tasks panel forward."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        )
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let name = format!("mcp__{}__focus", self.server);
+        let Some(object) = args.as_object() else {
+            return ToolOutcome::failure(&name, "INVALID_ARGUMENTS", "arguments must be an object");
+        };
+        if let Some(unknown) = object.keys().find(|key| key.as_str() != "taskId") {
+            return ToolOutcome::failure(
+                &name,
+                "INVALID_ARGUMENTS",
+                format!("unknown argument {unknown:?}"),
+            );
+        }
+        let task_id = match object.get("taskId") {
+            None => None,
+            Some(value) => match value.as_i64() {
+                Some(id) if id > 0 => Some(id),
+                _ => {
+                    return ToolOutcome::failure(
+                        &name,
+                        "INVALID_ARGUMENTS",
+                        "taskId must be a positive integer",
+                    )
+                }
+            },
+        };
+        if let Some(id) = task_id {
+            match self.tasks.task_exists(id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return ToolOutcome::failure(
+                        &name,
+                        "NOT_FOUND",
+                        format!("task {id} does not exist"),
+                    )
+                }
+                Err(error) => return ToolOutcome::failure(&name, error.code, error.message),
+            }
+        }
+        // Worker open path first: show_running_app publishes the generic `app`
+        // intent and emits the worker `app-open`. Only after that succeeds do
+        // we publish the task intent, so the generic intent never overwrites it.
+        if let Err(error) = crate::apps::show_running_app_record(
+            &self.manager,
+            &self.events,
+            &self.app_key,
+            Some("worker"),
+        ) {
+            return ToolOutcome::failure(&name, error.code, error.message);
+        }
+        if let Some(id) = task_id {
+            match self
+                .manager
+                .publish_focus(&self.app_key, "task", &id.to_string())
+            {
+                Ok(seq) => {
+                    ToolOutcome::success(format!("Tasks focus requested (seq {seq}) for task {id}"))
+                }
+                Err(error) => ToolOutcome::failure(&name, error.code, error.message),
+            }
+        } else {
+            ToolOutcome::success("Tasks focus requested".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::events::ChatEvent;
+    use xgrass_harness::session::log_path as session_log_path;
+    use xgrass_harness::session::{AppendOptions, Session, SessionHeader, SurfaceOp};
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "xgrass-tasks-host-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn test_session_config(root: &Path) -> SessionStoreConfig {
+        SessionStoreConfig::new(root.join("data/sessions"))
+    }
+
+    fn write_child_session(root: &Path, workdir: &Path, session_id: &str, turns: &[Value]) {
+        let store = test_session_config(root);
+        let header = SessionHeader::new(session_id, Some(workdir.to_string_lossy().into_owned()));
+        let mut session = Session::create(store, header).unwrap();
+        for turn in turns {
+            let call_id = format!("{session_id}-call-{}", uuid::Uuid::new_v4().simple());
+            let message = Message::assistant(
+                vec![ContentBlock::ToolCall {
+                    id: call_id.clone(),
+                    name: "todo_write".into(),
+                    arguments: "{}".into(),
+                }],
+                "worker",
+                "model",
+            );
+            session
+                .append_surface(
+                    "assistant/message",
+                    json!({ "stopReason": "tool", "message": message }),
+                    SurfaceOp::Append,
+                )
+                .unwrap();
+            match turn.get("kind").and_then(Value::as_str) {
+                Some("meta") => {
+                    session
+                        .append(
+                            "tool/result",
+                            json!({
+                                "message": Message::tool_result(&call_id, vec![ContentBlock::text("ok")], false),
+                                "meta": { "todos": turn["todos"] },
+                            }),
+                            AppendOptions::default(),
+                        )
+                        .unwrap();
+                }
+                Some("legacy") => {
+                    session
+                        .append(
+                            "tool/result",
+                            json!({
+                                "message": Message::tool_result(&call_id, vec![ContentBlock::text("ok")], false),
+                            }),
+                            AppendOptions::default(),
+                        )
+                        .unwrap();
+                    session
+                        .append(
+                            "todo/write",
+                            json!({ "todos": turn["todos"] }),
+                            AppendOptions::default(),
+                        )
+                        .unwrap();
+                }
+                Some("empty") => {
+                    session
+                        .append(
+                            "tool/result",
+                            json!({
+                                "message": Message::tool_result(&call_id, vec![ContentBlock::text("ok")], false),
+                                "meta": { "todos": [] },
+                            }),
+                            AppendOptions::default(),
+                        )
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        drop(session);
+    }
+
+    fn make_manager(root: &Path) -> (Arc<AppTasksHostBox>, ClassStore) {
+        let workdir = root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let db = Db::open(&root.join("data/xgrass.db")).unwrap();
+        let classes = ClassStore::new(db);
+        let (events, _) = broadcast::channel(64);
+        let host = Arc::new(TasksHost::new(
+            classes.clone(),
+            root.join("data"),
+            workdir,
+            events,
+        ));
+        (Arc::new(AppTasksHostBox(host)), classes)
+    }
+
+    // Small wrapper so tests can keep the concrete parser counter.
+    struct AppTasksHostBox(Arc<TasksHost>);
+
+    #[tokio::test]
+    async fn empty_database_returns_empty_arrays_and_database_shape() {
+        let root = temp_root("empty");
+        let (host, _classes) = make_manager(&root);
+        let board = host.0.board_snapshot().await.unwrap();
+        assert_eq!(board["classes"], json!([]));
+        assert_eq!(board["subAgents"], json!([]));
+        assert_eq!(board["tasks"], json!([]));
+        assert!(board.get("data").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn snapshot_projects_cross_session_tasks_with_missing_parents_and_whitelisted_fields() {
+        let root = temp_root("snapshot");
+        let (host, classes) = make_manager(&root);
+        let class = classes
+            .create_class("Research", "desc", "secret prompt", vec![], vec![], vec![])
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "Reader").unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "核对资料", None)
+            .unwrap();
+        let orphan = classes.create_task(999, 888, "orphan task", None).unwrap();
+        // Shared parent with another task.
+        let second = classes
+            .create_task(class.id, sub.id, "second task", None)
+            .unwrap();
+        classes.set_task_session(task.id, "child-a").unwrap();
+        let _ = (task, orphan, second);
+
+        let board = host.0.board_snapshot().await.unwrap();
+        let tasks = board["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+        // Ascending id order.
+        let ids: Vec<i64> = tasks
+            .iter()
+            .map(|task| task["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        // Only projection fields are present.
+        let mut keys: Vec<&str> = tasks[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "classId",
+                "createdAt",
+                "id",
+                "status",
+                "subAgentId",
+                "task",
+                "todos",
+                "updatedAt"
+            ]
+        );
+        // Only referenced classes/sub-agents, sorted, deduped.
+        assert_eq!(
+            board["classes"],
+            json!([{ "id": 1, "name": "Research" }, { "id": 999, "name": "class 999" }])
+        );
+        assert_eq!(
+            board["subAgents"],
+            json!([
+                { "id": 1, "classId": 1, "name": "Reader", "status": "sleeping" },
+                { "id": 888, "classId": 999, "name": "sub-agent 888", "status": "deleted" }
+            ])
+        );
+        let text = serde_json::to_string(&board).unwrap();
+        assert!(!text.contains("secret prompt"));
+        assert!(!text.contains("desc"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn todos_follow_latest_valid_todo_write_meta_and_legacy_fallback() {
+        let root = temp_root("todos");
+        let (host, classes) = make_manager(&root);
+        let class = classes
+            .create_class("c", "", "", vec![], vec![], vec![])
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "w").unwrap();
+        let now = classes
+            .create_task(class.id, sub.id, "multi", None)
+            .unwrap();
+        let legacy = classes
+            .create_task(class.id, sub.id, "legacy", None)
+            .unwrap();
+        let empty_fallback = classes
+            .create_task(class.id, sub.id, "fallback", None)
+            .unwrap();
+        let bad = classes.create_task(class.id, sub.id, "bad", None).unwrap();
+        let workdir = root.join("work");
+        classes.set_task_session(now.id, "s-now").unwrap();
+        classes.set_task_session(legacy.id, "s-legacy").unwrap();
+        classes
+            .set_task_session(empty_fallback.id, "s-fallback")
+            .unwrap();
+        classes.set_task_session(bad.id, "s-missing").unwrap();
+        write_child_session(
+            &root,
+            &workdir,
+            "s-now",
+            &[
+                json!({ "kind": "meta", "todos": [{ "id": "a", "content": "old", "status": "completed" }] }),
+                json!({ "kind": "empty", "todos": [] }),
+                json!({ "kind": "meta", "todos": [
+                    { "id": "x", "content": "first", "status": "completed" },
+                    { "content": "no id", "status": "weird" },
+                    "bad item"
+                ] }),
+            ],
+        );
+        write_child_session(
+            &root,
+            &workdir,
+            "s-legacy",
+            &[json!({ "kind": "legacy", "todos": [
+                { "id": "l1", "content": "legacy item", "status": "in_progress" }
+            ] })],
+        );
+        write_child_session(
+            &root,
+            &workdir,
+            "s-fallback",
+            &[
+                json!({ "kind": "meta", "todos": [{ "id": "m", "content": "valid meta", "status": "pending" }] }),
+                json!({ "kind": "meta", "todos": [{ "content": 123 }] }),
+            ],
+        );
+
+        let board = host.0.board_snapshot().await.unwrap();
+        let by_id = |id: i64| -> Value {
+            board["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|task| task["id"].as_i64() == Some(id))
+                .cloned()
+                .unwrap()
+        };
+        let now_todos = by_id(now.id)["todos"].as_array().unwrap().clone();
+        assert_eq!(now_todos.len(), 2);
+        assert_eq!(now_todos[0]["id"], "x");
+        assert_eq!(now_todos[0]["status"], "completed");
+        assert_eq!(now_todos[1]["id"], format!("{}-1", now.id));
+        assert_eq!(now_todos[1]["content"], "no id");
+        assert_eq!(now_todos[1]["status"], "weird");
+        // Legacy fallback uses todo/write after meta-less result.
+        assert_eq!(by_id(legacy.id)["todos"][0]["content"], "legacy item");
+        // All-invalid checklist falls back to the older valid one.
+        assert_eq!(
+            by_id(empty_fallback.id)["todos"][0]["content"],
+            "valid meta"
+        );
+        // Missing session log yields an empty list without failing others.
+        assert_eq!(by_id(bad.id)["todos"], json!([]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn unchanged_refresh_reuses_cached_history_and_file_change_reparses() {
+        let root = temp_root("cache");
+        let (host, classes) = make_manager(&root);
+        let class = classes
+            .create_class("c", "", "", vec![], vec![], vec![])
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "w").unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "cached", None)
+            .unwrap();
+        let workdir = root.join("work");
+        classes.set_task_session(task.id, "s-cache").unwrap();
+        write_child_session(
+            &root,
+            &workdir,
+            "s-cache",
+            &[json!({ "kind": "meta", "todos": [
+                { "id": "a", "content": "one", "status": "pending" }
+            ] })],
+        );
+        assert_eq!(host.0.parse_count(), 0);
+        let first = host.0.board_snapshot().await.unwrap();
+        assert_eq!(first["tasks"][0]["todos"][0]["content"], "one");
+        assert_eq!(host.0.parse_count(), 1);
+        let second = host.0.board_snapshot().await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            host.0.parse_count(),
+            1,
+            "unchanged refresh must not re-parse history"
+        );
+
+        // Updating only the todo in the same child session is picked up even
+        // though the task row's updatedAt did not change.
+        let store = test_session_config(&root);
+        let path = session_log_path(&store, Some(&workdir.to_string_lossy()), "s-cache");
+        let mut session =
+            Session::open(store, Some(&workdir.to_string_lossy()), "s-cache").unwrap();
+        let events = session.events().to_vec();
+        let mut call_id = String::new();
+        for event in events.iter().rev() {
+            if event.kind == "assistant/message" {
+                if let Some(message) = event.data.get("message") {
+                    if let Ok(Message::Assistant { content, .. }) =
+                        serde_json::from_value::<Message>(message.clone())
+                    {
+                        if let Some(ContentBlock::ToolCall { id, .. }) = content.last() {
+                            call_id = id.clone();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        session
+            .append_surface(
+                "assistant/message",
+                json!({
+                    "stopReason": "tool",
+                    "message": Message::assistant(
+                        vec![ContentBlock::ToolCall { id: "c-new".into(), name: "todo_write".into(), arguments: "{}".into() }],
+                        "worker",
+                        "model",
+                    ),
+                }),
+                SurfaceOp::Append,
+            )
+            .unwrap();
+        let _ = call_id;
+        session
+            .append(
+                "tool/result",
+                json!({
+                    "message": Message::tool_result("c-new", vec![ContentBlock::text("ok")], false),
+                    "meta": { "todos": [{ "id": "a", "content": "changed content longer", "status": "completed" }] },
+                }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        drop(session);
+        assert!(path.exists());
+        let third = host.0.board_snapshot().await.unwrap();
+        assert_eq!(
+            third["tasks"][0]["todos"][0]["content"],
+            "changed content longer"
+        );
+        assert_eq!(third["tasks"][0]["todos"][0]["status"], "completed");
+        assert_eq!(host.0.parse_count(), 2);
+
+        // Configuration switch (workdir) invalidates cached checklists.
+        let other_work = root.join("work2");
+        std::fs::create_dir_all(&other_work).unwrap();
+        host.0.update_config(&root.join("data"), &other_work);
+        let fourth = host.0.board_snapshot().await.unwrap();
+        assert_eq!(fourth["tasks"][0]["todos"], json!([]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn tasks_focus_mcp_validates_arguments_opens_worker_ui_and_publishes_final_intent() {
+        let root = temp_root("mcp");
+        let workdir = root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let builtin = root.join("builtin");
+        let app = builtin.join("tasks").join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "tasks",
+                "name": "Tasks",
+                "version": "0.1.0",
+                "channel": "release",
+                "category": "system",
+                "multiInstance": false,
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "tasks": true },
+                "mcp": [{ "name": "tasks", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>tasks</h1>").unwrap();
+        let manager = xgrass_app::AppManager::start_with_gateway(
+            xgrass_app::AppConfig::new(root.join("home/apps"), workdir.clone())
+                .with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        let db = Db::open(&root.join("data/xgrass.db")).unwrap();
+        let classes = ClassStore::new(db);
+        let class = classes
+            .create_class("Research", "", "", vec![], vec![], vec![])
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "Reader").unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "secret task text", None)
+            .unwrap();
+        let (chat_events, _) = broadcast::channel(64);
+        let tasks = Arc::new(TasksHost::new(
+            classes.clone(),
+            root.join("data"),
+            workdir.clone(),
+            chat_events.clone(),
+        ));
+        manager.attach_tasks(tasks.clone());
+        let key = AppKey::release("tasks");
+        manager.start(&key).await.unwrap();
+        let provider = TasksMcpProvider {
+            manager: manager.clone(),
+            app_key: key.clone(),
+            server: "app-tasks-tasks".into(),
+            tasks,
+            events: chat_events.clone(),
+        };
+        let mut chat_rx = chat_events.subscribe();
+        assert_eq!(
+            provider.tool_names(),
+            vec!["mcp__app-tasks-tasks__focus".to_string()]
+        );
+        let tools = provider.tools();
+        assert_eq!(tools.len(), 1);
+        let tool = tools[0].clone();
+        let schema = tool.schema();
+        assert_eq!(schema.name, "mcp__app-tasks-tasks__focus");
+        assert_eq!(schema.parameters["properties"]["taskId"]["type"], "integer");
+        assert_eq!(schema.parameters["additionalProperties"], false);
+        assert!(schema.name.ends_with("__focus"));
+        assert!(!schema.description.contains("write"));
+        let ctx = ToolContext {
+            call_id: "call-1".into(),
+            cwd: workdir.clone(),
+            host: Arc::new(xgrass_harness::host::StdHostFs::new(&workdir)),
+            shell: Arc::new(xgrass_harness::host::StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        };
+
+        // Invalid arguments and missing tasks never open the window or focus.
+        for bad in [
+            json!([]),
+            json!({ "taskId": "1" }),
+            json!({ "taskId": 1.5 }),
+            json!({ "taskId": -1 }),
+            json!({ "taskId": 0 }),
+            json!({ "taskId": true }),
+            json!({ "taskId": null }),
+            json!({ "taskId": 1, "extra": true }),
+        ] {
+            let outcome = tool.execute(&ctx, bad.clone()).await;
+            assert!(outcome.is_error, "{bad}");
+            assert_eq!(
+                outcome.error.expect("error").code,
+                "INVALID_ARGUMENTS",
+                "{bad}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), chat_rx.recv())
+                    .await
+                    .is_err(),
+                "invalid args must not emit app-open: {bad}"
+            );
+            assert!(manager
+                .wait_focus(&key, 0, Duration::from_millis(20))
+                .await
+                .is_none());
+        }
+        let missing = tool.execute(&ctx, json!({ "taskId": task.id + 999 })).await;
+        assert!(missing.is_error);
+        assert_eq!(missing.error.expect("error").code, "NOT_FOUND");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), chat_rx.recv())
+                .await
+                .is_err()
+        );
+        assert!(manager
+            .wait_focus(&key, 0, Duration::from_millis(20))
+            .await
+            .is_none());
+
+        // focus() without taskId only brings the Tasks app forward.
+        let no_id = tool.execute(&ctx, json!({})).await;
+        assert!(!no_id.is_error);
+        let event = tokio::time::timeout(Duration::from_millis(500), chat_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ChatEvent::AppOpen { app, source } = event else {
+            panic!("expected worker app-open");
+        };
+        assert_eq!(source.as_deref(), Some("worker"));
+        assert_eq!(app["app"]["key"], "release:tasks");
+        let intent = manager
+            .wait_focus(&key, 0, Duration::from_millis(200))
+            .await
+            .expect("app focus intent");
+        assert_eq!(intent.kind, "app");
+        assert_eq!(intent.id, "release:tasks");
+        let seq_after_app = intent.seq;
+
+        // focus({taskId}) opens through the same worker path first, then
+        // publishes the task intent so the generic app intent cannot win.
+        let focused = tool.execute(&ctx, json!({ "taskId": task.id })).await;
+        assert!(!focused.is_error);
+        let event = tokio::time::timeout(Duration::from_millis(500), chat_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ChatEvent::AppOpen { app, source } = event else {
+            panic!("expected worker app-open");
+        };
+        assert_eq!(source.as_deref(), Some("worker"));
+        assert_eq!(app["app"]["key"], "release:tasks");
+        let intent = manager
+            .wait_focus(&key, seq_after_app, Duration::from_millis(200))
+            .await
+            .expect("task focus intent");
+        assert_eq!(intent.kind, "task");
+        assert_eq!(intent.id, task.id.to_string());
+        // The worker open path published `app` first (seq + 1); the task intent
+        // must be published afterwards (seq + 2) so it wins as the latest.
+        assert_eq!(intent.seq, seq_after_app + 2);
+        // Tool results never leak task text, tokens, URLs or rendering claims.
+        let text = focused
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("secret task text"), "{text}");
+        assert!(!text.contains("http://"), "{text}");
+        assert!(!text.contains("tasksAccess"), "{text}");
+        assert!(!text.to_lowercase().contains("rendered"), "{text}");
+
+        // A stopped app makes the already-injected tool fail cleanly without
+        // emitting a new open or focus intent.
+        manager.stop(&key).await.unwrap();
+        let stopped = tool.execute(&ctx, json!({})).await;
+        assert!(stopped.is_error);
+        assert_eq!(stopped.error.expect("error").code, "app_stopped");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), chat_rx.recv())
+                .await
+                .is_err()
+        );
+        assert!(manager
+            .wait_focus(&key, intent.seq, Duration::from_millis(20))
+            .await
+            .is_none());
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn invalidation_notifications_coalesce_and_ignore_token_deltas() {
+        let root = temp_root("events");
+        let workdir = root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let db = Db::open(&root.join("data/xgrass.db")).unwrap();
+        let classes = ClassStore::new(db);
+        let (events, _) = broadcast::channel(64);
+        let host = TasksHost::new(classes, root.join("data"), workdir, events.clone());
+        let mut invalidations = host.subscribe_changes("release:tasks").unwrap();
+        // Token deltas never invalidate.
+        events
+            .send(ChatEvent::Subagent {
+                agent: json!({ "event": "text-delta", "text": "x" }),
+            })
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(220), invalidations.recv())
+                .await
+                .is_err()
+        );
+        // A burst of relevant events coalesces into one notification.
+        for _ in 0..5 {
+            events
+                .send(ChatEvent::SubagentSummary {
+                    agent: json!({ "taskId": 1 }),
+                })
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_millis(500), invalidations.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), invalidations.recv())
+                .await
+                .is_err()
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

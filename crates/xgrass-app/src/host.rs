@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::error::AppError;
 
@@ -17,6 +17,7 @@ pub enum HostKind {
     Pty,
     Browser,
     Library,
+    Tasks,
 }
 
 impl HostKind {
@@ -25,6 +26,7 @@ impl HostKind {
             Self::Pty => "pty",
             Self::Browser => "browser",
             Self::Library => "library",
+            Self::Tasks => "tasks",
         }
     }
 
@@ -35,6 +37,7 @@ impl HostKind {
             "pty" => Some(Self::Pty),
             "browser" => Some(Self::Browser),
             "library" => Some(Self::Library),
+            "tasks" => Some(Self::Tasks),
             _ => None,
         }
     }
@@ -45,17 +48,19 @@ impl HostKind {
             Self::Pty => None,
             Self::Browser => Some(AccessKind::Browser),
             Self::Library => Some(AccessKind::Library),
+            Self::Tasks => Some(AccessKind::Tasks),
         }
     }
 }
 
 /// Kinds of per-run host access capability. PTY keeps its existing
-/// `ptyAccess` parameter; Browser and Library prefer URL fragments and
+/// `ptyAccess` parameter; Browser, Library and Tasks prefer URL fragments and
 /// dedicated headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccessKind {
     Browser,
     Library,
+    Tasks,
 }
 
 impl AccessKind {
@@ -63,6 +68,7 @@ impl AccessKind {
         match self {
             Self::Browser => "browser",
             Self::Library => "library",
+            Self::Tasks => "tasks",
         }
     }
 
@@ -70,6 +76,7 @@ impl AccessKind {
         match self {
             Self::Browser => "browserAccess",
             Self::Library => "libraryAccess",
+            Self::Tasks => "tasksAccess",
         }
     }
 
@@ -77,6 +84,7 @@ impl AccessKind {
         match self {
             Self::Browser => "x-browser-access",
             Self::Library => "x-library-access",
+            Self::Tasks => "x-tasks-access",
         }
     }
 }
@@ -105,6 +113,17 @@ pub struct LibraryHostRequest {
 }
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Tasks host bridge. The built-in Tasks app is a read-only projection of the
+/// chat core's task tables and child-session checklists; it can never mutate
+/// tasks through this bridge. `board` returns the already-whitelisted snapshot
+/// JSON (directly, without a `data` wrapper). `subscribe_changes` returns a
+/// receiver that emits `()` invalidation notifications only — never chat
+/// content, task text, tokens or paths.
+pub trait AppTasksHost: Send + Sync {
+    fn board<'a>(&'a self, app_key: &'a str) -> HostFuture<'a, Result<Value, AppError>>;
+    fn subscribe_changes(&self, app_key: &str) -> Result<broadcast::Receiver<()>, AppError>;
+}
 
 /// Browser host control surface. All tabs are opaque host-issued ids; the
 /// gateway never exposes CDP endpoints, targets or raw session identifiers.

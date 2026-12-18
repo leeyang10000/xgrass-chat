@@ -5,6 +5,8 @@ import {
   EMPTY_APP_PLATFORM_STATE,
   MAX_APP_SPLIT_RATIO,
   MIN_APP_SPLIT_RATIO,
+  TASKS_ACTIVE_MESSAGE,
+  acceptTasksFocusSeq,
   appCategories,
   appEmojiIcon,
   appExportable,
@@ -16,7 +18,9 @@ import {
   clearAppActivity,
   createAppInstanceId,
   devTaskIds,
+  emptyTasksFocusSeqState,
   filterApps,
+  gatewayOriginFromUrl,
   isAppSourcedMcp,
   isAppSourcedSkill,
   isBuiltinApp,
@@ -26,7 +30,12 @@ import {
   mergeAppMessages,
   normalizeAppMessages,
   normalizeAppSplitRatio,
+  parseTasksOpenPreviewPayload,
+  parseTasksPreviewMessage,
+  positiveSafeTaskId,
   splitRatioForKey,
+  tasksActiveMessage,
+  validateTasksPreviewMessage,
   splitRatioFromPointer,
   upsertApps,
   type AppActivityCache,
@@ -834,6 +843,187 @@ test("host activity cache merges concurrent calls by callId and ignores duplicat
   const cleared = clearAppActivity(cache, "release:terminal");
   assert.equal(Object.hasOwn(cleared, "release:terminal"), false);
   assert.ok(cleared["dev:1:other"]);
+});
+
+test("tasks preview messages require selected builtin release:tasks, matching origin and live frame source", () => {
+  const tasks = summary("release:tasks", {
+    builtin: true,
+    multiInstance: false,
+    status: "running",
+  });
+  assert.equal(tasks.key, "release:tasks");
+  const record = openRecord(tasks);
+  assert.equal(record.url.startsWith("http://127.0.0.1:4567/"), true);
+  const frameWindow = { name: "live-tasks-frame" };
+  const otherWindow = { name: "other-frame" };
+  const event = {
+    source: frameWindow,
+    origin: "http://127.0.0.1:4567",
+    data: { type: "xgrass.openTaskPreview", taskId: 12 },
+  };
+  const baseContext = {
+    selected: true,
+    record,
+    expectedSource: frameWindow,
+  };
+  assert.deepEqual(parseTasksPreviewMessage(event, baseContext), { taskId: 12 });
+  assert.deepEqual(validateTasksPreviewMessage(event, baseContext), {
+    taskId: 12,
+  });
+  assert.deepEqual(
+    parseTasksPreviewMessage(
+      { ...event, data: { type: "xgrass.openTaskPreview", taskId: 12, focusSeq: 7 } },
+      baseContext,
+    ),
+    { taskId: 12, focusSeq: 7 },
+  );
+  // Same gateway origin but a different window (sibling iframe / old frame).
+  assert.equal(
+    parseTasksPreviewMessage({ ...event, source: otherWindow }, baseContext),
+    null,
+  );
+  assert.equal(
+    parseTasksPreviewMessage(event, { ...baseContext, expectedSource: otherWindow }),
+    null,
+  );
+  assert.equal(
+    parseTasksPreviewMessage(event, { ...baseContext, expectedSource: null }),
+    null,
+  );
+  // Wrong origin.
+  assert.equal(
+    parseTasksPreviewMessage({ ...event, origin: "http://127.0.0.1:9999" }, baseContext),
+    null,
+  );
+  assert.equal(
+    parseTasksPreviewMessage({ ...event, origin: "https://evil.example" }, baseContext),
+    null,
+  );
+  // Non-builtin same app key, or another builtin app key.
+  assert.equal(
+    parseTasksPreviewMessage(event, {
+      ...baseContext,
+      record: { ...record, app: { ...tasks, builtin: false } },
+    }),
+    null,
+  );
+  assert.equal(
+    parseTasksPreviewMessage(event, {
+      ...baseContext,
+      record: { ...record, app: { ...tasks, builtin: undefined } },
+    }),
+    null,
+  );
+  const otherApp = summary("release:library", { builtin: true });
+  assert.equal(
+    parseTasksPreviewMessage(event, {
+      ...baseContext,
+      record: { ...openRecord(otherApp), app: { ...otherApp, builtin: true } },
+    }),
+    null,
+  );
+  // Hidden / closed tab or missing record.
+  assert.equal(
+    parseTasksPreviewMessage(event, { ...baseContext, selected: false }),
+    null,
+  );
+  assert.equal(
+    parseTasksPreviewMessage(event, { ...baseContext, record: null }),
+    null,
+  );
+  assert.equal(parseTasksPreviewMessage(event, null), null);
+  // Invalid record URLs are ignored even if the source matches.
+  for (const badUrl of ["", "not a url", "javascript:alert(1)", "file:///tmp/x", "null"]) {
+    assert.equal(
+      parseTasksPreviewMessage(event, {
+        ...baseContext,
+        record: { ...record, url: badUrl },
+      }),
+      null,
+      badUrl,
+    );
+  }
+  // Malformed payloads.
+  const badPayloads = [
+    null,
+    undefined,
+    {},
+    [],
+    "xgrass.openTaskPreview",
+    { type: "xgrass.openTaskPreview" },
+    { type: "xgrass.openTaskPreview", taskId: "12" },
+    { type: "xgrass.openTaskPreview", taskId: -1 },
+    { type: "xgrass.openTaskPreview", taskId: 0 },
+    { type: "xgrass.openTaskPreview", taskId: 1.5 },
+    { type: "xgrass.openTaskPreview", taskId: Number.NaN },
+    { type: "xgrass.openTaskPreview", taskId: Number.MAX_SAFE_INTEGER + 1 },
+    { type: "xgrass.openTaskPreview", taskId: 12, focusSeq: 0 },
+    { type: "xgrass.openTaskPreview", taskId: 12, focusSeq: -1 },
+    { type: "xgrass.openTaskPreview", taskId: 12, focusSeq: 1.5 },
+    { type: "xgrass.openTaskPreview", taskId: 12, focusSeq: "2" },
+    { type: "xgrass.openTaskPreview", taskId: 12, focusSeq: Number.MAX_SAFE_INTEGER + 1 },
+    { type: "other", taskId: 12 },
+  ];
+  for (const bad of badPayloads) {
+    assert.equal(parseTasksOpenPreviewPayload(bad), null, JSON.stringify(bad));
+    assert.equal(
+      parseTasksPreviewMessage({ ...event, data: bad }, baseContext),
+      null,
+      JSON.stringify(bad),
+    );
+  }
+  assert.equal(positiveSafeTaskId(1), 1);
+  assert.equal(positiveSafeTaskId("1"), null);
+  assert.equal(gatewayOriginFromUrl(record.url), "http://127.0.0.1:4567");
+  assert.equal(gatewayOriginFromUrl("bad"), null);
+  assert.equal(gatewayOriginFromUrl("ftp://127.0.0.1/x"), null);
+  assert.deepEqual(tasksActiveMessage(true), {
+    type: TASKS_ACTIVE_MESSAGE,
+    active: true,
+  });
+  assert.deepEqual(tasksActiveMessage(false), {
+    type: "xgrass.tasksActive",
+    active: false,
+  });
+});
+
+test("tasks focusSeq dedupes within one run URL and resets on a new run URL", () => {
+  assert.equal(Number.isSafeInteger(Number.MAX_SAFE_INTEGER), true);
+  let state = emptyTasksFocusSeqState();
+  const run1 = "http://127.0.0.1:4567/apps/release/tasks/ui/ui/index.html#tasksAccess=run1";
+  const run2 = "http://127.0.0.1:4567/apps/release/tasks/ui/ui/index.html#tasksAccess=run2";
+  let result = acceptTasksFocusSeq(state, run1, 5);
+  assert.deepEqual(result, {
+    state: { url: run1, maxSeq: 5 },
+    accepted: true,
+  });
+  state = result.state;
+  // Duplicate or older focus seq in the same run (for example iframe refresh
+  // replaying the long-poll intent) is rejected.
+  assert.equal(acceptTasksFocusSeq(state, run1, 5).accepted, false);
+  assert.equal(acceptTasksFocusSeq(state, run1, 4).accepted, false);
+  assert.equal(acceptTasksFocusSeq(state, run1, 5).state, state);
+  result = acceptTasksFocusSeq(state, run1, 6);
+  assert.equal(result.accepted, true);
+  assert.equal(result.state.maxSeq, 6);
+  // Invalid sequences never advance or reset.
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    const rejected = acceptTasksFocusSeq(
+      result.state,
+      run1,
+      bad as unknown as number,
+    );
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.state, result.state);
+  }
+  // Stop/restart issues a new run URL; an old or new seq is accepted once.
+  result = acceptTasksFocusSeq(result.state, run2, 1);
+  assert.equal(result.accepted, true);
+  assert.deepEqual(result.state, { url: run2, maxSeq: 1 });
+  assert.equal(acceptTasksFocusSeq(result.state, run2, 1).accepted, false);
+  assert.equal(acceptTasksFocusSeq(result.state, run2, 2).accepted, true);
+  // Explicit run reset with the same URL isn't needed; a new URL resets.
+  assert.equal(acceptTasksFocusSeq(result.state, run1, 7).accepted, true);
 });
 
 test("every apps locale key exists in both dictionaries with real copy", () => {

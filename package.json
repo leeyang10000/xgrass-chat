@@ -8,7 +8,7 @@
     "dev": "cargo run -p xgrass-web",
     "ui:dev": "pnpm --dir ui dev",
     "ui:build": "pnpm --dir ui build",
-    "test:builtin-apps": "node --test built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/library/app/ui/lib.test.mjs",
+    "test:builtin-apps": "node --test built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/library/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs",
     "tauri:build": "tauri build --bundles nsis",
     "tauri:build:win": "tauri build --bundles nsis",
     "tauri:build:mac": "tauri build --bundles dmg",

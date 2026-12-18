@@ -72,18 +72,22 @@ import { TranscriptPreferencesProvider } from "./lib/presentation-context";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { TaskPreview } from "./components/TaskPreview";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
+  acceptTasksFocusSeq,
   appPlatformReducer,
   applyAppActivity,
   clearAppActivity,
   createAppInstanceId,
   devTaskIds,
+  emptyTasksFocusSeqState,
   isMultiInstanceApp,
   normalizeAppMessageRecord,
   type AppActivityCache,
+  type TasksOpenTaskPreview,
 } from "./apps";
 import {
   addAppMessageEntry,
@@ -318,6 +322,27 @@ export default function App() {
   const [launchpadOpen, setLaunchpadOpen] = useState(false);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
+  // Host-level TaskPreview opened from the built-in Tasks app (board/mind map
+  // clicks and worker focus). Chat cards keep their own existing previews.
+  const [taskPreviewId, setTaskPreviewId] = useState<number | null>(null);
+  // Highest accepted focus sequence per Tasks run, keyed by the in-memory run
+  // URL. Never logged or persisted; a stop/restart URL change resets it.
+  const tasksFocusSeqRef = useRef(emptyTasksFocusSeqState());
+  const handleOpenTaskPreview = useCallback(
+    (preview: TasksOpenTaskPreview & { recordUrl: string }) => {
+      if (preview.focusSeq !== undefined) {
+        const next = acceptTasksFocusSeq(
+          tasksFocusSeqRef.current,
+          preview.recordUrl,
+          preview.focusSeq,
+        );
+        tasksFocusSeqRef.current = next.state;
+        if (!next.accepted) return;
+      }
+      setTaskPreviewId(preview.taskId);
+    },
+    [],
+  );
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     DEFAULT_TRANSCRIPT_VIEW_MODE,
@@ -2072,6 +2097,7 @@ export default function App() {
             onSelect={(key) => dispatchApps({ type: "select", key })}
             onCloseTab={closeAppTab}
             onRefresh={refreshApp}
+            onOpenTaskPreview={handleOpenTaskPreview}
           />
         ) : null}
       </div>
@@ -2102,6 +2128,13 @@ export default function App() {
           void openApp(key);
         }}
       />
+      {taskPreviewId !== null ? (
+        <TaskPreview
+          key={taskPreviewId}
+          taskId={taskPreviewId}
+          onClose={() => setTaskPreviewId(null)}
+        />
+      ) : null}
       </div>
     </TranscriptPreferencesProvider>
   );

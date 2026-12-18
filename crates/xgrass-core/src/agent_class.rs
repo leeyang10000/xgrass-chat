@@ -480,6 +480,17 @@ impl ClassStore {
         .ok_or_else(|| format!("task {id} does not exist"))
     }
 
+    pub fn task_exists(&self, id: i64) -> Result<bool, String> {
+        let conn = self.db.connection();
+        let found: Option<i64> = conn
+            .query_row("SELECT id FROM tasks WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|e| format!("read task {id}: {e}"))?;
+        Ok(found.is_some())
+    }
+
     pub fn list_tasks(&self, filter: TaskFilter) -> Result<Vec<TaskRecord>, String> {
         let mut sql = String::from(
             "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE 1 = 1",

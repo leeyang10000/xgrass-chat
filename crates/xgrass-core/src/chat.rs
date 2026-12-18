@@ -3968,7 +3968,10 @@ async fn build_runtime(
         cua: cua.clone(),
         apps: apps.clone(),
     };
-    // All host bridges are attached now (PTY, Library, Browser when present).
+    // All host bridges are attached now (PTY, Library, Tasks, Browser when
+    // present). Mount Tasks before autostart so release:tasks starts with its
+    // read-only snapshot/listener ready; rebuilds reuse the same subscription.
+    apps.mount_tasks_host(&config.data_dir, &config.workdir, classes.clone());
     // Start installed built-ins in dependency order with isolated failures.
     // Browser autostarts only when worker automation is enabled and a valid
     // local engine exists; a manually stopped Browser is not restarted by tools.
@@ -10992,8 +10995,13 @@ mod tests {
             .allowed_mcp
             .iter()
             .any(|server| server == "app-library-library"));
+        assert!(before
+            .allowed_mcp
+            .iter()
+            .any(|server| server == "app-tasks-tasks"));
         assert!(before.skills.iter().any(|skill| skill.name == "terminal"));
         assert!(before.skills.iter().any(|skill| skill.name == "library"));
+        assert!(before.skills.iter().any(|skill| skill.name == "tasks"));
 
         service.apps_start("release:injectapp").await.unwrap();
         let injection = env.apps.worker_injection(55, &class.mcp);
@@ -11005,13 +11013,13 @@ mod tests {
             .allowed_mcp
             .iter()
             .any(|server| server == "app-terminal-pty"));
-        assert_eq!(injection.providers.len(), 3);
-        assert_eq!(injection.skills.len(), 4);
+        assert_eq!(injection.providers.len(), 4);
+        assert_eq!(injection.skills.len(), 5);
         // A second snapshot reuses the cached stdio manager while still
         // wrapping this app's real tools (load_tools stays unwrapped).
         let cached = env.apps.worker_injection(55, &class.mcp);
         assert_eq!(cached.allowed_mcp, injection.allowed_mcp);
-        assert_eq!(cached.providers.len(), 3);
+        assert_eq!(cached.providers.len(), 4);
         let cached_names: Vec<String> = cached
             .providers
             .iter()
@@ -11031,6 +11039,12 @@ mod tests {
         assert!(!cached_names
             .iter()
             .any(|name| name.contains("app-library-library") && !name.ends_with("__focus")));
+        assert!(cached_names.contains(&"mcp__app-tasks-tasks__focus".to_string()));
+        assert!(!cached_names
+            .iter()
+            .any(|name| name.contains("app-tasks-tasks") && !name.ends_with("__focus")));
+        let (_servers, visible_tools, _skills) = env.apps.meta_capabilities();
+        assert!(visible_tools.contains(&"mcp__app-tasks-tasks__focus".to_string()));
         let injection = cached;
         let helper = injection
             .skills
@@ -11181,6 +11195,23 @@ mod tests {
             .iter()
             .any(|server| server == "app-injectapp-tools"));
         assert!(after
+            .allowed_mcp
+            .iter()
+            .any(|server| server == "app-terminal-pty"));
+        assert!(after
+            .allowed_mcp
+            .iter()
+            .any(|server| server == "app-tasks-tasks"));
+        // Stopping the built-in Tasks app removes its host MCP + skill from the
+        // next worker snapshot without touching the other built-ins.
+        service.apps_stop("release:tasks").await.unwrap();
+        let no_tasks = env.apps.worker_injection(55, &class.mcp);
+        assert!(!no_tasks
+            .allowed_mcp
+            .iter()
+            .any(|server| server == "app-tasks-tasks"));
+        assert!(!no_tasks.skills.iter().any(|skill| skill.name == "tasks"));
+        assert!(no_tasks
             .allowed_mcp
             .iter()
             .any(|server| server == "app-terminal-pty"));

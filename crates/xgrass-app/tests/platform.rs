@@ -1330,6 +1330,7 @@ async fn ordinary_installs_never_receive_host_capabilities_and_runtime_trust_is_
         json!({ "pty": true }),
         json!({ "browser": true }),
         json!({ "library": true }),
+        json!({ "tasks": true }),
     ] {
         let source = root.join(format!("host-{}", uuid::Uuid::new_v4().simple()));
         write_source(
@@ -1342,6 +1343,11 @@ async fn ordinary_installs_never_receive_host_capabilities_and_runtime_trust_is_
             .await
             .unwrap_err();
         assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST, "{host}");
+        assert!(
+            error.message.contains("reserved for built-in apps"),
+            "{}",
+            error.message
+        );
         let dev_source = root.join(format!("dev-host-{}", uuid::Uuid::new_v4().simple()));
         write_source(
             &dev_source,
@@ -1440,4 +1446,152 @@ async fn ordinary_installs_never_receive_host_capabilities_and_runtime_trust_is_
     );
     assert!(trusted.open_record(&AppKey::release("evilhost")).is_err());
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn builtin_tasks_seeds_autostarts_protects_tokens_and_rejects_forged_id_claims() {
+    let root = temp_root("builtin-tasks");
+    let release_root = root.join("home/apps");
+    let workdir = root.join("work");
+    let builtin = root.join("builtin");
+    let tasks_manifest = json!({
+        "id": "tasks",
+        "name": "Tasks",
+        "version": "0.1.0",
+        "description": "read-only built-in tasks",
+        "channel": "release",
+        "category": "system",
+        "multiInstance": false,
+        "ui": { "type": "static", "entry": "ui/index.html" },
+        "host": { "tasks": true },
+        "mcp": [{ "name": "tasks", "command": "host", "args": [] }]
+    });
+    write_source(
+        &builtin.join("tasks"),
+        &tasks_manifest,
+        &[("ui/index.html", "<h1>tasks</h1>")],
+    );
+    let manager = AppManager::start_with_gateway(
+        AppConfig::new(&release_root, &workdir).with_builtin_apps(&builtin),
+    )
+    .await
+    .unwrap();
+    let key = AppKey::release("tasks");
+    let summary = manager.get(&key).unwrap();
+    assert!(summary.builtin);
+    assert!(!summary.multi_instance);
+    assert_eq!(summary.category.as_deref(), Some("system"));
+    assert!(release_root.join("tasks/.builtin").is_file());
+    assert!(release_root.join("tasks/data").is_dir());
+    // Autostart with Browser disabled still starts Tasks.
+    let failures = manager.autostart_builtins(false).await;
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(manager.get(&key).unwrap().status, AppStatus::Running);
+    let record = manager.open_record(&key).unwrap();
+    assert!(record.url.contains("#tasksAccess="), "{}", record.url);
+    assert!(
+        !record.url.contains('?'),
+        "tasks access token must stay in the fragment: {}",
+        record.url
+    );
+    let first_token = record
+        .url
+        .split("#tasksAccess=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    // Token rotates on restart and never appears in summary/list.
+    manager.stop(&key).await.unwrap();
+    manager.start(&key).await.unwrap();
+    let second_token = manager
+        .open_record(&key)
+        .unwrap()
+        .url
+        .split("#tasksAccess=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_ne!(first_token, second_token);
+    assert!(!serde_json::to_string(&manager.list())
+        .unwrap()
+        .contains(&second_token));
+
+    // Built-in protection: no uninstall, export, replace or zip replace.
+    assert_eq!(
+        manager.uninstall(&key, true).await.unwrap_err().code,
+        xgrass_app::codes::BUILTIN_APP
+    );
+    assert_eq!(
+        manager.export_bytes(&key).unwrap_err().code,
+        xgrass_app::codes::BUILTIN_APP
+    );
+    let replacement = root.join("replacement");
+    let mut replaced_manifest = manifest("tasks", "release", json!({}));
+    replaced_manifest["version"] = json!("9.9.9");
+    write_source(&replacement, &replaced_manifest, &[("ui/index.html", "x")]);
+    assert_eq!(
+        manager
+            .install_with_options(&replacement, AppChannel::Release, None, true)
+            .await
+            .unwrap_err()
+            .code,
+        xgrass_app::codes::BUILTIN_APP
+    );
+    manager.shutdown().await;
+    drop(manager);
+
+    // Pre-existing non-builtin app with the same id is not overwritten and
+    // does not gain host.tasks trust from the string id.
+    let conflict_root = temp_root("builtin-tasks-conflict");
+    let conflict_release = conflict_root.join("home/apps");
+    let plain_tasks = manifest("tasks", "release", json!({}));
+    write_source(
+        &conflict_release.join("tasks"),
+        &plain_tasks,
+        &[("ui/index.html", "custom-tasks")],
+    );
+    let conflict = AppManager::new(
+        AppConfig::new(&conflict_release, conflict_root.join("work")).with_builtin_apps(&builtin),
+    )
+    .unwrap();
+    let summary = conflict.get(&key).unwrap();
+    assert!(!summary.builtin);
+    assert_eq!(
+        std::fs::read_to_string(conflict_release.join("tasks/app/ui/index.html")).unwrap(),
+        "custom-tasks"
+    );
+    assert!(conflict
+        .diagnostics()
+        .iter()
+        .any(|diag| diag.message.contains("not marked .builtin")));
+    drop(conflict);
+
+    // A forged .builtin marker for id "tasks" is rejected at runtime when the
+    // bundled trusted list does not contain it.
+    let forged_root = temp_root("builtin-tasks-forged");
+    let forged_release = forged_root.join("home/apps");
+    write_source(
+        &forged_release.join("tasks"),
+        &tasks_manifest,
+        &[("ui/index.html", "forged")],
+    );
+    std::fs::write(forged_release.join("tasks/.builtin"), b"builtin\ntasks\n").unwrap();
+    let forged =
+        AppManager::new(AppConfig::new(&forged_release, forged_root.join("work"))).unwrap();
+    let error = forged.start(&key).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+    assert!(
+        error.message.contains("trusted") || error.message.contains("bundled"),
+        "{}",
+        error.message
+    );
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(conflict_root);
+    let _ = std::fs::remove_dir_all(forged_root);
 }
