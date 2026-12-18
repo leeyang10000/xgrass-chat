@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{codes, AppError};
+use crate::manifest::{AppPlatform, HardwareSpec};
 
 /// Which install root an app belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -224,6 +225,15 @@ pub struct AppSummary {
     /// `false` makes the host focus the existing tab for this app.
     #[serde(default = "default_multi_instance")]
     pub multi_instance: bool,
+    /// Host semver requirement declared by the manifest (omitted = any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xgrass_chat_version_requirement: Option<String>,
+    /// Declared supported operating systems (empty = all platforms).
+    #[serde(default)]
+    pub platforms: Vec<AppPlatform>,
+    /// Optional architecture constraint and display-only hardware notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareSpec>,
 }
 
 fn default_multi_instance() -> bool {

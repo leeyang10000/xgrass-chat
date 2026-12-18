@@ -726,8 +726,13 @@ impl ChatService {
                 }
             }
         }
-        let mut skills: Vec<Value> = runtime
+        let builtin_skills = crate::skills::load_builtin();
+        let mut seen_skill_names: std::collections::BTreeSet<String> = builtin_skills
             .skills
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect();
+        let mut skills: Vec<Value> = builtin_skills
             .skills
             .iter()
             .map(|skill| {
@@ -736,11 +741,32 @@ impl ChatService {
                     "description": skill.description,
                     "path": skill.file_path.to_string_lossy(),
                     "disableModelInvocation": skill.disable_model_invocation,
-                    "source": "workspace",
+                    "source": "builtin",
                 })
             })
             .collect();
-        skills.extend(app_skills);
+        skills.extend(
+            runtime
+                .skills
+                .skills
+                .iter()
+                .filter(|skill| seen_skill_names.insert(skill.name.clone()))
+                .map(|skill| {
+                    json!({
+                        "name": skill.name,
+                        "description": skill.description,
+                        "path": skill.file_path.to_string_lossy(),
+                        "disableModelInvocation": skill.disable_model_invocation,
+                        "source": "workspace",
+                    })
+                }),
+        );
+        skills.extend(app_skills.into_iter().filter(|skill| {
+            skill
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|name| seen_skill_names.insert(name.to_string()))
+        }));
         json!({
             "provider": runtime.config.provider,
             "model": runtime.config.model,
@@ -1051,11 +1077,14 @@ impl ChatService {
     }
 
     pub async fn toggle_skill(&self, name: &str, disabled: bool) -> Result<Value, String> {
-        if self.inner.apps.app_skill_names().contains(name.trim()) {
+        let name = name.trim();
+        if self.inner.apps.app_skill_names().contains(name) {
             return Err(format!(
-                "技能 {} 由运行中的应用提供，只读且不能在设置中切换",
-                name.trim()
+                "技能 {name} 由运行中的应用提供，只读且不能在设置中切换"
             ));
+        }
+        if crate::skills::load_builtin().get(name).is_some() {
+            return Err(format!("技能 {name} 是内置技能，只读且不能在设置中切换"));
         }
         let path = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
@@ -3466,7 +3495,22 @@ pub(crate) fn merged_worker_skill_catalog(
     class: &ClassRecord,
     injection: Option<&WorkerAppInjection>,
 ) -> SkillCatalog {
+    merged_worker_skill_catalog_with_builtin(class, injection, crate::skills::load_builtin())
+}
+
+pub(crate) fn merged_worker_skill_catalog_with_builtin(
+    class: &ClassRecord,
+    injection: Option<&WorkerAppInjection>,
+    builtin: SkillCatalog,
+) -> SkillCatalog {
     let mut catalog = class_skill_catalog(class);
+    // Host built-in skills are read fresh every turn (never copied into the
+    // class/DB). Class skills win name conflicts, then built-ins, then apps.
+    for skill in builtin.skills {
+        if catalog.get(&skill.name).is_none() {
+            catalog.skills.push(skill);
+        }
+    }
     if let Some(injection) = injection {
         for skill in &injection.skills {
             if catalog.get(&skill.name).is_none() {
@@ -6838,6 +6882,17 @@ mod tests {
 
         let meta = service.meta();
         let skills = meta["skills"].as_array().expect("meta skills");
+        assert_eq!(skills[0]["name"], "app-development");
+        assert_eq!(skills[0]["source"], "builtin");
+        assert!(
+            skills[0]["path"]
+                .as_str()
+                .unwrap()
+                .replace('\\', "/")
+                .ends_with("built-in-skills/app-development/SKILL.md"),
+            "{}",
+            skills[0]["path"]
+        );
         let terminal_skill = skills
             .iter()
             .find(|skill| skill["name"] == "terminal")
@@ -6886,6 +6941,14 @@ mod tests {
         assert!(service.toggle_mcp("app-terminal-pty", false).await.is_err());
         assert!(service.delete_mcp("app-terminal-pty").await.is_err());
         assert!(service.toggle_skill("terminal", true).await.is_err());
+        let builtin_toggle_error = service
+            .toggle_skill("app-development", true)
+            .await
+            .unwrap_err();
+        assert!(
+            builtin_toggle_error.contains("内置"),
+            "{builtin_toggle_error}"
+        );
         let uninstall_error = service
             .apps_uninstall("release:terminal", true)
             .await
@@ -10884,6 +10947,47 @@ mod tests {
         let shared = merged.get("shared").expect("shared skill");
         assert_eq!(shared.description, "Class shared");
         assert!(merged.get("helper").is_some());
+        assert!(merged.get("app-development").is_some());
+
+        // Changing the bundled built-in file is picked up on the next merge
+        // without copying through the class/DB; class skills still win names.
+        let builtin_dir = root.join("builtin-skills-fixture");
+        let app_dev_file = builtin_dir.join("app-development/SKILL.md");
+        std::fs::create_dir_all(app_dev_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &app_dev_file,
+            "---\nname: app-development\ndescription: Built-in v1\n---\nFirst handbook body.\n",
+        )
+        .unwrap();
+        let first_builtin = crate::skills::load_builtin_from(&builtin_dir);
+        let first_merged =
+            merged_worker_skill_catalog_with_builtin(&class, Some(&injection), first_builtin);
+        assert_eq!(
+            first_merged
+                .get("app-development")
+                .expect("builtin merged")
+                .content,
+            "First handbook body."
+        );
+        assert_eq!(
+            first_merged.get("shared").expect("class wins").description,
+            "Class shared"
+        );
+        std::fs::write(
+            &app_dev_file,
+            "---\nname: app-development\ndescription: Built-in v2\n---\nSecond handbook body.\n",
+        )
+        .unwrap();
+        let second_builtin = crate::skills::load_builtin_from(&builtin_dir);
+        let second_merged =
+            merged_worker_skill_catalog_with_builtin(&class, Some(&injection), second_builtin);
+        assert_eq!(
+            second_merged
+                .get("app-development")
+                .expect("reloaded builtin")
+                .content,
+            "Second handbook body."
+        );
 
         let pipeline = assemble_worker_pipeline(
             &env,
@@ -11139,6 +11243,12 @@ mod tests {
             .unwrap();
         let destination = exported["destination"].as_str().unwrap();
         assert!(std::path::Path::new(destination).is_file());
+        let builtin_export = backend
+            .export(&json!({ "key": "release:terminal", "target": "exports/terminal.zip" }))
+            .await
+            .unwrap_err();
+        assert!(builtin_export.contains("builtin_app"), "{builtin_export}");
+        assert!(!task_dir.join("exports/terminal.zip").exists());
         let escape = backend
             .export(&json!({ "key": "dev:55:demo", "target": task_dir.join("../escape.zip") }))
             .await

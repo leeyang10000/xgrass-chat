@@ -39,6 +39,59 @@ pub fn load(config: &Config) -> SkillCatalog {
     load_skills_from(dirs(config))
 }
 
+/// Resolve the bundled `built-in-skills/` directory: `XGRASS_BUILTIN_SKILLS`
+/// → `exe/resources/built-in-skills` → macOS `Contents/Resources/built-in-skills`
+/// → repo `built-in-skills/` in dev builds.
+pub fn builtin_skills_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("XGRASS_BUILTIN_SKILLS") {
+        if !value.is_empty() {
+            let path = PathBuf::from(value);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("resources").join("built-in-skills"),
+                dir.join("built-in-skills"),
+            ] {
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let candidate = dir.join("..").join("Resources").join("built-in-skills");
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("built-in-skills");
+    dev.is_dir().then_some(dev)
+}
+
+/// Load bundled host skills directly from disk without copying them into
+/// `.xgrass-chat/skills` or SQLite. Read fresh on every call so an app update
+/// (or a test fixture) is reflected on the next load.
+pub fn load_builtin() -> SkillCatalog {
+    match builtin_skills_dir() {
+        Some(dir) => load_builtin_from(&dir),
+        None => SkillCatalog::default(),
+    }
+}
+
+/// Load built-in skills from one explicit directory using the harness parser.
+pub fn load_builtin_from(dir: &Path) -> SkillCatalog {
+    load_skills_from(vec![dir.to_path_buf()])
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .filter(|value| !value.is_empty())
@@ -200,6 +253,60 @@ mod tests {
         assert!(listing.contains("`review`"));
         assert!(listing.contains("Review code changes"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_skills_reload_from_disk_on_each_load() {
+        let dir = temp_dir();
+        let skill_dir = dir.join("app-development");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let file = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &file,
+            "---\nname: app-development\ndescription: First manual\n---\nFirst body.\n",
+        )
+        .unwrap();
+        let first = load_builtin_from(&dir);
+        let skill = first.get("app-development").expect("builtin skill loaded");
+        assert_eq!(skill.description, "First manual");
+        assert_eq!(skill.content, "First body.");
+        assert_eq!(skill.file_path, file);
+
+        std::fs::write(
+            &file,
+            "---\nname: app-development\ndescription: Second manual\n---\nSecond body.\n",
+        )
+        .unwrap();
+        let second = load_builtin_from(&dir);
+        let skill = second.get("app-development").expect("builtin reloaded");
+        assert_eq!(skill.description, "Second manual");
+        assert_eq!(skill.content, "Second body.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_app_development_skill_is_english() {
+        let catalog = load_builtin();
+        let skill = catalog
+            .get("app-development")
+            .expect("bundled app-development skill");
+        assert!(
+            !skill
+                .description
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "frontmatter description must be English: {}",
+            skill.description
+        );
+        assert!(
+            !skill
+                .content
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "skill body must be English"
+        );
+        assert!(skill.description.contains("app tool"));
+        assert!(skill.content.contains("xgrassChatVersionRequirement"));
     }
 
     #[test]

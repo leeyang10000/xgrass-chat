@@ -25,6 +25,7 @@ import type { AppDiagnostic, AppSummary } from "../types";
 import {
   appCategories,
   appEmojiIcon,
+  appExportable,
   appStatusKey,
   appUninstallable,
   filterApps,
@@ -634,15 +635,17 @@ export function AppsLaunchpad({
                             {running ? t("apps.stop") : t("apps.start")}
                           </span>
                         </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={busy}
-                          onClick={() => void runExport(app)}
-                        >
-                          <Download size={13} aria-hidden="true" />
-                          <span>{t("apps.export")}</span>
-                        </button>
+                        {appExportable(app) ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={busy}
+                            onClick={() => void runExport(app)}
+                          >
+                            <Download size={13} aria-hidden="true" />
+                            <span>{t("apps.export")}</span>
+                          </button>
+                        ) : null}
                         {appUninstallable(app) ? (
                           <button
                             type="button"

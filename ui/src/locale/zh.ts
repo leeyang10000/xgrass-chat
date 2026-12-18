@@ -322,6 +322,8 @@ export const zh = {
   "agent.mcpEditTitle": "编辑 {name}",
   "agent.mcpFromApp": "来自应用 {name}",
   "agent.skillFromApp": "来自应用 {name}",
+  "agent.skillBuiltin": "内置",
+  "agent.skillBuiltinReadOnly": "只读（内置）",
   "agent.appReadOnly": "只读（应用提供）",
 
   "composer.skills": "技能",

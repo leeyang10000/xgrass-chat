@@ -395,7 +395,7 @@ list_mcp_resources, list_mcp_resource_templates, read_mcp_resource, app
 | `job_list` | 列出本会话后台任务（含已完成） | 无 |
 | `job_output` | 读取后台任务输出，可 `wait` | `job_id`, `wait?`, `timeout_ms?` |
 | `job_kill` | 终止后台任务 | `job_id`, `reason?` |
-| `skill` | 按名称加载 class 提供的 skill | `name` |
+| `skill` | 按名称加载 class 提供的 skill 以及内置/应用注入的 skill | `name` |
 | `ask_user_question` | 向用户提问（由 lead 转述，阻塞任务） | `questions: [...]` |
 | `memory` | 读写持久用户记忆 | `action: list\|get\|add\|update\|delete`, `id?`, `text?`；需 class 显式允许 |
 | `schedule_create` | 创建定时任务（RFC 5545 子集 rrule） | `title`, `prompt`, `rrule`, `target: this_session\|new_once\|new` |
@@ -487,8 +487,8 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 - 用户要创建/修改/修复/打包 app、工具或 UI 时，派 worker 并明确要求使用 `app` 工具：`scaffold` 只创建当前 task 内的 dev 应用，`install` 按 manifest channel 从任务工作区安装，`export`/`uninstall` 同样是 `app` 动作；禁止让 worker 用 shell 写 release 根目录。
 - running app 的 MCP/skills 只注入下一次 worker turn，当前 turn 不生效；start/stop 也遵守下一 turn 规则。dev 应用仅所属 task 可见（`dev:<taskId>:<id>`），release 所有 task 可见。
 - App 消息卡片 `AppMessageCard` 已经显示在对话上方；lead 应简要回应或确认请求，**禁止逐字复述卡片正文**。
-- 导出 zip 只包含 `app/`，不含 `data/`；卸载默认保留 `data/`，只有显式 `purgeData=true` 才删除且不可恢复。
-- 右侧 AppPane 是宿主应用实例标签页（每个打开项带前端 `instanceId`，每个实例保留独立 keep-alive iframe）；`multiInstance` 缺省 true，`false` 时 Launchpad 只聚焦已打开的那一个应用 tab。内置 Terminal（`release:terminal`，`multiInstance: false`）随安装包 seed 并自动运行，内置应用不会被覆盖或卸载，Launchpad 隐藏其卸载入口；终端自身的多会话 tab 在 Terminal iframe 内，不属于宿主应用 tab。
+- 导出 zip 只包含 `app/`，不含 `data/`；卸载默认保留 `data/`，只有显式 `purgeData=true` 才删除且不可恢复。内置应用不可卸载、不可导出、不可替换。
+- 右侧 AppPane 是宿主应用实例标签页（每个打开项带前端 `instanceId`，每个实例保留独立 keep-alive iframe）；`multiInstance` 缺省 true，`false` 时 Launchpad 只聚焦已打开的那一个应用 tab。内置 Terminal（`release:terminal`，`multiInstance: false`）随安装包 seed 并自动运行，内置应用不会被覆盖、卸载或导出，Launchpad 隐藏其导出与卸载入口；终端自身的多会话 tab 在 Terminal iframe 内，不属于宿主应用 tab。
 
 ### 3.9.2 Worker（`worker_system_prompt` / `worker_delivery_rules` / `app` 工具）
 
@@ -496,10 +496,13 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 - 工具 schema 名为 `app`，`action` 为 `scaffold | install | list | get | start | stop | export | uninstall`（参数：`id`、`key`、`source`、`target`、`replace`、`purgeData`）。工具由 harness 定义，核心实现 `AppBackend`；worker 只能看到 release 应用与属于当前 task 的 dev 应用。
 - running app 的 MCP server 以 `app-{id}-` 前缀加入 `McpServerAllowlistGate` 白名单并以 `dynamic_provider_for` 注入该 worker task 的 pipeline；skills 合并进该 turn 的 `SkillCatalog`，URI 为 `app://{key}/{skillName}`，同名时 class skill 优先。pipeline 每个 worker task 只构造一次，因此 start/stop 只影响下一次 worker turn。
 - `app` 工具默认进入 `default_worker_tools` 与默认 `worker` class 的工具刷新列表；自定义 class 不会被自动改写，仍由 class `tools` 白名单决定。
-- 内置 Terminal（`release:terminal`）由 `built-in-apps/terminal/` 随安装包分发，启动时 seed 到 `$XGRASS_HOME/apps/terminal`（写 `.builtin`，版本升级只替换 `app/` 并保留 `data/`）并立即 autostart。manifest 声明 `host.pty`、`mcp: [{ name: "pty", command: "host" }]` 和 `skills/terminal/SKILL.md`。
+- 宿主内置技能 `app-development` 位于 `built-in-skills/app-development/SKILL.md`，随 Tauri `resources` 打包并只从安装包/仓库读取（`XGRASS_BUILTIN_SKILLS` → `resources/built-in-skills` → macOS `Resources` → 仓库），不写入 `.xgrass-chat/skills` 或 SQLite。`meta()` 以 `source: "builtin"` 将它排在 skills 列表最前，设置页显示「内置」只读标签（`agent.skillBuiltin`），`toggle_skill` 拒绝内置技能。worker 每个 turn 由 `merged_worker_skill_catalog(class, injection)` 重新调用 `skills::load_builtin()` 并入 skill 目录：class 同名仍优先，其次是内置技能，再是运行中应用注入的技能；bundled 文件更新后下一 turn 直接读到新正文。
+- `app.json` 的 `version` 是应用自身版本（内置应用 seed 升级靠它比较新旧）；新增可选字段 `xgrassChatVersionRequirement`（semver `VersionReq`，对照宿主 `env!("CARGO_PKG_VERSION")`）、`platforms`（`windows`/`macos`/`linux`，空=全平台）和 `hardware`（`arch` 对照 `std::env::consts::ARCH`，`minMemoryMb`/`description` 只展示不拦截），并写入 `AppSummary` 供 `list`/`get` 和 UI 可见。`install_locked`（目录安装、ZIP 导入、`replace`）校验宿主版本/OS/架构，不满足返回 `invalid_manifest`；已安装应用的 catalog 扫描不重验。非法要求字符串在 manifest 解析时报 `invalid_manifest`。
+- 内置应用与卸载共用保护：`AppManager::export` / `export_bytes` 遇到 `builtin` 返回 `builtin_app`（“cannot be exported”），worker `app` 工具的 `export` 同样失败；UI `appExportable = !isBuiltinApp`，Launchpad 菜单不渲染内置应用的导出和卸载入口。
+- 内置 Terminal（`release:terminal`）由 `built-in-apps/terminal/` 随安装包分发，启动时 seed 到 `$XGRASS_HOME/apps/terminal`（写 `.builtin`，版本升级只替换 `app/` 并保留 `data/`）并立即 autostart。manifest 声明 `host.pty`、`mcp: [{ name: "pty", command: "host" }]` 和 `skills/terminal/SKILL.md`，并显式写出 `xgrassChatVersionRequirement: ">=0.1.0"` 与三平台样例。
 - 终端 worker 只使用 `mcp__app-terminal-pty__*`：`create`（可选 `name`）创建自己的 `owner=worker` 会话；`list` 只列 worker 会话；`read` 用 `fromLine`/`toLine`（1 起闭区间）或 `offset`/`count`（从最新行倒数，默认 tail）；`write` 默认补 Enter（`submit=false` 关闭）；`close` 结束该会话。未知 id 返回 `TERMINAL_NOT_FOUND`，用户会话返回 `TERMINAL_FORBIDDEN`，绝不泄露用户输出。
 - 用户终端由 AppPane 的 Terminal iframe 通过 `GET /apps/{channel}/…/pty?session={sessionId}` WebSocket 绑定独立的 `(appKey, sessionId)` `owner=user` 会话（未沙箱、cwd 为当前工作区、Windows 优先 PowerShell）；Terminal iframe 内自己管理多会话 tab（`GET …/pty/sessions` 恢复、`DELETE …/pty/sessions/{id}` 关闭），关闭宿主应用实例 tab/刷新 iframe 不停 PTY，应用 stop/shutdown 关闭该 app 下全部用户与 worker 会话。
-- 设置页 `meta()` 自动合并运行中应用的 MCP/skills，并附带 `source: "app"`、`appKey`、`appName`；Terminal autostart 后即出现 `app-terminal-pty`（5 个工具）和 skill `terminal`（`app://release:terminal/terminal`）。应用来源行在 UI 与 core 接口都是只读（不可编辑/删除/启停/切换），文案使用 `agent.mcpFromApp` / `agent.skillFromApp`。
+- 设置页 `meta()` 自动合并运行中应用的 MCP/skills，并附带 `source: "app"`、`appKey`、`appName`；Terminal autostart 后即出现 `app-terminal-pty`（5 个工具）和 skill `terminal`（`app://release:terminal/terminal`）。内置技能以 `source: "builtin"` 排在最前（`app-development`，path 为打包文件路径）。应用/内置来源行在 UI 与 core 接口都是只读（不可编辑/删除/启停/切换），文案使用 `agent.mcpFromApp` / `agent.skillFromApp` / `agent.skillBuiltin`，UI 判定函数为 `isAppSourcedSkill` / `isBuiltinSkill`。
 - Host 设置只读暴露：所有 running app 可访问 `GET /apps/release/{id}/host/settings`、`GET /apps/dev/{taskId}/{id}/host/settings` 及同路径 `/events` SSE；只循环 loopback，写入方法返回 405，未运行/未知 app 沿用 UI 路由错误。DTO `HostSettingsView` 仅含 `locale`、`theme`、`palette`、`fontSize`、`workdir`、`colorScheme`，不含 API key/baseUrl/proxy/浏览器/CUA 白名单/permission/agent 策略。core 在 `save_appearance` 成功写库及会改 `workdir`/`locale` 的保存路径后调用 `AppManager::publish_host_settings()` 广播全局快照；设置权威在宿主，app 把推送当作只读 overlay，不得用 inbox 要求改宿主设置。Terminal UI 通过 GET+SSE 实时同步 xterm 主题/字号/zh-en 文案，`theme=system` 时同时监听 `prefers-color-scheme`。
 
 ### 3.9.3 事件契约
@@ -555,6 +558,7 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 | MCP 动态工具、资源工具与 allowlist gate | `crates/xgrass-harness/src/mcp.rs` |
 | 持久终端工具、用户/worker 会话隔离、`PtyMcpProvider`（`app-terminal-pty`） | `crates/xgrass-harness/src/pty.rs` |
 | 内置应用目录、Terminal app manifest/UI/skill、xterm vendor | `built-in-apps/terminal/` |
+| 宿主内置技能 app-development 手册与打包资源 | `built-in-skills/app-development/SKILL.md`、`src-tauri/tauri.conf.json`、`crates/xgrass-core/src/skills.rs` |
 | 内置 app seed/升级/`.builtin` 保护、AppGateway PTY WebSocket、host settings 只读快照/SSE/405 | `crates/xgrass-app/src/catalog.rs`、`gateway.rs` |
 | AppRuntime autostart/PTY attach/host MCP 注入、设置 `meta()` 合并、`HostSettingsView` 构造与 `save_appearance` 后广播 | `crates/xgrass-core/src/apps.rs`、`chat.rs` |
 | Browser / CUA 能力常量与保留名称 | `crates/xgrass-core/src/capability.rs` |

@@ -365,6 +365,9 @@ mod tests {
             path: "tasks/7/apps/demo".into(),
             builtin: false,
             multi_instance: true,
+            xgrass_chat_version_requirement: None,
+            platforms: Vec::new(),
+            hardware: None,
         }
     }
 

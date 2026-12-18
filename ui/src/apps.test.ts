@@ -7,6 +7,7 @@ import {
   MIN_APP_SPLIT_RATIO,
   appCategories,
   appEmojiIcon,
+  appExportable,
   appPlatformReducer,
   appStatusKey,
   appUninstallable,
@@ -17,6 +18,7 @@ import {
   isAppSourcedMcp,
   isAppSourcedSkill,
   isBuiltinApp,
+  isBuiltinSkill,
   isDevApp,
   isMultiInstanceApp,
   mergeAppMessages,
@@ -450,8 +452,10 @@ test("built-in apps are marked and hide uninstall; app-sourced settings rows are
   const custom = summary("release:custom");
   assert.equal(isBuiltinApp(terminal), true);
   assert.equal(appUninstallable(terminal), false);
+  assert.equal(appExportable(terminal), false);
   assert.equal(isBuiltinApp(custom), false);
   assert.equal(appUninstallable(custom), true);
+  assert.equal(appExportable(custom), true);
 
   const settingsFixture = {
     mcpServers: [
@@ -483,16 +487,33 @@ test("built-in apps are marked and hide uninstall; app-sourced settings rows are
         description: "Review code changes",
         source: "workspace" as const,
       },
+      {
+        name: "app-development",
+        description: "Build xgrass-chat apps",
+        source: "builtin" as const,
+      },
     ],
   };
   assert.equal(isAppSourcedMcp(settingsFixture.mcpServers[0]), true);
   assert.equal(isAppSourcedMcp(settingsFixture.mcpServers[1]), false);
   assert.equal(isAppSourcedSkill(settingsFixture.skills[0]), true);
   assert.equal(isAppSourcedSkill(settingsFixture.skills[1]), false);
+  assert.equal(isBuiltinSkill(settingsFixture.skills[2]), true);
+  assert.equal(isAppSourcedSkill(settingsFixture.skills[2]), false);
   assert.equal((zh as Record<string, string>)["agent.mcpFromApp"], "来自应用 {name}");
   assert.equal((en as Record<string, string>)["agent.mcpFromApp"], "From app {name}");
   assert.equal((zh as Record<string, string>)["agent.skillFromApp"], "来自应用 {name}");
   assert.equal((en as Record<string, string>)["agent.skillFromApp"], "From app {name}");
+  assert.equal((zh as Record<string, string>)["agent.skillBuiltin"], "内置");
+  assert.equal((en as Record<string, string>)["agent.skillBuiltin"], "Built-in");
+  assert.equal(
+    (zh as Record<string, string>)["agent.skillBuiltinReadOnly"],
+    "只读（内置）",
+  );
+  assert.equal(
+    (en as Record<string, string>)["agent.skillBuiltinReadOnly"],
+    "Read-only (built-in)",
+  );
 });
 
 test("split ratio clamps to 25%-75% and persists through the reducer", () => {

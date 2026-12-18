@@ -3,8 +3,8 @@ export interface SkillInfo {
   description: string;
   path?: string;
   disableModelInvocation?: boolean;
-  /** `workspace` skills are editable; `app` skills come from running apps. */
-  source?: "workspace" | "app";
+  /** `workspace` skills are editable; `app` skills come from running apps; `builtin` skills ship with the host. */
+  source?: "workspace" | "app" | "builtin";
   appKey?: string;
   appName?: string;
 }
@@ -72,6 +72,14 @@ export type AppChannel = "dev" | "release";
 
 export type AppStatus = "stopped" | "running" | "error" | "uninstalled";
 
+export type AppPlatform = "windows" | "macos" | "linux";
+
+export interface AppHardware {
+  arch?: string[];
+  minMemoryMb?: number;
+  description?: string;
+}
+
 /** One installed app as `apps_list` and app events describe it. */
 export interface AppSummary {
   key: string;
@@ -95,6 +103,12 @@ export interface AppSummary {
   builtin?: boolean;
   /** Every Launchpad click opens a fresh instance tab unless false. */
   multiInstance?: boolean;
+  /** Host semver requirement declared by app.json (omitted = any). */
+  xgrassChatVersionRequirement?: string | null;
+  /** Declared supported operating systems (empty = all). */
+  platforms?: AppPlatform[];
+  /** Optional arch constraint plus display-only hardware notes. */
+  hardware?: AppHardware | null;
 }
 
 export interface AppDiagnostic {

@@ -322,6 +322,8 @@ export const en: Record<LocaleKey, string> = {
   "agent.mcpEditTitle": "Edit {name}",
   "agent.mcpFromApp": "From app {name}",
   "agent.skillFromApp": "From app {name}",
+  "agent.skillBuiltin": "Built-in",
+  "agent.skillBuiltinReadOnly": "Read-only (built-in)",
   "agent.appReadOnly": "Read-only (app)",
 
   "composer.skills": "Skills",

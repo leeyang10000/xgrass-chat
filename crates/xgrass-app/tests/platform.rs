@@ -447,6 +447,125 @@ async fn export_import_round_trip_keeps_channel_and_never_contains_data() {
 }
 
 #[tokio::test]
+async fn manifest_host_requirements_are_checked_on_install_and_exposed_in_summary() {
+    let root = temp_root("manifest-requirements");
+    let manager = manager_for(&root);
+
+    // Omitted requirements still install and expose empty defaults.
+    let plain = root.join("plain-source");
+    write_source(
+        &plain,
+        &manifest("plainapp", "release", json!({})),
+        &[("ui/index.html", "plain")],
+    );
+    let summary = manager
+        .install(&plain, AppChannel::Release, None)
+        .await
+        .unwrap();
+    assert!(summary.xgrass_chat_version_requirement.is_none());
+    assert!(summary.platforms.is_empty());
+    assert!(summary.hardware.is_none());
+
+    // Valid requirement, all platforms and current arch succeed and stay on
+    // the summary for list/get.
+    let valid = root.join("valid-source");
+    let valid_manifest = manifest(
+        "validapp",
+        "release",
+        json!({
+            "xgrassChatVersionRequirement": ">=0.1.0",
+            "platforms": ["windows", "macos", "linux"],
+            "hardware": {
+                "arch": [std::env::consts::ARCH],
+                "minMemoryMb": 512,
+                "description": "camera optional"
+            }
+        }),
+    );
+    write_source(&valid, &valid_manifest, &[("ui/index.html", "valid")]);
+    let summary = manager
+        .install(&valid, AppChannel::Release, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.xgrass_chat_version_requirement.as_deref(),
+        Some(">=0.1.0")
+    );
+    assert_eq!(summary.platforms.len(), 3);
+    let hardware = summary.hardware.expect("hardware summary");
+    assert_eq!(hardware.arch, vec![std::env::consts::ARCH.to_string()]);
+    assert_eq!(hardware.min_memory_mb, Some(512));
+    let listed = manager.get(&AppKey::release("validapp")).unwrap();
+    assert_eq!(listed.platforms.len(), 3);
+    assert_eq!(
+        listed.xgrass_chat_version_requirement.as_deref(),
+        Some(">=0.1.0")
+    );
+
+    // Host version requirement newer than this host is rejected.
+    let future = root.join("future-source");
+    write_source(
+        &future,
+        &manifest(
+            "futureapp",
+            "release",
+            json!({ "xgrassChatVersionRequirement": ">=99.0.0" }),
+        ),
+        &[("ui/index.html", "future")],
+    );
+    let error = manager
+        .install(&future, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+    assert!(error.message.contains(">=99.0.0"), "{}", error.message);
+    assert!(manager.get(&AppKey::release("futureapp")).is_err());
+
+    // A declared platform list that excludes the current OS is rejected.
+    let other_platform = match std::env::consts::OS {
+        "windows" => "linux",
+        "linux" => "macos",
+        _ => "windows",
+    };
+    let platform = root.join("platform-source");
+    write_source(
+        &platform,
+        &manifest(
+            "platformapp",
+            "release",
+            json!({ "platforms": [other_platform] }),
+        ),
+        &[("ui/index.html", "platform")],
+    );
+    let error = manager
+        .install(&platform, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+    assert!(error.message.contains(other_platform), "{}", error.message);
+    assert!(manager.get(&AppKey::release("platformapp")).is_err());
+
+    // Invalid requirement syntax is rejected at manifest parse time.
+    let invalid = root.join("invalid-source");
+    write_source(
+        &invalid,
+        &manifest(
+            "invalidapp",
+            "release",
+            json!({ "xgrassChatVersionRequirement": "not a requirement" }),
+        ),
+        &[("ui/index.html", "invalid")],
+    );
+    let error = manager
+        .install(&invalid, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn import_rejects_zip_slip_and_missing_manifest() {
     let root = temp_root("zipslip");
     let manager = manager_for(&root);
@@ -728,6 +847,20 @@ async fn builtin_apps_seed_upgrade_keep_data_and_reject_uninstall_or_replace() {
         "keep me"
     );
     assert!(manager.get(&key).unwrap().builtin);
+
+    // Built-in apps cannot be exported through either export path.
+    let export_error = manager
+        .export(&key, &root.join("builtin-export.zip"))
+        .unwrap_err();
+    assert_eq!(export_error.code, xgrass_app::codes::BUILTIN_APP);
+    assert!(
+        export_error.message.contains("cannot be exported"),
+        "{}",
+        export_error.message
+    );
+    let export_bytes_error = manager.export_bytes(&key).unwrap_err();
+    assert_eq!(export_bytes_error.code, xgrass_app::codes::BUILTIN_APP);
+    assert!(!root.join("builtin-export.zip").exists());
 
     // Uninstall and replace (directory or zip) are refused for builtin apps.
     let error = manager.uninstall(&key, true).await.unwrap_err();

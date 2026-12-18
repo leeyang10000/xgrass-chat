@@ -134,6 +134,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `PORT` | `3000` | 浏览器壳监听端口（仅 Axum） |
 | `XGRASS_UI_DIR` | `ui/dist` | Axum 静态文件目录覆盖 |
 | `XGRASS_BUILTIN_APPS` | — | 覆盖内置应用目录（默认依次查找安装目录旁 `resources/built-in-apps`、macOS `Contents/Resources/built-in-apps`、仓库 `built-in-apps/`） |
+| `XGRASS_BUILTIN_SKILLS` | — | 覆盖宿主内置技能目录（默认依次查找安装目录旁 `resources/built-in-skills`、macOS `Contents/Resources/built-in-skills`、仓库 `built-in-skills/`） |
 
 首次启动会创建：
 
@@ -186,6 +187,8 @@ workspace/
 ```
 
 保存设置或技能开关会立即重建运行时，不需要重启。
+
+宿主还随安装包提供只读内置技能 `built-in-skills/app-development/SKILL.md`（`name: app-development`，随 Tauri resources 打包）：它不写入 `.xgrass-chat/skills`、不能隐藏或删除，设置页显示「内置」只读标签；每个 worker turn 都会从磁盘重新读取并并入 skill 目录（同名时 class skill 优先），`toggle_skill` 会拒绝修改内置技能。
 
 ## MCP
 
@@ -274,6 +277,13 @@ $XGRASS_HOME/apps/{id}/data/              # release 运行数据（不打包）
   "description": "A small local app",
   "channel": "dev",
   "category": "tools",
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"],
+  "hardware": {
+    "arch": ["x86_64", "aarch64"],
+    "minMemoryMb": 512,
+    "description": "可选说明，例如需要摄像头"
+  },
   "ui": { "type": "static", "entry": "ui/index.html" },
   "services": [
     {
@@ -294,12 +304,14 @@ $XGRASS_HOME/apps/{id}/data/              # release 运行数据（不打包）
 }
 ```
 
-- `id` 必须匹配 `[a-z0-9][a-z0-9_-]{0,63}`；`channel` 为 `dev` 或 `release`（旧包按目录兼容推断时会写诊断）。未知字段会被拒绝。
+- `id` 必须匹配 `[a-z0-9][a-z0-9_-]{0,63}`；`channel` 为 `dev` 或 `release`（旧包按目录兼容推断时会写诊断）。未知字段会被拒绝。`version` 是**应用自身版本**（内置应用 seed 升级用它比较新旧版本）；`xgrassChatVersionRequirement` 是**宿主最低版本**（semver `VersionReq`，省略表示不限制，非法字符串报 `invalid_manifest`）。
+- `platforms` 可选小写枚举 `windows` / `macos` / `linux`，空或省略表示全平台；`hardware.arch` 对照宿主 `std::env::consts::ARCH`（空或省略不限制），`hardware.minMemoryMb` / `hardware.description` 只展示不拦截。安装、ZIP 导入和 `replace` 时校验宿主版本、当前系统与架构，不满足返回 `invalid_manifest`（带原因）；已安装应用的目录扫描不重验，避免升级宿主后旧应用从目录消失。这些声明会写入 `AppSummary`（`list`/`get` 可见）。
 - `multiInstance` 缺省 `true`：每次从 Launchpad 打开应用都会新开一个宿主应用实例 tab；设为 `false` 时（内置 Terminal 即为 `false`，终端自己的会话 tab 在 iframe 内）Launchpad 只聚焦已打开的那一个应用 tab，不再新开实例。
 - `ui.type` 为 `static` 时 `entry` 是 app 根内的相对路径；为 `url` 时只接受 manifest 声明的服务 URL 或明确的 `http://127.0.0.1` 回环地址。
 - `services[].runtime` 为 `python` / `node` / `command`；`python`/`node` 优先使用托管 venv 与 Node LTS，其次环境变量 `XGRASS_PYTHON` / `XGRASS_NODE`，最后才查 PATH。依赖按 `dependsOn` 拓扑启动，同层按数组顺序；禁止依赖环、重复 service id 和端口冲突。`init` 只在 `data/.initialized` 不存在时运行一次成功后写标记。
 - `mcp` 支持运行中应用的 stdio server，以及内置应用专用的 `command: "host"` 宿主内 MCP（必须同时声明 `host: { "pty": true }`；普通安装、ZIP 导入和替换都会拒绝 `host.pty` / `command: "host"`）。`managed` 默认 true，false 会被拒绝；service/MCP/消息网关各自使用独立 token，不进入事件、日志或 transcript。
-- 内置应用从安装包 `built-in-apps/` 同步到 release 目录并写入 `.builtin` 标记：版本更高时只替换 `app/` 并保留 `data/`，已存在但无 `.builtin` 的同名应用不会被覆盖（记录 diagnostic）。内置应用不可卸载，也不能被目录安装或 ZIP 替换；`AppSummary.builtin` 供 UI 隐藏卸载入口。
+- 内置应用从安装包 `built-in-apps/` 同步到 release 目录并写入 `.builtin` 标记：版本更高时只替换 `app/` 并保留 `data/`，已存在但无 `.builtin` 的同名应用不会被覆盖（记录 diagnostic）。内置应用不可卸载、不可导出、也不能被目录安装或 ZIP 替换；`AppManager::export` / `export_bytes` 与 worker `app` 工具 `export` 返回 `builtin_app`，`AppSummary.builtin` 供 UI 隐藏导出和卸载入口。
+- 宿主内置技能 `built-in-skills/app-development/SKILL.md` 随安装包打包（`resources`），解析路径为 `XGRASS_BUILTIN_SKILLS` → 安装目录 `resources/built-in-skills` → macOS `Resources` → 仓库 `built-in-skills/`。它使用 harness 解析 frontmatter，`meta()` 以 `source: "builtin"` 排在最前，设置页「内置」只读；worker 每个 turn 重新读取并并入技能目录（class 同名优先），不写入 `.xgrass-chat/skills` 或 SQLite。手册覆盖平台 key、工程结构、manifest 全字段、通信/UI/持久化/生命周期与最小示例；`scaffold` 生成的 README 指向该技能名。
 
 ### 开发生命周期
 
@@ -324,9 +336,9 @@ AppGateway 是独立的 `127.0.0.1:0` listener，实际端口写在 `$XGRASS_HOM
 - 内置 Terminal UI 启动时先 `GET /pty/sessions` 恢复已有用户会话 tab（没有才新建一个），顶栏是终端自己的会话 tab + `+` 新建 + 每 tab `×`，至少保留一个；每个 tab 一个 xterm 与一条 `?session={id}` WebSocket，非当前 tab 的 xterm `display:none` 但保持连接；iframe 刷新不丢 PTY。启动时 `GET /host/settings` 并订阅 SSE：按 `colorScheme` + `palette` 同步 xterm 主题与页面配色，按 `fontSize` 调整字号并重新 `fit`/resize PTY，按 `locale` 切换自带 zh/en 文案；`theme=system` 时同时监听 `prefers-color-scheme`，OS 切换立刻生效，无需刷新 iframe。
 - `POST /apps/release/{id}/messages`、`POST /apps/dev/{taskId}/{id}/messages`：需要 `Authorization: Bearer <XGRASS_APP_MESSAGE_TOKEN>`，JSON 体仅接受 `{ "text": "...", "markdown": "...", "metadata": {...} }`（`markdown`/`metadata` 可选，总大小上限 256 KiB，限流每 10 秒 20 条）。消息进入 `$XGRASS_HOME/apps/.inbox.db`（SQLite WAL）的待处理队列；lead 空闲时合并为一次 lead turn，并在 assistant 行挂 `appMessages`（UI 显示为 `AppMessageCard`，lead 摘要提示禁止逐字复述卡片正文）；lead 忙时留在队列等下一次空闲。尚未 drain 的入站消息在重启后仍会保留，直到被合入 lead turn。
 
-UI 顶栏网格按钮打开 Launchpad：搜索/分类、DEV 标识、导入 ZIP、打开/启停/导出/卸载（内置应用隐藏卸载；普通应用卸载二次确认，`data/` 删除需单独勾选）。点击应用/App 消息卡打开右侧可拖拽 `AppPane`（25%–75%，比例持久化在设置 `appSplitRatio`）：顶栏是宿主应用实例标签页（名称、emoji 图标、DEV 徽标、每 tab 的 ×），每个打开项带前端生成的 `instanceId` 作为选中/关闭/React key；`multiInstance` 缺省 true，再次点击 Launchpad 会再开一个同应用的实例 tab，`multiInstance: false` 时只聚焦已打开的那一个应用 tab；每个实例各保留一个 keep-alive iframe（非当前 tab 隐藏但保持状态），每个 tab 有独立刷新/错误状态。卸载应用会按 `app.key` 摘掉该应用的全部实例 tab；关 tab 只关 UI（仍对称调用 `apps_close`），不停止应用进程，关最后一个 tab 后右侧栏消失。
+UI 顶栏网格按钮打开 Launchpad：搜索/分类、DEV 标识、导入 ZIP、打开/启停/导出/卸载（内置应用隐藏导出和卸载；普通应用卸载二次确认，`data/` 删除需单独勾选）。点击应用/App 消息卡打开右侧可拖拽 `AppPane`（25%–75%，比例持久化在设置 `appSplitRatio`）：顶栏是宿主应用实例标签页（名称、emoji 图标、DEV 徽标、每 tab 的 ×），每个打开项带前端生成的 `instanceId` 作为选中/关闭/React key；`multiInstance` 缺省 true，再次点击 Launchpad 会再开一个同应用的实例 tab，`multiInstance: false` 时只聚焦已打开的那一个应用 tab；每个实例各保留一个 keep-alive iframe（非当前 tab 隐藏但保持状态），每个 tab 有独立刷新/错误状态。卸载应用会按 `app.key` 摘掉该应用的全部实例 tab；关 tab 只关 UI（仍对称调用 `apps_close`），不停止应用进程，关最后一个 tab 后右侧栏消失。
 
-导入 ZIP 只打包 `app/`（永不包含 `data/`），压缩包内不能含 `..`、绝对路径、驱动器前缀、符号链接或 `app/` 之外的文件；zip 内路径不决定 channel，以 manifest 的 `channel` 为准。dev zip 无任务上下文时返回 `task_required`，由 UI 选择已有任务后重试。导出拒绝写进应用自己的 `app/` 或 `data/`。
+导入 ZIP 只打包 `app/`（永不包含 `data/`），压缩包内不能含 `..`、绝对路径、驱动器前缀、符号链接或 `app/` 之外的文件；zip 内路径不决定 channel，以 manifest 的 `channel` 为准。dev zip 无任务上下文时返回 `task_required`，由 UI 选择已有任务后重试。导出拒绝写进应用自己的 `app/` 或 `data/`；内置应用禁止导出（`builtin_app`）。
 
 常见错误码（管理 API 与工具结果均带可读消息）：`invalid_manifest`、`invalid_id`、`invalid_channel`、`path_escape`、`already_exists`、`task_required`、`invalid_zip`、`zip_slip`、`service_failed`、`wait_timeout`、`dependency_cycle`、`duplicate_service`、`port_conflict`、`unauthorized`、`rate_limited`、`payload_too_large`、`app_stopped`、`unknown_app`、`builtin_app`。
 

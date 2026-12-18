@@ -13,6 +13,39 @@ use serde::{Deserialize, Serialize};
 use crate::error::{codes, AppError};
 use crate::types::AppChannel;
 
+/// Operating systems an app manifest can require. `platforms` is empty when
+/// the app supports every OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppPlatform {
+    Windows,
+    Macos,
+    Linux,
+}
+
+impl AppPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+/// Optional hardware declaration. `arch` and host compatibility are checked
+/// at install/import time; `minMemoryMb` and `description` are display-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HardwareSpec {
+    #[serde(default)]
+    pub arch: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UiKind {
@@ -161,6 +194,16 @@ pub struct AppManifest {
     pub skills: Vec<String>,
     #[serde(default)]
     pub scripts: ScriptsSpec,
+    /// Host `semver::VersionReq` requirement (for example `>=0.1.0`).
+    /// Omitted means no host-version restriction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xgrass_chat_version_requirement: Option<String>,
+    /// Supported operating systems. Empty or omitted means every platform.
+    #[serde(default)]
+    pub platforms: Vec<AppPlatform>,
+    /// Optional architecture restriction plus display-only hardware notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareSpec>,
 }
 
 impl AppManifest {
@@ -242,6 +285,19 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
         return Err(AppError::invalid_manifest(
             "manifest version must not be empty",
         ));
+    }
+    if let Some(requirement) = &manifest.xgrass_chat_version_requirement {
+        let requirement = requirement.trim();
+        if requirement.is_empty() {
+            return Err(AppError::invalid_manifest(
+                "xgrassChatVersionRequirement must not be empty",
+            ));
+        }
+        semver::VersionReq::parse(requirement).map_err(|error| {
+            AppError::invalid_manifest(format!(
+                "invalid xgrassChatVersionRequirement {requirement:?}: {error}"
+            ))
+        })?;
     }
     if let Some(declared) = manifest.channel {
         if declared != channel {
@@ -390,6 +446,66 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
     }
     if let Some(script) = &manifest.scripts.init {
         validate_relative(script, "scripts.init")?;
+    }
+    Ok(())
+}
+
+/// Validate host-dependent manifest requirements at install / zip import /
+/// replace time. Catalog scans deliberately skip this so an app that was
+/// installed under an older or different host still appears in the catalog.
+pub fn validate_host_compatibility(manifest: &AppManifest) -> Result<(), AppError> {
+    if let Some(raw) = &manifest.xgrass_chat_version_requirement {
+        let raw = raw.trim();
+        let requirement = semver::VersionReq::parse(raw).map_err(|error| {
+            AppError::invalid_manifest(format!(
+                "invalid xgrassChatVersionRequirement {raw:?}: {error}"
+            ))
+        })?;
+        let host_raw = env!("CARGO_PKG_VERSION");
+        let host = semver::Version::parse(host_raw).map_err(|error| {
+            AppError::invalid_manifest(format!("invalid host version {host_raw:?}: {error}"))
+        })?;
+        if !requirement.matches(&host) {
+            return Err(AppError::invalid_manifest(format!(
+                "app {:?} requires xgrass-chat {raw}, but this host is {host_raw}",
+                manifest.id
+            )));
+        }
+    }
+    if !manifest.platforms.is_empty() {
+        let current = std::env::consts::OS;
+        if !manifest
+            .platforms
+            .iter()
+            .any(|platform| platform.as_str() == current)
+        {
+            let supported: Vec<&str> = manifest
+                .platforms
+                .iter()
+                .map(|platform| platform.as_str())
+                .collect();
+            return Err(AppError::invalid_manifest(format!(
+                "app {:?} supports platforms [{}], but this host is {current}",
+                manifest.id,
+                supported.join(", ")
+            )));
+        }
+    }
+    if let Some(hardware) = &manifest.hardware {
+        if !hardware.arch.is_empty() {
+            let current = std::env::consts::ARCH;
+            if !hardware
+                .arch
+                .iter()
+                .any(|arch| arch.trim().eq_ignore_ascii_case(current))
+            {
+                return Err(AppError::invalid_manifest(format!(
+                    "app {:?} requires hardware.arch [{}], but this host is {current}",
+                    manifest.id,
+                    hardware.arch.join(", ")
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -888,6 +1004,81 @@ mod tests {
             .join("app.json");
         let terminal = read_manifest_file(&terminal, Some(AppChannel::Release)).unwrap();
         assert!(!terminal.manifest.multi_instance);
+    }
+
+    #[test]
+    fn parses_host_requirement_platform_and_hardware_fields() {
+        let parsed = parse_manifest_str(&base().to_string(), Some(AppChannel::Dev)).unwrap();
+        assert!(parsed.manifest.xgrass_chat_version_requirement.is_none());
+        assert!(parsed.manifest.platforms.is_empty());
+        assert!(parsed.manifest.hardware.is_none());
+
+        let mut value = base();
+        value["xgrassChatVersionRequirement"] = json!(">=0.1.0");
+        value["platforms"] = json!(["windows", "macos", "linux"]);
+        value["hardware"] = json!({
+            "arch": ["x86_64", "aarch64"],
+            "minMemoryMb": 512,
+            "description": "optional camera note"
+        });
+        let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap();
+        assert_eq!(
+            parsed.manifest.xgrass_chat_version_requirement.as_deref(),
+            Some(">=0.1.0")
+        );
+        assert_eq!(parsed.manifest.platforms.len(), 3);
+        let hardware = parsed.manifest.hardware.unwrap();
+        assert_eq!(hardware.arch, vec!["x86_64", "aarch64"]);
+        assert_eq!(hardware.min_memory_mb, Some(512));
+        assert_eq!(
+            hardware.description.as_deref(),
+            Some("optional camera note")
+        );
+
+        let compat = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap();
+        validate_host_compatibility(&compat.manifest).unwrap();
+
+        // Unknown fields and invalid enum/requirement values fail parsing.
+        let mut bad = base();
+        bad["xgrassChatVersionRequirement"] = json!("not a version requirement");
+        let error = parse_manifest_str(&bad.to_string(), Some(AppChannel::Dev)).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_MANIFEST);
+        assert!(error.message.contains("xgrassChatVersionRequirement"));
+
+        let mut bad = base();
+        bad["platforms"] = json!(["android"]);
+        assert!(parse_manifest_str(&bad.to_string(), Some(AppChannel::Dev)).is_err());
+
+        let mut bad = base();
+        bad["hardware"] = json!({ "arch": ["x86_64"], "unknown": 1 });
+        assert!(parse_manifest_str(&bad.to_string(), Some(AppChannel::Dev)).is_err());
+
+        // Host checks reject unsatisfied version/platform/arch constraints.
+        let mut future = base();
+        future["xgrassChatVersionRequirement"] = json!(">=99.0.0");
+        let parsed = parse_manifest_str(&future.to_string(), Some(AppChannel::Dev)).unwrap();
+        let error = validate_host_compatibility(&parsed.manifest).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_MANIFEST);
+        assert!(error.message.contains(">=99.0.0"));
+
+        let other_platform = match std::env::consts::OS {
+            "windows" => "linux",
+            "linux" => "macos",
+            _ => "windows",
+        };
+        let mut platform = base();
+        platform["platforms"] = json!([other_platform]);
+        let parsed = parse_manifest_str(&platform.to_string(), Some(AppChannel::Dev)).unwrap();
+        let error = validate_host_compatibility(&parsed.manifest).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_MANIFEST);
+        assert!(error.message.contains(other_platform));
+
+        let mut arch = base();
+        arch["hardware"] = json!({ "arch": ["definitely-not-this-arch"] });
+        let parsed = parse_manifest_str(&arch.to_string(), Some(AppChannel::Dev)).unwrap();
+        let error = validate_host_compatibility(&parsed.manifest).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_MANIFEST);
+        assert!(error.message.contains("hardware.arch"));
     }
 
     #[test]

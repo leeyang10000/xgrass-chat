@@ -19,9 +19,10 @@ pub use catalog::{AppConfig, AppManager};
 pub use error::{codes, AppError};
 pub use inbox::AppInbox;
 pub use manifest::{
-    parse_manifest_str, read_manifest_file, service_order, validate_id, validate_loopback_url,
-    validate_manifest, validate_relative, AppManifest, HostSpec, McpSpec, ParsedManifest,
-    ScriptsSpec, ServiceRuntime, ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
+    parse_manifest_str, read_manifest_file, service_order, validate_host_compatibility,
+    validate_id, validate_loopback_url, validate_manifest, validate_relative, AppManifest,
+    AppPlatform, HardwareSpec, HostSpec, McpSpec, ParsedManifest, ScriptsSpec, ServiceRuntime,
+    ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
 };
 pub use pty::{AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession};
 pub use types::{

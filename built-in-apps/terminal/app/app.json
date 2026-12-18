@@ -10,5 +10,7 @@
   "ui": { "type": "static", "entry": "ui/index.html" },
   "host": { "pty": true },
   "mcp": [{ "name": "pty", "command": "host", "args": [] }],
-  "skills": ["skills/terminal/SKILL.md"]
+  "skills": ["skills/terminal/SKILL.md"],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
 }

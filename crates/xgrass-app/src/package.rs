@@ -152,6 +152,12 @@ impl AppManager {
     /// never includes `data/`.
     pub fn export(&self, key: &AppKey, destination: &Path) -> Result<AppExportResult, AppError> {
         let app = self.app(key)?;
+        if app.builtin {
+            return Err(AppError::new(
+                codes::BUILTIN_APP,
+                format!("app {key} is built in and cannot be exported"),
+            ));
+        }
         let file_name = export_file_name(&app);
         let destination = absolute_path(destination)?;
         let Some(parent) = destination.parent() else {
@@ -221,6 +227,12 @@ impl AppManager {
     /// Export to bytes for browser downloads and tests.
     pub fn export_bytes(&self, key: &AppKey) -> Result<(String, Vec<u8>), AppError> {
         let app = self.app(key)?;
+        if app.builtin {
+            return Err(AppError::new(
+                codes::BUILTIN_APP,
+                format!("app {key} is built in and cannot be exported"),
+            ));
+        }
         let bytes = export_app_bytes(&app)?;
         Ok((export_file_name(&app), bytes))
     }
@@ -343,6 +355,7 @@ async fn install_locked(
     }
     let parsed = manifest::read_manifest_file(&source_app.join("app.json"), Some(channel))?;
     let manifest = parsed.manifest;
+    manifest::validate_host_compatibility(&manifest)?;
     if manifest.host.pty
         || manifest
             .mcp
@@ -1173,7 +1186,7 @@ const SCAFFOLD_INDEX_HTML: &str = r#"<!doctype html>
 
 fn scaffold_readme(id: &str) -> String {
     format!(
-        "# {id}\n\nDev app scaffolded under `tasks/{{taskId}}/apps/{id}`.\n\n- Manifest: `app/app.json`\n- UI: `app/ui/index.html`\n- Data directory (never exported): `data/`\n"
+        "# {id}\n\nDev app scaffolded under `tasks/{{taskId}}/apps/{id}`.\n\n- Manifest: `app/app.json`\n- UI: `app/ui/index.html`\n- Data directory (never exported): `data/`\n\nBefore editing or managing this app, load the built-in `app-development` skill (`skill` tool, name `app-development`) and use the `app` tool for lifecycle actions (`install` with `replace: true`, `start`, `stop`, `export`, `uninstall`). Never hand-write `$XGRASS_HOME/apps` or release roots.\n"
     )
 }
 

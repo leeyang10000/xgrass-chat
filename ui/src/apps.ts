@@ -72,6 +72,11 @@ export function appUninstallable(app: Pick<AppSummary, "builtin">): boolean {
   return !isBuiltinApp(app);
 }
 
+/** Launchpad only offers export for non-builtin apps. */
+export function appExportable(app: Pick<AppSummary, "builtin">): boolean {
+  return !isBuiltinApp(app);
+}
+
 /** Settings rows supplied by a running app are read-only. */
 export function isAppSourcedMcp(
   server: Pick<McpServerInfo, "source">,
@@ -83,6 +88,11 @@ export function isAppSourcedSkill(
   skill: Pick<SkillInfo, "source">,
 ): boolean {
   return skill.source === "app";
+}
+
+/** Host-bundled skills are read-only and always injected for workers. */
+export function isBuiltinSkill(skill: Pick<SkillInfo, "source">): boolean {
+  return skill.source === "builtin";
 }
 
 /** Short emoji/glyph from a manifest `icon`; paths and URLs are rejected. */

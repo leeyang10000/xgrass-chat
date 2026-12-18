@@ -163,6 +163,9 @@ impl InstalledApp {
             path: self.relative_path.clone(),
             builtin: self.builtin,
             multi_instance: self.manifest.multi_instance,
+            xgrass_chat_version_requirement: self.manifest.xgrass_chat_version_requirement.clone(),
+            platforms: self.manifest.platforms.clone(),
+            hardware: self.manifest.hardware.clone(),
         }
     }
 

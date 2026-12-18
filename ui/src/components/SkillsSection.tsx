@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { isAppSourcedSkill } from "../apps";
+import { isAppSourcedSkill, isBuiltinSkill } from "../apps";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { Meta, SkillInfo } from "../types";
@@ -63,7 +63,7 @@ export function SkillsSection() {
   };
 
   const toggleSkill = async (skill: SkillInfo) => {
-    if (isAppSourcedSkill(skill)) return;
+    if (isAppSourcedSkill(skill) || isBuiltinSkill(skill)) return;
     setSkillBusy(true);
     setSkillError("");
     setSkillNotice("");
@@ -139,6 +139,7 @@ export function SkillsSection() {
               {skills.map((skill) => {
                 const hidden = Boolean(skill.disableModelInvocation);
                 const fromApp = isAppSourcedSkill(skill);
+                const builtinSkill = isBuiltinSkill(skill);
                 return (
                   <div
                     className="settings-list-item"
@@ -155,6 +156,11 @@ export function SkillsSection() {
                             })}
                           </span>
                         ) : null}
+                        {builtinSkill ? (
+                          <span className="settings-tag">
+                            {t("agent.skillBuiltin")}
+                          </span>
+                        ) : null}
                       </span>
                       <span className="settings-item-desc">{skill.description}</span>
                       {skill.path ? (
@@ -164,9 +170,11 @@ export function SkillsSection() {
                       ) : null}
                     </div>
                     <div className="settings-list-actions">
-                      {fromApp ? (
+                      {fromApp || builtinSkill ? (
                         <span className="settings-tag settings-tag-muted">
-                          {t("agent.appReadOnly")}
+                          {fromApp
+                            ? t("agent.appReadOnly")
+                            : t("agent.skillBuiltinReadOnly")}
                         </span>
                       ) : (
                         <>
