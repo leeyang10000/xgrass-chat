@@ -6503,11 +6503,14 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 /* ----------------------------------------------------------- back button */
 
 .back-bottom {
-  position: fixed;
-  left: 50%;
+  position: absolute;
+  left: 0;
+  right: 0;
   bottom: 160px;
-  transform: translateX(-50%);
   z-index: 2;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
 }
 
 .back-bottom[hidden] {
@@ -6515,6 +6518,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .back-bottom button {
+  pointer-events: auto;
   width: 34px;
   height: 34px;
   border-radius: 50%;
@@ -8125,6 +8129,7 @@ html.tauri .attachment-preview-overlay {
 }
 
 .chat-pane {
+  position: relative;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
