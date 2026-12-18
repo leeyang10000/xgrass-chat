@@ -445,6 +445,11 @@ export default function App() {
     async (key: string) => {
       setLaunchpadOpen(false);
       setAppsError(null);
+      // Re-clicking an already open app only switches to its existing tab.
+      if (appPlatform.open.some((record) => record.app.key === key)) {
+        dispatchApps({ type: "select", key });
+        return;
+      }
       try {
         const record = await transport.appsOpen(key);
         dispatchApps({ type: "opened", record });
@@ -455,23 +460,19 @@ export default function App() {
         setLaunchpadOpen(true);
       }
     },
-    [t],
+    [appPlatform.open, t],
   );
 
-  const closeAppPane = useCallback(() => {
-    const active = appPlatform.active;
-    dispatchApps({ type: "closed" });
-    if (active) {
-      void transport.appsClose(active.app.key).catch(() => {});
-    }
-  }, [appPlatform.active]);
+  const closeAppTab = useCallback((key: string) => {
+    dispatchApps({ type: "closed", key });
+    // Closing the tab only forgets UI state; keep the RPC symmetric.
+    void transport.appsClose(key).catch(() => {});
+  }, []);
 
-  const refreshActiveApp = useCallback(async () => {
-    const active = appPlatform.active;
-    if (!active) return;
-    const record = await transport.appsOpen(active.app.key);
+  const refreshApp = useCallback(async (key: string) => {
+    const record = await transport.appsOpen(key);
     dispatchApps({ type: "opened", record });
-  }, [appPlatform.active]);
+  }, []);
 
   const changeAppSplitRatio = useCallback((ratio: number) => {
     dispatchApps({ type: "ratio", ratio });
@@ -1892,7 +1893,7 @@ export default function App() {
       </header>
 
       <div
-        className={`app-body${appPlatform.active ? " has-app-pane" : ""}`}
+        className={`app-body${appPlatform.open.length > 0 ? " has-app-pane" : ""}`}
       >
         <div className="chat-pane">
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
@@ -1976,14 +1977,16 @@ export default function App() {
         onExitPlan={() => void changeMode(false)}
       />
         </div>
-        {appPlatform.active ? (
+        {appPlatform.open.length > 0 ? (
           <AppPane
-            record={appPlatform.active}
+            records={appPlatform.open}
+            selectedKey={appPlatform.selectedKey}
             ratio={appPlatform.splitRatio}
             onRatioChange={changeAppSplitRatio}
             onRatioCommit={commitAppSplitRatio}
-            onClose={closeAppPane}
-            onRefresh={refreshActiveApp}
+            onSelect={(key) => dispatchApps({ type: "select", key })}
+            onCloseTab={closeAppTab}
+            onRefresh={refreshApp}
           />
         ) : null}
       </div>

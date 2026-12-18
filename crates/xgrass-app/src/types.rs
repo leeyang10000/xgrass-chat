@@ -216,6 +216,10 @@ pub struct AppSummary {
     /// Workspace-relative-ish install location for worker list/get:
     /// `apps/{id}` for release, `tasks/{taskId}/apps/{id}` for dev.
     pub path: String,
+    /// Seeded from the bundled `built-in-apps/` tree (marked by `.builtin`).
+    /// Built-in apps cannot be uninstalled or replaced by an install/zip.
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 /// One failed catalog scan that did not produce a usable app. Never blocks the
@@ -348,4 +352,23 @@ pub struct AppExportResult {
     pub key: String,
     pub file_name: String,
     pub destination: String,
+}
+
+/// Public host appearance snapshot exposed read-only to running apps. Never
+/// carries API keys, provider URLs, proxy settings or agent/browser policies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSettingsView {
+    /// `zh` or `en`.
+    pub locale: String,
+    /// `light`, `dark` or `system`.
+    pub theme: String,
+    /// Palette id (`neutral`, `warm`, `forest`, `ocean`, `dusk`, `graphite`).
+    pub palette: String,
+    /// Transcript font size in px.
+    pub font_size: u32,
+    /// Current workspace directory.
+    pub workdir: String,
+    /// Resolved scheme for `theme=system`: `light` or `dark`.
+    pub color_scheme: String,
 }

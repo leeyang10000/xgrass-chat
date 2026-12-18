@@ -167,6 +167,7 @@ impl McpManager {
                             "name": name,
                             "transport": transport,
                             "enabled": enabled,
+                            "source": "config",
                             "command": server.get("command").and_then(Value::as_str),
                             "args": server.get("args").and_then(Value::as_array).cloned().unwrap_or_default(),
                             "cwd": server.get("cwd").and_then(Value::as_str),

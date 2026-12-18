@@ -3,22 +3,27 @@
 //! to `release_root/.gateway-port`, serves static app UIs / validates URL UIs
 //! and accepts token-authenticated app messages into `AppInbox`.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::{Stream, StreamExt};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{submit_message_inner, AppManager, InstalledApp, ManagerInner};
 use crate::error::{codes, AppError};
 use crate::manifest::{self, UiKind};
-use crate::types::{AppKey, AppMessageInput};
+use crate::types::{AppKey, AppMessageInput, HostSettingsView};
 
 const MAX_MESSAGE_BODY: usize = 256 * 1024;
 const MAX_UI_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -91,6 +96,15 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/apps/release/{id}/ui", get(ui_release_root))
         .route("/apps/release/{id}/ui/", get(ui_release_root))
         .route("/apps/release/{id}/ui/{*path}", get(ui_release_path))
+        .route("/apps/release/{id}/pty", get(pty_release))
+        .route(
+            "/apps/release/{id}/host/settings",
+            get(host_settings_release),
+        )
+        .route(
+            "/apps/release/{id}/host/settings/events",
+            get(host_settings_events_release),
+        )
         .route(
             "/apps/release/{id}/messages",
             post(message_release).options(preflight),
@@ -98,6 +112,14 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/{*path}", get(ui_dev_path))
+        .route(
+            "/apps/dev/{task_id}/{id}/host/settings",
+            get(host_settings_dev),
+        )
+        .route(
+            "/apps/dev/{task_id}/{id}/host/settings/events",
+            get(host_settings_events_dev),
+        )
         .route(
             "/apps/dev/{task_id}/{id}/messages",
             post(message_dev).options(preflight),
@@ -357,6 +379,275 @@ fn ui_mime(path: &std::path::Path) -> &'static str {
         "mp3" => "audio/mpeg",
         "mp4" => "video/mp4",
         _ => "application/octet-stream",
+    }
+}
+
+async fn pty_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let key = match key_for("release", None, &id) {
+        Ok(key) => key,
+        Err(error) => return error_response(error),
+    };
+    let app = match app_for_route(&state.inner, &key, true) {
+        Ok(app) => app,
+        Err(error) => return error_response(error),
+    };
+    if !app.manifest.host.pty {
+        return error_response(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            format!("app {key} does not expose a host PTY"),
+        ));
+    }
+    let host = match state.inner.pty.read().expect("pty host lock").clone() {
+        Some(host) => host,
+        None => {
+            return error_response(AppError::new(
+                codes::GATEWAY,
+                "host PTY bridge is not available",
+            ))
+        }
+    };
+    let cwd = state
+        .inner
+        .config
+        .read()
+        .expect("app config lock")
+        .workdir
+        .clone();
+    let session = match host.user_session(&key.as_string(), &cwd) {
+        Ok(session) => session,
+        Err(message) => {
+            return error_response(AppError::new(codes::SERVICE_FAILED, message));
+        }
+    };
+    ws.on_upgrade(move |socket| handle_pty_socket(socket, session))
+}
+
+async fn handle_pty_socket(mut socket: WebSocket, session: Arc<dyn crate::pty::AppPtySession>) {
+    let mut attachment = session.attach();
+    let snapshot = json!({
+        "type": "raw_snapshot",
+        "data": attachment.snapshot,
+        "truncated": attachment.truncated,
+    });
+    if socket
+        .send(Message::Text(snapshot.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut pending = Vec::new();
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                            let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+                            match kind {
+                                "input" => {
+                                    let data = value
+                                        .get("data")
+                                        .or_else(|| value.get("text"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default();
+                                    let _ = session.write_text(data);
+                                }
+                                "resize" => {
+                                    let cols = value.get("cols").and_then(|v| v.as_u64()).unwrap_or(80);
+                                    let rows = value.get("rows").and_then(|v| v.as_u64()).unwrap_or(24);
+                                    let _ = session.resize(
+                                        cols.clamp(2, 500) as u16,
+                                        rows.clamp(1, 500) as u16,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            output = attachment.output.recv() => {
+                match output {
+                    Some(crate::pty::AppPtyOutput::Data(bytes)) => {
+                        let text = decode_utf8_stream(&mut pending, &bytes);
+                        if !text.is_empty() {
+                            let message = json!({ "type": "data", "data": text });
+                            if socket
+                                .send(Message::Text(message.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some(crate::pty::AppPtyOutput::Exit) => {
+                        let tail = drain_utf8(&mut pending);
+                        if !tail.is_empty() {
+                            let message = json!({ "type": "data", "data": tail });
+                            let _ = socket
+                                .send(Message::Text(message.to_string().into()))
+                                .await;
+                        }
+                        let _ = socket
+                            .send(Message::Text(json!({ "type": "exit" }).to_string().into()))
+                            .await;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+/// Decode a raw byte stream into text without corrupting multi-byte UTF-8
+/// sequences split across chunks.
+fn decode_utf8_stream(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
+    pending.extend_from_slice(bytes);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                out.push_str(text);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    if let Ok(text) = std::str::from_utf8(&pending[..valid]) {
+                        out.push_str(text);
+                    }
+                    pending.drain(..valid);
+                }
+                match error.error_len() {
+                    Some(invalid) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..invalid);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+fn drain_utf8(pending: &mut Vec<u8>) -> String {
+    if pending.is_empty() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(pending).into_owned();
+    pending.clear();
+    text
+}
+
+fn current_host_settings(inner: &Arc<ManagerInner>) -> HostSettingsView {
+    if let Some(view) = inner
+        .host_settings
+        .read()
+        .expect("host settings lock")
+        .clone()
+    {
+        return view;
+    }
+    let workdir = inner
+        .config
+        .read()
+        .expect("app config lock")
+        .workdir
+        .to_string_lossy()
+        .into_owned();
+    HostSettingsView {
+        locale: "zh".into(),
+        theme: "system".into(),
+        palette: "neutral".into(),
+        font_size: 14,
+        workdir,
+        color_scheme: "light".into(),
+    }
+}
+
+fn settings_event(view: HostSettingsView) -> Event {
+    let data = serde_json::to_string(&view).unwrap_or_else(|_| "{}".into());
+    Event::default().event("settings").data(data)
+}
+
+fn host_settings_for_route(
+    inner: &Arc<ManagerInner>,
+    key: Result<AppKey, AppError>,
+) -> Result<HostSettingsView, AppError> {
+    let key = key?;
+    app_for_route(inner, &key, true)?;
+    Ok(current_host_settings(inner))
+}
+
+fn host_settings_events_for_route(
+    inner: &Arc<ManagerInner>,
+    key: Result<AppKey, AppError>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
+    let key = key?;
+    app_for_route(inner, &key, true)?;
+    // Subscribe before reading the snapshot so an update published between
+    // the two cannot be missed.
+    let receiver = inner.host_settings_tx.subscribe();
+    let current = current_host_settings(inner);
+    let first =
+        futures_util::stream::once(async move { Ok::<Event, Infallible>(settings_event(current)) });
+    let updates = BroadcastStream::new(receiver).filter_map(|result| async move {
+        result
+            .ok()
+            .map(|view| Ok::<Event, Infallible>(settings_event(view)))
+    });
+    Ok(Sse::new(first.chain(updates)).keep_alive(KeepAlive::default()))
+}
+
+async fn host_settings_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Response {
+    match host_settings_for_route(&state.inner, key_for("release", None, &id)) {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn host_settings_events_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Response {
+    match host_settings_events_for_route(&state.inner, key_for("release", None, &id)) {
+        Ok(stream) => stream.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn host_settings_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+) -> Response {
+    match host_settings_for_route(&state.inner, dev_key(&task_id, &id)) {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn host_settings_events_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+) -> Response {
+    match host_settings_events_for_route(&state.inner, dev_key(&task_id, &id)) {
+        Ok(stream) => stream.into_response(),
+        Err(error) => error_response(error),
     }
 }
 
@@ -839,6 +1130,518 @@ mod tests {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "rate_limited");
         assert_eq!(manager.drain_inbox().len(), 20);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[derive(Default)]
+    struct MockPtyState {
+        keys: std::sync::Mutex<Vec<String>>,
+        writes: std::sync::Mutex<Vec<String>>,
+        sizes: std::sync::Mutex<Vec<(u16, u16)>>,
+        output:
+            std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::pty::AppPtyOutput>>>,
+        closed: std::sync::Mutex<Vec<String>>,
+    }
+
+    struct MockPtyHost {
+        state: Arc<MockPtyState>,
+    }
+
+    struct MockPtySession {
+        state: Arc<MockPtyState>,
+    }
+
+    impl crate::pty::AppPtySession for MockPtySession {
+        fn write_text(&self, text: &str) -> Result<(), String> {
+            self.state.writes.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+            self.state.sizes.lock().unwrap().push((cols, rows));
+            Ok(())
+        }
+
+        fn attach(&self) -> crate::pty::AppPtyAttachment {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            *self.state.output.lock().unwrap() = Some(tx);
+            crate::pty::AppPtyAttachment {
+                snapshot: "snapshot-data".into(),
+                truncated: false,
+                output: rx,
+                forward_task: None,
+            }
+        }
+    }
+
+    impl crate::pty::AppPtyHost for MockPtyHost {
+        fn user_session(
+            &self,
+            app_key: &str,
+            _cwd: &Path,
+        ) -> Result<Arc<dyn crate::pty::AppPtySession>, String> {
+            self.state.keys.lock().unwrap().push(app_key.to_string());
+            Ok(Arc::new(MockPtySession {
+                state: self.state.clone(),
+            }))
+        }
+
+        fn close_app(&self, app_key: &str) {
+            self.state.closed.lock().unwrap().push(app_key.to_string());
+        }
+    }
+
+    async fn next_ws_json(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Value {
+        let message =
+            tokio::time::timeout(Duration::from_secs(3), futures_util::StreamExt::next(ws))
+                .await
+                .expect("timed out waiting for pty message")
+                .expect("socket closed")
+                .expect("pty message");
+        let text = match message {
+            tokio_tungstenite::tungstenite::Message::Text(text) => text.to_string(),
+            other => panic!("expected text message, got {other:?}"),
+        };
+        serde_json::from_str::<Value>(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pty_websocket_streams_snapshot_input_resize_and_output() {
+        use futures_util::SinkExt;
+
+        let root = temp_root("pty-ws");
+        let release_root = root.join("home/apps");
+        std::fs::create_dir_all(&release_root).unwrap();
+        let host_root = release_root.join("ptyapp");
+        std::fs::create_dir_all(host_root.join("app/ui")).unwrap();
+        std::fs::write(host_root.join(".builtin"), "builtin\n").unwrap();
+        std::fs::write(host_root.join("app/ui/index.html"), "<h1>pty</h1>").unwrap();
+        std::fs::write(
+            host_root.join("app/app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "ptyapp",
+                "name": "PTY App",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "pty": true },
+                "mcp": [{ "name": "pty", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager =
+            AppManager::start_with_gateway(AppConfig::new(&release_root, root.join("work")))
+                .await
+                .unwrap();
+        let state = Arc::new(MockPtyState::default());
+        manager.attach_pty(Arc::new(MockPtyHost {
+            state: state.clone(),
+        }));
+        let port = manager.gateway_port().unwrap();
+        let key = AppKey::release("ptyapp");
+        manager.start(&key).await.unwrap();
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/apps/release/ptyapp/pty"
+        ))
+        .await
+        .unwrap();
+        let snapshot = next_ws_json(&mut ws).await;
+        assert_eq!(snapshot["type"], "raw_snapshot");
+        assert_eq!(snapshot["data"], "snapshot-data");
+        assert_eq!(snapshot["truncated"], false);
+        assert_eq!(state.keys.lock().unwrap().as_slice(), ["release:ptyapp"]);
+
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"input","data":"echo hi\r"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"resize","cols":120,"rows":40}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (state.writes.lock().unwrap().is_empty() || state.sizes.lock().unwrap().is_empty())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.writes.lock().unwrap().as_slice(), ["echo hi\r"]);
+        assert_eq!(state.sizes.lock().unwrap().as_slice(), [(120, 40)]);
+
+        let sender = state
+            .output
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("attached output");
+        sender
+            .send(crate::pty::AppPtyOutput::Data(b"live\r\n".to_vec()))
+            .unwrap();
+        let live = next_ws_json(&mut ws).await;
+        assert_eq!(live["type"], "data");
+        assert_eq!(live["data"], "live\r\n");
+
+        sender.send(crate::pty::AppPtyOutput::Exit).unwrap();
+        let exit = next_ws_json(&mut ws).await;
+        assert_eq!(exit["type"], "exit");
+        let _ = ws.close(None).await;
+
+        // Stopping the app closes its PTY sessions; closing the tab did not.
+        assert!(state.closed.lock().unwrap().is_empty());
+        manager.stop(&key).await.unwrap();
+        assert_eq!(state.closed.lock().unwrap().as_slice(), ["release:ptyapp"]);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pty_websocket_route_requires_a_running_host_pty_app() {
+        let root = temp_root("pty");
+        let release_root = root.join("home/apps");
+        let workdir = root.join("work");
+        std::fs::create_dir_all(&release_root).unwrap();
+        // Simulate a seeded built-in app with host.pty (ordinary installs reject it).
+        let host_root = release_root.join("ptyapp");
+        std::fs::create_dir_all(host_root.join("app/ui")).unwrap();
+        std::fs::write(host_root.join(".builtin"), "builtin\n").unwrap();
+        std::fs::write(host_root.join("app/ui/index.html"), "<h1>pty</h1>").unwrap();
+        std::fs::write(
+            host_root.join("app/app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "ptyapp",
+                "name": "PTY App",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "pty": true },
+                "mcp": [{ "name": "pty", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Ordinary app without host.pty.
+        write_source(
+            &root.join("plain-src"),
+            json!({
+                "id": "plain",
+                "name": "Plain",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }),
+            Some("<h1>plain</h1>"),
+        );
+        let manager = AppManager::start_with_gateway(AppConfig::new(&release_root, &workdir))
+            .await
+            .unwrap();
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let upgrade = |path: String| {
+            http.get(path)
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .send()
+        };
+
+        // Unknown app.
+        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/missing/pty"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unknown_app");
+
+        // Not running yet.
+        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/ptyapp/pty"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "app_stopped");
+
+        // Running host.pty app without an attached PTY bridge fails cleanly.
+        let key = AppKey::release("ptyapp");
+        manager.start(&key).await.unwrap();
+        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/ptyapp/pty"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "gateway");
+
+        // Running app without host.pty is rejected.
+        manager
+            .install(&root.join("plain-src"), AppChannel::Release, None)
+            .await
+            .unwrap();
+        manager.start(&AppKey::release("plain")).await.unwrap();
+        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/plain/pty"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_arguments");
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn host_view(theme: &str, font_size: u32, locale: &str) -> HostSettingsView {
+        HostSettingsView {
+            locale: locale.into(),
+            theme: theme.into(),
+            palette: "ocean".into(),
+            font_size,
+            workdir: "D:/work/project".into(),
+            color_scheme: if theme == "light" { "light" } else { "dark" }.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_settings_route_is_readonly_and_contains_no_secrets() {
+        let (manager, root, key, _token) = setup(
+            "host-settings",
+            "hsapp",
+            json!({ "type": "static", "entry": "ui/index.html" }),
+            Some("<h1>host settings</h1>"),
+        )
+        .await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let view = host_view("dark", 16, "en");
+        manager.publish_host_settings(view.clone());
+
+        // Dev route.
+        let dev_url = format!("http://127.0.0.1:{port}/apps/dev/7/hsapp/host/settings");
+        let response = http.get(&dev_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["locale"], "en");
+        assert_eq!(body["theme"], "dark");
+        assert_eq!(body["palette"], "ocean");
+        assert_eq!(body["fontSize"], 16);
+        assert_eq!(body["workdir"], "D:/work/project");
+        assert_eq!(body["colorScheme"], "dark");
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "colorScheme",
+                "fontSize",
+                "locale",
+                "palette",
+                "theme",
+                "workdir"
+            ]
+        );
+        let serialized = body.to_string().to_ascii_lowercase();
+        for forbidden in [
+            "apikey",
+            "token",
+            "baseurl",
+            "websearch",
+            "httpproxy",
+            "permission",
+            "browser",
+            "cua",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "leaked {forbidden}: {serialized}"
+            );
+        }
+
+        // Release route serves the same snapshot.
+        let release_source = root.join("release-hs");
+        write_source(
+            &release_source,
+            json!({
+                "id": "relhs",
+                "name": "Release Host Settings",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }),
+            Some("<h1>release host settings</h1>"),
+        );
+        manager
+            .install(&release_source, AppChannel::Release, None)
+            .await
+            .unwrap();
+        let release_key = AppKey::release("relhs");
+        manager.start(&release_key).await.unwrap();
+        let updated = host_view("light", 12, "zh");
+        manager.publish_host_settings(updated.clone());
+        let release_url = format!("http://127.0.0.1:{port}/apps/release/relhs/host/settings");
+        let response = http.get(&release_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: HostSettingsView = response.json().await.unwrap();
+        assert_eq!(body, updated);
+
+        // Writes on settings or events are always 405.
+        let events_url = format!("http://127.0.0.1:{port}/apps/dev/7/hsapp/host/settings/events");
+        let release_events_url =
+            format!("http://127.0.0.1:{port}/apps/release/relhs/host/settings/events");
+        for url in [&dev_url, &release_url, &events_url, &release_events_url] {
+            let response = http
+                .post(url)
+                .json(&json!({ "theme": "dark" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "POST {url}"
+            );
+            let response = http
+                .put(url)
+                .json(&json!({ "theme": "dark" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "PUT {url}"
+            );
+            let response = http
+                .patch(url)
+                .json(&json!({ "theme": "dark" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "PATCH {url}"
+            );
+            let response = http.delete(url).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                "DELETE {url}"
+            );
+        }
+
+        // Unknown app -> 404; stopped app -> same error as UI routes.
+        let response = http
+            .get(format!(
+                "http://127.0.0.1:{port}/apps/dev/7/missing/host/settings"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        manager.stop(&key).await.unwrap();
+        let response = http.get(&dev_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "app_stopped");
+        let response = http.get(&events_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn host_settings_sse_sends_current_snapshot_then_updates() {
+        use futures_util::StreamExt;
+
+        let (manager, root, _key, _token) = setup(
+            "host-settings-sse",
+            "sseapp",
+            json!({ "type": "static", "entry": "ui/index.html" }),
+            Some("<h1>sse</h1>"),
+        )
+        .await;
+        let port = manager.gateway_port().unwrap();
+        let events_url = format!("http://127.0.0.1:{port}/apps/dev/7/sseapp/host/settings/events");
+        let first_view = host_view("dark", 15, "en");
+        manager.publish_host_settings(first_view.clone());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let handle = tokio::spawn(async move {
+            let response = client().get(&events_url).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(
+                content_type.starts_with("text/event-stream"),
+                "{content_type}"
+            );
+            let mut stream = response.bytes_stream();
+            let mut buffer = String::new();
+            while let Some(chunk) = stream.next().await {
+                let bytes = match chunk {
+                    Ok(bytes) => bytes,
+                    Err(_) => break,
+                };
+                buffer.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(position) = buffer.find("\n\n") {
+                    let block = buffer[..position].to_string();
+                    buffer.drain(..position + 2);
+                    let mut event_name: Option<String> = None;
+                    let mut data_lines = Vec::new();
+                    for line in block.lines() {
+                        if let Some(value) = line.strip_prefix("event:") {
+                            event_name = Some(value.trim().to_string());
+                        } else if let Some(value) = line.strip_prefix("data:") {
+                            data_lines.push(value.trim_start().to_string());
+                        }
+                    }
+                    if event_name.as_deref() == Some("settings") && !data_lines.is_empty() {
+                        if tx.send(data_lines.join("\n")).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("first SSE frame timed out")
+            .expect("SSE stream closed");
+        let first_parsed: HostSettingsView = serde_json::from_str(&first).unwrap();
+        assert_eq!(first_parsed, first_view);
+
+        let second_view = host_view("light", 18, "zh");
+        manager.publish_host_settings(second_view.clone());
+        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("second SSE frame timed out")
+            .expect("SSE stream closed");
+        let second_parsed: HostSettingsView = serde_json::from_str(&second).unwrap();
+        assert_eq!(second_parsed, second_view);
+
+        handle.abort();
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

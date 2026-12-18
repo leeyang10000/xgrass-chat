@@ -3,6 +3,10 @@ export interface SkillInfo {
   description: string;
   path?: string;
   disableModelInvocation?: boolean;
+  /** `workspace` skills are editable; `app` skills come from running apps. */
+  source?: "workspace" | "app";
+  appKey?: string;
+  appName?: string;
 }
 
 export interface SkillDiagnostic {
@@ -21,6 +25,10 @@ export interface McpServerInfo {
   name: string;
   transport: string;
   enabled: boolean;
+  /** `config` servers live in mcp.json; `app` servers come from running apps. */
+  source?: "config" | "app";
+  appKey?: string;
+  appName?: string;
   command?: string | null;
   args?: string[];
   cwd?: string | null;
@@ -83,6 +91,8 @@ export interface AppSummary {
   mcpServers?: string[];
   skills?: string[];
   path: string;
+  /** Seeded bundled app; Launchpad hides uninstall and backend rejects it. */
+  builtin?: boolean;
 }
 
 export interface AppDiagnostic {

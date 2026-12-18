@@ -363,6 +363,7 @@ mod tests {
             mcp_servers: vec!["tools".into()],
             skills: vec!["skills/helper/SKILL.md".into()],
             path: "tasks/7/apps/demo".into(),
+            builtin: false,
         }
     }
 

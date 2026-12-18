@@ -282,9 +282,16 @@ impl AppManager {
     /// Uninstall one app. Always stops its process tree first. By default only
     /// `app/` is removed and `data/` survives; `purge_data = true` removes the
     /// whole install root (irreversible; callers must ask explicitly).
+    /// Built-in apps are protected and always rejected.
     pub async fn uninstall(&self, key: &AppKey, purge_data: bool) -> Result<AppSummary, AppError> {
         let _guard = self.inner.lifecycle.lock().await;
         let app = self.app(key)?;
+        if app.builtin {
+            return Err(AppError::new(
+                codes::BUILTIN_APP,
+                format!("app {key} is built in and cannot be uninstalled"),
+            ));
+        }
         // First stop every service/process (emits stopped state).
         let _ = runtime::stop_locked(&self.inner, key).await;
         verify_app_roots(&self.inner, &app)?;
@@ -336,6 +343,17 @@ async fn install_locked(
     }
     let parsed = manifest::read_manifest_file(&source_app.join("app.json"), Some(channel))?;
     let manifest = parsed.manifest;
+    if manifest.host.pty
+        || manifest
+            .mcp
+            .iter()
+            .any(|server| server.command.trim() == "host")
+    {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            "host.pty and command \"host\" are reserved for built-in apps",
+        ));
+    }
     let id = manifest.id.clone();
     let key = compute_key(inner, channel, task_context, &id)?;
     let config = inner.config.read().expect("app config lock").clone();
@@ -370,6 +388,14 @@ async fn install_locked(
             return Err(AppError::new(
                 codes::PATH_ESCAPE,
                 "existing app target is not a real directory",
+            ));
+        }
+        let existing_builtin = channel == AppChannel::Release
+            && target_root.join(crate::catalog::BUILTIN_MARKER).is_file();
+        if existing_builtin {
+            return Err(AppError::new(
+                codes::BUILTIN_APP,
+                format!("app {id:?} is built in and cannot be replaced"),
             ));
         }
         if has_installed_app && !replace {
@@ -429,6 +455,7 @@ async fn install_locked(
         relative_path,
         diagnostics: parsed.diagnostics.clone(),
         tokens: tokens.clone(),
+        builtin: false,
     };
     if let Some(script) = manifest.scripts.install.as_deref() {
         let gateway_port = *inner.gateway_port.read().expect("gateway port lock");

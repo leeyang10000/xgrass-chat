@@ -43,7 +43,10 @@ pub use plan_todo::{
     MemoryTodoStore, PlanMode, PlanModeGate, PlanProjection, PlanReviewOutcome, PlanReviewer,
     TodoBackend, TodoItem, TodoStatus, TodoWriteTool, PLAN_READ_ONLY_TOOLS,
 };
-pub use pty::{register_terminal_tools, PtyManager, PtySession, TerminalPage};
+pub use pty::{
+    pty_mcp_tool_names, register_terminal_tools, PtyManager, PtyMcpProvider, PtyOwner, PtySession,
+    RawOutputEvent, TerminalPage,
+};
 pub use session::{
     AppendOptions, Compression, Session, SessionError, SessionEvent, SessionHeader,
     SessionStoreConfig, SurfaceOp, SESSION_FORMAT_VERSION,

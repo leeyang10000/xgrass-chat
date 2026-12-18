@@ -38,6 +38,7 @@
     "active": true,
     "targets": "all",
     "externalBin": ["binaries/cua-driver"],
+    "resources": { "../built-in-apps": "built-in-apps" },
     "windows": {
       "nsis": {
         "installMode": "perMachine",

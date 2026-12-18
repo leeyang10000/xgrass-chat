@@ -4,6 +4,8 @@ import type {
   AppMessageRecord,
   AppOpenRecord,
   AppSummary,
+  McpServerInfo,
+  SkillInfo,
 } from "./types";
 
 export const MIN_APP_SPLIT_RATIO = 0.25;
@@ -55,6 +57,29 @@ export function splitRatioForKey(current: number, key: string): number | null {
 
 export function isDevApp(app: Pick<AppSummary, "channel">): boolean {
   return app.channel === "dev";
+}
+
+/** Seeded bundled app (`.builtin`); cannot be uninstalled or replaced. */
+export function isBuiltinApp(app: Pick<AppSummary, "builtin">): boolean {
+  return Boolean(app.builtin);
+}
+
+/** Launchpad only offers uninstall for non-builtin apps. */
+export function appUninstallable(app: Pick<AppSummary, "builtin">): boolean {
+  return !isBuiltinApp(app);
+}
+
+/** Settings rows supplied by a running app are read-only. */
+export function isAppSourcedMcp(
+  server: Pick<McpServerInfo, "source">,
+): boolean {
+  return server.source === "app";
+}
+
+export function isAppSourcedSkill(
+  skill: Pick<SkillInfo, "source">,
+): boolean {
+  return skill.source === "app";
 }
 
 /** Short emoji/glyph from a manifest `icon`; paths and URLs are rejected. */
@@ -198,14 +223,18 @@ export function mergeAppMessages(
 export interface AppPlatformState {
   apps: AppSummary[];
   diagnostics: AppDiagnostic[];
-  active: AppOpenRecord | null;
+  /** Open tabs in open order; each keeps its own iframe alive. */
+  open: AppOpenRecord[];
+  /** Key of the selected tab; always one of `open` when non-empty. */
+  selectedKey: string | null;
   splitRatio: number;
 }
 
 export const EMPTY_APP_PLATFORM_STATE: AppPlatformState = {
   apps: [],
   diagnostics: [],
-  active: null,
+  open: [],
+  selectedKey: null,
   splitRatio: DEFAULT_APP_SPLIT_RATIO,
 };
 
@@ -213,10 +242,66 @@ export type AppPlatformAction =
   | { type: "list"; payload: AppListPayload }
   | { type: "catalog"; apps: AppSummary[] }
   | { type: "opened"; record: AppOpenRecord }
-  | { type: "closed" }
+  | { type: "closed"; key: string }
+  | { type: "select"; key: string }
   | { type: "summary"; summary: AppSummary }
   | { type: "ratio"; ratio: number }
   | { type: "settings"; ratio: unknown };
+
+/** Pick the nearest surviving tab after the selected one disappears. */
+function adjacentKey(
+  previous: readonly AppOpenRecord[],
+  next: readonly AppOpenRecord[],
+  removedKey: string | null,
+): string | null {
+  if (next.length === 0) return null;
+  const nextKeys = new Set(next.map((record) => record.app.key));
+  const index = previous.findIndex((record) => record.app.key === removedKey);
+  if (index !== -1) {
+    for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+      const key = previous[cursor].app.key;
+      if (nextKeys.has(key)) return key;
+    }
+    for (let cursor = index + 1; cursor < previous.length; cursor += 1) {
+      const key = previous[cursor].app.key;
+      if (nextKeys.has(key)) return key;
+    }
+  }
+  return next[0].app.key;
+}
+
+/**
+ * Drop tabs whose app left the catalog / was uninstalled and refresh the rest
+ * from the new summaries. Stopped/error apps keep their tabs.
+ */
+function reconcileOpen(
+  previous: readonly AppOpenRecord[],
+  selectedKey: string | null,
+  apps: readonly AppSummary[],
+): { open: AppOpenRecord[]; selectedKey: string | null } {
+  const byKey = new Map(
+    apps
+      .filter((app) => app.status !== "uninstalled")
+      .map((app) => [app.key, app] as const),
+  );
+  const open: AppOpenRecord[] = [];
+  for (const record of previous) {
+    const app = byKey.get(record.app.key);
+    if (!app) continue;
+    open.push({ ...record, app: { ...record.app, ...app } });
+  }
+  if (open.length === 0) return { open, selectedKey: null };
+  if (
+    selectedKey !== null &&
+    open.some((record) => record.app.key === selectedKey)
+  ) {
+    return { open, selectedKey };
+  }
+  return {
+    open,
+    selectedKey: adjacentKey(previous, open, selectedKey),
+  };
+}
 
 export function appPlatformReducer(
   state: AppPlatformState,
@@ -225,64 +310,75 @@ export function appPlatformReducer(
   switch (action.type) {
     case "list": {
       const apps = action.payload.apps ?? [];
-      const activeKey = state.active?.app.key;
-      const activeExists =
-        activeKey !== undefined &&
-        apps.some(
-          (app) => app.key === activeKey && app.status !== "uninstalled",
-        );
-      let active = state.active;
-      if (active && activeExists) {
-        active = {
-          ...active,
-          app: apps.find((app) => app.key === active?.app.key) ?? active.app,
-        };
-      } else if (active && !activeExists && activeKey !== undefined) {
-        active = null;
-      }
+      const reconciled = reconcileOpen(state.open, state.selectedKey, apps);
       return {
         ...state,
         apps,
         diagnostics: action.payload.diagnostics ?? [],
-        active,
+        ...reconciled,
       };
     }
     case "catalog": {
       const apps = action.apps ?? [];
-      const activeKey = state.active?.app.key;
-      if (activeKey === undefined) {
-        return { ...state, apps };
-      }
-      const found = apps.find(
-        (app) => app.key === activeKey && app.status !== "uninstalled",
-      );
+      const reconciled = reconcileOpen(state.open, state.selectedKey, apps);
       return {
         ...state,
         apps,
-        active: found ? { ...state.active!, app: found } : null,
+        ...reconciled,
       };
     }
     case "opened": {
-      const record = action.record;
+      const record = { ...action.record };
+      const index = state.open.findIndex(
+        (existing) => existing.app.key === record.app.key,
+      );
+      const open =
+        index === -1
+          ? [...state.open, record]
+          : state.open.map((existing, cursor) =>
+              cursor === index ? record : existing,
+            );
       return {
         ...state,
         apps: upsertApps(state.apps, record.app),
-        active: { ...record },
+        open,
+        selectedKey: record.app.key,
       };
     }
-    case "closed":
-      return state.active ? { ...state, active: null } : state;
+    case "closed": {
+      const index = state.open.findIndex(
+        (record) => record.app.key === action.key,
+      );
+      if (index === -1) return state;
+      const open = state.open.filter(
+        (record) => record.app.key !== action.key,
+      );
+      const selectedKey =
+        state.selectedKey === action.key
+          ? adjacentKey(state.open, open, action.key)
+          : state.selectedKey;
+      return { ...state, open, selectedKey };
+    }
+    case "select": {
+      if (state.selectedKey === action.key) return state;
+      if (!state.open.some((record) => record.app.key === action.key)) {
+        return state;
+      }
+      return { ...state, selectedKey: action.key };
+    }
     case "summary": {
       const summary = action.summary;
       const apps = upsertApps(state.apps, summary);
-      let active = state.active;
-      if (active && active.app.key === summary.key) {
-        active =
-          summary.status === "uninstalled"
-            ? null
-            : { ...active, app: { ...active.app, ...summary } };
+      if (summary.status === "uninstalled") {
+        const reconciled = reconcileOpen(state.open, state.selectedKey, apps);
+        return { ...state, apps, ...reconciled };
       }
-      return { ...state, apps, active };
+      const open = state.open.map((record) =>
+        record.app.key === summary.key
+          ? { ...record, app: { ...record.app, ...summary } }
+          : record,
+      );
+      return { ...state, apps, open };
     }
     case "ratio":
       return { ...state, splitRatio: clampAppSplitRatio(action.ratio) };

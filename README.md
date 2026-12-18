@@ -133,6 +133,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_DATA_DIR` | `$XGRASS_HOME` | `xgrass.db` 与默认 `workspace/` 所在目录 |
 | `PORT` | `3000` | 浏览器壳监听端口（仅 Axum） |
 | `XGRASS_UI_DIR` | `ui/dist` | Axum 静态文件目录覆盖 |
+| `XGRASS_BUILTIN_APPS` | — | 覆盖内置应用目录（默认依次查找安装目录旁 `resources/built-in-apps`、macOS `Contents/Resources/built-in-apps`、仓库 `built-in-apps/`） |
 
 首次启动会创建：
 
@@ -245,7 +246,7 @@ RRULE:FREQ=DAILY;COUNT=1
 
 - **Plan 模式**：composer 的 `Agent` / `Plan` chip 切换。Plan 只允许只读工具；模型用 `exit_plan_mode` 提交计划，用户可批准、继续规划或关闭计划卡。`todo_write` 使用 `id` / `merge` / `cancelled` 协议。
 - **Jobs**：`bash` / `pwsh` / `terminal_send` 可后台运行；`job_list` / `job_output` / `job_kill` 管理。完成通知按 wakeup 语义投递（空闲开新 turn，忙则注入下一步）。
-- **终端**：`terminal_open` / `terminal_send` / `terminal_read` / `terminal_signal` / `terminal_close` 是 agent 自己的持久 PTY。
+- **终端**：内置 Terminal app 的标签页运行**用户终端**（`owner=user`，未沙箱、cwd 为当前工作区，Windows 优先 PowerShell，Unix 用 `$SHELL`），与 worker 完全隔离。Worker 只通过 Terminal app 的 MCP 工具 `mcp__app-terminal-pty__create/list/read/write/close` 操作自己创建的 `owner=worker` 会话；`read` 支持 `fromLine`/`toLine`（1 起闭区间）或 `offset`/`count`（从最新行倒数）。旧 `terminal_*` 工具已从默认 worker 工具列表和默认 class 刷新中移除，仅自定义 class 显式勾选时可用，并同样拒绝用户会话。
 - **Subagent**：`subagent` / `subagent_fork` / `list_agents` / `send_message` / `wait_agent` / `interrupt_agent` 提供树状委派与完成通知。
 
 ## Apps 平台
@@ -296,7 +297,8 @@ $XGRASS_HOME/apps/{id}/data/              # release 运行数据（不打包）
 - `id` 必须匹配 `[a-z0-9][a-z0-9_-]{0,63}`；`channel` 为 `dev` 或 `release`（旧包按目录兼容推断时会写诊断）。未知字段会被拒绝。
 - `ui.type` 为 `static` 时 `entry` 是 app 根内的相对路径；为 `url` 时只接受 manifest 声明的服务 URL 或明确的 `http://127.0.0.1` 回环地址。
 - `services[].runtime` 为 `python` / `node` / `command`；`python`/`node` 优先使用托管 venv 与 Node LTS，其次环境变量 `XGRASS_PYTHON` / `XGRASS_NODE`，最后才查 PATH。依赖按 `dependsOn` 拓扑启动，同层按数组顺序；禁止依赖环、重复 service id 和端口冲突。`init` 只在 `data/.initialized` 不存在时运行一次成功后写标记。
-- `mcp` 仅支持运行中应用的 stdio server（`managed` 默认 true，false 会被拒绝）；service/MCP/消息网关各自使用独立 token，不进入事件、日志或 transcript。
+- `mcp` 支持运行中应用的 stdio server，以及内置应用专用的 `command: "host"` 宿主内 MCP（必须同时声明 `host: { "pty": true }`；普通安装、ZIP 导入和替换都会拒绝 `host.pty` / `command: "host"`）。`managed` 默认 true，false 会被拒绝；service/MCP/消息网关各自使用独立 token，不进入事件、日志或 transcript。
+- 内置应用从安装包 `built-in-apps/` 同步到 release 目录并写入 `.builtin` 标记：版本更高时只替换 `app/` 并保留 `data/`，已存在但无 `.builtin` 的同名应用不会被覆盖（记录 diagnostic）。内置应用不可卸载，也不能被目录安装或 ZIP 替换；`AppSummary.builtin` 供 UI 隐藏卸载入口。
 
 ### 开发生命周期
 
@@ -306,20 +308,26 @@ worker 通过 `app` 工具（默认加入 worker 工具白名单，可在 class 
 - `install`: 从当前任务工作区内含 `app/app.json` 的目录按 manifest `channel` 安装；已存在的 app 默认拒绝，只有显式 `replace` 才停止旧进程并原子替换。
 - `list` / `get`: 只返回当前任务可见的应用（release + 同 task 的 dev）。
 - `start` / `stop`: 启停服务与进程树；`export`: 把 `app/` 打成 zip 写到工作区内目标（拒绝写进应用自身目录）；`uninstall`: 默认保留 `data/`，只有显式 `purgeData=true` 才永久删除 `data/`。
-- 已运行应用的 MCP/skills 只注入**下一次** worker turn（当前 turn 不刷新）；`stop` 后下一 turn 不再见到；启动/停止不会强杀当前 turn 正在进行的调用。
+- 已运行应用的 MCP/skills 只注入**下一次** worker turn（当前 turn 不刷新）；`stop` 后下一 turn 不再见到；启动/停止不会强杀当前 turn 正在进行的调用。`command: "host"` 的 MCP 由 core 注入为进程内 `DynamicTools`（不 spawn stdio 进程），名称仍走 `app-{id}-{server}` 前缀（Terminal 为 `app-terminal-pty`），并发出 `McpToolsLoaded`。
+- 内置 Terminal（`release:terminal`）随仓库 `built-in-apps/terminal/` 打包并随启动自动 start；它没有 services，manifest 声明 `host.pty`、`mcp: [{ name: "pty", command: "host" }]` 和 `skills/terminal/SKILL.md`，因此设置页和下一轮 worker 无需先打开 Launchpad 就能看到它。
+- 设置页 `meta()` 自动合并运行中应用的 MCP servers（`source: "app"`、`appKey`、`appName`）和 skills（`source: "app"`，`path` 为 `app://{key}/{name}`）；工作区/配置来源分别标记 `source: "workspace" | "config"`。应用来源的 MCP/skills 在设置中只读：禁用编辑、删除、启停和技能切换，core 的对应接口也会拒绝修改。
 
 服务进程环境变量：`XGRASS_APP_ID`、`XGRASS_APP_KEY`、`XGRASS_APP_DIR`、`XGRASS_APP_DATA`、`XGRASS_APP_CHANNEL`、`XGRASS_APP_TOKEN`、`XGRASS_APP_MESSAGE_TOKEN`、`XGRASS_APP_MCP_TOKEN`、`XGRASS_AGENT_URL`。每个服务在独立进程组/Job Object 中运行，stop、启动失败回滚和应用退出都会清理整棵进程树。
 
 AppGateway 是独立的 `127.0.0.1:0` listener，实际端口写在 `$XGRASS_HOME/apps/.gateway-port`（退出时清理）。路由：
 
 - `GET /apps/release/{id}/ui/...`、`GET /apps/dev/{taskId}/{id}/ui/...`：静态 UI 文件或 `url` UI 的经校验 302 跳转；应用停止时拒绝。
+- `GET /apps/release/{id}/pty`（WebSocket，仅 loopback、应用 Running 且 `host.pty == true`）：只绑定该 app 的 `owner=user` 用户终端会话；连接后先推 `{type:"raw_snapshot", data, truncated}`，再推送 raw 字节 `{type:"data", data}` 和 `{type:"exit"}`；客户端发送 `{type:"input", data}` / `{type:"resize", cols, rows}`。关闭标签页/WebSocket 不会停止用户 PTY；应用 stop 或退出会关闭该 app 下的全部用户与 worker 会话。内置 Terminal UI 使用 vendor 进 `built-in-apps/terminal/app/ui/vendor/` 的 xterm.js + addon-fit，不进入主 `ui/package.json`。
+- `GET /apps/release/{id}/host/settings`、`GET /apps/dev/{taskId}/{id}/host/settings`：所有 running app（不限内置）可读的公开宿主外观快照 `HostSettingsView`（`locale` / `theme` / `palette` / `fontSize` / `workdir` / `colorScheme`）。仅 loopback + 运行中，同源 iframe 无需 token；对 settings/events 的 `POST`/`PUT`/`PATCH`/`DELETE` 一律返回 405。快照明确不包含 `apiKey`/`hasApiKey`、`baseUrl`、`webSearchApiKey`、`httpProxy`、CUA/browser 白名单或 permission/agent 策略，绝不复用完整 `settings()`。
+- `GET …/host/settings/events`：SSE（`text/event-stream`），连上先推当前 `event: settings` 快照，之后每次宿主保存外观（`save_appearance` 或会改 `workdir`/`locale` 的保存路径）后通过 `AppManager::publish_host_settings()` 广播给所有已连接 app；设置权威在宿主，app 只能把推送当只读 overlay，不得用 inbox 要求改宿主设置。
+- 内置 Terminal UI 启动时 `GET /host/settings` 并订阅 SSE：按 `colorScheme` + `palette` 同步 xterm 主题与页面配色，按 `fontSize` 调整字号并重新 `fit`/resize PTY，按 `locale` 切换自带 zh/en 文案；`theme=system` 时同时监听 `prefers-color-scheme`，OS 切换立刻生效，无需刷新 iframe。
 - `POST /apps/release/{id}/messages`、`POST /apps/dev/{taskId}/{id}/messages`：需要 `Authorization: Bearer <XGRASS_APP_MESSAGE_TOKEN>`，JSON 体仅接受 `{ "text": "...", "markdown": "...", "metadata": {...} }`（`markdown`/`metadata` 可选，总大小上限 256 KiB，限流每 10 秒 20 条）。消息进入 `$XGRASS_HOME/apps/.inbox.db`（SQLite WAL）的待处理队列；lead 空闲时合并为一次 lead turn，并在 assistant 行挂 `appMessages`（UI 显示为 `AppMessageCard`，lead 摘要提示禁止逐字复述卡片正文）；lead 忙时留在队列等下一次空闲。尚未 drain 的入站消息在重启后仍会保留，直到被合入 lead turn。
 
-UI 顶栏网格按钮打开 Launchpad：搜索/分类、DEV 标识、导入 ZIP、打开/启停/导出/卸载（卸载二次确认，`data/` 删除需单独勾选）；点击应用打开右侧可拖拽 `AppPane`（25%–75%，比例持久化在设置 `appSplitRatio`），关闭面板不停止应用。
+UI 顶栏网格按钮打开 Launchpad：搜索/分类、DEV 标识、导入 ZIP、打开/启停/导出/卸载（内置应用隐藏卸载；普通应用卸载二次确认，`data/` 删除需单独勾选）。点击应用/App 消息卡打开右侧可拖拽 `AppPane`（25%–75%，比例持久化在设置 `appSplitRatio`）：顶栏是可同时打开多个应用的标签页（名称、emoji 图标、DEV 徽标、每 tab 的 ×），每个已打开 app 各保留一个 keep-alive iframe（非当前 tab 隐藏但保持状态），每个 tab 有独立刷新/错误状态；再次点击已打开的应用只切到对应 tab。关 tab 只关 UI（仍对称调用 `apps_close`），不停止应用进程；关最后一个 tab 后右侧栏消失。
 
 导入 ZIP 只打包 `app/`（永不包含 `data/`），压缩包内不能含 `..`、绝对路径、驱动器前缀、符号链接或 `app/` 之外的文件；zip 内路径不决定 channel，以 manifest 的 `channel` 为准。dev zip 无任务上下文时返回 `task_required`，由 UI 选择已有任务后重试。导出拒绝写进应用自己的 `app/` 或 `data/`。
 
-常见错误码（管理 API 与工具结果均带可读消息）：`invalid_manifest`、`invalid_id`、`invalid_channel`、`path_escape`、`already_exists`、`task_required`、`invalid_zip`、`zip_slip`、`service_failed`、`wait_timeout`、`dependency_cycle`、`duplicate_service`、`port_conflict`、`unauthorized`、`rate_limited`、`payload_too_large`、`app_stopped`、`unknown_app`。
+常见错误码（管理 API 与工具结果均带可读消息）：`invalid_manifest`、`invalid_id`、`invalid_channel`、`path_escape`、`already_exists`、`task_required`、`invalid_zip`、`zip_slip`、`service_failed`、`wait_timeout`、`dependency_cycle`、`duplicate_service`、`port_conflict`、`unauthorized`、`rate_limited`、`payload_too_large`、`app_stopped`、`unknown_app`、`builtin_app`。
 
 ## 数据
 

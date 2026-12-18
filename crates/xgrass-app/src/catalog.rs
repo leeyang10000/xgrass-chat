@@ -38,6 +38,9 @@ pub struct AppConfig {
     /// Preferred `git` for initializing a new dev app repository. Core points
     /// this at the managed portable Git when it is installed.
     pub git: Option<PathBuf>,
+    /// Bundled `built-in-apps/` directory. When present, `AppManager::new`
+    /// seeds/upgrades its `release` apps before scanning the catalog.
+    pub builtin_apps: Option<PathBuf>,
 }
 
 impl AppConfig {
@@ -48,6 +51,7 @@ impl AppConfig {
             python: None,
             node: None,
             git: None,
+            builtin_apps: None,
         }
     }
 
@@ -59,6 +63,11 @@ impl AppConfig {
 
     pub fn with_git(mut self, git: Option<PathBuf>) -> Self {
         self.git = git;
+        self
+    }
+
+    pub fn with_builtin_apps(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.builtin_apps = Some(dir.into());
         self
     }
 }
@@ -106,6 +115,7 @@ pub(crate) struct InstalledApp {
     pub relative_path: String,
     pub diagnostics: Vec<String>,
     pub tokens: AppTokens,
+    pub builtin: bool,
 }
 
 impl fmt::Debug for InstalledApp {
@@ -151,6 +161,7 @@ impl InstalledApp {
                 .collect(),
             skills: self.manifest.skills.clone(),
             path: self.relative_path.clone(),
+            builtin: self.builtin,
         }
     }
 
@@ -195,6 +206,15 @@ pub(crate) struct ManagerInner {
     pub rates: Mutex<HashMap<AppKey, Vec<Instant>>>,
     pub gateway_port: RwLock<Option<u16>>,
     pub shutting_down: AtomicBool,
+    /// PTY bridge attached by core after the harness runtime is built.
+    pub pty: RwLock<Option<Arc<dyn crate::pty::AppPtyHost>>>,
+    /// Non-fatal diagnostics from the built-in seed step (for example a
+    /// pre-existing non-builtin app whose id collides with a bundled app).
+    pub builtin_diagnostics: Vec<AppDiagnostic>,
+    /// Latest public host appearance snapshot injected by core.
+    pub host_settings: RwLock<Option<crate::types::HostSettingsView>>,
+    /// Broadcast channel for live host settings SSE subscribers.
+    pub host_settings_tx: broadcast::Sender<crate::types::HostSettingsView>,
 }
 
 struct GatewayHandle {
@@ -227,15 +247,22 @@ impl AppManager {
     pub fn new(config: AppConfig) -> Result<Self, AppError> {
         let release_root = normalize_root(&config.release_root, "release root")?;
         let workdir = normalize_root(&config.workdir, "workdir")?;
+        let builtin_apps = config.builtin_apps.clone();
         let config = AppConfig {
             release_root: release_root.clone(),
             workdir,
             python: config.python,
             node: config.node,
             git: config.git,
+            builtin_apps,
+        };
+        let builtin_diagnostics = match config.builtin_apps.as_deref() {
+            Some(dir) => sync_builtin_apps(dir, &release_root),
+            None => Vec::new(),
         };
         let inbox = AppInbox::open(release_root.join(".inbox.db"))?;
         let (events, _) = broadcast::channel(256);
+        let (host_settings_tx, _) = broadcast::channel(64);
         let inner = Arc::new(ManagerInner {
             config: RwLock::new(config),
             apps: RwLock::new(BTreeMap::new()),
@@ -248,12 +275,47 @@ impl AppManager {
             rates: Mutex::new(HashMap::new()),
             gateway_port: RwLock::new(None),
             shutting_down: AtomicBool::new(false),
+            pty: RwLock::new(None),
+            builtin_diagnostics,
+            host_settings: RwLock::new(None),
+            host_settings_tx,
         });
         scan_into(&inner)?;
         Ok(Self {
             inner,
             gateway: Mutex::new(None),
         })
+    }
+
+    /// Attach the host PTY bridge used by the gateway WebSocket and app stop
+    /// cleanup. Called by core once the harness runtime exists.
+    pub fn attach_pty(&self, host: Arc<dyn crate::pty::AppPtyHost>) {
+        *self.inner.pty.write().expect("pty host lock") = Some(host);
+    }
+
+    /// Store and broadcast the latest public host appearance snapshot. Core
+    /// owns the settings database; `xgrass-app` only relays the safe view.
+    pub fn publish_host_settings(&self, view: crate::types::HostSettingsView) {
+        *self
+            .inner
+            .host_settings
+            .write()
+            .expect("host settings lock") = Some(view.clone());
+        let _ = self.inner.host_settings_tx.send(view);
+    }
+
+    /// Latest published host settings snapshot, if core has published one.
+    pub fn host_settings(&self) -> Option<crate::types::HostSettingsView> {
+        self.inner
+            .host_settings
+            .read()
+            .expect("host settings lock")
+            .clone()
+    }
+
+    /// Subscribe to future host settings snapshots (one receiver per SSE client).
+    pub fn subscribe_host_settings(&self) -> broadcast::Receiver<crate::types::HostSettingsView> {
+        self.inner.host_settings_tx.subscribe()
     }
 
     /// Create the manager and bind the loopback gateway in one step.
@@ -303,16 +365,17 @@ impl AppManager {
     }
 
     pub fn list(&self) -> AppListPayload {
-        let payload = AppListPayload {
+        let mut diagnostics = self
+            .inner
+            .diagnostics
+            .read()
+            .expect("diagnostics lock")
+            .clone();
+        diagnostics.extend(self.inner.builtin_diagnostics.iter().cloned());
+        AppListPayload {
             apps: self.summaries(),
-            diagnostics: self
-                .inner
-                .diagnostics
-                .read()
-                .expect("diagnostics lock")
-                .clone(),
-        };
-        payload
+            diagnostics,
+        }
     }
 
     pub fn summaries(&self) -> Vec<AppSummary> {
@@ -339,11 +402,14 @@ impl AppManager {
     }
 
     pub fn diagnostics(&self) -> Vec<AppDiagnostic> {
-        self.inner
+        let mut diagnostics = self
+            .inner
             .diagnostics
             .read()
             .expect("diagnostics lock")
-            .clone()
+            .clone();
+        diagnostics.extend(self.inner.builtin_diagnostics.iter().cloned());
+        diagnostics
     }
 
     pub(crate) fn app(&self, key: &AppKey) -> Result<Arc<InstalledApp>, AppError> {
@@ -1018,6 +1084,7 @@ fn scan_one(
         AppChannel::Release => format!("apps/{dir_name}"),
         AppChannel::Dev => format!("tasks/{}/apps/{dir_name}", task_id.unwrap_or_default()),
     };
+    let builtin = channel == AppChannel::Release && root_canon.join(BUILTIN_MARKER).is_file();
     let app = Arc::new(InstalledApp {
         key: key.clone(),
         manifest: parsed.manifest,
@@ -1029,8 +1096,201 @@ fn scan_one(
         relative_path,
         diagnostics: parsed.diagnostics,
         tokens,
+        builtin,
     });
     scanned.insert(key, app);
+}
+
+/// Marker file written only by the built-in seed step.
+pub(crate) const BUILTIN_MARKER: &str = ".builtin";
+
+/// Copy/upgrade bundled `built-in-apps/{id}/app/` trees into `release_root`.
+/// Never overwrites a pre-existing app without the `.builtin` marker and never
+/// touches `data/`. Returns diagnostics for skipped collisions or bad bundles.
+fn sync_builtin_apps(builtin_dir: &Path, release_root: &Path) -> Vec<AppDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let Ok(entries) = std::fs::read_dir(builtin_dir) else {
+        return diagnostics;
+    };
+    let mut bundles: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .collect();
+    bundles.sort();
+    for bundle in bundles {
+        let source_app = bundle.join("app");
+        let manifest_path = source_app.join("app.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let parsed = match manifest::read_manifest_file(&manifest_path, Some(AppChannel::Release)) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                diagnostics.push(AppDiagnostic {
+                    path: format!(
+                        "{}/app/app.json",
+                        bundle
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                    key: None,
+                    message: format!("built-in app bundle is invalid: {}", error.message),
+                });
+                continue;
+            }
+        };
+        let id = parsed.manifest.id.clone();
+        let bundled_version = parsed.manifest.version.clone();
+        let dir_name = bundle
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if dir_name != id {
+            diagnostics.push(AppDiagnostic {
+                path: format!("{dir_name}/app/app.json"),
+                key: None,
+                message: format!(
+                    "built-in app directory {dir_name:?} does not match manifest id {id:?}"
+                ),
+            });
+            continue;
+        }
+        let target = release_root.join(&id);
+        let marker = target.join(BUILTIN_MARKER);
+        let installed_manifest = target.join("app").join("app.json");
+        let target_exists = std::fs::symlink_metadata(&target).is_ok();
+        if target_exists && !marker.is_file() {
+            diagnostics.push(AppDiagnostic {
+                path: format!("apps/{id}/app/app.json"),
+                key: Some(AppKey::release(&id).as_string()),
+                message: format!(
+                    "built-in app {id:?} {bundled_version} was not seeded: an app with the same id already exists and is not marked .builtin"
+                ),
+            });
+            continue;
+        }
+        if target_exists {
+            let installed_version = manifest::read_manifest_file(&installed_manifest, None)
+                .map(|parsed| parsed.manifest.version)
+                .unwrap_or_default();
+            if !version_is_newer(&bundled_version, &installed_version) {
+                continue;
+            }
+        }
+        if let Err(error) = install_bundled_app(&source_app, &target) {
+            diagnostics.push(AppDiagnostic {
+                path: format!("apps/{id}/app/app.json"),
+                key: Some(AppKey::release(&id).as_string()),
+                message: format!("seed built-in app {id:?}: {}", error.message),
+            });
+        }
+    }
+    diagnostics
+}
+
+/// Compare dotted numeric versions (`0.2.0` > `0.1.9`). Non-numeric suffixes
+/// are compared lexically as a fallback segment.
+fn version_is_newer(bundled: &str, installed: &str) -> bool {
+    let parse = |raw: &str| -> Vec<String> {
+        raw.trim()
+            .split(['.', '-', '+'])
+            .map(|part| part.trim().to_string())
+            .collect()
+    };
+    let left = parse(bundled);
+    let right = parse(installed);
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).map(String::as_str).unwrap_or("0");
+        let b = right.get(index).map(String::as_str).unwrap_or("0");
+        if a == b {
+            continue;
+        }
+        match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(a), Ok(b)) => return a > b,
+            _ => return a > b,
+        }
+    }
+    false
+}
+
+/// Atomically replace `target/app` with `source_app`, preserving `data/` and
+/// writing the `.builtin` marker. Only the app tree is touched.
+fn install_bundled_app(source_app: &Path, target: &Path) -> Result<(), AppError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "invalid built-in target"))?;
+    std::fs::create_dir_all(parent).map_err(|error| AppError::io("create release root", error))?;
+    let staging = parent.join(format!(
+        ".builtin-staging-{}-{}",
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "app".into()),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let staging_app = staging.join("app");
+    let cleanup = || {
+        let _ = std::fs::remove_dir_all(&staging);
+    };
+    if let Err(error) = std::fs::create_dir_all(&staging_app)
+        .map_err(|error| AppError::io("create built-in staging directory", error))
+        .and_then(|_| crate::package::copy_tree(source_app, &staging_app))
+    {
+        cleanup();
+        return Err(error);
+    }
+    if target.exists() {
+        std::fs::create_dir_all(target.join("data"))
+            .map_err(|error| AppError::io("create built-in data directory", error))?;
+        let old_app = target.join("app");
+        let trash = parent.join(format!(
+            ".builtin-trash-{}-{}",
+            target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "app".into()),
+            uuid::Uuid::new_v4().simple()
+        ));
+        if old_app.exists() {
+            if let Err(error) = std::fs::rename(&old_app, &trash) {
+                cleanup();
+                return Err(AppError::io("move old built-in app aside", error));
+            }
+        }
+        match std::fs::rename(&staging_app, &old_app) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&trash);
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            Err(error) => {
+                if trash.exists() {
+                    let _ = std::fs::rename(&trash, &old_app);
+                }
+                cleanup();
+                return Err(AppError::io("commit built-in app", error));
+            }
+        }
+    } else {
+        std::fs::rename(&staging_app, target.join("app")).or_else(|error| {
+            if staging_app.exists() {
+                // Target root must exist before renaming app into it.
+                std::fs::create_dir_all(target)
+                    .map_err(|create| AppError::io("create built-in root", create))?;
+                std::fs::rename(&staging_app, target.join("app"))
+                    .map_err(|_| AppError::io("commit built-in app", error))
+            } else {
+                Err(AppError::io("commit built-in app", error))
+            }
+        })?;
+        std::fs::create_dir_all(target.join("data"))
+            .map_err(|error| AppError::io("create built-in data directory", error))?;
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    std::fs::write(target.join(BUILTIN_MARKER), b"builtin\n")
+        .map_err(|error| AppError::io("write .builtin marker", error))?;
+    Ok(())
 }
 
 /// Parse one app skill file (or directory holding `SKILL.md`) contained in the

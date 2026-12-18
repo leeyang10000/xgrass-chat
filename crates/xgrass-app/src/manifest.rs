@@ -124,6 +124,15 @@ pub struct ScriptsSpec {
     pub init: Option<String>,
 }
 
+/// Host-provided capabilities a built-in app may opt into. Only seeded
+/// built-in apps may declare these; ordinary installs reject them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSpec {
+    #[serde(default)]
+    pub pty: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppManifest {
@@ -142,6 +151,8 @@ pub struct AppManifest {
     pub ui: UiSpec,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
+    #[serde(default)]
+    pub host: HostSpec,
     #[serde(default)]
     pub mcp: Vec<McpSpec>,
     #[serde(default)]
@@ -359,6 +370,12 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
         if !server.managed {
             return Err(AppError::invalid_manifest(format!(
                 "mcp server {:?} sets managed=false; only runtime-managed stdio MCP servers are supported",
+                server.name
+            )));
+        }
+        if server.command.trim() == "host" && !manifest.host.pty {
+            return Err(AppError::invalid_manifest(format!(
+                "mcp server {:?} uses command \"host\" but the manifest does not declare host.pty=true",
                 server.name
             )));
         }
@@ -828,6 +845,22 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn host_mcp_requires_host_pty_and_ordinary_manifests_can_declare_it() {
+        let mut value = base();
+        value["mcp"] = json!([{ "name": "pty", "command": "host", "args": [] }]);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert!(error.message.contains("host.pty"));
+
+        value["host"] = json!({ "pty": false });
+        assert!(parse_manifest_str(&value.to_string(), None).is_err());
+
+        value["host"] = json!({ "pty": true });
+        let parsed = parse_manifest_str(&value.to_string(), None).unwrap();
+        assert!(parsed.manifest.host.pty);
+        assert_eq!(parsed.manifest.mcp[0].command, "host");
     }
 
     #[test]

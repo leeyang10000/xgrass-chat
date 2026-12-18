@@ -9,9 +9,13 @@ import {
   appEmojiIcon,
   appPlatformReducer,
   appStatusKey,
+  appUninstallable,
   clampAppSplitRatio,
   devTaskIds,
   filterApps,
+  isAppSourcedMcp,
+  isAppSourcedSkill,
+  isBuiltinApp,
   isDevApp,
   mergeAppMessages,
   normalizeAppMessages,
@@ -130,46 +134,115 @@ test("launchpad fixture lists release and dev apps with DEV badge, search and ca
   });
   assert.equal(state.apps.length, 3);
   assert.equal(state.diagnostics.length, 1);
-  assert.equal(state.active, null);
+  assert.deepEqual(state.open, []);
+  assert.equal(state.selectedKey, null);
 
   // Same id in release and dev are distinct keys and open independently.
   state = appPlatformReducer(state, { type: "opened", record: openRecord(dev) });
-  assert.equal(state.active?.app.key, "dev:5:demo");
-  state = appPlatformReducer(state, { type: "closed" });
-  assert.equal(state.active, null);
+  assert.equal(state.selectedKey, "dev:5:demo");
+  state = appPlatformReducer(state, { type: "closed", key: "dev:5:6000" });
+  assert.equal(state.selectedKey, "dev:5:demo");
+  state = appPlatformReducer(state, { type: "closed", key: "dev:5:demo" });
+  assert.equal(state.selectedKey, null);
+  assert.deepEqual(state.open, []);
   state = appPlatformReducer(state, { type: "opened", record: openRecord(release) });
-  assert.equal(state.active?.app.key, "release:demo");
+  assert.equal(state.selectedKey, "release:demo");
   // The DEV badge condition follows the opened record's channel.
-  assert.equal(isDevApp(state.active!.app), false);
+  assert.equal(isDevApp(state.open[0].app), false);
+});
+
+test("app tabs keep open order, upsert idempotently and pick a neighbor on close", () => {
+  const a = summary("release:a", { status: "running", icon: "🅰️" });
+  const b = summary("release:b", { status: "running" });
+  const c = summary("dev:4:c", { status: "running" });
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [a, b, c], diagnostics: [] },
+  });
+
+  state = appPlatformReducer(state, { type: "opened", record: openRecord(a) });
+  state = appPlatformReducer(state, { type: "opened", record: openRecord(b) });
+  state = appPlatformReducer(state, { type: "opened", record: openRecord(c) });
+  assert.deepEqual(
+    state.open.map((record) => record.app.key),
+    ["release:a", "release:b", "dev:4:c"],
+  );
+  assert.equal(state.selectedKey, "dev:4:c");
+
+  // RPC return + app-open event both dispatch opened for the same key: upsert.
+  const refreshedA = openRecord({ ...a, status: "stopped" });
+  state = appPlatformReducer(state, { type: "opened", record: refreshedA });
+  state = appPlatformReducer(state, { type: "opened", record: refreshedA });
+  assert.equal(state.open.length, 3);
+  assert.deepEqual(
+    state.open.map((record) => record.app.key),
+    ["release:a", "release:b", "dev:4:c"],
+  );
+  assert.equal(state.open[0].app.status, "stopped");
+  assert.equal(state.selectedKey, "release:a");
+
+  state = appPlatformReducer(state, { type: "select", key: "release:b" });
+  assert.equal(state.selectedKey, "release:b");
+  state = appPlatformReducer(state, { type: "select", key: "missing" });
+  assert.equal(state.selectedKey, "release:b");
+
+  // Closing the selected middle tab selects its neighbor.
+  state = appPlatformReducer(state, { type: "closed", key: "release:b" });
+  assert.equal(state.selectedKey, "release:a");
+  assert.deepEqual(
+    state.open.map((record) => record.app.key),
+    ["release:a", "dev:4:c"],
+  );
+  // Closing a background tab keeps the selection.
+  state = appPlatformReducer(state, { type: "select", key: "dev:4:c" });
+  state = appPlatformReducer(state, { type: "closed", key: "release:a" });
+  assert.equal(state.selectedKey, "dev:4:c");
+  // Closing the last tab empties the pane.
+  state = appPlatformReducer(state, { type: "closed", key: "dev:4:c" });
+  assert.deepEqual(state.open, []);
+  assert.equal(state.selectedKey, null);
 });
 
 test("app platform reducer tracks list refresh, uninstall and stop/error states", () => {
   const dev = summary("dev:3:demo", { status: "running" });
   let state = appPlatformReducer(
-    { ...EMPTY_APP_PLATFORM_STATE, active: openRecord(dev) },
+    {
+      ...EMPTY_APP_PLATFORM_STATE,
+      open: [openRecord(dev)],
+      selectedKey: "dev:3:demo",
+    },
     { type: "list", payload: { apps: [dev], diagnostics: [] } },
   );
-  assert.equal(state.active?.app.status, "running");
+  assert.equal(state.open[0].app.status, "running");
 
   state = appPlatformReducer(state, {
     type: "summary",
     summary: { ...dev, status: "stopped" },
   });
   assert.equal(state.apps[0].status, "stopped");
-  assert.equal(state.active?.app.status, "stopped");
+  assert.equal(state.open[0].app.status, "stopped");
 
   state = appPlatformReducer(state, {
     type: "summary",
     summary: { ...dev, status: "error", error: "wait timed out" },
   });
-  assert.equal(state.active?.app.status, "error");
+  assert.equal(state.open[0].app.status, "error");
+  assert.equal(state.selectedKey, "dev:3:demo");
+
+  // List refresh also keeps stopped/error tabs and updates their summary.
+  state = appPlatformReducer(state, {
+    type: "list",
+    payload: { apps: [{ ...dev, status: "error", error: "again" }], diagnostics: [] },
+  });
+  assert.equal(state.open[0].app.status, "error");
 
   state = appPlatformReducer(state, {
     type: "summary",
     summary: { ...dev, status: "uninstalled" },
   });
   assert.equal(state.apps.length, 0);
-  assert.equal(state.active, null);
+  assert.deepEqual(state.open, []);
+  assert.equal(state.selectedKey, null);
 
   // A catalog event updates apps without wiping diagnostics.
   state = appPlatformReducer(
@@ -178,6 +251,82 @@ test("app platform reducer tracks list refresh, uninstall and stop/error states"
   );
   assert.equal(state.apps.length, 1);
   assert.equal(state.diagnostics.length, 1);
+
+  // Catalog/list drop tabs whose app was uninstalled or vanished.
+  const keep = summary("release:keep");
+  const gone = summary("release:gone");
+  let tabs = appPlatformReducer(
+    {
+      ...EMPTY_APP_PLATFORM_STATE,
+      open: [openRecord(keep), openRecord(gone)],
+      selectedKey: "release:gone",
+    },
+    {
+      type: "list",
+      payload: {
+        apps: [keep, { ...gone, status: "uninstalled" }],
+        diagnostics: [],
+      },
+    },
+  );
+  assert.deepEqual(
+    tabs.open.map((record) => record.app.key),
+    ["release:keep"],
+  );
+  assert.equal(tabs.selectedKey, "release:keep");
+  tabs = appPlatformReducer(tabs, { type: "catalog", apps: [] });
+  assert.deepEqual(tabs.open, []);
+  assert.equal(tabs.selectedKey, null);
+});
+
+test("built-in apps are marked and hide uninstall; app-sourced settings rows are read-only", () => {
+  const terminal = summary("release:terminal", { builtin: true });
+  const custom = summary("release:custom");
+  assert.equal(isBuiltinApp(terminal), true);
+  assert.equal(appUninstallable(terminal), false);
+  assert.equal(isBuiltinApp(custom), false);
+  assert.equal(appUninstallable(custom), true);
+
+  const settingsFixture = {
+    mcpServers: [
+      {
+        name: "app-terminal-pty",
+        transport: "host",
+        enabled: true,
+        source: "app" as const,
+        appKey: "release:terminal",
+        appName: "Terminal",
+      },
+      {
+        name: "docs",
+        transport: "stdio",
+        enabled: true,
+        source: "config" as const,
+      },
+    ],
+    skills: [
+      {
+        name: "terminal",
+        description: "Worker terminal sessions",
+        source: "app" as const,
+        appKey: "release:terminal",
+        appName: "Terminal",
+      },
+      {
+        name: "review",
+        description: "Review code changes",
+        source: "workspace" as const,
+      },
+    ],
+  };
+  assert.equal(isAppSourcedMcp(settingsFixture.mcpServers[0]), true);
+  assert.equal(isAppSourcedMcp(settingsFixture.mcpServers[1]), false);
+  assert.equal(isAppSourcedSkill(settingsFixture.skills[0]), true);
+  assert.equal(isAppSourcedSkill(settingsFixture.skills[1]), false);
+  assert.equal((zh as Record<string, string>)["agent.mcpFromApp"], "来自应用 {name}");
+  assert.equal((en as Record<string, string>)["agent.mcpFromApp"], "From app {name}");
+  assert.equal((zh as Record<string, string>)["agent.skillFromApp"], "来自应用 {name}");
+  assert.equal((en as Record<string, string>)["agent.skillFromApp"], "From app {name}");
 });
 
 test("split ratio clamps to 25%-75% and persists through the reducer", () => {

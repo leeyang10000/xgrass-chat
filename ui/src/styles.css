@@ -8194,11 +8194,122 @@ html.tauri .attachment-preview-overlay {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-height: 42px;
-  padding: 6px 8px 6px 12px;
+  padding: 5px 6px 5px 8px;
   border-bottom: 0.5px solid var(--border);
   background: color-mix(in srgb, var(--bg) 86%, transparent);
+}
+
+.app-pane-tabs {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.app-pane-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.app-pane-tab {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  min-width: 0;
+  max-width: 190px;
+  height: 30px;
+  padding: 0 3px 0 2px;
+  border-radius: 7px;
+  color: var(--secondary);
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.app-pane-tab:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.app-pane-tab[data-selected] {
+  background: var(--bg-soft);
+  color: var(--text);
+  box-shadow: inset 0 0 0 0.5px var(--border);
+}
+
+.app-pane-tab-main {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 3px 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.app-pane-tab-main:focus-visible,
+.app-pane-tab-close:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.app-pane-tab-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.app-pane-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.app-pane-tab .app-pane-channel {
+  margin-left: 1px;
+}
+
+.app-pane-tab-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--tertiary);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.app-pane-tab-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.app-pane-panel {
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
 
 .app-pane-icon {

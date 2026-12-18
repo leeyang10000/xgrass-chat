@@ -663,6 +663,157 @@ async fn install_new_dev_app_initializes_git_and_keeps_it_on_replace() {
 }
 
 #[tokio::test]
+async fn builtin_apps_seed_upgrade_keep_data_and_reject_uninstall_or_replace() {
+    let root = temp_root("builtin");
+    let release_root = root.join("home/apps");
+    let workdir = root.join("work");
+    let builtin = root.join("builtin");
+    let manifest_v1 = json!({
+        "id": "terminal",
+        "name": "Terminal",
+        "version": "0.1.0",
+        "description": "built-in terminal",
+        "channel": "release",
+        "icon": "💻",
+        "category": "system",
+        "ui": { "type": "static", "entry": "ui/index.html" },
+        "host": { "pty": true },
+        "mcp": [{ "name": "pty", "command": "host", "args": [] }]
+    });
+    write_source(
+        &builtin.join("terminal"),
+        &manifest_v1,
+        &[("ui/index.html", "v1")],
+    );
+    let config = AppConfig::new(&release_root, &workdir).with_builtin_apps(&builtin);
+    let manager = AppManager::new(config.clone()).unwrap();
+    let key = AppKey::release("terminal");
+    let summary = manager.get(&key).unwrap();
+    assert!(summary.builtin);
+    assert_eq!(summary.version, "0.1.0");
+    assert!(release_root.join("terminal/.builtin").is_file());
+    assert!(release_root.join("terminal/data").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(release_root.join("terminal/app/ui/index.html")).unwrap(),
+        "v1"
+    );
+    std::fs::write(release_root.join("terminal/data/user.txt"), "keep me").unwrap();
+
+    // Same/older bundled version is a no-op; a newer bundled version replaces
+    // only app/ and preserves data/.
+    let manager = {
+        drop(manager);
+        AppManager::new(config.clone()).unwrap()
+    };
+    assert_eq!(manager.get(&key).unwrap().version, "0.1.0");
+
+    let mut manifest_v2 = manifest_v1.clone();
+    manifest_v2["version"] = json!("0.2.0");
+    write_source(
+        &builtin.join("terminal"),
+        &manifest_v2,
+        &[("ui/index.html", "v2")],
+    );
+    let manager = {
+        drop(manager);
+        AppManager::new(config.clone()).unwrap()
+    };
+    assert_eq!(manager.get(&key).unwrap().version, "0.2.0");
+    assert_eq!(
+        std::fs::read_to_string(release_root.join("terminal/app/ui/index.html")).unwrap(),
+        "v2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(release_root.join("terminal/data/user.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(manager.get(&key).unwrap().builtin);
+
+    // Uninstall and replace (directory or zip) are refused for builtin apps.
+    let error = manager.uninstall(&key, true).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::BUILTIN_APP);
+    assert!(release_root.join("terminal/app/app.json").is_file());
+    assert!(release_root.join("terminal/data/user.txt").is_file());
+
+    let replacement = root.join("replacement");
+    let mut manifest_v3 = manifest("terminal", "release", json!({}));
+    manifest_v3["version"] = json!("0.3.0");
+    write_source(&replacement, &manifest_v3, &[("ui/index.html", "v3")]);
+    let error = manager
+        .install_with_options(&replacement, AppChannel::Release, None, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::BUILTIN_APP);
+    assert_eq!(
+        std::fs::read_to_string(release_root.join("terminal/app/ui/index.html")).unwrap(),
+        "v2"
+    );
+
+    let mut zip_bytes = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut zip_bytes);
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("app/app.json", options).unwrap();
+        use std::io::Write as _;
+        writer
+            .write_all(serde_json::to_string(&manifest_v3).unwrap().as_bytes())
+            .unwrap();
+        writer.start_file("app/ui/index.html", options).unwrap();
+        writer.write_all(b"v3-from-zip").unwrap();
+        writer.finish().unwrap();
+    }
+    let error = manager
+        .import_zip(zip_bytes.get_ref(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::BUILTIN_APP);
+
+    // A pre-existing app without the .builtin marker is never overwritten.
+    let conflict_root = temp_root("builtin-conflict");
+    let conflict_release = conflict_root.join("home/apps");
+    write_source(
+        &conflict_release.join("terminal"),
+        &manifest_v1,
+        &[("ui/index.html", "custom-user-app")],
+    );
+    let conflict = AppManager::new(
+        AppConfig::new(&conflict_release, conflict_root.join("work")).with_builtin_apps(&builtin),
+    )
+    .unwrap();
+    let summary = conflict.get(&AppKey::release("terminal")).unwrap();
+    assert!(!summary.builtin);
+    assert_eq!(summary.version, "0.1.0");
+    assert_eq!(
+        std::fs::read_to_string(conflict_release.join("terminal/app/ui/index.html")).unwrap(),
+        "custom-user-app"
+    );
+    assert!(conflict
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("not marked .builtin")));
+
+    // Host capabilities are reserved for seeded built-in apps: an ordinary
+    // install of the same manifest is rejected.
+    let ordinary_root = temp_root("host-reserved");
+    let ordinary = AppManager::new(AppConfig::new(
+        ordinary_root.join("home/apps"),
+        ordinary_root.join("work"),
+    ))
+    .unwrap();
+    let source = ordinary_root.join("src-host");
+    write_source(&source, &manifest_v1, &[("ui/index.html", "host attempt")]);
+    let error = ordinary
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+    assert!(error.message.contains("reserved for built-in apps"));
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(conflict_root);
+    let _ = std::fs::remove_dir_all(ordinary_root);
+}
+
+#[tokio::test]
 async fn runtime_starts_http_service_with_env_waits_stops_and_shuts_down() {
     if !node_available() {
         eprintln!("skipping runtime test: node is not available");

@@ -26,6 +26,7 @@ import {
   appCategories,
   appEmojiIcon,
   appStatusKey,
+  appUninstallable,
   filterApps,
   isDevApp,
 } from "../apps";
@@ -642,20 +643,22 @@ export function AppsLaunchpad({
                           <Download size={13} aria-hidden="true" />
                           <span>{t("apps.export")}</span>
                         </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="apps-menu-danger"
-                          disabled={busy}
-                          onClick={() => {
-                            setMenuKey(null);
-                            setPurgeData(false);
-                            setConfirmApp(app);
-                          }}
-                        >
-                          <Trash2 size={13} aria-hidden="true" />
-                          <span>{t("apps.uninstall")}</span>
-                        </button>
+                        {appUninstallable(app) ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="apps-menu-danger"
+                            disabled={busy}
+                            onClick={() => {
+                              setMenuKey(null);
+                              setPurgeData(false);
+                              setConfirmApp(app);
+                            }}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            <span>{t("apps.uninstall")}</span>
+                          </button>
+                        ) : null}
                       </div>
                     ) : null}
                   </article>

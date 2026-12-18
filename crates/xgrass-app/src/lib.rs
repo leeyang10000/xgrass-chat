@@ -11,6 +11,7 @@ mod gateway;
 mod inbox;
 mod manifest;
 mod package;
+mod pty;
 mod runtime;
 mod types;
 
@@ -19,11 +20,12 @@ pub use error::{codes, AppError};
 pub use inbox::AppInbox;
 pub use manifest::{
     parse_manifest_str, read_manifest_file, service_order, validate_id, validate_loopback_url,
-    validate_manifest, validate_relative, AppManifest, McpSpec, ParsedManifest, ScriptsSpec,
-    ServiceRuntime, ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
+    validate_manifest, validate_relative, AppManifest, HostSpec, McpSpec, ParsedManifest,
+    ScriptsSpec, ServiceRuntime, ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
 };
+pub use pty::{AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession};
 pub use types::{
     AppCapabilities, AppChannel, AppDiagnostic, AppEvent, AppExportResult, AppKey, AppListPayload,
     AppMcpCapability, AppMessageInput, AppMessageRecord, AppOpenRecord, AppSkillCapability,
-    AppStatus, AppSummary, InstallRoot, TaskContext,
+    AppStatus, AppSummary, HostSettingsView, InstallRoot, TaskContext,
 };

@@ -546,6 +546,10 @@ pub(crate) async fn stop_locked(
             kill_process(&mut process).await;
         }
     }
+    // Closing an app ends every user and worker PTY session under its key.
+    if let Some(host) = inner.pty.read().expect("pty host lock").clone() {
+        host.close_app(&key.as_string());
+    }
     inner.errors.lock().expect("errors lock").remove(key);
     let Some(app) = app else {
         return Err(AppError::not_found(key));
@@ -559,9 +563,13 @@ pub(crate) async fn stop_all_locked(inner: &Arc<ManagerInner>) {
         let mut running = inner.running.lock().expect("running lock");
         running.drain().collect()
     };
-    for (_, mut running) in entries {
+    let pty_host = inner.pty.read().expect("pty host lock").clone();
+    for (key, mut running) in entries {
         while let Some(mut process) = running.processes.pop() {
             kill_process(&mut process).await;
+        }
+        if let Some(host) = &pty_host {
+            host.close_app(&key.as_string());
         }
     }
     inner.errors.lock().expect("errors lock").clear();

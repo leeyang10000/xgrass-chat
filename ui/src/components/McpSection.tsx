@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { isAppSourcedMcp } from "../apps";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type {
@@ -127,6 +128,7 @@ export function McpSection() {
     (value as Error)?.message || String(value);
 
   const toggleMcp = async (server: McpServerInfo) => {
+    if (isAppSourcedMcp(server)) return;
     setMcpBusy(true);
     setMcpError("");
     try {
@@ -139,6 +141,7 @@ export function McpSection() {
   };
 
   const deleteMcp = async (server: McpServerInfo) => {
+    if (isAppSourcedMcp(server)) return;
     setMcpBusy(true);
     setMcpError("");
     try {
@@ -227,17 +230,26 @@ export function McpSection() {
               const count = tools.filter((tool) =>
                 tool.startsWith(`mcp__${server.name}__`),
               ).length;
+              const fromApp = isAppSourcedMcp(server);
               return (
-                <div className="settings-list-item" key={server.name}>
+                <div
+                  className="settings-list-item"
+                  key={server.name}
+                  data-source={server.source ?? "config"}
+                >
                   <div className="settings-list-main">
                     <span className="settings-item-name">
                       {server.name}
                       <span className="settings-tag">
-                        {server.transport === "sse"
-                          ? t("agent.mcpSse")
-                          : server.transport === "http"
-                            ? t("agent.mcpHttp")
-                            : t("agent.mcpStdio")}
+                        {fromApp
+                          ? t("agent.mcpFromApp", {
+                              name: server.appName || server.appKey || "",
+                            })
+                          : server.transport === "sse"
+                            ? t("agent.mcpSse")
+                            : server.transport === "http"
+                              ? t("agent.mcpHttp")
+                              : t("agent.mcpStdio")}
                       </span>
                     </span>
                     <span className="settings-item-desc">
@@ -247,7 +259,7 @@ export function McpSection() {
                           ? t("agent.mcpToolCount", { count })
                           : t("agent.mcpNoTools")}
                     </span>
-                    {server.error ? null : (
+                    {server.error ? null : fromApp ? null : (
                       <span className="settings-item-path">
                         {server.transport === "stdio"
                           ? [server.command, ...(server.args ?? [])].join(" ")
@@ -256,39 +268,47 @@ export function McpSection() {
                     )}
                   </div>
                   <div className="settings-list-actions">
-                    <label className="settings-check settings-check-inline">
-                      <input
-                        type="checkbox"
-                        checked={server.enabled}
-                        disabled={mcpBusy}
-                        aria-label={t("agent.mcpEnabled")}
-                        onChange={() => void toggleMcp(server)}
-                      />
-                      <span>
-                        {server.enabled
-                          ? t("agent.mcpEnabled")
-                          : t("agent.mcpDisabled")}
+                    {fromApp ? (
+                      <span className="settings-tag settings-tag-muted">
+                        {t("agent.appReadOnly")}
                       </span>
-                    </label>
-                    <button
-                      type="button"
-                      className="settings-mini"
-                      disabled={mcpBusy}
-                      onClick={() => {
-                        setMcpError("");
-                        setDraft(draftFrom(server));
-                      }}
-                    >
-                      {t("agent.mcpEdit")}
-                    </button>
-                    <button
-                      type="button"
-                      className="settings-mini settings-mini-danger"
-                      disabled={mcpBusy}
-                      onClick={() => setPendingDelete(server)}
-                    >
-                      {t("agent.mcpDelete")}
-                    </button>
+                    ) : (
+                      <>
+                        <label className="settings-check settings-check-inline">
+                          <input
+                            type="checkbox"
+                            checked={server.enabled}
+                            disabled={mcpBusy}
+                            aria-label={t("agent.mcpEnabled")}
+                            onChange={() => void toggleMcp(server)}
+                          />
+                          <span>
+                            {server.enabled
+                              ? t("agent.mcpEnabled")
+                              : t("agent.mcpDisabled")}
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          className="settings-mini"
+                          disabled={mcpBusy}
+                          onClick={() => {
+                            setMcpError("");
+                            setDraft(draftFrom(server));
+                          }}
+                        >
+                          {t("agent.mcpEdit")}
+                        </button>
+                        <button
+                          type="button"
+                          className="settings-mini settings-mini-danger"
+                          disabled={mcpBusy}
+                          onClick={() => setPendingDelete(server)}
+                        >
+                          {t("agent.mcpDelete")}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               );

@@ -28,6 +28,7 @@ pub mod codes {
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
     pub const APP_STOPPED: &str = "app_stopped";
     pub const UNKNOWN_APP: &str = "unknown_app";
+    pub const BUILTIN_APP: &str = "builtin_app";
     pub const IO: &str = "io";
     pub const GATEWAY: &str = "gateway";
 }

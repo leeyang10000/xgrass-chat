@@ -2,29 +2,40 @@ import { useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { Puzzle, RefreshCw, X } from "lucide-react";
 import type { AppOpenRecord } from "../types";
-import { isDevApp, splitRatioForKey, splitRatioFromPointer } from "../apps";
+import {
+  appEmojiIcon,
+  isDevApp,
+  splitRatioForKey,
+  splitRatioFromPointer,
+} from "../apps";
 import { useLocale } from "../lib/locale";
 
 export interface AppPaneProps {
-  record: AppOpenRecord;
+  records: AppOpenRecord[];
+  selectedKey: string | null;
   /** Split ratio 0.25–0.75; the chat column keeps the remainder. */
   ratio: number;
   onRatioChange: (ratio: number) => void;
   onRatioCommit: (ratio: number) => void;
-  onClose: () => void;
-  onRefresh?: () => Promise<void> | void;
+  onSelect: (key: string) => void;
+  onCloseTab: (key: string) => void;
+  onRefresh?: (key: string) => Promise<void> | void;
 }
 
 /**
- * Right-hand app pane. The iframe src is only ever the backend-returned
- * gateway URL; close hides the pane without stopping the app runtime.
+ * Right-hand app pane with one tab per open app. Every open app keeps its own
+ * iframe mounted (hidden when not selected) so switching tabs preserves state.
+ * Iframe src is only ever the backend-returned gateway URL; closing a tab hides
+ * its pane without stopping the app runtime.
  */
 export function AppPane({
-  record,
+  records,
+  selectedKey,
   ratio,
   onRatioChange,
   onRatioCommit,
-  onClose,
+  onSelect,
+  onCloseTab,
   onRefresh,
 }: AppPaneProps) {
   const { t } = useLocale();
@@ -36,10 +47,14 @@ export function AppPane({
   const latestRatioRef = useRef(ratio);
   latestRatioRef.current = ratio;
   const [dragging, setDragging] = useState(false);
-  const [nonce, setNonce] = useState(0);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const dev = isDevApp(record.app);
+  const [nonces, setNonces] = useState<Record<string, number>>({});
+  const [errors, setErrors] = useState<Record<string, string | null>>({});
+  const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
+
+  const current =
+    records.find((record) => record.app.key === selectedKey) ?? records[0];
+  if (!current) return null;
+  const currentKey = current.app.key;
 
   const beginDrag = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -80,19 +95,22 @@ export function AppPane({
     onRatioCommit(next);
   };
 
-  const refresh = async () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    setError(null);
+  const refresh = async (key: string) => {
+    if (refreshingKey) return;
+    setRefreshingKey(key);
+    setErrors((value) => ({ ...value, [key]: null }));
     try {
-      await onRefresh?.();
-      setNonce((value) => value + 1);
+      await onRefresh?.(key);
+      setNonces((value) => ({ ...value, [key]: (value[key] ?? 0) + 1 }));
     } catch (failure) {
       const messageText =
         failure instanceof Error ? failure.message : String(failure ?? "");
-      setError(t("apps.openFailed", { message: messageText }));
+      setErrors((value) => ({
+        ...value,
+        [key]: t("apps.openFailed", { message: messageText }),
+      }));
     } finally {
-      setRefreshing(false);
+      setRefreshingKey(null);
     }
   };
 
@@ -120,56 +138,112 @@ export function AppPane({
       />
       <section className="app-pane" aria-label={t("apps.panel")}>
         <header className="app-pane-head">
-          <span className="app-pane-icon" aria-hidden="true">
-            <Puzzle size={16} strokeWidth={1.75} />
-          </span>
-          <span className="app-pane-identity">
-            <span className="app-pane-name" title={record.app.name}>
-              {record.app.name}
-            </span>
-            <span
-              className="app-pane-channel"
-              data-channel={record.app.channel}
-            >
-              {dev ? t("apps.dev") : t("apps.release")}
-            </span>
-          </span>
+          <div
+            className="app-pane-tabs"
+            role="tablist"
+            aria-label={t("apps.tabs")}
+          >
+            {records.map((record) => {
+              const key = record.app.key;
+              const selected = key === selectedKey;
+              const dev = isDevApp(record.app);
+              const glyph = appEmojiIcon(record.app.icon);
+              return (
+                <div
+                  key={key}
+                  className="app-pane-tab"
+                  data-selected={selected || undefined}
+                  role="presentation"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    className="app-pane-tab-main"
+                    title={t("apps.switchTo", { name: record.app.name })}
+                    onClick={() => onSelect(key)}
+                  >
+                    <span className="app-pane-tab-icon" aria-hidden="true">
+                      {glyph ?? (
+                        <Puzzle size={13} strokeWidth={1.75} />
+                      )}
+                    </span>
+                    <span
+                      className="app-pane-tab-name"
+                      title={record.app.name}
+                    >
+                      {record.app.name}
+                    </span>
+                    {dev ? (
+                      <span
+                        className="app-pane-channel"
+                        data-channel="dev"
+                        title={t("apps.dev")}
+                      >
+                        {t("apps.dev")}
+                      </span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    className="app-pane-tab-close"
+                    aria-label={t("apps.closeTab", {
+                      name: record.app.name,
+                    })}
+                    title={t("apps.closeTab", { name: record.app.name })}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onCloseTab(key);
+                    }}
+                  >
+                    <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
           <span className="app-pane-actions">
             <button
               type="button"
               className="app-pane-btn"
               aria-label={t("apps.refreshFrame")}
               title={t("apps.refreshFrame")}
-              onClick={() => void refresh()}
-              disabled={refreshing}
+              onClick={() => void refresh(currentKey)}
+              disabled={refreshingKey !== null}
             >
               <RefreshCw
                 size={15}
                 strokeWidth={1.75}
                 aria-hidden="true"
-                className={refreshing ? "spin" : undefined}
+                className={refreshingKey === currentKey ? "spin" : undefined}
               />
-            </button>
-            <button
-              type="button"
-              className="app-pane-btn"
-              aria-label={t("apps.closePane")}
-              title={t("apps.closePane")}
-              onClick={onClose}
-            >
-              <X size={16} strokeWidth={1.8} aria-hidden="true" />
             </button>
           </span>
         </header>
-        {error ? <div className="app-pane-error">{error}</div> : null}
-        <iframe
-          key={`${record.url}-${nonce}`}
-          className="app-pane-frame"
-          src={record.url}
-          title={t("apps.frameTitle", { name: record.app.name })}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
-          referrerPolicy="no-referrer"
-        />
+        {records.map((record) => {
+          const key = record.app.key;
+          const selected = key === selectedKey;
+          const error = errors[key];
+          return (
+            <div
+              key={key}
+              className="app-pane-panel"
+              role="tabpanel"
+              aria-hidden={!selected}
+              style={{ display: selected ? "flex" : "none" }}
+            >
+              {error ? <div className="app-pane-error">{error}</div> : null}
+              <iframe
+                key={`${record.url}-${nonces[key] ?? 0}`}
+                className="app-pane-frame"
+                src={record.url}
+                title={t("apps.frameTitle", { name: record.app.name })}
+                sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          );
+        })}
       </section>
     </aside>
   );

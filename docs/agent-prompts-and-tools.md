@@ -187,6 +187,7 @@ Working with tools:
 - Use `ask_user_question` only for a decision or a detail only the user can supply.
 - Call `skill` first only when the matching skill would change how you act. Skip report or briefing skills for a quick answer; if you do load one, the task's depth limit still overrides any report template in it.
 - MCP tools are named `mcp__server__tool`; load a server's tools with its `mcp__server__load_tools` tool first.
+- The built-in Terminal app (`release:terminal`) is usually already running; use only its `mcp__app-terminal-pty__*` tools for worker terminal sessions, never the user's own Terminal tab: user sessions are private, worker sessions are created with `create` and read with `fromLine`/`toLine` (1-based inclusive) or `offset`/`count`. Settings list app-provided MCP servers and skills read-only. Apps may read the host's public appearance snapshot (locale, theme, palette, fontSize, workdir, colorScheme) only through the read-only GET /apps/.../host/settings endpoint and its SSE events; treat it as a read-only overlay and never try to write host settings or request settings changes through app messages.
 - Plan mode is a user-selected mode: it is on only when the "## Plan mode" section is present in this prompt. Otherwise stay in Agent mode, do not claim you are in Plan mode, and do not call exit_plan_mode.
 
 Runtime:
@@ -363,8 +364,7 @@ todo_write,
 browse_documents, search_documents, get_metadata_schema, set_metadata_schema,
 get_document, get_document_structure, get_page_content, index_document, remove_document,
 exit_plan_mode,
-list_mcp_resources, list_mcp_resource_templates, read_mcp_resource,
-terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, terminal_close
+list_mcp_resources, list_mcp_resource_templates, read_mcp_resource, app
 ```
 
 按条件追加：
@@ -376,6 +376,7 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 - 桌面控制开启：伪工具 `cua`
 
 > 注意：默认 worker 列表**不包含** `memory`；如需使用由 lead 在 class 蓝图中显式加入。
+> 旧 harness 的 `terminal_open/list/read/send/signal/close` 已从默认 worker 列表和默认 class 的刷新列表移除，避免与内置 Terminal app 的 `mcp__app-terminal-pty__*` 两套 API 并存。自定义 class 若仍显式勾选这些旧工具，它们仍可用，但同样拒绝 `owner=user` 用户会话（返回 `TERMINAL_FORBIDDEN`）且列表不显示用户会话。
 
 #### 3.7.2 内置工具（静态，可被白名单筛选）
 
@@ -414,12 +415,12 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 | `get_page_content` | 读取指定页文本 | `doc_name`, 页码范围参数 |
 | `index_document` | 将 PDF/MD/TXT/DOCX/PPTX 索引入知识库 | `path`, `metadata?` |
 | `remove_document` | 永久删除知识库文档及索引 | `doc_names` |
-| `terminal_open` | 创建持久终端会话 | 见 `crates/xgrass-harness/src/pty.rs` |
-| `terminal_list` | 列出当前 agent 拥有的持久终端 | 无 |
-| `terminal_read` | 读取持久终端保留输出的一页 | 终端 id 等 |
-| `terminal_send` | 向持久终端发送文本（默认回车并等待） | 终端 id、文本、后台模式等 |
-| `terminal_signal` | 向前台进程组发送允许的信号 | 终端 id、信号 |
-| `terminal_close` | 关闭持久终端并等待进程树退出 | 终端 id |
+| `terminal_open` | 创建持久终端会话（旧接口，仅自定义 class 显式启用） | 见 `crates/xgrass-harness/src/pty.rs`；不进入默认 worker 列表 |
+| `terminal_list` | 列出当前 agent 拥有的持久终端（不含用户 Terminal 会话） | 无 |
+| `terminal_read` | 读取持久终端保留输出的一页（用户会话返回 `TERMINAL_FORBIDDEN`） | 终端 id 等 |
+| `terminal_send` | 向持久终端发送文本（默认回车并等待；拒绝用户会话） | 终端 id、文本、后台模式等 |
+| `terminal_signal` | 向前台进程组发送允许的信号（拒绝用户会话） | 终端 id、信号 |
+| `terminal_close` | 关闭持久终端并等待进程树退出（拒绝用户会话） | 终端 id |
 | `list_mcp_resources` | 列出 MCP server 的资源 | `server`, `cursor?` |
 | `app` | 管理工作区应用（`scaffold/install/list/get/start/stop/export/uninstall`） | `action`, `id?`, `key?`, `source?`, `target?`, `replace?`, `purgeData?`；running app 的 MCP/skills 下一 worker turn 生效；dev 仅当前 task 可见；`purgeData=true` 永久删 `data/` |
 | `list_mcp_resource_templates` | 列出 MCP 资源 URI 模板 | `server`, `cursor?` |
@@ -432,6 +433,7 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 | 来源 | 工具命名 | 说明 |
 |---|---|---|
 | MCP（`class.mcp`） | `mcp__<server>__load_tools`、`mcp__<server>__<tool>` | 每个允许的 MCP server 先暴露 `load_tools`，加载后其工具进入会话；受 `McpServerAllowlistGate` 限制 |
+| Terminal app host MCP（运行中 `release:terminal` 自动注入） | `mcp__app-terminal-pty__create/list/read/write/close` | 宿主进程内 `DynamicTools`，不 spawn stdio；只操作 worker 自建 `owner=worker` 会话，对用户 Terminal 会话返回 `TERMINAL_FORBIDDEN`；注入时发 `McpToolsLoaded` |
 | Browser（`browser` 伪工具） | `browser_*`（Playwright MCP） | e.g. `browser_navigate`, `browser_snapshot`, `browser_tabs`, `browser_click`, `browser_take_screenshot`, `browser_close`；过滤掉 `browser_run_code_unsafe`、录制/追踪、cookie/localStorage/sessionStorage 等工具 |
 | Desktop control（`cua` 伪工具） | `list_apps`, `list_windows`, `get_window_state`, `click`, `type` 等（cua-driver MCP） | 过滤掉 driver 内部管理/录制/浏览器类工具；受 `CuaConsentGate` 约束，且需 CUA 运行时 ready |
 
@@ -486,6 +488,7 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 - running app 的 MCP/skills 只注入下一次 worker turn，当前 turn 不生效；start/stop 也遵守下一 turn 规则。dev 应用仅所属 task 可见（`dev:<taskId>:<id>`），release 所有 task 可见。
 - App 消息卡片 `AppMessageCard` 已经显示在对话上方；lead 应简要回应或确认请求，**禁止逐字复述卡片正文**。
 - 导出 zip 只包含 `app/`，不含 `data/`；卸载默认保留 `data/`，只有显式 `purgeData=true` 才删除且不可恢复。
+- 右侧 AppPane 可同时打开多个应用标签页，每个 tab 保留独立 iframe 状态；内置 Terminal（`release:terminal`）随安装包 seed 并自动运行，内置应用不会被覆盖或卸载，Launchpad 隐藏其卸载入口。
 
 ### 3.9.2 Worker（`worker_system_prompt` / `worker_delivery_rules` / `app` 工具）
 
@@ -493,10 +496,15 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 - 工具 schema 名为 `app`，`action` 为 `scaffold | install | list | get | start | stop | export | uninstall`（参数：`id`、`key`、`source`、`target`、`replace`、`purgeData`）。工具由 harness 定义，核心实现 `AppBackend`；worker 只能看到 release 应用与属于当前 task 的 dev 应用。
 - running app 的 MCP server 以 `app-{id}-` 前缀加入 `McpServerAllowlistGate` 白名单并以 `dynamic_provider_for` 注入该 worker task 的 pipeline；skills 合并进该 turn 的 `SkillCatalog`，URI 为 `app://{key}/{skillName}`，同名时 class skill 优先。pipeline 每个 worker task 只构造一次，因此 start/stop 只影响下一次 worker turn。
 - `app` 工具默认进入 `default_worker_tools` 与默认 `worker` class 的工具刷新列表；自定义 class 不会被自动改写，仍由 class `tools` 白名单决定。
+- 内置 Terminal（`release:terminal`）由 `built-in-apps/terminal/` 随安装包分发，启动时 seed 到 `$XGRASS_HOME/apps/terminal`（写 `.builtin`，版本升级只替换 `app/` 并保留 `data/`）并立即 autostart。manifest 声明 `host.pty`、`mcp: [{ name: "pty", command: "host" }]` 和 `skills/terminal/SKILL.md`。
+- 终端 worker 只使用 `mcp__app-terminal-pty__*`：`create`（可选 `name`）创建自己的 `owner=worker` 会话；`list` 只列 worker 会话；`read` 用 `fromLine`/`toLine`（1 起闭区间）或 `offset`/`count`（从最新行倒数，默认 tail）；`write` 默认补 Enter（`submit=false` 关闭）；`close` 结束该会话。未知 id 返回 `TERMINAL_NOT_FOUND`，用户会话返回 `TERMINAL_FORBIDDEN`，绝不泄露用户输出。
+- 用户终端由 AppPane 的 Terminal iframe 通过 `GET /apps/release/{id}/pty` WebSocket 绑定 `owner=user` 会话（未沙箱、cwd 为当前工作区、Windows 优先 PowerShell）；关闭 tab 不停 PTY，应用 stop/shutdown 关闭该 app 下全部用户与 worker 会话。
+- 设置页 `meta()` 自动合并运行中应用的 MCP/skills，并附带 `source: "app"`、`appKey`、`appName`；Terminal autostart 后即出现 `app-terminal-pty`（5 个工具）和 skill `terminal`（`app://release:terminal/terminal`）。应用来源行在 UI 与 core 接口都是只读（不可编辑/删除/启停/切换），文案使用 `agent.mcpFromApp` / `agent.skillFromApp`。
+- Host 设置只读暴露：所有 running app 可访问 `GET /apps/release/{id}/host/settings`、`GET /apps/dev/{taskId}/{id}/host/settings` 及同路径 `/events` SSE；只循环 loopback，写入方法返回 405，未运行/未知 app 沿用 UI 路由错误。DTO `HostSettingsView` 仅含 `locale`、`theme`、`palette`、`fontSize`、`workdir`、`colorScheme`，不含 API key/baseUrl/proxy/浏览器/CUA 白名单/permission/agent 策略。core 在 `save_appearance` 成功写库及会改 `workdir`/`locale` 的保存路径后调用 `AppManager::publish_host_settings()` 广播全局快照；设置权威在宿主，app 把推送当作只读 overlay，不得用 inbox 要求改宿主设置。Terminal UI 通过 GET+SSE 实时同步 xterm 主题/字号/zh-en 文案，`theme=system` 时同时监听 `prefers-color-scheme`。
 
 ### 3.9.3 事件契约
 
-`ChatEvent` 新增 `AppOpen { app }`、`AppList { apps }`、`AppMessage { message }`、`AppStateChanged { app }`（camelCase DTO 序列化到 `app`/`message`/`apps` 值中）；history 的 assistant 行新增可选 `appMessages: AppMessageRecord[]`，旧历史缺省字段安全读取，重复 `app/messages` 日志事件按消息 id 去重。token 永不进入 UI 事件或历史。
+`ChatEvent` 新增 `AppOpen { app }`、`AppList { apps }`、`AppMessage { message }`、`AppStateChanged { app }`（camelCase DTO 序列化到 `app`/`message`/`apps` 值中）；history 的 assistant 行新增可选 `appMessages: AppMessageRecord[]`，旧历史缺省字段安全读取，重复 `app/messages` 日志事件按消息 id 去重。token 永不进入 UI 事件或历史。AppPane 为多标签：`AppPlatformState` 使用 `open[] + selectedKey`，每个 tab 各保留一个 keep-alive iframe；`apps_open`/`apps_close`/`AppOpen` 协议不变。
 
 ---
 
@@ -545,7 +553,10 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 | Plan mode / todo 工具与 `plan_policy_section` | `crates/xgrass-harness/src/plan_todo.rs` |
 | skill 注入与 `skill` 工具 | `crates/xgrass-harness/src/skills.rs` |
 | MCP 动态工具、资源工具与 allowlist gate | `crates/xgrass-harness/src/mcp.rs` |
-| 持久终端工具 | `crates/xgrass-harness/src/pty.rs` |
+| 持久终端工具、用户/worker 会话隔离、`PtyMcpProvider`（`app-terminal-pty`） | `crates/xgrass-harness/src/pty.rs` |
+| 内置应用目录、Terminal app manifest/UI/skill、xterm vendor | `built-in-apps/terminal/` |
+| 内置 app seed/升级/`.builtin` 保护、AppGateway PTY WebSocket、host settings 只读快照/SSE/405 | `crates/xgrass-app/src/catalog.rs`、`gateway.rs` |
+| AppRuntime autostart/PTY attach/host MCP 注入、设置 `meta()` 合并、`HostSettingsView` 构造与 `save_appearance` 后广播 | `crates/xgrass-core/src/apps.rs`、`chat.rs` |
 | Browser / CUA 能力常量与保留名称 | `crates/xgrass-core/src/capability.rs` |
 | Browser 工具过滤与任务浏览器 | `crates/xgrass-core/src/browser.rs` |
 | Desktop control 工具过滤与同意 gate | `crates/xgrass-core/src/cua.rs` |

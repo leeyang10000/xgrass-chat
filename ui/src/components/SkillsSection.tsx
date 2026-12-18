@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { isAppSourcedSkill } from "../apps";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import type { Meta, SkillInfo } from "../types";
@@ -62,6 +63,7 @@ export function SkillsSection() {
   };
 
   const toggleSkill = async (skill: SkillInfo) => {
+    if (isAppSourcedSkill(skill)) return;
     setSkillBusy(true);
     setSkillError("");
     setSkillNotice("");
@@ -136,10 +138,24 @@ export function SkillsSection() {
             <>
               {skills.map((skill) => {
                 const hidden = Boolean(skill.disableModelInvocation);
+                const fromApp = isAppSourcedSkill(skill);
                 return (
-                  <div className="settings-list-item" key={skill.name}>
+                  <div
+                    className="settings-list-item"
+                    key={skill.name}
+                    data-source={skill.source ?? "workspace"}
+                  >
                     <div className="settings-list-main">
-                      <span className="settings-item-name">{skill.name}</span>
+                      <span className="settings-item-name">
+                        {skill.name}
+                        {fromApp ? (
+                          <span className="settings-tag">
+                            {t("agent.skillFromApp", {
+                              name: skill.appName || skill.appKey || "",
+                            })}
+                          </span>
+                        ) : null}
+                      </span>
                       <span className="settings-item-desc">{skill.description}</span>
                       {skill.path ? (
                         <span className="settings-item-path" title={skill.path}>
@@ -148,19 +164,31 @@ export function SkillsSection() {
                       ) : null}
                     </div>
                     <div className="settings-list-actions">
-                      <span
-                        className={`settings-tag${hidden ? " settings-tag-muted" : ""}`}
-                      >
-                        {hidden ? t("agent.skillHidden") : t("agent.skillVisible")}
-                      </span>
-                      <button
-                        type="button"
-                        className="settings-mini"
-                        disabled={skillBusy}
-                        onClick={() => void toggleSkill(skill)}
-                      >
-                        {hidden ? t("agent.skillShow") : t("agent.skillHide")}
-                      </button>
+                      {fromApp ? (
+                        <span className="settings-tag settings-tag-muted">
+                          {t("agent.appReadOnly")}
+                        </span>
+                      ) : (
+                        <>
+                          <span
+                            className={`settings-tag${hidden ? " settings-tag-muted" : ""}`}
+                          >
+                            {hidden
+                              ? t("agent.skillHidden")
+                              : t("agent.skillVisible")}
+                          </span>
+                          <button
+                            type="button"
+                            className="settings-mini"
+                            disabled={skillBusy}
+                            onClick={() => void toggleSkill(skill)}
+                          >
+                            {hidden
+                              ? t("agent.skillShow")
+                              : t("agent.skillHide")}
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                 );
