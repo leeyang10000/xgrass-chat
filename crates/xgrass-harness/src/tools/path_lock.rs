@@ -113,12 +113,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xgrass-path-lock-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let first = lock(&dir.join("one.txt")).await;
-        let second = tokio::time::timeout(
-            Duration::from_millis(500),
-            lock(&dir.join("two.txt")),
-        )
-        .await
-        .expect("a different path must not wait");
+        let second = tokio::time::timeout(Duration::from_millis(500), lock(&dir.join("two.txt")))
+            .await
+            .expect("a different path must not wait");
         drop((first, second));
         let _ = std::fs::remove_dir_all(&dir);
     }

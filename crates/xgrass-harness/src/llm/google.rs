@@ -545,9 +545,8 @@ mod tests {
 
     #[test]
     fn clean_eof_without_finish_reason_is_a_transport_error() {
-        let chunks = parse(&[
-            r#"{"candidates":[{"content":{"parts":[{"text":"plan","thought":true}]}}]}"#,
-        ]);
+        let chunks =
+            parse(&[r#"{"candidates":[{"content":{"parts":[{"text":"plan","thought":true}]}}]}"#]);
         assert!(matches!(
             chunks.last(),
             Some(StreamChunk::Finish {

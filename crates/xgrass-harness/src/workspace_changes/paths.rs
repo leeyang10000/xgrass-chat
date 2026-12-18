@@ -124,12 +124,7 @@ pub fn is_temporary_path(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// Sort key and label of a changed file.
-pub fn display_path_of(
-    absolute: &Path,
-    cwd: &Path,
-    root: &Path,
-    home: Option<&Path>,
-) -> String {
+pub fn display_path_of(absolute: &Path, cwd: &Path, root: &Path, home: Option<&Path>) -> String {
     if is_inside(cwd, absolute) || is_inside(root, absolute) {
         return to_posix(&relative_path(cwd, absolute));
     }

@@ -165,16 +165,12 @@ impl Db {
                 "browserEnabled" => settings.browser_enabled = Some(value != "0"),
                 "browserHeadless" => settings.browser_headless = Some(value != "0"),
                 "browserExecutablePath" => settings.browser_executable_path = Some(value),
-                "browserPersistLogin" => {
-                    settings.browser_persist_login = Some(value != "0")
-                }
+                "browserPersistLogin" => settings.browser_persist_login = Some(value != "0"),
                 "browserAutoApprove" => settings.browser_auto_approve = Some(value),
-                "browserAlwaysAllowOrigins" => {
-                    match serde_json::from_str::<Vec<String>>(&value) {
-                        Ok(origins) => settings.browser_always_allow_origins = origins,
-                        Err(error) => warn!("skip invalid browserAlwaysAllowOrigins setting: {error}"),
-                    }
-                }
+                "browserAlwaysAllowOrigins" => match serde_json::from_str::<Vec<String>>(&value) {
+                    Ok(origins) => settings.browser_always_allow_origins = origins,
+                    Err(error) => warn!("skip invalid browserAlwaysAllowOrigins setting: {error}"),
+                },
                 "cuaEnabled" => settings.cua_enabled = Some(value != "0"),
                 "cuaAllowSystemInput" => settings.cua_allow_system_input = Some(value != "0"),
                 "cuaAutoApprove" => settings.cua_auto_approve = Some(value),
@@ -188,6 +184,13 @@ impl Db {
                 "contextSizeK" => {
                     if let Ok(size) = value.trim().parse::<u32>() {
                         settings.context_size_k = Some(size);
+                    }
+                }
+                "appSplitRatio" => {
+                    if let Ok(ratio) = value.trim().parse::<f64>() {
+                        if ratio.is_finite() {
+                            settings.app_split_ratio = Some(ratio.clamp(0.25, 0.75));
+                        }
                     }
                 }
                 "activeProvider" => settings.active_provider = Some(value),
@@ -252,7 +255,11 @@ impl Db {
         if let Some(value) = settings.browser_persist_login {
             fields.push(("browserPersistLogin", bool_field(value)));
         }
-        push_field(&mut fields, "browserAutoApprove", &settings.browser_auto_approve);
+        push_field(
+            &mut fields,
+            "browserAutoApprove",
+            &settings.browser_auto_approve,
+        );
         {
             let origins = serde_json::to_string(&settings.browser_always_allow_origins)
                 .map_err(|e| format!("serialize browser always-allow origins: {e}"))?;
@@ -276,6 +283,11 @@ impl Db {
         }
         if let Some(value) = settings.context_size_k {
             fields.push(("contextSizeK", value.to_string()));
+        }
+        if let Some(value) = settings.app_split_ratio {
+            if value.is_finite() {
+                fields.push(("appSplitRatio", value.clamp(0.25, 0.75).to_string()));
+            }
         }
         push_field(&mut fields, "activeProvider", &settings.active_provider);
         push_field(&mut fields, "activeModel", &settings.active_model);

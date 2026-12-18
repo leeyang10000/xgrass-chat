@@ -34,8 +34,7 @@ pub fn merge_session_events(events: &[SessionEvent]) -> Option<WorkspaceChangesS
         if event.kind != "workspace/changes" {
             continue;
         }
-        let Ok(summary) =
-            serde_json::from_value::<WorkspaceChangesSummary>(event.data.clone())
+        let Ok(summary) = serde_json::from_value::<WorkspaceChangesSummary>(event.data.clone())
         else {
             continue;
         };

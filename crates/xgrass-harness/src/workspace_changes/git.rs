@@ -237,14 +237,24 @@ pub async fn locate_git_workspace(
             None,
         )
         .await?;
-    if found.exit_code == 128 && found.stderr.to_ascii_lowercase().contains("not a git repository") {
+    if found.exit_code == 128
+        && found
+            .stderr
+            .to_ascii_lowercase()
+            .contains("not a git repository")
+    {
         return Ok(None);
     }
     let found = ok(found, "git rev-parse")?;
     let text = found.stdout_text();
-    let lines: Vec<&str> = text.lines().map(|line| line.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
     if lines.len() < 3 {
-        return Err(format!("git rev-parse returned unexpected output: {text:?}"));
+        return Err(format!(
+            "git rev-parse returned unexpected output: {text:?}"
+        ));
     }
     let resolve = |raw: &str| -> PathBuf {
         let path = Path::new(raw);
@@ -314,11 +324,7 @@ async fn snapshot_tree_with_index(
         "GIT_INDEX_FILE".to_string(),
         index_path.to_string_lossy().into_owned(),
     ));
-    let mut args: Vec<String> = vec![
-        "add".into(),
-        "--all".into(),
-        "--ignore-errors".into(),
-    ];
+    let mut args: Vec<String> = vec!["add".into(), "--all".into(), "--ignore-errors".into()];
     if !workspace.excludes.is_empty() {
         args.push("--".into());
         args.push(".".into());
@@ -327,16 +333,19 @@ async fn snapshot_tree_with_index(
         }
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let added = git
-        .run(&arg_refs, &workspace.root, &env, None)
-        .await?;
+    let added = git.run(&arg_refs, &workspace.root, &env, None).await?;
     // `--ignore-errors` skips unreadable files and reports exit 1 while still
     // producing a complete index.
     if added.exit_code != 0 && added.exit_code != 1 {
-        return Err(format!("git add in {} failed: {}", workspace.root.display(), added.stderr.trim()));
+        return Err(format!(
+            "git add in {} failed: {}",
+            workspace.root.display(),
+            added.stderr.trim()
+        ));
     }
     let tree = ok(
-        git.run(&["write-tree"], &workspace.root, &env, None).await?,
+        git.run(&["write-tree"], &workspace.root, &env, None)
+            .await?,
         "git write-tree",
     )?;
     let tree = tree.stdout_text().trim().to_string();
@@ -399,8 +408,13 @@ pub async fn blob_bytes(
     oid: &str,
 ) -> Result<Vec<u8>, String> {
     let result = ok(
-        git.run(&["cat-file", "blob", oid], &workspace.root, &workspace.env, None)
-            .await?,
+        git.run(
+            &["cat-file", "blob", oid],
+            &workspace.root,
+            &workspace.env,
+            None,
+        )
+        .await?,
         "git cat-file",
     )?;
     if result.truncated {
@@ -491,15 +505,7 @@ pub async fn diff_trees(
     }
     let result = ok(
         git.run(
-            &[
-                "diff-tree",
-                "-r",
-                "-M",
-                "-z",
-                "--numstat",
-                before,
-                after,
-            ],
+            &["diff-tree", "-r", "-M", "-z", "--numstat", before, after],
             &workspace.root,
             &workspace.env,
             None,
@@ -577,12 +583,13 @@ pub async fn ignored_paths(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::paths::strip_verbatim;
+    use super::*;
 
     #[test]
     fn parse_numstat_reads_changes_renames_and_binaries() {
-        let entries = parse_numstat("3\t1\ta.txt\0-\t-\tb.png\00\t0\t\0old.txt\0new.txt\0").unwrap();
+        let entries =
+            parse_numstat("3\t1\ta.txt\0-\t-\tb.png\00\t0\t\0old.txt\0new.txt\0").unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].path, "a.txt");
         assert_eq!((entries[0].added, entries[0].deleted), (3, 1));

@@ -1102,5 +1102,4 @@ mod tests {
         manager.shutdown();
         let _ = std::fs::remove_dir_all(&workspace);
     }
-
 }

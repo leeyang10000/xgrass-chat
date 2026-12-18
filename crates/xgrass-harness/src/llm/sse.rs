@@ -45,9 +45,12 @@ pub(crate) const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
 /// the per-stream idle timeout. Unset, empty, `0` and `off` keep it disabled;
 /// `default`/`on` select the wide ten-minute default.
 pub(crate) fn configured_stream_idle_timeout() -> Option<Duration> {
-    let raw = ["XGRASS_SSE_IDLE_TIMEOUT_MS", "XGRASS_STREAM_IDLE_TIMEOUT_MS"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok())?;
+    let raw = [
+        "XGRASS_SSE_IDLE_TIMEOUT_MS",
+        "XGRASS_STREAM_IDLE_TIMEOUT_MS",
+    ]
+    .iter()
+    .find_map(|name| std::env::var(name).ok())?;
     let raw = raw.trim();
     if raw.is_empty() || raw == "0" || raw.eq_ignore_ascii_case("off") {
         return None;
@@ -79,9 +82,9 @@ impl IdleWatch {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.sleep = self.timeout.map(|duration| {
-            Box::pin(tokio::time::sleep(duration)) as Pin<Box<tokio::time::Sleep>>
-        });
+        self.sleep = self
+            .timeout
+            .map(|duration| Box::pin(tokio::time::sleep(duration)) as Pin<Box<tokio::time::Sleep>>);
     }
 
     pub(crate) fn poll_expired(&mut self, cx: &mut Context<'_>) -> bool {

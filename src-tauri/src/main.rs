@@ -9,6 +9,7 @@ use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::broadcast;
 use xgrass_core::{
@@ -441,6 +442,7 @@ fn chat_appearance(
     image_read: Option<String>,
     screenshot_shortcut: Option<String>,
     multi_task: Option<String>,
+    app_split_ratio: Option<f64>,
 ) -> Result<Value, String> {
     state.service.save_appearance(
         theme,
@@ -457,6 +459,156 @@ fn chat_appearance(
         image_read,
         screenshot_shortcut,
         multi_task,
+        app_split_ratio,
+    )
+}
+
+fn app_value<T: serde::Serialize>(value: &T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn apps_list(state: State<'_, AppState>) -> Value {
+    app_value(&state.service.apps_list()).unwrap_or_else(|_| {
+        serde_json::json!({
+            "apps": [],
+            "diagnostics": [],
+        })
+    })
+}
+
+#[tauri::command]
+fn apps_get(state: State<'_, AppState>, key: String) -> Result<Value, String> {
+    app_value(&state.service.apps_get(&key)?)
+}
+
+#[tauri::command]
+async fn apps_start(state: State<'_, AppState>, key: String) -> Result<Value, String> {
+    app_value(&state.service.apps_start(&key).await?)
+}
+
+#[tauri::command]
+async fn apps_stop(state: State<'_, AppState>, key: String) -> Result<Value, String> {
+    app_value(&state.service.apps_stop(&key).await?)
+}
+
+#[tauri::command]
+async fn apps_open(state: State<'_, AppState>, key: String) -> Result<Value, String> {
+    app_value(&state.service.apps_open(&key).await?)
+}
+
+#[tauri::command]
+fn apps_close(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    state.service.apps_close(&key)
+}
+
+#[tauri::command]
+async fn apps_install_zip(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    task_id: Option<i64>,
+    zip_path: Option<String>,
+    data: Option<String>,
+) -> Result<Value, String> {
+    let summary = if let Some(data) = data.filter(|value| !value.is_empty()) {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| format!("invalid zip data: {error}"))?;
+        state.service.apps_install_zip(&bytes, task_id).await?
+    } else {
+        let path = match zip_path.filter(|path| !path.trim().is_empty()) {
+            Some(path) => std::path::PathBuf::from(path),
+            None => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let mut dialog = app
+                    .dialog()
+                    .file()
+                    .set_title("Install App Package")
+                    .add_filter("Xgrass App Package", &["zip"]);
+                if let Some(window) = app.get_webview_window("main") {
+                    dialog = dialog.set_parent(&window);
+                }
+                dialog.pick_file(move |path| {
+                    let _ = tx.send(path);
+                });
+                let picked = rx.await.map_err(|_| "file dialog closed".to_string())?;
+                let Some(picked) = picked else {
+                    return Err("cancelled".into());
+                };
+                picked.into_path().map_err(|error| error.to_string())?
+            }
+        };
+        state
+            .service
+            .apps_install_zip_path(&path.to_string_lossy(), task_id)
+            .await?
+    };
+    app_value(&summary)
+}
+
+#[tauri::command]
+async fn apps_export_zip(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    key: String,
+    destination: Option<String>,
+) -> Result<Value, String> {
+    let path = match destination.filter(|path| !path.trim().is_empty()) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let (file_name, _) = state.service.apps_export_zip_bytes(&key)?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut dialog = app
+                .dialog()
+                .file()
+                .set_title("Export App Package")
+                .add_filter("Xgrass App Package", &["zip"])
+                .set_file_name(&file_name);
+            if let Some(window) = app.get_webview_window("main") {
+                dialog = dialog.set_parent(&window);
+            }
+            dialog.save_file(move |path| {
+                let _ = tx.send(path);
+            });
+            let picked = rx.await.map_err(|_| "file dialog closed".to_string())?;
+            let Some(picked) = picked else {
+                return Err("cancelled".into());
+            };
+            picked.into_path().map_err(|error| error.to_string())?
+        }
+    };
+    let result = state
+        .service
+        .apps_export_zip(&key, &path.to_string_lossy())?;
+    app_value(&result)
+}
+
+#[tauri::command]
+async fn apps_uninstall(
+    state: State<'_, AppState>,
+    key: String,
+    purge_data: Option<bool>,
+) -> Result<Value, String> {
+    app_value(
+        &state
+            .service
+            .apps_uninstall(&key, purge_data.unwrap_or(false))
+            .await?,
+    )
+}
+
+#[tauri::command]
+fn apps_send_message(
+    state: State<'_, AppState>,
+    key: String,
+    text: String,
+    markdown: Option<String>,
+    metadata: Option<Value>,
+) -> Result<Value, String> {
+    app_value(
+        &state
+            .service
+            .apps_send_message(&key, text, markdown, metadata)?,
     )
 }
 
@@ -675,7 +827,11 @@ fn set_unread(app: &tauri::AppHandle, count: u32) {
             if let Some(tray) = slot.as_ref() {
                 #[cfg(target_os = "macos")]
                 {
-                    let title = if count == 0 { None } else { Some(count.to_string()) };
+                    let title = if count == 0 {
+                        None
+                    } else {
+                        Some(count.to_string())
+                    };
                     let _ = tray.set_title(title);
                 }
                 let tooltip = if count == 0 {
@@ -1394,7 +1550,10 @@ fn notify_round_done(app: &tauri::AppHandle) {
     } else {
         ("Xgrass Chat", "回复已完成")
     };
-    set_unread(app, UNREAD_DONE.load(std::sync::atomic::Ordering::SeqCst) + 1);
+    set_unread(
+        app,
+        UNREAD_DONE.load(std::sync::atomic::Ordering::SeqCst) + 1,
+    );
     // Taskbar flash (Windows), Dock bounce (macOS) or urgency hint (Linux).
     // It needs no notification permission, so it still reaches the user when
     // toasts are muted (Focus Assist, Do Not Disturb) or no notification
@@ -1421,7 +1580,10 @@ fn notify_round_done(app: &tauri::AppHandle) {
         ) {
             state = notification.request_permission();
         }
-        if matches!(state, Ok(tauri_plugin_notification::PermissionState::Denied)) {
+        if matches!(
+            state,
+            Ok(tauri_plugin_notification::PermissionState::Denied)
+        ) {
             eprintln!("notification skipped: permission denied by the user");
             return;
         }
@@ -1663,6 +1825,16 @@ fn main() {
             chat_open_path,
             chat_reveal_path,
             chat_appearance,
+            apps_list,
+            apps_get,
+            apps_start,
+            apps_stop,
+            apps_open,
+            apps_close,
+            apps_install_zip,
+            apps_export_zip,
+            apps_uninstall,
+            apps_send_message,
             chat_autostart_enabled,
             chat_set_autostart,
             window_chrome,

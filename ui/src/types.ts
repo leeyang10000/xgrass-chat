@@ -59,6 +59,74 @@ export interface PlanModeState {
   pending: boolean;
 }
 
+/** Install channel of an app; `dev:{taskId}:{id}` lives under its task. */
+export type AppChannel = "dev" | "release";
+
+export type AppStatus = "stopped" | "running" | "error" | "uninstalled";
+
+/** One installed app as `apps_list` and app events describe it. */
+export interface AppSummary {
+  key: string;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  icon?: string | null;
+  category?: string | null;
+  channel: AppChannel;
+  taskId?: number | null;
+  status: AppStatus;
+  error?: string | null;
+  diagnostics?: string[];
+  uiType: string;
+  services?: string[];
+  mcpServers?: string[];
+  skills?: string[];
+  path: string;
+}
+
+export interface AppDiagnostic {
+  path: string;
+  key?: string | null;
+  message: string;
+}
+
+export interface AppListPayload {
+  apps: AppSummary[];
+  diagnostics: AppDiagnostic[];
+}
+
+/** One app-to-lead message shown as an AppMessageCard. */
+export interface AppMessageRecord {
+  id: string;
+  appKey: string;
+  appId: string;
+  appName: string;
+  appIcon?: string | null;
+  appChannel: AppChannel;
+  appTaskId?: number | null;
+  text: string;
+  markdown?: string | null;
+  metadata?: Record<string, unknown> | null;
+  timestamp: number;
+}
+
+export interface AppOpenRecord {
+  app: AppSummary;
+  url: string;
+}
+
+export interface AppExportResult {
+  key: string;
+  fileName: string;
+  destination: string;
+}
+
+export interface AppExportBytes {
+  fileName: string;
+  data: string;
+}
+
 /** The agent's file-policy mode, persisted in settings. */
 export type Permission = "read-only" | "workspace-write" | "danger-full-access";
 
@@ -111,6 +179,8 @@ export interface SettingsView {
   foldedReplies?: string | null;
   /** Context ceiling in K tokens; the effective window is the smaller of this and the model's. */
   contextSizeK?: number;
+  /** AppPane width split ratio (0.25–0.75); absent means 0.5. */
+  appSplitRatio?: number | null;
   /** Worker routes the lead may dispatch with; empty means the chat model only. */
   workerModels?: WorkerModelRef[];
   webSearchProvider?: string | null;
@@ -276,6 +346,7 @@ export interface AppearanceInput {
   transcriptView?: string;
   collapseTiming?: string;
   foldedReplies?: string;
+  appSplitRatio?: number;
 }
 
 /** A picked file travelling to the backend (bytes as base64). */
@@ -467,6 +538,8 @@ export type HistoryItem =
       workspaceChanges?: WorkspaceChangesSummary | null;
       /** Worker summary published during this round. */
       workerSummary?: WorkerSummary | null;
+      /** App messages attached to this turn (older histories omit the field). */
+      appMessages?: AppMessageRecord[] | null;
     };
 
 export interface HistoryPayload {
@@ -643,6 +716,10 @@ export type ChatEvent =
       summary: string;
     }
   | { type: "turn-end"; turn: number; duration_ms: number }
+  | { type: "app-open"; app: AppOpenRecord }
+  | { type: "app-list"; apps: AppSummary[] }
+  | { type: "app-message"; message: AppMessageRecord }
+  | { type: "app-state-changed"; app: AppSummary }
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
   | {
@@ -1016,6 +1093,8 @@ export interface AssistantEntry {
   workspaceChanges?: WorkspaceChangesSummary[];
   /** Worker summary for this round, rendered after files and before actions. */
   workerSummary?: WorkerSummary;
+  /** App-to-lead messages delivered with this turn (deduped by record id). */
+  appMessages?: AppMessageRecord[];
   /** Web sources gathered this turn, numbered from 1 and deduped by URL. */
   citations: Citation[];
   live: boolean;

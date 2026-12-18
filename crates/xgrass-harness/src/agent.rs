@@ -28,10 +28,10 @@ use crate::llm::{
 };
 use crate::memory::MemorySnapshot;
 use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
-use crate::workspace_changes::TurnRecorder;
 use crate::tool::{
     tool_result_event_data, ToolCallRequest, ToolContext, ToolOutcome, ToolPipeline,
 };
+use crate::workspace_changes::TurnRecorder;
 
 /// Why a turn ended.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -660,9 +660,7 @@ impl AgentLoop {
                         });
                         break;
                     }
-                    reminder = Some(max_tokens_continuation_reminder(
-                        empty_max_tokens_streak,
-                    ));
+                    reminder = Some(max_tokens_continuation_reminder(empty_max_tokens_streak));
                     reason = TurnEndReason::MaxTokens;
                 }
                 Ok(StepResult::Completed) => {
@@ -1071,9 +1069,9 @@ impl AgentLoop {
         self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
 
         if matches!(reason, FinishReason::MaxTokens) {
-            let has_text = content.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text } if !text.trim().is_empty())
-            });
+            let has_text = content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
+            );
             let has_tool_call = content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
@@ -1387,10 +1385,9 @@ impl AgentLoop {
                     if error.code_str() == codes::TRANSPORT
                         && transport_retries < TRANSPORT_RETRIES =>
                 {
-                    let observation = self
-                        .last_stream_observation
-                        .take()
-                        .unwrap_or_else(|| StreamFailureObservation::from_error(&error, transport_retries));
+                    let observation = self.last_stream_observation.take().unwrap_or_else(|| {
+                        StreamFailureObservation::from_error(&error, transport_retries)
+                    });
                     let thinking_phase = matches!(
                         observation.phase,
                         StreamPhase::Reasoning | StreamPhase::ToolArguments
@@ -1433,8 +1430,7 @@ impl AgentLoop {
                         reason: error.failure.message.clone(),
                     });
                     if thinking_phase {
-                        pending_reminder =
-                            Some(stream_convergence_reminder(observation.phase));
+                        pending_reminder = Some(stream_convergence_reminder(observation.phase));
                     }
                     tokio::select! {
                         biased;
@@ -1807,10 +1803,7 @@ fn stream_convergence_reminder(phase: StreamPhase) -> Message {
             "The previous attempt was interrupted during reasoning. Keep reasoning brief, call tools directly or give the conclusion, and do not re-derive facts already confirmed in this task."
         }
     };
-    Message::developer(
-        vec![ContentBlock::text(text)],
-        STREAM_CONVERGENCE_SOURCE,
-    )
+    Message::developer(vec![ContentBlock::text(text)], STREAM_CONVERGENCE_SOURCE)
 }
 
 /// Request-only developer reminder used before continuing after an empty
@@ -2597,9 +2590,9 @@ mod tests {
 
         let requests = adapter.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(!requests[0].iter().any(|message| {
-            message.source().kind == STREAM_CONVERGENCE_SOURCE
-        }));
+        assert!(!requests[0]
+            .iter()
+            .any(|message| { message.source().kind == STREAM_CONVERGENCE_SOURCE }));
         let reminder = requests[1]
             .iter()
             .find(|message| message.source().kind == STREAM_CONVERGENCE_SOURCE)
@@ -2779,9 +2772,9 @@ mod tests {
 
         let requests = adapter.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(!requests[0].iter().any(|message| {
-            message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE
-        }));
+        assert!(!requests[0]
+            .iter()
+            .any(|message| { message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE }));
         let reminder = requests[1]
             .iter()
             .find(|message| message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE)
@@ -2826,9 +2819,9 @@ mod tests {
 
         let requests = adapter.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests[1].iter().any(|message| {
-            message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE
-        }));
+        assert!(requests[1]
+            .iter()
+            .any(|message| { message.source().kind == MAX_TOKENS_CONTINUATION_SOURCE }));
         let end = agent
             .session()
             .events()
@@ -3374,9 +3367,9 @@ mod tests {
         let recorder = Arc::new(crate::workspace_changes::TurnRecorder::new(&root, None));
         let mut pipeline = ToolPipeline::new();
         pipeline.register(Arc::new(crate::tools::fs::WriteTool));
-        pipeline.add_gate(Arc::new(crate::workspace_changes::WorkspaceChangesGate::new(
-            recorder.clone(),
-        )));
+        pipeline.add_gate(Arc::new(
+            crate::workspace_changes::WorkspaceChangesGate::new(recorder.clone()),
+        ));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = events.clone();
         let sink: EventSink = Arc::new(move |event| {

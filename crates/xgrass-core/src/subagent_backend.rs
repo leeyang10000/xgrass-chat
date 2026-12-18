@@ -36,8 +36,8 @@ use crate::agent_class::{
     ClassPatch, ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskFilter, TaskRecord,
 };
 use crate::chat::{
-    assemble_worker_pipeline, class_skill_catalog, KbCompactionArchiver, MainPool, PendingLog,
-    PendingRecord, PipelineEnv, QuestionBridge, WorkerJobNotifier, WorkerQuestionAsker,
+    assemble_worker_pipeline, KbCompactionArchiver, MainPool, PendingLog, PendingRecord,
+    PipelineEnv, QuestionBridge, WorkerJobNotifier, WorkerQuestionAsker,
 };
 use crate::events::ChatEvent;
 use crate::sandbox_host::CwdScopedHost;
@@ -828,6 +828,18 @@ impl SubAgentRuntime {
         let job_notifier: Arc<dyn JobNotifier> =
             Arc::new(WorkerJobNotifier::new(external.clone(), notify.clone()));
         let jobs = JobRegistry::new(Some(job_notifier));
+        // Snapshot running apps visible to this task before building the
+        // one-per-task pipeline; later start/stop changes apply next turn.
+        let app_injection = self.env.apps.worker_injection(task.id, &class.mcp);
+        let app_backend: Arc<dyn xgrass_harness::AppBackend> =
+            Arc::new(crate::apps::WorkerAppTool::new(
+                self.env.apps.clone(),
+                self.env.config.workdir.clone(),
+                task.id,
+                task_dir.clone(),
+                self.env.host.clone(),
+            ));
+        let worker_skills = crate::chat::merged_worker_skill_catalog(&class, Some(&app_injection));
         let pipeline = assemble_worker_pipeline(
             &self.env,
             jobs,
@@ -839,6 +851,8 @@ impl SubAgentRuntime {
             task_tools.clone(),
             task_tools,
             Some(workspace_changes.clone()),
+            Some(&app_injection),
+            Some(app_backend),
         );
 
         let cancel = Arc::new(Mutex::new(CancellationToken::new()));
@@ -875,9 +889,7 @@ impl SubAgentRuntime {
         let system_prompt = compose_worker_system_prompt(
             &class.system_prompt,
             &class.tools,
-            &xgrass_harness::skills::format_skills_for_system_prompt(
-                &class_skill_catalog(&class).skills,
-            ),
+            &xgrass_harness::skills::format_skills_for_system_prompt(&worker_skills.skills),
             &task_dir,
             &workdir,
             &capability_prompt,
@@ -909,16 +921,10 @@ impl SubAgentRuntime {
         )));
         agent.set_external_inbox(external.clone());
         if let Some(note) = browser_note {
-            external
-                .lock()
-                .expect("child external lock")
-                .push((
-                    Message::developer(
-                        vec![ContentBlock::text(note)],
-                        "browser-capability",
-                    ),
-                    SendMode::NextTurn,
-                ));
+            external.lock().expect("child external lock").push((
+                Message::developer(vec![ContentBlock::text(note)], "browser-capability"),
+                SendMode::NextTurn,
+            ));
         }
         if let Some(reason) = cua_note {
             external
@@ -2030,10 +2036,7 @@ fn summarize_child_usage(events: &[xgrass_harness::session::SessionEvent]) -> Va
             _ => {}
         }
     }
-    let total_tokens = input_tokens
-        + output_tokens
-        + cache_read_tokens
-        + cache_write_tokens;
+    let total_tokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens;
     let mut usage = Map::new();
     usage.insert("input_tokens".into(), json!(input_tokens));
     usage.insert("output_tokens".into(), json!(output_tokens));
@@ -3010,6 +3013,7 @@ mod tests {
             permission: xgrass_sandbox::SandboxMode::WorkspaceWrite,
             workdir: std::env::temp_dir(),
             data_dir: std::env::temp_dir(),
+            apps_root: None,
             port: 0,
             web_search_provider: String::new(),
             web_search_mode: String::new(),

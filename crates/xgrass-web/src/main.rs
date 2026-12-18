@@ -12,8 +12,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::BroadcastStream;
@@ -58,6 +59,7 @@ async fn main() {
     let state = AppState {
         service: Arc::new(service),
     };
+    let shutdown_service = state.service.clone();
 
     let ui_dir = ui_dir();
     info!("serving UI from {}", ui_dir.display());
@@ -96,6 +98,16 @@ async fn main() {
         .route("/api/env-status", post(env_status))
         .route("/api/models/list", post(list_remote_models))
         .route("/api/appearance", post(apply_appearance))
+        .route("/api/apps", get(apps_list))
+        .route("/api/apps/get", post(apps_get))
+        .route("/api/apps/start", post(apps_start))
+        .route("/api/apps/stop", post(apps_stop))
+        .route("/api/apps/open", post(apps_open))
+        .route("/api/apps/close", post(apps_close))
+        .route("/api/apps/install-zip", post(apps_install_zip))
+        .route("/api/apps/export-zip", post(apps_export_zip))
+        .route("/api/apps/uninstall", post(apps_uninstall))
+        .route("/api/apps/send-message", post(apps_send_message))
         .route("/api/events", get(events))
         .fallback_service(ServeDir::new(ui_dir).fallback(ServeFile::new(index)))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -110,8 +122,16 @@ async fn main() {
         }
     };
     info!("xgrass chat at http://{address}");
-    if let Err(error) = axum::serve(listener, app).await {
-        eprintln!("xgrass: server stopped: {error}");
+    tokio::select! {
+        result = axum::serve(listener, app) => {
+            if let Err(error) = result {
+                eprintln!("xgrass: server stopped: {error}");
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("shutting down: stopping app processes and gateway");
+            shutdown_service.shutdown_capabilities().await;
+        }
     }
 }
 
@@ -196,6 +216,7 @@ struct AppearanceRequest {
     image_read: Option<String>,
     screenshot_shortcut: Option<String>,
     multi_task: Option<String>,
+    app_split_ratio: Option<f64>,
 }
 
 async fn apply_appearance(
@@ -217,9 +238,190 @@ async fn apply_appearance(
         request.image_read,
         request.screenshot_shortcut,
         request.multi_task,
+        request.app_split_ratio,
     ) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+fn app_ok<T: Serialize>(value: &T) -> Response {
+    match serde_json::to_value(value) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn app_error(error: impl ToString) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": error.to_string() })),
+    )
+        .into_response()
+}
+
+async fn apps_list(State(state): State<AppState>) -> Response {
+    app_ok(&state.service.apps_list())
+}
+
+#[derive(Debug, Deserialize)]
+struct AppKeyRequest {
+    key: String,
+}
+
+async fn apps_get(State(state): State<AppState>, Json(request): Json<AppKeyRequest>) -> Response {
+    match state.service.apps_get(&request.key) {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
+    }
+}
+
+async fn apps_start(State(state): State<AppState>, Json(request): Json<AppKeyRequest>) -> Response {
+    match state.service.apps_start(&request.key).await {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
+    }
+}
+
+async fn apps_stop(State(state): State<AppState>, Json(request): Json<AppKeyRequest>) -> Response {
+    match state.service.apps_stop(&request.key).await {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
+    }
+}
+
+async fn apps_open(State(state): State<AppState>, Json(request): Json<AppKeyRequest>) -> Response {
+    match state.service.apps_open(&request.key).await {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
+    }
+}
+
+async fn apps_close(State(state): State<AppState>, Json(request): Json<AppKeyRequest>) -> Response {
+    match state.service.apps_close(&request.key) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(error) => app_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInstallZipRequest {
+    #[serde(default)]
+    data: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    task_id: Option<i64>,
+}
+
+async fn apps_install_zip(
+    State(state): State<AppState>,
+    Json(request): Json<AppInstallZipRequest>,
+) -> Response {
+    let result = if !request.data.is_empty() {
+        match base64::engine::general_purpose::STANDARD.decode(request.data) {
+            Ok(bytes) => {
+                state
+                    .service
+                    .apps_install_zip(&bytes, request.task_id)
+                    .await
+            }
+            Err(error) => Err(format!("invalid zip data: {error}")),
+        }
+    } else if let Some(path) = request.path {
+        state
+            .service
+            .apps_install_zip_path(&path, request.task_id)
+            .await
+    } else {
+        Err("missing zip data".into())
+    };
+    match result {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppExportZipRequest {
+    key: String,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+async fn apps_export_zip(
+    State(state): State<AppState>,
+    Json(request): Json<AppExportZipRequest>,
+) -> Response {
+    if let Some(destination) = request.destination.filter(|value| !value.trim().is_empty()) {
+        return match state.service.apps_export_zip(&request.key, &destination) {
+            Ok(value) => app_ok(&value),
+            Err(error) => app_error(error),
+        };
+    }
+    match state.service.apps_export_zip_bytes(&request.key) {
+        Ok((file_name, bytes)) => (
+            StatusCode::OK,
+            Json(json!({
+                "fileName": file_name,
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            })),
+        )
+            .into_response(),
+        Err(error) => app_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppUninstallRequest {
+    key: String,
+    #[serde(default)]
+    purge_data: bool,
+}
+
+async fn apps_uninstall(
+    State(state): State<AppState>,
+    Json(request): Json<AppUninstallRequest>,
+) -> Response {
+    match state
+        .service
+        .apps_uninstall(&request.key, request.purge_data)
+        .await
+    {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AppSendMessageRequest {
+    key: String,
+    text: String,
+    #[serde(default)]
+    markdown: Option<String>,
+    #[serde(default)]
+    metadata: Option<Value>,
+}
+
+async fn apps_send_message(
+    State(state): State<AppState>,
+    Json(request): Json<AppSendMessageRequest>,
+) -> Response {
+    match state.service.apps_send_message(
+        &request.key,
+        request.text,
+        request.markdown,
+        request.metadata,
+    ) {
+        Ok(value) => app_ok(&value),
+        Err(error) => app_error(error),
     }
 }
 

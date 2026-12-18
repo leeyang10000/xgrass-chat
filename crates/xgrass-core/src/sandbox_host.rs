@@ -16,7 +16,9 @@ use xgrass_harness::host::{
     HostShell, RuntimePaths, ShellExecOptions, ShellOutput, ShellOverride, StdHostShell,
     HOST_PRIVATE_ENV,
 };
-use xgrass_sandbox::{canonical_key, is_path_under, CommandSpec, ExecError, ExecErrorKind, Sandbox};
+use xgrass_sandbox::{
+    canonical_key, is_path_under, CommandSpec, ExecError, ExecErrorKind, Sandbox,
+};
 
 /// Sandbox-backed host used by harness tools and PTYs.
 pub struct SandboxedEnv {
@@ -122,7 +124,6 @@ impl SandboxedEnv {
             .any(|root| is_path_under(key, root))
     }
 
-
     fn map_exec_error(error: ExecError) -> ExecutionError {
         let code = match error.kind {
             ExecErrorKind::Unavailable | ExecErrorKind::RunnerFailed => {
@@ -164,7 +165,6 @@ impl CwdScopedHost {
     fn absolute(&self, path: &str) -> String {
         self.absolute_path(path).to_string_lossy().into_owned()
     }
-
 }
 
 #[async_trait]
@@ -781,7 +781,10 @@ mod tests {
                 .unwrap(),
             "from-other-task"
         );
-        scoped.write_file("../sibling.txt", b"shared").await.unwrap();
+        scoped
+            .write_file("../sibling.txt", b"shared")
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "shared");
 
         let other_task = workspace.join("tasks").join("13").join("out.txt");

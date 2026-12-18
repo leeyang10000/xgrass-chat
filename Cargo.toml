@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/xgrass-app",
     "crates/xgrass-core",
     "crates/xgrass-harness",
     "crates/xgrass-sandbox",
@@ -15,6 +16,7 @@ rust-version = "1.89"
 license = "MIT"
 
 [workspace.dependencies]
+xgrass-app = { path = "crates/xgrass-app" }
 xgrass-core = { path = "crates/xgrass-core" }
 xgrass-harness = { path = "crates/xgrass-harness" }
 xgrass-sandbox = { path = "crates/xgrass-sandbox" }

@@ -449,9 +449,7 @@ impl BrowserRuntime {
     /// Forget every saved login. Refused while any live browser holds a slot.
     pub fn clear_profile(&self) -> Result<(), String> {
         if self.active_tasks() != 0 {
-            return Err(
-                "代理浏览器正在使用中，无法清除登录资料；请等待任务结束后重试".to_string(),
-            );
+            return Err("代理浏览器正在使用中，无法清除登录资料；请等待任务结束后重试".to_string());
         }
         let _guard = self
             .commit_lock
@@ -993,7 +991,12 @@ impl BrowserConsentGate {
             .get("url")
             .and_then(Value::as_str)
             .and_then(browser_origin)
-            .or_else(|| self.last_origin.lock().expect("browser origin lock").clone())
+            .or_else(|| {
+                self.last_origin
+                    .lock()
+                    .expect("browser origin lock")
+                    .clone()
+            })
             .unwrap_or_else(|| "browser".into())
     }
 
@@ -1019,7 +1022,9 @@ impl BrowserConsentGate {
             .iter()
             .any(|value| value == origin)
         {
-            settings.browser_always_allow_origins.push(origin.to_string());
+            settings
+                .browser_always_allow_origins
+                .push(origin.to_string());
             settings.browser_always_allow_origins.sort();
         }
         if let Err(error) = Settings::save(&self.db, &settings) {
@@ -1211,8 +1216,7 @@ fn copy_profile_tree(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn copy_profile_dir(src: &Path, dst: &Path, relative: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|error| format!("create {}: {error}", dst.display()))?;
+    std::fs::create_dir_all(dst).map_err(|error| format!("create {}: {error}", dst.display()))?;
     let entries = match std::fs::read_dir(src) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1559,9 +1563,7 @@ rl.on('line', (line) => {
         let runtime = test_runtime(&dir);
         install_fake_components(&runtime);
         let task = dir.join("tasks/1");
-        let config = runtime
-            .playwright_config(&task, None, true, None)
-            .unwrap();
+        let config = runtime.playwright_config(&task, None, true, None).unwrap();
         assert_eq!(config.name, "playwright");
         match config.transport {
             McpTransport::Stdio {
@@ -1672,7 +1674,10 @@ rl.on('line', (line) => {
             "BrowserMetrics/metrics-sentinel",
             "SingletonLock",
         ] {
-            assert!(!live.join(excluded).exists(), "{excluded} should be skipped");
+            assert!(
+                !live.join(excluded).exists(),
+                "{excluded} should be skipped"
+            );
         }
         // The stale lock on the seed itself is cleared as well.
         assert!(!seed.join("SingletonLock").exists());
@@ -1742,13 +1747,7 @@ rl.on('line', (line) => {
         let seed = runtime.layout().profile_dir.clone();
         write_file(&seed.join("Default/Preferences"), "base");
         assert!(runtime.try_reserve_slot());
-        let browser = TaskBrowser::new_managed(
-            dummy_mcp_config(),
-            9,
-            false,
-            None,
-            runtime.clone(),
-        );
+        let browser = TaskBrowser::new_managed(dummy_mcp_config(), 9, false, None, runtime.clone());
         browser.close().await;
         assert_eq!(
             std::fs::read_to_string(seed.join("Default/Preferences")).unwrap(),
@@ -1793,13 +1792,15 @@ rl.on('line', (line) => {
         let runtime = test_runtime(&dir);
         assert!(!layout.profile_live_root.join("12").exists());
         assert!(!layout.profile_dir.join("SingletonLock").exists());
-        assert!(runtime.layout().profile_dir.join("Default/Cookies").is_file());
+        assert!(runtime
+            .layout()
+            .profile_dir
+            .join("Default/Cookies")
+            .is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn browser_gate_env(
-        auto_approve: Option<&str>,
-    ) -> (PathBuf, Arc<RwLock<Settings>>, Db) {
+    fn browser_gate_env(auto_approve: Option<&str>) -> (PathBuf, Arc<RwLock<Settings>>, Db) {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();

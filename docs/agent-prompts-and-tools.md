@@ -104,6 +104,8 @@ Other tools:
   ```
 - 都未开启：空字符串。
 
+> 当前模板还包含 `Apps:` 段落（Launchpad、worker `app` 工具、下一 worker turn 生效规则、AppMessageCard 禁止逐字复述、data/ 与 purgeData 风险），完整内容见 3.9.1。
+
 > 提示词中不会出现任何 browser / desktop 的具体工具名，避免 lead 尝试自行调用。
 
 ### 2.3 Main Agent 的 LLM 工具
@@ -419,6 +421,7 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 | `terminal_signal` | 向前台进程组发送允许的信号 | 终端 id、信号 |
 | `terminal_close` | 关闭持久终端并等待进程树退出 | 终端 id |
 | `list_mcp_resources` | 列出 MCP server 的资源 | `server`, `cursor?` |
+| `app` | 管理工作区应用（`scaffold/install/list/get/start/stop/export/uninstall`） | `action`, `id?`, `key?`, `source?`, `target?`, `replace?`, `purgeData?`；running app 的 MCP/skills 下一 worker turn 生效；dev 仅当前 task 可见；`purgeData=true` 永久删 `data/` |
 | `list_mcp_resource_templates` | 列出 MCP 资源 URI 模板 | `server`, `cursor?` |
 | `read_mcp_resource` | 按 URI 读取 MCP 资源 | `server`, `uri` |
 
@@ -467,6 +470,33 @@ Worker 与 lead 共用 `AgentLoop` 的以下行为（`crates/xgrass-harness/src/
 - **重放可见性**：每次重放前发出 `AgentEvent::Retry { turn, step, attempt, max_attempts, phase, reason }`。主对话映射为 `ChatEvent::Retry`；worker 的 `worker_sink` 映射为 `ChatEvent::Subagent`，其中 `event: "retry"`、`status: "retrying"`、`attempt`、`maxAttempts`、`phase`、`reason`，前端任务卡/TaskPreview 显示「正在重试…」。失败任务摘要通过 `failure_summary` 带上最后一步的错误码与消息。
 - **空闲超时（默认关闭）**：`SseStream`、`OpenAiChunkStream`、`BedrockStream` 共用 `IdleWatch`。未设置 `XGRASS_SSE_IDLE_TIMEOUT_MS`（或 `XGRASS_STREAM_IDLE_TIMEOUT_MS`）时不启用；设为 `off`/`0`/空也不启用；设为正整数时以毫秒为单位；设为 `default`/`on` 使用 600000 ms（10 分钟）宽默认值。超时以 `TRANSPORT` 错误 `stream idle for {ms} ms` 结束并按同一套重放策略处理；用户取消仍优先于超时。`AgentLoop::set_stream_idle_timeout` / `GenerateOptions.stream_idle_timeout` 可在代码内覆盖。
 - **max_tokens 用完**：`step` 遇到 `finish_reason = length` 且本步没有可见文本、没有工具调用时返回 `StepResult::EmptyMaxTokens`。`run_turn` 统计连续次数：第 1 次续步前追加 `source.kind = "max-tokens-continuation"` 的请求级提醒（上一步在输出上限处被截断，请更简短地给出结论或直接调用工具）；第 2 次连续出现时停止续步，以错误码 `OUTPUT_LIMIT` 失败，消息说明连续在输出上限处截断而没有文本或工具调用。出现文本/工具调用或其它结果会重置连续计数。`openai-completions` / `openai-responses` 使用 `options.max_tokens.or(profile.max_tokens)`，`anthropic-messages` 同样默认该值并在启用 thinking 时取 `max(requested, budget + 1024)`，`bedrock-converse-stream` 同样使用 `options.max_tokens.or(profile.max_tokens)`；`google-*` 当前只发送 `options.max_tokens`。worker 未调用 `set_max_tokens`，因此实际使用 `ModelProfile.max_tokens`（由模型目录 `model_max_tokens` 默认值 8192 与上下文窗口取小得到）。本策略不修改该上限；推理 token 是否计入上限由各协议决定（例如 Anthropic 的 thinking budget 位于 `max_tokens` 内）。
+
+---
+
+## 3.9 Apps 平台：提示词与 `app` 工具
+
+Apps 平台新增独立 crate `crates/xgrass-app`，core 只持有共享的 `AppManager` / `AppRuntime` 并注入工具与能力。
+
+### 3.9.1 Lead（`main_system_prompt`）
+
+Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落中说明：
+
+- 应用列表、打开、启停、导出和卸载由 Launchpad/`AppOpen` UI 完成；不要凭空断言应用不存在，应先看 app 消息或让 worker 用 `app` 工具执行 `list`。
+- 用户要创建/修改/修复/打包 app、工具或 UI 时，派 worker 并明确要求使用 `app` 工具：`scaffold` 只创建当前 task 内的 dev 应用，`install` 按 manifest channel 从任务工作区安装，`export`/`uninstall` 同样是 `app` 动作；禁止让 worker 用 shell 写 release 根目录。
+- running app 的 MCP/skills 只注入下一次 worker turn，当前 turn 不生效；start/stop 也遵守下一 turn 规则。dev 应用仅所属 task 可见（`dev:<taskId>:<id>`），release 所有 task 可见。
+- App 消息卡片 `AppMessageCard` 已经显示在对话上方；lead 应简要回应或确认请求，**禁止逐字复述卡片正文**。
+- 导出 zip 只包含 `app/`，不含 `data/`；卸载默认保留 `data/`，只有显式 `purgeData=true` 才删除且不可恢复。
+
+### 3.9.2 Worker（`worker_system_prompt` / `worker_delivery_rules` / `app` 工具）
+
+- 默认 worker prompt 与 `worker_delivery_rules` 在存在 `app` 工具时提醒：用 `app` 工具而不是 shell 写 release 目录；`scaffold` -> 当前 task 的 dev 静态应用，并在安装根 `git init`（`.gitignore` 忽略 `data/`）；新安装的 dev 应用同样初始化 git，替换安装会保留已有 `.git`；`install` 的 `source` 必须位于当前 task 工作区并按 manifest `channel` 安装；`export` 目标必须在工作区内且不能写进应用自身目录；`uninstall` 默认保留 `data/`，`purgeData=true` 是显式且不可恢复的操作。
+- 工具 schema 名为 `app`，`action` 为 `scaffold | install | list | get | start | stop | export | uninstall`（参数：`id`、`key`、`source`、`target`、`replace`、`purgeData`）。工具由 harness 定义，核心实现 `AppBackend`；worker 只能看到 release 应用与属于当前 task 的 dev 应用。
+- running app 的 MCP server 以 `app-{id}-` 前缀加入 `McpServerAllowlistGate` 白名单并以 `dynamic_provider_for` 注入该 worker task 的 pipeline；skills 合并进该 turn 的 `SkillCatalog`，URI 为 `app://{key}/{skillName}`，同名时 class skill 优先。pipeline 每个 worker task 只构造一次，因此 start/stop 只影响下一次 worker turn。
+- `app` 工具默认进入 `default_worker_tools` 与默认 `worker` class 的工具刷新列表；自定义 class 不会被自动改写，仍由 class `tools` 白名单决定。
+
+### 3.9.3 事件契约
+
+`ChatEvent` 新增 `AppOpen { app }`、`AppList { apps }`、`AppMessage { message }`、`AppStateChanged { app }`（camelCase DTO 序列化到 `app`/`message`/`apps` 值中）；history 的 assistant 行新增可选 `appMessages: AppMessageRecord[]`，旧历史缺省字段安全读取，重复 `app/messages` 日志事件按消息 id 去重。token 永不进入 UI 事件或历史。
 
 ---
 

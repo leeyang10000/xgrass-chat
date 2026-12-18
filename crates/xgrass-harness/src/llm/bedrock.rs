@@ -547,9 +547,7 @@ impl BedrockParser {
                 match self.finish_reason.as_deref() {
                     Some("tool_use") => FinishReason::ToolCalls,
                     Some("max_tokens") => FinishReason::MaxTokens,
-                    Some("content_filtered") | Some("guardrail_intervened") => {
-                        FinishReason::Stop
-                    }
+                    Some("content_filtered") | Some("guardrail_intervened") => FinishReason::Stop,
                     _ => FinishReason::Stop,
                 }
             }

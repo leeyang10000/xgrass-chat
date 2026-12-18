@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+xgrass-app.workspace = true
 xgrass-harness.workspace = true
 xgrass-sandbox.workspace = true
 yaml_serde.workspace = true

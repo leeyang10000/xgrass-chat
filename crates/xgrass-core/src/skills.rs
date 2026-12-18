@@ -166,6 +166,7 @@ mod tests {
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir: dir.clone(),
             data_dir: dir.join("data"),
+            apps_root: None,
             port: 0,
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),

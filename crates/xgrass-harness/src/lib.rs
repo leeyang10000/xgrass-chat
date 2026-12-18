@@ -55,6 +55,7 @@ pub use subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus
 pub use tool::{
     Tool, ToolCallRequest, ToolContext, ToolErrorInfo, ToolGate, ToolOutcome, ToolPipeline,
 };
+pub use tools::app::{AppBackend, AppTool};
 pub use tools::memory::{MemoryBackend, MemoryTool};
 pub use tools::orchestrator::{register_orchestrator_tools, OrchestratorBackend};
 pub use tools::product::{

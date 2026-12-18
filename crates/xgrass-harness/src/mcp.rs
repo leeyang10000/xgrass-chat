@@ -265,11 +265,8 @@ fn drain_stderr(stderr: tokio::process::ChildStderr) {
 /// closes the transport, and dropping it also kills the whole tree on Windows.
 struct StdioChildProcess {
     #[cfg(windows)]
-    transport: AsyncRwTransport<
-        RoleClient,
-        tokio::process::ChildStdout,
-        tokio::process::ChildStdin,
-    >,
+    transport:
+        AsyncRwTransport<RoleClient, tokio::process::ChildStdout, tokio::process::ChildStdin>,
     #[cfg(windows)]
     job: windows_stdio::JobGuard,
     #[cfg(unix)]
@@ -341,9 +338,9 @@ mod windows_stdio {
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
         ResumeThread, TerminateProcess, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS,
-        PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-        STARTUPINFOW, STARTUPINFOW_FLAGS,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, STARTUPINFOW, STARTUPINFOW_FLAGS,
     };
 
     /// `CREATE_NO_WINDOW` must survive process creation: the suspended child is
@@ -417,14 +414,8 @@ mod windows_stdio {
 
     fn clear_inherit(handle: &OwnedHandle) -> io::Result<()> {
         // SAFETY: `handle` is a valid handle we own.
-        unsafe {
-            SetHandleInformation(
-                win_handle(handle),
-                HANDLE_FLAG_INHERIT.0,
-                HANDLE_FLAGS(0),
-            )
-        }
-        .map_err(io::Error::other)
+        unsafe { SetHandleInformation(win_handle(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+            .map_err(io::Error::other)
     }
 
     /// Build a full Unicode environment block from the parent environment plus
@@ -442,9 +433,7 @@ mod windows_stdio {
             .filter(|(name, _)| !removed(name))
             .collect();
         for (name, value) in env {
-            vars.retain(|(existing, _)| {
-                !existing.to_string_lossy().eq_ignore_ascii_case(name)
-            });
+            vars.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(name));
             vars.push((OsString::from(name), OsString::from(value)));
         }
         vars.sort_by(|left, right| {
@@ -466,10 +455,7 @@ mod windows_stdio {
 
     fn append_quoted(arg: &OsStr, output: &mut Vec<u16>) {
         let text = arg.to_string_lossy();
-        let needs_quotes = text.is_empty()
-            || text
-                .chars()
-                .any(|ch| matches!(ch, ' ' | '\t' | '"'));
+        let needs_quotes = text.is_empty() || text.chars().any(|ch| matches!(ch, ' ' | '\t' | '"'));
         if !needs_quotes {
             output.extend(text.encode_utf16());
             return;
@@ -525,8 +511,8 @@ mod windows_stdio {
         ChildStderr,
     )> {
         // SAFETY: null name/attributes create an anonymous job.
-        let job_raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-            .map_err(io::Error::other)?;
+        let job_raw =
+            unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?;
         let job = owned_handle(job_raw);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -568,26 +554,18 @@ mod windows_stdio {
         ];
         let mut attribute_size = 0usize;
         // First call sizes the opaque attribute list and is expected to fail.
-        let _ = unsafe {
-            InitializeProcThreadAttributeList(None, 1, None, &mut attribute_size)
-        };
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut attribute_size) };
         if attribute_size == 0 {
             return Err(io::Error::other(
                 "InitializeProcThreadAttributeList failed to report a size",
             ));
         }
-        let mut attribute_buffer =
-            vec![0usize; attribute_size.div_ceil(size_of::<usize>())];
+        let mut attribute_buffer = vec![0usize; attribute_size.div_ceil(size_of::<usize>())];
         let attribute_list =
             LPPROC_THREAD_ATTRIBUTE_LIST(attribute_buffer.as_mut_ptr() as *mut c_void);
         // SAFETY: buffer is sized from the first call and suitably aligned.
         unsafe {
-            InitializeProcThreadAttributeList(
-                Some(attribute_list),
-                1,
-                None,
-                &mut attribute_size,
-            )
+            InitializeProcThreadAttributeList(Some(attribute_list), 1, None, &mut attribute_size)
         }
         .map_err(io::Error::other)?;
         let attributes = AttributeList {
@@ -1076,10 +1054,7 @@ impl McpManager {
             // is the same payload again as pretty JSON.
             let duplicate_cua_snapshot = server == "cua-driver"
                 && result.is_error != Some(true)
-                && matches!(
-                    tool,
-                    "get_window_state" | "get_desktop_state" | "run_steps"
-                )
+                && matches!(tool, "get_window_state" | "get_desktop_state" | "run_steps")
                 && blocks
                     .iter()
                     .any(|block| matches!(block, ContentBlock::Text { .. }));

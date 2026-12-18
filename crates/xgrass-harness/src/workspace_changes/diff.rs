@@ -131,14 +131,12 @@ pub fn compare_text(before: Option<&str>, after: Option<&str>) -> Comparison {
         let slice = &rows[start..end];
         let old_count = slice.iter().filter(|row| row.0 != '+').count() as u64;
         let new_count = slice.iter().filter(|row| row.0 != '-').count() as u64;
-        let old_start = slice
-            .iter()
-            .find_map(|row| row.2)
-            .unwrap_or_else(|| rows[..start].iter().filter(|row| row.2.is_some()).count() as u64 + 1);
-        let new_start = slice
-            .iter()
-            .find_map(|row| row.3)
-            .unwrap_or_else(|| rows[..start].iter().filter(|row| row.3.is_some()).count() as u64 + 1);
+        let old_start = slice.iter().find_map(|row| row.2).unwrap_or_else(|| {
+            rows[..start].iter().filter(|row| row.2.is_some()).count() as u64 + 1
+        });
+        let new_start = slice.iter().find_map(|row| row.3).unwrap_or_else(|| {
+            rows[..start].iter().filter(|row| row.3.is_some()).count() as u64 + 1
+        });
         let mut lines = Vec::with_capacity(slice.len());
         for (kind, text, _, _) in slice {
             if *kind == '+' {
@@ -224,18 +222,13 @@ fn myers(a: &[&str], b: &[&str]) -> Option<Vec<Edit>> {
         let mut k = -(d as isize);
         while k <= d as isize {
             let idx = (offset + k) as usize;
-            let mut x = if k == -(d as isize)
-                || (k != d as isize && v[idx - 1] < v[idx + 1])
-            {
+            let mut x = if k == -(d as isize) || (k != d as isize && v[idx - 1] < v[idx + 1]) {
                 v[idx + 1]
             } else {
                 v[idx - 1] + 1
             };
             let mut y = x - k;
-            while x < n as isize
-                && y < m as isize
-                && a[x as usize] == b[y as usize]
-            {
+            while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
                 x += 1;
                 y += 1;
             }

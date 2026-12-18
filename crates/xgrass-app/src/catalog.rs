@@ -1,0 +1,1125 @@
+//! App catalog: dual-channel directory scan, run-state tracking and shared
+//! manager state. Release apps live at `release_root/{id}/app/app.json`; dev
+//! apps live at `workdir/tasks/{taskId}/apps/{id}/app/app.json`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{codes, AppError};
+use crate::inbox::AppInbox;
+use crate::manifest::{self, AppManifest};
+use crate::runtime::{self, RunningApp};
+use crate::types::{
+    AppCapabilities, AppChannel, AppDiagnostic, AppEvent, AppKey, AppListPayload, AppMcpCapability,
+    AppMessageInput, AppMessageRecord, AppOpenRecord, AppSkillCapability, AppStatus, AppSummary,
+};
+
+/// Where the manager looks for apps. Core constructs this with
+/// `$XGRASS_HOME/apps` and the active workdir.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub release_root: PathBuf,
+    pub workdir: PathBuf,
+    /// Preferred Python interpreter for `runtime=python` services and `.py`
+    /// scripts. Core points this at the managed venv when it is installed;
+    /// PATH / `XGRASS_PYTHON` remain fallbacks.
+    pub python: Option<PathBuf>,
+    /// Preferred Node interpreter for `runtime=node` services and `.js`
+    /// scripts. Core points this at the managed Node runtime when present.
+    pub node: Option<PathBuf>,
+    /// Preferred `git` for initializing a new dev app repository. Core points
+    /// this at the managed portable Git when it is installed.
+    pub git: Option<PathBuf>,
+}
+
+impl AppConfig {
+    pub fn new(release_root: impl Into<PathBuf>, workdir: impl Into<PathBuf>) -> Self {
+        Self {
+            release_root: release_root.into(),
+            workdir: workdir.into(),
+            python: None,
+            node: None,
+            git: None,
+        }
+    }
+
+    pub fn with_interpreters(mut self, python: Option<PathBuf>, node: Option<PathBuf>) -> Self {
+        self.python = python;
+        self.node = node;
+        self
+    }
+
+    pub fn with_git(mut self, git: Option<PathBuf>) -> Self {
+        self.git = git;
+        self
+    }
+}
+
+/// Independent bearer tokens for one installed app's service processes, MCP
+/// servers and message gateway. Tokens never enter summaries, events, history
+/// or logs; Debug prints only redacted placeholders.
+#[derive(Clone)]
+pub(crate) struct AppTokens {
+    pub service: String,
+    pub mcp: String,
+    pub message: String,
+}
+
+impl AppTokens {
+    pub(crate) fn generate() -> Self {
+        let token = || format!("xg_{}", uuid::Uuid::new_v4().simple());
+        Self {
+            service: token(),
+            mcp: token(),
+            message: token(),
+        }
+    }
+}
+
+impl fmt::Debug for AppTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AppTokens(redacted)")
+    }
+}
+
+/// One successfully scanned app install.
+#[derive(Clone)]
+pub(crate) struct InstalledApp {
+    pub key: AppKey,
+    pub manifest: AppManifest,
+    pub channel: AppChannel,
+    pub task_id: Option<i64>,
+    /// Canonical install root (`apps/{id}` or `tasks/{id}/apps/{id}`).
+    pub root_dir: PathBuf,
+    /// Canonical `root_dir/app`.
+    pub app_dir: PathBuf,
+    /// `root_dir/data` (created lazily).
+    pub data_dir: PathBuf,
+    pub relative_path: String,
+    pub diagnostics: Vec<String>,
+    pub tokens: AppTokens,
+}
+
+impl fmt::Debug for InstalledApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstalledApp")
+            .field("key", &self.key)
+            .field("id", &self.manifest.id)
+            .field("channel", &self.channel)
+            .field("task_id", &self.task_id)
+            .field("app_dir", &self.app_dir)
+            .field("tokens", &self.tokens)
+            .finish()
+    }
+}
+
+impl InstalledApp {
+    pub(crate) fn summary(&self, status: AppStatus, error: Option<String>) -> AppSummary {
+        AppSummary {
+            key: self.key.as_string(),
+            id: self.manifest.id.clone(),
+            name: self.manifest.name.clone(),
+            version: self.manifest.version.clone(),
+            description: self.manifest.description.clone(),
+            icon: self.manifest.icon.clone(),
+            category: self.manifest.category.clone(),
+            channel: self.channel,
+            task_id: self.task_id,
+            status,
+            error,
+            diagnostics: self.diagnostics.clone(),
+            ui_type: self.manifest.ui.kind.as_str().to_string(),
+            services: self
+                .manifest
+                .services
+                .iter()
+                .map(|service| service.id.clone())
+                .collect(),
+            mcp_servers: self
+                .manifest
+                .mcp
+                .iter()
+                .map(|server| server.name.clone())
+                .collect(),
+            skills: self.manifest.skills.clone(),
+            path: self.relative_path.clone(),
+        }
+    }
+
+    /// Environment every app process (service, script, MCP) receives.
+    pub(crate) fn process_env(&self, gateway_port: Option<u16>) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("XGRASS_APP_ID".into(), self.manifest.id.clone());
+        env.insert("XGRASS_APP_KEY".into(), self.key.as_string());
+        env.insert(
+            "XGRASS_APP_DIR".into(),
+            native_path(&self.app_dir).to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XGRASS_APP_DATA".into(),
+            native_path(&self.data_dir).to_string_lossy().into_owned(),
+        );
+        env.insert("XGRASS_APP_CHANNEL".into(), self.channel.as_str().into());
+        env.insert("XGRASS_APP_TOKEN".into(), self.tokens.service.clone());
+        env.insert(
+            "XGRASS_APP_MESSAGE_TOKEN".into(),
+            self.tokens.message.clone(),
+        );
+        env.insert("XGRASS_APP_MCP_TOKEN".into(), self.tokens.mcp.clone());
+        env.insert(
+            "XGRASS_AGENT_URL".into(),
+            format!("http://127.0.0.1:{}", gateway_port.unwrap_or(0)),
+        );
+        env
+    }
+}
+
+/// Shared state between the manager and the gateway handlers.
+pub(crate) struct ManagerInner {
+    pub config: RwLock<AppConfig>,
+    pub apps: RwLock<BTreeMap<AppKey, Arc<InstalledApp>>>,
+    pub diagnostics: RwLock<Vec<AppDiagnostic>>,
+    pub running: Mutex<HashMap<AppKey, RunningApp>>,
+    pub errors: Mutex<HashMap<AppKey, String>>,
+    pub inbox: Arc<AppInbox>,
+    pub events: broadcast::Sender<AppEvent>,
+    pub lifecycle: tokio::sync::Mutex<()>,
+    pub rates: Mutex<HashMap<AppKey, Vec<Instant>>>,
+    pub gateway_port: RwLock<Option<u16>>,
+    pub shutting_down: AtomicBool,
+}
+
+struct GatewayHandle {
+    cancel: CancellationToken,
+    join: tokio::task::JoinHandle<()>,
+}
+
+/// The one shared app manager for both shells. Construct with [`AppManager::new`]
+/// (or [`AppManager::start`] to also bind the loopback gateway).
+pub struct AppManager {
+    pub(crate) inner: Arc<ManagerInner>,
+    gateway: Mutex<Option<GatewayHandle>>,
+}
+
+impl Drop for AppManager {
+    fn drop(&mut self) {
+        if let Ok(mut gateway) = self.gateway.lock() {
+            if let Some(handle) = gateway.take() {
+                handle.cancel.cancel();
+            }
+        }
+        if let Ok(config) = self.inner.config.read() {
+            let _ = std::fs::remove_file(config.release_root.join(".gateway-port"));
+        }
+    }
+}
+
+impl AppManager {
+    /// Create the manager, ensure its roots exist and scan both channels.
+    pub fn new(config: AppConfig) -> Result<Self, AppError> {
+        let release_root = normalize_root(&config.release_root, "release root")?;
+        let workdir = normalize_root(&config.workdir, "workdir")?;
+        let config = AppConfig {
+            release_root: release_root.clone(),
+            workdir,
+            python: config.python,
+            node: config.node,
+            git: config.git,
+        };
+        let inbox = AppInbox::open(release_root.join(".inbox.db"))?;
+        let (events, _) = broadcast::channel(256);
+        let inner = Arc::new(ManagerInner {
+            config: RwLock::new(config),
+            apps: RwLock::new(BTreeMap::new()),
+            diagnostics: RwLock::new(Vec::new()),
+            running: Mutex::new(HashMap::new()),
+            errors: Mutex::new(HashMap::new()),
+            inbox: Arc::new(inbox),
+            events,
+            lifecycle: tokio::sync::Mutex::new(()),
+            rates: Mutex::new(HashMap::new()),
+            gateway_port: RwLock::new(None),
+            shutting_down: AtomicBool::new(false),
+        });
+        scan_into(&inner)?;
+        Ok(Self {
+            inner,
+            gateway: Mutex::new(None),
+        })
+    }
+
+    /// Create the manager and bind the loopback gateway in one step.
+    pub async fn start_with_gateway(config: AppConfig) -> Result<Arc<Self>, AppError> {
+        let manager = Arc::new(Self::new(config)?);
+        manager.start_gateway().await?;
+        Ok(manager)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn release_root(&self) -> PathBuf {
+        self.inner
+            .config
+            .read()
+            .expect("app config lock")
+            .release_root
+            .clone()
+    }
+
+    pub fn workdir(&self) -> PathBuf {
+        self.inner
+            .config
+            .read()
+            .expect("app config lock")
+            .workdir
+            .clone()
+    }
+
+    pub fn gateway_port(&self) -> Option<u16> {
+        *self.inner.gateway_port.read().expect("gateway port lock")
+    }
+
+    pub fn inbox(&self) -> &AppInbox {
+        &self.inner.inbox
+    }
+
+    /// Drain every queued inbound app message. Core batches the result into one
+    /// lead turn.
+    pub fn drain_inbox(&self) -> Vec<AppMessageRecord> {
+        self.inner.inbox.drain().unwrap_or_else(|error| {
+            tracing::error!("drain app inbox: {error}");
+            Vec::new()
+        })
+    }
+
+    pub fn list(&self) -> AppListPayload {
+        let payload = AppListPayload {
+            apps: self.summaries(),
+            diagnostics: self
+                .inner
+                .diagnostics
+                .read()
+                .expect("diagnostics lock")
+                .clone(),
+        };
+        payload
+    }
+
+    pub fn summaries(&self) -> Vec<AppSummary> {
+        let apps = self.inner.apps.read().expect("apps lock");
+        let mut summaries: Vec<AppSummary> =
+            apps.values().map(|app| self.summary_of(app)).collect();
+        summaries.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.key.cmp(&right.key))
+        });
+        summaries
+    }
+
+    pub fn get(&self, key: &AppKey) -> Result<AppSummary, AppError> {
+        let app = self.app(key)?;
+        Ok(self.summary_of(&app))
+    }
+
+    pub fn get_by_key_str(&self, key: &str) -> Result<AppSummary, AppError> {
+        let key = AppKey::parse(key)?;
+        self.get(&key)
+    }
+
+    pub fn diagnostics(&self) -> Vec<AppDiagnostic> {
+        self.inner
+            .diagnostics
+            .read()
+            .expect("diagnostics lock")
+            .clone()
+    }
+
+    pub(crate) fn app(&self, key: &AppKey) -> Result<Arc<InstalledApp>, AppError> {
+        self.inner
+            .apps
+            .read()
+            .expect("apps lock")
+            .get(key)
+            .cloned()
+            .ok_or_else(|| AppError::not_found(key))
+    }
+
+    pub(crate) fn summary_of(&self, app: &InstalledApp) -> AppSummary {
+        let (status, error) = self.status_of(&app.key);
+        app.summary(status, error)
+    }
+
+    pub(crate) fn status_of(&self, key: &AppKey) -> (AppStatus, Option<String>) {
+        if self
+            .inner
+            .running
+            .lock()
+            .expect("running lock")
+            .contains_key(key)
+        {
+            return (AppStatus::Running, None);
+        }
+        if let Some(error) = self
+            .inner
+            .errors
+            .lock()
+            .expect("errors lock")
+            .get(key)
+            .cloned()
+        {
+            return (AppStatus::Error, Some(error));
+        }
+        (AppStatus::Stopped, None)
+    }
+
+    pub(crate) fn emit(&self, event: AppEvent) {
+        let _ = self.inner.events.send(event);
+    }
+
+    /// Re-scan both channels. Existing tokens survive so a rescan never breaks
+    /// a running app's environment.
+    pub fn rescan(&self) -> Result<(), AppError> {
+        scan_into(&self.inner)?;
+        self.emit(AppEvent::CatalogChanged);
+        Ok(())
+    }
+
+    /// Update the active workdir and rescan dev apps. Running dev apps from the
+    /// old workdir are stopped; release apps keep their run state.
+    pub async fn set_workdir(&self, workdir: &Path) -> Result<(), AppError> {
+        let _guard = self.inner.lifecycle.lock().await;
+        let workdir = normalize_root(workdir, "workdir")?;
+        if self.inner.config.read().expect("app config lock").workdir == workdir {
+            return Ok(());
+        }
+        let dev_keys: Vec<AppKey> = self
+            .inner
+            .running
+            .lock()
+            .expect("running lock")
+            .keys()
+            .filter(|key| matches!(key, AppKey::Dev { .. }))
+            .cloned()
+            .collect();
+        for key in dev_keys {
+            let _ = runtime::stop_locked(&self.inner, &key).await;
+        }
+        {
+            // Drop old dev entries so the new workdir's apps get fresh tokens
+            // instead of inheriting credentials from the previous tree.
+            let mut apps = self.inner.apps.write().expect("apps lock");
+            apps.retain(|key, _| matches!(key, AppKey::Release { .. }));
+        }
+        {
+            let mut config = self.inner.config.write().expect("app config lock");
+            config.workdir = workdir;
+        }
+        scan_into(&self.inner)?;
+        self.emit(AppEvent::CatalogChanged);
+        Ok(())
+    }
+
+    /// Alias for [`AppManager::open_record`].
+    pub fn open(&self, key: &AppKey) -> Result<AppOpenRecord, AppError> {
+        self.open_record(key)
+    }
+
+    /// Build the `AppOpenRecord` for an installed, running app. The URL is the
+    /// only iframe address the UI receives.
+    pub fn open_record(&self, key: &AppKey) -> Result<AppOpenRecord, AppError> {
+        let app = self.app(key)?;
+        let (status, _) = self.status_of(key);
+        if status != AppStatus::Running {
+            return Err(AppError::new(
+                codes::APP_STOPPED,
+                format!("app {key} is not running"),
+            ));
+        }
+        let port = self
+            .gateway_port()
+            .ok_or_else(|| AppError::new(codes::GATEWAY, "app gateway is not running"))?;
+        let url = crate::gateway::ui_url(port, &app)?;
+        Ok(AppOpenRecord {
+            app: self.summary_of(&app),
+            url,
+        })
+    }
+
+    /// Snapshot running apps visible to one worker task: release apps are
+    /// visible everywhere; dev apps only inside their own task.
+    pub fn worker_capabilities(&self, task_id: i64) -> Vec<AppCapabilities> {
+        let running_keys: Vec<AppKey> = self
+            .inner
+            .running
+            .lock()
+            .expect("running lock")
+            .keys()
+            .cloned()
+            .collect();
+        let apps = self.inner.apps.read().expect("apps lock");
+        let gateway_port = self.gateway_port();
+        let mut out = Vec::new();
+        let mut keys = running_keys;
+        keys.sort();
+        for key in keys {
+            let Some(app) = apps.get(&key) else {
+                continue;
+            };
+            if let AppKey::Dev { task_id: owner, .. } = key {
+                if owner != task_id {
+                    continue;
+                }
+            }
+            let mut skills = Vec::new();
+            for skill_path in &app.manifest.skills {
+                match load_app_skill(app, skill_path) {
+                    Ok(skill) => skills.push(skill),
+                    Err(error) => {
+                        tracing::warn!(
+                            app = %app.key,
+                            skill = %skill_path,
+                            "skip app skill: {}",
+                            error.message
+                        );
+                    }
+                }
+            }
+            let env = app.process_env(gateway_port);
+            let mcp = app
+                .manifest
+                .mcp
+                .iter()
+                .map(|server| {
+                    let mut server_env = env.clone();
+                    for (name, value) in &server.env {
+                        server_env.insert(name.clone(), value.clone());
+                    }
+                    AppMcpCapability {
+                        name: server.name.clone(),
+                        command: server.command.clone(),
+                        args: server.args.clone(),
+                        env: server_env,
+                        cwd: app.app_dir.clone(),
+                    }
+                })
+                .collect();
+            out.push(AppCapabilities {
+                key: key.clone(),
+                app_id: app.manifest.id.clone(),
+                app_name: app.manifest.name.clone(),
+                channel: app.channel,
+                task_id: app.task_id,
+                skills,
+                mcp,
+            });
+        }
+        out
+    }
+
+    /// Build the capability snapshot for all running apps (used by tests and
+    /// future UI inspection); dev filtering still applies for a task context.
+    pub fn capabilities_for_task(&self, task_id: Option<i64>) -> Vec<AppCapabilities> {
+        match task_id {
+            Some(task_id) => self.worker_capabilities(task_id),
+            None => {
+                let mut all = Vec::new();
+                let task_ids: Vec<i64> = self
+                    .inner
+                    .running
+                    .lock()
+                    .expect("running lock")
+                    .keys()
+                    .filter_map(|key| key.task_id())
+                    .collect();
+                let mut seen = std::collections::BTreeSet::new();
+                for task_id in task_ids {
+                    for cap in self.worker_capabilities(task_id) {
+                        if seen.insert(cap.key.clone()) {
+                            all.push(cap);
+                        }
+                    }
+                }
+                // Release capabilities are included by any task snapshot; add
+                // them directly when no task exists.
+                let running_keys: Vec<AppKey> = self
+                    .inner
+                    .running
+                    .lock()
+                    .expect("running lock")
+                    .keys()
+                    .cloned()
+                    .collect();
+                let apps = self.inner.apps.read().expect("apps lock");
+                let gateway_port = self.gateway_port();
+                for key in running_keys {
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let Some(app) = apps.get(&key) else {
+                        continue;
+                    };
+                    if !matches!(key, AppKey::Release { .. }) {
+                        continue;
+                    }
+                    let mut skills = Vec::new();
+                    for skill_path in &app.manifest.skills {
+                        if let Ok(skill) = load_app_skill(app, skill_path) {
+                            skills.push(skill);
+                        }
+                    }
+                    let env = app.process_env(gateway_port);
+                    let mcp = app
+                        .manifest
+                        .mcp
+                        .iter()
+                        .map(|server| {
+                            let mut server_env = env.clone();
+                            server_env.extend(server.env.clone());
+                            AppMcpCapability {
+                                name: server.name.clone(),
+                                command: server.command.clone(),
+                                args: server.args.clone(),
+                                env: server_env,
+                                cwd: app.app_dir.clone(),
+                            }
+                        })
+                        .collect();
+                    all.push(AppCapabilities {
+                        key: key.clone(),
+                        app_id: app.manifest.id.clone(),
+                        app_name: app.manifest.name.clone(),
+                        channel: app.channel,
+                        task_id: app.task_id,
+                        skills,
+                        mcp,
+                    });
+                }
+                all.sort_by(|a, b| a.key.cmp(&b.key));
+                all
+            }
+        }
+    }
+
+    /// Queue one app message through the same validation path as the gateway.
+    /// Used by the shell command/API for UI-side `appSendMessage` where the
+    /// shell has already identified the app.
+    pub fn submit_message(
+        &self,
+        key: &AppKey,
+        input: AppMessageInput,
+    ) -> Result<AppMessageRecord, AppError> {
+        submit_message_inner(&self.inner, key, input)
+    }
+
+    /// Shut down the gateway and every running app process tree. Idempotent.
+    pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        if let Some((cancel, join)) = self.take_gateway_handle() {
+            cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), join).await;
+        }
+        let _guard = self.inner.lifecycle.lock().await;
+        runtime::stop_all_locked(&self.inner).await;
+        if let Ok(config) = self.inner.config.read() {
+            let _ = std::fs::remove_file(config.release_root.join(".gateway-port"));
+        }
+        *self.inner.gateway_port.write().expect("gateway port lock") = None;
+    }
+
+    pub(crate) fn take_gateway_handle(
+        &self,
+    ) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
+        let handle = self.gateway.lock().expect("gateway lock").take()?;
+        *self.inner.gateway_port.write().expect("gateway port lock") = None;
+        Some((handle.cancel, handle.join))
+    }
+
+    pub(crate) fn register_gateway_handle(
+        &self,
+        port: u16,
+        cancel: CancellationToken,
+        join: tokio::task::JoinHandle<()>,
+    ) {
+        *self.gateway.lock().expect("gateway lock") = Some(GatewayHandle { cancel, join });
+        *self.inner.gateway_port.write().expect("gateway port lock") = Some(port);
+    }
+}
+
+pub(crate) fn submit_message_inner(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    input: AppMessageInput,
+) -> Result<AppMessageRecord, AppError> {
+    let app = {
+        let apps = inner.apps.read().expect("apps lock");
+        apps.get(key)
+            .cloned()
+            .ok_or_else(|| AppError::not_found(key))?
+    };
+    if !inner
+        .running
+        .lock()
+        .expect("running lock")
+        .contains_key(key)
+    {
+        return Err(AppError::new(
+            codes::APP_STOPPED,
+            format!("app {key} is not running"),
+        ));
+    }
+    validate_message_input(&input)?;
+    check_rate_limit_inner(inner, key)?;
+    let record = message_record(&app, input);
+    inner.inbox.push(record.clone())?;
+    let _ = inner
+        .events
+        .send(AppEvent::MessageQueued { key: key.clone() });
+    Ok(record)
+}
+
+pub(crate) fn check_rate_limit_inner(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+) -> Result<(), AppError> {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+    const LIMIT: usize = 20;
+    let now = Instant::now();
+    let mut rates = inner.rates.lock().expect("rate lock");
+    let entries = rates.entry(key.clone()).or_default();
+    entries.retain(|seen| now.duration_since(*seen) < WINDOW);
+    if entries.len() >= LIMIT {
+        return Err(AppError::new(
+            codes::RATE_LIMITED,
+            format!("too many app messages; at most {LIMIT} per 10 seconds"),
+        ));
+    }
+    entries.push(now);
+    Ok(())
+}
+
+pub(crate) fn validate_message_input(input: &AppMessageInput) -> Result<(), AppError> {
+    if input.text.trim().is_empty() {
+        return Err(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            "message text must not be empty",
+        ));
+    }
+    if input.text.len() > 64 * 1024 {
+        return Err(AppError::new(
+            codes::PAYLOAD_TOO_LARGE,
+            "message text exceeds 64 KiB",
+        ));
+    }
+    if input
+        .markdown
+        .as_deref()
+        .is_some_and(|markdown| markdown.len() > 256 * 1024)
+    {
+        return Err(AppError::new(
+            codes::PAYLOAD_TOO_LARGE,
+            "message markdown exceeds 256 KiB",
+        ));
+    }
+    if let Some(metadata) = &input.metadata {
+        let size = metadata.to_string().len();
+        if size > 16 * 1024 {
+            return Err(AppError::new(
+                codes::PAYLOAD_TOO_LARGE,
+                "message metadata exceeds 16 KiB",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn message_record(app: &InstalledApp, input: AppMessageInput) -> AppMessageRecord {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    AppMessageRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        app_key: app.key.as_string(),
+        app_id: app.manifest.id.clone(),
+        app_name: app.manifest.name.clone(),
+        app_icon: app.manifest.icon.clone(),
+        app_channel: app.channel,
+        app_task_id: app.task_id,
+        text: input.text,
+        markdown: input.markdown,
+        metadata: input.metadata,
+        timestamp,
+    }
+}
+
+/// Convert a canonical Windows verbatim path (`\\?\C:\...`) into the native
+/// spelling child processes and environment variables expect. On other
+/// platforms this is a copy.
+pub(crate) fn native_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_root(path: &Path, label: &str) -> Result<PathBuf, AppError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| AppError::io("resolve current directory", error))?
+            .join(path)
+    };
+    std::fs::create_dir_all(&absolute)
+        .map_err(|error| AppError::io(format!("create {label} {}", absolute.display()), error))?;
+    std::fs::canonicalize(&absolute).map_err(|error| {
+        AppError::io(
+            format!("canonicalize {label} {}", absolute.display()),
+            error,
+        )
+    })
+}
+
+pub(crate) fn scan_into(inner: &Arc<ManagerInner>) -> Result<(), AppError> {
+    let config = inner.config.read().expect("app config lock").clone();
+    let mut diagnostics = Vec::new();
+    let mut scanned: BTreeMap<AppKey, Arc<InstalledApp>> = BTreeMap::new();
+    let old_apps = inner.apps.read().expect("apps lock").clone();
+
+    // Release: release_root/{id}/app/app.json
+    scan_release_root(
+        &config.release_root,
+        &old_apps,
+        &mut scanned,
+        &mut diagnostics,
+    );
+    // Dev: workdir/tasks/{task_id}/apps/{id}/app/app.json
+    scan_dev_root(&config.workdir, &old_apps, &mut scanned, &mut diagnostics);
+
+    *inner.apps.write().expect("apps lock") = scanned;
+    *inner.diagnostics.write().expect("diagnostics lock") = diagnostics;
+    Ok(())
+}
+
+fn scan_release_root(
+    release_root: &Path,
+    old_apps: &BTreeMap<AppKey, Arc<InstalledApp>>,
+    scanned: &mut BTreeMap<AppKey, Arc<InstalledApp>>,
+    diagnostics: &mut Vec<AppDiagnostic>,
+) {
+    let Ok(entries) = std::fs::read_dir(release_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let root_dir = entry.path();
+        let relative = format!("apps/{name}");
+        scan_one(
+            root_dir,
+            AppChannel::Release,
+            None,
+            &relative,
+            release_root,
+            old_apps,
+            scanned,
+            diagnostics,
+        );
+    }
+}
+
+fn scan_dev_root(
+    workdir: &Path,
+    old_apps: &BTreeMap<AppKey, Arc<InstalledApp>>,
+    scanned: &mut BTreeMap<AppKey, Arc<InstalledApp>>,
+    diagnostics: &mut Vec<AppDiagnostic>,
+) {
+    let tasks_dir = workdir.join("tasks");
+    let Ok(tasks) = std::fs::read_dir(&tasks_dir) else {
+        return;
+    };
+    for task_entry in tasks.flatten() {
+        let task_name = task_entry.file_name().to_string_lossy().into_owned();
+        let Ok(task_id) = task_name.parse::<i64>() else {
+            continue;
+        };
+        if task_id <= 0 {
+            continue;
+        }
+        let Ok(file_type) = task_entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let apps_dir = task_entry.path().join("apps");
+        let Ok(apps) = std::fs::read_dir(&apps_dir) else {
+            continue;
+        };
+        let allowed_root = workdir.join("tasks").join(&task_name).join("apps");
+        for app_entry in apps.flatten() {
+            let name = app_entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(file_type) = app_entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let relative = format!("tasks/{task_id}/apps/{name}");
+            scan_one(
+                app_entry.path(),
+                AppChannel::Dev,
+                Some(task_id),
+                &relative,
+                &allowed_root,
+                old_apps,
+                scanned,
+                diagnostics,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_one(
+    root_dir: PathBuf,
+    channel: AppChannel,
+    task_id: Option<i64>,
+    relative: &str,
+    allowed_root: &Path,
+    old_apps: &BTreeMap<AppKey, Arc<InstalledApp>>,
+    scanned: &mut BTreeMap<AppKey, Arc<InstalledApp>>,
+    diagnostics: &mut Vec<AppDiagnostic>,
+) {
+    let dir_name = root_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let diagnosed = |message: String| AppDiagnostic {
+        path: format!("{relative}/app/app.json"),
+        key: None,
+        message,
+    };
+    // Refuse symlinked install roots or app dirs (symlink escape).
+    let Ok(root_meta) = std::fs::symlink_metadata(&root_dir) else {
+        return;
+    };
+    if !root_meta.file_type().is_dir() {
+        diagnostics.push(diagnosed(
+            "install root is not a real directory (symlink or special file)".into(),
+        ));
+        return;
+    }
+    let app_path = root_dir.join("app");
+    let app_meta = match std::fs::symlink_metadata(&app_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A data-only root is the default-uninstall leftover kept for a
+            // later restore; it is not a broken install.
+            return;
+        }
+        Err(_) => return,
+    };
+    if !app_meta.file_type().is_dir() {
+        diagnostics.push(diagnosed("app path is not a real directory".into()));
+        return;
+    }
+    let manifest_link = app_path.join("app.json");
+    let manifest_meta = match std::fs::symlink_metadata(&manifest_link) {
+        Ok(meta) => meta,
+        Err(_) => {
+            diagnostics.push(diagnosed("missing app/app.json".into()));
+            return;
+        }
+    };
+    if manifest_meta.file_type().is_symlink() {
+        diagnostics.push(diagnosed("app/app.json must not be a symlink".into()));
+        return;
+    }
+    if !manifest_meta.file_type().is_file() {
+        diagnostics.push(diagnosed("app/app.json is not a regular file".into()));
+        return;
+    }
+    let allowed_root_canon = match std::fs::canonicalize(allowed_root) {
+        Ok(path) => path,
+        Err(error) => {
+            diagnostics.push(diagnosed(format!("resolve install root: {error}")));
+            return;
+        }
+    };
+    let Ok(root_canon) = std::fs::canonicalize(&root_dir) else {
+        return;
+    };
+    let Ok(app_canon) = std::fs::canonicalize(&app_path) else {
+        return;
+    };
+    if !root_canon.starts_with(&allowed_root_canon) || !app_canon.starts_with(&root_canon) {
+        diagnostics.push(diagnosed("install path escapes its channel root".into()));
+        return;
+    }
+    let parsed = match manifest::read_manifest_file(&app_canon.join("app.json"), Some(channel)) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            diagnostics.push(diagnosed(error.message));
+            return;
+        }
+    };
+    if parsed.manifest.id != dir_name {
+        diagnostics.push(diagnosed(format!(
+            "manifest id {:?} does not match directory name {:?}",
+            parsed.manifest.id, dir_name
+        )));
+        return;
+    }
+    let key = match channel {
+        AppChannel::Release => AppKey::release(dir_name.clone()),
+        AppChannel::Dev => match task_id {
+            Some(task_id) => AppKey::dev(task_id, dir_name.clone()),
+            None => return,
+        },
+    };
+    let tokens = old_apps
+        .get(&key)
+        .map(|app| app.tokens.clone())
+        .unwrap_or_else(AppTokens::generate);
+    let data_dir = root_canon.join("data");
+    let relative_path = match channel {
+        AppChannel::Release => format!("apps/{dir_name}"),
+        AppChannel::Dev => format!("tasks/{}/apps/{dir_name}", task_id.unwrap_or_default()),
+    };
+    let app = Arc::new(InstalledApp {
+        key: key.clone(),
+        manifest: parsed.manifest,
+        channel,
+        task_id,
+        root_dir: root_canon,
+        app_dir: app_canon,
+        data_dir,
+        relative_path,
+        diagnostics: parsed.diagnostics,
+        tokens,
+    });
+    scanned.insert(key, app);
+}
+
+/// Parse one app skill file (or directory holding `SKILL.md`) contained in the
+/// app root. Paths are canonicalized and checked against the app directory.
+fn load_app_skill(app: &InstalledApp, relative: &str) -> Result<AppSkillCapability, AppError> {
+    let mut path = manifest::resolve_inside(&app.app_dir, relative, "skills[]")?;
+    if path.is_dir() {
+        path = manifest::resolve_inside(
+            &app.app_dir,
+            &format!("{}/SKILL.md", relative.trim_end_matches(['/', '\\'])),
+            "skills[]",
+        )?;
+    }
+    if !path.is_file() {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("skill path {relative:?} is not a readable file"),
+        ));
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|error| AppError::io(format!("read {}", path.display()), error))?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.split_inclusive('\n');
+    let first = lines.next().unwrap_or_default();
+    if first.trim_end_matches('\n') != "---" {
+        return Err(AppError::invalid_manifest(format!(
+            "skill {relative:?} frontmatter must start with ---"
+        )));
+    }
+    let mut yaml = String::new();
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line.trim_end_matches('\n') == "---" {
+            closed = true;
+            break;
+        }
+        yaml.push_str(line);
+    }
+    if !closed {
+        return Err(AppError::invalid_manifest(format!(
+            "skill {relative:?} frontmatter has no closing ---"
+        )));
+    }
+    let body: String = lines.collect::<String>().trim().to_string();
+    let frontmatter: Value = yaml_serde::from_str(&yaml)
+        .map_err(|error| AppError::invalid_manifest(format!("skill {relative:?}: {error}")))?;
+    let object = frontmatter.as_object().ok_or_else(|| {
+        AppError::invalid_manifest(format!("skill {relative:?} frontmatter must be an object"))
+    })?;
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| AppError::invalid_manifest(format!("skill {relative:?} requires name")))?
+        .to_string();
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || name.contains("--")
+    {
+        return Err(AppError::invalid_manifest(format!(
+            "skill {relative:?} name {name:?} must be lowercase letters/digits separated by single hyphens"
+        )));
+    }
+    let description = object
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .ok_or_else(|| {
+            AppError::invalid_manifest(format!("skill {relative:?} requires description"))
+        })?
+        .to_string();
+    let when_to_use = object
+        .get("whenToUse")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok(AppSkillCapability {
+        skill_uri: format!("app://{}/{}", app.key.as_string(), name),
+        name,
+        description,
+        content: body,
+        when_to_use,
+        relative_path: relative.replace('\\', "/"),
+    })
+}

@@ -741,9 +741,8 @@ mod tests {
 
     #[test]
     fn clean_eof_without_terminal_marker_is_a_transport_error() {
-        let chunks = chunks_from(&[
-            r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
-        ]);
+        let chunks =
+            chunks_from(&[r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#]);
         assert!(matches!(
             chunks.last(),
             Some(StreamChunk::Finish {

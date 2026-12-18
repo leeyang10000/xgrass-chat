@@ -1,0 +1,1039 @@
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use xgrass_app::{
+    AppChannel, AppConfig, AppKey, AppManager, AppMessageRecord, AppStatus, TaskContext,
+};
+
+fn temp_root(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "xgrass-app-test-{}-{}-{}",
+        label,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn manager_for(root: &Path) -> AppManager {
+    AppManager::new(AppConfig::new(root.join("home/apps"), root.join("work"))).unwrap()
+}
+
+fn manifest(id: &str, channel: &str, extra: Value) -> Value {
+    let mut base = json!({
+        "id": id,
+        "name": format!("App {id}"),
+        "version": "0.1.0",
+        "description": "test app",
+        "channel": channel,
+        "ui": { "type": "static", "entry": "ui/index.html" }
+    });
+    if let (Some(object), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+        if extra.get("ui").is_some() {
+            // already replaced above
+        }
+    }
+    base
+}
+
+fn write_source(source: &Path, manifest: &Value, files: &[(&str, &str)]) {
+    let app = source.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("app.json"),
+        serde_json::to_string_pretty(manifest).unwrap(),
+    )
+    .unwrap();
+    for (relative, content) in files {
+        let path = app.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn node_available() -> bool {
+    std::process::Command::new("node")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn python_available() -> bool {
+    for name in ["python", "python3"] {
+        if std::process::Command::new(name)
+            .args(["-c", "import http.server"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+async fn process_alive(pid: u32) -> bool {
+    let status = tokio::process::Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            "try{{process.kill({pid},0)}}catch(e){{process.exit(1)}}"
+        ))
+        .status()
+        .await
+        .unwrap();
+    status.success()
+}
+
+const HTTP_SERVER_JS: &str = r#"
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const port = Number(process.argv[2]);
+const data = process.env.XGRASS_APP_DATA;
+fs.mkdirSync(data, { recursive: true });
+fs.writeFileSync(path.join(data, 'env.json'), JSON.stringify({
+  id: process.env.XGRASS_APP_ID,
+  key: process.env.XGRASS_APP_KEY,
+  appDir: process.env.XGRASS_APP_DIR,
+  data,
+  channel: process.env.XGRASS_APP_CHANNEL,
+  token: process.env.XGRASS_APP_TOKEN,
+  messageToken: process.env.XGRASS_APP_MESSAGE_TOKEN,
+  mcpToken: process.env.XGRASS_APP_MCP_TOKEN,
+  agentUrl: process.env.XGRASS_AGENT_URL,
+  cwd: process.cwd(),
+}));
+fs.writeFileSync(path.join(data, 'pid.txt'), String(process.pid));
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') { res.statusCode = 200; res.end('healthy'); return; }
+  res.statusCode = 200;
+  res.end('<html><body>app service</body></html>');
+});
+server.listen(port, '127.0.0.1');
+setInterval(() => {}, 1000);
+"#;
+
+const HTTP_SERVER_PY: &str = r#"
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port = int(sys.argv[1])
+data = os.environ["XGRASS_APP_DATA"]
+os.makedirs(data, exist_ok=True)
+with open(os.path.join(data, "env.json"), "w", encoding="utf-8") as handle:
+    json.dump({
+        "id": os.environ.get("XGRASS_APP_ID"),
+        "key": os.environ.get("XGRASS_APP_KEY"),
+        "channel": os.environ.get("XGRASS_APP_CHANNEL"),
+        "token": os.environ.get("XGRASS_APP_TOKEN"),
+        "cwd": os.getcwd(),
+        "runtime": "python",
+    }, handle)
+with open(os.path.join(data, "pid.txt"), "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"healthy")
+    def log_message(self, *_args):
+        pass
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#;
+
+#[tokio::test]
+async fn scans_both_channels_with_same_id_and_isolates_bad_manifests() {
+    let root = temp_root("scan");
+    let release_root = root.join("home/apps");
+    let workdir = root.join("work");
+    // Release copy
+    write_source(
+        &release_root.join("demo"),
+        &manifest("demo", "release", json!({})),
+        &[("ui/index.html", "<h1>release</h1>")],
+    );
+    // Dev copy with the same id in task 5
+    write_source(
+        &workdir.join("tasks/5/apps/demo"),
+        &manifest("demo", "dev", json!({})),
+        &[("ui/index.html", "<h1>dev</h1>")],
+    );
+    // Broken app must not block the rest.
+    let bad = release_root.join("broken/app");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("app.json"), "{ not json").unwrap();
+
+    let manager = manager_for(&root);
+    let list = manager.list();
+    let keys: Vec<&str> = list.apps.iter().map(|app| app.key.as_str()).collect();
+    assert!(keys.contains(&"release:demo"));
+    assert!(keys.contains(&"dev:5:demo"));
+    assert!(!keys.contains(&"release:broken"));
+    assert!(list
+        .diagnostics
+        .iter()
+        .any(|diag| diag.path.contains("broken") && diag.message.contains("parse")));
+    let release = manager
+        .get(&AppKey::release("demo"))
+        .expect("release summary");
+    assert_eq!(release.channel, AppChannel::Release);
+    assert_eq!(release.status, AppStatus::Stopped);
+    assert_eq!(release.path, "apps/demo");
+    let dev = manager.get(&AppKey::dev(5, "demo")).expect("dev summary");
+    assert_eq!(dev.channel, AppChannel::Dev);
+    assert_eq!(dev.task_id, Some(5));
+    assert_eq!(dev.path, "tasks/5/apps/demo");
+
+    // Rescanning keeps the same tokens/state without losing apps.
+    let before = release.key;
+    manager.rescan().unwrap();
+    assert_eq!(manager.get(&AppKey::release("demo")).unwrap().key, before);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn manifest_channel_must_match_install_root() {
+    let root = temp_root("channel");
+    let manager = manager_for(&root);
+    let source = root.join("src");
+    write_source(
+        &source,
+        &manifest("demo", "dev", json!({})),
+        &[("ui/index.html", "ok")],
+    );
+    let error = manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_CHANNEL);
+    // Dev without task context is rejected before touching disk.
+    let error = manager
+        .install(&source, AppChannel::Dev, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::TASK_REQUIRED);
+    let summary = manager
+        .install(&source, AppChannel::Dev, Some(TaskContext::new(11)))
+        .await
+        .unwrap();
+    assert_eq!(summary.key, "dev:11:demo");
+    assert!(root.join("work/tasks/11/apps/demo/app/app.json").is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn install_is_atomic_runs_install_script_and_requires_explicit_replace() {
+    let root = temp_root("install");
+    let manager = manager_for(&root);
+    let source = root.join("src");
+    write_source(
+        &source,
+        &manifest(
+            "demo",
+            "release",
+            json!({
+                "scripts": { "install": "install.js" }
+            }),
+        ),
+        &[
+            ("ui/index.html", "v1"),
+            (
+                "install.js",
+                "const fs=require('fs');const path=require('path');fs.writeFileSync(path.join(process.cwd(),'built.txt'),'built');fs.writeFileSync(path.join(process.env.XGRASS_APP_DATA,'install-ran.txt'),process.env.XGRASS_APP_CHANNEL);",
+            ),
+        ],
+    );
+    let summary = manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    assert_eq!(summary.key, "release:demo");
+    let target = root.join("home/apps/demo");
+    assert!(target.join("app/built.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(target.join("data/install-ran.txt")).unwrap(),
+        "release"
+    );
+    // A data file survives a replace.
+    std::fs::write(target.join("data/user.txt"), "keep me").unwrap();
+
+    // Default install refuses an existing target.
+    let mut updated = manifest("demo", "release", json!({}));
+    updated["version"] = json!("0.2.0");
+    write_source(&source, &updated, &[("ui/index.html", "v2")]);
+    let error = manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::ALREADY_EXISTS);
+
+    let replaced = manager
+        .install_with_options(&source, AppChannel::Release, None, true)
+        .await
+        .unwrap();
+    assert_eq!(replaced.version, "0.2.0");
+    assert_eq!(
+        std::fs::read_to_string(target.join("app/ui/index.html")).unwrap(),
+        "v2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("data/user.txt")).unwrap(),
+        "keep me"
+    );
+    // No staging directories leak. Inbox WAL files next to the catalog are
+    // expected; only `.staging-*` / `.trash-*` would mean a failed commit.
+    let leftovers: Vec<_> = std::fs::read_dir(root.join("home/apps"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".staging-") || name.starts_with(".trash-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "staging leaked: {leftovers:?}");
+
+    // A failing install script cleans up its staging dir and leaves no target.
+    let failing = root.join("failing");
+    write_source(
+        &failing,
+        &manifest(
+            "failer",
+            "release",
+            json!({ "scripts": { "install": "install.js" } }),
+        ),
+        &[("ui/index.html", "x"), ("install.js", "process.exit(3);")],
+    );
+    let error = manager
+        .install(&failing, AppChannel::Release, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::SERVICE_FAILED);
+    assert!(!root.join("home/apps/failer").exists());
+    assert!(manager.get(&AppKey::release("failer")).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn export_import_round_trip_keeps_channel_and_never_contains_data() {
+    let root = temp_root("zip");
+    let manager = manager_for(&root);
+    let source = root.join("src");
+    // Legacy manifest without `channel`: install infers from the target.
+    let mut legacy = manifest("demo", "release", json!({}));
+    legacy.as_object_mut().unwrap().remove("channel");
+    write_source(
+        &source,
+        &legacy,
+        &[
+            ("ui/index.html", "<h1>zipped</h1>"),
+            ("scripts/tool.js", "console.log(1)"),
+        ],
+    );
+    let summary = manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    assert!(!summary.diagnostics.is_empty());
+    let target = root.join("home/apps/demo");
+    std::fs::write(target.join("data/secret.txt"), "do not ship").unwrap();
+
+    // Export refuses a destination inside the app's own directory.
+    let error = manager
+        .export(&AppKey::release("demo"), &target.join("data/out.zip"))
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::PATH_ESCAPE);
+    let error = manager
+        .export(&AppKey::release("demo"), &target.join("app/out.zip"))
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::PATH_ESCAPE);
+
+    let destination = root.join("out.zip");
+    let exported = manager
+        .export(&AppKey::release("demo"), &destination)
+        .unwrap();
+    assert_eq!(exported.file_name, "demo-0.1.0.zip");
+    assert!(destination.is_file());
+
+    let bytes = std::fs::read(&destination).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+    let mut names = Vec::new();
+    for index in 0..archive.len() {
+        names.push(archive.by_index(index).unwrap().name().unwrap().to_string());
+    }
+    assert!(names.iter().all(|name| !name.contains("data")));
+    assert!(names.contains(&"app/ui/index.html".to_string()));
+    assert!(names.contains(&"app/app.json".to_string()));
+    let mut manifest_entry = archive.by_name("app/app.json").unwrap();
+    let mut manifest_text = String::new();
+    manifest_entry.read_to_string(&mut manifest_text).unwrap();
+    let manifest_json: Value = serde_json::from_str(&manifest_text).unwrap();
+    assert_eq!(manifest_json["channel"], "release");
+
+    // Uninstall keeps the data directory; a later import restores the app.
+    manager
+        .uninstall(&AppKey::release("demo"), false)
+        .await
+        .unwrap();
+    let imported = manager.import_zip(&bytes, None).await.unwrap();
+    assert_eq!(imported.key, "release:demo");
+    assert_eq!(imported.status, AppStatus::Stopped);
+    assert_eq!(
+        std::fs::read_to_string(root.join("home/apps/demo/data/secret.txt")).unwrap(),
+        "do not ship"
+    );
+    // Import refuses to overwrite an existing app implicitly.
+    let error = manager.import_zip(&bytes, None).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::ALREADY_EXISTS);
+
+    // A dev zip requires a task id and then lands under that task.
+    let dev_source = root.join("dev-src");
+    write_source(
+        &dev_source,
+        &manifest("devdemo", "dev", json!({})),
+        &[("ui/index.html", "dev")],
+    );
+    manager
+        .install(&dev_source, AppChannel::Dev, Some(TaskContext::new(3)))
+        .await
+        .unwrap();
+    let (_, dev_bytes) = manager.export_bytes(&AppKey::dev(3, "devdemo")).unwrap();
+    let error = manager.import_zip(&dev_bytes, None).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::TASK_REQUIRED);
+    let error = manager.import_zip(&dev_bytes, Some(0)).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::TASK_REQUIRED);
+    // Remove the existing dev copy so import can create it in another task.
+    manager
+        .uninstall(&AppKey::dev(3, "devdemo"), false)
+        .await
+        .unwrap();
+    let imported_dev = manager.import_zip(&dev_bytes, Some(9)).await.unwrap();
+    assert_eq!(imported_dev.key, "dev:9:devdemo");
+    assert_eq!(imported_dev.channel, AppChannel::Dev);
+    assert!(root
+        .join("work/tasks/9/apps/devdemo/app/app.json")
+        .is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn import_rejects_zip_slip_and_missing_manifest() {
+    let root = temp_root("zipslip");
+    let manager = manager_for(&root);
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("app/app.json", options).unwrap();
+    use std::io::Write;
+    let manifest_text = manifest("slip", "release", json!({})).to_string();
+    writer.write_all(manifest_text.as_bytes()).unwrap();
+    writer.start_file("app/../../evil.txt", options).unwrap();
+    writer.write_all(b"escaped").unwrap();
+    writer.start_file("data/secret.txt", options).unwrap();
+    writer.write_all(b"nope").unwrap();
+    let cursor = writer.finish().unwrap();
+    let error = manager
+        .import_zip(&cursor.into_inner(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.code.as_str(),
+            xgrass_app::codes::ZIP_SLIP | xgrass_app::codes::INVALID_ZIP
+        ),
+        "{error:?}"
+    );
+    assert!(!root.join("evil.txt").exists());
+    assert!(!root.join("home/apps/slip").exists());
+
+    // Missing app/app.json
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("app/ui/index.html", options).unwrap();
+    writer.write_all(b"hi").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let error = manager.import_zip(&bytes, None).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_ZIP);
+
+    // Missing channel cannot be inferred from zip paths.
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("app/app.json", options).unwrap();
+    let mut no_channel = manifest("nochan", "release", json!({}));
+    no_channel.as_object_mut().unwrap().remove("channel");
+    writer.write_all(no_channel.to_string().as_bytes()).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let error = manager.import_zip(&bytes, None).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_CHANNEL);
+
+    // Zip symlink entries are refused even when the name is inside app/.
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("app/app.json", options).unwrap();
+    writer
+        .write_all(
+            manifest("link", "release", json!({}))
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    writer
+        .add_symlink("app/escape", "../outside", options)
+        .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let error = manager.import_zip(&bytes, None).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::ZIP_SLIP);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn uninstall_keeps_data_by_default_and_purges_only_when_asked() {
+    let root = temp_root("uninstall");
+    let manager = manager_for(&root);
+    let source = root.join("src");
+    write_source(
+        &source,
+        &manifest("demo", "release", json!({})),
+        &[("ui/index.html", "ok")],
+    );
+    manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    let target = root.join("home/apps/demo");
+    std::fs::write(target.join("data/keep.txt"), "kept").unwrap();
+    let summary = manager
+        .uninstall(&AppKey::release("demo"), false)
+        .await
+        .unwrap();
+    assert_eq!(summary.status, AppStatus::Uninstalled);
+    assert!(!target.join("app").exists());
+    assert_eq!(
+        std::fs::read_to_string(target.join("data/keep.txt")).unwrap(),
+        "kept"
+    );
+    assert!(manager.get(&AppKey::release("demo")).is_err());
+
+    manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    assert!(target.join("data/keep.txt").is_file());
+    manager
+        .uninstall(&AppKey::release("demo"), true)
+        .await
+        .unwrap();
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn scaffold_creates_dev_app_under_task_and_refuses_release() {
+    let root = temp_root("scaffold");
+    let manager = manager_for(&root);
+    let summary = manager.scaffold_dev(4, "hello-app").unwrap();
+    assert_eq!(summary.key, "dev:4:hello-app");
+    assert_eq!(summary.channel, AppChannel::Dev);
+    assert_eq!(summary.status, AppStatus::Stopped);
+    assert!(root
+        .join("work/tasks/4/apps/hello-app/app/ui/index.html")
+        .is_file());
+    assert!(!root.join("home/apps/hello-app").exists());
+    assert!(manager.scaffold_dev(4, "hello-app").is_err());
+    assert!(manager.scaffold_dev(4, "Bad Id").is_err());
+    // The scanned catalog immediately sees the scaffold.
+    assert_eq!(
+        manager.get(&AppKey::dev(4, "hello-app")).unwrap().key,
+        "dev:4:hello-app"
+    );
+    let app_root = root.join("work/tasks/4/apps/hello-app");
+    assert!(
+        app_root.join(".git").is_dir() || !git_available(),
+        "scaffold should git init when git is on PATH"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app_root.join(".gitignore")).unwrap(),
+        "/data/\n"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn inbox_survives_manager_restart_until_drained() {
+    let root = temp_root("inbox-persist");
+    let manager = manager_for(&root);
+    let record = AppMessageRecord {
+        id: "kept-on-restart".into(),
+        app_key: "release:demo".into(),
+        app_id: "demo".into(),
+        app_name: "Demo".into(),
+        app_icon: None,
+        app_channel: AppChannel::Release,
+        app_task_id: None,
+        text: "hello after reboot".into(),
+        markdown: None,
+        metadata: None,
+        timestamp: 42,
+    };
+    manager.inbox().push(record.clone()).unwrap();
+    assert_eq!(manager.inbox().len(), 1);
+    drop(manager);
+
+    let manager = manager_for(&root);
+    assert_eq!(manager.inbox().len(), 1);
+    let drained = manager.drain_inbox();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].id, "kept-on-restart");
+    assert_eq!(drained[0].text, "hello after reboot");
+    drop(manager);
+
+    let manager = manager_for(&root);
+    assert!(manager.inbox().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn install_new_dev_app_initializes_git_and_keeps_it_on_replace() {
+    let root = temp_root("dev-git");
+    let manager = manager_for(&root);
+    let source = root.join("src");
+    write_source(
+        &source,
+        &manifest("gitapp", "dev", json!({})),
+        &[("ui/index.html", "ok")],
+    );
+    manager
+        .install(&source, AppChannel::Dev, Some(TaskContext::new(8)))
+        .await
+        .unwrap();
+    let app_root = root.join("work/tasks/8/apps/gitapp");
+    let git_dir = app_root.join(".git");
+    if git_available() {
+        assert!(git_dir.is_dir());
+        std::fs::write(git_dir.join("HEAD.marker"), "keep-me").unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(app_root.join(".gitignore")).unwrap(),
+        "/data/\n"
+    );
+
+    std::fs::write(source.join("app/ui/index.html"), "updated").unwrap();
+    manager
+        .install_with_options(&source, AppChannel::Dev, Some(TaskContext::new(8)), true)
+        .await
+        .unwrap();
+    if git_available() {
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("HEAD.marker")).unwrap(),
+            "keep-me"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(app_root.join("app/ui/index.html")).unwrap(),
+        "updated"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn runtime_starts_http_service_with_env_waits_stops_and_shuts_down() {
+    if !node_available() {
+        eprintln!("skipping runtime test: node is not available");
+        return;
+    }
+    let root = temp_root("runtime");
+    let manager = std::sync::Arc::new(manager_for(&root));
+    manager.start_gateway().await.unwrap();
+    let port = free_port();
+    let source = root.join("src");
+    write_source(
+        &source,
+        &manifest(
+            "web",
+            "release",
+            json!({
+                "services": [{
+                    "id": "server",
+                    "runtime": "node",
+                    "script": "server.js",
+                    "args": [port.to_string()],
+                    "port": port,
+                    "waitFor": { "type": "http", "path": "/health", "timeoutMs": 5000 }
+                }],
+                "mcp": [{ "name": "tools", "command": "node", "args": ["mcp.js"], "env": { "CUSTOM": "1" } }],
+                "skills": ["skills/demo/SKILL.md"]
+            }),
+        ),
+        &[
+            ("ui/index.html", "<h1>web</h1>"),
+            ("server.js", HTTP_SERVER_JS),
+            (
+                "skills/demo/SKILL.md",
+                "---\nname: demo-skill\ndescription: Demo skill\n---\nDo demo things.\n",
+            ),
+        ],
+    );
+    manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    let key = AppKey::release("web");
+    let summary = manager.start(&key).await.unwrap();
+    assert_eq!(summary.status, AppStatus::Running);
+
+    // Service receives the documented environment.
+    let env_path = root.join("home/apps/web/data/env.json");
+    let mut env = Value::Null;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&env_path) {
+            env = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if !env.is_null() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(env["id"], "web");
+    assert_eq!(env["key"], "release:web");
+    assert_eq!(env["channel"], "release");
+    assert_eq!(
+        std::fs::canonicalize(env["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(root.join("home/apps/web/app")).unwrap()
+    );
+    assert!(env["token"].as_str().is_some_and(|v| v.len() > 10));
+    assert_ne!(env["token"], env["messageToken"]);
+    assert_ne!(env["messageToken"], env["mcpToken"]);
+    assert!(env["agentUrl"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
+    let pid: u32 = std::fs::read_to_string(root.join("home/apps/web/data/pid.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_alive(pid).await);
+
+    // Token never leaks into summary/list/debug output.
+    let summary_json = serde_json::to_string(&summary).unwrap();
+    assert!(!summary_json.contains(env["token"].as_str().unwrap()));
+    assert!(!summary_json.contains(env["messageToken"].as_str().unwrap()));
+
+    // Capability snapshot exposes parsed skill and MCP metadata without
+    // serializing tokens into anything UI-facing.
+    let caps = manager.worker_capabilities(1);
+    assert_eq!(caps.len(), 1);
+    assert_eq!(caps[0].skills.len(), 1);
+    assert_eq!(caps[0].skills[0].name, "demo-skill");
+    assert_eq!(caps[0].skills[0].skill_uri, "app://release:web/demo-skill");
+    assert_eq!(caps[0].mcp.len(), 1);
+    assert_eq!(caps[0].mcp[0].name, "tools");
+    assert_eq!(caps[0].mcp[0].env["CUSTOM"], "1");
+    assert_eq!(caps[0].mcp[0].env["XGRASS_APP_ID"], "web");
+    assert!(caps[0].mcp[0].env["XGRASS_APP_TOKEN"].len() > 10);
+    assert!(!format!("{:?}", caps[0].mcp[0]).contains(&caps[0].mcp[0].env["XGRASS_APP_TOKEN"]));
+
+    // Gateway port file written.
+    let gateway_port = manager.gateway_port().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("home/apps/.gateway-port"))
+            .unwrap()
+            .trim(),
+        gateway_port.to_string()
+    );
+
+    // Stop kills the service process tree and leaves the app restartable.
+    let stopped = manager.stop(&key).await.unwrap();
+    assert_eq!(stopped.status, AppStatus::Stopped);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!process_alive(pid).await);
+
+    // Restart, then shutdown cleans both the service and the gateway port file.
+    manager.start(&key).await.unwrap();
+    let new_pid: u32 = std::fs::read_to_string(root.join("home/apps/web/data/pid.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    manager.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!process_alive(new_pid).await);
+    assert!(!root.join("home/apps/.gateway-port").exists());
+    assert!(manager.gateway_port().is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn runtime_init_runs_once_and_wait_timeout_rolls_back() {
+    if !node_available() {
+        eprintln!("skipping runtime test: node is not available");
+        return;
+    }
+    let root = temp_root("init");
+    let manager = std::sync::Arc::new(manager_for(&root));
+    let port = free_port();
+    let source = root.join("init-app");
+    write_source(
+        &source,
+        &manifest(
+            "initapp",
+            "release",
+            json!({
+                "scripts": { "init": "init.js" },
+                "services": [{
+                    "id": "server",
+                    "runtime": "node",
+                    "script": "server.js",
+                    "args": [port.to_string()],
+                    "port": port,
+                    "waitFor": { "type": "tcp", "timeoutMs": 5000 }
+                }]
+            }),
+        ),
+        &[
+            ("ui/index.html", "ok"),
+            (
+                "init.js",
+                "const fs=require('fs');const path=require('path');const p=path.join(process.env.XGRASS_APP_DATA,'init.txt');let n=0;try{n=Number(fs.readFileSync(p,'utf8'))||0}catch{}fs.writeFileSync(p,String(n+1));",
+            ),
+            ("server.js", HTTP_SERVER_JS),
+        ],
+    );
+    manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    let key = AppKey::release("initapp");
+    manager.start(&key).await.unwrap();
+    let marker = root.join("home/apps/initapp/data/.initialized");
+    assert!(marker.is_file());
+    assert_eq!(
+        std::fs::read_to_string(root.join("home/apps/initapp/data/init.txt")).unwrap(),
+        "1"
+    );
+    manager.stop(&key).await.unwrap();
+    manager.start(&key).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("home/apps/initapp/data/init.txt")).unwrap(),
+        "1",
+        "init must not rerun after .initialized exists"
+    );
+    manager.stop(&key).await.unwrap();
+
+    // A service that never becomes ready times out, records diagnostics and
+    // kills already-started services.
+    let hang_port = free_port();
+    let hang_source = root.join("hang");
+    write_source(
+        &hang_source,
+        &manifest(
+            "hang",
+            "release",
+            json!({
+                "services": [
+                    {
+                        "id": "started",
+                        "runtime": "node",
+                        "script": "server.js",
+                        "args": [free_port().to_string()],
+                        "port": free_port()
+                    },
+                    {
+                        "id": "never",
+                        "runtime": "node",
+                        "script": "hang.js",
+                        "port": hang_port,
+                        "dependsOn": ["started"],
+                        "waitFor": { "type": "tcp", "timeoutMs": 300 }
+                    }
+                ]
+            }),
+        ),
+        &[
+            ("ui/index.html", "ok"),
+            ("server.js", "const fs=require('fs');const path=require('path');fs.writeFileSync(path.join(process.env.XGRASS_APP_DATA,'started-pid.txt'),String(process.pid));setInterval(()=>{},1000);"),
+            (
+                "hang.js",
+                "const fs=require('fs');const path=require('path');fs.writeFileSync(path.join(process.env.XGRASS_APP_DATA,'hang-pid.txt'),String(process.pid));setInterval(()=>{},1000);",
+            ),
+        ],
+    );
+    // Fix conflicting port in manifest: the first service got two different
+    // ports in its args/port; rebuild cleanly.
+    let started_port = free_port();
+    write_source(
+        &hang_source,
+        &manifest(
+            "hang",
+            "release",
+            json!({
+                "services": [
+                    {
+                        "id": "started",
+                        "runtime": "node",
+                        "script": "server.js",
+                        "args": [started_port.to_string()],
+                        "port": started_port
+                    },
+                    {
+                        "id": "never",
+                        "runtime": "node",
+                        "script": "hang.js",
+                        "port": hang_port,
+                        "dependsOn": ["started"],
+                        "waitFor": { "type": "tcp", "timeoutMs": 300 }
+                    }
+                ]
+            }),
+        ),
+        &[
+            ("ui/index.html", "ok"),
+            ("server.js", "const fs=require('fs');const path=require('path');fs.writeFileSync(path.join(process.env.XGRASS_APP_DATA,'started-pid.txt'),String(process.pid));require('http').createServer((q,r)=>r.end('ok')).listen(Number(process.argv[2]),'127.0.0.1');"),
+            (
+                "hang.js",
+                "const fs=require('fs');const path=require('path');fs.writeFileSync(path.join(process.env.XGRASS_APP_DATA,'hang-pid.txt'),String(process.pid));setInterval(()=>{},1000);",
+            ),
+        ],
+    );
+    manager
+        .install(&hang_source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    let error = manager.start(&AppKey::release("hang")).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::WAIT_TIMEOUT);
+    assert!(error.message.contains("never"));
+    let failed = manager.get(&AppKey::release("hang")).unwrap();
+    assert_eq!(failed.status, AppStatus::Error);
+    assert!(failed.error.unwrap().contains("never"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for name in ["started-pid.txt", "hang-pid.txt"] {
+        let pid_path = root.join("home/apps/hang/data").join(name);
+        if let Ok(text) = std::fs::read_to_string(&pid_path) {
+            let pid: u32 = text.trim().parse().unwrap();
+            assert!(!process_alive(pid).await, "{name} was left running");
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn workdir_change_rescans_and_stops_old_dev_apps() {
+    let root = temp_root("workdir");
+    std::fs::create_dir_all(root.join("work/tasks/1/apps")).unwrap();
+    std::fs::create_dir_all(root.join("work2/tasks")).unwrap();
+    write_source(
+        &root.join("work/tasks/1/apps/devapp"),
+        &manifest("devapp", "dev", json!({})),
+        &[("ui/index.html", "dev")],
+    );
+    let manager = manager_for(&root);
+    assert!(manager.get(&AppKey::dev(1, "devapp")).is_ok());
+    // Starting an app with no services marks it running.
+    manager.start(&AppKey::dev(1, "devapp")).await.unwrap();
+    // Re-applying the same workdir (settings rebuild) must keep dev apps running.
+    manager.set_workdir(&root.join("work")).await.unwrap();
+    assert_eq!(
+        manager.get(&AppKey::dev(1, "devapp")).unwrap().status,
+        AppStatus::Running
+    );
+    manager.set_workdir(&root.join("work2")).await.unwrap();
+    assert!(manager.get(&AppKey::dev(1, "devapp")).is_err());
+    assert!(manager.worker_capabilities(1).is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn runtime_starts_python_service_when_interpreter_is_present() {
+    if !python_available() {
+        eprintln!("skipping python runtime test: python is not available");
+        return;
+    }
+    let root = temp_root("python-runtime");
+    let python = if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3")
+    };
+    let manager = AppManager::new(
+        AppConfig::new(root.join("home/apps"), root.join("work"))
+            .with_interpreters(Some(python), None),
+    )
+    .unwrap();
+    let port = free_port();
+    let source = root.join("src");
+    write_source(
+        &source,
+        &manifest(
+            "pyweb",
+            "release",
+            json!({
+                "services": [{
+                    "id": "server",
+                    "runtime": "python",
+                    "script": "server.py",
+                    "args": [port.to_string()],
+                    "port": port,
+                    "waitFor": { "type": "http", "path": "/", "timeoutMs": 8000 }
+                }]
+            }),
+        ),
+        &[
+            ("ui/index.html", "<h1>py</h1>"),
+            ("server.py", HTTP_SERVER_PY),
+        ],
+    );
+    manager
+        .install(&source, AppChannel::Release, None)
+        .await
+        .unwrap();
+    let key = AppKey::release("pyweb");
+    let summary = manager.start(&key).await.unwrap();
+    assert_eq!(summary.status, AppStatus::Running);
+    let env: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("home/apps/pyweb/data/env.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(env["runtime"], "python");
+    assert_eq!(env["id"], "pyweb");
+    assert_eq!(env["channel"], "release");
+    let body = reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "healthy");
+    manager.stop(&key).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .is_err());
+    let _ = std::fs::remove_dir_all(root);
+}

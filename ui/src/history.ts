@@ -1,4 +1,5 @@
 import type {
+  AppMessageRecord,
   AssistantEntry,
   AssistantMetrics,
   Citation,
@@ -28,6 +29,7 @@ import { planCardFromTool } from "./plan.ts";
 import { mergePresentedFiles, presentedFromTool } from "./present.ts";
 import { jobToolStep, startTool } from "./turns.ts";
 import { normalizeSessionStats } from "./session-stats.ts";
+import { mergeAppMessages, normalizeAppMessages } from "./apps.ts";
 
 type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
 
@@ -331,6 +333,7 @@ function messageBlocks(
   presented: PresentedFile[];
   workspaceChanges: WorkspaceChangesSummary[];
   citations: Citation[];
+  appMessages: AppMessageRecord[];
 } {
   const blocks: TurnBlock[] = [];
   const cards: ScheduleRecord[] = [];
@@ -338,6 +341,7 @@ function messageBlocks(
   const taskCards: TaskCard[] = [];
   const taskReports: TaskReportCard[] = [];
   const workspaceChanges: WorkspaceChangesSummary[] = [];
+  const appMessages = normalizeAppMessages(item.appMessages);
   const report = item.taskReport ? taskReportFromRecord(item.taskReport) : undefined;
   if (report) taskReports.push(report);
   const changes = workspaceChangesFromRecord(item.workspaceChanges);
@@ -406,6 +410,7 @@ function messageBlocks(
     presented,
     workspaceChanges,
     citations,
+    appMessages,
   };
 }
 
@@ -553,6 +558,7 @@ export function historyToEntries(
       presented,
       workspaceChanges,
       citations,
+      appMessages,
     } = messageBlocks(item, entryIndex, prefix);
     // Every settled row gets metrics so the usage chip is never missing,
     // including older transcripts that omitted a usage object.
@@ -585,9 +591,16 @@ export function historyToEntries(
       (previous?.kind === "assistant" && previous.taskReports.length > 0);
     if (previous && previous.kind === "assistant" && !isolated) {
       const groupWall = Math.max(0, item.timestamp - previous.startedAt);
+      const mergedAppMessages = mergeAppMessages(
+        previous.appMessages,
+        appMessages,
+      );
       entries[entries.length - 1] = {
         ...previous,
         blocks: [...previous.blocks, ...blocks],
+        ...(mergedAppMessages.length > 0
+          ? { appMessages: mergedAppMessages }
+          : {}),
         cards: [
           ...previous.cards,
           ...cards.filter(
@@ -634,6 +647,7 @@ export function historyToEntries(
       presented,
       workspaceChanges,
       ...(workerSummary ? { workerSummary } : {}),
+      ...(appMessages.length > 0 ? { appMessages } : {}),
       citations,
       live: false,
       startedAt,

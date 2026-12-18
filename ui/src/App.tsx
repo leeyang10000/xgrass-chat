@@ -1,8 +1,23 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import type { TaskCard as TaskCardModel } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Maximize2, Minimize2, Minus, Settings, X } from "lucide-react";
+import {
+  LayoutGrid,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Settings,
+  X,
+} from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import {
@@ -32,6 +47,8 @@ import { addContextUsage } from "./metrics";
 import { formatBodyWithQuotes } from "./quotes";
 import { parseCompactCommand, parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
+import { AppPane } from "./components/AppPane";
+import { AppsLaunchpad } from "./components/AppsLaunchpad";
 import { Composer } from "./components/Composer";
 import { QuoteSelection } from "./components/QuoteSelection";
 import { saveChatFontSize } from "./lib/chatFont";
@@ -58,6 +75,13 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
 import {
+  EMPTY_APP_PLATFORM_STATE,
+  appPlatformReducer,
+  devTaskIds,
+  normalizeAppMessageRecord,
+} from "./apps";
+import {
+  addAppMessageEntry,
   addPlanCard,
   addPresentedFiles,
   addTaskCard,
@@ -275,6 +299,13 @@ export default function App() {
   const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appPlatform, dispatchApps] = useReducer(
+    appPlatformReducer,
+    EMPTY_APP_PLATFORM_STATE,
+  );
+  const [launchpadOpen, setLaunchpadOpen] = useState(false);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [appsError, setAppsError] = useState<string | null>(null);
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     DEFAULT_TRANSCRIPT_VIEW_MODE,
@@ -353,6 +384,7 @@ export default function App() {
       ]);
       setBusySend(normalizeBusySend(settings.busySend));
       applyTranscriptSettings(settings);
+      dispatchApps({ type: "settings", ratio: settings.appSplitRatio });
       setSkills(meta.skills ?? []);
       if (meta.mode) setMode(meta.mode);
       if (settings.fontSize !== undefined && settings.fontSize !== null) {
@@ -379,6 +411,76 @@ export default function App() {
   useEffect(() => {
     void loadComposerMeta();
   }, [loadComposerMeta]);
+
+  const reloadApps = useCallback(async () => {
+    setAppsLoading(true);
+    try {
+      const payload = await transport.appsList();
+      dispatchApps({ type: "list", payload });
+      setAppsError(null);
+    } catch (failure) {
+      const messageText =
+        failure instanceof Error ? failure.message : String(failure ?? "");
+      setAppsError(t("apps.loadFailed", { message: messageText }));
+    } finally {
+      setAppsLoading(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    void reloadApps();
+  }, [reloadApps]);
+
+  const appTasks = useMemo(() => {
+    const ids = new Set<number>(devTaskIds(appPlatform.apps));
+    for (const entry of entries) {
+      if (entry.kind !== "assistant") continue;
+      for (const card of entry.taskCards) ids.add(card.taskId);
+      for (const report of entry.taskReports) ids.add(report.taskId);
+    }
+    return Array.from(ids).sort((left, right) => right - left);
+  }, [entries, appPlatform.apps]);
+
+  const openApp = useCallback(
+    async (key: string) => {
+      setLaunchpadOpen(false);
+      setAppsError(null);
+      try {
+        const record = await transport.appsOpen(key);
+        dispatchApps({ type: "opened", record });
+      } catch (failure) {
+        const messageText =
+          failure instanceof Error ? failure.message : String(failure ?? "");
+        setAppsError(t("apps.openFailed", { message: messageText }));
+        setLaunchpadOpen(true);
+      }
+    },
+    [t],
+  );
+
+  const closeAppPane = useCallback(() => {
+    const active = appPlatform.active;
+    dispatchApps({ type: "closed" });
+    if (active) {
+      void transport.appsClose(active.app.key).catch(() => {});
+    }
+  }, [appPlatform.active]);
+
+  const refreshActiveApp = useCallback(async () => {
+    const active = appPlatform.active;
+    if (!active) return;
+    const record = await transport.appsOpen(active.app.key);
+    dispatchApps({ type: "opened", record });
+  }, [appPlatform.active]);
+
+  const changeAppSplitRatio = useCallback((ratio: number) => {
+    dispatchApps({ type: "ratio", ratio });
+  }, []);
+
+  const commitAppSplitRatio = useCallback((ratio: number) => {
+    dispatchApps({ type: "ratio", ratio });
+    void transport.saveAppearance({ appSplitRatio: ratio }).catch(() => {});
+  }, []);
 
   const settingsWasOpen = useRef(false);
   useEffect(() => {
@@ -1143,6 +1245,28 @@ export default function App() {
 
         case "turn-end":
           break;
+
+        case "app-open":
+          dispatchApps({ type: "opened", record: event.app });
+          setLaunchpadOpen(false);
+          setAppsError(null);
+          break;
+
+        case "app-list":
+          dispatchApps({ type: "catalog", apps: event.apps ?? [] });
+          break;
+
+        case "app-state-changed":
+          dispatchApps({ type: "summary", summary: event.app });
+          break;
+
+        case "app-message": {
+          const record = normalizeAppMessageRecord(event.message);
+          if (record) {
+            setEntries((previous) => addAppMessageEntry(previous, record));
+          }
+          break;
+        }
       }
     },
     [flushDeltas, scheduleFlush, launch, flushQueued],
@@ -1740,6 +1864,21 @@ export default function App() {
           <button
             type="button"
             className="settings-trigger"
+            aria-label={t("apps.launchpad")}
+            title={t("apps.launchpad")}
+            aria-haspopup="dialog"
+            aria-expanded={launchpadOpen}
+            onClick={() => {
+              setAppsError(null);
+              setLaunchpadOpen(true);
+              void reloadApps();
+            }}
+          >
+            <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="settings-trigger"
             aria-label={t("app.settings")}
             title={t("app.settings")}
             aria-haspopup="dialog"
@@ -1752,6 +1891,10 @@ export default function App() {
         </div>
       </header>
 
+      <div
+        className={`app-body${appPlatform.active ? " has-app-pane" : ""}`}
+      >
+        <div className="chat-pane">
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>
           {!loaded ? <div className="loading">{t("app.loading")}</div> : null}
@@ -1800,10 +1943,6 @@ export default function App() {
         </div>
       ) : null}
 
-      <QuoteSelection
-        onQuote={(text) => setQuotes((current) => [...current, text])}
-      />
-
       <Composer
         running={running}
         value={draft}
@@ -1836,6 +1975,22 @@ export default function App() {
         onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
       />
+        </div>
+        {appPlatform.active ? (
+          <AppPane
+            record={appPlatform.active}
+            ratio={appPlatform.splitRatio}
+            onRatioChange={changeAppSplitRatio}
+            onRatioCommit={commitAppSplitRatio}
+            onClose={closeAppPane}
+            onRefresh={refreshActiveApp}
+          />
+        ) : null}
+      </div>
+
+      <QuoteSelection
+        onQuote={(text) => setQuotes((current) => [...current, text])}
+      />
 
       <SettingsDialog
         open={settingsOpen}
@@ -1843,6 +1998,20 @@ export default function App() {
         onOpenChange={(open) => {
           setSettingsOpen(open);
           if (!open) void loadComposerMeta();
+        }}
+      />
+
+      <AppsLaunchpad
+        open={launchpadOpen}
+        apps={appPlatform.apps}
+        diagnostics={appPlatform.diagnostics}
+        loading={appsLoading}
+        error={appsError}
+        tasks={appTasks}
+        onClose={() => setLaunchpadOpen(false)}
+        onReload={reloadApps}
+        onOpenApp={(key) => {
+          void openApp(key);
         }}
       />
       </div>

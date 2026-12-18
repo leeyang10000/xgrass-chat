@@ -248,6 +248,79 @@ RRULE:FREQ=DAILY;COUNT=1
 - **终端**：`terminal_open` / `terminal_send` / `terminal_read` / `terminal_signal` / `terminal_close` 是 agent 自己的持久 PTY。
 - **Subagent**：`subagent` / `subagent_fork` / `list_agents` / `send_message` / `wait_agent` / `interrupt_agent` 提供树状委派与完成通知。
 
+## Apps 平台
+
+Apps 是可安装、可运行、可被 worker 管理并通过回环网关向 lead 发消息的本地应用。`crates/xgrass-app` 是独立库（不依赖 core / harness / 壳），负责 manifest 校验、双 channel 目录、安装/导入/导出、进程运行时、回环网关与消息队列。
+
+### 目录布局
+
+```text
+$XGRASS_HOME/apps/{id}/app/app.json       # release 应用（所有任务可见）
+$XGRASS_HOME/apps/{id}/data/              # release 运行数据（不打包）
+<workdir>/tasks/{taskId}/apps/{id}/app/   # dev 应用（仅所属任务可见）
+<workdir>/tasks/{taskId}/apps/{id}/data/  # dev 运行数据
+```
+
+稳定 key 为 `release:{id}` 或 `dev:{taskId}:{id}`；UI 不自行拼接路径。release 只允许写 `$XGRASS_HOME/apps/{id}`，dev 只允许写当前 task 下的 `apps/{id}`。manifest 的 `channel` 与目标不一致会被拒绝。
+
+### Manifest 最小样例
+
+```json
+{
+  "id": "hello-app",
+  "name": "Hello App",
+  "version": "0.1.0",
+  "description": "A small local app",
+  "channel": "dev",
+  "category": "tools",
+  "ui": { "type": "static", "entry": "ui/index.html" },
+  "services": [
+    {
+      "id": "web",
+      "runtime": "python",
+      "script": "server.py",
+      "args": [],
+      "port": 8765,
+      "waitFor": { "type": "http", "path": "/health", "timeoutMs": 10000 },
+      "dependsOn": []
+    }
+  ],
+  "mcp": [
+    { "name": "tools", "command": "node", "args": ["mcp/server.js"], "env": {} }
+  ],
+  "skills": ["skills/example/SKILL.md"],
+  "scripts": { "install": "scripts/install.js", "init": "scripts/init.js" }
+}
+```
+
+- `id` 必须匹配 `[a-z0-9][a-z0-9_-]{0,63}`；`channel` 为 `dev` 或 `release`（旧包按目录兼容推断时会写诊断）。未知字段会被拒绝。
+- `ui.type` 为 `static` 时 `entry` 是 app 根内的相对路径；为 `url` 时只接受 manifest 声明的服务 URL 或明确的 `http://127.0.0.1` 回环地址。
+- `services[].runtime` 为 `python` / `node` / `command`；`python`/`node` 优先使用托管 venv 与 Node LTS，其次环境变量 `XGRASS_PYTHON` / `XGRASS_NODE`，最后才查 PATH。依赖按 `dependsOn` 拓扑启动，同层按数组顺序；禁止依赖环、重复 service id 和端口冲突。`init` 只在 `data/.initialized` 不存在时运行一次成功后写标记。
+- `mcp` 仅支持运行中应用的 stdio server（`managed` 默认 true，false 会被拒绝）；service/MCP/消息网关各自使用独立 token，不进入事件、日志或 transcript。
+
+### 开发生命周期
+
+worker 通过 `app` 工具（默认加入 worker 工具白名单，可在 class 中开关）而不是 shell 文件写入来管理应用：
+
+- `scaffold`: 在当前任务 `tasks/{taskId}/apps/{id}` 生成 dev 静态应用骨架，并在安装根执行 `git init`（忽略 `data/`）。新安装的 dev 应用同样会初始化 git 仓库；已有 `.git` 的替换安装会保留原仓库。
+- `install`: 从当前任务工作区内含 `app/app.json` 的目录按 manifest `channel` 安装；已存在的 app 默认拒绝，只有显式 `replace` 才停止旧进程并原子替换。
+- `list` / `get`: 只返回当前任务可见的应用（release + 同 task 的 dev）。
+- `start` / `stop`: 启停服务与进程树；`export`: 把 `app/` 打成 zip 写到工作区内目标（拒绝写进应用自身目录）；`uninstall`: 默认保留 `data/`，只有显式 `purgeData=true` 才永久删除 `data/`。
+- 已运行应用的 MCP/skills 只注入**下一次** worker turn（当前 turn 不刷新）；`stop` 后下一 turn 不再见到；启动/停止不会强杀当前 turn 正在进行的调用。
+
+服务进程环境变量：`XGRASS_APP_ID`、`XGRASS_APP_KEY`、`XGRASS_APP_DIR`、`XGRASS_APP_DATA`、`XGRASS_APP_CHANNEL`、`XGRASS_APP_TOKEN`、`XGRASS_APP_MESSAGE_TOKEN`、`XGRASS_APP_MCP_TOKEN`、`XGRASS_AGENT_URL`。每个服务在独立进程组/Job Object 中运行，stop、启动失败回滚和应用退出都会清理整棵进程树。
+
+AppGateway 是独立的 `127.0.0.1:0` listener，实际端口写在 `$XGRASS_HOME/apps/.gateway-port`（退出时清理）。路由：
+
+- `GET /apps/release/{id}/ui/...`、`GET /apps/dev/{taskId}/{id}/ui/...`：静态 UI 文件或 `url` UI 的经校验 302 跳转；应用停止时拒绝。
+- `POST /apps/release/{id}/messages`、`POST /apps/dev/{taskId}/{id}/messages`：需要 `Authorization: Bearer <XGRASS_APP_MESSAGE_TOKEN>`，JSON 体仅接受 `{ "text": "...", "markdown": "...", "metadata": {...} }`（`markdown`/`metadata` 可选，总大小上限 256 KiB，限流每 10 秒 20 条）。消息进入 `$XGRASS_HOME/apps/.inbox.db`（SQLite WAL）的待处理队列；lead 空闲时合并为一次 lead turn，并在 assistant 行挂 `appMessages`（UI 显示为 `AppMessageCard`，lead 摘要提示禁止逐字复述卡片正文）；lead 忙时留在队列等下一次空闲。尚未 drain 的入站消息在重启后仍会保留，直到被合入 lead turn。
+
+UI 顶栏网格按钮打开 Launchpad：搜索/分类、DEV 标识、导入 ZIP、打开/启停/导出/卸载（卸载二次确认，`data/` 删除需单独勾选）；点击应用打开右侧可拖拽 `AppPane`（25%–75%，比例持久化在设置 `appSplitRatio`），关闭面板不停止应用。
+
+导入 ZIP 只打包 `app/`（永不包含 `data/`），压缩包内不能含 `..`、绝对路径、驱动器前缀、符号链接或 `app/` 之外的文件；zip 内路径不决定 channel，以 manifest 的 `channel` 为准。dev zip 无任务上下文时返回 `task_required`，由 UI 选择已有任务后重试。导出拒绝写进应用自己的 `app/` 或 `data/`。
+
+常见错误码（管理 API 与工具结果均带可读消息）：`invalid_manifest`、`invalid_id`、`invalid_channel`、`path_escape`、`already_exists`、`task_required`、`invalid_zip`、`zip_slip`、`service_failed`、`wait_timeout`、`dependency_cycle`、`duplicate_service`、`port_conflict`、`unauthorized`、`rate_limited`、`payload_too_large`、`app_stopped`、`unknown_app`。
+
 ## 数据
 
 `~/.xgrass-chat/xgrass.db`（SQLite，WAL）保存：
@@ -256,12 +329,14 @@ RRULE:FREQ=DAILY;COUNT=1
 - `schedules`：提醒记录；重启后重装下一次触发。
 - `meta`：应用自己的标记。
 
+尚未合入 lead turn 的 app 入站消息保存在 `$XGRASS_HOME/apps/.inbox.db`（同样是 SQLite WAL），与 `xgrass.db` 分开，重启后仍会 drain。
+
 会话历史是 append-only JSONL：`$XGRASS_HOME/sessions/--<cwd>--/<session-id>/session.v4.jsonl.zstd`，旁边有 `session.lock` 租约。没有 `messages` 表，也没有旧 `transcript.json` 导入。上传的文件保留在 `<workdir>/.xgrass-chat/uploads/`。
 
 ## 常用命令
 
 ```bash
-cargo test -p xgrass-harness -p xgrass-core -p xgrass-sandbox
+cargo test -p xgrass-app -p xgrass-harness -p xgrass-core -p xgrass-sandbox
 cargo check -p xgrass-web -p xgrass-chat
 npm --prefix ui test
 npm --prefix ui run build

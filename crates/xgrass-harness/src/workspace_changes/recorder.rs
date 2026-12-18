@@ -104,10 +104,9 @@ impl Capture {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Capture::Absent, Capture::Absent) => true,
-            (
-                Capture::File { bytes: left, .. },
-                Capture::File { bytes: right, .. },
-            ) => left == right,
+            (Capture::File { bytes: left, .. }, Capture::File { bytes: right, .. }) => {
+                left == right
+            }
             _ => false,
         }
     }
@@ -207,10 +206,8 @@ impl TurnRecorder {
         if let Some(dir) = guard.as_ref() {
             return Ok(dir.clone());
         }
-        let dir = std::env::temp_dir().join(format!(
-            "xgrass-workspace-changes-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xgrass-workspace-changes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("create {}: {error}", dir.display()))?;
         *guard = Some(dir.clone());
@@ -252,31 +249,23 @@ impl TurnRecorder {
         };
         if let Some(git) = git {
             match self.scratch_dir() {
-                Ok(scratch) => {
-                    match locate_git_workspace(&git, &canonical_cwd, &scratch).await {
-                        Ok(Some(workspace)) => {
-                            match snapshot_tree(&git, &workspace).await {
-                                Ok(tree) => {
-                                    active.baseline_tree = Some(tree);
-                                    active.repo = Some(RepoState { workspace });
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        "workspace-changes: baseline snapshot failed: {error}"
-                                    );
-                                    active.snapshot_failed = true;
-                                }
-                            }
+                Ok(scratch) => match locate_git_workspace(&git, &canonical_cwd, &scratch).await {
+                    Ok(Some(workspace)) => match snapshot_tree(&git, &workspace).await {
+                        Ok(tree) => {
+                            active.baseline_tree = Some(tree);
+                            active.repo = Some(RepoState { workspace });
                         }
-                        Ok(None) => {}
                         Err(error) => {
-                            tracing::warn!(
-                                "workspace-changes: locate git workspace failed: {error}"
-                            );
+                            tracing::warn!("workspace-changes: baseline snapshot failed: {error}");
                             active.snapshot_failed = true;
                         }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!("workspace-changes: locate git workspace failed: {error}");
+                        active.snapshot_failed = true;
                     }
-                }
+                },
                 Err(error) => {
                     tracing::warn!("workspace-changes: scratch directory failed: {error}");
                     active.snapshot_failed = true;
@@ -536,9 +525,7 @@ async fn build_git_file(
     if let Some(blob) = after_blob {
         after_bytes = Some(blob_bytes(git, &repo.workspace, &blob.oid).await?);
     }
-    let binary = before_bytes
-        .as_deref()
-        .is_some_and(is_binary_bytes)
+    let binary = before_bytes.as_deref().is_some_and(is_binary_bytes)
         || after_bytes.as_deref().is_some_and(is_binary_bytes);
     if binary {
         return Ok(changed_file(
@@ -645,7 +632,12 @@ fn changed_file(
 ) -> WorkspaceChangedFile {
     WorkspaceChangedFile {
         path: durable_path_of(absolute, &active.canonical_cwd),
-        display: display_path_of(absolute, &active.canonical_cwd, root, active.home.as_deref()),
+        display: display_path_of(
+            absolute,
+            &active.canonical_cwd,
+            root,
+            active.home.as_deref(),
+        ),
         added,
         deleted,
         binary,

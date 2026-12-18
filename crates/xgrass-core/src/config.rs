@@ -78,6 +78,10 @@ pub struct Config {
     pub workdir: PathBuf,
     /// SQLite database + agent state. Defaults to `~/.xgrass-chat`.
     pub data_dir: PathBuf,
+    /// Optional release-app root override (tests/embedding). Production leaves
+    /// this `None`, which resolves to `$XGRASS_HOME/apps` — never
+    /// `XGRASS_DATA_DIR`, which may point at a fallback writable directory.
+    pub apps_root: Option<PathBuf>,
     pub port: u16,
     /// Web search backend: empty/`off`, `bocha`, `brave`, `deepseek` or
     /// `duckduckgo`. Saved settings always overwrite this.
@@ -183,6 +187,7 @@ impl Config {
             permission,
             workdir,
             data_dir,
+            apps_root: None,
             port,
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
@@ -205,6 +210,15 @@ impl Config {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("xgrass.db")
+    }
+
+    /// Release app install root. Production resolves `$XGRASS_HOME/apps`
+    /// exactly, independent of any `XGRASS_DATA_DIR` fallback.
+    pub fn app_release_root(&self) -> Result<PathBuf, String> {
+        match &self.apps_root {
+            Some(path) => Ok(path.clone()),
+            None => Ok(xgrass_home()?.join("apps")),
+        }
     }
 
     /// Attachment copies sent with a user message.
@@ -262,7 +276,11 @@ fn dir_is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".xgrass-write-{}", std::process::id()));
+    let probe = dir.join(format!(
+        ".xgrass-write-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     match std::fs::write(&probe, b"ok") {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
@@ -425,6 +443,7 @@ mod tests {
             permission: xgrass_sandbox::SandboxMode::default(),
             workdir,
             data_dir,
+            apps_root: None,
             port: 0,
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),

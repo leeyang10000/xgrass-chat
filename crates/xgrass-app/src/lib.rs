@@ -1,0 +1,29 @@
+//! Standalone Xgrass apps platform library.
+//!
+//! `xgrass-app` owns the stable app manifest / DTO contracts, dual-channel
+//! catalog, atomic package install/export/import, service runtime with process
+//! tree cleanup, the loopback gateway and the SQLite WAL app inbox. It never
+//! depends on the chat core, harness, sandbox or either shell.
+
+mod catalog;
+mod error;
+mod gateway;
+mod inbox;
+mod manifest;
+mod package;
+mod runtime;
+mod types;
+
+pub use catalog::{AppConfig, AppManager};
+pub use error::{codes, AppError};
+pub use inbox::AppInbox;
+pub use manifest::{
+    parse_manifest_str, read_manifest_file, service_order, validate_id, validate_loopback_url,
+    validate_manifest, validate_relative, AppManifest, McpSpec, ParsedManifest, ScriptsSpec,
+    ServiceRuntime, ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
+};
+pub use types::{
+    AppCapabilities, AppChannel, AppDiagnostic, AppEvent, AppExportResult, AppKey, AppListPayload,
+    AppMcpCapability, AppMessageInput, AppMessageRecord, AppOpenRecord, AppSkillCapability,
+    AppStatus, AppSummary, InstallRoot, TaskContext,
+};

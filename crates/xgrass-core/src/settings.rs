@@ -291,6 +291,8 @@ pub struct Settings {
     /// Replies kept visible in a folded turn: `all` or `final`; absent means
     /// all.
     pub folded_replies: Option<String>,
+    /// AppPane width split ratio (0.25–0.75); absent means 0.5.
+    pub app_split_ratio: Option<f64>,
 }
 
 impl Settings {
@@ -378,6 +380,11 @@ impl Settings {
         if let Some(value) = nonempty(&patch.folded_replies) {
             if matches!(value.as_str(), "all" | "final") {
                 self.folded_replies = Some(value);
+            }
+        }
+        if let Some(ratio) = patch.app_split_ratio {
+            if ratio.is_finite() {
+                self.app_split_ratio = Some(ratio.clamp(0.25, 0.75));
             }
         }
 
@@ -634,6 +641,14 @@ impl Settings {
             Some("final") => "final",
             _ => "all",
         }
+    }
+
+    /// AppPane split ratio clamped to 25%–75%, defaulting to 50%.
+    pub fn app_split_ratio_value(&self) -> f64 {
+        self.app_split_ratio
+            .filter(|ratio| ratio.is_finite())
+            .map(|ratio| ratio.clamp(0.25, 0.75))
+            .unwrap_or(0.5)
     }
 
     pub fn provider_views(&self) -> Vec<ProviderView> {
@@ -1086,6 +1101,7 @@ mod tests {
             permission: SandboxMode::default(),
             workdir: dir.to_path_buf(),
             data_dir: dir.join("data"),
+            apps_root: None,
             port: 0,
             web_search_provider: String::new(),
             web_search_mode: "balanced".into(),
@@ -2171,6 +2187,40 @@ mod tests {
             loaded.cua_always_allow_apps,
             vec!["C:\\Windows\\notepad.exe".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_split_ratio_defaults_clamps_and_round_trips() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.app_split_ratio_value(), 0.5);
+        settings.merge(Settings {
+            app_split_ratio: Some(0.62),
+            ..Settings::default()
+        });
+        assert_eq!(settings.app_split_ratio_value(), 0.62);
+        settings.merge(Settings {
+            app_split_ratio: Some(0.99),
+            ..Settings::default()
+        });
+        assert_eq!(settings.app_split_ratio_value(), 0.75);
+        settings.merge(Settings {
+            app_split_ratio: Some(0.01),
+            ..Settings::default()
+        });
+        assert_eq!(settings.app_split_ratio_value(), 0.25);
+        // A non-finite patch is ignored instead of poisoning the ratio.
+        settings.merge(Settings {
+            app_split_ratio: Some(f64::NAN),
+            ..Settings::default()
+        });
+        assert_eq!(settings.app_split_ratio_value(), 0.25);
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        Settings::save(&db, &settings).unwrap();
+        let loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.app_split_ratio_value(), 0.25);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

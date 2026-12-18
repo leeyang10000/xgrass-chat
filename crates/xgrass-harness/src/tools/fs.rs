@@ -936,8 +936,14 @@ mod tests {
         }
         let text = std::fs::read_to_string(dir.join("shared.txt")).unwrap();
         for index in 0..24 {
-            assert!(text.contains(&format!("line-{index}-new")), "lost edit {index}");
-            assert!(!text.contains(&format!("line-{index}-old")), "stale line {index}");
+            assert!(
+                text.contains(&format!("line-{index}-new")),
+                "lost edit {index}"
+            );
+            assert!(
+                !text.contains(&format!("line-{index}-old")),
+                "stale line {index}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -966,7 +972,10 @@ mod tests {
         }
         let text = std::fs::read_to_string(dir.join("table.txt")).unwrap();
         for index in 0..12 {
-            assert!(text.contains(&format!("row-{index}-new")), "lost patch {index}");
+            assert!(
+                text.contains(&format!("row-{index}-new")),
+                "lost patch {index}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

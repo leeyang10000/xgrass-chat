@@ -197,10 +197,7 @@ struct Lease {
 }
 
 impl CuaShared {
-    fn new(
-        approvals: ApprovalRegistry,
-        events: tokio::sync::broadcast::Sender<ChatEvent>,
-    ) -> Self {
+    fn new(approvals: ApprovalRegistry, events: tokio::sync::broadcast::Sender<ChatEvent>) -> Self {
         Self {
             approvals,
             events,
@@ -259,10 +256,7 @@ impl CuaShared {
     }
 
     fn revoke_persistent(&self) {
-        self.always_allow
-            .lock()
-            .expect("cua allow lock")
-            .clear();
+        self.always_allow.lock().expect("cua allow lock").clear();
         self.write_allow_list(Vec::new());
     }
 
@@ -1577,13 +1571,9 @@ mod tests {
     #[test]
     fn learn_apps_reads_list_windows_app_name() {
         let shared = test_shared();
-        shared.learn_apps(
-            r#"{"windows":[{"pid":7,"app_name":"Calculator","title":"Calculator"}]}"#,
-        );
-        assert_eq!(
-            shared.identity(&json!({ "pid": 7 })),
-            "Calculator (pid 7)"
-        );
+        shared
+            .learn_apps(r#"{"windows":[{"pid":7,"app_name":"Calculator","title":"Calculator"}]}"#);
+        assert_eq!(shared.identity(&json!({ "pid": 7 })), "Calculator (pid 7)");
     }
 
     #[test]

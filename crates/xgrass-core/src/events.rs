@@ -215,6 +215,24 @@ pub enum ChatEvent {
         server: String,
         tools: Vec<String>,
     },
+    /// The user opened an app UI. `app` is one `AppOpenRecord` (summary + the
+    /// gateway URL the iframe may load).
+    AppOpen {
+        app: Value,
+    },
+    /// Catalog refresh for the Launchpad: `apps` is an array of `AppSummary`.
+    AppList {
+        apps: Value,
+    },
+    /// One app-to-lead message, already attached to the assistant row as an
+    /// `appMessages` record; `message` is one `AppMessageRecord`.
+    AppMessage {
+        message: Value,
+    },
+    /// An app's install/run status changed; `app` is one `AppSummary`.
+    AppStateChanged {
+        app: Value,
+    },
     TurnStart {
         turn: u64,
     },
@@ -317,5 +335,126 @@ impl ChatEvent {
         serde_json::to_string(self).unwrap_or_else(|_| {
             "{\"type\":\"error\",\"message\":\"event serialization failed\"}".to_string()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use xgrass_app::{AppChannel, AppKey, AppMessageRecord, AppOpenRecord, AppStatus, AppSummary};
+
+    fn app_summary() -> AppSummary {
+        AppSummary {
+            key: "dev:7:demo".into(),
+            id: "demo".into(),
+            name: "Demo".into(),
+            version: "0.1.0".into(),
+            description: "fixture".into(),
+            icon: Some("🧪".into()),
+            category: Some("tools".into()),
+            channel: AppChannel::Dev,
+            task_id: Some(7),
+            status: AppStatus::Running,
+            error: None,
+            diagnostics: vec!["inferred".into()],
+            ui_type: "static".into(),
+            services: vec!["web".into()],
+            mcp_servers: vec!["tools".into()],
+            skills: vec!["skills/helper/SKILL.md".into()],
+            path: "tasks/7/apps/demo".into(),
+        }
+    }
+
+    #[test]
+    fn app_events_use_kebab_case_tags_and_round_trip_snake_case_fields() {
+        let summary = app_summary();
+        let open = ChatEvent::AppOpen {
+            app: serde_json::to_value(AppOpenRecord {
+                app: summary.clone(),
+                url: "http://127.0.0.1:4567/apps/dev/7/demo/ui/ui/index.html".into(),
+            })
+            .unwrap(),
+        };
+        let value: Value = serde_json::from_str(&open.to_json()).unwrap();
+        assert_eq!(value["type"], "app-open");
+        assert_eq!(
+            value["app"]["url"],
+            "http://127.0.0.1:4567/apps/dev/7/demo/ui/ui/index.html"
+        );
+        assert_eq!(value["app"]["app"]["key"], "dev:7:demo");
+        assert_eq!(value["app"]["app"]["taskId"], 7);
+        assert_eq!(value["app"]["app"]["channel"], "dev");
+        assert_eq!(value["app"]["app"]["uiType"], "static");
+        assert_eq!(value["app"]["app"]["mcpServers"][0], "tools");
+        let round: ChatEvent = serde_json::from_str(&open.to_json()).unwrap();
+        assert!(matches!(round, ChatEvent::AppOpen { .. }));
+
+        let list = ChatEvent::AppList {
+            apps: serde_json::to_value(vec![summary.clone()]).unwrap(),
+        };
+        let value: Value = serde_json::from_str(&list.to_json()).unwrap();
+        assert_eq!(value["type"], "app-list");
+        assert_eq!(value["apps"][0]["key"], "dev:7:demo");
+
+        let record = AppMessageRecord {
+            id: "m1".into(),
+            app_key: "dev:7:demo".into(),
+            app_id: "demo".into(),
+            app_name: "Demo".into(),
+            app_icon: None,
+            app_channel: AppChannel::Dev,
+            app_task_id: Some(7),
+            text: "hello".into(),
+            markdown: Some("**hello**".into()),
+            metadata: Some(json!({ "job": 3 })),
+            timestamp: 42,
+        };
+        let message = ChatEvent::AppMessage {
+            message: serde_json::to_value(&record).unwrap(),
+        };
+        let value: Value = serde_json::from_str(&message.to_json()).unwrap();
+        assert_eq!(value["type"], "app-message");
+        assert_eq!(value["message"]["appKey"], "dev:7:demo");
+        assert_eq!(value["message"]["text"], "hello");
+        let round: ChatEvent = serde_json::from_str(&message.to_json()).unwrap();
+        let ChatEvent::AppMessage { message: round } = round else {
+            panic!("expected app-message");
+        };
+        let record_back: AppMessageRecord = serde_json::from_value(round).unwrap();
+        assert_eq!(record_back, record);
+
+        let changed = ChatEvent::AppStateChanged {
+            app: serde_json::to_value(&summary).unwrap(),
+        };
+        let value: Value = serde_json::from_str(&changed.to_json()).unwrap();
+        assert_eq!(value["type"], "app-state-changed");
+        assert_eq!(value["app"]["status"], "running");
+
+        // App keys are frozen stable strings.
+        assert_eq!(
+            AppKey::parse("release:demo").unwrap().as_string(),
+            "release:demo"
+        );
+        assert_eq!(
+            AppKey::parse("dev:7:demo").unwrap().as_string(),
+            "dev:7:demo"
+        );
+        assert!(AppKey::parse("dev:x:demo").is_err());
+    }
+
+    #[test]
+    fn existing_events_keep_their_wire_shape() {
+        let event = ChatEvent::TextDelta { delta: "hi".into() };
+        let value: Value = serde_json::from_str(&event.to_json()).unwrap();
+        assert_eq!(value["type"], "text-delta");
+        assert_eq!(value["delta"], "hi");
+        let event = ChatEvent::McpToolsLoaded {
+            server: "docs".into(),
+            tools: vec!["search".into()],
+        };
+        let value: Value = serde_json::from_str(&event.to_json()).unwrap();
+        assert_eq!(value["type"], "mcp-tools-loaded");
+        assert_eq!(value["server"], "docs");
     }
 }

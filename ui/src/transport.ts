@@ -1,6 +1,12 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AppExportBytes,
+  AppExportResult,
+  AppListPayload,
+  AppMessageRecord,
+  AppOpenRecord,
+  AppSummary,
   AppearanceInput,
   AttachmentInput,
   ChatEvent,
@@ -73,6 +79,25 @@ export async function toAttachmentInputs(files: File[]): Promise<AttachmentInput
       data: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
     })),
   );
+}
+
+/** Base64 bytes for a shell-selected zip/app package file. */
+export async function fileToBase64(file: File): Promise<string> {
+  return bytesToBase64(new Uint8Array(await file.arrayBuffer()));
+}
+
+function downloadBase64Zip(fileName: string, data: string): void {
+  if (typeof document === "undefined") return;
+  const bytes = base64ToBytes(data);
+  const blob = new Blob([bytes], { type: "application/zip" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName || "app.zip";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const transport = {
@@ -499,6 +524,113 @@ export const transport = {
     return request("/api/appearance", {
       method: "POST",
       body: JSON.stringify(appearance),
+    });
+  },
+
+  async appsList(): Promise<AppListPayload> {
+    if (isTauri) return invoke<AppListPayload>("apps_list");
+    return request<AppListPayload>("/api/apps");
+  },
+
+  async appsGet(key: string): Promise<AppSummary> {
+    if (isTauri) return invoke<AppSummary>("apps_get", { key });
+    return request<AppSummary>("/api/apps/get", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  async appsStart(key: string): Promise<AppSummary> {
+    if (isTauri) return invoke<AppSummary>("apps_start", { key });
+    return request<AppSummary>("/api/apps/start", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  async appsStop(key: string): Promise<AppSummary> {
+    if (isTauri) return invoke<AppSummary>("apps_stop", { key });
+    return request<AppSummary>("/api/apps/stop", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  async appsOpen(key: string): Promise<AppOpenRecord> {
+    if (isTauri) return invoke<AppOpenRecord>("apps_open", { key });
+    return request<AppOpenRecord>("/api/apps/open", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  /** Closing the right pane never stops the app runtime. */
+  async appsClose(key: string): Promise<void> {
+    if (isTauri) {
+      await invoke("apps_close", { key });
+      return;
+    }
+    await request("/api/apps/close", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    });
+  },
+
+  async appsInstallZip(
+    data: string,
+    taskId?: number,
+  ): Promise<AppSummary> {
+    if (isTauri) {
+      return invoke<AppSummary>("apps_install_zip", { data, taskId });
+    }
+    return request<AppSummary>("/api/apps/install-zip", {
+      method: "POST",
+      body: JSON.stringify({ data, taskId }),
+    });
+  },
+
+  async appsExportZip(key: string): Promise<AppExportResult> {
+    if (isTauri) {
+      return invoke<AppExportResult>("apps_export_zip", { key });
+    }
+    const payload = await request<AppExportBytes>("/api/apps/export-zip", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    });
+    downloadBase64Zip(payload.fileName, payload.data);
+    return { key, fileName: payload.fileName, destination: payload.fileName };
+  },
+
+  async appsUninstall(
+    key: string,
+    purgeData = false,
+  ): Promise<AppSummary> {
+    if (isTauri) {
+      return invoke<AppSummary>("apps_uninstall", { key, purgeData });
+    }
+    return request<AppSummary>("/api/apps/uninstall", {
+      method: "POST",
+      body: JSON.stringify({ key, purgeData }),
+    });
+  },
+
+  async appsSendMessage(
+    key: string,
+    text: string,
+    markdown?: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<AppMessageRecord> {
+    if (isTauri) {
+      return invoke<AppMessageRecord>("apps_send_message", {
+        key,
+        text,
+        markdown,
+        metadata,
+      });
+    }
+    return request<AppMessageRecord>("/api/apps/send-message", {
+      method: "POST",
+      body: JSON.stringify({ key, text, markdown, metadata }),
     });
   },
 

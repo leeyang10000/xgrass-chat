@@ -27,6 +27,7 @@ import { PresentedFiles } from "./PresentedFiles";
 import { ChangedFiles } from "./ChangedFiles";
 import { TaskCard as TaskCardView } from "./TaskCard";
 import { TaskReportCard as TaskReportCardView } from "./TaskReportCard";
+import { AppMessageCard } from "./AppMessageCard";
 import {
   MessageActions,
   ProcessGroupHeader,
@@ -457,6 +458,14 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
+      {(entry.appMessages?.length ?? 0) > 0 ? (
+        <div className="app-message-cards">
+          {(entry.appMessages ?? []).map((message) => (
+            <AppMessageCard key={message.id} message={message} />
+          ))}
+        </div>
+      ) : null}
+
       {aborted ? (
         <div className="stopped-note">
           <span className="stopped-pill">{t("run.aborted")}</span>
@@ -481,6 +490,7 @@ export const AssistantView = memo(function AssistantView({
       stepCount === 0 &&
       entry.taskReports.length === 0 &&
       (entry.workspaceChanges?.length ?? 0) === 0 &&
+      (entry.appMessages?.length ?? 0) === 0 &&
       !entry.workerSummary &&
       !entry.error &&
       !aborted ? (

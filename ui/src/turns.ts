@@ -5,6 +5,7 @@ import {
 } from "./metrics.ts";
 import type { ContextUsage } from "./metrics.ts";
 import type {
+  AppMessageRecord,
   ApprovalAsk,
   AssistantEntry,
   Entry,
@@ -25,6 +26,7 @@ import type {
 } from "./types.ts";
 import { mergePresentedFiles } from "./present.ts";
 import { isTerminalTaskStatus } from "./lib/taskStatus.ts";
+import { mergeAppMessages } from "./apps.ts";
 
 let count = 0;
 
@@ -146,6 +148,47 @@ export function addWorkspaceChanges(
   return { ...assistant, workspaceChanges: [...current, changes] };
 }
 
+/** Attach app message records to this assistant row, deduping repeated events. */
+export function addAppMessages(
+  assistant: AssistantEntry,
+  records: readonly AppMessageRecord[],
+): AssistantEntry {
+  if (records.length === 0) return assistant;
+  const merged = mergeAppMessages(assistant.appMessages, records);
+  if (merged.length === (assistant.appMessages?.length ?? 0)) return assistant;
+  return { ...assistant, appMessages: merged };
+}
+
+/** One live `app-message` event lands on the current assistant row once. */
+export function addAppMessage(
+  assistant: AssistantEntry,
+  record: AppMessageRecord,
+): AssistantEntry {
+  return addAppMessages(assistant, [record]);
+}
+
+/**
+ * Attach one live `app-message` event to the newest assistant row, creating a
+ * settled card-only row when the event arrives without an assistant turn.
+ */
+export function addAppMessageEntry(
+  entries: Entry[],
+  record: AppMessageRecord,
+): Entry[] {
+  const live = liveAssistantIndex(entries);
+  const index = live !== -1 ? live : latestAssistantIndex(entries);
+  if (index === -1) {
+    const assistant = addAppMessage(newAssistant(record.timestamp), record);
+    return [
+      ...entries,
+      { ...assistant, live: false, finalized: true, stopReason: "stop" },
+    ];
+  }
+  const next = [...entries];
+  next[index] = addAppMessage(next[index] as AssistantEntry, record);
+  return next;
+}
+
 /** Register files declared by `present` on the turn that owns the tool call. */
 export function addPresentedFiles(
   assistant: AssistantEntry,
@@ -186,6 +229,7 @@ export function isEmptyAssistant(assistant: AssistantEntry): boolean {
     assistant.taskReports.length === 0 &&
     assistant.presented.length === 0 &&
     (assistant.workspaceChanges?.length ?? 0) === 0 &&
+    (assistant.appMessages?.length ?? 0) === 0 &&
     !assistant.workerSummary &&
     assistant.citations.length === 0 &&
     !assistant.error

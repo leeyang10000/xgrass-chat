@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
 use crate::schedule::ScheduleRecord;
+use xgrass_app::AppMessageRecord;
 use xgrass_harness::llm::{ContentBlock, Message};
 
 fn is_false(value: &bool) -> bool {
@@ -215,6 +216,10 @@ enum TranscriptItem {
         /// preceding assistant reply in the child transcript.
         #[serde(skip_serializing_if = "Option::is_none")]
         worker_summary: Option<WorkerSummaryView>,
+        /// App-to-lead messages delivered with this turn, shown as
+        /// `AppMessageCard`; absent in older histories.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        app_messages: Vec<AppMessageRecord>,
     },
 }
 
@@ -523,6 +528,7 @@ fn transcript_items(
                 task_report: None,
                 workspace_changes: None,
                 worker_summary: Some(summary),
+                app_messages: Vec::new(),
             });
             let index = items.len() - 1;
             last_round_assistant = Some(index);
@@ -690,6 +696,7 @@ fn transcript_items(
                         .filter(|value| !value.is_null())
                         .cloned(),
                     worker_summary: None,
+                    app_messages: Vec::new(),
                 });
                 let index = items.len() - 1;
                 if turn > 0 {
@@ -741,6 +748,71 @@ fn transcript_items(
                 }
             }
             _ => {}
+        }
+    }
+
+    // App messages are log-only `app/messages` entries appended after the
+    // turn. Attach each record to that turn's assistant row (`appMessages`),
+    // deduplicating repeated events by message id. A turn that failed before
+    // producing a reply still gets a synthetic assistant row for its cards.
+    for event in events {
+        if event.kind != "app/messages" {
+            continue;
+        }
+        let Some(raw) = event.data.get("messages").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut records: Vec<AppMessageRecord> = Vec::new();
+        for value in raw {
+            let Ok(record) = serde_json::from_value::<AppMessageRecord>(value.clone()) else {
+                continue;
+            };
+            if record.id.is_empty() || !records.iter().all(|existing| existing.id != record.id) {
+                continue;
+            }
+            records.push(record);
+        }
+        if records.is_empty() {
+            continue;
+        }
+        let turn = event
+            .data
+            .get("turn")
+            .and_then(Value::as_u64)
+            .filter(|turn| *turn > 0);
+        let mut target = match turn {
+            Some(turn) => last_assistant_by_turn.get(&turn).copied(),
+            None => last_assistant,
+        };
+        if target.is_none() && summary_in_page(event.seq) {
+            items.push(TranscriptItem::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                timestamp: event.time,
+                tools: Vec::new(),
+                stop_reason: "stop".into(),
+                error: None,
+                usage: None,
+                task_report: None,
+                workspace_changes: None,
+                worker_summary: None,
+                app_messages: Vec::new(),
+            });
+            let index = items.len() - 1;
+            if let Some(turn) = turn {
+                last_assistant_by_turn.insert(turn, index);
+            }
+            last_assistant = Some(index);
+            target = Some(index);
+        }
+        if let Some(index) = target {
+            if let Some(TranscriptItem::Assistant { app_messages, .. }) = items.get_mut(index) {
+                for record in records {
+                    if app_messages.iter().all(|existing| existing.id != record.id) {
+                        app_messages.push(record);
+                    }
+                }
+            }
         }
     }
 
@@ -1551,7 +1623,10 @@ mod tests {
             }),
         )];
         let built = build(&parent, &[0], &[]);
-        assert_eq!(built["messages"][0]["workspaceChanges"]["files"][0]["path"], "tank.html");
+        assert_eq!(
+            built["messages"][0]["workspaceChanges"]["files"][0]["path"],
+            "tank.html"
+        );
         assert_eq!(built["messages"][0]["workspaceChanges"]["added"], 503);
 
         // Child transcript: log-only workspace/changes attaches to its turn.
@@ -1574,8 +1649,14 @@ mod tests {
             event(2, "workspace/changes", changes),
         ];
         let built = build(&child, &[0, 1], &[]);
-        assert_eq!(built["messages"][1]["workspaceChanges"]["files"][0]["display"], "tank.html");
-        assert_eq!(built["messages"][1]["workspaceChanges"]["files"][0]["added"], 503);
+        assert_eq!(
+            built["messages"][1]["workspaceChanges"]["files"][0]["display"],
+            "tank.html"
+        );
+        assert_eq!(
+            built["messages"][1]["workspaceChanges"]["files"][0]["added"],
+            503
+        );
     }
 
     #[test]
@@ -2198,5 +2279,137 @@ mod tests {
         assert_eq!(messages[1]["text"], "");
         assert_eq!(messages[1]["workerSummary"]["title"], "Only report");
         assert_eq!(messages[1]["workerSummary"]["summary"], "All done.");
+    }
+
+    fn app_record(id: &str, key: &str, channel: &str) -> Value {
+        json!({
+            "id": id,
+            "appKey": key,
+            "appId": "demo",
+            "appName": "Demo App",
+            "appChannel": channel,
+            "appTaskId": if channel == "dev" { Some(7) } else { None },
+            "text": format!("message {id}"),
+            "markdown": format!("**message {id}**"),
+            "metadata": { "n": 1 },
+            "timestamp": 1_700_000_000_000i64,
+        })
+    }
+
+    #[test]
+    fn app_messages_replay_on_the_assistant_row_and_dedupe_repeated_events() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("run app")).unwrap(),
+            ),
+            event(
+                1,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("Acknowledged.")],
+                        "p",
+                        "m",
+                    ),
+                }),
+            ),
+            event(
+                2,
+                "app/messages",
+                json!({
+                    "turn": 1,
+                    "messages": [
+                        app_record("m1", "dev:7:demo", "dev"),
+                        app_record("m1", "dev:7:demo", "dev"),
+                        app_record("m2", "release:demo", "release"),
+                        { "broken": true }
+                    ]
+                }),
+            ),
+            // A repeated event (for example replayed after reconnect) must not
+            // duplicate cards.
+            event(
+                3,
+                "app/messages",
+                json!({
+                    "turn": 1,
+                    "messages": [
+                        app_record("m2", "release:demo", "release"),
+                        app_record("m3", "dev:7:demo", "dev")
+                    ]
+                }),
+            ),
+        ];
+        let built = build_latest(&events, &[]);
+        let messages = built["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["role"], "assistant");
+        let cards = messages[1]["appMessages"].as_array().unwrap();
+        let ids: Vec<&str> = cards.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3"]);
+        assert_eq!(cards[0]["appKey"], "dev:7:demo");
+        assert_eq!(cards[0]["appName"], "Demo App");
+        assert_eq!(cards[0]["appChannel"], "dev");
+        assert_eq!(cards[1]["appChannel"], "release");
+        assert_eq!(cards[0]["markdown"], "**message m1**");
+    }
+
+    #[test]
+    fn app_messages_get_a_synthetic_row_when_no_assistant_reply_exists() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("run app")).unwrap(),
+            ),
+            event(
+                1,
+                "app/messages",
+                json!({
+                    "turn": 1,
+                    "messages": [app_record("m1", "release:demo", "release")]
+                }),
+            ),
+        ];
+        let built = build_latest(&events, &[]);
+        let messages = built["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["text"], "");
+        assert_eq!(messages[1]["appMessages"][0]["id"], "m1");
+    }
+
+    #[test]
+    fn old_histories_omit_app_messages_and_stay_readable() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("hello")).unwrap(),
+            ),
+            event(
+                1,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("Hi.")],
+                        "p",
+                        "m",
+                    ),
+                }),
+            ),
+        ];
+        let built = build_latest(&events, &[]);
+        let messages = built["messages"].as_array().unwrap();
+        assert!(messages[1].get("appMessages").is_none());
+        assert_eq!(messages[1]["text"], "Hi.");
     }
 }

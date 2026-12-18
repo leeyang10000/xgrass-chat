@@ -1,0 +1,166 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { transport } from "./transport.ts";
+
+interface FetchCall {
+  url: string;
+  method: string;
+  body: unknown;
+}
+
+function installFetchMock(
+  respond: (call: FetchCall) => { status?: number; body: unknown },
+): FetchCall[] {
+  const calls: FetchCall[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call: FetchCall = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+    };
+    calls.push(call);
+    const result = respond(call);
+    return new Response(JSON.stringify(result.body), {
+      status: result.status ?? 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  cleanupFetch = () => {
+    globalThis.fetch = original;
+  };
+  return calls;
+}
+
+let cleanupFetch: (() => void) | null = null;
+
+test.afterEach(() => {
+  cleanupFetch?.();
+  cleanupFetch = null;
+});
+
+test("http transport maps every app method to its management route", async () => {
+  const summary = {
+    key: "dev:7:demo",
+    id: "demo",
+    name: "Demo",
+    version: "0.1.0",
+    description: "",
+    channel: "dev",
+    taskId: 7,
+    status: "stopped",
+    uiType: "static",
+    path: "tasks/7/apps/demo",
+  };
+  const openRecord = {
+    app: summary,
+    url: "http://127.0.0.1:9999/apps/dev/7/demo/ui/ui/index.html",
+  };
+  const message = {
+    id: "m1",
+    appKey: "dev:7:demo",
+    appId: "demo",
+    appName: "Demo",
+    appChannel: "dev",
+    text: "hello",
+    timestamp: 1,
+  };
+  const calls = installFetchMock((call) => {
+    if (call.url === "/api/apps") {
+      return { body: { apps: [summary], diagnostics: [] } };
+    }
+    if (call.url === "/api/apps/export-zip") {
+      return { body: { fileName: "demo-0.1.0.zip", data: "UEs=" } };
+    }
+    if (call.url === "/api/apps/send-message") {
+      return { body: message };
+    }
+    if (call.url === "/api/apps/close") {
+      return { body: { ok: true } };
+    }
+    if (call.url === "/api/apps/appearance") {
+      return { body: { appSplitRatio: 0.6 } };
+    }
+    if (call.url === "/api/apps/install-zip") {
+      return { body: summary };
+    }
+    if (call.url === "/api/apps/open") {
+      return { body: openRecord };
+    }
+    return { body: summary };
+  });
+
+  const list = await transport.appsList();
+  assert.equal(list.apps[0].key, "dev:7:demo");
+  assert.equal(calls[0].method, "GET");
+
+  const got = await transport.appsGet("dev:7:demo");
+  assert.equal(got.name, "Demo");
+  assert.deepEqual(calls[1], {
+    url: "/api/apps/get",
+    method: "POST",
+    body: { key: "dev:7:demo" },
+  });
+
+  const started = await transport.appsStart("dev:7:demo");
+  assert.equal(started.key, "dev:7:demo");
+  assert.equal(calls[2].url, "/api/apps/start");
+
+  const stopped = await transport.appsStop("dev:7:demo");
+  assert.equal(stopped.key, "dev:7:demo");
+  assert.equal(calls[3].url, "/api/apps/stop");
+
+  const opened = await transport.appsOpen("dev:7:demo");
+  assert.equal(opened.url, openRecord.url);
+  assert.deepEqual(calls[4].body, { key: "dev:7:demo" });
+  assert.equal(calls[4].url, "/api/apps/open");
+
+  await transport.appsClose("dev:7:demo");
+  assert.deepEqual(calls[5].body, { key: "dev:7:demo" });
+  assert.equal(calls[5].url, "/api/apps/close");
+
+  const installed = await transport.appsInstallZip("UEs=", 7);
+  assert.equal(installed.key, "dev:7:demo");
+  assert.deepEqual(calls[6].body, { data: "UEs=", taskId: 7 });
+  assert.equal(calls[6].url, "/api/apps/install-zip");
+
+  const exported = await transport.appsExportZip("dev:7:demo");
+  assert.equal(exported.fileName, "demo-0.1.0.zip");
+  assert.deepEqual(calls[7].body, { key: "dev:7:demo" });
+  assert.equal(calls[7].url, "/api/apps/export-zip");
+
+  const uninstalled = await transport.appsUninstall("dev:7:demo", true);
+  assert.equal(uninstalled.key, "dev:7:demo");
+  assert.deepEqual(calls[8].body, { key: "dev:7:demo", purgeData: true });
+  assert.equal(calls[8].url, "/api/apps/uninstall");
+
+  const sent = await transport.appsSendMessage(
+    "dev:7:demo",
+    "hello",
+    "**hello**",
+    { job: 1 },
+  );
+  assert.equal(sent.id, "m1");
+  assert.deepEqual(calls[9].body, {
+    key: "dev:7:demo",
+    text: "hello",
+    markdown: "**hello**",
+    metadata: { job: 1 },
+  });
+  assert.equal(calls[9].url, "/api/apps/send-message");
+
+  await transport.saveAppearance({ appSplitRatio: 0.6 });
+  assert.equal(calls[10].url, "/api/appearance");
+  assert.deepEqual(calls[10].body, { appSplitRatio: 0.6 });
+});
+
+test("http transport surfaces structured backend error strings", async () => {
+  installFetchMock(() => ({
+    status: 400,
+    body: { error: "task_required: dev apps need a task" },
+  }));
+  await assert.rejects(
+    () => transport.appsInstallZip("UEs="),
+    /task_required: dev apps need a task/,
+  );
+});

@@ -1,0 +1,844 @@
+//! App manifest model, parsing and validation.
+//!
+//! The JSON document uses camelCase keys (`waitFor`, `dependsOn`, `timeoutMs`)
+//! and rejects unknown fields so typos fail loudly instead of being ignored.
+//! `channel` is required for new apps; catalog scans and legacy packages may
+//! infer it from the target install root and surface that as a diagnostic.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{codes, AppError};
+use crate::types::AppChannel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiKind {
+    Static,
+    Url,
+}
+
+impl UiKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Url => "url",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiSpec {
+    #[serde(rename = "type")]
+    pub kind: UiKind,
+    pub entry: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceRuntime {
+    Python,
+    Node,
+    Command,
+}
+
+impl ServiceRuntime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Node => "node",
+            Self::Command => "command",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitForKind {
+    #[default]
+    Tcp,
+    Http,
+}
+
+fn default_wait_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WaitForSpec {
+    #[serde(rename = "type", default)]
+    pub kind: WaitForKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default = "default_wait_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceSpec {
+    pub id: String,
+    pub runtime: ServiceRuntime,
+    /// Script path relative to the app root, or the program name for
+    /// `runtime = "command"`.
+    pub script: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for: Option<WaitForSpec>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpSpec {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Whether the app runtime owns this stdio server. Version 1 only supports
+    /// runtime-managed servers, so `false` is rejected explicitly.
+    #[serde(default = "default_true")]
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Filled in by validation; `None` before parsing means legacy inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<AppChannel>,
+    pub ui: UiSpec,
+    #[serde(default)]
+    pub services: Vec<ServiceSpec>,
+    #[serde(default)]
+    pub mcp: Vec<McpSpec>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub scripts: ScriptsSpec,
+}
+
+impl AppManifest {
+    pub fn resolved_channel(&self) -> Option<AppChannel> {
+        self.channel
+    }
+}
+
+/// Result of parsing one manifest with optional channel inference.
+#[derive(Debug, Clone)]
+pub struct ParsedManifest {
+    pub manifest: AppManifest,
+    pub channel: AppChannel,
+    pub diagnostics: Vec<String>,
+}
+
+/// Parse a manifest from text. `inferred_channel` is supplied by catalog scans
+/// and directory installs; import from zip passes `None` so a missing channel
+/// cannot be guessed from archive paths.
+pub fn parse_manifest_str(
+    raw: &str,
+    inferred_channel: Option<AppChannel>,
+) -> Result<ParsedManifest, AppError> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut manifest: AppManifest = serde_json::from_str(raw)
+        .map_err(|error| AppError::invalid_manifest(format!("parse app.json: {error}")))?;
+    let mut diagnostics = Vec::new();
+    let channel = match (manifest.channel, inferred_channel) {
+        (Some(declared), Some(inferred)) if declared != inferred => {
+            return Err(AppError::new(
+                codes::INVALID_CHANNEL,
+                format!(
+                    "manifest channel {declared} does not match the install target ({inferred})"
+                ),
+            ));
+        }
+        (Some(declared), _) => declared,
+        (None, Some(inferred)) => {
+            diagnostics.push(format!(
+                "manifest channel is missing; inferred {inferred} from the install path"
+            ));
+            inferred
+        }
+        (None, None) => {
+            return Err(AppError::new(
+                codes::INVALID_CHANNEL,
+                "manifest channel is required (dev or release)",
+            ));
+        }
+    };
+    manifest.channel = Some(channel);
+    validate_manifest(&manifest, channel)?;
+    Ok(ParsedManifest {
+        manifest,
+        channel,
+        diagnostics,
+    })
+}
+
+pub fn read_manifest_file(
+    path: &Path,
+    inferred_channel: Option<AppChannel>,
+) -> Result<ParsedManifest, AppError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|error| AppError::io(format!("read {}", path.display()), error))?;
+    parse_manifest_str(&raw, inferred_channel)
+}
+
+/// Validate the manifest against its resolved channel. Pure lexical checks;
+/// filesystem containment is verified by catalog/package/runtime.
+pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<(), AppError> {
+    validate_id(&manifest.id)?;
+    if manifest.name.trim().is_empty() {
+        return Err(AppError::invalid_manifest(
+            "manifest name must not be empty",
+        ));
+    }
+    if manifest.version.trim().is_empty() {
+        return Err(AppError::invalid_manifest(
+            "manifest version must not be empty",
+        ));
+    }
+    if let Some(declared) = manifest.channel {
+        if declared != channel {
+            return Err(AppError::new(
+                codes::INVALID_CHANNEL,
+                format!(
+                    "manifest channel {declared} does not match the install target ({channel})"
+                ),
+            ));
+        }
+    }
+    match manifest.ui.kind {
+        UiKind::Static => {
+            validate_relative(&manifest.ui.entry, "ui.entry")?;
+        }
+        UiKind::Url => {
+            validate_loopback_url(&manifest.ui.entry, "ui.entry")?;
+        }
+    }
+
+    let mut service_ids = BTreeSet::new();
+    let mut ports = BTreeSet::new();
+    for service in &manifest.services {
+        validate_service_id(&service.id)?;
+        if !service_ids.insert(service.id.clone()) {
+            return Err(AppError::new(
+                codes::DUPLICATE_SERVICE,
+                format!("duplicate service id {:?}", service.id),
+            ));
+        }
+        if service.script.trim().is_empty() {
+            return Err(AppError::invalid_manifest(format!(
+                "service {:?} is missing script",
+                service.id
+            )));
+        }
+        match service.runtime {
+            ServiceRuntime::Python | ServiceRuntime::Node => {
+                validate_relative(&service.script, "service.script")?;
+            }
+            ServiceRuntime::Command => {
+                if looks_like_path(&service.script) {
+                    validate_relative(&service.script, "service.script")?;
+                } else if service.script.contains("..") || service.script.contains('/') {
+                    return Err(AppError::new(
+                        codes::PATH_ESCAPE,
+                        format!(
+                            "service {:?} script {:?} escapes the app root",
+                            service.id, service.script
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(port) = service.port {
+            if port == 0 {
+                return Err(AppError::new(
+                    codes::PORT_CONFLICT,
+                    format!("service {:?} declares invalid port 0", service.id),
+                ));
+            }
+            if !ports.insert(port) {
+                return Err(AppError::new(
+                    codes::PORT_CONFLICT,
+                    format!("port {port} is declared by more than one service"),
+                ));
+            }
+        }
+        if let Some(wait) = &service.wait_for {
+            if wait.timeout_ms == 0 {
+                return Err(AppError::invalid_manifest(format!(
+                    "service {:?} waitFor.timeoutMs must be greater than 0",
+                    service.id
+                )));
+            }
+            if service.port.is_none() {
+                return Err(AppError::invalid_manifest(format!(
+                    "service {:?} needs a port for waitFor",
+                    service.id
+                )));
+            }
+            if wait.kind == WaitForKind::Http {
+                if let Some(path) = wait.path.as_deref() {
+                    if !path.starts_with('/') {
+                        return Err(AppError::invalid_manifest(format!(
+                            "service {:?} waitFor.path must start with '/'",
+                            service.id
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    // Dependency references and cycles.
+    for service in &manifest.services {
+        for dep in &service.depends_on {
+            if !service_ids.contains(dep) {
+                return Err(AppError::invalid_manifest(format!(
+                    "service {:?} depends on unknown service {dep:?}",
+                    service.id
+                )));
+            }
+            if dep == &service.id {
+                return Err(AppError::new(
+                    codes::DEPENDENCY_CYCLE,
+                    format!("service {:?} depends on itself", service.id),
+                ));
+            }
+        }
+    }
+    service_order(&manifest.services)?;
+
+    let mut mcp_names = BTreeSet::new();
+    for server in &manifest.mcp {
+        validate_mcp_name(&server.name)?;
+        if !mcp_names.insert(server.name.clone()) {
+            return Err(AppError::invalid_manifest(format!(
+                "duplicate mcp server name {:?}",
+                server.name
+            )));
+        }
+        if server.command.trim().is_empty() {
+            return Err(AppError::invalid_manifest(format!(
+                "mcp server {:?} is missing command",
+                server.name
+            )));
+        }
+        if !server.managed {
+            return Err(AppError::invalid_manifest(format!(
+                "mcp server {:?} sets managed=false; only runtime-managed stdio MCP servers are supported",
+                server.name
+            )));
+        }
+    }
+    for skill in &manifest.skills {
+        validate_relative(skill, "skills[]")?;
+    }
+    if let Some(script) = &manifest.scripts.install {
+        validate_relative(script, "scripts.install")?;
+    }
+    if let Some(script) = &manifest.scripts.init {
+        validate_relative(script, "scripts.init")?;
+    }
+    Ok(())
+}
+
+/// Validate the app id: lowercase `[a-z0-9][a-z0-9_-]{0,63}`.
+pub fn validate_id(id: &str) -> Result<(), AppError> {
+    let bytes = id.as_bytes();
+    let valid_len = (1..=64).contains(&bytes.len());
+    let first = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest = bytes
+        .get(1..)
+        .unwrap_or_default()
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !(valid_len && first && rest) {
+        return Err(AppError::new(
+            codes::INVALID_ID,
+            format!(
+                "invalid app id {id:?}: use lowercase letters, digits, '_' or '-' (max 64 chars, starting with a letter or digit)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_service_id(id: &str) -> Result<(), AppError> {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return Err(AppError::invalid_manifest("service id must not be empty"));
+    };
+    if !(first.is_ascii_alphanumeric()) {
+        return Err(AppError::invalid_manifest(format!(
+            "invalid service id {id:?}: must start with a letter or digit"
+        )));
+    }
+    if id.len() > 64 || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(AppError::invalid_manifest(format!(
+            "invalid service id {id:?}: use letters, digits, '_' or '-'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mcp_name(name: &str) -> Result<(), AppError> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(AppError::invalid_manifest("mcp name must not be empty"));
+    };
+    if !first.is_ascii_alphanumeric()
+        || name.len() > 64
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(AppError::invalid_manifest(format!(
+            "invalid mcp name {name:?}: use letters, digits, '_' or '-'"
+        )));
+    }
+    Ok(())
+}
+
+fn looks_like_path(raw: &str) -> bool {
+    raw.contains('/') || raw.contains('\\') || raw.starts_with('.')
+}
+
+/// Validate a manifest-relative path and normalize it to `/`-separated path
+/// components. Rejects absolute paths, drive prefixes, `..` and NUL.
+pub fn validate_relative(raw: &str, field: &str) -> Result<PathBuf, AppError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("{field} must be a non-empty relative path"),
+        ));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("{field} {raw:?} must be relative to the app root"),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("{field} {raw:?} must not contain a drive prefix"),
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for part in raw.split(['/', '\\']) {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                return Err(AppError::new(
+                    codes::PATH_ESCAPE,
+                    format!("{field} {raw:?} must not contain '..'"),
+                ))
+            }
+            part if part.contains(':') => {
+                return Err(AppError::new(
+                    codes::PATH_ESCAPE,
+                    format!("{field} {raw:?} contains an invalid path segment"),
+                ))
+            }
+            part => normalized.push(part),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("{field} must name a path inside the app root"),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Validate a UI/url target: only an explicit `http://127.0.0.1[:port]/...`
+/// address is allowed, so an app can never implicitly reach the public web.
+pub fn validate_loopback_url(raw: &str, field: &str) -> Result<(), AppError> {
+    const PREFIX: &str = "http://127.0.0.1";
+    let value = raw.trim();
+    let Some(rest) = value.strip_prefix(PREFIX) else {
+        return Err(AppError::invalid_manifest(format!(
+            "{field} must be an explicit http://127.0.0.1 address"
+        )));
+    };
+    if rest.contains('@')
+        || rest.contains('\\')
+        || rest.chars().any(char::is_whitespace)
+        || rest.contains('#')
+    {
+        return Err(AppError::invalid_manifest(format!(
+            "{field} contains characters that are not allowed in a loopback URL"
+        )));
+    }
+    match rest.chars().next() {
+        None => Ok(()),
+        Some('/') | Some('?') => Ok(()),
+        Some(':') => {
+            let after = &rest[1..];
+            let port_end = after
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after.len());
+            let port = &after[..port_end];
+            if port.is_empty() {
+                return Err(AppError::invalid_manifest(format!(
+                    "{field} has an empty port"
+                )));
+            }
+            let port: u16 = port
+                .parse()
+                .map_err(|_| AppError::invalid_manifest(format!("{field} has an invalid port")))?;
+            if port == 0 {
+                return Err(AppError::invalid_manifest(format!(
+                    "{field} port must not be 0"
+                )));
+            }
+            let after_port = &after[port_end..];
+            if after_port.is_empty() || after_port.starts_with('/') || after_port.starts_with('?') {
+                Ok(())
+            } else {
+                Err(AppError::invalid_manifest(format!(
+                    "{field} must be a loopback URL"
+                )))
+            }
+        }
+        Some(_) => Err(AppError::invalid_manifest(format!(
+            "{field} must be an http://127.0.0.1 address"
+        ))),
+    }
+}
+
+/// Topologically order services by `dependsOn`; ties keep manifest array
+/// order. Returns service indices.
+pub fn service_order(services: &[ServiceSpec]) -> Result<Vec<usize>, AppError> {
+    let index_by_id: BTreeMap<&str, usize> = services
+        .iter()
+        .enumerate()
+        .map(|(index, service)| (service.id.as_str(), index))
+        .collect();
+    let mut indegree = vec![0usize; services.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); services.len()];
+    for (index, service) in services.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for dep in &service.depends_on {
+            let Some(&dep_index) = index_by_id.get(dep.as_str()) else {
+                return Err(AppError::invalid_manifest(format!(
+                    "service {:?} depends on unknown service {dep:?}",
+                    service.id
+                )));
+            };
+            if !seen.insert(dep_index) {
+                continue;
+            }
+            indegree[index] += 1;
+            dependents[dep_index].push(index);
+        }
+    }
+    let mut order = Vec::with_capacity(services.len());
+    let mut emitted = vec![false; services.len()];
+    while order.len() < services.len() {
+        let next = (0..services.len()).find(|&index| !emitted[index] && indegree[index] == 0);
+        let Some(index) = next else {
+            let cycle: Vec<&str> = services
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !emitted[*i])
+                .map(|(_, service)| service.id.as_str())
+                .collect();
+            return Err(AppError::new(
+                codes::DEPENDENCY_CYCLE,
+                format!("service dependency cycle involving: {}", cycle.join(", ")),
+            ));
+        };
+        emitted[index] = true;
+        order.push(index);
+        for &dependent in &dependents[index] {
+            indegree[dependent] = indegree[dependent].saturating_sub(1);
+        }
+    }
+    Ok(order)
+}
+
+/// Resolve a manifest-relative path inside `root`, canonicalizing both and
+/// rejecting symlink/path escapes. When `must_exist` is true the target must
+/// exist and be a file (or directory when `allow_dir`).
+pub(crate) fn resolve_inside(
+    root: &Path,
+    relative: &str,
+    field: &str,
+) -> Result<PathBuf, AppError> {
+    let relative = validate_relative(relative, field)?;
+    let root_canon = std::fs::canonicalize(root)
+        .map_err(|error| AppError::io(format!("resolve {}", root.display()), error))?;
+    let candidate = root_canon.join(&relative);
+    let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
+        AppError::new(
+            codes::PATH_ESCAPE,
+            format!(
+                "{field} {:?} does not resolve inside the app: {error}",
+                relative
+            ),
+        )
+    })?;
+    if !canonical.starts_with(&root_canon) || canonical == root_canon {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("{field} {:?} escapes the app root", relative),
+        ));
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base() -> serde_json::Value {
+        json!({
+            "id": "demo_app",
+            "name": "Demo",
+            "version": "0.1.0",
+            "description": "demo",
+            "channel": "dev",
+            "ui": { "type": "static", "entry": "index.html" }
+        })
+    }
+
+    #[test]
+    fn accepts_a_valid_minimal_manifest() {
+        let parsed = parse_manifest_str(&base().to_string(), Some(AppChannel::Dev)).unwrap();
+        assert_eq!(parsed.channel, AppChannel::Dev);
+        assert_eq!(parsed.manifest.id, "demo_app");
+        assert!(parsed.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_fields_and_unknown_fields() {
+        let mut value = base();
+        value.as_object_mut().unwrap().remove("ui");
+        assert!(parse_manifest_str(&value.to_string(), None).is_err());
+
+        let mut value = base();
+        value["unexpected"] = json!(true);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_MANIFEST);
+    }
+
+    #[test]
+    fn rejects_invalid_ids_and_channels() {
+        for id in ["", "Upper", "../x", "a/b", "-lead", "a b", &"a".repeat(65)] {
+            let mut value = base();
+            value["id"] = json!(id);
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_err(),
+                "{id}"
+            );
+        }
+        let mut value = base();
+        value["channel"] = json!("beta");
+        assert!(parse_manifest_str(&value.to_string(), None).is_err());
+        let mut value = base();
+        value["channel"] = json!("release");
+        let error = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_CHANNEL);
+    }
+
+    #[test]
+    fn infers_missing_channel_only_with_a_diagnostic() {
+        let mut value = base();
+        value.as_object_mut().unwrap().remove("channel");
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_CHANNEL);
+        let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Release)).unwrap();
+        assert_eq!(parsed.channel, AppChannel::Release);
+        assert_eq!(parsed.diagnostics.len(), 1);
+        assert!(parsed.diagnostics[0].contains("inferred"));
+    }
+
+    #[test]
+    fn detects_dependency_cycles_unknown_dependencies_and_duplicates() {
+        let mut value = base();
+        value["services"] = json!([
+            { "id": "a", "runtime": "command", "script": "node", "dependsOn": ["b"] },
+            { "id": "b", "runtime": "command", "script": "node", "dependsOn": ["a"] }
+        ]);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert_eq!(error.code, codes::DEPENDENCY_CYCLE);
+
+        let mut value = base();
+        value["services"] = json!([
+            { "id": "a", "runtime": "command", "script": "node", "dependsOn": ["missing"] }
+        ]);
+        assert!(parse_manifest_str(&value.to_string(), None).is_err());
+
+        let mut value = base();
+        value["services"] = json!([
+            { "id": "a", "runtime": "command", "script": "node" },
+            { "id": "a", "runtime": "command", "script": "node" }
+        ]);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert_eq!(error.code, codes::DUPLICATE_SERVICE);
+
+        let mut value = base();
+        value["services"] = json!([
+            { "id": "a", "runtime": "command", "script": "node", "port": 8080 },
+            { "id": "b", "runtime": "command", "script": "node", "port": 8080 }
+        ]);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert_eq!(error.code, codes::PORT_CONFLICT);
+    }
+
+    #[test]
+    fn orders_services_with_array_order_as_tie_breaker() {
+        let services = vec![
+            ServiceSpec {
+                id: "c".into(),
+                runtime: ServiceRuntime::Command,
+                script: "node".into(),
+                args: vec![],
+                port: None,
+                wait_for: None,
+                depends_on: vec!["a".into()],
+            },
+            ServiceSpec {
+                id: "b".into(),
+                runtime: ServiceRuntime::Command,
+                script: "node".into(),
+                args: vec![],
+                port: None,
+                wait_for: None,
+                depends_on: vec![],
+            },
+            ServiceSpec {
+                id: "a".into(),
+                runtime: ServiceRuntime::Command,
+                script: "node".into(),
+                args: vec![],
+                port: None,
+                wait_for: None,
+                depends_on: vec![],
+            },
+        ];
+        let order = service_order(&services).unwrap();
+        let ids: Vec<&str> = order.iter().map(|&i| services[i].id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn rejects_path_escapes_and_absolute_scripts() {
+        for path in [
+            "../evil.js",
+            "/abs.js",
+            "C:/evil.js",
+            "a/../../b",
+            "a\\..\\b",
+        ] {
+            let mut value = base();
+            value["ui"] = json!({ "type": "static", "entry": path });
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_err(),
+                "{path}"
+            );
+
+            let mut value = base();
+            value["skills"] = json!([path]);
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_err(),
+                "{path}"
+            );
+
+            let mut value = base();
+            value["scripts"] = json!({ "install": path });
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_err(),
+                "{path}"
+            );
+
+            let mut value = base();
+            value["services"] = json!([
+                { "id": "web", "runtime": "node", "script": path }
+            ]);
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_ui_only_accepts_explicit_loopback_http() {
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.1:9000/app?x=1",
+            "http://127.0.0.1",
+        ] {
+            let mut value = base();
+            value["ui"] = json!({ "type": "url", "entry": url });
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_ok(),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://example.com/",
+            "http://localhost:8080/",
+            "http://127.0.0.1.evil.com/",
+            "http://127.0.0.1@evil.com/",
+            "javascript:alert(1)",
+        ] {
+            let mut value = base();
+            value["ui"] = json!({ "type": "url", "entry": url });
+            assert!(
+                parse_manifest_str(&value.to_string(), None).is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unmanaged_mcp_servers() {
+        let mut value = base();
+        value["mcp"] = json!([
+            { "name": "tools", "command": "node", "args": ["mcp.js"], "managed": false }
+        ]);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert!(error.message.contains("managed=false"));
+        value["mcp"][0]["managed"] = json!(true);
+        assert!(parse_manifest_str(&value.to_string(), None).is_ok());
+    }
+}
