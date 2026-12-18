@@ -11,7 +11,9 @@ import {
   appPlatformReducer,
   appStatusKey,
   appUninstallable,
+  applyAppActivity,
   clampAppSplitRatio,
+  clearAppActivity,
   createAppInstanceId,
   devTaskIds,
   filterApps,
@@ -27,6 +29,7 @@ import {
   splitRatioForKey,
   splitRatioFromPointer,
   upsertApps,
+  type AppActivityCache,
   type AppTabRecord,
 } from "./apps.ts";
 import { addAppMessage, addAppMessageEntry, newAssistant } from "./turns.ts";
@@ -654,6 +657,183 @@ test("history replay renders appMessages and dedupes duplicate records", () => {
   if (oldAssistant.kind === "assistant") {
     assert.equal(oldAssistant.appMessages, undefined);
   }
+});
+
+test("worker app-open focuses same-key instances, creates only when absent and preserves iframe ids", () => {
+  const tasks = summary("release:tasks", { status: "running" });
+  const terminal = summary("release:terminal", {
+    status: "running",
+    multiInstance: false,
+  });
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [tasks, terminal], diagnostics: [] },
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(tasks),
+    instanceId: "tasks-1",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(terminal),
+    instanceId: "term-1",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(tasks),
+    instanceId: "tasks-2",
+  });
+  assert.equal(state.selectedKey, "tasks-2");
+
+  // Worker open while another instance of the same key is current keeps it.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord({ ...tasks, description: "refreshed" }),
+    source: "worker",
+  });
+  assert.equal(state.selectedKey, "tasks-2");
+  assert.equal(state.open.length, 3);
+  assert.deepEqual(
+    state.open.map((record) => record.instanceId),
+    ["tasks-1", "term-1", "tasks-2"],
+  );
+  assert.equal(state.open[2].app.description, "refreshed");
+  assert.equal(state.open[0].url, openRecord(tasks).url);
+
+  // Worker open while another app is selected focuses the most recently
+  // opened matching instance instead of creating another tab.
+  state = appPlatformReducer(state, { type: "select", key: "term-1" });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(tasks),
+    source: "worker",
+  });
+  assert.equal(state.selectedKey, "tasks-2");
+  assert.equal(state.open.length, 3);
+
+  // Worker open with no existing same-key tab creates exactly one.
+  const notes = summary("release:notes", { status: "running" });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(notes),
+    source: "worker",
+  });
+  const created = state.open[state.open.length - 1];
+  assert.equal(created.app.key, "release:notes");
+  assert.equal(state.selectedKey, created.instanceId);
+  assert.equal(
+    state.open.filter((record) => record.app.key === "release:notes").length,
+    1,
+  );
+  // A second worker open for the same key reuses that instance.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord({ ...notes, status: "running" }),
+    source: "worker",
+  });
+  assert.equal(state.open.length, 4);
+  assert.equal(
+    state.open.filter((record) => record.app.key === "release:notes").length,
+    1,
+  );
+
+  // A Launchpad RPC response and a worker event racing for a singleton still
+  // resolve to one instance and preserve its original instanceId.
+  const singletonTerminal = summary("release:terminal", {
+    status: "running",
+    multiInstance: false,
+  });
+  let race = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [singletonTerminal], diagnostics: [] },
+  });
+  race = appPlatformReducer(race, {
+    type: "opened",
+    record: openRecord(singletonTerminal),
+    source: "worker",
+  });
+  const workerInstance = race.selectedKey!;
+  race = appPlatformReducer(race, {
+    type: "opened",
+    record: openRecord(singletonTerminal),
+    instanceId: "rpc-instance",
+  });
+  assert.equal(race.open.length, 1);
+  assert.equal(race.open[0].instanceId, workerInstance);
+  assert.equal(race.selectedKey, workerInstance);
+
+  // Multi-instance RPC still appends its clicked instance after a worker open.
+  const multi = summary("release:tasks", { status: "running" });
+  let multiState = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [multi], diagnostics: [] },
+  });
+  multiState = appPlatformReducer(multiState, {
+    type: "opened",
+    record: openRecord(multi),
+    source: "worker",
+  });
+  const first = multiState.open[0].instanceId;
+  multiState = appPlatformReducer(multiState, {
+    type: "opened",
+    record: openRecord(multi),
+    instanceId: "click-2",
+  });
+  assert.equal(multiState.open.length, 2);
+  assert.equal(multiState.open[0].instanceId, first);
+  assert.equal(multiState.selectedKey, "click-2");
+});
+
+test("host activity cache merges concurrent calls by callId and ignores duplicates", () => {
+  const first = {
+    callId: "c1",
+    source: "worker",
+    server: "app-terminal-pty",
+    tool: "write",
+    phase: "started" as const,
+    ts: 10,
+  };
+  const second = {
+    callId: "c2",
+    source: "worker",
+    server: "app-terminal-pty",
+    tool: "read",
+    phase: "started" as const,
+    ts: 11,
+  };
+  let cache: Record<string, AppActivityCache> = {};
+  cache = applyAppActivity(cache, "release:terminal", first);
+  cache = applyAppActivity(cache, "release:terminal", second);
+  assert.deepEqual(
+    cache["release:terminal"].active.map((event) => event.callId),
+    ["c1", "c2"],
+  );
+  cache = applyAppActivity(cache, "release:terminal", {
+    ...first,
+    phase: "succeeded",
+    ts: 20,
+    detail: { sessionId: "term-1", submitted: true },
+  });
+  assert.deepEqual(
+    cache["release:terminal"].active.map((event) => event.callId),
+    ["c2"],
+  );
+  assert.equal(cache["release:terminal"].recent[0].phase, "succeeded");
+  const same = applyAppActivity(cache, "release:terminal", {
+    ...first,
+    phase: "succeeded",
+    ts: 20,
+    detail: { sessionId: "term-1", submitted: true },
+  });
+  assert.equal(same, cache);
+  // Another app key has its own cache entry.
+  cache = applyAppActivity(cache, "dev:1:other", first);
+  assert.equal(cache["dev:1:other"].active.length, 1);
+  assert.equal(cache["release:terminal"].active.length, 1);
+  const cleared = clearAppActivity(cache, "release:terminal");
+  assert.equal(Object.hasOwn(cleared, "release:terminal"), false);
+  assert.ok(cleared["dev:1:other"]);
 });
 
 test("every apps locale key exists in both dictionaries with real copy", () => {

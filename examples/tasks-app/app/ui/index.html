@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tasks Example</title>
+    <link rel="stylesheet" href="/ui/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Tasks</h1>
+        <span id="revision">rev 0</span>
+      </header>
+      <form id="create-form">
+        <input id="title" placeholder="New task title" autocomplete="off" />
+        <button type="submit">Add</button>
+      </form>
+      <div id="status" role="status"></div>
+      <div id="error" role="alert"></div>
+      <ul id="tasks"></ul>
+    </main>
+    <script src="/ui/app.js"></script>
+  </body>
+</html>

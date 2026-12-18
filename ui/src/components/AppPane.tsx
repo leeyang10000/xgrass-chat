@@ -6,14 +6,18 @@ import {
   isDevApp,
   splitRatioForKey,
   splitRatioFromPointer,
+  type AppActivityCache,
   type AppTabRecord,
 } from "../apps";
+import type { AppActivityEvent } from "../types";
 import { useLocale } from "../lib/locale";
 
 export interface AppPaneProps {
   records: AppTabRecord[];
   /** Selected instanceId (not app.key): every instance keeps its own tab. */
   selectedKey: string | null;
+  /** Host-side cache of public worker-tool activity keyed by app.key. */
+  activity?: Record<string, AppActivityCache>;
   /** Split ratio 0.25–0.75; the chat column keeps the remainder. */
   ratio: number;
   onRatioChange: (ratio: number) => void;
@@ -29,9 +33,56 @@ export interface AppPaneProps {
  * state. Iframe src is only ever the backend-returned gateway URL; closing a
  * tab hides its pane without stopping the app runtime.
  */
+function activityEvent(
+  cache: AppActivityCache | undefined,
+): AppActivityEvent | null {
+  if (!cache) return null;
+  if (cache.active.length > 0) return cache.active[cache.active.length - 1];
+  return cache.recent[0] ?? null;
+}
+
+function activityDetailText(
+  event: AppActivityEvent,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  const detail = event.detail;
+  if (!detail) return "";
+  const parts: string[] = [];
+  if (event.phase === "failed" || event.phase === "cancelled") {
+    if (typeof detail.code === "string" && detail.code) parts.push(detail.code);
+    return parts.join(" · ");
+  }
+  if (
+    typeof detail.lineBegin === "number" &&
+    typeof detail.lineEnd === "number" &&
+    typeof detail.totalLines === "number"
+  ) {
+    parts.push(
+      t(detail.truncated ? "apps.activity.readTruncated" : "apps.activity.read", {
+        begin: detail.lineBegin + 1,
+        end: detail.lineEnd,
+        total: detail.totalLines,
+      }),
+    );
+  } else if (typeof detail.submitted === "boolean") {
+    parts.push(
+      t(
+        detail.submitted
+          ? "apps.activity.writeSubmitted"
+          : "apps.activity.writeUnsubmitted",
+      ),
+    );
+  }
+  if (typeof detail.alive === "boolean") {
+    parts.push(t(detail.alive ? "apps.activity.alive" : "apps.activity.exited"));
+  }
+  return parts.join(" · ");
+}
+
 export function AppPane({
   records,
   selectedKey,
+  activity,
   ratio,
   onRatioChange,
   onRatioCommit,
@@ -56,6 +107,14 @@ export function AppPane({
     records.find((record) => record.instanceId === selectedKey) ?? records[0];
   if (!current) return null;
   const currentKey = current.instanceId;
+  const currentEvent = activityEvent(activity?.[current.app.key]);
+  const currentDetail = currentEvent
+    ? activityDetailText(currentEvent, (key, params) => t(key, params))
+    : "";
+  const currentPhase =
+    currentEvent && currentEvent.phase === "started"
+      ? "running"
+      : currentEvent?.phase ?? null;
 
   const beginDrag = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -187,6 +246,15 @@ export function AppPane({
                         {t("apps.dev")}
                       </span>
                     ) : null}
+                    {activityEvent(activity?.[record.app.key]) ? (
+                      <span
+                        className="app-pane-tab-activity"
+                        data-phase={
+                          activityEvent(activity?.[record.app.key])?.phase
+                        }
+                        aria-hidden="true"
+                      />
+                    ) : null}
                   </button>
                   <button
                     type="button"
@@ -206,6 +274,26 @@ export function AppPane({
               );
             })}
           </div>
+          {currentEvent ? (
+            <div
+              className="app-pane-activity"
+              data-phase={currentPhase}
+              title={currentDetail || undefined}
+              role="status"
+            >
+              <span className="app-pane-activity-label">
+                {t(`apps.activity.${currentPhase}`, {
+                  server: currentEvent.server,
+                  tool: currentEvent.tool,
+                })}
+              </span>
+              {currentDetail ? (
+                <span className="app-pane-activity-detail">
+                  {currentDetail}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <span className="app-pane-actions">
             <button
               type="button"

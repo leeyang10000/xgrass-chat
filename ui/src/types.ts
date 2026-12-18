@@ -142,6 +142,20 @@ export interface AppOpenRecord {
   url: string;
 }
 
+export type AppActivityPhase = "started" | "succeeded" | "failed" | "cancelled";
+
+/** One public worker-tool activity event for an app run generation. */
+export interface AppActivityEvent {
+  callId: string;
+  source: string;
+  server: string;
+  tool: string;
+  phase: AppActivityPhase;
+  ts: number;
+  /** Allow-listed public detail (for example verified Terminal line range). */
+  detail?: Record<string, unknown> | null;
+}
+
 export interface AppExportResult {
   key: string;
   fileName: string;
@@ -742,10 +756,11 @@ export type ChatEvent =
       summary: string;
     }
   | { type: "turn-end"; turn: number; duration_ms: number }
-  | { type: "app-open"; app: AppOpenRecord }
+  | { type: "app-open"; app: AppOpenRecord; source?: "worker" }
   | { type: "app-list"; apps: AppSummary[] }
   | { type: "app-message"; message: AppMessageRecord }
   | { type: "app-state-changed"; app: AppSummary }
+  | { type: "app-activity"; app_key: string; event: AppActivityEvent }
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
   | {

@@ -361,6 +361,42 @@ pub enum AppEvent {
     StateChanged(AppSummary),
     /// An app message entered the inbox and is ready for core to drain.
     MessageQueued { key: AppKey },
+    /// One public worker tool activity update for a running app. Core forwards
+    /// the same public payload onto its ChatEvent stream for host UI feedback.
+    Activity {
+        key: AppKey,
+        event: AppActivityEvent,
+    },
+}
+
+/// One public worker-tool activity event for an app run generation. `detail`
+/// is restricted to allow-listed public fields; tokens, tool arguments, raw
+/// output and paths are never included.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppActivityEvent {
+    pub call_id: String,
+    pub source: String,
+    pub server: String,
+    pub tool: String,
+    /// `started`, `succeeded`, `failed` or `cancelled`.
+    pub phase: String,
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+/// Metadata for one live PTY session exposed to the Terminal app UI. Never
+/// carries absolute cwd paths or process tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPtySessionInfo {
+    pub id: String,
+    /// `user` or `worker`.
+    pub owner: String,
+    pub name: String,
+    pub alive: bool,
+    pub total_lines: usize,
 }
 
 /// Result of exporting one app zip to a path chosen by the shell.

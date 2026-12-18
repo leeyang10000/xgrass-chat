@@ -12,26 +12,69 @@
     zh: {
       title: "终端",
       tabTitle: "终端 {n}",
+      agentTab: "Agent · {name}",
+      agentTabFallback: "Agent {n}",
       newTab: "新建终端",
-      closeTab: "关闭终端 {n}",
+      closeTab: "关闭 {title}",
+      closeTabNumber: "关闭终端 {n}",
       reconnect: "重新连接",
-      sessionExited: "会话已结束",
-      exitedBanner: "[会话已结束]",
+      sessionExited: "会话已退出（退出码未知）",
+      sessionAlive: "会话存活",
+      exitedBanner: "[会话已退出]",
       disconnected: "已断开",
       connectionError: "连接错误",
       connectionFailed: "终端连接失败",
+      sharedHint: "共享标签：此标签的输入与输出对 worker 可见",
+      activityWriteStarted: "worker 正在写入…",
+      activityWriteSubmitted: "worker 已写入并提交",
+      activityWriteUnsubmitted: "worker 已写入（未提交）",
+      activityRead: "worker 已读取第 {begin}–{end} 行，共 {total} 行",
+      activityReadTruncated:
+        "worker 已读取第 {begin}–{end} 行，共 {total} 行（已截断）",
+      activityCreateStarted: "worker 正在创建 Agent 会话…",
+      activityCreateSucceeded: "worker 已创建 Agent 会话",
+      activityCloseStarted: "worker 正在关闭 Agent 会话…",
+      activityCloseSucceeded: "worker 已关闭 Agent 会话",
+      activityListStarted: "worker 正在查询会话列表…",
+      activityListSucceeded: "worker 已查询会话列表",
+      activityRunning: "worker 正在执行 {tool}…",
+      activityFailed: "操作失败：{tool}（{code}）",
+      activityCancelled: "操作已取消：{tool}",
+      activityFailedUnknownCode: "未知错误",
     },
     en: {
       title: "Terminal",
       tabTitle: "Terminal {n}",
+      agentTab: "Agent · {name}",
+      agentTabFallback: "Agent {n}",
       newTab: "New terminal",
-      closeTab: "Close terminal {n}",
+      closeTab: "Close {title}",
+      closeTabNumber: "Close terminal {n}",
       reconnect: "Reconnect",
-      sessionExited: "Session exited",
+      sessionExited: "Session exited (exit code unknown)",
+      sessionAlive: "Session alive",
       exitedBanner: "[session exited]",
       disconnected: "Disconnected",
       connectionError: "Connection error",
       connectionFailed: "Terminal connection failed",
+      sharedHint:
+        "Shared tab: input and output in this tab are visible to workers",
+      activityWriteStarted: "Worker is writing…",
+      activityWriteSubmitted: "Worker wrote and submitted input",
+      activityWriteUnsubmitted: "Worker wrote input (not submitted)",
+      activityRead: "Worker read lines {begin}–{end} of {total}",
+      activityReadTruncated:
+        "Worker read lines {begin}–{end} of {total} (truncated)",
+      activityCreateStarted: "Worker is creating an Agent session…",
+      activityCreateSucceeded: "Worker created an Agent session",
+      activityCloseStarted: "Worker is closing an Agent session…",
+      activityCloseSucceeded: "Worker closed an Agent session",
+      activityListStarted: "Worker is listing sessions…",
+      activityListSucceeded: "Worker listed sessions",
+      activityRunning: "Worker is running {tool}…",
+      activityFailed: "Operation failed: {tool} ({code})",
+      activityCancelled: "Operation cancelled: {tool}",
+      activityFailedUnknownCode: "unknown error",
     },
   };
 
@@ -159,8 +202,32 @@
   var currentSkin = PALETTES.neutral.dark;
   var hostSettings = null;
   var settingsSource = null;
+  var ptyAccess = "";
+  try {
+    ptyAccess =
+      new URLSearchParams(window.location.search).get("ptyAccess") || "";
+  } catch (error) {
+    ptyAccess = "";
+  }
+  var activitySource = null;
+  var activityConnectedAt = 0;
+  var activitySeen = {};
+  var activitySeenCount = 0;
+  var activityGeneration = null;
+  var pendingInitialTargetKey = null;
+  var pendingLiveSelectKey = null;
+  var pendingWorkerActivity = {};
+  var globalActivity = null;
+
   var sessions = [];
   var activeSessionId = null;
+  var userInteracted = false;
+  var listRequestSeq = 0;
+  var appliedListSeq = 0;
+  var listEpoch = 0;
+  var refreshTimer = null;
+  var creatingUser = false;
+  var initialLoadDone = false;
 
   function xtermTheme(skinValue) {
     var out = {
@@ -199,8 +266,18 @@
     return MESSAGES[locale] || MESSAGES.zh;
   }
 
-  function formatMessage(template, n) {
-    return template.replace("{n}", String(n));
+  function formatMessage(template, values) {
+    var text = template;
+    if (typeof values === "object" && values !== null) {
+      for (var key in values) {
+        text = text.replace(
+          new RegExp("\\{" + key + "\\}", "g"),
+          String(values[key])
+        );
+      }
+      return text;
+    }
+    return text.replace("{n}", String(values));
   }
 
   function appBasePath() {
@@ -219,33 +296,32 @@
     return "/apps/release/terminal";
   }
 
-  function newSessionId() {
-    if (window.crypto && typeof window.crypto.randomUUID === "function") {
-      return window.crypto.randomUUID();
-    }
-    return (
-      "session-" +
-      Date.now().toString(36) +
-      "-" +
-      Math.random().toString(36).slice(2, 10)
-    );
+  function sessionKey(owner, id) {
+    return owner + ":" + id;
   }
 
-  function ptyUrl(sessionId) {
+  function ptyAccessQuery() {
+    return ptyAccess ? "&ptyAccess=" + encodeURIComponent(ptyAccess) : "";
+  }
+
+  function ptyUrl(session) {
     var protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     return (
       protocol +
       "//" +
       window.location.host +
       appBasePath() +
-      "/pty?session=" +
-      encodeURIComponent(sessionId)
+      "/pty?owner=" +
+      encodeURIComponent(session.owner) +
+      "&session=" +
+      encodeURIComponent(session.id) +
+      ptyAccessQuery()
     );
   }
 
-  function sessionById(id) {
+  function sessionById(key) {
     for (var i = 0; i < sessions.length; i += 1) {
-      if (sessions[i].id === id) return sessions[i];
+      if (sessions[i].key === key) return sessions[i];
     }
     return null;
   }
@@ -255,27 +331,127 @@
     return sessionById(activeSessionId);
   }
 
-  function setStatus(session, key) {
-    session.statusKey = key;
-    if (activeSessionId === session.id) renderStatus();
+  function workerSessionById(id) {
+    for (var i = 0; i < sessions.length; i += 1) {
+      if (sessions[i].owner === "worker" && sessions[i].id === id) {
+        return sessions[i];
+      }
+    }
+    return null;
   }
 
-  function hideStatus(session) {
-    session.statusKey = null;
-    if (activeSessionId === session.id) renderStatus();
+  function setConnectionStatus(session, key) {
+    session.statusKey = key;
+    if (activeSessionId === session.key) renderStatus();
+  }
+
+  function setSessionActivity(session, event) {
+    if (!session) {
+      globalActivity = event;
+      if (activeSessionId) renderStatus();
+      return;
+    }
+    session.activity = event;
+    if (activeSessionId === session.key) renderStatus();
+  }
+
+  function activityText(session) {
+    var copy = messages();
+    var event = session ? session.activity : globalActivity;
+    if (!event) return "";
+    var detail = event.detail || {};
+    var tool = event.tool || "tool";
+    if (event.phase === "started") {
+      if (tool === "write") return copy.activityWriteStarted;
+      if (tool === "read") return copy.activityRunning.replace("{tool}", "read");
+      if (tool === "create") return copy.activityCreateStarted;
+      if (tool === "close") return copy.activityCloseStarted;
+      if (tool === "list") return copy.activityListStarted;
+      return copy.activityRunning.replace("{tool}", tool);
+    }
+    if (event.phase === "failed") {
+      return copy.activityFailed
+        .replace("{tool}", tool)
+        .replace(
+          "{code}",
+          typeof detail.code === "string" && detail.code
+            ? detail.code
+            : copy.activityFailedUnknownCode
+        );
+    }
+    if (event.phase === "cancelled") {
+      return copy.activityCancelled.replace("{tool}", tool);
+    }
+    if (tool === "write") {
+      return detail.submitted === false
+        ? copy.activityWriteUnsubmitted
+        : copy.activityWriteSubmitted;
+    }
+    if (tool === "read") {
+      var template =
+        detail.truncated === true
+          ? copy.activityReadTruncated
+          : copy.activityRead;
+      return template
+        .replace("{begin}", String((detail.lineBegin || 0) + 1))
+        .replace("{end}", String(detail.lineEnd || 0))
+        .replace("{total}", String(detail.totalLines || 0));
+    }
+    if (tool === "create") return copy.activityCreateSucceeded;
+    if (tool === "close") return copy.activityCloseSucceeded;
+    if (tool === "list") return copy.activityListSucceeded;
+    return "";
   }
 
   function renderStatus() {
     var session = activeSession();
-    if (!session || !session.statusKey) {
+    if (!session) {
       status.hidden = true;
       return;
     }
-    var text = messages()[session.statusKey] || session.statusKey;
-    statusText.textContent = text;
-    reconnectButton.hidden = false;
-    reconnectButton.textContent = messages().reconnect;
+    var copy = messages();
+    var parts = [];
+    var text = activityText(session);
+    if (!text && !session.activity) text = activityText(null);
+    if (text) parts.push(text);
+    parts.push(session.alive ? copy.sessionAlive : copy.sessionExited);
+    if (session.statusKey) {
+      parts.push(copy[session.statusKey] || session.statusKey);
+    }
+    statusText.textContent = parts.join(" · ");
+    var canReconnect =
+      !!session.statusKey &&
+      session.alive &&
+      (session.statusKey === "disconnected" ||
+        session.statusKey === "connectionError" ||
+        session.statusKey === "connectionFailed");
+    reconnectButton.hidden = !canReconnect;
+    reconnectButton.textContent = copy.reconnect;
     status.hidden = false;
+  }
+
+  function safeAgentName(session) {
+    var name = (session.name || "").trim();
+    if (!name || name === "shell" || name === "user") return "";
+    return name;
+  }
+
+  function sessionTitle(session, index) {
+    var copy = messages();
+    if (session.owner === "worker") {
+      var agentName = safeAgentName(session);
+      if (agentName) return copy.agentTab.replace("{name}", agentName);
+      var workerIndex = 0;
+      for (var i = 0; i <= index && i < sessions.length; i += 1) {
+        if (sessions[i].owner === "worker") workerIndex += 1;
+      }
+      return copy.agentTabFallback.replace("{n}", String(workerIndex || 1));
+    }
+    var userIndex = 0;
+    for (var j = 0; j <= index && j < sessions.length; j += 1) {
+      if (sessions[j].owner === "user") userIndex += 1;
+    }
+    return copy.tabTitle.replace("{n}", String(userIndex || 1));
   }
 
   function renderTabs() {
@@ -286,7 +462,8 @@
         var wrapper = document.createElement("div");
         wrapper.className = "terminal-tab";
         wrapper.dataset.sessionId = session.id;
-        var selected = session.id === activeSessionId;
+        wrapper.dataset.owner = session.owner;
+        var selected = session.key === activeSessionId;
         if (selected) wrapper.dataset.selected = "true";
 
         var main = document.createElement("button");
@@ -294,23 +471,27 @@
         main.className = "terminal-tab-main";
         main.setAttribute("role", "tab");
         main.setAttribute("aria-selected", selected ? "true" : "false");
-        var title = formatMessage(copy.tabTitle, index + 1);
+        var title = sessionTitle(session, index);
         main.textContent = title;
         main.title = title;
+        if (session.owner === "worker") {
+          main.dataset.shared = "true";
+        }
         main.addEventListener("click", function () {
-          selectSession(session.id);
+          userInteracted = true;
+          selectSession(session.key);
         });
 
         var close = document.createElement("button");
         close.type = "button";
         close.className = "terminal-tab-close";
-        var label = formatMessage(copy.closeTab, index + 1);
+        var label = formatMessage(copy.closeTab, { title: title });
         close.setAttribute("aria-label", label);
         close.title = label;
         close.textContent = "\u00d7";
         close.addEventListener("click", function (event) {
           event.stopPropagation();
-          closeSession(session.id);
+          closeSessionByUser(session.key);
         });
 
         wrapper.appendChild(main);
@@ -324,10 +505,7 @@
   }
 
   function sendJson(session, payload) {
-    if (
-      !session.socket ||
-      session.socket.readyState !== WebSocket.OPEN
-    ) {
+    if (!session.socket || session.socket.readyState !== WebSocket.OPEN) {
       return false;
     }
     session.socket.send(JSON.stringify(payload));
@@ -346,7 +524,7 @@
 
   function fitSession(session) {
     if (!session || session.disposed) return;
-    if (session.id !== activeSessionId) return;
+    if (session.key !== activeSessionId) return;
     try {
       session.fitAddon.fit();
     } catch (error) {
@@ -362,34 +540,62 @@
     });
   }
 
-  function selectSession(id) {
-    var target = sessionById(id);
+  function selectSession(key) {
+    var target = sessionById(key);
     if (!target) return;
-    activeSessionId = id;
+    activeSessionId = key;
     for (var i = 0; i < sessions.length; i += 1) {
-      sessions[i].paneEl.style.display = sessions[i].id === id ? "block" : "none";
+      sessions[i].paneEl.style.display =
+        sessions[i].key === key ? "flex" : "none";
     }
     renderTabs();
     renderStatus();
     scheduleFit(target);
     window.requestAnimationFrame(function () {
-      if (activeSessionId !== id || target.disposed) return;
+      if (activeSessionId !== key || target.disposed) return;
       fitSession(target);
       sendResize(target);
-      if (target.term) target.term.focus();
+      if (target.term && target.alive) target.term.focus();
     });
   }
 
   function scheduleReconnect(session) {
-    if (session.closing || session.disposed || session.reconnectTimer) return;
+    if (
+      session.closing ||
+      session.disposed ||
+      session.exited ||
+      !session.alive ||
+      session.reconnectTimer
+    ) {
+      return;
+    }
     session.reconnectTimer = window.setTimeout(function () {
       session.reconnectTimer = null;
       connectSession(session);
     }, 800);
   }
 
+  function markExited(session, writeBanner) {
+    if (session.exited) return;
+    session.exited = true;
+    session.alive = false;
+    if (session.reconnectTimer) {
+      window.clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+    if (writeBanner && session.term) {
+      session.term.write(
+        "\r\n\x1b[90m" + messages().exitedBanner + "\x1b[0m\r\n"
+      );
+    }
+    setConnectionStatus(session, null);
+    if (activeSessionId === session.key) renderStatus();
+    renderTabs();
+  }
+
   function connectSession(session) {
     if (session.closing || session.disposed) return;
+    if (!session.alive && session.everConnected) return;
     if (
       session.socket &&
       (session.socket.readyState === WebSocket.OPEN ||
@@ -397,12 +603,12 @@
     ) {
       return;
     }
-    hideStatus(session);
+    setConnectionStatus(session, null);
     var ws;
     try {
-      ws = new WebSocket(ptyUrl(session.id));
+      ws = new WebSocket(ptyUrl(session));
     } catch (error) {
-      setStatus(session, "connectionFailed");
+      setConnectionStatus(session, "connectionFailed");
       return;
     }
     session.socket = ws;
@@ -410,10 +616,12 @@
 
     ws.onopen = function () {
       if (session.socket !== ws) return;
-      hideStatus(session);
+      session.everConnected = true;
+      session.connectFailures = 0;
+      setConnectionStatus(session, null);
       fitSession(session);
       sendResize(session);
-      if (activeSessionId === session.id && session.term) {
+      if (activeSessionId === session.key && session.term && session.alive) {
         session.term.focus();
       }
     };
@@ -437,15 +645,16 @@
         if (typeof message.data === "string" && message.data.length > 0) {
           session.term.write(message.data);
         }
+        if (!session.alive) {
+          markExited(session, false);
+          if (ws.readyState === WebSocket.OPEN) ws.close();
+        }
       } else if (message.type === "data") {
         if (typeof message.data === "string" && message.data.length > 0) {
           session.term.write(message.data);
         }
       } else if (message.type === "exit") {
-        session.term.write(
-          "\r\n\x1b[90m" + messages().exitedBanner + "\x1b[0m\r\n"
-        );
-        setStatus(session, "sessionExited");
+        markExited(session, true);
       }
     };
 
@@ -453,25 +662,43 @@
       if (session.socket !== ws) return;
       session.socket = null;
       if (session.closing || session.disposed) return;
-      if (session.statusKey === "sessionExited") {
-        scheduleReconnect(session);
-      } else {
-        setStatus(session, "disconnected");
+      if (session.exited || !session.alive) {
+        setConnectionStatus(session, null);
+        return;
       }
+      session.connectFailures = (session.connectFailures || 0) + 1;
+      setConnectionStatus(session, "disconnected");
+      if (session.connectFailures >= 2) {
+        // The target may have been closed by the user or a worker; refresh
+        // the authoritative list instead of reconnecting forever.
+        scheduleRefresh();
+      }
+      scheduleReconnect(session);
     };
 
     ws.onerror = function () {
       if (session.socket !== ws) return;
-      setStatus(session, "connectionError");
+      if (!session.exited && session.alive) {
+        setConnectionStatus(session, "connectionError");
+      }
     };
   }
 
-  function createSession(id, activate) {
+  function createSession(info, activate) {
+    var key = sessionKey(info.owner, info.id);
+    if (sessionById(key)) return sessionById(key);
     var pane = document.createElement("div");
     pane.className = "terminal-pane";
-    pane.dataset.sessionId = id;
+    pane.dataset.sessionId = info.id;
+    pane.dataset.owner = info.owner;
     pane.setAttribute("role", "tabpanel");
     pane.style.display = "none";
+    if (info.owner === "worker") {
+      var hint = document.createElement("div");
+      hint.className = "terminal-shared-hint";
+      hint.textContent = messages().sharedHint;
+      pane.appendChild(hint);
+    }
     var hostEl = document.createElement("div");
     hostEl.className = "terminal-host";
     pane.appendChild(hostEl);
@@ -493,7 +720,12 @@
     term.loadAddon(fitAddon);
 
     var session = {
-      id: id,
+      key: key,
+      id: info.id,
+      owner: info.owner,
+      name: info.name || "shell",
+      alive: info.alive !== false,
+      totalLines: info.totalLines || 0,
       paneEl: pane,
       hostEl: hostEl,
       term: term,
@@ -501,13 +733,21 @@
       socket: null,
       reconnectTimer: null,
       statusKey: null,
+      activity: null,
       lastSize: { cols: term.cols, rows: term.rows },
       firstSnapshot: true,
+      everConnected: false,
+      connectFailures: 0,
+      exited: info.alive === false,
       closing: false,
       disposed: false,
       resizeFrame: null,
       resizeObserver: null,
     };
+    if (pendingWorkerActivity[info.id]) {
+      session.activity = pendingWorkerActivity[info.id];
+      delete pendingWorkerActivity[info.id];
+    }
     sessions.push(session);
 
     term.open(hostEl);
@@ -519,6 +759,7 @@
     }
 
     term.onData(function (data) {
+      if (!session.alive) return;
       sendJson(session, { type: "input", data: data });
     });
 
@@ -534,30 +775,38 @@
     });
 
     renderTabs();
-    if (activate !== false) selectSession(id);
+    if (activate !== false) selectSession(key);
     connectSession(session);
     return session;
   }
 
-  function deletePtySession(id) {
+  function deletePtySession(session) {
     try {
-      fetch(appBasePath() + "/pty/sessions/" + encodeURIComponent(id), {
-        method: "DELETE",
-        keepalive: true,
-      }).catch(function () {
-        // The app may already be stopping; nothing else to clean up.
-      });
+      fetch(
+        appBasePath() +
+          "/pty/sessions/" +
+          encodeURIComponent(session.id) +
+          "?owner=" +
+          encodeURIComponent(session.owner) +
+          ptyAccessQuery(),
+        {
+          method: "DELETE",
+          keepalive: true,
+        }
+      )
+        .then(function () {
+          scheduleRefresh(0);
+        })
+        .catch(function () {
+          // The app may already be stopping; refresh shows real state.
+          scheduleRefresh(0);
+        });
     } catch (error) {
       // ignore
     }
   }
 
-  function removeSession(session, deleteRemote) {
-    var index = sessions.indexOf(session);
-    if (index === -1) return;
-    var wasActive = activeSessionId === session.id;
-    var neighbor = sessions[index - 1] || sessions[index + 1] || null;
-    sessions.splice(index, 1);
+  function disposeSession(session) {
     session.closing = true;
     session.disposed = true;
     if (session.reconnectTimer) {
@@ -592,12 +841,21 @@
     if (session.paneEl && session.paneEl.parentNode) {
       session.paneEl.parentNode.removeChild(session.paneEl);
     }
-    if (deleteRemote) deletePtySession(session.id);
+  }
+
+  function removeSession(session, deleteRemote) {
+    var index = sessions.indexOf(session);
+    if (index === -1) return;
+    var wasActive = activeSessionId === session.key;
+    var neighbor = sessions[index - 1] || sessions[index + 1] || null;
+    sessions.splice(index, 1);
+    disposeSession(session);
+    if (deleteRemote) deletePtySession(session);
     if (wasActive) {
-      if (neighbor) {
-        selectSession(neighbor.id);
+      activeSessionId = null;
+      if (neighbor && !neighbor.disposed) {
+        selectSession(neighbor.key);
       } else {
-        activeSessionId = null;
         renderTabs();
         renderStatus();
       }
@@ -607,48 +865,341 @@
     }
   }
 
-  function closeSession(id) {
-    var session = sessionById(id);
+  function closeSessionByUser(key) {
+    var session = sessionById(key);
     if (!session) return;
-    if (sessions.length <= 1) {
-      // Keep at least one session tab: create its replacement immediately.
-      createSession(newSessionId(), true);
-      removeSession(session, true);
-      return;
-    }
+    // Invalidate any in-flight list response so it cannot resurrect this tab.
+    listEpoch += 1;
     removeSession(session, true);
+    if (sessions.length === 0) {
+      ensureUserTab();
+    }
   }
 
-  function createNewSession() {
-    return createSession(newSessionId(), true);
-  }
-
-  function initSessions() {
-    fetch(appBasePath() + "/pty/sessions", { cache: "no-store" })
+  function createUserSessionRequest() {
+    if (creatingUser) return;
+    creatingUser = true;
+    fetch(
+      appBasePath() +
+        "/pty/sessions" +
+        (ptyAccess ? "?ptyAccess=" + encodeURIComponent(ptyAccess) : ""),
+      {
+        method: "POST",
+        cache: "no-store",
+      }
+    )
       .then(function (response) {
         return response.ok ? response.json() : null;
       })
       .then(function (payload) {
-        var ids = [];
-        if (payload && Array.isArray(payload.sessions)) {
-          for (var i = 0; i < payload.sessions.length; i += 1) {
-            var value = payload.sessions[i];
-            if (typeof value === "string" && value && ids.indexOf(value) === -1) {
-              ids.push(value);
-            }
-          }
+        if (payload && typeof payload.sessionId === "string") {
+          // Merge the optimistic slot only after the server confirms it.
+          scheduleRefresh(0);
+        } else {
+          creatingUser = false;
         }
-        if (ids.length === 0) {
-          ids.push(newSessionId());
-        }
-        for (var j = 0; j < ids.length; j += 1) {
-          createSession(ids[j], j === 0);
-        }
-        if (ids.length > 1) selectSession(ids[0]);
       })
       .catch(function () {
-        createSession(newSessionId(), true);
+        creatingUser = false;
+        statusText.textContent = messages().connectionFailed;
+        status.hidden = false;
+        reconnectButton.hidden = true;
       });
+  }
+
+  function ensureUserTab() {
+    if (sessions.length > 0 || creatingUser) return;
+    createUserSessionRequest();
+  }
+
+  function createUserTab() {
+    userInteracted = true;
+    if (creatingUser) return;
+    createUserSessionRequest();
+  }
+
+  function scheduleRefresh(delay) {
+    if (refreshTimer) return;
+    var wait = typeof delay === "number" ? delay : 30;
+    refreshTimer = window.setTimeout(function () {
+      refreshTimer = null;
+      refreshSessions();
+    }, wait);
+  }
+
+  function refreshSessions() {
+    var seq = ++listRequestSeq;
+    var epoch = listEpoch;
+    return fetch(
+      appBasePath() + "/pty/sessions?view=all" + ptyAccessQuery(),
+      {
+        cache: "no-store",
+      }
+    )
+      .then(function (response) {
+        return response.ok ? response.json() : null;
+      })
+      .then(function (payload) {
+        if (!payload || !Array.isArray(payload.sessions)) return;
+        if (epoch !== listEpoch || seq < appliedListSeq) return;
+        appliedListSeq = seq;
+        applySessionList(payload.sessions);
+        creatingUser = false;
+        if (sessions.length === 0) ensureUserTab();
+        initialLoadDone = true;
+      })
+      .catch(function () {
+        creatingUser = false;
+      });
+  }
+
+  function applySessionList(incoming) {
+    var seenKeys = {};
+    var orderedKeys = [];
+    var infos = [];
+    var incomingByKey = {};
+    for (var i = 0; i < incoming.length; i += 1) {
+      var raw = incoming[i];
+      if (!raw || typeof raw.id !== "string" || !raw.id) continue;
+      var owner = raw.owner === "worker" ? "worker" : raw.owner === "user" ? "user" : null;
+      if (!owner) continue;
+      var key = sessionKey(owner, raw.id);
+      if (seenKeys[key]) continue;
+      seenKeys[key] = true;
+      orderedKeys.push(key);
+      var info = {
+        id: raw.id,
+        owner: owner,
+        name: typeof raw.name === "string" && raw.name ? raw.name : "shell",
+        alive: raw.alive !== false,
+        totalLines: typeof raw.totalLines === "number" ? raw.totalLines : 0,
+      };
+      infos.push(info);
+      incomingByKey[key] = info;
+    }
+
+    // Update existing sessions in place (keeping xterm + WS alive) and remove
+    // ones the authoritative list no longer contains.
+    var existingByKey = {};
+    for (var j = 0; j < sessions.length; j += 1) {
+      existingByKey[sessions[j].key] = sessions[j];
+    }
+    var nextSessions = [];
+    for (var k = 0; k < orderedKeys.length; k += 1) {
+      var nextKey = orderedKeys[k];
+      var found = existingByKey[nextKey];
+      var incomingInfo = incomingByKey[nextKey];
+      if (found) {
+        found.name = incomingInfo.name;
+        found.totalLines = incomingInfo.totalLines;
+        if (incomingInfo.alive === false && found.alive) {
+          markExited(found, !found.exited);
+        }
+        found.alive = incomingInfo.alive && !found.exited;
+        nextSessions.push(found);
+        delete existingByKey[nextKey];
+      } else {
+        var created = createSession(incomingInfo, false);
+        nextSessions.push(created);
+      }
+    }
+    for (var orphanKey in existingByKey) {
+      if (Object.prototype.hasOwnProperty.call(existingByKey, orphanKey)) {
+        removeSession(existingByKey[orphanKey], false);
+      }
+    }
+    // Preserve server creation order while keeping existing session objects.
+    sessions.length = 0;
+    for (var s = 0; s < nextSessions.length; s += 1) {
+      if (!nextSessions[s].disposed) sessions.push(nextSessions[s]);
+    }
+
+    if (sessions.length === 0) {
+      activeSessionId = null;
+      renderTabs();
+      renderStatus();
+      return;
+    }
+
+    // Drop pending live selection if the target disappeared.
+    if (pendingLiveSelectKey && !sessionById(pendingLiveSelectKey)) {
+      pendingLiveSelectKey = null;
+    }
+    if (pendingInitialTargetKey && !sessionById(pendingInitialTargetKey)) {
+      pendingInitialTargetKey = null;
+    }
+
+    var desiredKey = null;
+    if (pendingLiveSelectKey && sessionById(pendingLiveSelectKey)) {
+      desiredKey = pendingLiveSelectKey;
+      pendingLiveSelectKey = null;
+    } else if (
+      !userInteracted &&
+      pendingInitialTargetKey &&
+      sessionById(pendingInitialTargetKey)
+    ) {
+      desiredKey = pendingInitialTargetKey;
+    } else if (
+      !activeSessionId ||
+      !sessionById(activeSessionId)
+    ) {
+      desiredKey = sessions[0].key;
+    }
+    if (desiredKey) {
+      selectSession(desiredKey);
+    } else {
+      renderTabs();
+      renderStatus();
+      var active = activeSession();
+      if (active) scheduleFit(active);
+    }
+  }
+
+  function recordActivitySeen(id) {
+    if (!id) return false;
+    if (activitySeen[id]) return true;
+    activitySeen[id] = true;
+    activitySeenCount += 1;
+    if (activitySeenCount > 512) {
+      activitySeen = {};
+      activitySeen[id] = true;
+      activitySeenCount = 1;
+    }
+    return false;
+  }
+
+  function handleActivityEvent(event, isReplay) {
+    if (!event || typeof event !== "object") return;
+    var phase = event.phase;
+    var tool = event.tool || "";
+    var detail = event.detail || {};
+    var workerSessionId =
+      typeof detail.sessionId === "string" && detail.sessionId
+        ? detail.sessionId
+        : null;
+    var targetKey = workerSessionId
+      ? sessionKey("worker", workerSessionId)
+      : null;
+
+    if (phase === "started" || phase === "succeeded" || phase === "failed" || phase === "cancelled") {
+      if (
+        (phase === "started" || phase === "succeeded") &&
+        (tool === "create" || tool === "write") &&
+        targetKey
+      ) {
+        if (!isReplay) {
+          pendingLiveSelectKey = targetKey;
+        } else if (!pendingInitialTargetKey) {
+          pendingInitialTargetKey = targetKey;
+        }
+      }
+      if (phase === "started") {
+        var target = workerSessionById(workerSessionId);
+        if (target) {
+          setSessionActivity(target, event);
+        } else if (workerSessionId) {
+          pendingWorkerActivity[workerSessionId] = event;
+          scheduleRefresh();
+        } else if (tool === "create" || tool === "list") {
+          setSessionActivity(null, event);
+        }
+      } else {
+        var session = workerSessionById(workerSessionId);
+        if (session) {
+          setSessionActivity(session, event);
+        } else if (workerSessionId) {
+          pendingWorkerActivity[workerSessionId] = event;
+        } else {
+          setSessionActivity(null, event);
+        }
+        scheduleRefresh();
+      }
+      if (tool === "read" || tool === "write") {
+        var readSession = workerSessionById(workerSessionId);
+        if (readSession) renderStatus();
+      }
+    }
+
+    if (!isReplay && pendingLiveSelectKey && sessionById(pendingLiveSelectKey)) {
+      userInteracted = true;
+      selectSession(pendingLiveSelectKey);
+      pendingLiveSelectKey = null;
+    }
+    if (
+      isReplay &&
+      !userInteracted &&
+      initialLoadDone &&
+      pendingInitialTargetKey &&
+      sessionById(pendingInitialTargetKey)
+    ) {
+      selectSession(pendingInitialTargetKey);
+    }
+  }
+
+  function handleSnapshot(data) {
+    if (!data || typeof data !== "object") return;
+    if (typeof data.generation === "number") {
+      activityGeneration = data.generation;
+    }
+    var events = Array.isArray(data.events) ? data.events : [];
+    var snapshotTarget = null;
+    for (var i = 0; i < events.length; i += 1) {
+      var item = events[i];
+      if (!item || typeof item !== "object") continue;
+      var seq = typeof item.seq === "number" ? item.seq : null;
+      var id =
+        typeof data.generation === "number" && seq !== null
+          ? data.generation + ":" + seq
+          : null;
+      if (recordActivitySeen(id)) continue;
+      handleActivityEvent(item, true);
+      if (
+        (item.phase === "succeeded" || item.phase === "started") &&
+        (item.tool === "create" || item.tool === "write") &&
+        item.detail &&
+        typeof item.detail.sessionId === "string"
+      ) {
+        snapshotTarget = sessionKey("worker", item.detail.sessionId);
+      }
+    }
+    if (snapshotTarget) {
+      pendingInitialTargetKey = snapshotTarget;
+      if (!userInteracted && initialLoadDone && sessionById(snapshotTarget)) {
+        selectSession(snapshotTarget);
+      }
+    }
+  }
+
+  function connectActivity() {
+    if (typeof EventSource === "undefined") return;
+    activitySource = new EventSource(appBasePath() + "/host/activity/events");
+    activitySource.onopen = function () {
+      activityConnectedAt = Date.now();
+    };
+    activitySource.addEventListener("snapshot", function (event) {
+      try {
+        handleSnapshot(JSON.parse(event.data));
+      } catch (error) {
+        // Ignore malformed snapshot frames; keep the last state.
+      }
+    });
+    activitySource.addEventListener("activity", function (event) {
+      var data;
+      try {
+        data = JSON.parse(event.data);
+      } catch (error) {
+        return;
+      }
+      if (!data || typeof data !== "object") return;
+      var id = event.lastEventId || "";
+      if (recordActivitySeen(id)) return;
+      var connectedAt = activityConnectedAt || 0;
+      var isReplay =
+        connectedAt > 0 &&
+        typeof data.ts === "number" &&
+        data.ts < connectedAt - 250;
+      handleActivityEvent(data, isReplay);
+    });
   }
 
   function applyHostSettings(raw) {
@@ -718,6 +1269,11 @@
     document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
     document.title = messages().title;
     reconnectButton.textContent = messages().reconnect;
+    for (var h = 0; h < sessions.length; h += 1) {
+      if (sessions[h].owner !== "worker") continue;
+      var paneHint = sessions[h].paneEl.querySelector(".terminal-shared-hint");
+      if (paneHint) paneHint.textContent = messages().sharedHint;
+    }
     renderTabs();
     renderStatus();
 
@@ -763,12 +1319,12 @@
   }
 
   newTabButton.addEventListener("click", function () {
-    createNewSession();
+    createUserTab();
   });
 
   reconnectButton.addEventListener("click", function () {
     var session = activeSession();
-    if (!session) return;
+    if (!session || !session.alive) return;
     if (session.reconnectTimer) {
       window.clearTimeout(session.reconnectTimer);
       session.reconnectTimer = null;
@@ -788,7 +1344,7 @@
   panesEl.addEventListener("mousedown", function () {
     window.setTimeout(function () {
       var session = activeSession();
-      if (session && session.term) session.term.focus();
+      if (session && session.term && session.alive) session.term.focus();
     }, 0);
   });
 
@@ -801,6 +1357,7 @@
     if (document.hidden) return;
     var session = activeSession();
     if (session) scheduleFit(session);
+    scheduleRefresh(0);
   });
 
   if (window.matchMedia) {
@@ -818,14 +1375,41 @@
   }
 
   window.addEventListener("beforeunload", function () {
+    if (refreshTimer) {
+      window.clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
     for (var i = 0; i < sessions.length; i += 1) {
-      var socket = sessions[i].socket;
+      var session = sessions[i];
+      session.disposed = true;
+      if (session.reconnectTimer) {
+        window.clearTimeout(session.reconnectTimer);
+        session.reconnectTimer = null;
+      }
+      if (session.resizeFrame) {
+        window.cancelAnimationFrame(session.resizeFrame);
+        session.resizeFrame = null;
+      }
+      if (session.resizeObserver) {
+        session.resizeObserver.disconnect();
+        session.resizeObserver = null;
+      }
+      var socket = session.socket;
+      session.socket = null;
       if (socket) {
         try {
           socket.close();
         } catch (error) {
           // ignore
         }
+      }
+      if (session.term) {
+        try {
+          session.term.dispose();
+        } catch (error) {
+          // ignore
+        }
+        session.term = null;
       }
     }
     if (settingsSource) {
@@ -835,8 +1419,16 @@
         // ignore
       }
     }
+    if (activitySource) {
+      try {
+        activitySource.close();
+      } catch (error) {
+        // ignore
+      }
+    }
   });
 
+  connectActivity();
   connectHostSettings();
-  initSessions();
+  refreshSessions();
 })();

@@ -1,4 +1,5 @@
 import type {
+  AppActivityEvent,
   AppDiagnostic,
   AppListPayload,
   AppMessageRecord,
@@ -278,7 +279,13 @@ export type AppPlatformAction =
   | { type: "list"; payload: AppListPayload }
   | { type: "catalog"; apps: AppSummary[] }
   /** `instanceId` opens a new instance; omitted is the `app-open` event path. */
-  | { type: "opened"; record: AppOpenRecord; instanceId?: string }
+  | {
+      type: "opened";
+      record: AppOpenRecord;
+      instanceId?: string;
+      /** Worker opens focus an existing same-key instance (or create one). */
+      source?: "worker";
+    }
   | { type: "closed"; key: string }
   | { type: "select"; key: string }
   | { type: "summary"; summary: AppSummary }
@@ -368,6 +375,44 @@ export function appPlatformReducer(
     case "opened": {
       const record = { ...action.record };
       const apps = upsertApps(state.apps, record.app);
+      if (action.source === "worker") {
+        const matches = state.open.filter(
+          (existing) => existing.app.key === record.app.key,
+        );
+        if (matches.length > 0) {
+          const selectedIsSame =
+            state.selectedKey !== null &&
+            matches.some((existing) => existing.instanceId === state.selectedKey);
+          const target = selectedIsSame
+            ? matches.find((existing) => existing.instanceId === state.selectedKey)!
+            : matches[matches.length - 1];
+          // Keep every existing iframe and instanceId alive; the URL stays
+          // identical for a running app (and only changes after a restart or
+          // manifest URL change so the new run capability reaches the frame).
+          const open = state.open.map((existing) =>
+            existing.app.key === record.app.key
+              ? {
+                  ...existing,
+                  app: { ...existing.app, ...record.app },
+                  url: existing.url === record.url ? existing.url : record.url,
+                }
+              : existing,
+          );
+          return {
+            ...state,
+            apps,
+            open,
+            selectedKey: target.instanceId,
+          };
+        }
+        const instanceId = createAppInstanceId();
+        return {
+          ...state,
+          apps,
+          open: [...state.open, { ...record, instanceId }],
+          selectedKey: instanceId,
+        };
+      }
       const existingForKey = state.open.find(
         (existing) => existing.app.key === record.app.key,
       );
@@ -487,6 +532,50 @@ export function appPlatformReducer(
     default:
       return state;
   }
+}
+
+export interface AppActivityCache {
+  /** In-flight calls keyed by callId, in start order. */
+  active: AppActivityEvent[];
+  /** Newest completed events first, bounded for lightweight host feedback. */
+  recent: AppActivityEvent[];
+}
+
+/** Merge one public app activity event into the host-side cache. */
+export function applyAppActivity(
+  cache: Readonly<Record<string, AppActivityCache>>,
+  appKey: string,
+  event: AppActivityEvent,
+): Record<string, AppActivityCache> {
+  const current = cache[appKey] ?? { active: [], recent: [] };
+  if (event.phase === "started") {
+    const active = current.active.filter(
+      (item) => item.callId !== event.callId,
+    );
+    active.push(event);
+    return { ...cache, [appKey]: { active, recent: current.recent } };
+  }
+  const alreadyCompleted = current.recent.some(
+    (item) =>
+      item.callId === event.callId &&
+      item.phase === event.phase &&
+      item.ts === event.ts,
+  );
+  if (alreadyCompleted) return cache;
+  const active = current.active.filter((item) => item.callId !== event.callId);
+  const recent = [event, ...current.recent].slice(0, 8);
+  return { ...cache, [appKey]: { active, recent } };
+}
+
+/** Drop cached host feedback for an app that is no longer running. */
+export function clearAppActivity(
+  cache: Readonly<Record<string, AppActivityCache>>,
+  appKey: string,
+): Record<string, AppActivityCache> {
+  if (!(appKey in cache)) return cache as Record<string, AppActivityCache>;
+  const next = { ...cache };
+  delete next[appKey];
+  return next;
 }
 
 /** Task ids already used by dev apps (fallback for the import task picker). */

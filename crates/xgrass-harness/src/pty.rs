@@ -19,6 +19,18 @@ use crate::session::now_ms;
 use crate::tool::{DynamicTools, Tool, ToolContext, ToolOutcome};
 use xgrass_sandbox::{CommandSpec, Sandbox};
 
+/// Public metadata for one live app-bound PTY session.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtySessionInfo {
+    pub id: String,
+    /// `user` or `worker`.
+    pub owner: String,
+    pub name: String,
+    pub alive: bool,
+    pub total_lines: usize,
+}
+
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const DEFAULT_COLS: u16 = 160;
 const DEFAULT_ROWS: u16 = 40;
@@ -642,6 +654,91 @@ impl PtyManager {
             let _ = session.close();
         }
         true
+    }
+
+    /// Look up an existing user slot bound to this app without creating one.
+    pub fn find_user_session(&self, app_key: &str, session_id: &str) -> Option<Arc<PtySession>> {
+        self.sessions
+            .lock()
+            .expect("pty sessions lock")
+            .values()
+            .find(|session| session.owner.is_user_slot(app_key, session_id))
+            .cloned()
+    }
+
+    /// Look up an existing worker session owned by this app's MCP provider.
+    /// Legacy `app_key: None` sessions and other apps never match.
+    pub fn find_worker_session(&self, app_key: &str, session_id: &str) -> Option<Arc<PtySession>> {
+        self.sessions
+            .lock()
+            .expect("pty sessions lock")
+            .get(session_id)
+            .filter(|session| session.owner.is_mcp_worker_for(app_key))
+            .cloned()
+    }
+
+    /// Close one existing session matching owner (`user` or `worker`) and the
+    /// app binding. Removes the registry entry so a refresh cannot resurrect it.
+    pub fn close_owned_session(&self, app_key: &str, owner: &str, session_id: &str) -> bool {
+        let removed: Option<Arc<PtySession>> = {
+            let mut map = self.sessions.lock().expect("pty sessions lock");
+            let key = map
+                .iter()
+                .find(|(_, session)| match owner {
+                    "user" => session.owner.is_user_slot(app_key, session_id),
+                    "worker" => {
+                        session.id() == session_id && session.owner.is_mcp_worker_for(app_key)
+                    }
+                    _ => false,
+                })
+                .map(|(id, _)| id.clone());
+            key.and_then(|id| map.remove(&id))
+        };
+        let Some(session) = removed else {
+            return false;
+        };
+        let _ = session.close();
+        true
+    }
+
+    /// Remove one session from the registry and close it. Used by explicit
+    /// worker/MCP close so a closed session never reappears after refresh.
+    pub fn close_session_registry(&self, session_id: &str) -> Result<&'static str, String> {
+        let session = self
+            .sessions
+            .lock()
+            .expect("pty sessions lock")
+            .remove(session_id)
+            .ok_or_else(|| format!("unknown terminal session {session_id:?}"))?;
+        session.close()
+    }
+
+    /// Public metadata for every registered user/worker session bound to this
+    /// app, ordered by creation time. Used by the Terminal app `view=all` list.
+    pub fn list_app_sessions(&self, app_key: &str) -> Vec<PtySessionInfo> {
+        let sessions = self.sessions.lock().expect("pty sessions lock");
+        let mut matching: Vec<(i64, String, PtySessionInfo)> = sessions
+            .values()
+            .filter_map(|session| {
+                let owner = match &session.owner {
+                    PtyOwner::User { app_key: owner, .. } if owner == app_key => "user",
+                    PtyOwner::Worker {
+                        app_key: Some(owner),
+                    } if owner == app_key => "worker",
+                    _ => return None,
+                };
+                let info = PtySessionInfo {
+                    id: session.id.clone(),
+                    owner: owner.to_string(),
+                    name: session.title.clone(),
+                    alive: session.is_alive(),
+                    total_lines: session.total_lines(),
+                };
+                Some((session.created_at, session.id.clone(), info))
+            })
+            .collect();
+        matching.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        matching.into_iter().map(|(_, _, info)| info).collect()
     }
 
     fn open_with_owner(
@@ -1282,11 +1379,10 @@ impl Tool for TerminalCloseTool {
         let Some(id) = args.get("sessionId").and_then(Value::as_str) else {
             return missing("terminal_close", "sessionId");
         };
-        let session = match agent_session(&self.manager, id, "terminal_close") {
-            Ok(session) => session,
-            Err(outcome) => return outcome,
-        };
-        match session.close() {
+        if let Err(outcome) = agent_session(&self.manager, id, "terminal_close") {
+            return outcome;
+        }
+        match self.manager.close_session_registry(id) {
             Ok(status) => ToolOutcome::success(json!({ "status": status }).to_string()),
             Err(message) => ToolOutcome::failure("terminal_close", "TERMINAL_FAILED", message),
         }
@@ -1494,6 +1590,7 @@ impl Tool for PtyMcpTool {
                             "alive": session.is_alive(),
                             "cwd": session.cwd().to_string_lossy().replace('\\', "/"),
                             "totalLines": session.total_lines(),
+                            "exitCode": Value::Null,
                         })
                     })
                     .collect();
@@ -1562,7 +1659,7 @@ impl Tool for PtyMcpTool {
                     Ok(session) => session,
                     Err(outcome) => return outcome,
                 };
-                match session.close() {
+                match self.manager.close_session_registry(session.id()) {
                     Ok(status) => ToolOutcome::success(json!({ "status": status }).to_string()),
                     Err(message) => ToolOutcome::failure(&name, "TERMINAL_FAILED", message),
                 }
@@ -1813,7 +1910,13 @@ mod tests {
             .execute(&ctx, json!({ "sessionId": session_id }))
             .await;
         assert!(!closed.is_error, "{}", outcome_text(&closed));
-        assert!(!manager.get(&session_id).unwrap().is_alive());
+        // Explicit close removes the registry entry so a refresh cannot
+        // resurrect the closed session.
+        assert!(manager.get(&session_id).is_none());
+        assert!(manager
+            .list_app_sessions("release:terminal")
+            .iter()
+            .all(|info| info.id != session_id));
 
         // Closing one user slot leaves the other alive until app cleanup.
         assert!(manager.close_user_session("release:terminal", "user-main"));

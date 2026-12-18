@@ -157,11 +157,24 @@ body {
 .terminal-pane {
   position: absolute;
   inset: 0;
+  flex-direction: column;
+}
+
+.terminal-shared-hint {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--term-border);
+  background: var(--term-tabbar-bg);
+  color: var(--term-fg);
+  font-size: 11px;
+  opacity: 0.82;
+  user-select: none;
 }
 
 .terminal-host {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 8px 6px 6px 8px;
   box-sizing: border-box;
   background: var(--term-bg);

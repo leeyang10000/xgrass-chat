@@ -111,6 +111,8 @@ pub(crate) async fn start_locked(
         return Err(error);
     }
     inner.errors.lock().expect("errors lock").remove(key);
+    crate::activity::begin_run(inner, key);
+    crate::catalog::issue_pty_access(inner, key);
     emit_state(inner, &app, AppStatus::Running, None);
     Ok(app.summary(AppStatus::Running, None))
 }
@@ -546,10 +548,14 @@ pub(crate) async fn stop_locked(
             kill_process(&mut process).await;
         }
     }
-    // Closing an app ends every user and worker PTY session under its key.
+    // Closing an app ends every user and worker PTY session under its key and
+    // drops its activity stream/subscribers so old calls cannot leak into a
+    // later run generation.
     if let Some(host) = inner.pty.read().expect("pty host lock").clone() {
         host.close_app(&key.as_string());
     }
+    crate::activity::end_run(inner, key);
+    crate::catalog::revoke_pty_access(inner, key);
     inner.errors.lock().expect("errors lock").remove(key);
     let Some(app) = app else {
         return Err(AppError::not_found(key));
@@ -571,7 +577,11 @@ pub(crate) async fn stop_all_locked(inner: &Arc<ManagerInner>) {
         if let Some(host) = &pty_host {
             host.close_app(&key.as_string());
         }
+        crate::activity::end_run(inner, &key);
+        crate::catalog::revoke_pty_access(inner, &key);
     }
+    crate::activity::clear_all(inner);
+    crate::catalog::clear_pty_access(inner);
     inner.errors.lock().expect("errors lock").clear();
 }
 

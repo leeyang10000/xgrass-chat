@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -219,6 +219,14 @@ pub(crate) struct ManagerInner {
     pub host_settings: RwLock<Option<crate::types::HostSettingsView>>,
     /// Broadcast channel for live host settings SSE subscribers.
     pub host_settings_tx: broadcast::Sender<crate::types::HostSettingsView>,
+    /// One bounded activity stream per currently running app run generation.
+    pub activity: Mutex<HashMap<AppKey, Arc<crate::activity::ActivityStream>>>,
+    /// Monotonic generation source so a new run never reuses an old SSE id.
+    pub activity_generation: AtomicU64,
+    /// Host-issued per-run capability bound to host-PTY app instances. It is
+    /// delivered only in that instance's UI URL (never a process token) and
+    /// guards the new sensitive PTY endpoints.
+    pub pty_access: Mutex<HashMap<AppKey, String>>,
 }
 
 struct GatewayHandle {
@@ -283,6 +291,9 @@ impl AppManager {
             builtin_diagnostics,
             host_settings: RwLock::new(None),
             host_settings_tx,
+            activity: Mutex::new(HashMap::new()),
+            activity_generation: AtomicU64::new(0),
+            pty_access: Mutex::new(HashMap::new()),
         });
         scan_into(&inner)?;
         Ok(Self {
@@ -458,6 +469,37 @@ impl AppManager {
         let _ = self.inner.events.send(event);
     }
 
+    /// Publish the started phase for one observed worker tool call. Returns
+    /// `None` when the app has no active run generation.
+    pub fn activity_started(
+        &self,
+        key: &AppKey,
+        call_id: &str,
+        server: &str,
+        tool: &str,
+        detail: Option<Value>,
+    ) -> Option<crate::activity::AppActivityCall> {
+        crate::activity::start_call(
+            &self.inner,
+            key,
+            call_id,
+            server,
+            tool,
+            now_millis(),
+            detail,
+        )
+    }
+
+    /// Publish exactly one terminal phase for a previously started call.
+    pub fn activity_finished(
+        &self,
+        call: &crate::activity::AppActivityCall,
+        phase: &str,
+        detail: Option<Value>,
+    ) {
+        crate::activity::finish_call(&self.inner, call, phase, now_millis(), detail);
+    }
+
     /// Re-scan both channels. Existing tokens survive so a rescan never breaks
     /// a running app's environment.
     pub fn rescan(&self) -> Result<(), AppError> {
@@ -520,7 +562,20 @@ impl AppManager {
         let port = self
             .gateway_port()
             .ok_or_else(|| AppError::new(codes::GATEWAY, "app gateway is not running"))?;
-        let url = crate::gateway::ui_url(port, &app)?;
+        let mut url = crate::gateway::ui_url(port, &app)?;
+        if app.manifest.host.pty {
+            if let Some(capability) = self
+                .inner
+                .pty_access
+                .lock()
+                .expect("pty access lock")
+                .get(key)
+                .cloned()
+            {
+                let separator = if url.contains('?') { '&' } else { '?' };
+                url.push_str(&format!("{separator}ptyAccess={capability}"));
+            }
+        }
         Ok(AppOpenRecord {
             app: self.summary_of(&app),
             url,
@@ -702,6 +757,7 @@ impl AppManager {
         }
         let _guard = self.inner.lifecycle.lock().await;
         runtime::stop_all_locked(&self.inner).await;
+        clear_pty_access(&self.inner);
         if let Ok(config) = self.inner.config.read() {
             let _ = std::fs::remove_file(config.release_root.join(".gateway-port"));
         }
@@ -832,6 +888,49 @@ pub(crate) fn message_record(app: &InstalledApp, input: AppMessageInput) -> AppM
         metadata: input.metadata,
         timestamp,
     }
+}
+
+/// Issue a fresh host-bound PTY access capability for one running app.
+pub(crate) fn issue_pty_access(inner: &Arc<ManagerInner>, key: &AppKey) -> String {
+    let capability = format!("pty_{}", uuid::Uuid::new_v4().simple());
+    inner
+        .pty_access
+        .lock()
+        .expect("pty access lock")
+        .insert(key.clone(), capability.clone());
+    capability
+}
+
+/// Revoke a run's PTY access capability on stop/uninstall/shutdown.
+pub(crate) fn revoke_pty_access(inner: &Arc<ManagerInner>, key: &AppKey) {
+    inner
+        .pty_access
+        .lock()
+        .expect("pty access lock")
+        .remove(key);
+}
+
+pub(crate) fn clear_pty_access(inner: &Arc<ManagerInner>) {
+    inner.pty_access.lock().expect("pty access lock").clear();
+}
+
+pub(crate) fn pty_access_valid(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    provided: Option<&str>,
+) -> bool {
+    let Some(provided) = provided.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let guard = inner.pty_access.lock().expect("pty access lock");
+    guard.get(key).is_some_and(|expected| expected == provided)
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Convert a canonical Windows verbatim path (`\\?\C:\...`) into the native

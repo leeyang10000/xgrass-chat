@@ -868,6 +868,16 @@ export const zh = {
   "apps.importFailed": "导入失败：{message}",
   "apps.exportFailed": "导出失败：{message}",
   "apps.uninstallFailed": "卸载失败：{message}",
+  "apps.activity.running": "操作中：{server} · {tool}",
+  "apps.activity.succeeded": "已完成：{server} · {tool}",
+  "apps.activity.failed": "失败：{server} · {tool}",
+  "apps.activity.cancelled": "已取消：{server} · {tool}",
+  "apps.activity.read": "已读取第 {begin}–{end} 行，共 {total} 行",
+  "apps.activity.readTruncated": "已读取第 {begin}–{end} 行，共 {total} 行（已截断）",
+  "apps.activity.writeSubmitted": "已写入并提交",
+  "apps.activity.writeUnsubmitted": "已写入（未提交）",
+  "apps.activity.alive": "会话存活",
+  "apps.activity.exited": "会话已退出",
 } as const;
 
 export type LocaleKey = keyof typeof zh;

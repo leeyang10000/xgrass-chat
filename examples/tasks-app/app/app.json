@@ -1,0 +1,32 @@
+{
+  "id": "tasks-app",
+  "name": "Tasks Example",
+  "version": "0.1.0",
+  "description": "Ordinary stdio MCP app with a shared task list, live updates and a same-origin URL UI.",
+  "icon": "✅",
+  "category": "tools",
+  "channel": "dev",
+  "ui": { "type": "url", "entry": "http://127.0.0.1:18765/" },
+  "multiInstance": true,
+  "services": [
+    {
+      "id": "web",
+      "runtime": "node",
+      "script": "server.js",
+      "args": ["18765"],
+      "port": 18765,
+      "waitFor": { "type": "http", "path": "/health", "timeoutMs": 10000 }
+    }
+  ],
+  "mcp": [
+    {
+      "name": "tasks",
+      "command": "node",
+      "args": ["mcp/server.js"],
+      "env": {}
+    }
+  ],
+  "skills": [],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
+}

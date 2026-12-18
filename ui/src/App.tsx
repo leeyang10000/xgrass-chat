@@ -77,10 +77,13 @@ import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
   appPlatformReducer,
+  applyAppActivity,
+  clearAppActivity,
   createAppInstanceId,
   devTaskIds,
   isMultiInstanceApp,
   normalizeAppMessageRecord,
+  type AppActivityCache,
 } from "./apps";
 import {
   addAppMessageEntry,
@@ -309,6 +312,9 @@ export default function App() {
   // instance ids in click order so an `app-open` event racing the RPC response
   // adopts the same tab instead of opening a duplicate.
   const pendingAppOpensRef = useRef<Map<string, string[]>>(new Map());
+  const [appActivity, setAppActivity] = useState<
+    Record<string, AppActivityCache>
+  >({});
   const [launchpadOpen, setLaunchpadOpen] = useState(false);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
@@ -1289,16 +1295,27 @@ export default function App() {
 
         case "app-open": {
           const key = event.app?.app?.key;
-          const queue = key ? pendingAppOpensRef.current.get(key) : undefined;
-          const pendingId = queue?.shift();
-          if (key && queue && queue.length === 0) {
-            pendingAppOpensRef.current.delete(key);
+          if (event.source === "worker") {
+            // Worker opens never consume a Launchpad RPC queue entry and focus
+            // an existing same-key instance (or create one) without touching
+            // any other open iframe/instanceId.
+            dispatchApps({
+              type: "opened",
+              record: event.app,
+              source: "worker",
+            });
+          } else {
+            const queue = key ? pendingAppOpensRef.current.get(key) : undefined;
+            const pendingId = queue?.shift();
+            if (key && queue && queue.length === 0) {
+              pendingAppOpensRef.current.delete(key);
+            }
+            dispatchApps(
+              pendingId
+                ? { type: "opened", record: event.app, instanceId: pendingId }
+                : { type: "opened", record: event.app },
+            );
           }
-          dispatchApps(
-            pendingId
-              ? { type: "opened", record: event.app, instanceId: pendingId }
-              : { type: "opened", record: event.app },
-          );
           setLaunchpadOpen(false);
           setAppsError(null);
           break;
@@ -1310,7 +1327,23 @@ export default function App() {
 
         case "app-state-changed":
           dispatchApps({ type: "summary", summary: event.app });
+          if (event.app?.status && event.app.status !== "running") {
+            setAppActivity((cache) =>
+              clearAppActivity(cache, event.app.key),
+            );
+          }
           break;
+
+        case "app-activity": {
+          const appKey = event.app_key;
+          const activity = event.event;
+          if (appKey && activity) {
+            setAppActivity((cache) =>
+              applyAppActivity(cache, appKey, activity),
+            );
+          }
+          break;
+        }
 
         case "app-message": {
           const record = normalizeAppMessageRecord(event.message);
@@ -2032,6 +2065,7 @@ export default function App() {
           <AppPane
             records={appPlatform.open}
             selectedKey={appPlatform.selectedKey}
+            activity={appActivity}
             ratio={appPlatform.splitRatio}
             onRatioChange={changeAppSplitRatio}
             onRatioCommit={commitAppSplitRatio}

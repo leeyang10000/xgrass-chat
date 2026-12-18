@@ -5,6 +5,7 @@
 //! tree cleanup, the loopback gateway and the SQLite WAL app inbox. It never
 //! depends on the chat core, harness, sandbox or either shell.
 
+mod activity;
 mod catalog;
 mod error;
 mod gateway;
@@ -15,6 +16,7 @@ mod pty;
 mod runtime;
 mod types;
 
+pub use activity::AppActivityCall;
 pub use catalog::{AppConfig, AppManager};
 pub use error::{codes, AppError};
 pub use inbox::AppInbox;
@@ -26,7 +28,8 @@ pub use manifest::{
 };
 pub use pty::{AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession};
 pub use types::{
-    AppCapabilities, AppChannel, AppDiagnostic, AppEvent, AppExportResult, AppKey, AppListPayload,
-    AppMcpCapability, AppMessageInput, AppMessageRecord, AppOpenRecord, AppSkillCapability,
-    AppStatus, AppSummary, HostSettingsView, InstallRoot, TaskContext,
+    AppActivityEvent, AppCapabilities, AppChannel, AppDiagnostic, AppEvent, AppExportResult,
+    AppKey, AppListPayload, AppMcpCapability, AppMessageInput, AppMessageRecord, AppOpenRecord,
+    AppPtySessionInfo, AppSkillCapability, AppStatus, AppSummary, HostSettingsView, InstallRoot,
+    TaskContext,
 };

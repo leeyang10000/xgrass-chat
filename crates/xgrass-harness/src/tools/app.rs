@@ -19,6 +19,7 @@ pub trait AppBackend: Send + Sync {
     async fn list(&self) -> Result<Value, String>;
     async fn get(&self, key: &str) -> Result<Value, String>;
     async fn start(&self, key: &str) -> Result<Value, String>;
+    async fn open(&self, key: &str) -> Result<Value, String>;
     async fn stop(&self, key: &str) -> Result<Value, String>;
     async fn export(&self, args: &Value) -> Result<Value, String>;
     async fn uninstall(&self, args: &Value) -> Result<Value, String>;
@@ -53,13 +54,13 @@ impl Tool for AppTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "app",
-            "Manage Xgrass apps without shell file writes. Actions: scaffold creates a dev static app under this task (`id`); install installs an app directory from this task workspace (`source`, matching its manifest `channel`, optional `replace`); list/get show visible apps (`key` is `release:{id}` or `dev:{taskId}:{id}`); start/stop run or stop an app's services (running apps expose their MCP servers and skills starting on the next worker turn, not this one); export writes a zip containing only app/ to `target`; uninstall removes the app (`purgeData=true` also irreversibly deletes data/). Dev apps are visible only inside their own task; release apps are visible to every task.",
+            "Manage Xgrass apps without shell file writes. Actions: scaffold creates a dev static app under this task (`id`); install installs an app directory from this task workspace (`source`, matching its manifest `channel`, optional `replace`); list/get show visible apps (`key` is `release:{id}` or `dev:{taskId}:{id}`); start/stop run or stop an app's services; open starts the app if needed and requests the host UI to show it (it does not claim the UI has rendered); running apps expose their MCP servers and skills starting on the next worker turn, not this one; export writes a zip containing only app/ to `target`; uninstall removes the app (`purgeData=true` also irreversibly deletes data/). Dev apps are visible only inside their own task; release apps are visible to every task.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["scaffold", "install", "list", "get", "start", "stop", "export", "uninstall"],
+                        "enum": ["scaffold", "install", "list", "get", "start", "open", "stop", "export", "uninstall"],
                         "description": "Operation to perform."
                     },
                     "id": {
@@ -68,7 +69,7 @@ impl Tool for AppTool {
                     },
                     "key": {
                         "type": "string",
-                        "description": "get/start/stop/export/uninstall: stable app key, release:{id} or dev:{taskId}:{id}."
+                        "description": "get/start/open/stop/export/uninstall: stable app key, release:{id} or dev:{taskId}:{id}."
                     },
                     "source": {
                         "type": "string",
@@ -116,6 +117,10 @@ impl Tool for AppTool {
                 Ok(key) => self.backend.start(key).await,
                 Err(outcome) => return outcome,
             },
+            "open" => match require_str(&args, "key", "app") {
+                Ok(key) => self.backend.open(key).await,
+                Err(outcome) => return outcome,
+            },
             "stop" => match require_str(&args, "key", "app") {
                 Ok(key) => self.backend.stop(key).await,
                 Err(outcome) => return outcome,
@@ -133,7 +138,7 @@ impl Tool for AppTool {
                     "app",
                     "INVALID_ARGUMENTS",
                     format!(
-                        "unknown action {other:?}; expected scaffold, install, list, get, start, stop, export or uninstall"
+                        "unknown action {other:?}; expected scaffold, install, list, get, start, open, stop, export or uninstall"
                     ),
                 )
             }
@@ -190,6 +195,9 @@ mod tests {
         async fn start(&self, key: &str) -> Result<Value, String> {
             self.record("start", &json!({ "key": key }))
         }
+        async fn open(&self, key: &str) -> Result<Value, String> {
+            self.record("open", &json!({ "key": key }))
+        }
         async fn stop(&self, key: &str) -> Result<Value, String> {
             self.record("stop", &json!({ "key": key }))
         }
@@ -232,6 +240,7 @@ mod tests {
                 "list",
                 "get",
                 "start",
+                "open",
                 "stop",
                 "export",
                 "uninstall"
@@ -271,6 +280,11 @@ mod tests {
         assert!(!outcome.is_error);
 
         let outcome = tool
+            .execute(&ctx, json!({ "action": "open", "key": "release:demo" }))
+            .await;
+        assert!(!outcome.is_error);
+
+        let outcome = tool
             .execute(&ctx, json!({ "action": "stop", "key": "release:demo" }))
             .await;
         assert!(!outcome.is_error);
@@ -303,12 +317,13 @@ mod tests {
                 "list",
                 "get",
                 "start",
+                "open",
                 "stop",
                 "export",
                 "uninstall"
             ]
         );
-        assert_eq!(calls[7].1["purgeData"], true);
+        assert_eq!(calls[8].1["purgeData"], true);
 
         // Missing / invalid arguments never reach the backend.
         let before = backend.calls.lock().unwrap().len();
@@ -316,6 +331,7 @@ mod tests {
             json!({ "action": "scaffold" }),
             json!({ "action": "install" }),
             json!({ "action": "get" }),
+            json!({ "action": "open" }),
             json!({ "action": "export", "key": "release:demo" }),
             json!({ "action": "uninstall" }),
             json!({ "action": "bogus" }),

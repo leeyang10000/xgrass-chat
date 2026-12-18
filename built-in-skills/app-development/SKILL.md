@@ -1,32 +1,47 @@
 ---
 name: app-development
-description: When the user wants to develop, modify, package, or debug an xgrass-chat app, read this skill first, then use the app tool to scaffold/install; never write $XGRASS_HOME/apps or the release root by hand.
+description: When the user wants to develop, modify, package, debug, or operate an xgrass-chat app, or to connect chat-driven worker actions to a live app UI with MCP tools, shared state, and SSE feedback, read this skill first. Use the app tool for lifecycle actions; never write $XGRASS_HOME/apps or the release root by hand.
 ---
 
 # xgrass-chat app development handbook
 
 This skill explains how to develop, install, run, debug, and persist an
-xgrass-chat app. Read it before you start. Use the `app` tool for every
-lifecycle action. Do not write `$XGRASS_HOME/apps` or a release root from
-the shell.
+xgrass-chat app, and how conversation-driven app control works end to end.
+Read it before you start. Use the `app` tool for every lifecycle action. Do not
+write `$XGRASS_HOME/apps` or a release root from the shell.
 
 ## 1. What the platform is
 
-- Apps have two channels, with stable keys `release:{id}` and
-  `dev:{taskId}:{id}`.
+- **Chat opens and operates apps.** The user talks to the lead agent. The lead
+  does not have `app`, `skill`, MCP, shell or file tools itself; it dispatches
+  workers, and workers use the `app` tool and real MCP tools. Opening an app
+  asks the host UI to show it; it does not pretend the iframe rendered. Worker
+  actions for an app appear as lightweight progress in the app's host bar, and
+  the app UI re-reads authoritative state when it receives the activity SSE
+  notification.
+- **Two channels, stable keys**: `release:{id}` and `dev:{taskId}:{id}`.
   - `release`: visible to every task, installed at `$XGRASS_HOME/apps/{id}/`.
   - `dev`: visible only inside its own task, installed at
     `tasks/{taskId}/apps/{id}/` under the workspace.
-- The user opens an app from Launchpad. The host loads an instance tab in
-  the right-hand `AppPane` and keeps an iframe for that instance.
-- The user talks to the lead. The lead does not operate apps. Workers use
-  the `app` tool (`scaffold`, `install`, `list`, `get`, `start`, `stop`,
-  `export`, `uninstall`).
-- A running app can post messages into the host inbox. The lead merges them
-  into the next idle turn; they render as `AppMessageCard`s on an assistant
-  row.
-- App UI may read host appearance settings (locale, theme, palette,
-  fontSize). It cannot write host settings.
+- **Two kinds of app UI**:
+  - `ui.type: "static"`: files served by the gateway under
+    `/apps/<key-path>/ui/...`. The iframe origin is the gateway loopback port;
+    static pages derive their gateway base from that path prefix.
+  - `ui.type: "url"`: the gateway redirects to the manifest's validated
+    `http://127.0.0.1:{port}/...` entry. That page runs on a different port and
+    must not assume it shares the gateway origin.
+- **Business capabilities come from MCP.** A running app can declare stdio MCP
+  servers. There is no hidden protocol and no automatic UI clicking by the
+  host. A pure static app without MCP can display and call its own backend, but
+  workers cannot perform its business actions until it declares real MCP
+  tools. The built-in Terminal app is the one app with a host-provided PTY MCP.
+- **Inbox is app-to-lead.** A running app can POST messages into the host
+  inbox. The lead merges them into the next idle turn; they render as
+  `AppMessageCard`s on an assistant row.
+- **Host settings are read-only.** An app UI may read locale, theme, palette,
+  fontSize, workdir and colorScheme. It cannot write host settings.
+- **Built-in apps are protected.** Seeded built-ins such as Terminal cannot be
+  uninstalled, exported, or replaced.
 
 ## 2. Project layout
 
@@ -36,7 +51,7 @@ The install root has two top-level directories:
 <install-root>/
   app/                 # app code; included in export zip
     app.json           # manifest
-    ui/...             # static UI or app sources
+    ui/...             # static UI or page assets
     ...
   data/                # persisted data; never in zip; gitignored as /data/
 ```
@@ -50,6 +65,9 @@ The install root has two top-level directories:
   `data/`, `.git`, `.gitignore`).
 - Process cwd is the install root's `app/` directory. Relative paths in the
   manifest are relative to `app/`.
+- Worker `install.source` is resolved relative to the **task directory**
+  (`tasks/{taskId}/`), so a scaffolded app's source is `apps/{id}` (never
+  `tasks/{taskId}/apps/{id}`).
 
 ## 3. `app.json` fields
 
@@ -70,7 +88,6 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   "services": [],
   "mcp": [],
   "skills": [],
-  "scripts": { "install": "scripts/install.js", "init": "scripts/init.js" },
   "xgrassChatVersionRequirement": ">=0.1.0",
   "platforms": ["windows", "macos", "linux"],
   "hardware": {
@@ -88,84 +105,98 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   upgrades compare this string and replace `app/` only when the bundled
   version is newer.
 - `channel`: `dev` or `release`. Install/import targets must match. Legacy
-  packages missing the field may infer it from the install path (recorded
-  as a diagnostic). New apps must set it explicitly.
-- `description`, `icon`, `category`: optional. Prefer a short emoji/glyph
-  for `icon`.
+  packages missing the field may infer it from the install path (recorded as a
+  diagnostic). New apps must set it explicitly.
+- `description`, `icon`, `category`: optional. Prefer a short emoji/glyph for
+  `icon`.
 - `ui`:
-  - `{ "type": "static", "entry": "ui/index.html" }`: `entry` is a path
-    inside `app/`; the host serves it.
+  - `{ "type": "static", "entry": "ui/index.html" }`: `entry` is a path inside
+    `app/`; the host serves it from the gateway.
   - `{ "type": "url", "entry": "http://127.0.0.1:8765/" }`: loopback only.
-    Explicit `http://127.0.0.1[:port]/...`. `localhost`, public hosts,
-    `@`, and fragments are rejected.
-- `multiInstance`: default `true`. When `false`, Launchpad focuses the
-  existing host app tab instead of opening another.
+    Explicit `http://127.0.0.1[:port]/...`. `localhost`, public hosts, `@`,
+    and fragments are rejected.
+- `multiInstance`: default `true`. When `false`, Launchpad focuses the existing
+  host app tab instead of opening another. Worker opens focus an existing
+  same-key instance (or create one) without touching other open instances;
+  Launchpad clicks still follow `multiInstance`.
 - `services`: process list:
-  - `id`: unique in the manifest (letter/digit start, `_`/`-` allowed,
-    max 64).
+  - `id`: unique in the manifest (letter/digit start, `_`/`-` allowed, max 64).
   - `runtime`: `python` | `node` | `command`.
-  - `script`: relative path inside `app/` for `python`/`node`; program
-    name or relative path for `command`.
+  - `script`: relative path inside `app/` for `python`/`node`; program name or
+    relative path for `command`.
   - `args`: optional argument array.
-  - `port`: optional listen port (not `0`, unique in the manifest).
-    `waitFor` requires `port`.
+  - `port`: optional listen port (not `0`, unique in the manifest). `waitFor`
+    requires `port`.
   - `waitFor`: optional readiness probe
-    `{ "type": "tcp" | "http", "path": "/health", "timeoutMs": 10000 }`.
-    `tcp` connects to `127.0.0.1:port`. `http` GETs `path` and treats
-    2xx/3xx as ready. `path` must start with `/`. Default `timeoutMs` is
-    10000.
-  - `dependsOn`: other service ids; started in topological order. Unknown
-    ids, self-deps, and cycles fail.
+    `{ "type": "tcp" | "http", "path": "/health", "timeoutMs": 10000 }`. `tcp`
+    connects to `127.0.0.1:port`. `http` GETs `path` and treats 2xx/3xx as
+    ready. `path` must start with `/`. Default `timeoutMs` is 10000.
+  - `dependsOn`: other service ids; started in topological order. Unknown ids,
+    self-deps, and cycles fail.
 - `host`: `{ "pty": true }` is reserved for built-in apps. Ordinary
   install/import/replace that declares `host.pty` or `command: "host"` is
   rejected.
 - `mcp`: stdio MCP servers the running app exposes:
   - `{ "name": "tools", "command": "node", "args": ["mcp/server.js"], "env": {}, "managed": true }`
-  - `name` unique and non-empty; `command` non-empty; `managed` defaults
-    to `true` (`false` is rejected); `env` is extra environment.
+  - `name` unique and non-empty; `command` non-empty; `managed` defaults to
+    `true` (`false` is rejected); `env` is extra environment.
 - `skills`: paths inside `app/` (file or directory containing `SKILL.md`).
   Frontmatter needs kebab-case `name` and a non-empty `description`.
-- `scripts`: `{ "install": "scripts/install.js", "init": "scripts/init.js" }`,
-  both optional relative paths.
+- `scripts`: optional `{ "install": "scripts/install.js", "init": "scripts/init.js" }`
+  relative paths. Include a script field only when you actually ship that file.
 - `xgrassChatVersionRequirement`: optional **host** semver `VersionReq`
   (for example `">=0.1.0"`, `"^0.1"`). Invalid strings fail parse with
   `invalid_manifest`. Install/import/replace refuses the package when the
   running host version does not match.
-- `platforms`: optional lowercase `"windows"` | `"macos"` | `"linux"`.
-  Empty or omitted means every platform. Install/import/replace refuses
-  the package when the current OS is not listed.
+- `platforms`: optional lowercase `"windows"` | `"macos"` | `"linux"`. Empty or
+  omitted means every platform. Install/import/replace refuses the package when
+  the current OS is not listed.
 - `hardware`: optional:
-  - `arch`: architecture whitelist against `std::env::consts::ARCH`
-    (commonly `x86_64`, `aarch64`). Empty/omitted means no restriction.
-  - `minMemoryMb`: suggested minimum RAM in MB; **display only, not
-    enforced**.
+  - `arch`: architecture whitelist against `std::env::consts::ARCH` (commonly
+    `x86_64`, `aarch64`). Empty/omitted means no restriction.
+  - `minMemoryMb`: suggested minimum RAM in MB; **display only, not enforced**.
   - `description`: hardware note (for example a camera); **display only**.
 - Catalog scans of already-installed apps do not re-check host version,
-  platform, or arch, so a host upgrade cannot hide old apps. Those checks
-  run only on install, zip import, and replace.
+  platform, or arch, so a host upgrade cannot hide old apps. Those checks run
+  only on install, zip import, and replace.
 
 `version` is the **app** version. `xgrassChatVersionRequirement` is the
 **minimum host** version.
 
 ## 4. What xgrass-chat provides
 
-- UI hosting: static entry files or a 302 to a `url` entry, on the
-  loopback AppGateway.
-- Process hosting: `python` / `node` / `command` services start in
+- **UI hosting**: static entry files served from the gateway, or a 302 to a
+  validated `url` entry. Static pages live under the gateway origin; `url`
+  pages live on their own loopback service port.
+- **Process hosting**: `python` / `node` / `command` services start in
   dependency order, with port checks and `waitFor`. Failure rolls back the
   whole process tree. Logs go to `data/logs/{serviceId}.log`.
-- Inbox: the app POSTs authenticated HTTP messages to the lead. The host
+- **Worker app lifecycle**: `app` actions `scaffold`, `install`, `list`, `get`,
+  `start`, `open`, `stop`, `export`, `uninstall`. `open` starts an app if
+  needed and asks the host UI to show it; it only confirms that the UI was
+  requested, never that the iframe finished rendering.
+- **Worker MCP and skills**: a running app's stdio MCP servers and skills are
+  injected on the **next** worker turn, not the current one. Opening or
+  starting an app follows the same next-turn rule. Stdio MCP servers expose
+  `mcp__{server}__load_tools` first; call it before using the server's tools.
+- **Live activity feedback**: the host pins a bounded activity stream to each
+  app run generation. The worker-side proxy publishes only phase metadata:
+  `started`, `succeeded`, `failed`, `cancelled`. AppPane shows lightweight
+  progress in the host bar, and the app UI can subscribe to the same public
+  activity SSE to re-read its authoritative business state.
+- **Inbox**: the app POSTs authenticated HTTP messages to the lead. The host
   persists them and delivers them when the lead is idle.
-- Read-only host settings: GET a snapshot and subscribe over SSE.
-  Write methods return 405.
-- Running-app MCP and skills: injected on the **next** worker turn, not
-  the current one.
-- There is no other hidden protocol. Do not invent settings writes,
-  arbitrary filesystem APIs, or host-control endpoints.
+- **Read-only host settings**: GET a snapshot and subscribe over SSE. Write
+  methods return 405.
+- **Built-in host PTY**: only built-in apps may declare `host.pty` and
+  `command: "host"`. Ordinary apps must use real stdio MCP servers.
+- There is no other hidden protocol. Do not invent settings writes, arbitrary
+  filesystem APIs, wildcard CORS, token forwarding to pages, or host-control
+  endpoints.
 
 ## 5. How the app talks to the host
 
-### UI URL
+### UI URL and same-origin rules
 
 Let `<key-path>` be `release/{id}` or `dev/{taskId}/{id}`:
 
@@ -174,9 +205,139 @@ http://127.0.0.1:{gateway}/apps/<key-path>/ui/...
 ```
 
 `{gateway}` is stored in `$XGRASS_HOME/apps/.gateway-port`. Process env
-`XGRASS_AGENT_URL` is `http://127.0.0.1:{gateway}`. UI pages live on that
-same origin; load static assets with relative paths. Do not hotlink public
-CDNs.
+`XGRASS_AGENT_URL` is `http://127.0.0.1:{gateway}`.
+
+- A static UI page knows its gateway base from its own path: for
+  `/apps/release/hello-app/ui/index.html` the base is `/apps/release/hello-app`;
+  for `/apps/dev/7/hello-app/ui/index.html` it is `/apps/dev/7/hello-app`.
+  Build API/SSE URLs from that base (or relative URLs), not from a hard-coded
+  port.
+- A `ui.type: "url"` page lives on its app service's port. Its origin is
+  different from the gateway origin, so it cannot fetch `/apps/.../host/...`
+  directly without CORS. Do not enable wildcard CORS and do not pass tokens to
+  the page. Serve the page and its API/SSE from the same service origin, and
+  if the page needs host events, forward them from the service to the fixed
+  upstream `XGRASS_AGENT_URL` + its own `XGRASS_APP_KEY`.
+- **Fixed-upstream SSE forwarder (runnable example)**. The complete runnable
+  service is in `examples/tasks-app/app/server.js`; its core pattern is:
+
+```js
+// XGRASS_AGENT_URL and XGRASS_APP_KEY come from the host process env.
+// Never accept a target URL from query/body/headers.
+function keyPath() {
+  const key = process.env.XGRASS_APP_KEY || "";
+  const parts = key.split(":");
+  if (parts[0] === "release" && parts.length === 2) {
+    return "release/" + encodeURIComponent(parts[1]);
+  }
+  if (parts[0] === "dev" && parts.length === 3) {
+    return "dev/" + encodeURIComponent(parts[1]) + "/" + encodeURIComponent(parts[2]);
+  }
+  throw new Error("unexpected XGRASS_APP_KEY");
+}
+function forwardHostSse(req, res, suffix) {
+  const base = process.env.XGRASS_AGENT_URL;
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base || "")) {
+    res.writeHead(502); res.end(); return;
+  }
+  const target = new URL("/apps/" + keyPath() + "/host/" + suffix, base);
+  const headers = { Accept: "text/event-stream" };
+  // Preserve the reconnect cursor for the gateway's Last-Event-ID replay.
+  if (req.headers["last-event-id"]) {
+    headers["Last-Event-ID"] = String(req.headers["last-event-id"]);
+  }
+  const upstream = http.get(target, { headers }, (response) => {
+    res.writeHead(response.statusCode || 502, {
+      "Content-Type": response.headers["content-type"] || "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    });
+    response.pipe(res);
+  });
+  req.on("close", () => upstream.destroy());
+}
+// GET /host/activity/events -> forwardHostSse(req, res, "activity/events")
+// GET /host/settings/events -> forwardHostSse(req, res, "settings/events")
+```
+
+  The page on the service origin subscribes to `/host/activity/events` over
+  the same origin. The service forwards SSE events and the reconnect cursor
+  only to the app's own gateway route. A forwarded request accepts no arbitrary
+  target URL, and the service sends no wildcard CORS headers.
+
+### Activity SSE (worker operation feedback)
+
+```text
+GET /apps/<key-path>/host/activity/events   -> text/event-stream (GET only)
+```
+
+- Available only while the app is running. Unknown apps return `unknown_app`;
+  stopped apps return `409 app_stopped`. Write methods are rejected.
+- The stream is bounded per full app key and run generation. Stopping or
+  uninstalling clears the stream and ends subscriptions; old calls from a
+  previous generation are never mixed into a new run.
+- First connection (or a reconnect without a usable cursor) sends
+  `event: snapshot` with `data`:
+
+```json
+{
+  "generation": 3,
+  "seq": 12,
+  "events": [
+    {
+      "seq": 11,
+      "callId": "call-1",
+      "source": "worker",
+      "server": "app-tasks-app-tasks",
+      "tool": "create_task",
+      "phase": "started",
+      "ts": 1760000000000
+    },
+    {
+      "seq": 12,
+      "callId": "call-1",
+      "source": "worker",
+      "server": "app-tasks-app-tasks",
+      "tool": "create_task",
+      "phase": "succeeded",
+      "ts": 1760000000020
+    }
+  ]
+}
+```
+
+  The snapshot contains in-progress calls and recent completed records, at most
+  64 entries total. Each entry carries its `seq`. Its SSE `id` is
+  `<generation>:<seq>` for the latest sequence.
+- After the snapshot, incremental events use `event: activity`, `id:
+  <generation>:<seq>`, and JSON exactly shaped as:
+
+```json
+{
+  "callId": "call-1",
+  "source": "worker",
+  "server": "app-tasks-app-tasks",
+  "tool": "create_task",
+  "phase": "succeeded",
+  "ts": 1760000000020,
+  "detail": { "code": "optional stable code" }
+}
+```
+
+  `phase` is `started`, `succeeded`, `failed` or `cancelled`. One call uses the
+  same `callId` and has one terminal event. `ts` is milliseconds.
+- Reconnect with the SSE `Last-Event-ID` header (or `lastEventId` query
+  fallback). If the cursor is in the same generation and still inside the
+  bounded log, the gateway replays only missing increments. If the log
+  overflowed or the generation changed, it sends a fresh `snapshot`. Clients
+  deduplicate by sequence id; replay restores display only and never executes
+  a command or repeatedly steals focus.
+- `detail` is allow-listed public data only. For ordinary apps it is omitted
+  (operation metadata only) or carries stable error `code`. Built-in Terminal
+  may include verified worker `sessionId`, `submitted`, `alive`,
+  `lineBegin`, `lineEnd`, `totalLines`, `truncated`. Tokens, command text,
+  output, arbitrary tool arguments/results, absolute paths and private user
+  session ids never enter the activity stream, history or logs.
 
 ### Post to the inbox
 
@@ -188,16 +349,18 @@ Content-Type: application/json
 { "text": "required text", "markdown": "**optional markdown**", "metadata": { "source": "button" } }
 ```
 
-- Body fields: `text` (required, non-empty), `markdown` (optional),
-  `metadata` (optional JSON object). Unknown fields are rejected.
-- Limits: combined body at most 256 KiB (`text` ≤ 64 KiB, `markdown` ≤
-  256 KiB, `metadata` ≤ 16 KiB); at most 20 messages per 10 seconds
+- Body fields: `text` (required, non-empty), `markdown` (optional), `metadata`
+  (optional JSON object). Unknown fields are rejected.
+- Limits: combined body at most 256 KiB (`text` <= 64 KiB, `markdown` <=
+  256 KiB, `metadata` <= 16 KiB); at most 20 messages per 10 seconds
   (`rate_limited` when exceeded).
 - Only a running app may send. Success is `202 {"ok": true, "id": "..."}`.
-- Tokens live in process environment only. They are not injected into
-  static HTML. A static UI that needs to send a message must call its own
-  backend; the backend reads `XGRASS_APP_MESSAGE_TOKEN` and forwards to
-  the gateway. Never hard-code tokens into static pages.
+- Tokens live in process environment only. They are not injected into static
+  HTML. A static UI that needs to send a message must call its own backend; the
+  backend reads `XGRASS_APP_MESSAGE_TOKEN` and forwards to the gateway. Never
+  hard-code tokens into static pages or send the process token to the iframe.
+- The inbox is **app to lead** only. It is not a business data API, not a
+  command queue, and not a way to change host settings.
 
 ### Read host appearance (read-only)
 
@@ -219,20 +382,19 @@ GET /apps/<key-path>/host/settings/events    -> text/event-stream
 }
 ```
 
-- `locale` is `zh` or `en`. `theme` is `light` / `dark` / `system`.
-  `palette` is for example `neutral` / `warm` / `forest` / `ocean` /
-  `dusk` / `graphite`. `fontSize` is the host transcript size in px.
-  `colorScheme` is the resolved light/dark value.
-- The SSE stream first sends the current snapshot as `event: settings`,
-  then the same event whenever appearance, workdir, or locale changes.
-  `data` is a full JSON snapshot.
-- POST/PUT/PATCH/DELETE on `/host/settings` return 405. Host settings
-  stay authoritative. Do not ask the lead (via inbox) to change them.
+- `locale` is `zh` or `en`. `theme` is `light` / `dark` / `system`. `palette`
+  is for example `neutral` / `warm` / `forest` / `ocean` / `dusk` / `graphite`.
+  `fontSize` is the host transcript size in px. `colorScheme` is the resolved
+  light/dark value.
+- The SSE stream first sends the current snapshot as `event: settings`, then
+  the same event whenever appearance, workdir, or locale changes. `data` is a
+  full JSON snapshot.
+- POST/PUT/PATCH/DELETE on `/host/settings` return 405. Host settings stay
+  authoritative. Do not ask the lead (via inbox) to change them.
 
 ### Process environment
 
-Every service, `scripts.install` / `scripts.init`, and MCP server process
-receives:
+Every service, optional script, and MCP server process receives:
 
 - `XGRASS_APP_ID`: manifest `id`
 - `XGRASS_APP_KEY`: `release:{id}` or `dev:{taskId}:{id}`
@@ -244,118 +406,356 @@ receives:
 - `XGRASS_APP_MCP_TOKEN`: MCP token
 - `XGRASS_AGENT_URL`: loopback gateway `http://127.0.0.1:{gateway}`
 
-MCP servers also receive extras from `mcp[].env`. Never write tokens to
-logs, history, UI events, or persisted files.
+MCP servers also receive extras from `mcp[].env`. Never write tokens to logs,
+history, UI events, or persisted files, and never return `XGRASS_APP_DATA` or
+other absolute paths to the page.
 
-## 6. UI guidance
+## 6. Chat-driven app contract and UI guidance
 
-- On load, `GET /apps/<key-path>/host/settings` and subscribe to
-  `GET .../host/settings/events`. On each `event: settings`, update
-  locale, theme, palette, and font size immediately. Do not ask the user
-  to refresh the iframe.
+### One business layer, durable shared state
+
+- Put business operations in one module under `app/` (for example
+  `app/lib/store.js`) and call it from both the stdio MCP server and the HTTP
+  service that serves UI clicks. The UI and worker MCP must go through the same
+  validation, persistence and error path.
+- Store authoritative state under `XGRASS_APP_DATA` (`data/`). Services, MCP
+  servers and separate app instances are different processes; in-memory state
+  cannot be shared across them. Use files or SQLite in `data/`, with an atomic
+  write (temp file + rename) and a cross-process lock when reads and writes can
+  race.
+- Give every entity a stable ID (client-supplied or UUID). Return structured
+  JSON state and a monotonically increasing revision/version when concurrent
+  writers are possible. Return structured errors with stable codes such as
+  `INVALID_ARGUMENTS`, `NOT_FOUND` and `CONFLICT`.
+- Make writes idempotent where retries are possible: accepting a client-chosen
+  `id` on create returns the existing entity instead of duplicating it; an
+  update that changes nothing returns the current entity. Commit the write
+  before reporting success; on failure roll back any optimistic UI state and
+  return the error. Never fabricate success from a failed write.
+- Example business actions for an ordinary task list app:
+
+| Action | MCP tool | Input | Success result | Stable errors |
+| --- | --- | --- | --- | --- |
+| List | `list_tasks` | `{}` | `{ "revision": 4, "tasks": [{ "id": "task-1", "title": "Write docs", "done": false }] }` | none |
+| Get | `get_task` | `{ "id": "task-1" }` | `{ "revision": 4, "task": {...} }` | `INVALID_ARGUMENTS`, `NOT_FOUND` |
+| Create | `create_task` | `{ "title": "Write docs", "id": "client-id-1" }` | `{ "revision": 5, "task": {...}, "created": true }` (retry returns `created: false`) | `INVALID_ARGUMENTS` |
+| Update | `update_task` | `{ "id": "task-1", "done": true, "expectedRevision": 5 }` | `{ "revision": 6, "task": {...}, "changed": true }` | `INVALID_ARGUMENTS`, `NOT_FOUND`, `CONFLICT` |
+
+- A pure static UI without an MCP server is display-only: workers cannot
+  operate its business state. To add capability, write a real stdio MCP server
+  (newline-delimited JSON-RPC with `initialize`, `tools/list`, `tools/call`),
+  declare it under manifest `mcp`, restart the app, and have workers call
+  `mcp__{server}__load_tools` on the next worker turn before the tool calls.
+- Activity is **feedback notification only**: it tells the UI that something
+  changed, and the UI re-reads authoritative state from its business layer. Do
+  not treat the SSE stream as a database or a command queue, and do not put
+  business data in the inbox or settings.
+
+### UI guidance
+
+- On load, read `GET .../host/settings` and subscribe to
+  `GET .../host/settings/events`. On each `event: settings`, update locale,
+  theme, palette, and font size immediately.
+- For live business updates, subscribe to the app activity SSE from the base
+  path (static UI: gateway base; `url` UI: your fixed-upstream forwarder).
+- Parse `snapshot` and `activity` frames with the exact fields above. Merge
+  concurrent calls by `callId` (a `started` call is active until its matching
+  terminal phase); deduplicate by SSE sequence id. A `snapshot` replaces the
+  displayed activity state; replay only restores status, it never re-runs UI
+  mutations or steals focus.
+- On any relevant activity change, re-read the authoritative business API
+  instead of patching business rows from activity detail. Use a request
+  sequence and/or revision guard so a slower older response cannot overwrite a
+  newer state. On reconnect, re-read the authoritative state as well so missed
+  changes are picked up. Roll back optimistic UI changes when the write fails.
+- Example client pattern (used by `examples/tasks-app/app/ui/app.js`):
+
+```js
+let requestSeq = 0;
+let appliedSeq = 0;
+let calls = {};
+let lastActivity = null;
+
+function fetchTasks() {
+  const seq = ++requestSeq;
+  return fetch("/api/tasks", { cache: "no-store" })
+    .then((response) => response.json())
+    .then((payload) => {
+      if (seq < appliedSeq) return; // stale response guard
+      appliedSeq = seq;
+      render(payload.revision, payload.tasks);
+    });
+}
+
+function onActivityEvent(event) {
+  if (event.phase === "started") calls[event.callId] = event;
+  else {
+    delete calls[event.callId];
+    lastActivity = event;
+  }
+  renderActivityStatus(calls, lastActivity);
+  scheduleRefetch(); // business data is fetched from /api/tasks
+}
+
+const source = new EventSource("/host/activity/events");
+source.addEventListener("snapshot", (frame) => {
+  const data = JSON.parse(frame.data);
+  calls = {};
+  for (const item of data.events || []) {
+    if (item.phase === "started") calls[item.callId] = item;
+    else lastActivity = item;
+  }
+  renderActivityStatus(calls, lastActivity);
+});
+source.addEventListener("activity", (frame) => {
+  onActivityEvent(JSON.parse(frame.data));
+});
+window.addEventListener("beforeunload", () => source.close());
+```
+
+- For a static page served from the gateway, the SSE URL is
+  `${base}/host/activity/events` where `base` is derived from `/apps/<key-path>/ui/`.
+  For a `url` page, use your own same-origin route that forwards to the fixed
+  gateway upstream with `XGRASS_AGENT_URL` + `XGRASS_APP_KEY` and preserves
+  `Last-Event-ID`; never accept a target URL and never add wildcard CORS.
 - Follow host `locale` (zh/en copy), `theme`/`colorScheme` (light/dark),
-  `palette`, and `fontSize`. When `theme` is `system`, the host pushes
-  resolved `colorScheme` changes.
-- Static pages must not load public CDNs, webfonts, remote scripts, or
-  remote images. Keep assets under `app/ui/` and use relative URLs.
-- Switching AppPane tabs hides the iframe; it is not torn down
-  (keep-alive). Do not rely on `beforeunload` to persist state. Each host
-  instance tab has its own iframe and memory.
-- `multiInstance` defaults to `true`: every Launchpad click opens a new
-  host instance tab. Set `false` to focus the existing tab. Extra tabs
-  inside the app (for example terminal sessions) belong in the iframe,
-  not the host tab strip.
+  `palette`, and `fontSize`. When `theme` is `system`, the host pushes resolved
+  `colorScheme` changes.
+- Static pages must not load public CDNs, webfonts, remote scripts, or remote
+  images. Keep assets under `app/ui/` and use relative URLs.
+- Switching AppPane tabs hides the iframe; it is not torn down (keep-alive). Do
+  not rely on `beforeunload` to persist state. Each host instance tab has its
+  own iframe and memory, but all instances share the same `data/` business
+  state and app key; a change from one instance or from worker MCP updates the
+  shared data, and every open instance re-reads on the activity notification.
 - Closing a host tab closes UI only; the runtime keeps running. Persist
   anything that must survive a reopen in `data/` or in the app itself.
+- Destroy resources when a page/tab is torn down: close `EventSource` and WebSocket
+  connections, clear timers, and dispose UI/terminal objects.
 
-## 7. Persistence
+## 7. Persistence and migrations
 
 - Write user/runtime state only under `XGRASS_APP_DATA` (`data/`). Do not
-  write into `app/`. `app/` is the code package; `replace` swaps it
-  wholesale.
-- `replace` keeps the previous `data/`. `uninstall` deletes `app/` and
-  keeps `data/` by default (reinstall restores data). Only
-  `purgeData=true` deletes the whole install root, including `data/`.
-  That is irreversible; the user must choose it explicitly.
-- `scripts.init`: on each `start`, if `data/.initialized` is missing, the
-  host runs `scripts.init`. On success it atomically writes
-  `data/.initialized` and then starts services. The script must be
-  idempotent (a crash can happen after side effects and before the
-  marker). Failure or timeout aborts start.
-- `scripts.install`: runs on every install/import/replace, before the
-  atomic commit. Failure rolls back; no half-installed directory remains.
-  Do not put one-shot data setup in `install`; use `init` plus the
-  `.initialized` latch.
-- Service logs live at `data/logs/{serviceId}.log`. The host redacts
-  tokens there.
+  write into `app/`. `app/` is the code package; `replace` swaps it wholesale.
+- `replace` keeps the previous `data/`. `uninstall` deletes `app/` and keeps
+  `data/` by default (reinstall restores data). Only `purgeData=true` deletes
+  the whole install root, including `data/`. That is irreversible; the user
+  must choose it explicitly.
+- Use atomic file writes (write a temp file in the same directory, then rename)
+  and version your stored document so a later app version can migrate old
+  data in place. Never store secrets or tokens in `data/` logs or exported
+  state.
+- Optional scripts: `scripts.install` runs on every install/import/replace
+  before the atomic commit; failure rolls back. `scripts.init` is optional: on
+  each `start`, if `data/.initialized` is missing, the host runs it once and
+  writes `data/.initialized` after success. The init script must be idempotent
+  (a crash can happen after side effects and before the marker). Only declare
+  a script in the manifest when the file actually exists in `app/`.
+- Service logs live at `data/logs/{serviceId}.log`. The host redacts tokens
+  there.
 
 ## 8. Lifecycle
 
 Workers drive this with the `app` tool:
 
-1. `scaffold`: `{"action":"scaffold","id":"hello-app"}` creates a dev
-   static app at `tasks/{taskId}/apps/hello-app` and `git init`s
-   (`.gitignore` ignores `/data/`). It is immediately visible as
-   `dev:{taskId}:{id}`.
-2. Edit `app/` (`app.json`, `ui/`, scripts, skills, MCP).
+1. `scaffold`: `{"action":"scaffold","id":"hello-app"}` creates a dev static
+   app at `tasks/{taskId}/apps/hello-app` and `git init`s (`.gitignore` ignores
+   `/data/`). It is immediately visible as `dev:{taskId}:{id}`.
+2. Edit `app/` (`app.json`, `ui/`, services, MCP, skills). To reuse the runnable
+   example, copy `examples/tasks-app` into the task workspace as
+   `tasks/{taskId}/apps/tasks-app`.
 3. `install` / `replace`:
-   `{"action":"install","source":"tasks/{taskId}/apps/hello-app","replace":true}`.
-   `source` must be a directory inside the current task workspace with
-   `app/app.json`. Manifest `channel` selects the target. An existing app
-   needs explicit `replace: true` (stop old processes, atomically replace
-   `app/`, keep `data/` and `.git`). Static-only edits can take effect on
-   restart/refresh; manifest/service/skill/MCP edits need `replace` so
-   the host rescan.
-4. `start` / `stop`: `start` runs init once, checks ports, starts
-   services in dependency order, and waits for `waitFor`. Failure rolls
-   back started processes and marks error. `stop` kills the process tree
-   (dev/host exit also cleans up). `start`/`stop` affect MCP/skills on
-   the **next** worker turn only.
+   `{"action":"install","source":"apps/hello-app","replace":true}`.
+   `source` is resolved relative to the current **task directory**
+   (`tasks/{taskId}/`) and must contain `app/app.json`. Manifest `channel`
+   selects the target. An existing app needs explicit `replace: true` (stop old
+   processes, atomically replace `app/`, keep `data/` and `.git`). Static-only
+   edits can take effect on restart/refresh; manifest/service/skill/MCP edits
+   need `replace` so the host rescan.
+4. `start` / `open` / `stop`: `start` runs init once, checks ports, starts
+   services in dependency order, and waits for `waitFor`. Failure rolls back
+   started processes and marks error. `open` starts the app if stopped, builds
+   the gateway UI record and emits `app-open {source:"worker"}` so the host can
+   show/focus the app; it only confirms the app is running and display was
+   requested, not that the UI rendered. `stop` kills the process tree
+   (dev/host exit also cleans up). Starting, opening or stopping an app affects
+   MCP/skills on the **next** worker turn only.
 5. `export`:
    `{"action":"export","key":"dev:{taskId}:{id}","target":"exports/hello-app.zip"}`
-   packs `app/` only. `target` must be inside the workspace and must not
-   sit inside that app's own `app/` or `data/`. Symlinks in the tree
-   refuse the export. Built-in apps cannot be exported.
-6. `uninstall`: `{"action":"uninstall","key":"...","purgeData":false}`
-   keeps `data/` by default. `purgeData: true` permanently deletes
-   `data/`; only when the user explicitly asks.
+   packs `app/` only. `target` must be inside the workspace and must not sit
+   inside that app's own `app/` or `data/`. Symlinks in the tree refuse the
+   export. Built-in apps cannot be exported.
+6. `uninstall`: `{"action":"uninstall","key":"...","purgeData":false}` keeps
+   `data/` by default. `purgeData: true` permanently deletes `data/`; only when
+   the user explicitly asks.
 
-`list` / `get` return apps visible to this task: every `release` app plus
-this task's own `dev` apps.
+`list` / `get` return apps visible to this task: every `release` app plus this
+task's own `dev` apps.
+
+**Opening vs operating vs developing**
+
+- If the user only asks to open/show an app, call `open` (or rely on the app
+  already being displayed) and stop; do not run commands or mutate app state.
+- To operate an existing app, confirm its exact key first, call `app open`, and
+  then use only tools actually available in this worker turn. If the app was
+  stopped and its MCP tools only appear on the next worker turn, stop and report
+  the explicit unfinished operation; the lead may continue the same task once
+  on the next turn. Never retry in a loop or claim the operation was done.
+- To develop, modify, fix, or package an app, load this `app-development` skill
+  first and use the `app` tool; never write a release root with shell commands.
 
 ## 9. Constraints
 
-- Dev apps are visible only inside their task. Other tasks cannot
-  list/get/start/stop them or export them across tasks. Release apps are
-  visible to every task.
+- Dev apps are visible only inside their task. Other tasks cannot list/get/
+  start/open/stop them or export them across tasks. Release apps are visible to
+  every task.
 - A zip may contain only files under `app/`. `..`, absolute paths, drive
-  prefixes, symlinks, and files outside `app/` are rejected. Importing a
-  dev zip without task context returns `task_required`.
+  prefixes, symlinks, and files outside `app/` are rejected. Importing a dev zip
+  without task context returns `task_required`.
 - `ui.url` allows only explicit `http://127.0.0.1` loopback. Do not use
-  `localhost` or public hosts.
+  `localhost` or public hosts. Static and URL UIs are not necessarily same
+  origin; never add wildcard CORS and never expose process tokens or the data
+  directory to pages.
 - Inbox limits: 256 KiB body, 20 messages / 10 seconds. The lead merges
-  messages; do not flood in a loop.
-- The user's own Terminal sessions/tabs are private. Workers must not
-  read, write, or close them. For a worker shell, use
-  `mcp__app-terminal-pty__*` on worker-owned sessions (`owner=worker`).
+  messages; do not flood in a loop. Inbox is not for business data or commands.
+- Activity streams are read-only, bounded and per run generation. Only
+  allow-listed public detail fields are published; business state must be
+  fetched from the app's own authoritative API.
+- The built-in Terminal's **user tabs** (`owner=user`) are private. Workers must
+  not read, write, or close them; their session ids are never listed and every
+  worker attempt fails with `TERMINAL_FORBIDDEN`. Worker **Agent tabs**
+  (`owner=worker`) created through Terminal MCP are shared and visible in the
+  Terminal UI: the user can view, type into, or close them, and Agent tabs show
+  a localized shared-input hint. Close/attach/PTY routes check the owner and
+  app binding from the host plus the host-issued per-run `ptyAccess` capability
+  delivered only to that app instance's UI URL (not a process token); never
+  guess ids or create a user tab for a missing worker session. `alive` only
+  proves the shell process is alive; it does not prove a command completed and
+  an unconfirmed exit code is unknown.
+- PTY (`host.pty`, `command: "host"`, `/pty` routes) is reserved for built-in
+  apps. Ordinary apps must use real stdio MCP servers.
 - Built-in apps (`.builtin` marker, for example Terminal) cannot be
   uninstalled, exported, or replaced by a directory/zip install.
-  `host.pty` and `command: "host"` are reserved for built-ins.
-- Do not write `$XGRASS_HOME/apps`, release roots, or `.xgrass-chat`
-  skills from the shell. Use the `app` tool and the task workspace.
-- Install/import/replace checks `xgrassChatVersionRequirement` (host
-  version), `platforms` (current OS), and `hardware.arch` (current arch).
-  Mismatch returns `invalid_manifest`. `minMemoryMb` and `description`
-  are display-only.
-- App MCP/skills apply while the app is running, and only on the next
-  worker turn. On name conflicts, class skills win over built-in and app
-  skills.
+- Do not write `$XGRASS_HOME/apps`, release roots, or `.xgrass-chat` skills
+  from the shell. Use the `app` tool and the task workspace.
+- Install/import/replace checks `xgrassChatVersionRequirement` (host version),
+  `platforms` (current OS), and `hardware.arch` (current arch). Mismatch
+  returns `invalid_manifest`. `minMemoryMb` and `description` are display-only.
+- App MCP/skills apply while the app is running, and only on the next worker
+  turn. Stdio MCP tools need `mcp__{server}__load_tools`; built-in Terminal
+  tools (`mcp__app-terminal-pty__*`) are provided directly without a loader. On
+  name conflicts, class skills win over built-in and app skills.
 
-## 10. Minimal steps
+## 10. End-to-end example: the Tasks app
 
-### 10.1 Files after `app scaffold`
+The runnable source lives in `examples/tasks-app/app/`; copy the whole
+`examples/tasks-app` directory into `tasks/{taskId}/apps/tasks-app` in a task
+workspace, then install and start it. It is an ordinary non-Terminal stdio MCP
+app with two instances, a same-origin URL UI, shared durable state and SSE
+feedback.
 
-`{"action":"scaffold","id":"hello-app"}` creates:
+### 10.1 Valid manifest and files
+
+```json
+{
+  "id": "tasks-app",
+  "name": "Tasks Example",
+  "version": "0.1.0",
+  "description": "Ordinary stdio MCP app with a shared task list, live updates and a same-origin URL UI.",
+  "icon": "✅",
+  "category": "tools",
+  "channel": "dev",
+  "ui": { "type": "url", "entry": "http://127.0.0.1:18765/" },
+  "multiInstance": true,
+  "services": [
+    {
+      "id": "web",
+      "runtime": "node",
+      "script": "server.js",
+      "args": ["18765"],
+      "port": 18765,
+      "waitFor": { "type": "http", "path": "/health", "timeoutMs": 10000 }
+    }
+  ],
+  "mcp": [
+    { "name": "tasks", "command": "node", "args": ["mcp/server.js"], "env": {} }
+  ],
+  "skills": [],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
+}
+```
+
+Files:
+
+```text
+examples/tasks-app/app/
+  app.json                # manifest above
+  lib/store.js            # shared business layer + XGRASS_APP_DATA/tasks.json
+  mcp/server.js           # stdio MCP: list_tasks/get_task/create_task/update_task
+  server.js               # same-origin UI service + fixed-upstream host SSE forwarder
+  ui/index.html           # URL-mode page served by the service
+  ui/app.js               # fetch, optimistic rollback, activity SSE client
+  ui/style.css
+```
+
+- Both `server.js` and `mcp/server.js` require `lib/store.js`; state is in
+  `data/tasks.json` with `{ revision, tasks }`, atomic rename writes and a
+  cross-process lock file. UI clicks (`POST /api/tasks`, `PATCH
+  /api/tasks/{id}`) and MCP tools call the exact same functions.
+- `mcp/server.js` implements line-delimited JSON-RPC `initialize`,
+  `tools/list` and `tools/call`. Tool failures return MCP `isError: true` with
+  a structured error payload instead of faking success.
+- `server.js` hosts the page and `/api/tasks` on the same origin, and forwards
+  `/host/settings` and `/host/activity/events` to
+  `${XGRASS_AGENT_URL}/apps/${keyPath}/host/...` with `XGRASS_APP_KEY`. It
+  forwards `Last-Event-ID`, accepts no target URL from the request, and does
+  not emit wildcard CORS headers.
+- The page fetches `/api/tasks` with a request sequence guard, toggles a task
+  optimistically and rolls back on failure, re-reads after writes and reconnects,
+  merges activity by `callId` from `snapshot`/`activity` frames, and closes its
+  `EventSource` and timers on `beforeunload`.
+
+### 10.2 A concrete conversation and expected tool calls
+
+Assume the app was copied to this task as `tasks/{taskId}/apps/tasks-app` and
+installed as key `dev:{taskId}:tasks-app`.
+
+1. User: "Open the Tasks example and add two tasks: 'Write docs' and 'Ship it'."
+2. Lead dispatches a worker (same task if the app is already being worked on)
+   with the app key and only the requested operations; it does not claim to
+   have clicked anything itself.
+3. Worker first confirms the key with `app` `list`/`get`, then calls
+   `{"action":"open","key":"dev:{taskId}:tasks-app"}`. The tool starts the app
+   (if needed), emits `app-open` with source `worker`, and reports that the app
+   is running and display was requested; it does not claim the iframe rendered.
+4. If this was the first start, the new MCP server is not in this worker turn's
+   snapshot. The worker reports the unfinished create operations; the lead uses
+   `send_subagent` with the same instance and `task_id` once to continue.
+5. Next turn, worker calls `mcp__app-tasks-app-tasks__load_tools` (server
+   prefix `app-tasks-app-tasks`), then `mcp__app-tasks-app-tasks__create_task`
+   with
+   `{"title":"Write docs","id":"client-1"}` and
+   `{"title":"Ship it","id":"client-2"}`. Each call emits `started` then
+   `succeeded` activity for that app key; AppPane shows the host-bar progress.
+6. The open Tasks iframe receives the activity SSE (directly from the gateway if
+   static, or through `server.js` when URL mode), re-reads `/api/tasks`, and
+   displays both tasks without a refresh. A second open Tasks instance also
+   re-reads and shows both tasks. The worker reports only the returned task ids
+   and does not invent UI confirmation beyond `displayRequested`.
+7. User clicks one task in the UI to mark it done. The page PATCHes
+   `/api/tasks/{id}`, and a later worker `list_tasks`/`get_task` call reads the
+   same committed state from `data/tasks.json`. If a worker updates a task, the
+   activity notification makes both UI instances re-read the new revision.
+8. If the worker calls `create_task({"title":""})`, the tool returns
+   `INVALID_ARGUMENTS` and no task is added; if an update uses a stale
+   `expectedRevision`, it returns `CONFLICT` and the UI rolls back the
+   optimistic toggle and re-reads the latest state. Other apps never receive
+   this app's activity because streams are keyed by the full app key.
+
+### 10.3 Minimal steps for a new static or URL app
+
+After `scaffold` creates:
 
 ```text
 tasks/{taskId}/apps/hello-app/
@@ -368,158 +768,19 @@ tasks/{taskId}/apps/hello-app/
   data/                      # runtime data (never packed)
 ```
 
-### 10.2 Add a Python service with `waitFor`
-
-Write a loopback server in `app/server.py`:
-
-```python
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import json, os
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/health":
-            body = b"ok"
-        elif self.path == "/api/info":
-            body = json.dumps({
-                "appId": os.environ.get("XGRASS_APP_ID"),
-                "dataDir": os.environ.get("XGRASS_APP_DATA"),
-            }).encode()
-        else:
-            self.send_response(404); self.end_headers(); return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(body)
-
-HTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
-```
-
-Declare it in `app/app.json`:
-
-```json
-{
-  "id": "hello-app",
-  "name": "Hello App",
-  "version": "0.1.0",
-  "channel": "dev",
-  "ui": { "type": "static", "entry": "ui/index.html" },
-  "services": [
-    {
-      "id": "api",
-      "runtime": "python",
-      "script": "server.py",
-      "args": [],
-      "port": 8765,
-      "waitFor": { "type": "http", "path": "/health", "timeoutMs": 10000 }
-    }
-  ],
-  "scripts": {
-    "init": "scripts/init.py"
-  }
-}
-```
-
-Node is the same pattern. `app/server.js`:
-
-```js
-const http = require("http");
-http.createServer((req, res) => {
-  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ appId: process.env.XGRASS_APP_ID }));
-}).listen(8766, "127.0.0.1");
-```
-
-Add to `services`:
-
-```json
-{
-  "id": "web",
-  "runtime": "node",
-  "script": "server.js",
-  "args": [],
-  "port": 8766,
-  "waitFor": { "type": "http", "path": "/health", "timeoutMs": 10000 }
-}
-```
-
-`waitFor` may also be `{ "type": "tcp", "timeoutMs": 10000 }` to only
-check that the port accepts connections. `scripts/init.py` should write
-initial files under `data/` on first start; after success the host writes
-`data/.initialized` and will not run init again.
-
-After editing the manifest, reinstall and start:
-
-```json
-{"action":"install","source":"tasks/{taskId}/apps/hello-app","replace":true}
-{"action":"start","key":"dev:{taskId}:hello-app"}
-```
-
-A `ui.type: "static"` page is a different origin from the service on
-8765, so the service must send CORS headers (as above). Alternatively
-the service can host the page and set
-`{ "type": "url", "entry": "http://127.0.0.1:8765/" }`.
-
-### 10.3 Send one inbox message
-
-From a service process, read `XGRASS_APP_MESSAGE_TOKEN` and
-`XGRASS_AGENT_URL`, then POST to this app's messages route (Node
-example, called from a backend endpoint the UI invokes):
-
-```js
-async function sendToLead(text) {
-  const keyPath = process.env.XGRASS_APP_KEY.startsWith("dev:")
-    ? `dev/${process.env.XGRASS_APP_KEY.split(":")[1]}/${process.env.XGRASS_APP_KEY.split(":")[2]}`
-    : `release/${process.env.XGRASS_APP_KEY.split(":")[1]}`;
-  const res = await fetch(`${process.env.XGRASS_AGENT_URL}/apps/${keyPath}/messages`, {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${process.env.XGRASS_APP_MESSAGE_TOKEN}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      text,
-      markdown: "**Message from the app**",
-      metadata: { app: "hello-app" },
-    }),
-  });
-  if (!res.ok) throw new Error(`send failed: ${res.status} ${await res.text()}`);
-  return res.json(); // { ok: true, id }
-}
-```
-
-### 10.4 Declare a skill and an MCP server
-
-- Skill: create `app/skills/helper/SKILL.md`:
-
-```markdown
----
-name: helper
-description: Use this app when the user needs the hello helper workflow.
----
-
-# Helper
-
-Steps the worker should follow when using this app skill.
-```
-
-Add `"skills": ["skills/helper/SKILL.md"]` to the manifest. After the app
-is running, the next worker turn lists `helper` in `<available_skills>`.
-The worker loads it with the `skill` tool by name. A class skill of the
-same name wins.
-
-- MCP: write a stdio MCP server (for example `app/mcp/server.js`) and
-  add:
-
-```json
-"mcp": [
-  { "name": "tools", "command": "node", "args": ["mcp/server.js"], "env": {} }
-]
-```
-
-On the next worker turn after the app is running, that server appears
-with prefix `app-{id}-tools`. The worker first calls
-`mcp__app-{id}-tools__load_tools`, then `mcp__app-{id}-tools__*`. Ordinary
-apps must not use `command: "host"` (built-in apps only).
+1. Edit `app/` and keep durable state under `XGRASS_APP_DATA`.
+2. For a service, declare it in `app.json` with `runtime`, `script`, `port` and
+   `waitFor`; the service binds `127.0.0.1`. A URL-mode UI can serve its page
+   and same-origin API/SSE directly; a separate service for a static UI must
+   expose only its business API (no wildcard CORS, no tokens or data paths in
+   responses) and the static page calls it from its gateway origin.
+3. For worker capability, ship a real stdio MCP server under `app/` and list
+   it in `mcp`. Do not use `command: "host"` or `host.pty` in an ordinary app.
+4. Reinstall with
+   `{"action":"install","source":"apps/hello-app","replace":true}` and start
+   with `{"action":"start","key":"dev:{taskId}:hello-app"}`. Use `open` to show
+   it to the user. Remember the next-worker-turn rule for new MCP/skills.
+5. To export:
+   `{"action":"export","key":"dev:{taskId}:hello-app","target":"exports/hello-app.zip"}`.
+   Export packs only `app/`; `data/` is never included. Built-in apps cannot
+   be exported, uninstalled, or replaced.

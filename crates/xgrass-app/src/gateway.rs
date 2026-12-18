@@ -114,6 +114,10 @@ fn gateway_router(state: GatewayState) -> Router {
             get(host_settings_events_release),
         )
         .route(
+            "/apps/release/{id}/host/activity/events",
+            get(activity_events_release),
+        )
+        .route(
             "/apps/release/{id}/messages",
             post(message_release).options(preflight),
         )
@@ -136,6 +140,10 @@ fn gateway_router(state: GatewayState) -> Router {
         .route(
             "/apps/dev/{task_id}/{id}/host/settings/events",
             get(host_settings_events_dev),
+        )
+        .route(
+            "/apps/dev/{task_id}/{id}/host/activity/events",
+            get(activity_events_dev),
         )
         .route(
             "/apps/dev/{task_id}/{id}/messages",
@@ -453,10 +461,54 @@ fn validate_pty_session_id(raw: Option<&str>) -> Result<String, AppError> {
     Ok(value.to_string())
 }
 
+fn validate_pty_owner(raw: Option<&str>) -> Result<Option<&'static str>, AppError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("user") => Ok(Some("user")),
+        Some("worker") => Ok(Some("worker")),
+        Some(other) => Err(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            format!("unknown pty owner {other:?}; expected user or worker"),
+        )),
+    }
+}
+
+fn provided_pty_access<'a>(
+    query: &'a std::collections::HashMap<String, String>,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    query.get("ptyAccess").map(String::as_str).or_else(|| {
+        headers
+            .get("x-pty-access")
+            .and_then(|value| value.to_str().ok())
+    })
+}
+
+fn require_pty_access(
+    state: &GatewayState,
+    route: &PtyRoute,
+    query: &std::collections::HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    if crate::catalog::pty_access_valid(
+        &state.inner,
+        &route.key,
+        provided_pty_access(query, headers),
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            codes::UNAUTHORIZED,
+            "missing or invalid pty access capability for this app instance",
+        ))
+    }
+}
+
 fn serve_pty_websocket(
     state: &GatewayState,
     key: Result<AppKey, AppError>,
     query: &std::collections::HashMap<String, String>,
+    headers: &HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let route = match resolve_pty_route(&state.inner, key) {
@@ -467,21 +519,56 @@ fn serve_pty_websocket(
         Ok(session_id) => session_id,
         Err(error) => return error_response(error),
     };
+    let owner = match validate_pty_owner(query.get("owner").map(String::as_str)) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(error),
+    };
+    // New explicit-owner sockets are sensitive endpoints and require the
+    // host-issued capability bound to this app run. The legacy no-owner user
+    // socket keeps its documented behavior.
+    if owner.is_some() {
+        if let Err(error) = require_pty_access(state, &route, query, headers) {
+            return error_response(error);
+        }
+    }
     let app_key = route.key.as_string();
-    let session = match route.host.user_session(&app_key, &session_id, &route.cwd) {
+    let session = match owner {
+        None => route.host.user_session(&app_key, &session_id, &route.cwd),
+        Some(owner) => route.host.existing_session(&app_key, owner, &session_id),
+    };
+    let session = match session {
         Ok(session) => session,
         Err(message) => {
-            return error_response(AppError::new(codes::SERVICE_FAILED, message));
+            // Explicit owners require an existing session belonging to this
+            // app; never create a replacement for a closed/exited target.
+            let error = if owner.is_some() {
+                AppError::new(codes::NOT_FOUND, message)
+            } else {
+                AppError::new(codes::SERVICE_FAILED, message)
+            };
+            return error_response(error);
         }
     };
     ws.on_upgrade(move |socket| handle_pty_socket(socket, session))
 }
 
-fn pty_sessions_response(state: &GatewayState, key: Result<AppKey, AppError>) -> Response {
+fn pty_sessions_response(
+    state: &GatewayState,
+    key: Result<AppKey, AppError>,
+    query: &std::collections::HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Response {
     let route = match resolve_pty_route(&state.inner, key) {
         Ok(route) => route,
         Err(error) => return error_response(error),
     };
+    if query.get("view").map(String::as_str) == Some("all") {
+        if let Err(error) = require_pty_access(state, &route, query, headers) {
+            return error_response(error);
+        }
+        let sessions = route.host.list_sessions(&route.key.as_string());
+        return (StatusCode::OK, Json(json!({ "sessions": sessions }))).into_response();
+    }
     let sessions = route.host.list_user_sessions(&route.key.as_string());
     (StatusCode::OK, Json(json!({ "sessions": sessions }))).into_response()
 }
@@ -507,6 +594,8 @@ fn pty_delete_response(
     state: &GatewayState,
     key: Result<AppKey, AppError>,
     session_id: String,
+    query: &std::collections::HashMap<String, String>,
+    headers: &HeaderMap,
 ) -> Response {
     let route = match resolve_pty_route(&state.inner, key) {
         Ok(route) => route,
@@ -516,8 +605,21 @@ fn pty_delete_response(
         Ok(session_id) => session_id,
         Err(error) => return error_response(error),
     };
+    let owner = match validate_pty_owner(query.get("owner").map(String::as_str)) {
+        Ok(owner) => owner,
+        Err(error) => return error_response(error),
+    };
+    if owner.is_some() {
+        if let Err(error) = require_pty_access(state, &route, query, headers) {
+            return error_response(error);
+        }
+    }
     let app_key = route.key.as_string();
-    if route.host.close_user_session(&app_key, &session_id) {
+    let closed = match owner {
+        None => route.host.close_session(&app_key, "user", &session_id),
+        Some(owner) => route.host.close_session(&app_key, owner, &session_id),
+    };
+    if closed {
         (
             StatusCode::OK,
             Json(json!({
@@ -538,32 +640,38 @@ async fn pty_release(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    serve_pty_websocket(&state, key_for("release", None, &id), &query, ws)
+    serve_pty_websocket(&state, key_for("release", None, &id), &query, &headers, ws)
 }
 
 async fn pty_dev(
     State(state): State<GatewayState>,
     Path((task_id, id)): Path<(String, String)>,
     Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    serve_pty_websocket(&state, dev_key(&task_id, &id), &query, ws)
+    serve_pty_websocket(&state, dev_key(&task_id, &id), &query, &headers, ws)
 }
 
 async fn pty_sessions_release(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    pty_sessions_response(&state, key_for("release", None, &id))
+    pty_sessions_response(&state, key_for("release", None, &id), &query, &headers)
 }
 
 async fn pty_sessions_dev(
     State(state): State<GatewayState>,
     Path((task_id, id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    pty_sessions_response(&state, dev_key(&task_id, &id))
+    pty_sessions_response(&state, dev_key(&task_id, &id), &query, &headers)
 }
 
 async fn pty_create_release(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
@@ -580,15 +688,25 @@ async fn pty_create_dev(
 async fn pty_delete_release(
     State(state): State<GatewayState>,
     Path((id, session_id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    pty_delete_response(&state, key_for("release", None, &id), session_id)
+    pty_delete_response(
+        &state,
+        key_for("release", None, &id),
+        session_id,
+        &query,
+        &headers,
+    )
 }
 
 async fn pty_delete_dev(
     State(state): State<GatewayState>,
     Path((task_id, id, session_id)): Path<(String, String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    pty_delete_response(&state, dev_key(&task_id, &id), session_id)
+    pty_delete_response(&state, dev_key(&task_id, &id), session_id, &query, &headers)
 }
 
 async fn handle_pty_socket(mut socket: WebSocket, session: Arc<dyn crate::pty::AppPtySession>) {
@@ -811,6 +929,55 @@ async fn host_settings_events_dev(
     Path((task_id, id)): Path<(String, String)>,
 ) -> Response {
     match host_settings_events_for_route(&state.inner, dev_key(&task_id, &id)) {
+        Ok(stream) => stream.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+fn activity_events_for_route(
+    inner: &Arc<ManagerInner>,
+    key: Result<AppKey, AppError>,
+    headers: &HeaderMap,
+    query: &std::collections::HashMap<String, String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
+    let key = key?;
+    app_for_route(inner, &key, true)?;
+    let header_last = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let last = header_last
+        .map(str::to_string)
+        .or_else(|| query.get("lastEventId").cloned());
+    let subscription = crate::activity::subscribe(inner, &key, last.as_deref())?;
+    Ok(Sse::new(subscription).keep_alive(KeepAlive::default()))
+}
+
+async fn activity_events_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match activity_events_for_route(
+        &state.inner,
+        key_for("release", None, &id),
+        &headers,
+        &query,
+    ) {
+        Ok(stream) => stream.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn activity_events_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match activity_events_for_route(&state.inner, dev_key(&task_id, &id), &headers, &query) {
         Ok(stream) => stream.into_response(),
         Err(error) => error_response(error),
     }
@@ -1303,6 +1470,7 @@ mod tests {
     struct MockPtySessionState {
         app_key: String,
         session_id: String,
+        owner: String,
         writes: std::sync::Mutex<Vec<String>>,
         sizes: std::sync::Mutex<Vec<(u16, u16)>>,
         output:
@@ -1365,6 +1533,7 @@ mod tests {
                         Arc::new(MockPtySessionState {
                             app_key: app_key.to_string(),
                             session_id: session_id.to_string(),
+                            owner: "user".into(),
                             ..Default::default()
                         })
                     })
@@ -1375,24 +1544,63 @@ mod tests {
             }))
         }
 
+        fn existing_session(
+            &self,
+            app_key: &str,
+            owner: &str,
+            session_id: &str,
+        ) -> Result<Arc<dyn crate::pty::AppPtySession>, String> {
+            let sessions = self.state.sessions.lock().unwrap();
+            let session = sessions
+                .get(&(app_key.to_string(), session_id.to_string()))
+                .filter(|session| session.owner == owner)
+                .cloned()
+                .ok_or_else(|| format!("unknown {owner} pty session {session_id:?}"))?;
+            drop(sessions);
+            Ok(Arc::new(MockPtySession { state: session }))
+        }
+
         fn list_user_sessions(&self, app_key: &str) -> Vec<String> {
             self.state
                 .sessions
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|session| session.app_key == app_key)
+                .filter(|session| session.app_key == app_key && session.owner == "user")
                 .map(|session| session.session_id.clone())
                 .collect()
         }
 
-        fn close_user_session(&self, app_key: &str, session_id: &str) -> bool {
-            let removed = self
-                .state
+        fn list_sessions(&self, app_key: &str) -> Vec<crate::types::AppPtySessionInfo> {
+            self.state
                 .sessions
                 .lock()
                 .unwrap()
-                .remove(&(app_key.to_string(), session_id.to_string()));
+                .values()
+                .filter(|session| session.app_key == app_key)
+                .map(|session| crate::types::AppPtySessionInfo {
+                    id: session.session_id.clone(),
+                    owner: session.owner.clone(),
+                    name: "shell".into(),
+                    alive: true,
+                    total_lines: 0,
+                })
+                .collect()
+        }
+
+        fn close_session(&self, app_key: &str, owner: &str, session_id: &str) -> bool {
+            let removed = {
+                let mut sessions = self.state.sessions.lock().unwrap();
+                let key = (app_key.to_string(), session_id.to_string());
+                if sessions
+                    .get(&key)
+                    .is_some_and(|session| session.owner == owner)
+                {
+                    sessions.remove(&key)
+                } else {
+                    None
+                }
+            };
             if removed.is_some() {
                 self.state
                     .closed_sessions
@@ -1583,6 +1791,14 @@ mod tests {
         let key = AppKey::release("ptyapp");
         manager.start(&key).await.unwrap();
         let http = client();
+        let open_url = manager.open_record(&key).unwrap().url;
+        let pty_access = open_url
+            .split("ptyAccess=")
+            .nth(1)
+            .expect("host pty open URL carries a run capability")
+            .to_string();
+        assert!(!pty_access.starts_with("xg_"));
+        assert!(!open_url.contains("XGRASS_APP"));
 
         // A session query parameter is required and validated.
         let response = http
@@ -1716,6 +1932,149 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // view=all lists owner/name/alive/totalLines metadata for both kinds.
+        let worker_id = "term-worker1".to_string();
+        state.sessions.lock().unwrap().insert(
+            (key.as_string(), worker_id.clone()),
+            Arc::new(MockPtySessionState {
+                app_key: key.as_string(),
+                session_id: worker_id.clone(),
+                owner: "worker".into(),
+                ..Default::default()
+            }),
+        );
+        // New-sensitive PTY views reject missing/invalid host capabilities.
+        let no_access = http
+            .get(format!("{list_url}?view=all"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_access.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let wrong_access = http
+            .get(format!("{list_url}?view=all&ptyAccess=wrong"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_access.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let all: Value = http
+            .get(format!("{list_url}?view=all&ptyAccess={pty_access}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sessions = all["sessions"].as_array().unwrap();
+        let worker = sessions
+            .iter()
+            .find(|entry| entry["id"] == worker_id.as_str())
+            .expect("worker session in view=all");
+        assert_eq!(worker["owner"], "worker");
+        assert_eq!(worker["alive"], true);
+        assert!(worker["name"].is_string());
+        assert!(worker["totalLines"].as_u64().is_some());
+        assert!(sessions
+            .iter()
+            .any(|entry| entry["id"] == "beta" && entry["owner"] == "user"));
+
+        // Explicit owner WebSockets attach only existing sessions belonging
+        // to this app; they never create a missing user PTY.
+        let (mut worker_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/apps/release/ptyapp/pty?owner=worker&session={worker_id}&ptyAccess={pty_access}"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_ws_json(&mut worker_ws).await["type"], "raw_snapshot");
+        let _ = worker_ws.close(None).await;
+
+        let upgrade = |query: &str| {
+            http.get(format!(
+                "http://127.0.0.1:{port}/apps/release/ptyapp/pty?{query}"
+            ))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+        };
+        let unauth_worker = upgrade(&format!("owner=worker&session={worker_id}"))
+            .await
+            .unwrap();
+        assert_eq!(unauth_worker.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let unknown_owner = upgrade(&format!("owner=bot&session=beta&ptyAccess={pty_access}"))
+            .await
+            .unwrap();
+        assert_eq!(unknown_owner.status(), reqwest::StatusCode::BAD_REQUEST);
+        let missing_worker = upgrade(&format!(
+            "owner=worker&session=missing-worker&ptyAccess={pty_access}"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(missing_worker.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing_user = upgrade(&format!(
+            "owner=user&session=missing-user&ptyAccess={pty_access}"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(missing_user.status(), reqwest::StatusCode::NOT_FOUND);
+        assert!(!state
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&(key.as_string(), "missing-worker".to_string())));
+        assert!(!state
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&(key.as_string(), "missing-user".to_string())));
+
+        // Owner mismatch never closes the other owner's session; a matching
+        // owner removes it so a later refresh cannot resurrect it.
+        let unauth_delete = http
+            .delete(format!("{list_url}/{worker_id}?owner=worker"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_delete.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let mismatch = http
+            .delete(format!(
+                "{list_url}/{worker_id}?owner=user&ptyAccess={pty_access}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), reqwest::StatusCode::NOT_FOUND);
+        let closed_worker = http
+            .delete(format!(
+                "{list_url}/{worker_id}?owner=worker&ptyAccess={pty_access}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(closed_worker.status(), reqwest::StatusCode::OK);
+        let after_worker: Value = http
+            .get(format!("{list_url}?view=all&ptyAccess={pty_access}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(after_worker["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["id"] != worker_id.as_str()));
+        let unknown_owner_delete = http
+            .delete(format!("{list_url}/beta?owner=bot&ptyAccess={pty_access}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unknown_owner_delete.status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
 
         let _ = alpha.close(None).await;
         let _ = beta.close(None).await;
@@ -2072,6 +2431,238 @@ mod tests {
         assert_eq!(second_parsed, second_view);
 
         handle.abort();
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn spawn_sse_reader(
+        url: String,
+        last_event_id: Option<String>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<(String, String, String)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String)>();
+        let handle = tokio::spawn(async move {
+            let mut request = client().get(&url);
+            if let Some(last) = last_event_id {
+                request = request.header("last-event-id", last);
+            }
+            let response = request.send().await.unwrap();
+            if response.status() != reqwest::StatusCode::OK {
+                return;
+            }
+            let mut stream = response.bytes_stream();
+            let mut buffer = String::new();
+            while let Some(chunk) = stream.next().await {
+                let bytes = match chunk {
+                    Ok(bytes) => bytes,
+                    Err(_) => break,
+                };
+                buffer.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(position) = buffer.find("\n\n") {
+                    let block = buffer[..position].to_string();
+                    buffer.drain(..position + 2);
+                    let mut name = String::new();
+                    let mut id = String::new();
+                    let mut data = Vec::new();
+                    for line in block.lines() {
+                        if let Some(value) = line.strip_prefix("event:") {
+                            name = value.trim().to_string();
+                        } else if let Some(value) = line.strip_prefix("id:") {
+                            id = value.trim().to_string();
+                        } else if let Some(value) = line.strip_prefix("data:") {
+                            data.push(value.trim_start().to_string());
+                        }
+                    }
+                    if !name.is_empty() && !data.is_empty() {
+                        if tx.send((name, id, data.join("\n"))).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        (rx, handle)
+    }
+
+    #[tokio::test]
+    async fn activity_sse_snapshot_increments_replay_overflow_and_cleanup() {
+        let (manager, root, key, _token) = setup(
+            "activity-sse",
+            "actapp",
+            json!({ "type": "static", "entry": "ui/index.html" }),
+            Some("<h1>activity</h1>"),
+        )
+        .await;
+        let port = manager.gateway_port().unwrap();
+        let url = format!("http://127.0.0.1:{port}/apps/dev/7/actapp/host/activity/events");
+        let http = client();
+
+        // Read-only and running-only routes.
+        let response = http.post(&url).json(&json!({})).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let missing = http
+            .get(format!(
+                "http://127.0.0.1:{port}/apps/dev/7/missing/host/activity/events"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // First connection starts with an empty snapshot.
+        let (mut rx, first_handle) = spawn_sse_reader(url.clone(), None).await;
+        let (name, id, data) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "snapshot");
+        let snapshot: Value = serde_json::from_str(&data).unwrap();
+        let generation = snapshot["generation"].as_u64().unwrap();
+        let snapshot_seq = snapshot["seq"].as_u64().unwrap();
+        assert_eq!(id, format!("{generation}:{snapshot_seq}"));
+        assert_eq!(snapshot["events"], json!([]));
+
+        // Sensitive fields must be stripped from detail even if a caller sends them.
+        let call = manager
+            .activity_started(
+                &key,
+                "call-1",
+                "app-actapp-tools",
+                "update",
+                Some(json!({
+                    "sessionId": "term-abc",
+                    "submitted": true,
+                    "text": "rm -rf secret",
+                    "token": "tok-secret",
+                    "output": "hidden output",
+                    "path": "C:\\private\\file",
+                })),
+            )
+            .expect("activity call");
+        manager.activity_finished(
+            &call,
+            "succeeded",
+            Some(json!({
+                "submitted": true,
+                "lineBegin": 0,
+                "lineEnd": 3,
+                "totalLines": 9,
+                "truncated": false,
+                "output": "hidden output",
+                "token": "tok-secret",
+            })),
+        );
+
+        let (name, id, data) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "activity");
+        assert_eq!(id, format!("{generation}:{}", snapshot_seq + 1));
+        let started: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(started["callId"], "call-1");
+        assert_eq!(started["source"], "worker");
+        assert_eq!(started["server"], "app-actapp-tools");
+        assert_eq!(started["tool"], "update");
+        assert_eq!(started["phase"], "started");
+        assert!(started["ts"].as_i64().is_some());
+        let detail = started["detail"].as_object().unwrap();
+        assert_eq!(
+            detail.get("sessionId").and_then(Value::as_str),
+            Some("term-abc")
+        );
+        assert_eq!(detail.get("submitted").and_then(Value::as_bool), Some(true));
+        assert!(detail.get("text").is_none());
+        assert!(detail.get("token").is_none());
+        assert!(detail.get("output").is_none());
+        assert!(detail.get("path").is_none());
+
+        let (name, id, data) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "activity");
+        assert_eq!(id, format!("{generation}:{}", snapshot_seq + 2));
+        let finished: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(finished["phase"], "succeeded");
+        let detail = finished["detail"].as_object().unwrap();
+        assert_eq!(detail.get("lineEnd").and_then(Value::as_u64), Some(3));
+        assert_eq!(detail.get("totalLines").and_then(Value::as_u64), Some(9));
+        assert!(detail.get("output").is_none());
+        assert!(detail.get("token").is_none());
+        let serialized = format!("{started}{finished}");
+        assert!(!serialized.contains("hidden output"));
+        assert!(!serialized.contains("tok-secret"));
+        assert!(!serialized.contains("private"));
+
+        // Reconnect with Last-Event-ID replays only the missing increment.
+        let (mut replay_rx, replay_handle) = spawn_sse_reader(
+            url.clone(),
+            Some(format!("{generation}:{}", snapshot_seq + 1)),
+        )
+        .await;
+        let (name, id, data) = tokio::time::timeout(Duration::from_secs(3), replay_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "activity");
+        assert_eq!(id, format!("{generation}:{}", snapshot_seq + 2));
+        let replayed: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(replayed["phase"], "succeeded");
+        replay_handle.abort();
+        first_handle.abort();
+
+        // A stale generation or an overflowed log falls back to a snapshot,
+        // and the snapshot stays bounded to at most 64 records.
+        let (mut stale_rx, stale_handle) =
+            spawn_sse_reader(url.clone(), Some("999:1".to_string())).await;
+        let (name, _id, data) = tokio::time::timeout(Duration::from_secs(3), stale_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "snapshot");
+        let _: Value = serde_json::from_str(&data).unwrap();
+        stale_handle.abort();
+
+        for index in 0..70u32 {
+            let call = manager
+                .activity_started(
+                    &key,
+                    &format!("bulk-{index}"),
+                    "app-actapp-tools",
+                    "list",
+                    None,
+                )
+                .unwrap();
+            manager.activity_finished(&call, "succeeded", None);
+        }
+        let (mut overflow_rx, overflow_handle) = spawn_sse_reader(
+            url.clone(),
+            Some(format!("{generation}:{}", snapshot_seq + 2)),
+        )
+        .await;
+        let (name, _id, data) = tokio::time::timeout(Duration::from_secs(3), overflow_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "snapshot");
+        let snapshot: Value = serde_json::from_str(&data).unwrap();
+        let events = snapshot["events"].as_array().unwrap();
+        assert!(!events.is_empty() && events.len() <= 64, "{}", events.len());
+        assert!(events.iter().all(|event| event.get("seq").is_some()));
+        overflow_handle.abort();
+
+        manager.stop(&key).await.unwrap();
+        assert!(manager
+            .activity_started(&key, "after-stop", "srv", "tool", None)
+            .is_none());
+        let response = http.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "app_stopped");
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

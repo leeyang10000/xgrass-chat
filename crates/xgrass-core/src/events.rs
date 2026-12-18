@@ -215,10 +215,14 @@ pub enum ChatEvent {
         server: String,
         tools: Vec<String>,
     },
-    /// The user opened an app UI. `app` is one `AppOpenRecord` (summary + the
-    /// gateway URL the iframe may load).
+    /// The user or a worker asked to show an app UI. `app` is one
+    /// `AppOpenRecord` (summary + the gateway URL the iframe may load).
+    /// `source` is `"worker"` for worker-initiated opens; older events omit it
+    /// and keep the ordinary Launchpad/AppMessageCard behavior.
     AppOpen {
         app: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Catalog refresh for the Launchpad: `apps` is an array of `AppSummary`.
     AppList {
@@ -232,6 +236,12 @@ pub enum ChatEvent {
     /// An app's install/run status changed; `app` is one `AppSummary`.
     AppStateChanged {
         app: Value,
+    },
+    /// One public worker tool activity update forwarded from the app activity
+    /// stream for host-side lightweight feedback. Never carries secrets.
+    AppActivity {
+        app_key: String,
+        event: xgrass_app::AppActivityEvent,
     },
     TurnStart {
         turn: u64,
@@ -380,9 +390,11 @@ mod tests {
                 url: "http://127.0.0.1:4567/apps/dev/7/demo/ui/ui/index.html".into(),
             })
             .unwrap(),
+            source: None,
         };
         let value: Value = serde_json::from_str(&open.to_json()).unwrap();
         assert_eq!(value["type"], "app-open");
+        assert!(value.get("source").is_none());
         assert_eq!(
             value["app"]["url"],
             "http://127.0.0.1:4567/apps/dev/7/demo/ui/ui/index.html"
@@ -393,7 +405,26 @@ mod tests {
         assert_eq!(value["app"]["app"]["uiType"], "static");
         assert_eq!(value["app"]["app"]["mcpServers"][0], "tools");
         let round: ChatEvent = serde_json::from_str(&open.to_json()).unwrap();
-        assert!(matches!(round, ChatEvent::AppOpen { .. }));
+        assert!(matches!(round, ChatEvent::AppOpen { source: None, .. }));
+
+        let worker_open = ChatEvent::AppOpen {
+            app: serde_json::to_value(AppOpenRecord {
+                app: summary.clone(),
+                url: "http://127.0.0.1:4567/apps/dev/7/demo/ui/ui/index.html".into(),
+            })
+            .unwrap(),
+            source: Some("worker".into()),
+        };
+        let worker_value: Value = serde_json::from_str(&worker_open.to_json()).unwrap();
+        assert_eq!(worker_value["source"], "worker");
+        let round: ChatEvent = serde_json::from_str(&worker_open.to_json()).unwrap();
+        assert!(matches!(
+            round,
+            ChatEvent::AppOpen {
+                source: Some(ref source),
+                ..
+            } if source == "worker"
+        ));
 
         let list = ChatEvent::AppList {
             apps: serde_json::to_value(vec![summary.clone()]).unwrap(),

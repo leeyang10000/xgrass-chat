@@ -13,9 +13,11 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use xgrass_app::{
-    AppChannel, AppConfig, AppError, AppExportResult, AppKey, AppListPayload, AppManager,
-    AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession, AppStatus, AppSummary, TaskContext,
+    AppActivityCall, AppChannel, AppConfig, AppError, AppExportResult, AppKey, AppListPayload,
+    AppManager, AppOpenRecord, AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession,
+    AppPtySessionInfo, AppStatus, AppSummary, TaskContext,
 };
+use xgrass_harness::llm::{ContentBlock, ToolSchema};
 use xgrass_harness::mcp::{
     McpEvent, McpEventSink, McpManager as HarnessMcp, McpServerConfig, McpTransport,
 };
@@ -23,7 +25,7 @@ use xgrass_harness::pty::{
     pty_mcp_tool_names, PtyManager, PtyMcpProvider, PtySession, RawOutputEvent,
 };
 use xgrass_harness::skills::Skill;
-use xgrass_harness::tool::DynamicTools;
+use xgrass_harness::tool::{DynamicTools, Tool, ToolContext, ToolOutcome};
 use xgrass_harness::tools::app::AppBackend;
 
 use crate::config::Config;
@@ -118,6 +120,30 @@ impl AppRuntime {
 
     pub(crate) fn list(&self) -> AppListPayload {
         self.manager.list()
+    }
+
+    /// Start an app if needed and emit an open event carrying the gateway URL.
+    /// Failures never emit an open event. The shared implementation is used by
+    /// both the Launchpad RPC (`source = None`) and the worker `app open`.
+    pub(crate) async fn open_app(
+        &self,
+        key: &AppKey,
+        source: Option<&str>,
+    ) -> Result<AppOpenRecord, AppError> {
+        self.start_app(key).await?;
+        self.show_running_app(key, source)
+    }
+
+    /// Ask the host UI to show an already running app without starting or
+    /// restarting anything. Used by Terminal create/write display feedback.
+    pub(crate) fn show_running_app(
+        &self,
+        key: &AppKey,
+        source: Option<&str>,
+    ) -> Result<AppOpenRecord, AppError> {
+        let record = self.manager.open_record(key)?;
+        emit_app_open(&self.events, &record, source);
+        Ok(record)
     }
 
     fn mcp_event_sink(&self) -> McpEventSink {
@@ -215,7 +241,12 @@ impl AppRuntime {
                             server: name.clone(),
                             tools,
                         });
-                        injection.providers.push(provider);
+                        injection.providers.push(self.observe_provider(
+                            &capability.key,
+                            vec![name.clone()],
+                            true,
+                            provider as Arc<dyn DynamicTools>,
+                        ));
                         injection.allowed_mcp.push(name);
                     } else {
                         stdio_servers.push(name.clone());
@@ -232,7 +263,12 @@ impl AppRuntime {
                             servers: stdio_servers.clone(),
                         },
                     );
-                    injection.providers.push(provider);
+                    injection.providers.push(self.observe_provider(
+                        &capability.key,
+                        stdio_servers.clone(),
+                        false,
+                        provider,
+                    ));
                     injection.allowed_mcp.extend(stdio_servers);
                 }
                 continue;
@@ -244,9 +280,13 @@ impl AppRuntime {
                     for name in &entry.servers {
                         used.insert(name.clone());
                     }
-                    injection
-                        .providers
-                        .push(entry.manager.dynamic_provider_for(entry.servers.clone()));
+                    let provider = entry.manager.dynamic_provider_for(entry.servers.clone());
+                    injection.providers.push(self.observe_provider(
+                        &capability.key,
+                        entry.servers.clone(),
+                        false,
+                        provider,
+                    ));
                     injection.allowed_mcp.extend(entry.servers.iter().cloned());
                     continue;
                 }
@@ -271,10 +311,38 @@ impl AppRuntime {
                     servers: servers.clone(),
                 },
             );
-            injection.providers.push(provider);
+            injection.providers.push(self.observe_provider(
+                &capability.key,
+                servers.clone(),
+                false,
+                provider,
+            ));
             injection.allowed_mcp.extend(servers);
         }
         injection
+    }
+
+    /// Wrap one app capability's dynamic tools with bounded activity events.
+    /// Ownership comes from the real `AppKey` capability, never from parsing
+    /// MCP names. Only this app's non-`load_tools` tools are proxied.
+    fn observe_provider(
+        &self,
+        key: &AppKey,
+        servers: Vec<String>,
+        terminal: bool,
+        inner: Arc<dyn DynamicTools>,
+    ) -> Arc<dyn DynamicTools> {
+        Arc::new(ActivityDynamicTools {
+            inner,
+            ctx: Arc::new(ActivityToolContext {
+                manager: self.manager.clone(),
+                events: self.events.clone(),
+                pty: self.pty.read().expect("pty lock").clone(),
+                app_key: key.clone(),
+            }),
+            servers,
+            terminal,
+        })
     }
 
     /// Revoke one app's MCP availability and close its handles. Called before
@@ -550,12 +618,41 @@ impl AppPtyHost for HarnessPtyHost {
         Ok(Arc::new(HarnessPtySession { session }))
     }
 
+    fn existing_session(
+        &self,
+        app_key: &str,
+        owner: &str,
+        session_id: &str,
+    ) -> Result<Arc<dyn AppPtySession>, String> {
+        let session = match owner {
+            "user" => self.manager.find_user_session(app_key, session_id),
+            "worker" => self.manager.find_worker_session(app_key, session_id),
+            other => return Err(format!("unknown pty owner {other:?}")),
+        }
+        .ok_or_else(|| format!("unknown {owner} pty session {session_id:?}"))?;
+        Ok(Arc::new(HarnessPtySession { session }))
+    }
+
     fn list_user_sessions(&self, app_key: &str) -> Vec<String> {
         self.manager.list_user_sessions(app_key)
     }
 
-    fn close_user_session(&self, app_key: &str, session_id: &str) -> bool {
-        self.manager.close_user_session(app_key, session_id)
+    fn list_sessions(&self, app_key: &str) -> Vec<AppPtySessionInfo> {
+        self.manager
+            .list_app_sessions(app_key)
+            .into_iter()
+            .map(|info| AppPtySessionInfo {
+                id: info.id,
+                owner: info.owner,
+                name: info.name,
+                alive: info.alive,
+                total_lines: info.total_lines,
+            })
+            .collect()
+    }
+
+    fn close_session(&self, app_key: &str, owner: &str, session_id: &str) -> bool {
+        self.manager.close_owned_session(app_key, owner, session_id)
     }
 
     fn close_app(&self, app_key: &str) {
@@ -856,5 +953,568 @@ impl AppBackend for WorkerAppTool {
             }
         }
         Ok(value)
+    }
+
+    async fn open(&self, key: &str) -> Result<Value, String> {
+        let key = self.visible_key(key)?;
+        let record = self
+            .runtime
+            .open_app(&key, Some("worker"))
+            .await
+            .map_err(app_error)?;
+        let mut value = to_value(&record.app)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("opened".into(), json!(true));
+            object.insert("displayRequested".into(), json!(true));
+            object.insert("rendered".into(), json!(false));
+            object.insert(
+                "note".into(),
+                json!(
+                    "The app is running and the host UI was asked to show it; the UI has not confirmed rendering. MCP servers and skills from this app become available on the next worker turn."
+                ),
+            );
+        }
+        Ok(value)
+    }
+}
+
+fn emit_app_open(
+    events: &broadcast::Sender<ChatEvent>,
+    record: &AppOpenRecord,
+    source: Option<&str>,
+) {
+    let app = serde_json::to_value(record).unwrap_or(Value::Null);
+    let _ = events.send(ChatEvent::AppOpen {
+        app,
+        source: source.map(str::to_string),
+    });
+}
+
+struct ActivityToolContext {
+    manager: Arc<AppManager>,
+    events: broadcast::Sender<ChatEvent>,
+    pty: Option<Arc<PtyManager>>,
+    app_key: AppKey,
+}
+
+struct ActivityDynamicTools {
+    inner: Arc<dyn DynamicTools>,
+    ctx: Arc<ActivityToolContext>,
+    servers: Vec<String>,
+    terminal: bool,
+}
+
+impl DynamicTools for ActivityDynamicTools {
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let mut wrapped = Vec::new();
+        for tool in self.inner.tools() {
+            let schema = tool.schema();
+            let Some((server, raw)) = self
+                .servers
+                .iter()
+                .filter_map(|server| {
+                    schema
+                        .name
+                        .strip_prefix(&format!("mcp__{server}__"))
+                        .map(|raw| (server.clone(), raw.to_string()))
+                })
+                .max_by_key(|(server, _)| server.len())
+            else {
+                // Preserve unrelated tools untouched; never claim or observe
+                // them under this app's ownership.
+                wrapped.push(tool);
+                continue;
+            };
+            if raw == "load_tools" {
+                // Discovery keeps working unchanged and is never reported as
+                // app activity.
+                wrapped.push(tool);
+                continue;
+            }
+            wrapped.push(Arc::new(ActivityTool {
+                inner: tool,
+                ctx: self.ctx.clone(),
+                server,
+                tool: raw,
+                terminal: self.terminal,
+            }) as Arc<dyn Tool>);
+        }
+        wrapped
+    }
+}
+
+struct ActivityTool {
+    inner: Arc<dyn Tool>,
+    ctx: Arc<ActivityToolContext>,
+    server: String,
+    tool: String,
+    terminal: bool,
+}
+
+struct ActivityGuard {
+    manager: Arc<AppManager>,
+    call: Option<AppActivityCall>,
+}
+
+impl ActivityGuard {
+    fn finish(&mut self, phase: &str, detail: Option<Value>) {
+        if let Some(call) = self.call.take() {
+            self.manager.activity_finished(&call, phase, detail);
+        }
+    }
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        if let Some(call) = self.call.take() {
+            self.manager.activity_finished(
+                &call,
+                "cancelled",
+                Some(json!({ "code": "CANCELLED" })),
+            );
+        }
+    }
+}
+
+struct TerminalTarget {
+    session_id: String,
+    submitted: bool,
+}
+
+impl ActivityTool {
+    fn verify_terminal_target(&self, args: &Value, needs_submit: bool) -> Option<TerminalTarget> {
+        let raw = args
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        let pty = self.ctx.pty.as_ref()?;
+        let session = pty.find_worker_session(&self.ctx.app_key.as_string(), raw)?;
+        Some(TerminalTarget {
+            session_id: session.id().to_string(),
+            submitted: if needs_submit {
+                args.get("submit").and_then(Value::as_bool).unwrap_or(true)
+            } else {
+                false
+            },
+        })
+    }
+
+    fn started_detail(&self, target: &Option<TerminalTarget>) -> Option<Value> {
+        if !self.terminal {
+            return None;
+        }
+        match self.tool.as_str() {
+            "write" => {
+                let target = target.as_ref()?;
+                Some(json!({
+                    "sessionId": target.session_id,
+                    "submitted": target.submitted,
+                }))
+            }
+            "read" | "close" => target.as_ref().map(|target| {
+                json!({
+                    "sessionId": target.session_id,
+                })
+            }),
+            _ => None,
+        }
+    }
+
+    fn succeeded_detail(
+        &self,
+        outcome: &ToolOutcome,
+        target: &Option<TerminalTarget>,
+    ) -> Option<Value> {
+        if !self.terminal {
+            return None;
+        }
+        let app_key = self.ctx.app_key.as_string();
+        match self.tool.as_str() {
+            "create" => {
+                let value: Value = serde_json::from_str(outcome_text(outcome).trim()).ok()?;
+                let id = value.get("sessionId").and_then(Value::as_str)?;
+                let pty = self.ctx.pty.as_ref()?;
+                let session = pty.find_worker_session(&app_key, id)?;
+                Some(json!({
+                    "sessionId": session.id(),
+                    "alive": session.is_alive(),
+                }))
+            }
+            "write" => {
+                let target = target.as_ref()?;
+                let alive = self
+                    .ctx
+                    .pty
+                    .as_ref()
+                    .and_then(|pty| pty.find_worker_session(&app_key, &target.session_id))
+                    .is_some_and(|session| session.is_alive());
+                Some(json!({
+                    "sessionId": target.session_id,
+                    "submitted": target.submitted,
+                    "alive": alive,
+                }))
+            }
+            "read" => {
+                let target = target.as_ref()?;
+                let value: Value = serde_json::from_str(outcome_text(outcome).trim()).ok()?;
+                let mut detail = serde_json::Map::new();
+                detail.insert("sessionId".into(), json!(target.session_id));
+                for field in ["lineBegin", "lineEnd", "totalLines"] {
+                    if let Some(number) = value.get(field).and_then(Value::as_u64) {
+                        detail.insert(field.into(), json!(number));
+                    }
+                }
+                if let Some(truncated) = value.get("truncated").and_then(Value::as_bool) {
+                    detail.insert("truncated".into(), json!(truncated));
+                }
+                Some(Value::Object(detail))
+            }
+            "close" => {
+                let target = target.as_ref()?;
+                Some(json!({
+                    "sessionId": target.session_id,
+                    "alive": false,
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn outcome_text(outcome: &ToolOutcome) -> String {
+    outcome
+        .content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[async_trait]
+impl Tool for ActivityTool {
+    fn schema(&self) -> ToolSchema {
+        self.inner.schema()
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let call_id = if ctx.call_id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            ctx.call_id.clone()
+        };
+        let target = if self.terminal && matches!(self.tool.as_str(), "write" | "read" | "close") {
+            self.verify_terminal_target(&args, self.tool == "write")
+        } else {
+            None
+        };
+        let call = self.ctx.manager.activity_started(
+            &self.ctx.app_key,
+            &call_id,
+            &self.server,
+            &self.tool,
+            self.started_detail(&target),
+        );
+        let mut guard = ActivityGuard {
+            manager: self.ctx.manager.clone(),
+            call,
+        };
+        let outcome = self.inner.execute(ctx, args).await;
+        let cancelled = ctx
+            .cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled());
+        let (phase, detail) = if outcome.is_error {
+            let code = outcome
+                .error
+                .as_ref()
+                .map(|error| error.code.clone())
+                .unwrap_or_else(|| {
+                    if cancelled {
+                        "CANCELLED".into()
+                    } else {
+                        "TOOL_FAILED".into()
+                    }
+                });
+            (
+                if cancelled { "cancelled" } else { "failed" },
+                Some(json!({ "code": code })),
+            )
+        } else {
+            ("succeeded", self.succeeded_detail(&outcome, &target))
+        };
+        guard.finish(phase, detail);
+        if self.terminal && !outcome.is_error && matches!(self.tool.as_str(), "create" | "write") {
+            if let Ok(record) = self.ctx.manager.open_record(&self.ctx.app_key) {
+                emit_app_open(&self.ctx.events, &record, Some("worker"));
+            }
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeTools {
+        calls: Arc<AtomicUsize>,
+        fail_calls: Arc<AtomicUsize>,
+        block_ms: u64,
+    }
+
+    struct FakeTool {
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+        block_ms: u64,
+    }
+
+    struct FakeFailTool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    struct FakeLoadTool;
+
+    #[async_trait]
+    impl Tool for FakeTool {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                self.name,
+                "blocking fake tool",
+                json!({
+                    "type": "object",
+                    "properties": { "secretArg": { "type": "string" } },
+                    "required": []
+                }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.block_ms)).await;
+            }
+            ToolOutcome::success("secret-result-output").with_meta(json!({"kept": true}))
+        }
+    }
+
+    #[async_trait]
+    impl Tool for FakeFailTool {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "mcp__srv__fail",
+                "failing fake tool",
+                json!({ "type": "object", "properties": {} }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::failure("mcp__srv__fail", "MY_STABLE_CODE", "secret failure reason")
+                .with_meta(json!({"meta": "kept"}))
+        }
+    }
+
+    #[async_trait]
+    impl Tool for FakeLoadTool {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "mcp__srv__load_tools",
+                "load fake tools",
+                json!({ "type": "object", "properties": {} }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+            ToolOutcome::success("loaded")
+        }
+    }
+
+    impl DynamicTools for FakeTools {
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![
+                Arc::new(FakeTool {
+                    name: "mcp__srv__slow",
+                    calls: self.calls.clone(),
+                    block_ms: self.block_ms,
+                }),
+                Arc::new(FakeTool {
+                    name: "mcp__other__keep",
+                    calls: self.calls.clone(),
+                    block_ms: 0,
+                }),
+                Arc::new(FakeFailTool {
+                    calls: self.fail_calls.clone(),
+                }),
+                Arc::new(FakeLoadTool),
+            ]
+        }
+    }
+
+    fn test_ctx(call_id: &str) -> ToolContext {
+        let cwd = std::env::current_dir().unwrap();
+        ToolContext {
+            call_id: call_id.into(),
+            cwd: cwd.clone(),
+            host: Arc::new(xgrass_harness::host::StdHostFs::new(&cwd)),
+            shell: Arc::new(xgrass_harness::host::StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_proxy_preserves_tools_outcomes_and_reports_cancel_and_failure() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("../../target/test-tmp")
+            .join(format!(
+                "app-activity-proxy-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+        let release_root = root.join("apps");
+        let app_root = release_root.join("actproxy");
+        std::fs::create_dir_all(app_root.join("app/ui")).unwrap();
+        std::fs::write(app_root.join("app/ui/index.html"), "<h1>act</h1>").unwrap();
+        std::fs::write(
+            app_root.join("app/app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "actproxy",
+                "name": "Activity Proxy",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager =
+            Arc::new(AppManager::new(AppConfig::new(&release_root, root.join("work"))).unwrap());
+        let key = AppKey::release("actproxy");
+        manager.start(&key).await.unwrap();
+        let (events, _) = broadcast::channel(16);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_calls = Arc::new(AtomicUsize::new(0));
+        let inner: Arc<dyn DynamicTools> = Arc::new(FakeTools {
+            calls: calls.clone(),
+            fail_calls: fail_calls.clone(),
+            block_ms: 250,
+        });
+        let wrapped = ActivityDynamicTools {
+            inner,
+            ctx: Arc::new(ActivityToolContext {
+                manager: manager.clone(),
+                events: events.clone(),
+                pty: None,
+                app_key: key.clone(),
+            }),
+            servers: vec!["srv".into()],
+            terminal: false,
+        };
+        let mut activity_rx = manager.subscribe();
+        let tools = wrapped.tools();
+        let names: Vec<String> = tools.iter().map(|tool| tool.schema().name).collect();
+        // load_tools and other MCP tools pass through untouched; only this
+        // app server's real tool is proxied.
+        assert!(names.contains(&"mcp__srv__load_tools".into()));
+        assert!(names.contains(&"mcp__other__keep".into()));
+        assert!(names.contains(&"mcp__srv__slow".into()));
+        assert!(names.contains(&"mcp__srv__fail".into()));
+        let load = tools
+            .iter()
+            .find(|tool| tool.schema().name == "mcp__srv__load_tools")
+            .unwrap();
+        assert!(!load.execute(&test_ctx("load-1"), json!({})).await.is_error);
+
+        // Cancellation drops the in-flight proxy future: exactly one call and
+        // one started + cancelled pair with no args/result secrets.
+        let slow = tools
+            .iter()
+            .find(|tool| tool.schema().name == "mcp__srv__slow")
+            .unwrap()
+            .clone();
+        let ctx = test_ctx("cancel-1");
+        let timed = tokio::time::timeout(
+            Duration::from_millis(60),
+            slow.execute(&ctx, json!({ "secretArg": "SUPER-SECRET-ARG" })),
+        )
+        .await;
+        assert!(timed.is_err(), "fake tool should still be blocked");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut phases = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && phases.len() < 2 {
+            match tokio::time::timeout(Duration::from_millis(200), activity_rx.recv()).await {
+                Ok(Ok(xgrass_app::AppEvent::Activity { event, .. }))
+                    if event.call_id == "cancel-1" =>
+                {
+                    phases.push(event);
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert_eq!(phases.len(), 2, "{phases:?}");
+        assert_eq!(phases[0].phase, "started");
+        assert_eq!(phases[1].phase, "cancelled");
+        assert!(phases[1].detail.as_ref().unwrap()["code"] == "CANCELLED");
+        let serialized = serde_json::to_string(&phases).unwrap();
+        assert!(!serialized.contains("SUPER-SECRET-ARG"));
+        assert!(!serialized.contains("secret-result-output"));
+
+        // Failure preserves the original ToolOutcome (meta/content/error)
+        // while publishing only the stable error code.
+        let fail = tools
+            .iter()
+            .find(|tool| tool.schema().name == "mcp__srv__fail")
+            .unwrap()
+            .clone();
+        let outcome = fail.execute(&test_ctx("fail-1"), json!({})).await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.error.as_ref().unwrap().code, "MY_STABLE_CODE");
+        assert_eq!(
+            outcome.error.as_ref().unwrap().reason.as_deref(),
+            Some("secret failure reason")
+        );
+        assert_eq!(outcome.meta, Some(json!({"meta": "kept"})));
+        assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+        let mut failed = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), activity_rx.recv()).await {
+                Ok(Ok(xgrass_app::AppEvent::Activity { event, .. }))
+                    if event.call_id == "fail-1" && event.phase == "failed" =>
+                {
+                    failed = Some(event);
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        let failed = failed.expect("failed activity event");
+        assert_eq!(
+            failed.detail.as_ref().unwrap()["code"],
+            json!("MY_STABLE_CODE")
+        );
+        let serialized = serde_json::to_string(&failed).unwrap();
+        assert!(!serialized.contains("secret failure reason"));
+
+        manager.stop(&key).await.unwrap();
+        // Old generation call finish is ignored after a fresh run starts.
+        let old_call = {
+            let manager2 = manager.clone();
+            let key2 = key.clone();
+            let manager3 = manager2.clone();
+            let started = manager2.activity_started(&key2, "stale", "srv", "tool", None);
+            assert!(started.is_none());
+            let _ = manager3;
+            started
+        };
+        assert!(old_call.is_none());
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 }
