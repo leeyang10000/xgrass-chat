@@ -36,6 +36,7 @@ jobs:
         run: |
           mkdir -p target/session-tests
           cargo test -p xgrass-harness -- --test-threads=1
+          cargo test -p xgrass-app
           cargo test -p xgrass-core
 
   ui:
@@ -54,3 +55,4 @@ jobs:
       - run: pnpm --dir ui install --frozen-lockfile
       - run: pnpm --dir ui build
       - run: pnpm --dir ui test
+      - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs

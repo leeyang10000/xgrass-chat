@@ -356,7 +356,7 @@ async fn install_locked(
     let parsed = manifest::read_manifest_file(&source_app.join("app.json"), Some(channel))?;
     let manifest = parsed.manifest;
     manifest::validate_host_compatibility(&manifest)?;
-    if manifest.host.pty
+    if manifest.host.any()
         || manifest
             .mcp
             .iter()
@@ -364,7 +364,7 @@ async fn install_locked(
     {
         return Err(AppError::new(
             codes::INVALID_MANIFEST,
-            "host.pty and command \"host\" are reserved for built-in apps",
+            "host.pty, host.browser, host.library and command \"host\" are reserved for built-in apps",
         ));
     }
     let id = manifest.id.clone();

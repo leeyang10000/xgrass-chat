@@ -141,36 +141,58 @@ export const zh = {
     "这些能力只给子智能体（worker），主智能体永远看不到。主智能体可以要求子智能体使用它们，但不能自己打开网页或操作桌面。",
   "settings.capabilities.browser.title": "浏览器",
   "settings.capabilities.browser.hint":
-    "子任务通过 Playwright 使用独立 Chromium，同一时间最多两台。开启“记住登录”时使用 xgrass 自己的浏览器资料（不是你的日常 Chrome）；每台关闭时都会保存登录，后关的会覆盖先关的。多页面请用标签页；第一次登录请关闭无头运行。",
+    "使用内置 Browser 应用驱动本机已安装的 Microsoft Edge 或 Google Chrome（不下载 Chromium）。最多两个 worker 任务同时持有 Agent 标签。用户标签保持私有；Agent 标签对你可见，也可能被其任务读取。",
   "settings.capabilities.autoApprove.always": "总是允许",
   "settings.capabilities.autoApprove.ask": "询问用户",
   "settings.capabilities.browser.autoApprove": "网页操作授权",
   "settings.capabilities.browser.autoApproveHint":
-    "总是允许：直接操作网页，不弹窗。询问用户：每个站点首次访问前弹窗，可在弹窗中选择总是允许以跨任务记住该站点。",
+    "总是允许：直接导航和操作网页，不弹窗。询问用户：导航前按目标 origin、读取或输入前按该标签当前实际 origin 弹窗（跨域跳转、手动导航后重新询问）；可在弹窗中选择总是允许以跨任务记住该站点。",
   "settings.capabilities.browser.headless": "无头运行",
   "settings.capabilities.browser.headlessHint":
-    "推荐开启。关闭后可以在任务运行时看到浏览器窗口，也方便第一次手动登录。",
-  "settings.capabilities.browser.persistLogin": "记住浏览器登录",
-  "settings.capabilities.browser.persistLoginHint":
-    "用 xgrass 自己的浏览器资料跨任务记住登录，不是你的日常 Chrome。最多两台并行，关掉时都会写回保存；关闭后任务结束即丢弃浏览器数据。",
-  "settings.capabilities.browser.clearProfile": "清除保存的登录",
+    "推荐开启。关闭后可显示真实浏览器窗口，便于登录或观察任务；没有显示环境时强制无头。已有标签打开时更改路径或无头模式需要重启 Xgrass 或关闭 Browser 才生效，不会静默丢弃已打开的标签。",
+  "settings.capabilities.browser.persistLogin": "记住 worker 浏览器登录",
+  "settings.capabilities.browser.persistLoginHintOn":
+    "所有 worker 任务共用一个仅属于 xgrass 的 worker 原生浏览器资料（不是你的日常浏览器，也不影响用户私有标签）。在 Agent 标签登录一次后，后续任务和正常重启都可复用；并发任务共享站点账号和存储，一方退出登录会影响其他任务。关闭后各任务改用隔离临时上下文，不会删除已保存资料。",
+  "settings.capabilities.browser.persistLoginHintOff":
+    "每个任务使用隔离的临时浏览器上下文，任务结束即销毁。关闭期间不会打开已保存的 worker 资料，也不会删除它；重新开启后继续使用原资料。",
+  "settings.capabilities.browser.clearProfile": "清除 worker 浏览器资料",
   "settings.capabilities.browser.clearProfileHint":
-    "删除已保存的浏览器资料和所有登录。有子任务正在使用浏览器时无法清除。",
-  "settings.capabilities.browser.clearProfileDone": "已清除保存的浏览器登录。",
-  "settings.capabilities.browser.status": "组件状态",
-  "settings.capabilities.browser.state.not-installed": "未安装",
-  "settings.capabilities.browser.state.installing":
-    "正在安装… 可能需要几分钟",
+    "删除 xgrass worker 专用资料、记住的登录和旧回写残留，绝不影响用户私有标签和资料。有 worker 任务正在使用时拒绝清除，且需要二次确认。",
+  "settings.capabilities.browser.clearProfileConfirm":
+    "确定清除 xgrass worker 浏览器资料和所有已记住的 worker 登录吗？此操作不可恢复，也不能从备份恢复登录。",
+  "settings.capabilities.browser.clearProfileDone": "已清除 worker 浏览器资料。",
+  "settings.capabilities.browser.status": "本机浏览器引擎",
+  "settings.capabilities.browser.state.not-installed": "未找到",
   "settings.capabilities.browser.state.ready": "就绪",
-  "settings.capabilities.browser.state.failed": "安装失败",
-  "settings.capabilities.browser.install": "安装",
-  "settings.capabilities.browser.recheck": "重新检查",
-  "settings.capabilities.browser.retryStarted": "已开始安装或已检查完成。",
-  "settings.capabilities.browser.executable": "浏览器可执行文件（可选）",
+  "settings.capabilities.browser.enginePath": "当前引擎",
+  "settings.capabilities.browser.source.none": "无",
+  "settings.capabilities.browser.source.explicit": "手动路径",
+  "settings.capabilities.browser.source.edge": "自动检测 Edge",
+  "settings.capabilities.browser.source.chrome": "自动检测 Chrome",
+  "settings.capabilities.browser.mode": "实际模式",
+  "settings.capabilities.browser.mode.headless": "无头",
+  "settings.capabilities.browser.mode.headed": "可见窗口",
+  "settings.capabilities.browser.mode.forcedHeadless": "无头（无显示环境，强制）",
+  "settings.capabilities.browser.running": "引擎状态",
+  "settings.capabilities.browser.running.running": "运行中",
+  "settings.capabilities.browser.running.stopped": "未运行",
+  "settings.capabilities.browser.tabsSummary":
+    "{tasks} 个活动任务，{user} 个用户标签，{worker} 个 Agent 标签",
+  "settings.capabilities.browser.restartRequired":
+    "浏览器路径或无头模式已更改。请重启 Xgrass 或关闭 Browser 后再使用新设置；已打开的标签不会被自动丢弃。",
+  "settings.capabilities.browser.candidates": "检测到的本机引擎",
+  "settings.capabilities.browser.candidate.ok": "有效",
+  "settings.capabilities.browser.candidate.unavailable": "不可用",
+  "settings.capabilities.browser.recheck": "重新检测",
+  "settings.capabilities.browser.rechecked": "已刷新引擎检测。",
+  "settings.capabilities.browser.executable": "浏览器可执行文件（可选覆盖）",
   "settings.capabilities.browser.executablePlaceholder":
-    "系统 Chrome/Chromium/Edge 路径；留空使用内置 Chromium",
+    "msedge.exe 或 chrome.exe 的完整路径；留空按 Edge → Chrome 自动检测",
   "settings.capabilities.browser.executableHint":
-    "Linux 上如果内置 Chromium 缺少系统共享库，可以指向系统 Chrome/Chromium。",
+    "只接受本机已安装的 Microsoft Edge 或 Google Chrome（含 Beta/Dev 渠道）。目录、门户别名、其他浏览器、旧 Playwright/Chromium 下载和 runtime/browsers 都会被拒绝；不接受额外命令行参数；非空但无效的路径不会回退自动探测。",
+  "settings.capabilities.browser.applyPath": "应用路径",
+  "settings.capabilities.browser.clearPath": "恢复自动检测",
+  "settings.capabilities.browser.pathSaved": "浏览器引擎设置已保存。",
   "settings.capabilities.cua.title": "桌面",
   "settings.capabilities.cua.hint":
     "允许子智能体观察并操作桌面应用。桌面同一时刻只交给一个任务。",

@@ -140,37 +140,58 @@ export const en: Record<LocaleKey, string> = {
     "These capabilities are only available to workers, never to the lead. The lead can ask a worker to use them, but cannot open a browser or control the desktop itself.",
   "settings.capabilities.browser.title": "Browser",
   "settings.capabilities.browser.hint":
-    "Give workers their own Chromium through Playwright, at most two at a time. With logins remembered, xgrass uses its own browser profile (not your everyday Chrome); each browser saves its logins when it closes, and the one that closes last wins. Use tabs for multiple sites. Turn off headless for the first login.",
+    "Use the built-in Browser app with a locally installed Microsoft Edge or Google Chrome (no Chromium download). Up to two worker tasks can hold Agent tabs at once. User tabs stay private; Agent tabs are visible to you and can be read by their task.",
   "settings.capabilities.autoApprove.always": "Always allow",
   "settings.capabilities.autoApprove.ask": "Ask user",
   "settings.capabilities.browser.autoApprove": "Browser permission",
   "settings.capabilities.browser.autoApproveHint":
-    "Always allow: operate websites without prompting. Ask user: prompt before the first visit to each site; choose Always allow in the card to remember it across tasks.",
+    "Always allow: navigate and operate websites without prompting. Ask user: prompt per origin before navigation targets and before reading or acting on a tab's current origin (including redirects and manual navigation); choose Always allow in the card to remember an origin across tasks.",
   "settings.capabilities.browser.headless": "Run headless",
   "settings.capabilities.browser.headlessHint":
-    "Recommended. Turn this off to watch the browser window while a task runs and to log in the first time.",
-  "settings.capabilities.browser.persistLogin": "Remember browser logins",
-  "settings.capabilities.browser.persistLoginHint":
-    "Keep logins between tasks in xgrass's own browser profile, not your everyday Chrome. Up to two browsers run at once; every one that closes saves its profile back. Turn off to discard browser data when each task ends.",
-  "settings.capabilities.browser.clearProfile": "Clear saved logins",
+    "Recommended. Turn off to show the real browser window for logins or watching a task. Without a display server the browser is forced headless. Changing this while tabs are open requires restarting Xgrass or closing Browser; open tabs are never discarded silently.",
+  "settings.capabilities.browser.persistLogin": "Remember worker browser logins",
+  "settings.capabilities.browser.persistLoginHintOn":
+    "One xgrass worker-only native browser profile is shared by all worker tasks (never your everyday browser or private User tabs). A login in an Agent tab is reused by later tasks and survives restarts. Concurrent tasks share site accounts and storage, so logging out affects other tasks. Turning this off isolates each task; it does not delete the saved profile.",
+  "settings.capabilities.browser.persistLoginHintOff":
+    "Each task gets an isolated temporary browser context destroyed when it ends. The saved worker profile is not opened while off and is not deleted; turning it back on reuses the saved profile.",
+  "settings.capabilities.browser.clearProfile": "Clear worker browser data",
   "settings.capabilities.browser.clearProfileHint":
-    "Delete the saved browser profile and every remembered login. Available only when no worker is using the browser.",
-  "settings.capabilities.browser.clearProfileDone": "Saved browser logins cleared.",
-  "settings.capabilities.browser.status": "Components",
-  "settings.capabilities.browser.state.not-installed": "Not installed",
-  "settings.capabilities.browser.state.installing":
-    "Installing… this can take several minutes",
+    "Delete the xgrass worker profile, remembered logins and old write-back leftovers. Never touches your private User browser tabs/profile. Refused while a worker task is active; requires confirmation.",
+  "settings.capabilities.browser.clearProfileConfirm":
+    "Clear the xgrass worker browser profile and all remembered worker logins? This cannot be undone, and saved logins cannot be restored from a backup.",
+  "settings.capabilities.browser.clearProfileDone": "Worker browser data cleared.",
+  "settings.capabilities.browser.status": "Local browser engine",
+  "settings.capabilities.browser.state.not-installed": "Not found",
   "settings.capabilities.browser.state.ready": "Ready",
-  "settings.capabilities.browser.state.failed": "Install failed",
-  "settings.capabilities.browser.install": "Install",
+  "settings.capabilities.browser.enginePath": "Current engine",
+  "settings.capabilities.browser.source.none": "none",
+  "settings.capabilities.browser.source.explicit": "manual path",
+  "settings.capabilities.browser.source.edge": "auto-detected Edge",
+  "settings.capabilities.browser.source.chrome": "auto-detected Chrome",
+  "settings.capabilities.browser.mode": "Effective mode",
+  "settings.capabilities.browser.mode.headless": "Headless",
+  "settings.capabilities.browser.mode.headed": "Visible window",
+  "settings.capabilities.browser.mode.forcedHeadless": "Headless (forced: no display server)",
+  "settings.capabilities.browser.running": "Engine state",
+  "settings.capabilities.browser.running.running": "Running",
+  "settings.capabilities.browser.running.stopped": "Stopped",
+  "settings.capabilities.browser.tabsSummary":
+    "{tasks} active task(s), {user} user tab(s), {worker} Agent tab(s)",
+  "settings.capabilities.browser.restartRequired":
+    "Browser path or headless mode changed. Restart Xgrass or close Browser before using the new setting; open tabs are not discarded automatically.",
+  "settings.capabilities.browser.candidates": "Detected local engines",
+  "settings.capabilities.browser.candidate.ok": "valid",
+  "settings.capabilities.browser.candidate.unavailable": "not available",
   "settings.capabilities.browser.recheck": "Re-check",
-  "settings.capabilities.browser.retryStarted":
-    "Installation started or verified.",
-  "settings.capabilities.browser.executable": "Browser executable (optional)",
+  "settings.capabilities.browser.rechecked": "Engine check refreshed.",
+  "settings.capabilities.browser.executable": "Browser executable (optional override)",
   "settings.capabilities.browser.executablePlaceholder":
-    "System Chrome/Chromium/Edge path; empty uses the bundled Chromium",
+    "Full path to msedge.exe or chrome.exe; empty auto-detects Edge then Chrome",
   "settings.capabilities.browser.executableHint":
-    "On Linux, point this at a system Chrome/Chromium when the bundled build is missing shared libraries.",
+    "Only a system-installed Microsoft Edge or Google Chrome (including Beta/Dev channels) is accepted. Directories, portal aliases, other browsers, old Playwright/Chromium downloads and runtime/browsers are rejected. No extra command-line arguments; a non-empty invalid path never falls back.",
+  "settings.capabilities.browser.applyPath": "Apply path",
+  "settings.capabilities.browser.clearPath": "Auto-detect",
+  "settings.capabilities.browser.pathSaved": "Browser engine setting saved.",
   "settings.capabilities.cua.title": "Desktop",
   "settings.capabilities.cua.hint":
     "Let workers observe and operate desktop applications. The desktop is exclusive, one task at a time.",

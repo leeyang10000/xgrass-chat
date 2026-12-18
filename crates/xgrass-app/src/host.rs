@@ -1,0 +1,162 @@
+//! Narrow host bridge contracts for built-in apps that use host-owned
+//! capabilities beyond ordinary services: the local Browser engine and the
+//! shared Library knowledge base. `xgrass-app` never depends on the chat core;
+//! core implements these traits and attaches them to [`crate::AppManager`].
+
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::error::AppError;
+
+/// One host capability declared by a built-in manifest via `host.<kind>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HostKind {
+    Pty,
+    Browser,
+    Library,
+}
+
+impl HostKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pty => "pty",
+            Self::Browser => "browser",
+            Self::Library => "library",
+        }
+    }
+
+    /// A host MCP server uses `command: "host"` and its server `name` must
+    /// equal one of the capability kinds.
+    pub fn from_mcp_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "pty" => Some(Self::Pty),
+            "browser" => Some(Self::Browser),
+            "library" => Some(Self::Library),
+            _ => None,
+        }
+    }
+
+    /// Access token field bound to one successful app run.
+    pub fn access_kind(self) -> Option<AccessKind> {
+        match self {
+            Self::Pty => None,
+            Self::Browser => Some(AccessKind::Browser),
+            Self::Library => Some(AccessKind::Library),
+        }
+    }
+}
+
+/// Kinds of per-run host access capability. PTY keeps its existing
+/// `ptyAccess` parameter; Browser and Library prefer URL fragments and
+/// dedicated headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccessKind {
+    Browser,
+    Library,
+}
+
+impl AccessKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Library => "library",
+        }
+    }
+
+    pub fn fragment_key(self) -> &'static str {
+        match self {
+            Self::Browser => "browserAccess",
+            Self::Library => "libraryAccess",
+        }
+    }
+
+    pub fn header_name(self) -> &'static str {
+        match self {
+            Self::Browser => "x-browser-access",
+            Self::Library => "x-library-access",
+        }
+    }
+}
+
+/// Library host requests are resolved by core through the one shared
+/// `KbService`. `path` carries `<METHOD> <relative path>` for the documented
+/// HTTP operation (for example `GET documents`, `POST search`,
+/// `PUT schema`) and `body` is the already-parsed JSON input. Errors use
+/// stable `AppError` codes that the gateway maps onto the unified
+/// `{code,message}` library error body.
+pub trait AppLibraryHost: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        app_key: &'a str,
+        request: LibraryHostRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct LibraryHostRequest {
+    /// Path below the library host prefix, for example `documents`,
+    /// `documents/{id}/pages`, `search` or `schema`.
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub body: Value,
+}
+
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Browser host control surface. All tabs are opaque host-issued ids; the
+/// gateway never exposes CDP endpoints, targets or raw session identifiers.
+pub trait AppBrowserHost: Send + Sync {
+    /// `GET tabs` - tabs visible to the user UI.
+    fn list_tabs<'a>(&'a self, app_key: &'a str) -> HostFuture<'a, Result<Value, AppError>>;
+    /// `POST tabs` - create a new user tab (optionally with an initial URL).
+    fn create_tab<'a>(
+        &'a self,
+        app_key: &'a str,
+        body: Value,
+    ) -> HostFuture<'a, Result<Value, AppError>>;
+    /// `DELETE tabs/:id` - close one user-visible tab.
+    fn delete_tab<'a>(
+        &'a self,
+        app_key: &'a str,
+        tab_id: &'a str,
+    ) -> HostFuture<'a, Result<Value, AppError>>;
+    /// Open one stream subscription after gateway authentication. Returns the
+    /// sender the gateway uses to forward whitelisted client messages. The
+    /// host spawns its own task that writes server events into `outbound`;
+    /// slow consumers drop frames while still acknowledging CDP frames. The
+    /// task ends when the sender or `outbound` is dropped or the run revoked.
+    fn subscribe(
+        &self,
+        app_key: &str,
+        outbound: mpsc::Sender<Value>,
+    ) -> Result<mpsc::Sender<Value>, AppError>;
+    /// Stop/restart/failure cleanup: disconnect streams and release tabs tied
+    /// to this app run.
+    fn close_app(&self, app_key: &str);
+    /// Process exit cleanup: gracefully close browsers, wait for profile flush.
+    fn shutdown(&self);
+}
+
+/// Shared helper for parsing simple host access headers and query values.
+pub fn match_access_token(expected: Option<&str>, provided: Option<&str>) -> bool {
+    match (expected, provided) {
+        (Some(expected), Some(provided)) if !expected.is_empty() => {
+            // Constant-time comparison is overkill for a random per-run token
+            // on loopback, but avoid early-exit differences cheaply.
+            let a = expected.as_bytes();
+            let b = provided.trim().as_bytes();
+            if a.len() != b.len() {
+                return false;
+            }
+            let mut diff = 0u8;
+            for (x, y) in a.iter().zip(b) {
+                diff |= x ^ y;
+            }
+            diff == 0
+        }
+        _ => false,
+    }
+}

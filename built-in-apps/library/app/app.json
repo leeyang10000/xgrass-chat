@@ -1,0 +1,16 @@
+{
+  "id": "library",
+  "name": "Library",
+  "version": "0.1.0",
+  "description": "Built-in Library: shared knowledge-base documents and cross-task delivered artifacts. Workers manage documents through the existing KB tools; the library host MCP only focuses the panel.",
+  "channel": "release",
+  "icon": "📚",
+  "category": "system",
+  "multiInstance": false,
+  "ui": { "type": "static", "entry": "ui/index.html" },
+  "host": { "library": true },
+  "mcp": [{ "name": "library", "command": "host", "args": [] }],
+  "skills": ["skills/library/SKILL.md"],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
+}

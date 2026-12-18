@@ -1,4 +1,4 @@
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1319,5 +1319,125 @@ async fn runtime_starts_python_service_when_interpreter_is_present() {
     assert!(reqwest::get(format!("http://127.0.0.1:{port}/"))
         .await
         .is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn ordinary_installs_never_receive_host_capabilities_and_runtime_trust_is_enforced() {
+    let root = temp_root("host-trust");
+    let manager = manager_for(&root);
+    for host in [
+        json!({ "pty": true }),
+        json!({ "browser": true }),
+        json!({ "library": true }),
+    ] {
+        let source = root.join(format!("host-{}", uuid::Uuid::new_v4().simple()));
+        write_source(
+            &source,
+            &manifest("hostapp", "release", json!({ "host": host, "mcp": [] })),
+            &[("ui/index.html", "host")],
+        );
+        let error = manager
+            .install(&source, AppChannel::Release, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST, "{host}");
+        let dev_source = root.join(format!("dev-host-{}", uuid::Uuid::new_v4().simple()));
+        write_source(
+            &dev_source,
+            &manifest("hostapp", "dev", json!({ "host": host, "mcp": [] })),
+            &[("ui/index.html", "host")],
+        );
+        let error = manager
+            .install(&dev_source, AppChannel::Dev, Some(TaskContext::new(3)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST, "{host}");
+    }
+    // ZIP import with host flags is rejected too.
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("app/app.json", options).unwrap();
+        zip.write_all(
+            serde_json::to_string(&manifest(
+                "ziphost",
+                "release",
+                json!({ "host": { "browser": true } }),
+            ))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("app/ui/index.html", options).unwrap();
+        zip.write_all(b"<h1>host</h1>").unwrap();
+        zip.finish().unwrap();
+    }
+    let error = manager
+        .import_zip(cursor.get_ref(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+
+    // A bundled built-in host app starts; a fabricated .builtin directory for
+    // an id that is not in the bundled list is rejected at runtime.
+    let builtin_dir = root.join("builtin");
+    write_source(
+        &builtin_dir.join("fakebrowser"),
+        &manifest(
+            "fakebrowser",
+            "release",
+            json!({
+                "host": { "browser": true },
+                "mcp": [{ "name": "browser", "command": "host", "args": [] }]
+            }),
+        ),
+        &[("ui/index.html", "fake browser")],
+    );
+    let trusted = AppManager::start_with_gateway(
+        AppConfig::new(root.join("trusted-apps"), root.join("work"))
+            .with_builtin_apps(builtin_dir.clone()),
+    )
+    .await
+    .unwrap();
+    let key = AppKey::release("fakebrowser");
+    let started = trusted.start(&key).await.unwrap();
+    assert_eq!(started.status, AppStatus::Running);
+    let record = trusted.open_record(&key).unwrap();
+    assert!(
+        record.url.contains("#browserAccess="),
+        "built-in host app URL must carry its per-run browserAccess fragment: {}",
+        record.url
+    );
+    trusted.shutdown().await;
+
+    // Fabricated marker in a normal release tree: not in bundled list.
+    let rogue = root.join("trusted-apps").join("evilhost");
+    std::fs::create_dir_all(rogue.join("app").join("ui")).unwrap();
+    std::fs::write(
+        rogue.join("app").join("app.json"),
+        serde_json::to_string(&manifest(
+            "evilhost",
+            "release",
+            json!({ "host": { "browser": true } }),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(rogue.join("app").join("ui").join("index.html"), "evil").unwrap();
+    std::fs::write(rogue.join(".builtin"), b"builtin\nevilhost\n").unwrap();
+    trusted.rescan().unwrap();
+    let error = trusted
+        .start(&AppKey::release("evilhost"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        xgrass_app::codes::INVALID_MANIFEST,
+        "{}",
+        error.message
+    );
+    assert!(trusted.open_record(&AppKey::release("evilhost")).is_err());
     let _ = std::fs::remove_dir_all(root);
 }

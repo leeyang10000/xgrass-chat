@@ -724,7 +724,7 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let manager = McpManager::new(dir.clone());
-        for name in ["playwright", "cua-driver"] {
+        for name in ["app-browser-browser", "cua-driver"] {
             let error = manager
                 .save_server(McpServerInput {
                     name: name.into(),

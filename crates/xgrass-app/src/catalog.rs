@@ -227,6 +227,43 @@ pub(crate) struct ManagerInner {
     /// delivered only in that instance's UI URL (never a process token) and
     /// guards the new sensitive PTY endpoints.
     pub pty_access: Mutex<HashMap<AppKey, String>>,
+    /// Per-run host access capabilities for Browser/Library, bound to the app
+    /// key, kind and run generation. Revoked on stop/restart/failure/shutdown.
+    pub host_access: Mutex<HashMap<(AppKey, crate::host::AccessKind), HostAccessEntry>>,
+    /// Monotonic run generation for host-capable app starts.
+    pub host_run_generation: AtomicU64,
+    /// Narrow Browser bridge attached by core.
+    pub browser_host: RwLock<Option<Arc<dyn crate::host::AppBrowserHost>>>,
+    /// Narrow Library bridge attached by core.
+    pub library_host: RwLock<Option<Arc<dyn crate::host::AppLibraryHost>>>,
+    /// Latest host UI focus intent per running app run generation.
+    pub focus: Mutex<HashMap<AppKey, FocusIntent>>,
+    /// Wake channel for focus long-poll waiters.
+    pub focus_tx: broadcast::Sender<AppKey>,
+    /// Wake channel for Browser/Library WS clients when a run's access
+    /// capability is revoked or rotated so old sockets close immediately.
+    pub host_access_tx: broadcast::Sender<AppKey>,
+    /// Manifest ids bundled by the host at startup: only these ids may use
+    /// host capabilities at runtime, in addition to the release `.builtin`
+    /// marker and manifest declaration checks.
+    pub trusted_builtin_ids: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostAccessEntry {
+    /// Run generation this token is bound to. Replaced on every start so
+    /// equality of `token` already implies the current generation.
+    #[allow(dead_code)]
+    pub run: u64,
+    pub token: String,
+}
+
+/// Latest focus request for one running app run generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusIntent {
+    pub seq: u64,
+    pub kind: String,
+    pub id: String,
 }
 
 struct GatewayHandle {
@@ -272,9 +309,16 @@ impl AppManager {
             Some(dir) => sync_builtin_apps(dir, &release_root),
             None => Vec::new(),
         };
+        let trusted_builtin_ids = config
+            .builtin_apps
+            .as_deref()
+            .map(discover_trusted_builtin_ids)
+            .unwrap_or_default();
         let inbox = AppInbox::open(release_root.join(".inbox.db"))?;
         let (events, _) = broadcast::channel(256);
         let (host_settings_tx, _) = broadcast::channel(64);
+        let (focus_tx, _) = broadcast::channel(64);
+        let (host_access_tx, _) = broadcast::channel(64);
         let inner = Arc::new(ManagerInner {
             config: RwLock::new(config),
             apps: RwLock::new(BTreeMap::new()),
@@ -294,6 +338,14 @@ impl AppManager {
             activity: Mutex::new(HashMap::new()),
             activity_generation: AtomicU64::new(0),
             pty_access: Mutex::new(HashMap::new()),
+            host_access: Mutex::new(HashMap::new()),
+            host_run_generation: AtomicU64::new(0),
+            browser_host: RwLock::new(None),
+            library_host: RwLock::new(None),
+            focus: Mutex::new(HashMap::new()),
+            focus_tx,
+            host_access_tx,
+            trusted_builtin_ids,
         });
         scan_into(&inner)?;
         Ok(Self {
@@ -306,6 +358,70 @@ impl AppManager {
     /// cleanup. Called by core once the harness runtime exists.
     pub fn attach_pty(&self, host: Arc<dyn crate::pty::AppPtyHost>) {
         *self.inner.pty.write().expect("pty host lock") = Some(host);
+    }
+
+    /// Attach the host Browser bridge (tabs, CDP stream relay, MCP).
+    pub fn attach_browser(&self, host: Arc<dyn crate::host::AppBrowserHost>) {
+        *self.inner.browser_host.write().expect("browser host lock") = Some(host);
+    }
+
+    /// Attach the host Library bridge (shared KB + artifacts HTTP contract).
+    pub fn attach_library(&self, host: Arc<dyn crate::host::AppLibraryHost>) {
+        *self.inner.library_host.write().expect("library host lock") = Some(host);
+    }
+
+    /// Whether a Library host bridge is attached. Worker injection skips the
+    /// host MCP when this is false instead of falling back to PTY.
+    pub fn has_library_host(&self) -> bool {
+        self.inner
+            .library_host
+            .read()
+            .expect("library host lock")
+            .is_some()
+    }
+
+    /// Publish the latest host focus intent for one running app run. Returns
+    /// the new monotonic sequence number. Fails when the app is not running.
+    pub fn publish_focus(&self, key: &AppKey, kind: &str, id: &str) -> Result<u64, AppError> {
+        if !self
+            .inner
+            .running
+            .lock()
+            .expect("running lock")
+            .contains_key(key)
+        {
+            return Err(AppError::new(
+                codes::APP_STOPPED,
+                format!("app {key} is not running"),
+            ));
+        }
+        let seq = {
+            let mut focus = self.inner.focus.lock().expect("focus lock");
+            let next = focus.get(key).map(|entry| entry.seq).unwrap_or(0) + 1;
+            focus.insert(
+                key.clone(),
+                FocusIntent {
+                    seq: next,
+                    kind: kind.to_string(),
+                    id: id.to_string(),
+                },
+            );
+            next
+        };
+        let _ = self.inner.focus_tx.send(key.clone());
+        Ok(seq)
+    }
+
+    /// Long-poll the app's focus intent after `after`. Returns as soon as a
+    /// newer intent exists or the timeout elapses (returning the current
+    /// intent or `None` when none was ever published).
+    pub async fn wait_focus(
+        &self,
+        key: &AppKey,
+        after: u64,
+        timeout: std::time::Duration,
+    ) -> Option<FocusIntent> {
+        wait_focus_inner(&self.inner, key, after, timeout).await
     }
 
     /// Store and broadcast the latest public host appearance snapshot. Core
@@ -548,6 +664,52 @@ impl AppManager {
         self.open_record(key)
     }
 
+    /// Start the installed built-in apps in dependency order after all host
+    /// bridges have been attached. Each app has its own timeout and failure is
+    /// independent; already-running apps are left untouched. `start_browser`
+    /// follows the worker-browser setting (a manually disabled browser is
+    /// never secretly restarted by tools).
+    pub async fn autostart_builtins(&self, start_browser: bool) -> Vec<(String, String)> {
+        let mut failures = Vec::new();
+        let mut steps: Vec<(&str, bool)> = vec![("terminal", true), ("library", true)];
+        if start_browser {
+            steps.push(("browser", true));
+        }
+        for (id, _) in steps {
+            let key = AppKey::release(id);
+            let installed = self
+                .inner
+                .apps
+                .read()
+                .expect("apps lock")
+                .get(&key)
+                .cloned();
+            let Some(app) = installed else { continue };
+            if !app.builtin || !app.manifest.host.any() {
+                continue;
+            }
+            if self
+                .inner
+                .running
+                .lock()
+                .expect("running lock")
+                .contains_key(&key)
+            {
+                continue;
+            }
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.start(&key)).await;
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => failures.push((key.as_string(), error.message)),
+                Err(_) => {
+                    failures.push((key.as_string(), "autostart timed out after 10s".to_string()))
+                }
+            }
+        }
+        failures
+    }
+
     /// Build the `AppOpenRecord` for an installed, running app. The URL is the
     /// only iframe address the UI receives.
     pub fn open_record(&self, key: &AppKey) -> Result<AppOpenRecord, AppError> {
@@ -574,6 +736,28 @@ impl AppManager {
             {
                 let separator = if url.contains('?') { '&' } else { '?' };
                 url.push_str(&format!("{separator}ptyAccess={capability}"));
+            }
+        }
+        // Browser and Library host capabilities travel in the URL fragment
+        // (never sent as a Referer) so each running app instance's frame gets
+        // its own per-run token.
+        {
+            let access = self.inner.host_access.lock().expect("host access lock");
+            let mut fragment = String::new();
+            for kind in [
+                crate::host::AccessKind::Browser,
+                crate::host::AccessKind::Library,
+            ] {
+                if let Some(entry) = access.get(&(key.clone(), kind)) {
+                    if !fragment.is_empty() {
+                        fragment.push('&');
+                    }
+                    fragment.push_str(&format!("{}={}", kind.fragment_key(), entry.token));
+                }
+            }
+            if !fragment.is_empty() {
+                url.push('#');
+                url.push_str(&fragment);
             }
         }
         Ok(AppOpenRecord {
@@ -637,6 +821,9 @@ impl AppManager {
                         args: server.args.clone(),
                         env: server_env,
                         cwd: app.app_dir.clone(),
+                        host_kind: (server.command.trim() == "host")
+                            .then(|| crate::host::HostKind::from_mcp_name(&server.name))
+                            .flatten(),
                     }
                 })
                 .collect();
@@ -718,6 +905,9 @@ impl AppManager {
                                 args: server.args.clone(),
                                 env: server_env,
                                 cwd: app.app_dir.clone(),
+                                host_kind: (server.command.trim() == "host")
+                                    .then(|| crate::host::HostKind::from_mcp_name(&server.name))
+                                    .flatten(),
                             }
                         })
                         .collect();
@@ -758,6 +948,7 @@ impl AppManager {
         let _guard = self.inner.lifecycle.lock().await;
         runtime::stop_all_locked(&self.inner).await;
         clear_pty_access(&self.inner);
+        clear_all_host_state(&self.inner);
         if let Ok(config) = self.inner.config.read() {
             let _ = std::fs::remove_file(config.release_root.join(".gateway-port"));
         }
@@ -902,6 +1093,62 @@ pub(crate) fn issue_pty_access(inner: &Arc<ManagerInner>, key: &AppKey) -> Strin
 }
 
 /// Revoke a run's PTY access capability on stop/uninstall/shutdown.
+/// Resolve a released, running app for host routes without leaking the
+/// gateway-private `app_for_route` helper into other modules.
+pub(crate) fn app_for_running_key(
+    inner: &Arc<ManagerInner>,
+    key: &Result<AppKey, AppError>,
+) -> Result<Arc<InstalledApp>, AppError> {
+    let key = key.clone()?;
+    let app = inner
+        .apps
+        .read()
+        .expect("apps lock")
+        .get(&key)
+        .cloned()
+        .ok_or_else(|| AppError::new(codes::UNKNOWN_APP, format!("unknown app {key}")))?;
+    if !inner
+        .running
+        .lock()
+        .expect("running lock")
+        .contains_key(&key)
+    {
+        return Err(AppError::new(
+            codes::APP_STOPPED,
+            format!("app {key} is not running"),
+        ));
+    }
+    Ok(app)
+}
+
+/// Wait for a focus intent newer than `after` on one manager. Shared by the
+/// manager method and the gateway long-poll route.
+pub(crate) async fn wait_focus_inner(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    after: u64,
+    timeout: std::time::Duration,
+) -> Option<FocusIntent> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let mut receiver = inner.focus_tx.subscribe();
+        if let Some(intent) = inner.focus.lock().expect("focus lock").get(key).cloned() {
+            if intent.seq > after {
+                return Some(intent);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Ok(changed)) if &changed == key => continue,
+            Ok(Ok(_)) => continue,
+            _ => return None,
+        }
+    }
+}
+
 pub(crate) fn revoke_pty_access(inner: &Arc<ManagerInner>, key: &AppKey) {
     inner
         .pty_access
@@ -912,6 +1159,86 @@ pub(crate) fn revoke_pty_access(inner: &Arc<ManagerInner>, key: &AppKey) {
 
 pub(crate) fn clear_pty_access(inner: &Arc<ManagerInner>) {
     inner.pty_access.lock().expect("pty access lock").clear();
+}
+
+/// Issue fresh per-run Browser/Library access tokens for this app start.
+/// Called after a run generation has been marked running. Bumps the run
+/// generation and invalidates any previous tokens for this key.
+pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
+    let app = {
+        let apps = inner.apps.read().expect("apps lock");
+        apps.get(key).cloned()
+    };
+    let Some(app) = app else {
+        return;
+    };
+    let run = inner
+        .host_run_generation
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+        .max(1);
+    let mut access = inner.host_access.lock().expect("host access lock");
+    for kind in [
+        crate::host::AccessKind::Browser,
+        crate::host::AccessKind::Library,
+    ] {
+        let declared = match kind {
+            crate::host::AccessKind::Browser => app.manifest.host.browser,
+            crate::host::AccessKind::Library => app.manifest.host.library,
+        };
+        access.remove(&(key.clone(), kind));
+        if declared {
+            access.insert(
+                (key.clone(), kind),
+                HostAccessEntry {
+                    run,
+                    token: format!("xga_{}", uuid::Uuid::new_v4().simple()),
+                },
+            );
+        }
+    }
+    let _ = inner.host_access_tx.send(key.clone());
+}
+
+pub(crate) fn revoke_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
+    let mut access = inner.host_access.lock().expect("host access lock");
+    access.retain(|(entry_key, _), _| entry_key != key);
+    let _ = inner.host_access_tx.send(key.clone());
+}
+
+/// Clear stale focus intents when an app's run ends.
+pub(crate) fn clear_focus(inner: &Arc<ManagerInner>, key: &AppKey) {
+    inner.focus.lock().expect("focus lock").remove(key);
+}
+
+pub(crate) fn clear_all_host_state(inner: &Arc<ManagerInner>) {
+    inner.host_access.lock().expect("host access lock").clear();
+    inner.focus.lock().expect("focus lock").clear();
+}
+
+/// Validate a browser/library access token against the app's current run.
+pub(crate) fn host_access_valid(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    kind: crate::host::AccessKind,
+    provided: Option<&str>,
+) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    if !inner
+        .running
+        .lock()
+        .expect("running lock")
+        .contains_key(key)
+    {
+        return false;
+    }
+    let access = inner.host_access.lock().expect("host access lock");
+    let Some(entry) = access.get(&(key.clone(), kind)) else {
+        return false;
+    };
+    crate::host::match_access_token(Some(&entry.token), Some(provided))
 }
 
 pub(crate) fn pty_access_valid(
@@ -1187,7 +1514,8 @@ fn scan_one(
         AppChannel::Release => format!("apps/{dir_name}"),
         AppChannel::Dev => format!("tasks/{}/apps/{dir_name}", task_id.unwrap_or_default()),
     };
-    let builtin = channel == AppChannel::Release && root_canon.join(BUILTIN_MARKER).is_file();
+    let builtin =
+        channel == AppChannel::Release && builtin_marker_valid(&root_canon, &parsed.manifest.id);
     let app = Arc::new(InstalledApp {
         key: key.clone(),
         manifest: parsed.manifest,
@@ -1204,8 +1532,44 @@ fn scan_one(
     scanned.insert(key, app);
 }
 
+/// Discover the manifest ids provided by the bundled `built-in-apps` tree.
+/// Only manifest-valid bundles with a directory name matching their id count.
+fn discover_trusted_builtin_ids(builtin_dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(builtin_dir) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let manifest_path = entry.path().join("app").join("app.json");
+        let Ok(parsed) = manifest::read_manifest_file(&manifest_path, Some(AppChannel::Release))
+        else {
+            continue;
+        };
+        if parsed.manifest.id == dir_name {
+            ids.insert(parsed.manifest.id);
+        }
+    }
+    ids
+}
+
 /// Marker file written only by the built-in seed step.
 pub(crate) const BUILTIN_MARKER: &str = ".builtin";
+
+/// Whether `root` carries a host-written built-in marker matching `id`.
+/// Legacy `builtin\n` markers are accepted for already-seeded apps.
+pub(crate) fn builtin_marker_valid(root: &Path, id: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(root.join(BUILTIN_MARKER)) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed == "builtin" || trimmed == format!("builtin\n{id}") || trimmed == "builtin\n"
+}
 
 /// Copy/upgrade bundled `built-in-apps/{id}/app/` trees into `release_root`.
 /// Never overwrites a pre-existing app without the `.builtin` marker and never
@@ -1393,6 +1757,23 @@ fn install_bundled_app(source_app: &Path, target: &Path) -> Result<(), AppError>
     }
     std::fs::write(target.join(BUILTIN_MARKER), b"builtin\n")
         .map_err(|error| AppError::io("write .builtin marker", error))?;
+    let manifest_id = std::fs::read_to_string(target.join("app").join("app.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if !manifest_id.is_empty() {
+        std::fs::write(
+            target.join(BUILTIN_MARKER),
+            format!("builtin\n{manifest_id}\n"),
+        )
+        .map_err(|error| AppError::io("write .builtin marker", error))?;
+    }
     Ok(())
 }
 

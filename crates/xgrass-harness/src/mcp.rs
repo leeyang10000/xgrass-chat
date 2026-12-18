@@ -105,7 +105,10 @@ pub fn parse_config_document(document: &Value) -> Vec<McpServerConfig> {
     for (name, value) in servers {
         // These names are owned by built-in worker capabilities. A manually
         // edited mcp.json must not be able to shadow or duplicate them.
-        if name.eq_ignore_ascii_case("playwright") || name.eq_ignore_ascii_case("cua-driver") {
+        if name.eq_ignore_ascii_case("playwright")
+            || name.eq_ignore_ascii_case("cua-driver")
+            || name.eq_ignore_ascii_case("app-browser-browser")
+        {
             continue;
         }
         if value.get("enabled").and_then(Value::as_bool) == Some(false) {
@@ -1364,10 +1367,12 @@ impl Tool for McpCallTool {
                 content.push(ContentBlock::text("[image omitted]"));
                 continue;
             };
-            let dir = match self.server.as_str() {
-                "cua-driver" => "cua",
-                "playwright" => "browser",
-                _ => "mcp",
+            let dir = if self.server.starts_with("app-browser-") {
+                "browser"
+            } else if self.server == "cua-driver" {
+                "cua"
+            } else {
+                "mcp"
             };
             let path = format!("{dir}/screenshot-{}.png", uuid::Uuid::new_v4());
             let decoded = base64::engine::general_purpose::STANDARD.decode(data);
@@ -1375,8 +1380,8 @@ impl Tool for McpCallTool {
                 Ok(bytes) => match ctx.host.write_file(&path, &bytes).await {
                     Ok(()) => format!(
                         "[screenshot omitted: this model cannot view images; saved to {path}{}]",
-                        if self.server == "playwright" {
-                            "; use browser_snapshot for the page text"
+                        if self.server.starts_with("app-browser-") {
+                            "; use mcp__app-browser-browser__snapshot for the page text"
                         } else {
                             ""
                         }
@@ -1782,7 +1787,7 @@ rl.on('line', (line) => {
         let events: McpEventSink = Arc::new(|_| {});
         let manager = Arc::new(McpManager::new(
             vec![McpServerConfig {
-                name: "playwright".into(),
+                name: "app-browser-browser".into(),
                 transport: McpTransport::Stdio {
                     command: "node".into(),
                     args: vec![server.to_string_lossy().into_owned()],
@@ -1793,9 +1798,9 @@ rl.on('line', (line) => {
             }],
             events,
         ));
-        manager.load_tools("playwright").await.unwrap();
+        manager.load_tools("app-browser-browser").await.unwrap();
         let blocks = manager
-            .call_tool_blocks("playwright", "shot", json!({}))
+            .call_tool_blocks("app-browser-browser", "shot", json!({}))
             .await
             .unwrap();
         assert!(blocks.iter().any(|block| matches!(
@@ -1805,9 +1810,9 @@ rl.on('line', (line) => {
 
         let call = McpCallTool {
             manager: manager.clone(),
-            server: "playwright".into(),
+            server: "app-browser-browser".into(),
             raw_name: "shot".into(),
-            schema: ToolSchema::new("mcp__playwright__shot", "shot", json!({})),
+            schema: ToolSchema::new("mcp__app-browser-browser__shot", "shot", json!({})),
             supports_images: false,
         };
         let host = Arc::new(crate::host::StdHostFs::new(&dir));
@@ -1828,7 +1833,7 @@ rl.on('line', (line) => {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("screenshot omitted"), "{text}");
-        assert!(text.contains("browser_snapshot"), "{text}");
+        assert!(text.contains("app-browser-browser__snapshot"), "{text}");
         assert!(dir.join("browser").is_dir());
         let saved = std::fs::read_dir(dir.join("browser"))
             .unwrap()

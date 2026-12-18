@@ -7,7 +7,10 @@
 
 pub mod agent_class;
 pub mod apps;
+pub mod artifacts;
 pub mod browser;
+pub mod browser_host;
+pub mod browser_mcp;
 pub mod capability;
 pub mod chat;
 pub mod config;
@@ -16,6 +19,7 @@ pub mod db;
 pub mod events;
 pub mod history;
 pub mod kb;
+pub mod library_host;
 pub mod mcp;
 pub mod memory;
 pub mod provider_catalog;

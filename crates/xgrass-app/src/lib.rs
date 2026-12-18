@@ -9,6 +9,7 @@ mod activity;
 mod catalog;
 mod error;
 mod gateway;
+mod host;
 mod inbox;
 mod manifest;
 mod package;
@@ -19,6 +20,9 @@ mod types;
 pub use activity::AppActivityCall;
 pub use catalog::{AppConfig, AppManager};
 pub use error::{codes, AppError};
+pub use host::{
+    match_access_token, AccessKind, AppBrowserHost, AppLibraryHost, HostKind, LibraryHostRequest,
+};
 pub use inbox::AppInbox;
 pub use manifest::{
     parse_manifest_str, read_manifest_file, service_order, validate_host_compatibility,

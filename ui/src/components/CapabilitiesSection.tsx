@@ -5,8 +5,10 @@ import type { SettingsView } from "../types";
 import { SettingsSwitch } from "./SettingsSwitch";
 
 /**
- * Worker-only capabilities: the per-task browser and desktop control.
- * Everything here is off by default and only ever reaches workers.
+ * Worker-only capabilities: the built-in Browser (local Edge/Chrome engine)
+ * and desktop control. Everything here is off by default and only ever
+ * reaches workers. No engine is downloaded; only validated local engines are
+ * shown, and path/headless changes never discard open tabs silently.
  */
 export function CapabilitiesSection({
   pane,
@@ -46,28 +48,37 @@ export function CapabilitiesSection({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [status, setStatus] = useState(settings.browserStatus);
+  const [restartRequired, setRestartRequired] = useState(
+    settings.browserRestartRequired ??
+      settings.browserStatus?.restartRequired ??
+      false,
+  );
   const [profileBusy, setProfileBusy] = useState(
     settings.browserProfileBusy ?? false,
   );
   const busyRef = useRef(false);
 
+  const applySettings = (next: SettingsView) => {
+    setStatus(next.browserStatus);
+    setBrowserEnabled(next.browserEnabled ?? false);
+    setBrowserHeadless(next.browserHeadless ?? true);
+    setExecutablePath(next.browserExecutablePath || "");
+    setPersistLogin(next.browserPersistLogin ?? true);
+    setBrowserAutoApprove(next.browserAutoApprove === "ask" ? "ask" : "always");
+    setProfileBusy(next.browserProfileBusy ?? false);
+    setRestartRequired(
+      next.browserRestartRequired ?? next.browserStatus?.restartRequired ?? false,
+    );
+    setCuaEnabled(next.cuaEnabled ?? false);
+    setCuaSystemInput(next.cuaAllowSystemInput ?? false);
+    setCuaAutoApprove(next.cuaAutoApprove === "always" ? "always" : "ask");
+    setCuaStatus(next.cuaStatus);
+    setAllowedApps(next.cuaAllowedApps ?? []);
+  };
+
   useEffect(() => {
-    setBrowserEnabled(settings.browserEnabled ?? false);
-    setBrowserHeadless(settings.browserHeadless ?? true);
-    setExecutablePath(settings.browserExecutablePath || "");
-    setPersistLogin(settings.browserPersistLogin ?? true);
-    setBrowserAutoApprove(
-      settings.browserAutoApprove === "ask" ? "ask" : "always",
-    );
-    setCuaEnabled(settings.cuaEnabled ?? false);
-    setCuaSystemInput(settings.cuaAllowSystemInput ?? false);
-    setCuaAutoApprove(
-      settings.cuaAutoApprove === "always" ? "always" : "ask",
-    );
-    setStatus(settings.browserStatus);
-    setProfileBusy(settings.browserProfileBusy ?? false);
-    setCuaStatus(settings.cuaStatus);
-    setAllowedApps(settings.cuaAllowedApps ?? []);
+    applySettings(settings);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     settings.browserEnabled,
     settings.browserHeadless,
@@ -75,6 +86,7 @@ export function CapabilitiesSection({
     settings.browserPersistLogin,
     settings.browserAutoApprove,
     settings.browserProfileBusy,
+    settings.browserRestartRequired,
     settings.cuaEnabled,
     settings.cuaAllowSystemInput,
     settings.cuaAutoApprove,
@@ -83,23 +95,17 @@ export function CapabilitiesSection({
     settings.cuaAllowedApps,
   ]);
 
-  // Poll while the installer runs so the status line settles without a reopen.
+  // Poll while the desktop driver installs so its status settles without a reopen.
   useEffect(() => {
-    if (status?.state !== "installing" && cuaStatus?.state !== "installing") {
-      return;
-    }
+    if (cuaStatus?.state !== "installing") return;
     let disposed = false;
     const timer = window.setInterval(() => {
       void transport
         .getSettings()
         .then((next) => {
           if (disposed) return;
-          setStatus(next.browserStatus);
           setCuaStatus(next.cuaStatus);
-          if (
-            next.browserStatus?.state !== "installing" &&
-            next.cuaStatus?.state !== "installing"
-          ) {
+          if (next.cuaStatus?.state !== "installing") {
             window.clearInterval(timer);
           }
         })
@@ -109,7 +115,7 @@ export function CapabilitiesSection({
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [status?.state, cuaStatus?.state]);
+  }, [cuaStatus?.state]);
 
   const persist = async (
     patch: Parameters<typeof transport.applySettings>[0],
@@ -122,24 +128,36 @@ export function CapabilitiesSection({
     try {
       const saved = await transport.applySettings(patch);
       onSaved(saved);
-      setStatus(saved.browserStatus);
-      setBrowserEnabled(saved.browserEnabled ?? false);
-      setBrowserHeadless(saved.browserHeadless ?? true);
-      setExecutablePath(saved.browserExecutablePath || "");
-      setPersistLogin(saved.browserPersistLogin ?? true);
-      setBrowserAutoApprove(
-        saved.browserAutoApprove === "ask" ? "ask" : "always",
-      );
-      setProfileBusy(saved.browserProfileBusy ?? false);
-      setCuaEnabled(saved.cuaEnabled ?? false);
-      setCuaSystemInput(saved.cuaAllowSystemInput ?? false);
-      setCuaAutoApprove(
-        saved.cuaAutoApprove === "always" ? "always" : "ask",
-      );
-      setCuaStatus(saved.cuaStatus);
-      setAllowedApps(saved.cuaAllowedApps ?? []);
+      applySettings(saved);
     } catch (saveError) {
       setError((saveError as Error)?.message || String(saveError));
+      // Restore the server state on a rejected change (for example changing
+      // login persistence while worker tasks are active).
+      try {
+        const current = await transport.getSettings();
+        onSaved(current);
+        applySettings(current);
+      } catch {
+        /* keep the visible error */
+      }
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const recheck = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const current = await transport.getSettings();
+      onSaved(current);
+      applySettings(current);
+      setNotice(t("settings.capabilities.browser.rechecked"));
+    } catch (checkError) {
+      setError((checkError as Error)?.message || String(checkError));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -148,6 +166,9 @@ export function CapabilitiesSection({
 
   const clearProfile = async () => {
     if (busyRef.current) return;
+    if (!window.confirm(t("settings.capabilities.browser.clearProfileConfirm"))) {
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
     setError("");
@@ -156,9 +177,7 @@ export function CapabilitiesSection({
       const saved = await transport.clearBrowserProfile();
       if (saved) {
         onSaved(saved);
-        setStatus(saved.browserStatus);
-        setPersistLogin(saved.browserPersistLogin ?? true);
-        setProfileBusy(saved.browserProfileBusy ?? false);
+        applySettings(saved);
       }
       setNotice(t("settings.capabilities.browser.clearProfileDone"));
     } catch (clearError) {
@@ -169,320 +188,408 @@ export function CapabilitiesSection({
     }
   };
 
-  const state = status?.state || "not-installed";
+  const state = status?.state === "ready" ? "ready" : "not-installed";
   const statusLabel = t(`settings.capabilities.browser.state.${state}`);
+  const candidates = status?.candidates ?? [];
+  const sourceLabel = (source: string | null | undefined) =>
+    source
+      ? t(`settings.capabilities.browser.source.${source}`)
+      : t("settings.capabilities.browser.source.none");
+  const modeKey = status?.headless
+    ? status?.displayAvailable === false
+      ? "settings.capabilities.browser.mode.forcedHeadless"
+      : "settings.capabilities.browser.mode.headless"
+    : "settings.capabilities.browser.mode.headed";
+  const activeTasks = status?.activeTasks ?? 0;
+  const userTabs = status?.userTabs ?? 0;
+  const workerTabs = status?.workerTabs ?? 0;
 
   return (
     <div className="settings-form">
       <p className="settings-hint">{t("settings.capabilities.hint")}</p>
 
       {pane === "browser" ? (
-      <section className="settings-section">
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <h3 className="settings-row-title">
-              {t("settings.capabilities.browser.title")}
-            </h3>
-            <p className="settings-hint">
-              {t("settings.capabilities.browser.hint")}
-            </p>
+        <section className="settings-section">
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <h3 className="settings-row-title">
+                {t("settings.capabilities.browser.title")}
+              </h3>
+              <p className="settings-hint">
+                {t("settings.capabilities.browser.hint")}
+              </p>
+            </div>
+            <SettingsSwitch
+              checked={browserEnabled}
+              disabled={busy}
+              label={t("settings.capabilities.browser.title")}
+              onChange={(next) => {
+                setBrowserEnabled(next);
+                void persist({ browserEnabled: next });
+              }}
+            />
           </div>
-          <SettingsSwitch
-            checked={browserEnabled}
-            disabled={busy}
-            label={t("settings.capabilities.browser.title")}
-            onChange={(next) => {
-              setBrowserEnabled(next);
-              void persist({ browserEnabled: next });
-            }}
-          />
-        </div>
 
-        {browserEnabled ? (
-          <>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.browser.autoApprove")}
-                </h3>
-                <p className="settings-hint">
-                  {t("settings.capabilities.browser.autoApproveHint")}
-                </p>
-              </div>
-              <select
-                className="settings-select"
-                aria-label={t("settings.capabilities.browser.autoApprove")}
-                value={browserAutoApprove}
-                disabled={busy}
-                onChange={(event) => {
-                  const next = event.target.value === "ask" ? "ask" : "always";
-                  setBrowserAutoApprove(next);
-                  void persist({ browserAutoApprove: next });
-                }}
-              >
-                <option value="always">
-                  {t("settings.capabilities.autoApprove.always")}
-                </option>
-                <option value="ask">
-                  {t("settings.capabilities.autoApprove.ask")}
-                </option>
-              </select>
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.browser.headless")}
-                </h3>
-                <p className="settings-hint">
-                  {t("settings.capabilities.browser.headlessHint")}
-                </p>
-              </div>
-              <SettingsSwitch
-                checked={browserHeadless}
-                disabled={busy}
-                label={t("settings.capabilities.browser.headless")}
-                onChange={(next) => {
-                  setBrowserHeadless(next);
-                  void persist({ browserHeadless: next });
-                }}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.browser.persistLogin")}
-                </h3>
-                <p className="settings-hint">
-                  {t("settings.capabilities.browser.persistLoginHint")}
-                </p>
-              </div>
-              <SettingsSwitch
-                checked={persistLogin}
-                disabled={busy}
-                label={t("settings.capabilities.browser.persistLogin")}
-                onChange={(next) => {
-                  setPersistLogin(next);
-                  void persist({ browserPersistLogin: next });
-                }}
-              />
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.browser.clearProfile")}
-                </h3>
-                <p className="settings-hint">
-                  {t("settings.capabilities.browser.clearProfileHint")}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="settings-cancel"
-                disabled={busy || profileBusy}
-                onClick={() => void clearProfile()}
-              >
-                {t("settings.capabilities.browser.clearProfile")}
-              </button>
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.browser.status")}
-                </h3>
-                <p className="settings-hint">
-                  {statusLabel}
-                  {status?.reason ? ` — ${status.reason}` : ""}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="settings-cancel"
-                disabled={busy || state === "installing"}
-                onClick={() =>
-                  void persist({
-                    browserEnabled: true,
-                    browserExecutablePath: executablePath.trim(),
-                  }).then(() => setNotice(t("settings.capabilities.browser.retryStarted")))
-                }
-              >
-                {state === "ready"
-                  ? t("settings.capabilities.browser.recheck")
-                  : t("settings.capabilities.browser.install")}
-              </button>
-            </div>
-
-            <label className="settings-field">
-              <span>{t("settings.capabilities.browser.executable")}</span>
-              <input
-                value={executablePath}
-                placeholder={t("settings.capabilities.browser.executablePlaceholder")}
-                spellCheck={false}
-                onChange={(event) => setExecutablePath(event.target.value)}
-                onBlur={() => {
-                  if (executablePath !== (settings.browserExecutablePath || "")) {
-                    void persist({
-                      browserExecutablePath: executablePath.trim(),
-                    });
-                  }
-                }}
-              />
-            </label>
-            <p className="settings-hint">
-              {t("settings.capabilities.browser.executableHint")}
-            </p>
-          </>
-        ) : null}
-      </section>
-      ) : (
-      <section className="settings-section">
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <h3 className="settings-row-title">
-              {t("settings.capabilities.cua.title")}
-            </h3>
-            <p className="settings-hint">
-              {t("settings.capabilities.cua.hint")}
-            </p>
-          </div>
-          <SettingsSwitch
-            checked={cuaEnabled}
-            disabled={busy}
-            label={t("settings.capabilities.cua.title")}
-            onChange={(next) => {
-              setCuaEnabled(next);
-              void persist({ cuaEnabled: next });
-            }}
-          />
-        </div>
-
-        {cuaEnabled ? (
-          <>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.cua.autoApprove")}
-                </h3>
-                <p className="settings-hint">
-                  {t("settings.capabilities.cua.autoApproveHint")}
-                </p>
-              </div>
-              <select
-                className="settings-select"
-                aria-label={t("settings.capabilities.cua.autoApprove")}
-                value={cuaAutoApprove}
-                disabled={busy}
-                onChange={(event) => {
-                  const next = event.target.value === "always" ? "always" : "ask";
-                  setCuaAutoApprove(next);
-                  void persist({ cuaAutoApprove: next });
-                }}
-              >
-                <option value="ask">
-                  {t("settings.capabilities.autoApprove.ask")}
-                </option>
-                <option value="always">
-                  {t("settings.capabilities.autoApprove.always")}
-                </option>
-              </select>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.cua.systemInput")}
-                </h3>
-                <p className="settings-hint">
-                  {t("settings.capabilities.cua.systemInputHint")}
-                </p>
-              </div>
-              <SettingsSwitch
-                checked={cuaSystemInput}
-                disabled={busy}
-                label={t("settings.capabilities.cua.systemInput")}
-                onChange={(next) => {
-                  setCuaSystemInput(next);
-                  void persist({ cuaAllowSystemInput: next });
-                }}
-              />
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <h3 className="settings-row-title">
-                  {t("settings.capabilities.cua.status")}
-                </h3>
-                <p className="settings-hint">
-                  {t(
-                    `settings.capabilities.cua.state.${cuaStatus?.state || "not-installed"}`,
-                  )}
-                  {cuaStatus?.reason ? ` — ${cuaStatus.reason}` : ""}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="settings-cancel"
-                disabled={busy}
-                onClick={() => {
-                  void transport
-                    .checkCua()
-                    .then((next) => setCuaStatus(next))
-                    .catch(() => {});
-                }}
-              >
-                {t("settings.capabilities.cua.check")}
-              </button>
-            </div>
-            {cuaStatus?.notes?.length ? (
-              <ul className="settings-hint">
-                {cuaStatus.notes.map((note) => (
-                  <li key={note}>{note}</li>
-                ))}
-              </ul>
-            ) : null}
-            {allowedApps.length ? (
+          {browserEnabled ? (
+            <>
               <div className="settings-row">
                 <div className="settings-row-text">
                   <h3 className="settings-row-title">
-                    {t("settings.capabilities.cua.allowed")}
+                    {t("settings.capabilities.browser.autoApprove")}
                   </h3>
-                  <ul className="settings-hint">
-                    {allowedApps.map((app) => (
-                      <li key={app}>{app}</li>
-                    ))}
-                  </ul>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.browser.autoApproveHint")}
+                  </p>
+                </div>
+                <select
+                  className="settings-select"
+                  aria-label={t("settings.capabilities.browser.autoApprove")}
+                  value={browserAutoApprove}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const next = event.target.value === "ask" ? "ask" : "always";
+                    setBrowserAutoApprove(next);
+                    void persist({ browserAutoApprove: next });
+                  }}
+                >
+                  <option value="always">
+                    {t("settings.capabilities.autoApprove.always")}
+                  </option>
+                  <option value="ask">
+                    {t("settings.capabilities.autoApprove.ask")}
+                  </option>
+                </select>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.browser.headless")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.browser.headlessHint")}
+                  </p>
+                </div>
+                <SettingsSwitch
+                  checked={browserHeadless}
+                  disabled={busy}
+                  label={t("settings.capabilities.browser.headless")}
+                  onChange={(next) => {
+                    setBrowserHeadless(next);
+                    void persist({ browserHeadless: next });
+                  }}
+                />
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.browser.persistLogin")}
+                  </h3>
+                  <p className="settings-hint">
+                    {persistLogin
+                      ? t("settings.capabilities.browser.persistLoginHintOn")
+                      : t("settings.capabilities.browser.persistLoginHintOff")}
+                  </p>
+                </div>
+                <SettingsSwitch
+                  checked={persistLogin}
+                  disabled={busy}
+                  label={t("settings.capabilities.browser.persistLogin")}
+                  onChange={(next) => {
+                    setPersistLogin(next);
+                    void persist({ browserPersistLogin: next });
+                  }}
+                />
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.browser.clearProfile")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.browser.clearProfileHint")}
+                  </p>
                 </div>
                 <button
                   type="button"
                   className="settings-cancel"
+                  disabled={busy || profileBusy}
+                  onClick={() => void clearProfile()}
+                >
+                  {t("settings.capabilities.browser.clearProfile")}
+                </button>
+              </div>
+
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.browser.status")}
+                  </h3>
+                  <p className="settings-hint">
+                    {statusLabel}
+                    {status?.reason ? ` — ${status.reason}` : ""}
+                  </p>
+                  {status?.ready ? (
+                    <p className="settings-hint">
+                      {t("settings.capabilities.browser.enginePath")}:{" "}
+                      {status.executablePath || ""} ({sourceLabel(status.source)}
+                      {status.brand ? ` · ${status.brand}` : ""}
+                      {status.channel ? ` · ${status.channel}` : ""})
+                    </p>
+                  ) : null}
+                  <p className="settings-hint">
+                    {t("settings.capabilities.browser.mode")}: {t(modeKey)}
+                    {status?.headlessNote ? ` — ${status.headlessNote}` : ""}
+                  </p>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.browser.running")}:{" "}
+                    {status?.running
+                      ? t("settings.capabilities.browser.running.running")
+                      : t("settings.capabilities.browser.running.stopped")}
+                    {" · "}
+                    {t("settings.capabilities.browser.tabsSummary", {
+                      tasks: activeTasks,
+                      user: userTabs,
+                      worker: workerTabs,
+                    })}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="settings-cancel"
+                  disabled={busy}
+                  onClick={() => void recheck()}
+                >
+                  {t("settings.capabilities.browser.recheck")}
+                </button>
+              </div>
+
+              {restartRequired ? (
+                <p className="settings-error">
+                  {t("settings.capabilities.browser.restartRequired")}
+                </p>
+              ) : null}
+
+              {candidates.length > 0 ? (
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <h3 className="settings-row-title">
+                      {t("settings.capabilities.browser.candidates")}
+                    </h3>
+                    <ul className="settings-hint">
+                      {candidates.map((candidate, index) => (
+                        <li key={`${candidate.source}-${candidate.path}-${index}`}>
+                          {sourceLabel(candidate.source)}: {candidate.path} —{" "}
+                          {candidate.available
+                            ? t("settings.capabilities.browser.candidate.ok")
+                            : candidate.reason ||
+                              t("settings.capabilities.browser.candidate.unavailable")}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              ) : null}
+
+              <label className="settings-field">
+                <span>{t("settings.capabilities.browser.executable")}</span>
+                <input
+                  value={executablePath}
+                  placeholder={t(
+                    "settings.capabilities.browser.executablePlaceholder",
+                  )}
+                  spellCheck={false}
+                  onChange={(event) => setExecutablePath(event.target.value)}
+                />
+              </label>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <p className="settings-hint">
+                    {t("settings.capabilities.browser.executableHint")}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="settings-cancel"
+                  disabled={busy}
+                  onClick={() => {
+                    if (executablePath !== (settings.browserExecutablePath || "")) {
+                      void persist({
+                        browserExecutablePath: executablePath.trim(),
+                      }).then(() =>
+                        setNotice(t("settings.capabilities.browser.pathSaved")),
+                      );
+                    }
+                  }}
+                >
+                  {t("settings.capabilities.browser.applyPath")}
+                </button>
+                <button
+                  type="button"
+                  className="settings-cancel"
+                  disabled={busy || !(settings.browserExecutablePath || "")}
+                  onClick={() => {
+                    setExecutablePath("");
+                    void persist({ browserExecutablePath: "" }).then(() =>
+                      setNotice(t("settings.capabilities.browser.pathSaved")),
+                    );
+                  }}
+                >
+                  {t("settings.capabilities.browser.clearPath")}
+                </button>
+              </div>
+            </>
+          ) : null}
+        </section>
+      ) : (
+        <section className="settings-section">
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <h3 className="settings-row-title">
+                {t("settings.capabilities.cua.title")}
+              </h3>
+              <p className="settings-hint">
+                {t("settings.capabilities.cua.hint")}
+              </p>
+            </div>
+            <SettingsSwitch
+              checked={cuaEnabled}
+              disabled={busy}
+              label={t("settings.capabilities.cua.title")}
+              onChange={(next) => {
+                setCuaEnabled(next);
+                void persist({ cuaEnabled: next });
+              }}
+            />
+          </div>
+
+          {cuaEnabled ? (
+            <>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.cua.autoApprove")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.cua.autoApproveHint")}
+                  </p>
+                </div>
+                <select
+                  className="settings-select"
+                  aria-label={t("settings.capabilities.cua.autoApprove")}
+                  value={cuaAutoApprove}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const next =
+                      event.target.value === "always" ? "always" : "ask";
+                    setCuaAutoApprove(next);
+                    void persist({ cuaAutoApprove: next });
+                  }}
+                >
+                  <option value="ask">
+                    {t("settings.capabilities.autoApprove.ask")}
+                  </option>
+                  <option value="always">
+                    {t("settings.capabilities.autoApprove.always")}
+                  </option>
+                </select>
+              </div>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.cua.systemInput")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.cua.systemInputHint")}
+                  </p>
+                </div>
+                <SettingsSwitch
+                  checked={cuaSystemInput}
+                  disabled={busy}
+                  label={t("settings.capabilities.cua.systemInput")}
+                  onChange={(next) => {
+                    setCuaSystemInput(next);
+                    void persist({ cuaAllowSystemInput: next });
+                  }}
+                />
+              </div>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.cua.status")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t(
+                      `settings.capabilities.cua.state.${cuaStatus?.state || "not-installed"}`,
+                    )}
+                    {cuaStatus?.reason ? ` — ${cuaStatus.reason}` : ""}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="settings-cancel"
+                  disabled={busy}
                   onClick={() => {
                     void transport
-                      .revokeCua()
-                      .then(async (next) => {
-                        setCuaStatus(next);
-                        setAllowedApps([]);
-                        try {
-                          const saved = await transport.getSettings();
-                          onSaved(saved);
-                          setAllowedApps(saved.cuaAllowedApps ?? []);
-                        } catch {
-                          /* status already updated */
-                        }
-                      })
+                      .checkCua()
+                      .then((next) => setCuaStatus(next))
                       .catch(() => {});
                   }}
                 >
-                  {t("settings.capabilities.cua.revoke")}
+                  {t("settings.capabilities.cua.check")}
                 </button>
               </div>
-            ) : null}
-            <p className="settings-hint">
-              {t("settings.capabilities.cua.platformHint")}
-            </p>
-          </>
-        ) : null}
-      </section>
+              {cuaStatus?.notes?.length ? (
+                <ul className="settings-hint">
+                  {cuaStatus.notes.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              ) : null}
+              {allowedApps.length ? (
+                <div className="settings-row">
+                  <div className="settings-row-text">
+                    <h3 className="settings-row-title">
+                      {t("settings.capabilities.cua.allowed")}
+                    </h3>
+                    <ul className="settings-hint">
+                      {allowedApps.map((app) => (
+                        <li key={app}>{app}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    onClick={() => {
+                      void transport
+                        .revokeCua()
+                        .then(async (next) => {
+                          setCuaStatus(next);
+                          setAllowedApps([]);
+                          try {
+                            const saved = await transport.getSettings();
+                            onSaved(saved);
+                            applySettings(saved);
+                          } catch {
+                            /* status already updated */
+                          }
+                        })
+                        .catch(() => {});
+                    }}
+                  >
+                    {t("settings.capabilities.cua.revoke")}
+                  </button>
+                </div>
+              ) : null}
+              <p className="settings-hint">
+                {t("settings.capabilities.cua.platformHint")}
+              </p>
+            </>
+          ) : null}
+        </section>
       )}
 
       {error ? <div className="settings-error">{error}</div> : null}

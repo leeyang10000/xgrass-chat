@@ -807,7 +807,7 @@ async fn apply_settings(
 }
 
 async fn clear_browser_profile(State(state): State<AppState>) -> impl IntoResponse {
-    match state.service.clear_browser_profile() {
+    match state.service.clear_browser_profile().await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

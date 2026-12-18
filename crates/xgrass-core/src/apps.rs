@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 use xgrass_app::{
     AppActivityCall, AppChannel, AppConfig, AppError, AppExportResult, AppKey, AppListPayload,
     AppManager, AppOpenRecord, AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession,
-    AppPtySessionInfo, AppStatus, AppSummary, TaskContext,
+    AppPtySessionInfo, AppStatus, AppSummary, HostKind, TaskContext,
 };
 use xgrass_harness::llm::{ContentBlock, ToolSchema};
 use xgrass_harness::mcp::{
@@ -67,6 +67,19 @@ pub(crate) struct AppRuntime {
     pty: RwLock<Option<Arc<PtyManager>>>,
     /// Tool names reported for running app MCP servers, surfaced in settings.
     loaded_mcp_tools: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+    /// One shared knowledge-base state for worker tools, compaction and the
+    /// Library host. `None` when initialization failed (artifacts stay usable).
+    kb_shared: Option<Arc<crate::kb::KbShared>>,
+    kb_error: Option<String>,
+    /// Host Library bridge attached to the manager.
+    library: Arc<crate::library_host::LibraryHost>,
+    /// Cross-task delivered artifact catalog.
+    artifacts: Result<Arc<crate::artifacts::ArtifactStore>, String>,
+    /// Host Browser bridge (local Chrome/Edge CDP); attached when available.
+    browser_host: RwLock<Option<Arc<crate::browser_host::BrowserHost>>>,
+    /// True after the user (or a tool) manually stops the Browser app while
+    /// automation is enabled; autostart must not silently restart it.
+    browser_autostart_suppressed: std::sync::atomic::AtomicBool,
 }
 
 impl AppRuntime {
@@ -88,26 +101,123 @@ impl AppRuntime {
         let manager = AppManager::start_with_gateway(app_config)
             .await
             .map_err(|error| format!("start app manager: {error}"))?;
-        // The bundled Terminal app has no services, so starting it is cheap
-        // and makes its MCP/skill visible to settings and the next worker turn
-        // without waiting for the user to open the Launchpad.
-        let terminal_key = AppKey::release("terminal");
-        if manager.get(&terminal_key).is_ok() {
-            if let Err(error) = manager.start(&terminal_key).await {
-                tracing::warn!(
-                    app = %terminal_key,
-                    "autostart built-in terminal app failed: {}",
-                    error.message
-                );
+        // One shared KB state per data root: worker tools, compaction
+        // archiving and the Library UI all wrap the same mutex/connection.
+        let (kb_shared, kb_error) = match crate::kb::KbShared::open(&config.data_dir) {
+            Ok(shared) => (Some(shared), None),
+            Err(error) => {
+                tracing::warn!("open shared knowledge base: {error}");
+                (None, Some(error.to_string()))
             }
+        };
+        let artifacts: Result<Arc<crate::artifacts::ArtifactStore>, String> =
+            crate::artifacts::ArtifactStore::open(&config.data_dir)
+                .map(Arc::new)
+                .map_err(|error| error.to_string());
+        if let Err(error) = &artifacts {
+            tracing::warn!("open artifact catalog: {error}");
         }
+        let host_kb_error = if kb_shared.is_none() {
+            Some(
+                kb_error
+                    .clone()
+                    .unwrap_or_else(|| "knowledge base is not initialized".into()),
+            )
+        } else {
+            None
+        };
+        let library = Arc::new(crate::library_host::LibraryHost::new(
+            None,
+            host_kb_error,
+            artifacts.clone(),
+            config.workdir.clone(),
+        ));
+        manager.attach_library(library.clone());
+        // Built-in autostart happens only after host bridges are attached; the
+        // chat runtime calls `autostart` once PTY and settings are ready.
         Ok(Arc::new(Self {
             manager,
             mcp: Mutex::new(HashMap::new()),
             events,
             pty: RwLock::new(None),
             loaded_mcp_tools: Arc::new(Mutex::new(BTreeMap::new())),
+            kb_shared,
+            kb_error,
+            library,
+            artifacts,
+            browser_host: RwLock::new(None),
+            browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    pub(crate) fn kb_shared(&self) -> Option<Arc<crate::kb::KbShared>> {
+        self.kb_shared.clone()
+    }
+
+    pub(crate) fn kb_error(&self) -> Option<&str> {
+        self.kb_error.as_deref()
+    }
+
+    pub(crate) fn artifact_store(&self) -> Option<Arc<crate::artifacts::ArtifactStore>> {
+        self.artifacts.as_ref().ok().cloned()
+    }
+
+    pub(crate) fn artifact_error(&self) -> Option<&str> {
+        self.artifacts.as_ref().err().map(String::as_str)
+    }
+
+    pub(crate) fn library_host(&self) -> Arc<crate::library_host::LibraryHost> {
+        self.library.clone()
+    }
+
+    /// Publish the current runtime's KB wrapper so Library host requests use
+    /// up-to-date model deps over the shared on-disk state.
+    pub(crate) fn set_library_kb(
+        &self,
+        kb: Option<Arc<crate::kb::KbService>>,
+        error: Option<String>,
+    ) {
+        self.library.set_kb(kb, error);
+    }
+
+    pub(crate) fn update_workdir(&self, workdir: &Path) {
+        self.library.set_workdir(workdir);
+    }
+
+    pub(crate) fn set_browser_host(&self, host: Arc<crate::browser_host::BrowserHost>) {
+        *self.browser_host.write().expect("browser host lock") = Some(host);
+    }
+
+    pub(crate) fn browser_host(&self) -> Option<Arc<crate::browser_host::BrowserHost>> {
+        self.browser_host.read().expect("browser host lock").clone()
+    }
+
+    /// Release the worker Browser tabs/subscriptions for a task that has
+    /// finished, failed or was cancelled. User tabs are untouched.
+    pub(crate) async fn release_browser_task(&self, task_id: i64) {
+        if let Some(host) = self.browser_host() {
+            host.release_task_now(task_id).await;
+        }
+    }
+
+    /// Start installed built-in apps in dependency order after all host
+    /// bridges are attached. Failures are isolated and logged. A manually
+    /// stopped Browser app stays stopped until explicitly started again or
+    /// automation is toggled off and on.
+    pub(crate) async fn autostart(&self, start_browser: bool) {
+        let start_browser = start_browser
+            && !self
+                .browser_autostart_suppressed
+                .load(std::sync::atomic::Ordering::SeqCst);
+        let failures = self.manager.autostart_builtins(start_browser).await;
+        for (key, message) in failures {
+            tracing::warn!(app = %key, "autostart built-in app failed: {message}");
+        }
+    }
+
+    pub(crate) fn reset_browser_autostart(&self) {
+        self.browser_autostart_suppressed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Attach the shared harness PTY manager once `build_runtime` has created
@@ -142,6 +252,9 @@ impl AppRuntime {
         source: Option<&str>,
     ) -> Result<AppOpenRecord, AppError> {
         let record = self.manager.open_record(key)?;
+        // Record a focus intent only after confirming the app is running; this
+        // never starts anything and does not claim the UI has rendered it.
+        let _ = self.manager.publish_focus(key, "app", &key.as_string());
         emit_app_open(&self.events, &record, source);
         Ok(record)
     }
@@ -176,6 +289,21 @@ impl AppRuntime {
         &self,
         task_id: i64,
         class_mcp: &[String],
+    ) -> WorkerAppInjection {
+        let settings = Arc::new(RwLock::new(crate::settings::Settings::default()));
+        self.worker_injection_for(task_id, "", &[], class_mcp, settings)
+    }
+
+    /// Trusted worker-turn injection: carries the task name, the class tool
+    /// opt-ins (for the Browser pseudo tool `browser`) and the live settings
+    /// handle so every browser tool call re-checks authorization.
+    pub(crate) fn worker_injection_for(
+        &self,
+        task_id: i64,
+        task_name: &str,
+        class_tools: &[String],
+        class_mcp: &[String],
+        settings: Arc<RwLock<crate::settings::Settings>>,
     ) -> WorkerAppInjection {
         let capabilities = self.manager.worker_capabilities(task_id);
         let mut injection = WorkerAppInjection::empty();
@@ -218,36 +346,94 @@ impl AppRuntime {
                 for server in &capability.mcp {
                     let name = unique_server_name(capability, &server.name, &mut used);
                     if server.command.trim() == "host" {
-                        let Some(pty) = pty.as_ref() else {
-                            tracing::warn!(
-                                app = %capability.key,
-                                mcp = %name,
-                                "host PTY bridge is not attached; skipping host MCP server"
-                            );
-                            continue;
-                        };
-                        let provider = Arc::new(PtyMcpProvider::new(
-                            pty.clone(),
-                            capability.key.as_string(),
-                            name.clone(),
-                            self.manager.workdir(),
-                        ));
-                        let tools = provider.tool_names();
-                        self.loaded_mcp_tools
-                            .lock()
-                            .expect("loaded mcp lock")
-                            .insert(name.clone(), tools.clone());
-                        let _ = self.events.send(ChatEvent::McpToolsLoaded {
-                            server: name.clone(),
-                            tools,
-                        });
-                        injection.providers.push(self.observe_provider(
-                            &capability.key,
-                            vec![name.clone()],
-                            true,
-                            provider as Arc<dyn DynamicTools>,
-                        ));
-                        injection.allowed_mcp.push(name);
+                        match server.host_kind {
+                            Some(HostKind::Pty) => {
+                                let Some(pty) = pty.as_ref() else {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host PTY bridge is not attached; skipping host MCP server"
+                                    );
+                                    continue;
+                                };
+                                let provider = Arc::new(PtyMcpProvider::new(
+                                    pty.clone(),
+                                    capability.key.as_string(),
+                                    name.clone(),
+                                    self.manager.workdir(),
+                                ));
+                                let tools = provider.tool_names();
+                                self.register_host_provider(
+                                    &mut injection,
+                                    capability,
+                                    name,
+                                    tools,
+                                    true,
+                                    provider,
+                                );
+                            }
+                            Some(HostKind::Library) => {
+                                if !self.manager.has_library_host() {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host Library bridge is not attached; skipping host MCP server"
+                                    );
+                                    continue;
+                                }
+                                let provider = Arc::new(crate::library_host::LibraryMcpProvider {
+                                    manager: self.manager.clone(),
+                                    app_key: capability.key.clone(),
+                                    server: name.clone(),
+                                    library: self.library.clone(),
+                                });
+                                let tools = provider.tool_names();
+                                self.register_host_provider(
+                                    &mut injection,
+                                    capability,
+                                    name,
+                                    tools,
+                                    false,
+                                    provider,
+                                );
+                            }
+                            Some(HostKind::Browser) => {
+                                match self.browser_mcp_provider(
+                                    &capability.key,
+                                    &name,
+                                    task_id,
+                                    task_name,
+                                    class_tools,
+                                    &settings,
+                                ) {
+                                    Some((provider, tools)) => {
+                                        self.register_host_provider(
+                                            &mut injection,
+                                            capability,
+                                            name,
+                                            tools,
+                                            false,
+                                            provider,
+                                        );
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            app = %capability.key,
+                                            mcp = %name,
+                                            task = task_id,
+                                            "host Browser bridge is not attached or browser automation is disabled; skipping host MCP server"
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                tracing::warn!(
+                                    app = %capability.key,
+                                    mcp = %name,
+                                    "host MCP server has no validated host capability kind; skipping"
+                                );
+                            }
+                        }
                     } else {
                         stdio_servers.push(name.clone());
                         configs.push(mcp_stdio_config(name, server));
@@ -320,6 +506,65 @@ impl AppRuntime {
             injection.allowed_mcp.extend(servers);
         }
         injection
+    }
+
+    fn register_host_provider(
+        &self,
+        injection: &mut WorkerAppInjection,
+        capability: &xgrass_app::AppCapabilities,
+        name: String,
+        tools: Vec<String>,
+        terminal: bool,
+        provider: Arc<dyn DynamicTools>,
+    ) {
+        self.loaded_mcp_tools
+            .lock()
+            .expect("loaded mcp lock")
+            .insert(name.clone(), tools.clone());
+        let _ = self.events.send(ChatEvent::McpToolsLoaded {
+            server: name.clone(),
+            tools,
+        });
+        injection.providers.push(self.observe_provider(
+            &capability.key,
+            vec![name.clone()],
+            terminal,
+            provider,
+        ));
+        injection.allowed_mcp.push(name);
+    }
+
+    /// Build the task-scoped host Browser MCP provider when the host bridge is
+    /// attached and automation is enabled for this run/task.
+    #[allow(clippy::too_many_arguments)]
+    fn browser_mcp_provider(
+        &self,
+        app_key: &AppKey,
+        server: &str,
+        task_id: i64,
+        task_name: &str,
+        class_tools: &[String],
+        settings: &Arc<RwLock<crate::settings::Settings>>,
+    ) -> Option<(Arc<dyn DynamicTools>, Vec<String>)> {
+        let authorized = class_tools
+            .iter()
+            .any(|tool| tool == crate::capability::BROWSER_TOOL);
+        if !authorized || !settings.read().expect("settings lock").browser_enabled() {
+            return None;
+        }
+        let host = self.browser_host()?;
+        let provider = Arc::new(crate::browser_mcp::BrowserMcpProvider::new(
+            self.manager.clone(),
+            app_key.clone(),
+            host,
+            task_id,
+            task_name.to_string(),
+            server.to_string(),
+            settings.clone(),
+            authorized,
+        ));
+        let tools = provider.tool_names();
+        Some((provider as Arc<dyn DynamicTools>, tools))
     }
 
     /// Wrap one app capability's dynamic tools with bounded activity events.
@@ -428,7 +673,15 @@ impl AppRuntime {
                 let name = format!("app-{}-{}", capability.app_id, server.name);
                 let host = server.command.trim() == "host";
                 if host {
-                    for tool in pty_mcp_tool_names(&name) {
+                    let names = match server.host_kind {
+                        Some(HostKind::Pty) => pty_mcp_tool_names(&name),
+                        Some(HostKind::Library) => vec![format!("mcp__{name}__focus")],
+                        Some(HostKind::Browser) => {
+                            crate::browser_host::browser_mcp_tool_names(&name)
+                        }
+                        None => Vec::new(),
+                    };
+                    for tool in names {
                         if !tools.contains(&tool) {
                             tools.push(tool);
                         }
@@ -490,6 +743,10 @@ impl AppRuntime {
 
     pub(crate) async fn stop_app(&self, key: &AppKey) -> Result<AppSummary, AppError> {
         self.revoke_mcp(key).await;
+        if key == &AppKey::release("browser") {
+            self.browser_autostart_suppressed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.manager.stop(key).await
     }
 
@@ -504,8 +761,33 @@ impl AppRuntime {
 
     pub(crate) async fn start_app(&self, key: &AppKey) -> Result<AppSummary, AppError> {
         let summary = self.manager.get(key)?;
+        if key == &AppKey::release("browser") {
+            self.reset_browser_autostart();
+        }
         if summary.status == AppStatus::Running {
             return Ok(summary);
+        }
+        // The built-in Browser app must never report running when no valid
+        // local Edge/Chrome engine exists; report a recoverable structured
+        // error instead.
+        if summary.id == "browser" && key.task_id().is_none() {
+            let Some(host) = self.browser_host() else {
+                return Err(AppError::new(
+                    crate::browser::BROWSER_NOT_INSTALLED,
+                    "local browser engine bridge is not available",
+                ));
+            };
+            let status = host.status_view();
+            if status.get("ready").and_then(Value::as_bool) != Some(true) {
+                return Err(AppError::new(
+                    crate::browser::BROWSER_NOT_INSTALLED,
+                    status
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no supported local Microsoft Edge or Google Chrome was found")
+                        .to_string(),
+                ));
+            }
         }
         // A stopped/reinstalled app must not reuse a stale MCP manager built
         // with older credentials.

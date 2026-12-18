@@ -15,12 +15,6 @@ Browser/CUA policy, ownership rules and tool-result shaping were informed by
 `D:/Projects/deepseek-harness` (MIT, Copyright 2026 DeepSeek). No Cordis plugin
 system, marketplace or `cua_run_code` REPL was copied.
 
-## Playwright MCP (Apache-2.0)
-
-The worker browser runs the unmodified `@playwright/mcp` package, pinned to
-`0.0.87`, installed at runtime under the user's data directory. Playwright and
-Chromium carry their own Apache-2.0 / BSD-style notices from their packages.
-
 ## xterm.js and addon-fit (MIT)
 
 The built-in Terminal app vendors the unmodified `@xterm/xterm@5.5.0` and

@@ -235,13 +235,36 @@ export interface SettingsView {
   browserAutoApprove?: "always" | "ask";
   /** Browser origins remembered by "Always allow". */
   browserAlwaysAllowOrigins?: string[];
-  /** True while a worker browser holds the profile, so Settings cannot clear it. */
+  /** True while any worker task or worker tab holds the browser profile. */
   browserProfileBusy?: boolean;
+  /** True when saved path/headless differs from an already running engine. */
+  browserRestartRequired?: boolean;
   browserStatus?: {
     state: string;
     ready: boolean;
-    version?: string | null;
     reason?: string | null;
+    executablePath?: string | null;
+    source?: string | null;
+    brand?: string | null;
+    channel?: string | null;
+    headless?: boolean;
+    displayAvailable?: boolean;
+    headlessNote?: string | null;
+    candidates?: Array<{
+      source: string;
+      path: string;
+      available: boolean;
+      reason?: string | null;
+    }>;
+    enabled?: boolean;
+    running?: boolean;
+    instances?: string[];
+    activeTasks?: number;
+    userTabs?: number;
+    workerTabs?: number;
+    busy?: boolean;
+    persistLogin?: boolean;
+    restartRequired?: boolean;
   } | null;
   /** Worker-only desktop control (CUA). */
   cuaEnabled?: boolean;

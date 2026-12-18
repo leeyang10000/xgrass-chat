@@ -1,0 +1,16 @@
+{
+  "id": "browser",
+  "name": "Browser",
+  "version": "0.1.0",
+  "description": "Built-in Browser driven by a local Microsoft Edge or Google Chrome engine over loopback CDP. User tabs are private; Agent tabs are visible and shared with their task.",
+  "channel": "release",
+  "icon": "🌐",
+  "category": "system",
+  "multiInstance": false,
+  "ui": { "type": "static", "entry": "ui/index.html" },
+  "host": { "browser": true },
+  "mcp": [{ "name": "browser", "command": "host", "args": [] }],
+  "skills": ["skills/browser/SKILL.md"],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
+}

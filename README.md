@@ -86,17 +86,13 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 - macOS：需要 macOS 14+，并在“系统设置 → 隐私与安全性”给 Xgrass Chat 辅助功能与录屏权限；`cua-driver mcp --direct` 让权限归属 Xgrass Chat。
 - Linux：需要 `at-spi2-core` 和 X11/XWayland；原生 Wayland 通常只能读无障碍树，截图/输入可能被拒绝，设置页会显示“受限”和原因。
 
-浏览器组件不需要手工安装：在设置里打开“浏览器”后，应用用内置 Node 在 `data_dir/runtime/browser-mcp` 安装固定版本 `@playwright/mcp` 与 Chromium。
+浏览器组件不再下载或安装任何 Chromium/Playwright 包：内置 Browser 应用只使用本机已安装的 Microsoft Edge 或 Google Chrome（含 Beta/Dev 渠道），通过 loopback CDP 驱动。设置页只展示已探测的本机引擎、候选列表和实际路径，可手动覆盖或清空恢复自动探测；无效的显式路径报 `browser_not_installed` 且不会静默回退，路径/无头模式在标签打开时更改会提示重启应用或关闭 Browser，不会丢弃已打开标签。浏览器相关设置与验收：
 
-### 浏览器 / 电脑操作手动验收（三平台各一次）
-
-浏览器：
-
-1. 设置 → 浏览器与桌面 → 打开“浏览器”，等组件状态变成“就绪”。
-2. 派一个需要登录或点击的多步网页任务；确认任务卡出现，页面可快照/点击/关闭。
-3. 同一时间派两个带浏览器的任务：任务管理器里应看到两个独立的 `node`/Chromium 进程；第三个任务会说明达到并发上限。
-4. 中断任务、删除子智能体、退出应用后，确认没有残留的 `node`/`chrome(ium)` 进程。
-5. 任务中断后继续，确认得到全新浏览器（无原登录态）。
+1. 设置 → 浏览器：状态显示本机引擎就绪/未找到、当前引擎路径与来源、实际无头模式（无显示环境强制无头并标注原因）、运行中的实例/活动任务/用户与 Agent 标签计数。
+2. 默认 `browser_enabled=false` 且不启动引擎；打开开关且引擎可用时按内置列表自动启动 Browser 应用，手动停用后工具不会偷偷重启。普通应用和 dev 应用永远不能声明 `host.browser` / `host.library` / `command: "host"`。
+3. 登录持久化默认开启：所有 worker 任务共用同一个 Worker 专用原生浏览器资料（独立于用户私有标签资料，且不读取日常浏览器登录），任务结束/正常重启/切换无头后仍复用；并发任务共享站点账号和存储，一方退出会影响其他任务。关闭后不打开该资料、每个任务使用隔离临时 CDP context 并在结束时销毁，重新开启复用原资料。清除需二次确认且仅在无活动 worker 任务时允许，只清理 xgrass Worker 资料和旧回写残留，不影响用户资料。
+4. 右侧 Browser 面板：用户新建只产生 user 标签；Agent 标签带任务标识、可切换/操作/关闭，输入内容可能被对应任务读取。地址栏只接受 http(s) 与宿主内部空白页，拒绝 file/javascript/data/浏览器内部/调试地址；画面完全来自 CDP screencast，支持 resize、高 DPI、滚轮、拖拽、组合键与中文 IME；失焦释放按键；切换标签丢弃迟到帧与旧订阅输入。
+5. 验收记录：`cargo test -p xgrass-core --test real_browser -- --ignored --nocapture` 在本机 Edge 上覆盖真实 headless 与 headed 出帧、导航、点击、中文输入、resize 序号与关闭清理；无引擎环境仍运行结构化错误测试。
 
 电脑操作：
 
@@ -309,7 +305,7 @@ $XGRASS_HOME/apps/{id}/data/              # release 运行数据（不打包）
 - `multiInstance` 缺省 `true`：每次从 Launchpad 打开应用都会新开一个宿主应用实例 tab；设为 `false` 时（内置 Terminal 即为 `false`，终端自己的会话 tab 在 iframe 内）Launchpad 只聚焦已打开的那一个应用 tab，不再新开实例。
 - `ui.type` 为 `static` 时 `entry` 是 app 根内的相对路径；为 `url` 时只接受 manifest 声明的服务 URL 或明确的 `http://127.0.0.1` 回环地址。
 - `services[].runtime` 为 `python` / `node` / `command`；`python`/`node` 优先使用托管 venv 与 Node LTS，其次环境变量 `XGRASS_PYTHON` / `XGRASS_NODE`，最后才查 PATH。依赖按 `dependsOn` 拓扑启动，同层按数组顺序；禁止依赖环、重复 service id 和端口冲突。`init` 只在 `data/.initialized` 不存在时运行一次成功后写标记。
-- `mcp` 支持运行中应用的 stdio server，以及内置应用专用的 `command: "host"` 宿主内 MCP（必须同时声明 `host: { "pty": true }`；普通安装、ZIP 导入和替换都会拒绝 `host.pty` / `command: "host"`）。`managed` 默认 true，false 会被拒绝；service/MCP/消息网关各自使用独立 token，不进入事件、日志或 transcript。
+- `mcp` 支持运行中应用的 stdio server，以及内置应用专用的 `command: "host"` 宿主内 MCP：`host.pty` / `host.browser` / `host.library` 仅限随包内置应用，`command: "host"` 的 server `name` 必须与已声明能力同名（`pty` / `browser` / `library`）。普通目录安装、ZIP 导入、dev 应用和 `replace` 都拒绝 `host.*` / `command: "host"`；运行时还核验可信内置列表、release key、`.builtin` 标记和声明，同名普通应用只产生 diagnostic。`managed` 默认 true，false 会被拒绝；service/MCP/消息网关各自使用独立 token，不进入事件、日志或 transcript。
 - 内置应用从安装包 `built-in-apps/` 同步到 release 目录并写入 `.builtin` 标记：版本更高时只替换 `app/` 并保留 `data/`，已存在但无 `.builtin` 的同名应用不会被覆盖（记录 diagnostic）。内置应用不可卸载、不可导出、也不能被目录安装或 ZIP 替换；`AppManager::export` / `export_bytes` 与 worker `app` 工具 `export` 返回 `builtin_app`，`AppSummary.builtin` 供 UI 隐藏导出和卸载入口。
 - 宿主内置技能 `built-in-skills/app-development/SKILL.md` 随安装包打包（`resources`），解析路径为 `XGRASS_BUILTIN_SKILLS` → 安装目录 `resources/built-in-skills` → macOS `Resources` → 仓库 `built-in-skills/`。它使用 harness 解析 frontmatter，`meta()` 以 `source: "builtin"` 排在最前，设置页「内置」只读；worker 每个 turn 重新读取并并入技能目录（class 同名优先），不写入 `.xgrass-chat/skills` 或 SQLite。手册覆盖平台 key、工程结构、manifest 全字段、通信/UI/持久化/生命周期与最小示例；`scaffold` 生成的 README 指向该技能名。
 
@@ -321,7 +317,7 @@ worker 通过 `app` 工具（默认加入 worker 工具白名单，可在 class 
 - `install`: 从当前任务工作区内含 `app/app.json` 的目录按 manifest `channel` 安装；已存在的 app 默认拒绝，只有显式 `replace` 才停止旧进程并原子替换。
 - `list` / `get`: 只返回当前任务可见的应用（release + 同 task 的 dev）。
 - `start` / `open` / `stop`: `start` 只启动服务不打开界面；`open` 与 ChatService `apps_open` 共用 `AppRuntime::open_app`（需要时启动、生成 `open_record`、最后发 `AppOpen { source: "worker" }`），失败不发打开事件，worker 结果只确认已启动并请求展示、不声称已渲染；`open`/`start` 对已停止应用不会改变当前 `worker_injection` 快照，新出现的 MCP 只在下一 worker turn 可用，lead 可通过同 task 续跑一次并明确未完成操作，单纯打开不续跑。`stop` 停服务与进程树；`export`: 把 `app/` 打成 zip 写到工作区内目标（拒绝写进应用自身目录）；`uninstall`: 默认保留 `data/`，只有显式 `purgeData=true` 才永久删除 `data/`。
-- 已运行应用的 MCP/skills 只注入**下一次** worker turn（当前 turn 不刷新）；`stop` 后下一 turn 不再见到；启动/停止/打开不会强杀当前 turn 正在进行的调用。`command: "host"` 的 MCP 由 core 注入为进程内 `DynamicTools`（不 spawn stdio 进程），名称仍走 `app-{id}-{server}` 前缀（Terminal 为 `app-terminal-pty`），并发出 `McpToolsLoaded`。
+- 已运行应用的 MCP/skills 只注入**下一次** worker turn（当前 turn 不刷新）；`stop` 后下一 turn 不再见到；启动/停止/打开不会强杀当前 turn 正在进行的调用。`command: "host"` 的 MCP 由 core 注入为进程内 `DynamicTools`（不 spawn stdio 进程），名称仍走 `app-{id}-{server}` 前缀（Terminal 为 `app-terminal-pty`，Library 为 `app-library-library` 且仅有 `focus`，Browser 为 `app-browser-browser`）：Browser 工具调用逐个检查 `browser_enabled`、class `browser` 伪工具、当前 Browser 应用运行代次与任务归属，按 origin 做 `always/ask` 授权；关闭设置即时失效并释放 worker 标签，任务结束只关闭该任务的标签/订阅并释放并发槽（最多 2 个），保留持久 Worker 资料；任何情况下都不允许普通应用调用 host 能力。
 - Worker 的 `app` 工具、`worker_system_prompt` 与 `worker_delivery_rules` 统一英文规则：开发/修改/打包先加载 `app-development`；操作应用先确认 key、`app open`，再用当前 turn 真实可用工具（stdio 先 `load_tools`，Terminal host 工具直接可用）；区分只要求打开与要求操作，不把仅打开变成自动执行命令；只报告工具确认的结果。旧版未改默认 `worker` prompt 会按精确旧模板迁移，带 journal 的自定义 prompt 与工具/权限保持不变，重复启动幂等。
 - 内置 Terminal（`release:terminal`）随仓库 `built-in-apps/terminal/` 打包并随启动自动 start；它没有 services，manifest 声明 `host.pty`、`mcp: [{ name: "pty", command: "host" }]` 和 `skills/terminal/SKILL.md`，因此设置页和下一轮 worker 无需先打开 Launchpad 就能看到它。
 - 设置页 `meta()` 自动合并运行中应用的 MCP servers（`source: "app"`、`appKey`、`appName`）和 skills（`source: "app"`，`path` 为 `app://{key}/{name}`）；工作区/配置来源分别标记 `source: "workspace" | "config"`。应用来源的 MCP/skills 在设置中只读：禁用编辑、删除、启停和技能切换，core 的对应接口也会拒绝修改。

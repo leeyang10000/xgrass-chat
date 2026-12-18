@@ -267,8 +267,8 @@ fn chat_revoke_cua(state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
-fn chat_clear_browser_profile(state: State<'_, AppState>) -> Result<Value, String> {
-    state.service.clear_browser_profile()
+async fn chat_clear_browser_profile(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.clear_browser_profile().await
 }
 
 /// Let `convertFileSrc` read previews from the active workspace and its

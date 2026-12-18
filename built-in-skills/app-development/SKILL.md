@@ -133,9 +133,16 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
     ready. `path` must start with `/`. Default `timeoutMs` is 10000.
   - `dependsOn`: other service ids; started in topological order. Unknown ids,
     self-deps, and cycles fail.
-- `host`: `{ "pty": true }` is reserved for built-in apps. Ordinary
-  install/import/replace that declares `host.pty` or `command: "host"` is
-  rejected.
+- `host`: `{ "pty": true }`, `{ "browser": true }`, `{ "library": true }`
+  are reserved for bundled built-in release apps (found in `built-in-apps/`).
+  Ordinary directory install, ZIP import, replace, dev apps and rescans can
+  never gain host permissions: public `host.pty` / `host.browser` /
+  `host.library` or `command: "host"` is rejected. `command: "host"` MCP
+  servers must be named exactly `pty`, `browser` or `library` and match the
+  declared `host.<kind>=true`. At runtime the host also verifies the trusted
+  bundled id list, release key, `.builtin` marker and declaration; a same-name
+  ordinary app never gets host permissions and is reported only as a
+  diagnostic.
 - `mcp`: stdio MCP servers the running app exposes:
   - `{ "name": "tools", "command": "node", "args": ["mcp/server.js"], "env": {}, "managed": true }`
   - `name` unique and non-empty; `command` non-empty; `managed` defaults to
@@ -188,11 +195,19 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   persists them and delivers them when the lead is idle.
 - **Read-only host settings**: GET a snapshot and subscribe over SSE. Write
   methods return 405.
-- **Built-in host PTY**: only built-in apps may declare `host.pty` and
-  `command: "host"`. Ordinary apps must use real stdio MCP servers.
+- **Built-in host capabilities**: only bundled built-in apps may declare
+  `host.pty` / `host.browser` / `host.library` and `command: "host"`. The built-in
+  Browser app (`release:browser`) exposes a task-scoped host Browser MCP
+  (local Edge/Chrome, never a downloaded Chromium) and the built-in Library app
+  (`release:library`) exposes shared KB documents/artifacts plus a focus-only
+  host MCP. Ordinary apps must use real stdio MCP servers.
 - There is no other hidden protocol. Do not invent settings writes, arbitrary
   filesystem APIs, wildcard CORS, token forwarding to pages, or host-control
-  endpoints.
+  endpoints. Host Browser/Library routes live under
+  `/apps/release/{id}/browser/...` and `/apps/release/{id}/library/...` and are
+  protected by per-run access tokens delivered in the iframe URL fragment
+  (`#browserAccess=...` / `#libraryAccess=...`) and sent in dedicated headers;
+  they never fall through to static files or service proxies.
 
 ## 5. How the app talks to the host
 
@@ -632,10 +647,14 @@ task's own `dev` apps.
   guess ids or create a user tab for a missing worker session. `alive` only
   proves the shell process is alive; it does not prove a command completed and
   an unconfirmed exit code is unknown.
-- PTY (`host.pty`, `command: "host"`, `/pty` routes) is reserved for built-in
-  apps. Ordinary apps must use real stdio MCP servers.
-- Built-in apps (`.builtin` marker, for example Terminal) cannot be
-  uninstalled, exported, or replaced by a directory/zip install.
+- Host capabilities (`host.pty`, `host.browser`, `host.library`,
+  `command: "host"`, `/pty` routes) are reserved for bundled built-in apps.
+  Ordinary apps must use real stdio MCP servers. The built-in Library app
+  reuses the same knowledge base and exposes only focus to workers; the
+  built-in Browser app is the one host CDP automation surface (local engine
+  only). Never add these permissions to a normal app.
+- Built-in apps (`.builtin` marker, for example Terminal, Library, Browser)
+  cannot be uninstalled, exported, or replaced by a directory/zip install.
 - Do not write `$XGRASS_HOME/apps`, release roots, or `.xgrass-chat` skills
   from the shell. Use the `app` tool and the task workspace.
 - Install/import/replace checks `xgrassChatVersionRequirement` (host version),
@@ -775,7 +794,9 @@ tasks/{taskId}/apps/hello-app/
    expose only its business API (no wildcard CORS, no tokens or data paths in
    responses) and the static page calls it from its gateway origin.
 3. For worker capability, ship a real stdio MCP server under `app/` and list
-   it in `mcp`. Do not use `command: "host"` or `host.pty` in an ordinary app.
+   it in `mcp`. Do not use `command: "host"` or `host.pty` / `host.browser` /
+   `host.library` in an ordinary app; host capabilities are reserved for
+   bundled built-ins.
 4. Reinstall with
    `{"action":"install","source":"apps/hello-app","replace":true}` and start
    with `{"action":"start","key":"dev:{taskId}:hello-app"}`. Use `open` to show

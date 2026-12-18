@@ -164,6 +164,26 @@ pub struct ScriptsSpec {
 pub struct HostSpec {
     #[serde(default)]
     pub pty: bool,
+    #[serde(default)]
+    pub browser: bool,
+    #[serde(default)]
+    pub library: bool,
+}
+
+impl HostSpec {
+    /// Whether any host capability is declared.
+    pub fn any(&self) -> bool {
+        self.pty || self.browser || self.library
+    }
+
+    /// Whether the named capability kind is declared.
+    pub fn allows(&self, kind: crate::host::HostKind) -> bool {
+        match kind {
+            crate::host::HostKind::Pty => self.pty,
+            crate::host::HostKind::Browser => self.browser,
+            crate::host::HostKind::Library => self.library,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,11 +451,20 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
                 server.name
             )));
         }
-        if server.command.trim() == "host" && !manifest.host.pty {
-            return Err(AppError::invalid_manifest(format!(
-                "mcp server {:?} uses command \"host\" but the manifest does not declare host.pty=true",
-                server.name
-            )));
+        if server.command.trim() == "host" {
+            let Some(kind) = crate::host::HostKind::from_mcp_name(&server.name) else {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} uses command \"host\" but host capabilities are only pty, browser and library",
+                    server.name
+                )));
+            };
+            if !manifest.host.allows(kind) {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} uses command \"host\" but the manifest does not declare host.{}=true",
+                    server.name,
+                    kind.as_str()
+                )));
+            }
         }
     }
     for skill in &manifest.skills {
@@ -1079,6 +1108,48 @@ mod tests {
         let error = validate_host_compatibility(&parsed.manifest).unwrap_err();
         assert_eq!(error.code, codes::INVALID_MANIFEST);
         assert!(error.message.contains("hardware.arch"));
+    }
+
+    #[test]
+    fn host_capability_mcp_names_must_match_declared_kinds() {
+        // browser/library capabilities default false.
+        let mut value = base();
+        value["mcp"] = json!([{ "name": "browser", "command": "host", "args": [] }]);
+        let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+        assert!(error.message.contains("host.browser"), "{}", error.message);
+
+        value["host"] = json!({ "browser": true, "library": true });
+        let parsed = parse_manifest_str(&value.to_string(), None).unwrap();
+        assert!(parsed.manifest.host.browser);
+        assert!(parsed.manifest.host.library);
+        assert!(!parsed.manifest.host.pty);
+
+        // The host MCP server name must equal the capability kind.
+        for bad_name in ["svg", "host", "browser2", "pty"] {
+            let mut value = base();
+            value["host"] = json!({ "browser": true, "library": true });
+            value["mcp"] = json!([{ "name": bad_name, "command": "host", "args": [] }]);
+            let error = parse_manifest_str(&value.to_string(), None).unwrap_err();
+            assert!(
+                error.message.contains("host")
+                    || error.message.contains("only pty, browser and library"),
+                "{bad_name}: {}",
+                error.message
+            );
+        }
+        // Multiple host servers require each declared kind.
+        let mut value = base();
+        value["host"] = json!({ "browser": true, "library": true });
+        value["mcp"] = json!([
+            { "name": "browser", "command": "host", "args": [] },
+            { "name": "library", "command": "host", "args": [] }
+        ]);
+        assert!(parse_manifest_str(&value.to_string(), None).is_ok());
+        // pty still behaves as before.
+        let mut value = base();
+        value["host"] = json!({ "pty": true });
+        value["mcp"] = json!([{ "name": "pty", "command": "host", "args": [] }]);
+        assert!(parse_manifest_str(&value.to_string(), None).is_ok());
     }
 
     #[test]

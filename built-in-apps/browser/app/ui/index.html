@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Browser</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="browser-shell">
+      <header class="browser-tabs-bar">
+        <div id="tab-list" class="browser-tab-list" role="tablist"></div>
+        <button id="new-tab" class="browser-icon-btn" type="button" aria-label="New tab" title="New tab">+</button>
+      </header>
+      <div class="browser-toolbar">
+        <button id="back-btn" class="browser-icon-btn" type="button" aria-label="Back" title="Back">←</button>
+        <button id="forward-btn" class="browser-icon-btn" type="button" aria-label="Forward" title="Forward">→</button>
+        <button id="reload-btn" class="browser-icon-btn" type="button" aria-label="Reload" title="Reload">⟳</button>
+        <form id="address-form" class="browser-address-form">
+          <input id="address" class="browser-address" type="text" spellcheck="false" autocomplete="off" />
+        </form>
+        <span id="connection-status" class="browser-connection" data-state="idle"></span>
+      </div>
+      <div id="error-bar" class="browser-error" hidden></div>
+      <div id="stage" class="browser-stage">
+        <div id="empty" class="browser-empty" hidden>
+          <p id="empty-text"></p>
+          <button id="empty-new" class="browser-btn" type="button"></button>
+        </div>
+        <div id="canvas-wrap" class="browser-canvas-wrap" hidden>
+          <canvas id="canvas" class="browser-canvas" tabindex="0"></canvas>
+          <textarea id="ime" class="browser-ime" aria-label="Browser text input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <div id="tab-hint" class="browser-hint" hidden></div>
+    </div>
+    <script src="lib.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

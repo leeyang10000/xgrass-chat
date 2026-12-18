@@ -31,6 +31,21 @@ pub mod codes {
     pub const BUILTIN_APP: &str = "builtin_app";
     pub const IO: &str = "io";
     pub const GATEWAY: &str = "gateway";
+    pub const CONFLICT: &str = "conflict";
+    pub const VALIDATION: &str = "validation";
+    pub const EXTRACT_FAILED: &str = "extract_failed";
+    pub const UNSUPPORTED: &str = "unsupported";
+    pub const CONFIRM_REQUIRED: &str = "confirm_required";
+    pub const TAB_NOT_FOUND: &str = "tab_not_found";
+    pub const STALE_REF: &str = "stale_ref";
+    pub const STALE_SUBSCRIPTION: &str = "stale_subscription";
+    pub const USER_DENIED: &str = "user_denied";
+    pub const BROWSER_NOT_INSTALLED: &str = "browser_not_installed";
+    pub const BROWSER_START_TIMEOUT: &str = "browser_start_timeout";
+    pub const BROWSER_BUSY: &str = "browser_busy";
+    pub const BROWSER_EXITED: &str = "browser_exited";
+    pub const BROWSER_PROFILE_INCOMPATIBLE: &str = "browser_profile_incompatible";
+    pub const BROWSER_RESTART_REQUIRED: &str = "browser_restart_required";
 }
 
 /// One structured failure with a stable code.

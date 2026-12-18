@@ -3,19 +3,20 @@
 //! These names are reserved across the whole app:
 //! - the pseudo tool names `browser` / `cua` switch a capability on for a
 //!   worker class (`class.tools`);
-//! - the MCP server names `playwright` / `cua-driver` are built in and must
-//!   never be written to the user's `mcp.json`.
+//! - the MCP server names `app-browser-browser` (host Browser) / `cua-driver`
+//!   are built in and must never be written to the user's `mcp.json`.
 //!
 //! The lead pipeline never registers them. `promote` must not be able to grant
 //! them either: a worker that reads a hostile page could otherwise give itself
 //! permanent desktop control.
 
-/// Pseudo tool that enables the per-task Playwright browser.
+/// Pseudo tool that opts a worker class into the built-in Browser app's host
+/// MCP tools. The actual tools are exposed under `app-browser-browser`.
 pub const BROWSER_TOOL: &str = "browser";
 /// Pseudo tool that enables the desktop (CUA) tools.
 pub const CUA_TOOL: &str = "cua";
-/// Reserved MCP server name for the per-task Playwright MCP.
-pub const BROWSER_SERVER: &str = "playwright";
+/// Reserved MCP server name for the built-in Browser app's host MCP server.
+pub const BROWSER_SERVER: &str = "app-browser-browser";
 /// Reserved MCP server name for the CUA driver sidecar.
 pub const CUA_SERVER: &str = "cua-driver";
 
@@ -78,9 +79,12 @@ mod tests {
 
     #[test]
     fn reserved_names_are_case_insensitive() {
-        assert!(is_reserved_server("playwright"));
+        assert!(is_reserved_server("app-browser-browser"));
         assert!(is_reserved_server(" CUA-Driver "));
-        assert!(!is_reserved_server("custom-playwright"));
+        assert!(!is_reserved_server("custom-browser"));
+        // The legacy Playwright server is retired; only the host browser
+        // server name is reserved now.
+        assert!(!is_reserved_server("playwright"));
         assert!(is_capability_tool("browser"));
         assert!(is_capability_tool("CUA"));
         assert!(!is_capability_tool("browser_navigate"));
@@ -88,7 +92,7 @@ mod tests {
 
     #[test]
     fn builtin_mcp_tool_prefixes_are_detected() {
-        assert!(is_capability_mcp_tool("mcp__playwright__browser_navigate"));
+        assert!(is_capability_mcp_tool("mcp__app-browser-browser__navigate"));
         assert!(is_capability_mcp_tool("mcp__cua-driver__click"));
         assert!(!is_capability_mcp_tool("mcp__docs__read"));
         assert!(!is_capability_mcp_tool("browser_navigate"));

@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #6b7280;
+  --border: rgba(31, 35, 40, 0.14);
+  --panel: #f6f7f9;
+  --accent: #2f6fb0;
+  --danger: #c73a3a;
+  --ok: #2f8a46;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1d21;
+    --fg: #f1f2f4;
+    --muted: #9aa3ad;
+    --border: rgba(241, 242, 244, 0.16);
+    --panel: #23272d;
+    --accent: #79c0ff;
+    --danger: #ff7b72;
+    --ok: #56d364;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.library-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.library-head { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.library-title { font-weight: 600; }
+.library-tabs { display: flex; gap: 4px; }
+.library-tab, .library-btn { border: 1px solid var(--border); background: var(--panel); color: var(--fg); border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; }
+.library-tab[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
+.library-btn:disabled { opacity: 0.5; cursor: default; }
+.library-btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.library-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.library-view { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px 12px; gap: 8px; }
+.library-toolbar { display: flex; gap: 6px; align-items: center; }
+.library-input, .library-textarea { border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 6px; padding: 5px 8px; font: inherit; }
+.library-input { flex: 1; min-width: 0; }
+.library-input-small { max-width: 160px; flex: 0 0 auto; }
+.library-textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; resize: vertical; }
+.library-columns { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(180px, 42%) 1fr; gap: 10px; }
+.library-col { min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+.library-list { display: flex; flex-direction: column; gap: 4px; min-height: 20px; }
+.library-item { text-align: left; border: 1px solid transparent; background: transparent; color: var(--fg); border-radius: 6px; padding: 6px 8px; cursor: pointer; font: inherit; }
+.library-item:hover { background: var(--panel); }
+.library-item[aria-selected="true"] { background: var(--panel); border-color: var(--accent); }
+.library-item-name { font-weight: 500; overflow-wrap: anywhere; }
+.library-muted { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.library-error { color: var(--danger); border: 1px solid var(--danger); border-radius: 6px; padding: 6px 8px; overflow-wrap: anywhere; }
+.library-detail { display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.library-detail h3 { margin: 0; font-size: 14px; }
+.library-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.library-box { border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.library-box summary { cursor: pointer; font-weight: 500; }
+.library-field { display: flex; flex-direction: column; gap: 3px; }
+.library-pager { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
+.library-preview-text { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border-radius: 6px; padding: 8px; margin: 0; max-height: 50vh; overflow: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.library-preview-image { max-width: 100%; max-height: 50vh; border-radius: 6px; border: 1px solid var(--border); }
+.library-status { padding: 6px 12px; border-top: 1px solid var(--border); color: var(--muted); }
+.library-pill { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; font-size: 11px; color: var(--muted); }
+.library-kv { margin: 0; padding-left: 16px; }
+.library-kv li { margin: 1px 0; }

@@ -312,6 +312,9 @@ pub struct AppMcpCapability {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    /// Set only for `command: "host"` servers whose manifest declared and
+    /// validated the corresponding host capability.
+    pub host_kind: Option<crate::host::HostKind>,
 }
 
 impl fmt::Debug for AppMcpCapability {
@@ -322,6 +325,7 @@ impl fmt::Debug for AppMcpCapability {
             .field("args", &self.args)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("cwd", &self.cwd)
+            .field("host_kind", &self.host_kind)
             .finish()
     }
 }

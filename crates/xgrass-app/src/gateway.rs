@@ -9,13 +9,13 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
@@ -120,6 +120,26 @@ fn gateway_router(state: GatewayState) -> Router {
         .route(
             "/apps/release/{id}/messages",
             post(message_release).options(preflight),
+        )
+        // Host capability routes for built-in Browser / Library apps. These
+        // are registered before the `/ui/{*path}` wildcard so they can never
+        // fall through to static files or service proxies.
+        .route("/apps/release/{id}/focus", get(focus_release))
+        .route(
+            "/apps/release/{id}/browser/stream",
+            get(browser_stream_release),
+        )
+        .route(
+            "/apps/release/{id}/browser/tabs",
+            get(browser_tabs_release).post(browser_tabs_create_release),
+        )
+        .route(
+            "/apps/release/{id}/browser/tabs/{tab_id}",
+            delete(browser_tab_delete_release),
+        )
+        .route(
+            "/apps/release/{id}/library/{*path}",
+            any(library_host_release),
         )
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/", get(ui_dev_root))
@@ -1093,6 +1113,670 @@ fn add_cors(response: &mut Response) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Host capability routes: Browser, Library and focus intent
+
+const MAX_HOST_BODY: usize = 2 * 1024 * 1024;
+const MAX_WS_MESSAGE: usize = 32 * 1024;
+const WS_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const FOCUS_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn host_error_response(error: AppError) -> Response {
+    use crate::error::codes as c;
+    let status = match error.code.as_str() {
+        c::UNAUTHORIZED => StatusCode::UNAUTHORIZED,
+        c::NOT_FOUND | c::UNKNOWN_APP => StatusCode::NOT_FOUND,
+        c::APP_STOPPED
+        | c::ALREADY_EXISTS
+        | c::CONFLICT
+        | c::CONFIRM_REQUIRED
+        | c::TAB_NOT_FOUND
+        | c::STALE_REF
+        | c::STALE_SUBSCRIPTION
+        | c::USER_DENIED
+        | c::BROWSER_BUSY
+        | c::BROWSER_PROFILE_INCOMPATIBLE
+        | c::BROWSER_RESTART_REQUIRED => StatusCode::CONFLICT,
+        c::BROWSER_NOT_INSTALLED => StatusCode::FAILED_DEPENDENCY,
+        c::BROWSER_START_TIMEOUT | c::BROWSER_EXITED => StatusCode::GATEWAY_TIMEOUT,
+        c::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+        c::VALIDATION | c::EXTRACT_FAILED | c::UNSUPPORTED => StatusCode::UNPROCESSABLE_ENTITY,
+        c::SERVICE_FAILED | c::IO | c::GATEWAY => StatusCode::INTERNAL_SERVER_ERROR,
+        c::RATE_LIMITED => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let body = json!({ "code": error.code, "message": error.message });
+    let mut response = (status, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn host_route_app(
+    inner: &Arc<ManagerInner>,
+    key: Result<AppKey, AppError>,
+    kind: crate::host::AccessKind,
+) -> Result<Arc<InstalledApp>, AppError> {
+    let key = key?;
+    let app = app_for_route(inner, &key, true)?;
+    let declared = match kind {
+        crate::host::AccessKind::Browser => app.manifest.host.browser,
+        crate::host::AccessKind::Library => app.manifest.host.library,
+    };
+    if !declared {
+        return Err(AppError::new(
+            codes::NOT_FOUND,
+            format!("app {key} does not expose a host {}", kind.as_str()),
+        ));
+    }
+    Ok(app)
+}
+
+fn provided_access_header(headers: &HeaderMap, kind: crate::host::AccessKind) -> Option<&str> {
+    headers
+        .get(kind.header_name())
+        .and_then(|value| value.to_str().ok())
+}
+
+/// Host/Origin must name the loopback gateway. Tokens alone are not enough
+/// if a page is loaded under a rebound Host.
+fn hostname_of(host: &str) -> &str {
+    let host = host.trim();
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    if let Some((name, port)) = host.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return name;
+        }
+    }
+    host
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(hostname_of(&host), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    if origin.eq_ignore_ascii_case("null") {
+        // sandboxed file origins; host routes still require the access token
+        return true;
+    }
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .or_else(|| origin.strip_prefix("ws://"))
+        .or_else(|| origin.strip_prefix("wss://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    is_loopback_host(hostport)
+}
+
+fn require_loopback_headers(headers: &HeaderMap) -> Result<(), AppError> {
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !is_loopback_host(host) {
+            return Err(AppError::new(
+                codes::UNAUTHORIZED,
+                "host capability routes only accept the loopback gateway Host",
+            ));
+        }
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !is_loopback_origin(origin) {
+            return Err(AppError::new(
+                codes::UNAUTHORIZED,
+                "host capability routes only accept a loopback Origin",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_host_access(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    kind: crate::host::AccessKind,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    require_loopback_headers(headers)?;
+    if crate::catalog::host_access_valid(inner, key, kind, provided_access_header(headers, kind)) {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            codes::UNAUTHORIZED,
+            format!(
+                "missing or invalid {} access capability for this app instance",
+                kind.as_str()
+            ),
+        ))
+    }
+}
+
+async fn focus_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let app =
+        match crate::catalog::app_for_running_key(&state.inner, &key_for("release", None, &id)) {
+            Ok(app) => app,
+            Err(error) => return host_error_response(error),
+        };
+    let key = app.key.clone();
+    let kind = if app.manifest.host.browser {
+        crate::host::AccessKind::Browser
+    } else if app.manifest.host.library {
+        crate::host::AccessKind::Library
+    } else {
+        return host_error_response(AppError::new(
+            codes::NOT_FOUND,
+            format!("app {key} does not expose a host focus endpoint"),
+        ));
+    };
+    if let Err(error) = require_host_access(&state.inner, &key, kind, &headers) {
+        return host_error_response(error);
+    }
+    let after = query
+        .get("after")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let wait = query
+        .get("wait")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(FOCUS_WAIT)
+        .min(std::time::Duration::from_secs(25));
+    let intent = crate::catalog::wait_focus_inner(&state.inner, &key, after, wait).await;
+    let body = match intent {
+        Some(intent) => json!({
+            "intent": {
+                "seq": intent.seq,
+                "kind": intent.kind,
+                "id": intent.id,
+            }
+        }),
+        None => json!({ "intent": null }),
+    };
+    let mut response = (StatusCode::OK, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn browser_tabs_response(
+    state: &GatewayState,
+    key: Result<AppKey, AppError>,
+    headers: &HeaderMap,
+    action: BrowserAction,
+    tab_id: Option<String>,
+    body: Option<Bytes>,
+) -> Response {
+    let app = match host_route_app(&state.inner, key, crate::host::AccessKind::Browser) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Browser,
+        headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .browser_host
+        .read()
+        .expect("browser host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Browser bridge is not available",
+        ));
+    };
+    let app_key = app.key.as_string();
+    let result = tokio::spawn({
+        let app_key = app_key.clone();
+        async move {
+            match action {
+                BrowserAction::List => host.list_tabs(&app_key).await,
+                BrowserAction::Create => {
+                    let parsed = match body {
+                        Some(bytes) if !bytes.is_empty() => {
+                            match serde_json::from_slice::<Value>(&bytes) {
+                                Ok(value) => value,
+                                Err(error) => {
+                                    return Err(AppError::new(
+                                        codes::INVALID_ARGUMENTS,
+                                        format!("invalid JSON body: {error}"),
+                                    ))
+                                }
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    host.create_tab(&app_key, parsed).await
+                }
+                BrowserAction::Delete => {
+                    let Some(tab_id) = tab_id else {
+                        return Err(AppError::new(
+                            codes::INVALID_ARGUMENTS,
+                            "tab id is required",
+                        ));
+                    };
+                    host.delete_tab(&app_key, &tab_id).await
+                }
+            }
+        }
+    })
+    .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => Err(AppError::new(
+            codes::SERVICE_FAILED,
+            format!("browser host task failed: {error}"),
+        )),
+    };
+    match result {
+        Ok(value) => {
+            let mut response = (StatusCode::OK, Json(value)).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err(error) => host_error_response(error),
+    }
+}
+
+enum BrowserAction {
+    List,
+    Create,
+    Delete,
+}
+
+async fn browser_tabs_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    browser_tabs_response(
+        &state,
+        key_for("release", None, &id),
+        &headers,
+        BrowserAction::List,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn browser_tabs_create_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let bytes = match axum::body::to_bytes(body, MAX_HOST_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return host_error_response(AppError::new(
+                codes::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds {MAX_HOST_BODY} bytes"),
+            ))
+        }
+    };
+    browser_tabs_response(
+        &state,
+        key_for("release", None, &id),
+        &headers,
+        BrowserAction::Create,
+        None,
+        Some(bytes),
+    )
+    .await
+}
+
+async fn browser_tab_delete_release(
+    State(state): State<GatewayState>,
+    Path((id, tab_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    browser_tabs_response(
+        &state,
+        key_for("release", None, &id),
+        &headers,
+        BrowserAction::Delete,
+        Some(tab_id),
+        None,
+    )
+    .await
+}
+
+const BROWSER_WS_MESSAGES: [&str; 10] = [
+    "subscribe",
+    "resize",
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "pointer",
+    "wheel",
+    "key",
+    "text",
+];
+
+fn is_allowed_browser_message(value: &Value) -> bool {
+    let Some(kind) = value.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    BROWSER_WS_MESSAGES.contains(&kind)
+}
+
+async fn browser_stream_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(error) = require_loopback_headers(&headers) {
+        return host_error_response(error);
+    }
+    let key = match key_for("release", None, &id) {
+        Ok(key) => key,
+        Err(error) => return host_error_response(error),
+    };
+    let app = match host_route_app(
+        &state.inner,
+        Ok(key.clone()),
+        crate::host::AccessKind::Browser,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    let Some(host) = state
+        .inner
+        .browser_host
+        .read()
+        .expect("browser host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Browser bridge is not available",
+        ));
+    };
+    let inner = state.inner.clone();
+    let app_key = app.key.as_string();
+    ws.on_upgrade(move |socket| handle_browser_stream(socket, inner, key, app_key, host))
+}
+
+async fn handle_browser_stream(
+    mut socket: WebSocket,
+    inner: Arc<ManagerInner>,
+    key: AppKey,
+    app_key: String,
+    host: Arc<dyn crate::host::AppBrowserHost>,
+) {
+    // First packet must authenticate within the timeout; nothing is sent to
+    // the host (and no stream data flows) before validation succeeds.
+    let auth = tokio::time::timeout(WS_AUTH_TIMEOUT, socket.recv()).await;
+    let token = match auth {
+        Ok(Some(Ok(Message::Text(text)))) if text.len() <= MAX_WS_MESSAGE => {
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .filter(|value| value.get("type").and_then(Value::as_str) == Some("auth"))
+                .and_then(|value| {
+                    value
+                        .get("access")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        }
+        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return,
+        _ => None,
+    };
+    let Some(token) = token else {
+        let _ = socket
+            .send(Message::Text(
+                json!({ "type": "error", "code": "unauthorized", "message": "browser stream requires auth as the first message" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    };
+    if !crate::catalog::host_access_valid(
+        &inner,
+        &key,
+        crate::host::AccessKind::Browser,
+        Some(&token),
+    ) {
+        let _ = socket
+            .send(Message::Text(
+                json!({ "type": "error", "code": "unauthorized", "message": "invalid or expired browser access capability" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(16);
+    let input_tx = match host.subscribe(&app_key, out_tx) {
+        Ok(tx) => tx,
+        Err(error) => {
+            let _ = socket
+                .send(Message::Text(
+                    json!({ "type": "error", "code": error.code, "message": error.message })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let _ = socket
+        .send(Message::Text(
+            json!({ "type": "auth_ok" }).to_string().into(),
+        ))
+        .await;
+    let mut access_rx = inner.host_access_tx.subscribe();
+    loop {
+        tokio::select! {
+            changed = access_rx.recv() => {
+                let revoked = match changed {
+                    Ok(changed) if changed == key => !crate::catalog::host_access_valid(
+                        &inner,
+                        &key,
+                        crate::host::AccessKind::Browser,
+                        Some(&token),
+                    ),
+                    Err(_) => !crate::catalog::host_access_valid(
+                        &inner,
+                        &key,
+                        crate::host::AccessKind::Browser,
+                        Some(&token),
+                    ),
+                    Ok(_) => false,
+                };
+                if revoked {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.len() > MAX_WS_MESSAGE {
+                            let _ = socket.send(Message::Text(
+                                json!({ "type": "error", "code": "payload_too_large", "message": "message exceeds size limit" })
+                                    .to_string().into(),
+                            )).await;
+                            continue;
+                        }
+                        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                            let _ = socket.send(Message::Text(
+                                json!({ "type": "error", "code": "invalid_arguments", "message": "invalid JSON message" })
+                                    .to_string().into(),
+                            )).await;
+                            continue;
+                        };
+                        if !is_allowed_browser_message(&value) {
+                            let _ = socket.send(Message::Text(
+                                json!({ "type": "error", "code": "invalid_arguments", "message": "unsupported browser stream message" })
+                                    .to_string().into(),
+                            )).await;
+                            continue;
+                        }
+                        if input_tx.try_send(value).is_err() {
+                            let _ = socket.send(Message::Text(
+                                json!({ "type": "error", "code": "BUSY", "message": "browser stream input queue is full; slow down input" })
+                                    .to_string().into(),
+                            )).await;
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            outgoing = out_rx.recv() => {
+                match outgoing {
+                    Some(value) => {
+                        if socket.send(Message::Text(value.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    // Dropping input_tx/out_rx ends the host-side subscription task.
+}
+
+async fn library_host_release(
+    State(state): State<GatewayState>,
+    Path((id, path)): Path<(String, String)>,
+    method: Method,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Library,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Library,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .library_host
+        .read()
+        .expect("library host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Library bridge is not available",
+        ));
+    };
+    let body_value = if method == Method::GET || method == Method::HEAD {
+        Value::Null
+    } else {
+        let bytes = match axum::body::to_bytes(body, MAX_HOST_BODY).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return host_error_response(AppError::new(
+                    codes::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds {MAX_HOST_BODY} bytes"),
+                ))
+            }
+        };
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => value,
+                Err(error) => {
+                    return host_error_response(AppError::new(
+                        codes::INVALID_ARGUMENTS,
+                        format!("invalid JSON body: {error}"),
+                    ))
+                }
+            }
+        }
+    };
+    let normalized = if path.starts_with('/') {
+        path.trim_start_matches('/').to_string()
+    } else {
+        path
+    };
+    // Encode the method into the request path for core dispatch: the host
+    // contract sees `<METHOD> <path>` so GET/PUT schema can share one route.
+    // Query values are merged into body query map by core callers.
+    let request = crate::host::LibraryHostRequest {
+        path: format!("{} {}", method.as_str(), normalized),
+        query: query.into_iter().collect(),
+        body: body_value,
+    };
+    match host.handle(&app.key.as_string(), request).await {
+        Ok(value) => {
+            let mut response = (StatusCode::OK, Json(value)).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err(error) => host_error_response(error),
+    }
+}
+
 async fn not_found() -> Response {
     error_response(AppError::new(codes::NOT_FOUND, "route not found"))
 }
@@ -1679,10 +2363,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let manager =
-            AppManager::start_with_gateway(AppConfig::new(&release_root, root.join("work")))
-                .await
-                .unwrap();
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(&release_root, root.join("work")).with_builtin_apps(&release_root),
+        )
+        .await
+        .unwrap();
         let state = Arc::new(MockPtyState::default());
         manager.attach_pty(Arc::new(MockPtyHost {
             state: state.clone(),
@@ -1779,10 +2464,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let manager =
-            AppManager::start_with_gateway(AppConfig::new(&release_root, root.join("work")))
-                .await
-                .unwrap();
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(&release_root, root.join("work")).with_builtin_apps(&release_root),
+        )
+        .await
+        .unwrap();
         let state = Arc::new(MockPtyState::default());
         manager.attach_pty(Arc::new(MockPtyHost {
             state: state.clone(),
@@ -2121,9 +2807,11 @@ mod tests {
             }),
             Some("<h1>plain</h1>"),
         );
-        let manager = AppManager::start_with_gateway(AppConfig::new(&release_root, &workdir))
-            .await
-            .unwrap();
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(&release_root, &workdir).with_builtin_apps(&release_root),
+        )
+        .await
+        .unwrap();
         let port = manager.gateway_port().unwrap();
         let http = client();
         let upgrade = |path: String| {
@@ -2699,6 +3387,594 @@ mod tests {
             .send()
             .await
             .is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct MockBrowserHost {
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::host::AppBrowserHost for MockBrowserHost {
+        fn list_tabs<'a>(
+            &'a self,
+            _app_key: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(json!({
+                    "tabs": [{
+                        "id": "tab-user-1",
+                        "owner": "user",
+                        "taskId": null,
+                        "title": "Mock",
+                        "url": "https://example.test/",
+                        "active": false
+                    }]
+                }))
+            })
+        }
+
+        fn create_tab<'a>(
+            &'a self,
+            _app_key: &'a str,
+            body: Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(json!({
+                    "id": "tab-created",
+                    "owner": "user",
+                    "taskId": null,
+                    "title": "",
+                    "url": body.get("url").and_then(Value::as_str).unwrap_or("about:blank"),
+                    "active": false
+                }))
+            })
+        }
+
+        fn delete_tab<'a>(
+            &'a self,
+            _app_key: &'a str,
+            tab_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(json!({ "closed": true, "id": tab_id })) })
+        }
+
+        fn subscribe(
+            &self,
+            _app_key: &str,
+            outbound: tokio::sync::mpsc::Sender<Value>,
+        ) -> Result<tokio::sync::mpsc::Sender<Value>, AppError> {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(8);
+            tokio::spawn(async move {
+                while let Some(message) = rx.recv().await {
+                    if outbound
+                        .send(json!({ "type": "echo", "value": message }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Ok(tx)
+        }
+
+        fn close_app(&self, _app_key: &str) {
+            self.closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    struct MockLibraryHost;
+
+    impl crate::host::AppLibraryHost for MockLibraryHost {
+        fn handle<'a>(
+            &'a self,
+            _app_key: &'a str,
+            request: crate::host::LibraryHostRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(json!({
+                    "ok": true,
+                    "path": request.path,
+                    "offset": request
+                        .query
+                        .iter()
+                        .find(|(name, _)| name == "offset")
+                        .map(|(_, value)| value.clone()),
+                }))
+            })
+        }
+    }
+
+    async fn setup_builtin_host_apps(label: &str) -> (Arc<AppManager>, PathBuf, String, String) {
+        let root = temp_root(label);
+        let builtin = root.join("builtin");
+        for id in ["fakebrowser", "otherbrowser"] {
+            let app = builtin.join(id).join("app");
+            std::fs::create_dir_all(app.join("ui")).unwrap();
+            std::fs::write(
+                app.join("app.json"),
+                serde_json::to_string_pretty(&json!({
+                    "id": id,
+                    "name": id,
+                    "version": "0.1.0",
+                    "channel": "release",
+                    "ui": { "type": "static", "entry": "ui/index.html" },
+                    "host": { "browser": true },
+                    "mcp": [{ "name": "browser", "command": "host", "args": [] }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(app.join("ui/index.html"), "<h1>host ui</h1>").unwrap();
+        }
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        manager.attach_browser(Arc::new(MockBrowserHost {
+            closed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }));
+        let key = AppKey::release("fakebrowser");
+        manager.start(&key).await.unwrap();
+        let url = manager.open_record(&key).unwrap().url;
+        let token = url
+            .split('#')
+            .nth(1)
+            .and_then(|fragment| fragment.strip_prefix("browserAccess="))
+            .expect("browser access fragment")
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!url.contains("browserAccess=") || url.starts_with("http://127.0.0.1:"));
+        assert!(
+            !url.contains('?'),
+            "access token must be in the fragment, not query: {url}"
+        );
+        (manager, root, token, url)
+    }
+
+    #[tokio::test]
+    async fn host_browser_routes_require_per_run_tokens_and_reject_cross_app_or_stale_tokens() {
+        use futures_util::{SinkExt, StreamExt};
+        let (manager, root, token, open_url) = setup_builtin_host_apps("host-access").await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let base = format!("http://127.0.0.1:{port}/apps/release");
+
+        // Missing token (even if placed in a query string) is rejected.
+        let response = http
+            .get(format!(
+                "{base}/fakebrowser/browser/tabs?browserAccess={token}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "unauthorized");
+        assert!(body.get("error").is_none());
+        // Wrong token.
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", "wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // Correct token (dedicated header) works.
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["tabs"][0]["id"], "tab-user-1");
+        // POST / DELETE routes also require the header.
+        let response = http
+            .post(format!("{base}/fakebrowser/browser/tabs"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .post(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["id"], "tab-created");
+
+        // Another host app has its own token; the first token is rejected.
+        let other_key = AppKey::release("otherbrowser");
+        manager.start(&other_key).await.unwrap();
+        let other_url = manager.open_record(&other_key).unwrap().url;
+        let other_token = other_url
+            .split("#browserAccess=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        assert_ne!(token, other_token);
+        let response = http
+            .get(format!("{base}/otherbrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(format!("{base}/otherbrowser/browser/tabs"))
+            .header("x-browser-access", &other_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        // WebSocket: first packet auth is mandatory and whitelisted only.
+        let ws_url = format!("ws://127.0.0.1:{port}/apps/release/fakebrowser/browser/stream");
+        let (mut bad, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        bad.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "auth", "access": "bad-token" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let message = bad.next().await.unwrap().unwrap();
+        let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["code"], "unauthorized");
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        // A non-auth first packet must not reach the host.
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "subscribe", "tabId": "x" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let message = ws.next().await.unwrap().unwrap();
+        let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(value["code"], "unauthorized");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "auth", "access": token })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        macro_rules! next_json {
+            () => {{
+                let message = ws.next().await.unwrap().unwrap();
+                let text = message.to_text().unwrap();
+                serde_json::from_str::<Value>(text).unwrap()
+            }};
+        }
+        assert_eq!(next_json!()["type"], "auth_ok");
+        // Raw CDP-ish message not on the whitelist gets an error and is not forwarded.
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "rawCdp", "method": "Runtime.evaluate" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let error = next_json!();
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["code"], "invalid_arguments");
+        // Whitelisted message is forwarded to the host.
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "subscribe", "tabId": "tab-user-1", "width": 800, "height": 600, "dpr": 1 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let echo = next_json!();
+        assert_eq!(echo["type"], "echo");
+        assert_eq!(echo["value"]["type"], "subscribe");
+
+        // A non-loopback Origin is rejected even with a valid token.
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .header("host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Stopping revokes the token and closes the old stream; restarting
+        // issues a fresh token and old intents/tokens stay invalid.
+        let key = AppKey::release("fakebrowser");
+        manager.stop(&key).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("old websocket should end after stop");
+        assert!(
+            matches!(
+                closed,
+                None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | Some(Err(_))
+            ),
+            "expected the old stream to close, got {closed:?}"
+        );
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        manager.start(&key).await.unwrap();
+        let new_url = manager.open_record(&key).unwrap().url;
+        let new_token = new_url.split("#browserAccess=").nth(1).unwrap().to_string();
+        assert_ne!(token, new_token);
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(format!("{base}/fakebrowser/browser/tabs"))
+            .header("x-browser-access", &new_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(open_url.starts_with("http://127.0.0.1:"));
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn focus_long_poll_returns_latest_intent_after_sequence_and_clears_on_restart() {
+        let (manager, root, token, _url) = setup_builtin_host_apps("host-focus").await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let url = format!("http://127.0.0.1:{port}/apps/release/fakebrowser/focus");
+        let response = http.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "unauthorized");
+
+        // Timeout with no intent yet.
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=30"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["intent"].is_null());
+
+        let key = AppKey::release("fakebrowser");
+        let first = manager.publish_focus(&key, "tab", "tab-user-1").unwrap();
+        assert_eq!(first, 1);
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=500"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["intent"]["seq"], 1);
+        assert_eq!(body["intent"]["kind"], "tab");
+        assert_eq!(body["intent"]["id"], "tab-user-1");
+        // Waiting after the current sequence times out instead of repeating.
+        let body: Value = http
+            .get(format!("{url}?after=1&wait=30"))
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["intent"].is_null());
+
+        // Concurrent publish wakes a waiting long poll.
+        let token_clone = token.clone();
+        let url_clone = url.clone();
+        let waiter = tokio::spawn(async move {
+            let http = client();
+            let response = http
+                .get(format!("{url_clone}?after=1&wait=3000"))
+                .header("x-browser-access", &token_clone)
+                .send()
+                .await
+                .unwrap();
+            response.json::<Value>().await.unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let second = manager.publish_focus(&key, "document", "doc-7").unwrap();
+        assert_eq!(second, 2);
+        let body = waiter.await.unwrap();
+        assert_eq!(body["intent"]["seq"], 2);
+        assert_eq!(body["intent"]["kind"], "document");
+        assert_eq!(body["intent"]["id"], "doc-7");
+
+        // Restart invalidates the old intent and old token.
+        manager.stop(&key).await.unwrap();
+        manager.start(&key).await.unwrap();
+        let new_token = manager
+            .open_record(&key)
+            .unwrap()
+            .url
+            .split("#browserAccess=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let body: Value = http
+            .get(format!("{url}?after=0&wait=30"))
+            .header("x-browser-access", &new_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(body["intent"].is_null());
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn setup_builtin_library(label: &str) -> (Arc<AppManager>, PathBuf, String, String) {
+        let root = temp_root(label);
+        let builtin = root.join("builtin");
+        let app = builtin.join("library").join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "library",
+                "name": "library",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "library": true },
+                "mcp": [{ "name": "library", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>library ui</h1>").unwrap();
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        manager.attach_library(Arc::new(MockLibraryHost));
+        let key = AppKey::release("library");
+        manager.start(&key).await.unwrap();
+        let url = manager.open_record(&key).unwrap().url;
+        let token = url
+            .split('#')
+            .nth(1)
+            .and_then(|fragment| fragment.strip_prefix("libraryAccess="))
+            .expect("library access fragment")
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            !url.contains('?'),
+            "access token must be in the fragment, not query: {url}"
+        );
+        (manager, root, token, url)
+    }
+
+    #[tokio::test]
+    async fn host_library_routes_require_per_run_tokens_and_reject_stale_or_foreign_origins() {
+        let (manager, root, token, open_url) = setup_builtin_library("host-library").await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let url = format!("http://127.0.0.1:{port}/apps/release/library/library/documents");
+
+        let response = http.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "unauthorized");
+
+        let response = http
+            .get(&url)
+            .header("x-library-access", "wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let response = http
+            .get(format!("{url}?offset=2&limit=5"))
+            .header("x-library-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["path"], "GET documents");
+        assert_eq!(body["offset"], "2");
+
+        let response = http
+            .get(&url)
+            .header("x-library-access", &token)
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Browser tokens never unlock Library routes.
+        let response = http
+            .get(&url)
+            .header("x-browser-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let key = AppKey::release("library");
+        manager.stop(&key).await.unwrap();
+        manager.start(&key).await.unwrap();
+        let new_token = manager
+            .open_record(&key)
+            .unwrap()
+            .url
+            .split("#libraryAccess=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        assert_ne!(token, new_token);
+        let response = http
+            .get(&url)
+            .header("x-library-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&url)
+            .header("x-library-access", &new_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(open_url.starts_with("http://127.0.0.1:"));
+        manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
 }

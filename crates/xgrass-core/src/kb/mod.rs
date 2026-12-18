@@ -69,7 +69,7 @@ struct Manifest {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct DocumentRecord {
+pub(crate) struct DocumentRecord {
     id: String,
     name: String,
     #[serde(default)]
@@ -82,6 +82,10 @@ struct DocumentRecord {
     page_count: u32,
     #[serde(default)]
     metadata: BTreeMap<String, Value>,
+    /// Workspace-relative source path when the document was indexed from a
+    /// workspace file through the Library UI. Never an absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_path: Option<String>,
 }
 
 fn completed_status() -> String {
@@ -142,23 +146,31 @@ pub struct KbConfig {
     pub citations: Arc<Mutex<CitationCatalog>>,
 }
 
-/// Knowledge-base store and search backend.
-pub struct KbService {
+/// Indexing input after caller-side path authorization.
+pub(crate) struct IndexFileRequest {
+    pub absolute_path: PathBuf,
+    pub requested_name: Option<String>,
+    pub metadata: Value,
+    pub cancel: Option<CancellationToken>,
+    pub existing_id: Option<String>,
+    /// Workspace-relative source path for Library UI records.
+    pub source_path: Option<String>,
+}
+
+/// Shared on-disk KB state for one data root. Worker tools, compaction
+/// archiving and the Library UI all obtain lightweight [`KbService`] wrappers
+/// over the same `KbShared`, so there is exactly one in-memory manifest, one
+/// FTS connection and one write lock per process/data root.
+pub struct KbShared {
     root: PathBuf,
     state: Mutex<State>,
     lexicon: Lexicon,
-    llm: Arc<LlmRuntime>,
-    route: ProviderRoute,
-    profile: ModelProfile,
-    runtime: Arc<RuntimePaths>,
-    extractor: Arc<dyn KbExtractor>,
-    citations: Arc<Mutex<CitationCatalog>>,
 }
 
-impl KbService {
+impl KbShared {
     /// Open (or initialize) the library under `data_dir/kb`.
-    pub fn new(config: KbConfig) -> Result<Self, KbError> {
-        let root = config.data_dir.join("kb");
+    pub fn open(data_dir: &Path) -> Result<Arc<Self>, KbError> {
+        let root = data_dir.join("kb");
         std::fs::create_dir_all(root.join("docs")).map_err(|error| {
             KbError::new(
                 "KB_INIT_FAILED",
@@ -198,7 +210,7 @@ impl KbService {
             )
         })?;
         let lexicon = Lexicon::load(&root);
-        Ok(Self {
+        Ok(Arc::new(Self {
             root,
             state: Mutex::new(State {
                 manifest,
@@ -206,20 +218,128 @@ impl KbService {
                 conn,
             }),
             lexicon,
-            llm: config.llm,
-            route: config.route,
-            profile: config.profile,
-            runtime: config.runtime,
-            extractor: config.extractor,
-            citations: config.citations,
-        })
+        }))
+    }
+
+    /// The `$XGRASS_HOME/kb` directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+struct KbDeps {
+    llm: Arc<LlmRuntime>,
+    route: ProviderRoute,
+    profile: ModelProfile,
+    runtime: Arc<RuntimePaths>,
+    extractor: Arc<dyn KbExtractor>,
+    citations: Arc<Mutex<CitationCatalog>>,
+}
+
+/// Knowledge-base store and search backend. Wraps shared state plus the
+/// per-caller model/extraction dependencies.
+pub struct KbService {
+    shared: Arc<KbShared>,
+    deps: std::sync::RwLock<KbDeps>,
+}
+
+impl KbService {
+    /// Open (or initialize) the library under `data_dir/kb` with its own
+    /// shared state. Callers that need one process-wide KB should open one
+    /// [`KbShared`] and build wrappers with [`KbService::from_shared`].
+    pub fn new(config: KbConfig) -> Result<Self, KbError> {
+        let shared = KbShared::open(&config.data_dir)?;
+        Ok(Self::build(shared, config))
+    }
+
+    /// Build a lightweight wrapper over an existing shared KB state.
+    pub fn from_shared(shared: Arc<KbShared>, config: KbConfig) -> Self {
+        Self::build(shared, config)
+    }
+
+    fn build(shared: Arc<KbShared>, config: KbConfig) -> Self {
+        Self {
+            shared,
+            deps: std::sync::RwLock::new(KbDeps {
+                llm: config.llm,
+                route: config.route,
+                profile: config.profile,
+                runtime: config.runtime,
+                extractor: config.extractor,
+                citations: config.citations,
+            }),
+        }
+    }
+
+    /// Update the model route used by future summarization and extraction
+    /// calls without replacing the shared on-disk state.
+    pub fn update_deps(
+        &self,
+        llm: Arc<LlmRuntime>,
+        route: ProviderRoute,
+        profile: ModelProfile,
+        runtime: Arc<RuntimePaths>,
+        citations: Arc<Mutex<CitationCatalog>>,
+    ) {
+        let mut deps = self
+            .deps
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deps.llm = llm;
+        deps.route = route;
+        deps.profile = profile;
+        deps.runtime = runtime;
+        deps.citations = citations;
+    }
+
+    pub fn update_model_deps(
+        &self,
+        llm: Arc<LlmRuntime>,
+        route: ProviderRoute,
+        profile: ModelProfile,
+    ) {
+        let mut deps = self
+            .deps
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deps.llm = llm;
+        deps.route = route;
+        deps.profile = profile;
+    }
+
+    pub fn shared(&self) -> Arc<KbShared> {
+        self.shared.clone()
+    }
+
+    fn citations(&self) -> Arc<Mutex<CitationCatalog>> {
+        self.deps
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .citations
+            .clone()
+    }
+
+    fn runtime_paths(&self) -> Arc<RuntimePaths> {
+        self.deps
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runtime
+            .clone()
+    }
+
+    fn extractor(&self) -> Arc<dyn KbExtractor> {
+        self.deps
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extractor
+            .clone()
     }
 
     // ------------------------------------------------------------- listing
 
     /// Newest-first document listing.
     pub fn browse_documents(&self, offset: u64, limit: u64) -> Result<Value, KbError> {
-        let state = self.state.lock().expect("kb state lock");
+        let state = self.shared.state.lock().expect("kb state lock");
         let mut documents = state.manifest.documents.clone();
         documents.sort_by(|left, right| {
             right
@@ -287,10 +407,10 @@ impl KbService {
             .ok_or_else(|| KbError::invalid("query is required in keyword mode"))?;
         let limit = clamp_limit(args.get("limit").and_then(Value::as_u64).unwrap_or(10));
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let Some(match_expr) = synonyms::match_query(query, &self.lexicon) else {
+        let Some(match_expr) = synonyms::match_query(query, &self.shared.lexicon) else {
             return Ok(empty_keyword_result(query));
         };
-        let state = self.state.lock().expect("kb state lock");
+        let state = self.shared.state.lock().expect("kb state lock");
         let mut statement = state
             .conn
             .prepare(
@@ -320,8 +440,8 @@ impl KbService {
             .iter()
             .map(|document| (document.id.as_str(), document))
             .collect();
-        let mut catalog = self
-            .citations
+        let citations_catalog = self.citations();
+        let mut catalog = citations_catalog
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut cited: Vec<usize> = Vec::new();
@@ -346,6 +466,7 @@ impl KbService {
                 entry.1.push(json!({
                     "page": page_no,
                     "pageNo": page_no,
+                    "id": doc_id,
                     "title": title,
                     "filename": document.name,
                     "docId": doc_id,
@@ -467,7 +588,7 @@ impl KbService {
                     .collect()
             })
             .unwrap_or_default();
-        let state = self.state.lock().expect("kb state lock");
+        let state = self.shared.state.lock().expect("kb state lock");
         let aggregates = parse_aggregates(args.get("aggregates"), &state.schema)?;
         let mut documents: Vec<&DocumentRecord> = Vec::new();
         for document in &state.manifest.documents {
@@ -587,7 +708,7 @@ impl KbService {
 
     /// Current metadata field declarations.
     pub fn metadata_schema(&self) -> Result<Value, KbError> {
-        let state = self.state.lock().expect("kb state lock");
+        let state = self.shared.state.lock().expect("kb state lock");
         Ok(json!({
             "success": true,
             "fields": state.schema.fields,
@@ -607,45 +728,11 @@ impl KbService {
 
     /// Declare or replace the metadata fields and prune invalid document values.
     pub fn set_metadata_schema(&self, fields: Value) -> Result<Value, KbError> {
-        let Some(object) = fields.as_object() else {
-            return Err(KbError::invalid("fields must be an object"));
-        };
-        let mut schema = MetadataSchema::default();
-        for (name, spec) in object {
-            if name.trim().is_empty() {
-                return Err(KbError::invalid("metadata field names cannot be empty"));
-            }
-            let Some(spec) = spec.as_object() else {
-                return Err(KbError::invalid(format!(
-                    "field {name} must be an object with a type"
-                )));
-            };
-            let kind = spec
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| KbError::invalid(format!("field {name} needs a type")))?;
-            if !matches!(kind, "string" | "number" | "boolean") {
-                return Err(KbError::invalid(format!(
-                    "field {name} type must be string, number, or boolean"
-                )));
-            }
-            let description = spec
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            schema.fields.insert(
-                name.clone(),
-                MetadataField {
-                    kind: kind.to_owned(),
-                    description,
-                },
-            );
-        }
+        let schema = parse_metadata_schema(&fields)?;
 
-        let mut state = self.state.lock().expect("kb state lock");
+        let mut state = self.shared.state.lock().expect("kb state lock");
         state.schema = schema.clone();
-        write_json(&self.root.join("metadata_schema.json"), &schema)?;
+        write_json(&self.shared.root.join("metadata_schema.json"), &schema)?;
         let mut updated = 0usize;
         for document in &mut state.manifest.documents {
             let before = document.metadata.clone();
@@ -658,7 +745,7 @@ impl KbService {
             }
         }
         if updated > 0 {
-            write_json(&self.root.join("manifest.json"), &state.manifest)?;
+            write_json(&self.shared.root.join("manifest.json"), &state.manifest)?;
         }
         Ok(json!({
             "success": true,
@@ -675,10 +762,11 @@ impl KbService {
 
     /// One document's details.
     pub fn get_document(&self, doc_name: &str) -> Result<Value, KbError> {
-        let state = self.state.lock().expect("kb state lock");
+        let state = self.shared.state.lock().expect("kb state lock");
         let document = find_document(&state.manifest, doc_name)?;
         Ok(json!({
             "success": true,
+            "id": document.id,
             "name": document.name,
             "description": document.description,
             "status": document.status,
@@ -708,17 +796,31 @@ impl KbService {
         }))
     }
 
-    /// A document's outline, split into parts when large.
+    /// A document's outline, split into parts when large (by display name).
     pub fn document_structure(&self, doc_name: &str, part: u64) -> Result<Value, KbError> {
-        let (document, tree) = {
-            let state = self.state.lock().expect("kb state lock");
-            let document = clone_document(&state.manifest, doc_name)?;
-            let tree: TreeNode = read_json(&self.document_path(&document.id, "tree.json"))?
-                .ok_or_else(|| {
-                    KbError::new("DOCUMENT_CORRUPT", "the document outline is missing")
-                })?;
-            (document, tree)
+        let document = {
+            let state = self.shared.state.lock().expect("kb state lock");
+            clone_document(&state.manifest, doc_name)?
         };
+        self.document_structure_of(&document, part)
+    }
+
+    /// A document's outline by stable document id.
+    pub fn document_structure_by_id(&self, id: &str, part: u64) -> Result<Value, KbError> {
+        let document = {
+            let state = self.shared.state.lock().expect("kb state lock");
+            clone_document_by_id(&state.manifest, id)?
+        };
+        self.document_structure_of(&document, part)
+    }
+
+    fn document_structure_of(
+        &self,
+        document: &DocumentRecord,
+        part: u64,
+    ) -> Result<Value, KbError> {
+        let tree: TreeNode = read_json(&self.document_path(&document.id, "tree.json"))?
+            .ok_or_else(|| KbError::new("DOCUMENT_CORRUPT", "the document outline is missing"))?;
         let parts = structure_parts(&tree);
         let total_parts = parts.len().max(1);
         let current = (part.max(1) as usize).min(total_parts);
@@ -764,13 +866,26 @@ impl KbService {
         }))
     }
 
-    /// Page text for a page specification.
+    /// Page text for a page specification (by display name).
     pub fn page_content(&self, doc_name: &str, pages: &str) -> Result<Value, KbError> {
-        let requested = parse_page_spec(pages)?;
         let document = {
-            let state = self.state.lock().expect("kb state lock");
+            let state = self.shared.state.lock().expect("kb state lock");
             clone_document(&state.manifest, doc_name)?
         };
+        self.page_content_of(&document, pages)
+    }
+
+    /// Page text for a page specification by stable document id.
+    pub fn page_content_by_id(&self, id: &str, pages: &str) -> Result<Value, KbError> {
+        let document = {
+            let state = self.shared.state.lock().expect("kb state lock");
+            clone_document_by_id(&state.manifest, id)?
+        };
+        self.page_content_of(&document, pages)
+    }
+
+    fn page_content_of(&self, document: &DocumentRecord, pages: &str) -> Result<Value, KbError> {
+        let requested = parse_page_spec(pages)?;
         let pages: Vec<Page> =
             read_json(&self.document_path(&document.id, "pages.json"))?.unwrap_or_default();
         let tree: Option<TreeNode> = read_json(&self.document_path(&document.id, "tree.json"))?;
@@ -797,8 +912,8 @@ impl KbService {
             )));
         }
         let by_page: HashMap<u32, &Page> = pages.iter().map(|page| (page.page, page)).collect();
-        let mut catalog = self
-            .citations
+        let citations_catalog = self.citations();
+        let mut catalog = citations_catalog
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut cited: Vec<usize> = Vec::new();
@@ -883,7 +998,10 @@ impl KbService {
 
     // ------------------------------------------------------------ ingestion
 
-    /// Extract, summarize, and index one file.
+    /// Extract, summarize, and index one file through the calling tool's host
+    /// permission checks. Core-level callers (Library UI, reindex) use
+    /// [`KbService::index_file`] only after applying their own workspace file
+    /// boundary checks.
     pub async fn index_document(&self, ctx: &ToolContext, args: Value) -> Result<Value, KbError> {
         let path = args
             .get("path")
@@ -898,7 +1016,7 @@ impl KbService {
         })?;
         let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
         {
-            let state = self.state.lock().expect("kb state lock");
+            let state = self.shared.state.lock().expect("kb state lock");
             validate_metadata(&metadata, &state.schema)?;
         }
         let requested_name = args
@@ -906,13 +1024,7 @@ impl KbService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                Path::new(path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_owned())
-            });
+            .map(str::to_owned);
         let absolute = ctx.host.absolute_path(path);
         let file_info = ctx.host.file_info(path).await.map_err(|error| {
             KbError::new(
@@ -923,12 +1035,65 @@ impl KbService {
         if !file_info.is_file {
             return Err(KbError::invalid(format!("{path} is not a file")));
         }
+        let _ = kind;
+        self.index_file(IndexFileRequest {
+            absolute_path: absolute,
+            requested_name,
+            metadata,
+            cancel: ctx.cancel.clone(),
+            existing_id: None,
+            source_path: None,
+        })
+        .await
+    }
 
-        let extracted = self
-            .extractor
-            .extract(&absolute, kind, &self.runtime)
-            .await?;
-        let cancel = ctx.cancel.clone();
+    /// Shared authorized indexing entry. The caller has already validated the
+    /// absolute path against its trust boundary (tool host or workspace).
+    /// When `existing_id` is set the document id and display name are kept and
+    /// the old files/index are only replaced after extraction and summaries
+    /// succeed; a concurrent delete wins and the late write does not resurrect
+    /// the record.
+    pub(crate) async fn index_file(&self, request: IndexFileRequest) -> Result<Value, KbError> {
+        let kind = DocKind::from_path(&request.absolute_path).ok_or_else(|| {
+            KbError::invalid(format!(
+                "unsupported document type for {}; use PDF, Markdown, text, DOCX, or PPTX",
+                request.absolute_path.display()
+            ))
+        })?;
+        let metadata = match request.metadata {
+            Value::Null => json!({}),
+            value => value,
+        };
+        if !metadata.is_object() {
+            return Err(KbError::invalid("metadata must be an object"));
+        }
+        {
+            let state = self.shared.state.lock().expect("kb state lock");
+            validate_metadata(&metadata, &state.schema)?;
+        }
+        let requested_name = request
+            .requested_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                request
+                    .absolute_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into())
+            });
+        let (extractor, runtime_paths) = (self.extractor(), self.runtime_paths());
+        let extracted = extractor
+            .extract(&request.absolute_path, kind, &runtime_paths)
+            .await
+            .map_err(|error| {
+                if error.code == "DOCUMENT_EXTRACT_FAILED" || error.code == "RUNTIME_UNAVAILABLE" {
+                    KbError::new("EXTRACT_FAILED", error.message)
+                } else {
+                    error
+                }
+            })?;
+        let cancel = request.cancel.clone();
         let (pages, mut tree) = match kind {
             DocKind::Markdown | DocKind::Text => {
                 let text = extracted.text.unwrap_or_default();
@@ -976,16 +1141,29 @@ impl KbService {
 
         let page_count = pages.len() as u32;
 
-        let mut state = self.state.lock().expect("kb state lock");
+        let mut state = self.shared.state.lock().expect("kb state lock");
         validate_metadata(&metadata, &state.schema)?;
-        let (id, name) = self.persist_document(
-            &mut state,
-            &requested_name,
-            &pages,
-            &tree,
-            description,
-            &metadata,
-        )?;
+        let (id, name) = if let Some(existing_id) = request.existing_id.as_deref() {
+            self.replace_document(
+                &mut state,
+                existing_id,
+                &pages,
+                &tree,
+                description,
+                &metadata,
+                request.source_path.clone(),
+            )?
+        } else {
+            self.persist_document(
+                &mut state,
+                &requested_name,
+                &pages,
+                &tree,
+                description,
+                &metadata,
+                request.source_path.clone(),
+            )?
+        };
         Ok(json!({
             "success": true,
             "id": id,
@@ -1029,7 +1207,7 @@ impl KbService {
         let (pages, mut tree) = build_markdown_tree(name, markdown);
         assign_node_ids(&mut tree);
         tree.summary = description.clone();
-        let mut state = self.state.lock().expect("kb state lock");
+        let mut state = self.shared.state.lock().expect("kb state lock");
         if state.schema.fields.is_empty() {
             if let Some(object) = metadata.as_object() {
                 for key in object.keys() {
@@ -1042,7 +1220,10 @@ impl KbService {
                     );
                 }
                 if !state.schema.fields.is_empty() {
-                    write_json(&self.root.join("metadata_schema.json"), &state.schema)?;
+                    write_json(
+                        &self.shared.root.join("metadata_schema.json"),
+                        &state.schema,
+                    )?;
                 }
             }
         }
@@ -1055,6 +1236,7 @@ impl KbService {
             &tree,
             description.clone(),
             &metadata,
+            None,
         )?;
         Ok(json!({
             "success": true,
@@ -1076,6 +1258,7 @@ impl KbService {
         tree: &TreeNode,
         description: String,
         metadata: &Value,
+        source_path: Option<String>,
     ) -> Result<(String, String), KbError> {
         let id = format!("kb-{}", uuid::Uuid::new_v4());
         let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -1089,21 +1272,273 @@ impl KbService {
             created_at,
             page_count,
             metadata: metadata_object(metadata),
+            source_path,
         };
-        let dir = self.root.join("docs").join(&id);
+        let dir = self.shared.root.join("docs").join(&id);
         std::fs::create_dir_all(&dir).map_err(|error| {
             KbError::new(
                 "KB_WRITE_FAILED",
                 format!("cannot create {}: {error}", dir.display()),
             )
         })?;
-        write_json(&dir.join("pages.json"), &pages)?;
-        write_json(&dir.join("tree.json"), tree)?;
-        write_json(&dir.join("doc.json"), &record)?;
+        if let Err(error) = write_json(&dir.join("pages.json"), &pages)
+            .and_then(|_| write_json(&dir.join("tree.json"), tree))
+            .and_then(|_| write_json(&dir.join("doc.json"), &record))
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(error);
+        }
         insert_fts(&state.conn, &record, tree, pages)?;
         state.manifest.documents.push(record);
-        write_json(&self.root.join("manifest.json"), &state.manifest)?;
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.documents.pop();
+            let _ = state
+                .conn
+                .execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id]);
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(error);
+        }
         Ok((id, name))
+    }
+
+    /// Replace one existing document keeping its opaque id and display name.
+    /// New files are staged first so extraction/summary/index failures leave
+    /// the old document, outline and pages intact.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_document(
+        &self,
+        state: &mut State,
+        id: &str,
+        pages: &[Page],
+        tree: &TreeNode,
+        description: String,
+        metadata: &Value,
+        source_path: Option<String>,
+    ) -> Result<(String, String), KbError> {
+        let Some(index) = state
+            .manifest
+            .documents
+            .iter()
+            .position(|document| document.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("document {id} no longer exists"),
+            ));
+        };
+        let existing = state.manifest.documents[index].clone();
+        let record = DocumentRecord {
+            id: existing.id.clone(),
+            name: existing.name.clone(),
+            description,
+            status: completed_status(),
+            created_at: existing.created_at.clone(),
+            page_count: pages.len() as u32,
+            metadata: metadata_object(metadata),
+            source_path: source_path.or(existing.source_path.clone()),
+        };
+        let docs_root = self.shared.root.join("docs");
+        std::fs::create_dir_all(&docs_root).map_err(|error| {
+            KbError::new(
+                "KB_WRITE_FAILED",
+                format!("cannot create {}: {error}", docs_root.display()),
+            )
+        })?;
+        let temp = docs_root.join(format!(".new-{id}-{}", uuid::Uuid::new_v4().simple()));
+        let target = docs_root.join(id);
+        let backup = docs_root.join(format!(".old-{id}-{}", uuid::Uuid::new_v4().simple()));
+        let write_staged = || -> Result<(), KbError> {
+            std::fs::create_dir_all(&temp).map_err(|error| {
+                KbError::new(
+                    "KB_WRITE_FAILED",
+                    format!("cannot create {}: {error}", temp.display()),
+                )
+            })?;
+            write_json(&temp.join("pages.json"), &pages)?;
+            write_json(&temp.join("tree.json"), tree)?;
+            write_json(&temp.join("doc.json"), &record)?;
+            Ok(())
+        };
+        if let Err(error) = write_staged() {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(error);
+        }
+        // Capture the previous files for rollback if FTS/manifest commit fails.
+        let old_tree: Option<TreeNode> = read_json(&target.join("tree.json"))?;
+        let old_pages: Vec<Page> = read_json(&target.join("pages.json"))?.unwrap_or_default();
+        let had_target = target.exists();
+        let restore_files = || {
+            let _ = std::fs::remove_dir_all(&target);
+            if had_target {
+                let _ = std::fs::rename(&backup, &target);
+            }
+        };
+        if had_target {
+            if let Err(error) = std::fs::rename(&target, &backup) {
+                let _ = std::fs::remove_dir_all(&temp);
+                return Err(KbError::new(
+                    "KB_WRITE_FAILED",
+                    format!("cannot stage existing document: {error}"),
+                ));
+            }
+        }
+        if let Err(error) = std::fs::rename(&temp, &target) {
+            restore_files();
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(KbError::new(
+                "KB_WRITE_FAILED",
+                format!("cannot commit document files: {error}"),
+            ));
+        }
+        let fts_result = (|| -> Result<(), KbError> {
+            let tx = state
+                .conn
+                .unchecked_transaction()
+                .map_err(|error| KbError::new("KB_WRITE_FAILED", error.to_string()))?;
+            tx.execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id])
+                .map_err(|error| KbError::new("KB_WRITE_FAILED", error.to_string()))?;
+            insert_fts(&tx, &record, tree, pages)?;
+            tx.commit()
+                .map_err(|error| KbError::new("KB_WRITE_FAILED", error.to_string()))
+        })();
+        if let Err(error) = fts_result {
+            restore_files();
+            return Err(error);
+        }
+        state.manifest.documents[index] = record.clone();
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.documents[index] = existing.clone();
+            restore_files();
+            let _ = state
+                .conn
+                .execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id]);
+            if let Some(old_tree) = old_tree {
+                let _ = insert_fts(&state.conn, &existing, &old_tree, &old_pages);
+            }
+            return Err(error);
+        }
+        if had_target {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        Ok((id.to_string(), record.name))
+    }
+
+    // --------------------------------------------------- id-based UI surface
+
+    /// One document's details by stable id.
+    pub fn document_by_id(&self, id: &str) -> Result<Value, KbError> {
+        let state = self.shared.state.lock().expect("kb state lock");
+        let document = find_document_by_id(&state.manifest, id)?;
+        Ok(json!({
+            "success": true,
+            "id": document.id,
+            "name": document.name,
+            "description": document.description,
+            "status": document.status,
+            "created_at": document.created_at,
+            "page_count": document.page_count,
+            "metadata": document.metadata,
+            "source": document.source_path,
+        }))
+    }
+
+    /// Update one document's metadata by id, validating against the schema.
+    pub fn update_metadata_by_id(&self, id: &str, metadata: Value) -> Result<Value, KbError> {
+        if !metadata.is_object() {
+            return Err(KbError::invalid("metadata must be an object"));
+        }
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        validate_metadata(&metadata, &state.schema)?;
+        let Some(index) = state
+            .manifest
+            .documents
+            .iter()
+            .position(|document| document.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("document {id} not found"),
+            ));
+        };
+        let old = state.manifest.documents[index].clone();
+        let mut record = old.clone();
+        record.metadata = metadata_object(&metadata);
+        write_json(&self.document_path(id, "doc.json"), &record)?;
+        state.manifest.documents[index] = record.clone();
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.documents[index] = old;
+            return Err(error);
+        }
+        Ok(json!({
+            "success": true,
+            "id": record.id,
+            "name": record.name,
+            "metadata": record.metadata,
+        }))
+    }
+
+    /// Delete one document by id. Only KB records and the search index are
+    /// removed; source files are never touched.
+    pub fn delete_document_by_id(&self, id: &str) -> Result<Value, KbError> {
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        let Some(index) = state
+            .manifest
+            .documents
+            .iter()
+            .position(|document| document.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("document {id} not found"),
+            ));
+        };
+        let dir = self.shared.root.join("docs").join(id);
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(KbError::new(
+                    "KB_WRITE_FAILED",
+                    format!("cannot remove document files: {error}"),
+                ));
+            }
+        }
+        state
+            .conn
+            .execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id])
+            .map_err(|error| KbError::new("KB_WRITE_FAILED", error.to_string()))?;
+        let removed = state.manifest.documents.remove(index);
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.documents.insert(index, removed);
+            return Err(error);
+        }
+        Ok(json!({
+            "success": true,
+            "id": id,
+            "deleted": true,
+        }))
+    }
+
+    /// Preview which metadata values a schema replacement would prune.
+    pub fn preview_schema_change(&self, fields: Value) -> Result<Value, KbError> {
+        let schema = parse_metadata_schema(&fields)?;
+        let state = self.shared.state.lock().expect("kb state lock");
+        let mut pruning = Vec::new();
+        for document in &state.manifest.documents {
+            for (key, value) in &document.metadata {
+                if !schema_accepts(&schema, key, value) {
+                    pruning.push(json!({
+                        "id": document.id,
+                        "name": document.name,
+                        "field": key,
+                        "value": value,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "success": true,
+            "prunedCount": pruning.len(),
+            "pruned": pruning,
+        }))
     }
 
     /// Delete documents by name.
@@ -1111,7 +1546,7 @@ impl KbService {
         if doc_names.is_empty() {
             return Err(KbError::invalid("doc_names must be a non-empty array"));
         }
-        let mut state = self.state.lock().expect("kb state lock");
+        let mut state = self.shared.state.lock().expect("kb state lock");
         let mut results = Vec::new();
         let mut removed_ids = Vec::new();
         for name in doc_names {
@@ -1126,7 +1561,7 @@ impl KbService {
                 results.push(json!({ "doc_name": name, "status": "not_found" }));
                 continue;
             };
-            let dir = self.root.join("docs").join(&id);
+            let dir = self.shared.root.join("docs").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&dir) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     results.push(json!({
@@ -1150,7 +1585,7 @@ impl KbService {
                 .manifest
                 .documents
                 .retain(|document| !removed_ids.contains(&document.id));
-            write_json(&self.root.join("manifest.json"), &state.manifest)?;
+            write_json(&self.shared.root.join("manifest.json"), &state.manifest)?;
         }
         let deleted = results
             .iter()
@@ -1252,15 +1687,21 @@ impl KbService {
         prompt: &str,
         cancel: Option<CancellationToken>,
     ) -> Result<String, KbError> {
-        let mut options = GenerateOptions::new(self.route.id.clone(), self.profile.id.clone());
+        let (llm, route, profile) = {
+            let deps = self
+                .deps
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (deps.llm.clone(), deps.route.clone(), deps.profile.clone())
+        };
+        let mut options = GenerateOptions::new(route.id.clone(), profile.id.clone());
         options.messages = vec![Message::user(prompt)];
         options.max_tokens = Some(400);
         options.temperature = Some(0.2);
         options.cancel = cancel.clone();
         options.purpose = Some("knowledge-base-summary".into());
-        let mut stream = self
-            .llm
-            .stream(&self.route, &self.profile, options)
+        let mut stream = llm
+            .stream(&route, &profile, options)
             .await
             .map_err(|error| KbError::new("SUMMARY_FAILED", error.to_string()))?;
         let mut text = String::new();
@@ -1291,7 +1732,7 @@ impl KbService {
     }
 
     fn document_path(&self, id: &str, name: &str) -> PathBuf {
-        self.root.join("docs").join(id).join(name)
+        self.shared.root.join("docs").join(id).join(name)
     }
 }
 
@@ -1374,8 +1815,48 @@ pub fn page_peek(data_dir: &Path, doc_id: &str, page_no: u32) -> Result<Value, K
 // ---------------------------------------------------------------------------
 // document lookup and presentation
 
+fn parse_metadata_schema(fields: &Value) -> Result<MetadataSchema, KbError> {
+    let Some(object) = fields.as_object() else {
+        return Err(KbError::invalid("fields must be an object"));
+    };
+    let mut schema = MetadataSchema::default();
+    for (name, spec) in object {
+        if name.trim().is_empty() {
+            return Err(KbError::invalid("metadata field names cannot be empty"));
+        }
+        let Some(spec) = spec.as_object() else {
+            return Err(KbError::invalid(format!(
+                "field {name} must be an object with a type"
+            )));
+        };
+        let kind = spec
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KbError::invalid(format!("field {name} needs a type")))?;
+        if !matches!(kind, "string" | "number" | "boolean") {
+            return Err(KbError::invalid(format!(
+                "field {name} type must be string, number, or boolean"
+            )));
+        }
+        let description = spec
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        schema.fields.insert(
+            name.clone(),
+            MetadataField {
+                kind: kind.to_owned(),
+                description,
+            },
+        );
+    }
+    Ok(schema)
+}
+
 fn completed_document(document: &DocumentRecord) -> Value {
-    json!({
+    let mut value = json!({
+        "id": document.id,
         "name": document.name,
         "description": if document.description.is_empty() {
             "No description provided".to_owned()
@@ -1386,7 +1867,13 @@ fn completed_document(document: &DocumentRecord) -> Value {
         "created_at": document.created_at,
         "page_count": document.page_count,
         "metadata": document.metadata,
-    })
+    });
+    if let Some(source) = &document.source_path {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("source".into(), json!(source));
+        }
+    }
+    value
 }
 
 fn document_listing(document: &DocumentRecord) -> Value {
@@ -1413,6 +1900,21 @@ fn find_document<'a>(
 
 fn clone_document(manifest: &Manifest, doc_name: &str) -> Result<DocumentRecord, KbError> {
     find_document(manifest, doc_name).cloned()
+}
+
+fn find_document_by_id<'a>(
+    manifest: &'a Manifest,
+    id: &str,
+) -> Result<&'a DocumentRecord, KbError> {
+    manifest
+        .documents
+        .iter()
+        .find(|document| document.id == id)
+        .ok_or_else(|| KbError::new("NOT_FOUND", format!("document {id} not found")))
+}
+
+fn clone_document_by_id(manifest: &Manifest, id: &str) -> Result<DocumentRecord, KbError> {
+    find_document_by_id(manifest, id).cloned()
 }
 
 fn not_found(manifest: &Manifest, doc_name: &str) -> KbError {
@@ -2474,6 +2976,84 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), KbError> {
 }
 
 #[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+    use xgrass_harness::host::RuntimePaths;
+    use xgrass_harness::llm::{ContentBlock, LlmAdapter, LlmError, LlmStream};
+
+    pub(crate) struct KbTestSupport {
+        data_dir: PathBuf,
+    }
+
+    struct FixedLlm;
+
+    #[async_trait]
+    impl LlmAdapter for FixedLlm {
+        fn api(&self) -> &'static str {
+            "fixed-test"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            _options: GenerateOptions,
+        ) -> Result<LlmStream, LlmError> {
+            let chunks = vec![
+                StreamChunk::BlockStart {
+                    index: 0,
+                    block_type: "text".into(),
+                },
+                StreamChunk::TextDelta {
+                    index: 0,
+                    text: "Short description".into(),
+                },
+                StreamChunk::BlockEnd {
+                    index: 0,
+                    block: ContentBlock::text("done"),
+                },
+                StreamChunk::Finish {
+                    reason: FinishReason::Stop,
+                    replay_state: None,
+                },
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    impl KbTestSupport {
+        pub(crate) fn new(data_dir: &Path) -> Self {
+            Self {
+                data_dir: data_dir.to_path_buf(),
+            }
+        }
+
+        pub(crate) fn markdown_service(&self) -> KbService {
+            let mut llm = LlmRuntime::new();
+            llm.register(Arc::new(FixedLlm));
+            KbService::new(KbConfig {
+                data_dir: self.data_dir.clone(),
+                runtime: Arc::new(RuntimePaths::default()),
+                llm: Arc::new(llm),
+                route: ProviderRoute {
+                    id: "fixed-test".into(),
+                    api: "fixed-test".into(),
+                    base_url: "https://fixed.invalid".into(),
+                    ..Default::default()
+                },
+                profile: ModelProfile {
+                    id: "fixed-model".into(),
+                    ..Default::default()
+                },
+                extractor: Arc::new(PythonExtractor),
+                citations: Arc::new(Mutex::new(CitationCatalog::default())),
+            })
+            .unwrap()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
@@ -2808,7 +3388,7 @@ mod tests {
 
         // Same-name records resolve to the newest one.
         {
-            let mut state = kb.state.lock().unwrap();
+            let mut state = kb.shared.state.lock().unwrap();
             state.manifest.documents.push(DocumentRecord {
                 id: "kb-old".into(),
                 name: "legacy.md".into(),
@@ -2817,6 +3397,7 @@ mod tests {
                 created_at: "2020-01-01T00:00:00.000Z".into(),
                 page_count: 1,
                 metadata: BTreeMap::new(),
+                source_path: None,
             });
             state.manifest.documents.push(DocumentRecord {
                 id: "kb-new".into(),
@@ -2826,6 +3407,7 @@ mod tests {
                 created_at: "2024-01-01T00:00:00.000Z".into(),
                 page_count: 2,
                 metadata: BTreeMap::new(),
+                source_path: None,
             });
         }
         let document = kb.get_document("legacy.md").unwrap();
@@ -3158,5 +3740,57 @@ mod tests {
         );
         assert_eq!(kb.get_document("gone.md").unwrap_err().code, "NOT_FOUND");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reindex_failure_keeps_old_data_and_delete_wins_over_late_write() {
+        let root = temp_dir();
+        write_file(&root, "a.md", "# A\n\nalpha content\n");
+        let kb = markdown_service(&root);
+        let ctx = context(&root);
+        let created = kb
+            .index_document(&ctx, json!({ "path": "a.md" }))
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let before = kb.page_content_by_id(&id, "1").unwrap();
+        let before_text = before["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(before_text.contains("alpha content"));
+
+        // Extraction failure during reindex leaves the old document intact.
+        let failed = kb
+            .index_file(IndexFileRequest {
+                absolute_path: root.join("missing.md"),
+                requested_name: None,
+                metadata: json!({}),
+                cancel: None,
+                existing_id: Some(id.clone()),
+                source_path: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(failed.code, "DOCUMENT_READ_FAILED");
+        let after_failure = kb.page_content_by_id(&id, "1").unwrap();
+        assert_eq!(after_failure["content"][0]["text"], before_text);
+        assert_eq!(kb.document_by_id(&id).unwrap()["id"], id);
+
+        // A delete that lands during/after extraction cannot be resurrected by
+        // a late reindex commit for the deleted id.
+        write_file(&root, "b.md", "# B\n\nbeta content\n");
+        kb.delete_document_by_id(&id).unwrap();
+        let late = kb
+            .index_file(IndexFileRequest {
+                absolute_path: root.join("b.md"),
+                requested_name: None,
+                metadata: json!({}),
+                cancel: None,
+                existing_id: Some(id.clone()),
+                source_path: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(late.code, "NOT_FOUND");
+        assert!(kb.document_by_id(&id).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

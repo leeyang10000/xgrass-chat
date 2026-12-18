@@ -80,6 +80,9 @@ pub(crate) async fn start_locked(
             .cloned()
             .ok_or_else(|| AppError::not_found(key))?
     };
+    if app.manifest.host.any() {
+        ensure_trusted_host_app(inner, &app)?;
+    }
     if inner
         .running
         .lock()
@@ -113,8 +116,103 @@ pub(crate) async fn start_locked(
     inner.errors.lock().expect("errors lock").remove(key);
     crate::activity::begin_run(inner, key);
     crate::catalog::issue_pty_access(inner, key);
+    crate::catalog::issue_host_access(inner, key);
     emit_state(inner, &app, AppStatus::Running, None);
     Ok(app.summary(AppStatus::Running, None))
+}
+
+/// Runtime trust check for host-capable apps: host permissions are reserved
+/// for bundled built-in apps owned by this host. A manifest with host flags
+/// that is not a trusted release built-in must never start, even if it was
+/// manually placed in the release root.
+fn ensure_trusted_host_app(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Result<(), AppError> {
+    if app.channel != crate::types::AppChannel::Release
+        || app.task_id.is_some()
+        || app.key.task_id().is_some()
+    {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "app {} declares host capabilities, which only bundled built-in release apps may use",
+                app.key
+            ),
+        ));
+    }
+    if !app.builtin {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "app {} declares host capabilities but is not a trusted built-in app",
+                app.key
+            ),
+        ));
+    }
+    if !inner.trusted_builtin_ids.contains(&app.manifest.id) {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "app {} declares host capabilities but is not in the bundled built-in app list",
+                app.key
+            ),
+        ));
+    }
+    let config = inner.config.read().expect("app config lock").clone();
+    let release_root = std::fs::canonicalize(&config.release_root).map_err(|error| {
+        AppError::io(
+            format!("resolve release root {}", config.release_root.display()),
+            error,
+        )
+    })?;
+    let root_dir = std::fs::canonicalize(&app.root_dir)
+        .map_err(|error| AppError::io("resolve app root", error))?;
+    if !root_dir.starts_with(&release_root) || root_dir == release_root {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            format!("app {} root is outside the release root", app.key),
+        ));
+    }
+    let Some(dir_name) = root_dir.file_name().and_then(|name| name.to_str()) else {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!("app {} root has no valid id directory", app.key),
+        ));
+    };
+    if dir_name != app.manifest.id {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "app {} directory {dir_name:?} does not match manifest id",
+                app.key
+            ),
+        ));
+    }
+    if !crate::catalog::builtin_marker_valid(&root_dir, &app.manifest.id) {
+        return Err(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "app {} lacks a valid built-in marker for host capabilities",
+                app.key
+            ),
+        ));
+    }
+    // Every host MCP server must match a declared capability kind.
+    for server in &app.manifest.mcp {
+        if server.command.trim() == "host" {
+            let Some(kind) = crate::host::HostKind::from_mcp_name(&server.name) else {
+                return Err(AppError::invalid_manifest(format!(
+                    "app {} host MCP server {:?} is not a host capability kind",
+                    app.key, server.name
+                )));
+            };
+            if !app.manifest.host.allows(kind) {
+                return Err(AppError::invalid_manifest(format!(
+                    "app {} host MCP server {:?} is not declared",
+                    app.key, server.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn start_inner(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Result<(), AppError> {
@@ -554,8 +652,18 @@ pub(crate) async fn stop_locked(
     if let Some(host) = inner.pty.read().expect("pty host lock").clone() {
         host.close_app(&key.as_string());
     }
+    if let Some(host) = inner
+        .browser_host
+        .read()
+        .expect("browser host lock")
+        .clone()
+    {
+        host.close_app(&key.as_string());
+    }
     crate::activity::end_run(inner, key);
     crate::catalog::revoke_pty_access(inner, key);
+    crate::catalog::revoke_host_access(inner, key);
+    crate::catalog::clear_focus(inner, key);
     inner.errors.lock().expect("errors lock").remove(key);
     let Some(app) = app else {
         return Err(AppError::not_found(key));
@@ -570,6 +678,11 @@ pub(crate) async fn stop_all_locked(inner: &Arc<ManagerInner>) {
         running.drain().collect()
     };
     let pty_host = inner.pty.read().expect("pty host lock").clone();
+    let browser_host = inner
+        .browser_host
+        .read()
+        .expect("browser host lock")
+        .clone();
     for (key, mut running) in entries {
         while let Some(mut process) = running.processes.pop() {
             kill_process(&mut process).await;
@@ -577,11 +690,20 @@ pub(crate) async fn stop_all_locked(inner: &Arc<ManagerInner>) {
         if let Some(host) = &pty_host {
             host.close_app(&key.as_string());
         }
+        if let Some(host) = &browser_host {
+            host.close_app(&key.as_string());
+        }
         crate::activity::end_run(inner, &key);
         crate::catalog::revoke_pty_access(inner, &key);
+        crate::catalog::revoke_host_access(inner, &key);
+        crate::catalog::clear_focus(inner, &key);
     }
     crate::activity::clear_all(inner);
     crate::catalog::clear_pty_access(inner);
+    crate::catalog::clear_all_host_state(inner);
+    if let Some(host) = browser_host {
+        host.shutdown();
+    }
     inner.errors.lock().expect("errors lock").clear();
 }
 
