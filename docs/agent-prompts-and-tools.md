@@ -373,7 +373,7 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 - 浏览器开启：伪工具 `browser`
 - 桌面控制开启：伪工具 `cua`
 
-> 注意：默认 worker 列表**不包含** `memory`、`user_terminal_list`、`user_terminal_read`；如需使用由 lead 在 class 蓝图中显式加入。
+> 注意：默认 worker 列表**不包含** `memory`；如需使用由 lead 在 class 蓝图中显式加入。
 
 #### 3.7.2 内置工具（静态，可被白名单筛选）
 
@@ -418,8 +418,6 @@ terminal_open, terminal_list, terminal_read, terminal_send, terminal_signal, ter
 | `terminal_send` | 向持久终端发送文本（默认回车并等待） | 终端 id、文本、后台模式等 |
 | `terminal_signal` | 向前台进程组发送允许的信号 | 终端 id、信号 |
 | `terminal_close` | 关闭持久终端并等待进程树退出 | 终端 id |
-| `user_terminal_list` | 列出用户侧边栏终端 | 无；**不在默认白名单** |
-| `user_terminal_read` | 读取用户终端屏幕内容 | 终端 id；**不在默认白名单** |
 | `list_mcp_resources` | 列出 MCP server 的资源 | `server`, `cursor?` |
 | `list_mcp_resource_templates` | 列出 MCP 资源 URI 模板 | `server`, `cursor?` |
 | `read_mcp_resource` | 按 URI 读取 MCP 资源 | `server`, `uri` |
@@ -517,7 +515,7 @@ Worker 与 lead 共用 `AgentLoop` 的以下行为（`crates/xgrass-harness/src/
 | Plan mode / todo 工具与 `plan_policy_section` | `crates/xgrass-harness/src/plan_todo.rs` |
 | skill 注入与 `skill` 工具 | `crates/xgrass-harness/src/skills.rs` |
 | MCP 动态工具、资源工具与 allowlist gate | `crates/xgrass-harness/src/mcp.rs` |
-| 持久终端 / 用户终端工具 | `crates/xgrass-harness/src/pty.rs` |
+| 持久终端工具 | `crates/xgrass-harness/src/pty.rs` |
 | Browser / CUA 能力常量与保留名称 | `crates/xgrass-core/src/capability.rs` |
 | Browser 工具过滤与任务浏览器 | `crates/xgrass-core/src/browser.rs` |
 | Desktop control 工具过滤与同意 gate | `crates/xgrass-core/src/cua.rs` |

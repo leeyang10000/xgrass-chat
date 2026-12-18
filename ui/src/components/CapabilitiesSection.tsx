@@ -9,9 +9,11 @@ import { SettingsSwitch } from "./SettingsSwitch";
  * Everything here is off by default and only ever reaches workers.
  */
 export function CapabilitiesSection({
+  pane,
   settings,
   onSaved,
 }: {
+  pane: "browser" | "desktop";
   settings: SettingsView;
   onSaved: (settings: SettingsView) => void;
 }) {
@@ -172,12 +174,10 @@ export function CapabilitiesSection({
 
   return (
     <div className="settings-form">
-      <section className="settings-section">
-        <h3 className="settings-section-title">
-          {t("settings.capabilities.title")}
-        </h3>
-        <p className="settings-hint">{t("settings.capabilities.hint")}</p>
+      <p className="settings-hint">{t("settings.capabilities.hint")}</p>
 
+      {pane === "browser" ? (
+      <section className="settings-section">
         <div className="settings-row">
           <div className="settings-row-text">
             <h3 className="settings-row-title">
@@ -337,7 +337,7 @@ export function CapabilitiesSection({
           </>
         ) : null}
       </section>
-
+      ) : (
       <section className="settings-section">
         <div className="settings-row">
           <div className="settings-row-text">
@@ -483,6 +483,7 @@ export function CapabilitiesSection({
           </>
         ) : null}
       </section>
+      )}
 
       {error ? <div className="settings-error">{error}</div> : null}
       {notice ? <p className="settings-hint settings-notice">{notice}</p> : null}

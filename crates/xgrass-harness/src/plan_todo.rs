@@ -145,8 +145,6 @@ pub const PLAN_READ_ONLY_TOOLS: &[&str] = &[
     "job_output",
     "terminal_list",
     "terminal_read",
-    "user_terminal_list",
-    "user_terminal_read",
     "schedule_list",
     "schedule_view",
     "list_mcp_resources",

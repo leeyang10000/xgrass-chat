@@ -209,63 +209,6 @@ fn chat_answer_plan_review(
 }
 
 #[tauri::command]
-fn chat_user_terminal_list(state: State<'_, AppState>) -> Value {
-    state.service.user_terminal_list()
-}
-
-#[tauri::command]
-fn chat_user_terminal_create(
-    state: State<'_, AppState>,
-    name: Option<String>,
-) -> Result<Value, String> {
-    state.service.user_terminal_create(name)
-}
-
-#[tauri::command]
-fn chat_user_terminal_input(
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-) -> Result<(), String> {
-    state.service.user_terminal_input(&id, &text)
-}
-
-#[tauri::command]
-fn chat_user_terminal_write(
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-) -> Result<(), String> {
-    state.service.user_terminal_write(&id, &text)
-}
-
-#[tauri::command]
-fn chat_user_terminal_read(
-    state: State<'_, AppState>,
-    id: String,
-    lines: Option<usize>,
-) -> Result<Value, String> {
-    state
-        .service
-        .user_terminal_read(&id, lines.unwrap_or(500).clamp(1, 4000))
-}
-
-#[tauri::command]
-fn chat_user_terminal_snapshot(state: State<'_, AppState>, id: String) -> Result<Value, String> {
-    state.service.user_terminal_snapshot(&id)
-}
-
-#[tauri::command]
-fn chat_user_terminal_resize(
-    state: State<'_, AppState>,
-    id: String,
-    cols: u16,
-    rows: u16,
-) -> Result<(), String> {
-    state.service.user_terminal_resize(&id, cols, rows)
-}
-
-#[tauri::command]
 async fn chat_workspace_entries(
     state: State<'_, AppState>,
     query: Option<String>,
@@ -275,11 +218,6 @@ async fn chat_workspace_entries(
         .service
         .workspace_entries(query.unwrap_or_default(), limit.unwrap_or(50))
         .await
-}
-
-#[tauri::command]
-fn chat_user_terminal_close(state: State<'_, AppState>, id: String) {
-    state.service.user_terminal_close(&id)
 }
 
 #[tauri::command]
@@ -1695,14 +1633,6 @@ fn main() {
             chat_cancel_question,
             chat_set_mode,
             chat_answer_plan_review,
-            chat_user_terminal_list,
-            chat_user_terminal_create,
-            chat_user_terminal_input,
-            chat_user_terminal_write,
-            chat_user_terminal_read,
-            chat_user_terminal_snapshot,
-            chat_user_terminal_resize,
-            chat_user_terminal_close,
             chat_workspace_entries,
             chat_history,
             chat_history_older,

@@ -34,8 +34,7 @@ use xgrass_harness::plan_todo::{
     PlanReviewOutcome, PlanReviewer, TodoBackend, TodoItem, TodoStatus, TodoWriteTool,
 };
 use xgrass_harness::pty::{
-    register_terminal_tools, PtyManager, PtySession, TerminalEvent, TerminalEventSink,
-    UserTerminalPanel,
+    register_terminal_tools, PtyManager, TerminalEvent, TerminalEventSink,
 };
 use xgrass_harness::session::{
     log_path, read_session_events, AppendOptions, Session, SessionHeader, SessionStoreConfig,
@@ -391,7 +390,6 @@ struct Inner {
     /// Trailing messages (a slash skill's instructions) that must be admitted
     /// together with the queued user message once a busy run frees up.
     followups: Arc<Mutex<HashMap<String, Vec<Message>>>>,
-    ui_terminals: Arc<UserTerminalPanel>,
     wakeup_tx: mpsc::UnboundedSender<Message>,
     wakeup_rx: Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
     /// `maxConsecutiveWakes`; `None` is DSH's unbounded default.
@@ -465,9 +463,6 @@ impl ChatService {
         let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plan_reviews: PlanReviewRegistry = Arc::new(Mutex::new(HashMap::new()));
         let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
-        let ui_terminals = Arc::new(UserTerminalPanel::with_events(terminal_event_sink(
-            events.clone(),
-        )));
         let external = Arc::new(Mutex::new(Vec::new()));
         let pending_log: PendingLog = Arc::new(Mutex::new(Vec::new()));
         let after_dispatch_wait =
@@ -495,7 +490,6 @@ impl ChatService {
             approvals.clone(),
             questions.clone(),
             plan_reviews.clone(),
-            ui_terminals.clone(),
             external.clone(),
             wakeup_tx.clone(),
             session_id.clone(),
@@ -537,7 +531,6 @@ impl ChatService {
                 session_id,
                 external,
                 followups: Arc::new(Mutex::new(HashMap::new())),
-                ui_terminals,
                 wakeup_tx,
                 wakeup_rx: Mutex::new(Some(wakeup_rx)),
                 wake_budget: read_wake_budget(),
@@ -1394,7 +1387,6 @@ impl ChatService {
             self.inner.approvals.clone(),
             self.inner.questions.clone(),
             self.inner.plan_reviews.clone(),
-            self.inner.ui_terminals.clone(),
             self.inner.external.clone(),
             self.inner.wakeup_tx.clone(),
             self.inner.session_id.clone(),
@@ -1415,8 +1407,7 @@ impl ChatService {
             .map_err(|error| format!("代理设置无效：{error}"))?;
         Settings::save(&self.inner.db, &settings)?;
         // Agent PTYs cannot change confinement while running, so none may
-        // outlive the access mode they were opened under. The user panel is a
-        // separate registry and keeps running.
+        // outlive the access mode they were opened under.
         let previous = self.inner.runtime.read().expect("runtime lock").pty.clone();
         previous.shutdown();
         *self.inner.runtime.write().expect("runtime lock") = runtime;
@@ -2072,110 +2063,6 @@ impl ChatService {
     pub fn mode(&self) -> Value {
         let runtime = self.inner.runtime.read().expect("runtime lock");
         mode_view(runtime.plan.projection())
-    }
-
-    pub fn user_terminal_list(&self) -> Value {
-        let mut terminals: Vec<Value> = self
-            .inner
-            .ui_terminals
-            .list()
-            .iter()
-            .map(|session| user_terminal_view(session, "user"))
-            .collect();
-        // Agent-owned `terminal_*` sessions share the panel. They stay
-        // read-only until the user's first keypress takes them over.
-        let runtime = self.inner.runtime.read().expect("runtime lock");
-        for session in runtime.pty.list() {
-            if session.is_alive() {
-                terminals.push(user_terminal_view(&session, "agent"));
-            }
-        }
-        json!({ "terminals": terminals })
-    }
-
-    pub fn user_terminal_create(&self, name: Option<String>) -> Result<Value, String> {
-        let cwd = self
-            .inner
-            .runtime
-            .read()
-            .expect("runtime lock")
-            .config
-            .workdir
-            .clone();
-        let session = self.inner.ui_terminals.create(name.as_deref(), &cwd)?;
-        Ok(json!({ "id": session.id(), "title": session.title() }))
-    }
-
-    pub fn user_terminal_input(&self, id: &str, text: &str) -> Result<(), String> {
-        let session = self
-            .terminal_session(id)
-            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
-        // The first keypress takes over an agent-owned terminal, exactly as the
-        // panel contract promises: the agent's `terminal_send` then refuses.
-        session.take_over();
-        session.write_text(text)
-    }
-
-    /// Write an emulator-generated reply (DSR, device attributes, focus) to an
-    /// agent-owned terminal without claiming it as the user's.
-    pub fn user_terminal_write(&self, id: &str, text: &str) -> Result<(), String> {
-        let session = self
-            .terminal_session(id)
-            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
-        session.write_text(text)
-    }
-
-    pub fn user_terminal_resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let session = self
-            .terminal_session(id)
-            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
-        session.resize(cols, rows)
-    }
-
-    /// Approximate screen history for a terminal emulator opened late or after
-    /// a tab switch. The line-buffer page stays available to the model tools.
-    pub fn user_terminal_snapshot(&self, id: &str) -> Result<Value, String> {
-        let session = self
-            .terminal_session(id)
-            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
-        let mut snapshot = session.raw_snapshot();
-        if let Some(object) = snapshot.as_object_mut() {
-            object.insert("alive".into(), Value::Bool(session.is_alive()));
-        }
-        Ok(snapshot)
-    }
-
-    pub fn user_terminal_read(&self, id: &str, lines: usize) -> Result<Value, String> {
-        let session = self
-            .terminal_session(id)
-            .ok_or_else(|| format!("unknown user terminal {id:?}"))?;
-        let page = session.read(0, lines);
-        Ok(json!({
-            "text": page.text,
-            "totalLines": page.total_lines,
-            "lineBegin": page.line_begin,
-            "lineEnd": page.line_end,
-            "truncated": page.truncated,
-        }))
-    }
-
-    pub fn user_terminal_close(&self, id: &str) {
-        if self.inner.ui_terminals.get(id).is_some() {
-            // User-owned sessions detach from the panel; the shell keeps running
-            // so a reopen does not kill its state.
-            self.inner.ui_terminals.detach(id);
-            return;
-        }
-        if let Some(session) = self.inner.runtime.read().expect("runtime lock").pty.get(id) {
-            let _ = session.close();
-        }
-    }
-
-    fn terminal_session(&self, id: &str) -> Option<Arc<PtySession>> {
-        if let Some(session) = self.inner.ui_terminals.get(id) {
-            return Some(session);
-        }
-        self.inner.runtime.read().expect("runtime lock").pty.get(id)
     }
 
     /// List workspace files and folders for the composer's `@` menu.
@@ -3519,7 +3406,6 @@ async fn build_runtime(
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     plan_reviews: PlanReviewRegistry,
-    _ui_terminals: Arc<UserTerminalPanel>,
     _external: Arc<Mutex<Vec<(Message, SendMode)>>>,
     wakeup_tx: mpsc::UnboundedSender<Message>,
     session_id: Arc<Mutex<Option<String>>>,
@@ -3687,7 +3573,7 @@ async fn build_runtime(
     })
 }
 
-/// The worker toolset: yesterday's child pipeline minus memory, user terminals,
+/// The worker toolset: yesterday's child pipeline minus memory,
 /// Plan exits and the old delegation tools. Platform and feature gates apply.
 fn default_worker_tools(config: &Config, profile: &ModelProfile) -> Vec<String> {
     let mut tools: Vec<&str> = vec![
@@ -4437,18 +4323,6 @@ impl ScheduleBackend for UiScheduleBackend {
 
 fn mode_view(projection: PlanProjection) -> Value {
     json!({ "active": projection.active, "pending": projection.pending })
-}
-
-/// One row in the sidebar terminal list. Agent-owned sessions are marked so
-/// the UI can keep them read-only until the first user keypress.
-fn user_terminal_view(session: &PtySession, owner: &str) -> Value {
-    json!({
-        "id": session.id(),
-        "title": session.title(),
-        "cwd": session.cwd().to_string_lossy().replace('\\', "/"),
-        "running": session.is_alive(),
-        "owner": owner,
-    })
 }
 
 /// Search files and folders under `workdir` for the composer's `@` menu.
@@ -6682,9 +6556,6 @@ mod tests {
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plan_reviews: PlanReviewRegistry = Arc::new(Mutex::new(HashMap::new()));
-        let ui_terminals = Arc::new(UserTerminalPanel::with_events(terminal_event_sink(
-            events.clone(),
-        )));
         let (wakeup_tx, _wakeup_rx) = mpsc::unbounded_channel();
         let session_id = Arc::new(Mutex::new(Some(session_id_text.to_string())));
         let browser = Arc::new(crate::browser::BrowserRuntime::new(
@@ -6706,7 +6577,6 @@ mod tests {
             approvals,
             questions,
             plan_reviews,
-            ui_terminals,
             Arc::new(Mutex::new(Vec::new())),
             wakeup_tx,
             session_id,

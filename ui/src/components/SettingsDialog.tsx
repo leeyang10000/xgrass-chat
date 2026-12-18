@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   BookOpen,
   Bot,
+  Globe,
   Info,
   Laptop,
   Monitor,
@@ -54,7 +55,8 @@ type SettingsSection =
   | "model"
   | "search"
   | "general"
-  | "capabilities"
+  | "browser"
+  | "desktop"
   | "proxy"
   | "skills"
   | "mcp"
@@ -204,11 +206,20 @@ export function SettingsDialog({
             <button
               type="button"
               className="dialog-nav-item"
-              aria-current={section === "capabilities" ? "page" : undefined}
-              onClick={() => setSection("capabilities")}
+              aria-current={section === "browser" ? "page" : undefined}
+              onClick={() => setSection("browser")}
+            >
+              <Globe size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("settings.nav.browser")}</span>
+            </button>
+            <button
+              type="button"
+              className="dialog-nav-item"
+              aria-current={section === "desktop" ? "page" : undefined}
+              onClick={() => setSection("desktop")}
             >
               <Laptop size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.capabilities")}</span>
+              <span>{t("settings.nav.desktop")}</span>
             </button>
             <button
               type="button"
@@ -270,8 +281,9 @@ export function SettingsDialog({
                 />
               ) : section === "proxy" ? (
                 <ProxySection settings={view} onSaved={setView} />
-              ) : section === "capabilities" ? (
+              ) : section === "browser" || section === "desktop" ? (
                 <CapabilitiesSection
+                  pane={section}
                   settings={view}
                   onSaved={(next) => {
                     setView(next);

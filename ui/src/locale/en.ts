@@ -133,7 +133,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.proxy": "Proxy",
   "settings.nav.skills": "Skills",
   "settings.nav.mcp": "MCP",
-  "settings.nav.capabilities": "Browser & Desktop",
+  "settings.nav.browser": "Browser",
+  "settings.nav.desktop": "Desktop",
   "settings.capabilities.title": "Worker browser & desktop control",
   "settings.capabilities.hint":
     "These capabilities are only available to workers, never to the lead. The lead can ask a worker to use them, but cannot open a browser or control the desktop itself.",
@@ -170,7 +171,7 @@ export const en: Record<LocaleKey, string> = {
     "System Chrome/Chromium/Edge path; empty uses the bundled Chromium",
   "settings.capabilities.browser.executableHint":
     "On Linux, point this at a system Chrome/Chromium when the bundled build is missing shared libraries.",
-  "settings.capabilities.cua.title": "Desktop control",
+  "settings.capabilities.cua.title": "Desktop",
   "settings.capabilities.cua.hint":
     "Let workers observe and operate desktop applications. The desktop is exclusive, one task at a time.",
   "settings.capabilities.cua.autoApprove": "Desktop permission",
@@ -586,14 +587,6 @@ export const en: Record<LocaleKey, string> = {
   "todo.empty": "No checklist items.",
   "subagent.running": "working",
   "subagent.inactive": "idle",
-  "terminal.open": "Terminal",
-  "terminal.new": "New terminal",
-  "terminal.close": "Close terminal",
-  "terminal.empty": "No terminal yet.",
-  "terminal.placeholder": "Type a command and press Enter",
-  "terminal.send": "Send",
-  "terminal.loading": "Loading…",
-  "terminal.agent": "Agent",
   "window.minimize": "Minimize",
   "window.maximize": "Maximize",
   "window.restore": "Restore",

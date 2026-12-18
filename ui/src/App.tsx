@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { TaskCard as TaskCardModel } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Maximize2, Minimize2, Minus, Settings, Terminal, X } from "lucide-react";
+import { Maximize2, Minimize2, Minus, Settings, X } from "lucide-react";
 import { transport } from "./transport";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import {
@@ -55,7 +55,6 @@ import { TranscriptPreferencesProvider } from "./lib/presentation-context";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog } from "./components/SettingsDialog";
-import { UserTerminalPanel } from "./components/UserTerminalPanel";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
 import {
@@ -276,7 +275,6 @@ export default function App() {
   const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [terminalsOpen, setTerminalsOpen] = useState(false);
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
     DEFAULT_TRANSCRIPT_VIEW_MODE,
@@ -1742,16 +1740,6 @@ export default function App() {
           <button
             type="button"
             className="settings-trigger"
-            aria-label={t("terminal.open")}
-            title={t("terminal.open")}
-            aria-pressed={terminalsOpen}
-            onClick={() => setTerminalsOpen((value) => !value)}
-          >
-            <Terminal size={15} strokeWidth={1.5} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="settings-trigger"
             aria-label={t("app.settings")}
             title={t("app.settings")}
             aria-haspopup="dialog"
@@ -1847,11 +1835,6 @@ export default function App() {
         planActive={mode.active}
         onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
-      />
-
-      <UserTerminalPanel
-        open={terminalsOpen}
-        onClose={() => setTerminalsOpen(false)}
       />
 
       <SettingsDialog

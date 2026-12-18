@@ -597,7 +597,6 @@ export type ChatEvent =
   | { type: "mode"; active: boolean; pending: boolean }
   | { type: "todo"; todos: TodoItem[] }
   | { type: "job"; job: JobView }
-  | { type: "terminal"; session_id: string; event: string; data: Record<string, unknown> }
   | { type: "subagent"; agent: Record<string, unknown> }
   | { type: "subagent-settled"; agent: Record<string, unknown> }
   | { type: "subagent-summary"; agent: Record<string, unknown> }

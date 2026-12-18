@@ -5,7 +5,6 @@ import { applyChatFontSize, detectChatFontSize } from "./lib/chatFont";
 import { LocaleProvider } from "./lib/locale";
 import { ThemeProvider } from "./lib/theme";
 import { transport } from "./transport";
-import "@xterm/xterm/css/xterm.css";
 import "./markdown/tokens.css";
 import "./styles.css";
 

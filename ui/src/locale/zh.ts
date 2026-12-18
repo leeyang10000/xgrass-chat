@@ -134,7 +134,8 @@ export const zh = {
   "settings.nav.proxy": "代理",
   "settings.nav.skills": "技能",
   "settings.nav.mcp": "MCP",
-  "settings.nav.capabilities": "浏览器与桌面",
+  "settings.nav.browser": "浏览器",
+  "settings.nav.desktop": "桌面",
   "settings.capabilities.title": "子智能体的浏览器与桌面操作",
   "settings.capabilities.hint":
     "这些能力只给子智能体（worker），主智能体永远看不到。主智能体可以要求子智能体使用它们，但不能自己打开网页或操作桌面。",
@@ -170,7 +171,7 @@ export const zh = {
     "系统 Chrome/Chromium/Edge 路径；留空使用内置 Chromium",
   "settings.capabilities.browser.executableHint":
     "Linux 上如果内置 Chromium 缺少系统共享库，可以指向系统 Chrome/Chromium。",
-  "settings.capabilities.cua.title": "电脑操作",
+  "settings.capabilities.cua.title": "桌面",
   "settings.capabilities.cua.hint":
     "允许子智能体观察并操作桌面应用。桌面同一时刻只交给一个任务。",
   "settings.capabilities.cua.autoApprove": "桌面操作授权",
@@ -586,14 +587,6 @@ export const zh = {
   "todo.empty": "暂无清单项。",
   "subagent.running": "运行中",
   "subagent.inactive": "空闲",
-  "terminal.open": "终端",
-  "terminal.new": "新建终端",
-  "terminal.close": "关闭终端",
-  "terminal.empty": "还没有终端。",
-  "terminal.placeholder": "输入命令后回车",
-  "terminal.send": "发送",
-  "terminal.loading": "加载中…",
-  "terminal.agent": "Agent",
   "window.minimize": "最小化",
   "window.maximize": "最大化",
   "window.restore": "还原",

@@ -71,14 +71,6 @@ async fn main() {
         .route("/api/question", post(answer_question))
         .route("/api/mode", post(set_mode))
         .route("/api/plan-review", post(answer_plan_review))
-        .route("/api/user-terminals", get(user_terminal_list))
-        .route("/api/user-terminals/create", post(user_terminal_create))
-        .route("/api/user-terminals/input", post(user_terminal_input))
-        .route("/api/user-terminals/write", post(user_terminal_write))
-        .route("/api/user-terminals/read", post(user_terminal_read))
-        .route("/api/user-terminals/snapshot", post(user_terminal_snapshot))
-        .route("/api/user-terminals/resize", post(user_terminal_resize))
-        .route("/api/user-terminals/close", post(user_terminal_close))
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/tasks/{id}/preview", get(task_preview))
@@ -283,48 +275,6 @@ struct PlanReviewRequest {
     approved: bool,
     #[serde(default)]
     feedback: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserTerminalCreateRequest {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserTerminalInputRequest {
-    id: String,
-    text: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserTerminalReadRequest {
-    id: String,
-    #[serde(default)]
-    lines: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserTerminalCloseRequest {
-    id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserTerminalSnapshotRequest {
-    id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UserTerminalResizeRequest {
-    id: String,
-    cols: u16,
-    rows: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -845,82 +795,6 @@ async fn answer_plan_review(
     }
 }
 
-async fn user_terminal_list(State(state): State<AppState>) -> impl IntoResponse {
-    (StatusCode::OK, Json(state.service.user_terminal_list()))
-}
-
-async fn user_terminal_create(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalCreateRequest>,
-) -> impl IntoResponse {
-    match state.service.user_terminal_create(request.name) {
-        Ok(value) => (StatusCode::OK, Json(value)),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
-    }
-}
-
-async fn user_terminal_input(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalInputRequest>,
-) -> impl IntoResponse {
-    match state
-        .service
-        .user_terminal_input(&request.id, &request.text)
-    {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
-    }
-}
-
-async fn user_terminal_write(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalInputRequest>,
-) -> impl IntoResponse {
-    match state
-        .service
-        .user_terminal_write(&request.id, &request.text)
-    {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
-    }
-}
-
-async fn user_terminal_read(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalReadRequest>,
-) -> impl IntoResponse {
-    match state
-        .service
-        .user_terminal_read(&request.id, request.lines.unwrap_or(500).clamp(1, 4000))
-    {
-        Ok(value) => (StatusCode::OK, Json(value)),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
-    }
-}
-
-async fn user_terminal_snapshot(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalSnapshotRequest>,
-) -> impl IntoResponse {
-    match state.service.user_terminal_snapshot(&request.id) {
-        Ok(value) => (StatusCode::OK, Json(value)),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
-    }
-}
-
-async fn user_terminal_resize(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalResizeRequest>,
-) -> impl IntoResponse {
-    match state
-        .service
-        .user_terminal_resize(&request.id, request.cols, request.rows)
-    {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
-    }
-}
-
 async fn workspace_entries(
     State(state): State<AppState>,
     Query(query): Query<WorkspaceEntriesQuery>,
@@ -933,14 +807,6 @@ async fn workspace_entries(
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }
-}
-
-async fn user_terminal_close(
-    State(state): State<AppState>,
-    Json(request): Json<UserTerminalCloseRequest>,
-) -> impl IntoResponse {
-    state.service.user_terminal_close(&request.id);
-    (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
 async fn toggle_skill(
