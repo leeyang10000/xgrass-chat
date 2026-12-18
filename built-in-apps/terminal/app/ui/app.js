@@ -1,7 +1,9 @@
 (function () {
   "use strict";
 
-  var host = document.getElementById("terminal-host");
+  var tabList = document.getElementById("tab-list");
+  var newTabButton = document.getElementById("new-tab");
+  var panesEl = document.getElementById("terminal-panes");
   var status = document.getElementById("status");
   var statusText = document.getElementById("status-text");
   var reconnectButton = document.getElementById("reconnect");
@@ -9,6 +11,9 @@
   var MESSAGES = {
     zh: {
       title: "终端",
+      tabTitle: "终端 {n}",
+      newTab: "新建终端",
+      closeTab: "关闭终端 {n}",
       reconnect: "重新连接",
       sessionExited: "会话已结束",
       exitedBanner: "[会话已结束]",
@@ -18,6 +23,9 @@
     },
     en: {
       title: "Terminal",
+      tabTitle: "Terminal {n}",
+      newTab: "New terminal",
+      closeTab: "Close terminal {n}",
       reconnect: "Reconnect",
       sessionExited: "Session exited",
       exitedBanner: "[session exited]",
@@ -148,36 +156,19 @@
   };
   var ALLOWED_FONT_SIZES = [12, 13, 14, 15, 16, 18];
 
-  var defaultSkin = PALETTES.neutral.dark;
-  var term = new Terminal({
-    cursorBlink: true,
-    convertEol: false,
-    fontFamily: '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace',
-    fontSize: 13,
-    lineHeight: 1.15,
-    scrollback: 5000,
-    theme: xtermTheme(defaultSkin),
-  });
-  var fitAddon = new FitAddon.FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(host);
-  fitAddon.fit();
-  term.focus();
-
-  var socket = null;
-  var settingsSource = null;
-  var reconnectTimer = null;
-  var lastSize = { cols: term.cols, rows: term.rows };
+  var currentSkin = PALETTES.neutral.dark;
   var hostSettings = null;
-  var statusKey = null;
+  var settingsSource = null;
+  var sessions = [];
+  var activeSessionId = null;
 
-  function xtermTheme(skin) {
+  function xtermTheme(skinValue) {
     var out = {
-      background: skin.background,
-      foreground: skin.foreground,
-      cursor: skin.cursor,
-      cursorAccent: skin.cursorAccent,
-      selectionBackground: skin.selectionBackground,
+      background: skinValue.background,
+      foreground: skinValue.foreground,
+      cursor: skinValue.cursor,
+      cursorAccent: skinValue.cursorAccent,
+      selectionBackground: skinValue.selectionBackground,
     };
     var ansiKeys = [
       "black",
@@ -198,7 +189,7 @@
       "brightWhite",
     ];
     for (var i = 0; i < ansiKeys.length; i += 1) {
-      out[ansiKeys[i]] = skin[ansiKeys[i]];
+      out[ansiKeys[i]] = skinValue[ansiKeys[i]];
     }
     return out;
   }
@@ -206,6 +197,10 @@
   function messages() {
     var locale = hostSettings && hostSettings.locale === "en" ? "en" : "zh";
     return MESSAGES[locale] || MESSAGES.zh;
+  }
+
+  function formatMessage(template, n) {
+    return template.replace("{n}", String(n));
   }
 
   function appBasePath() {
@@ -224,28 +219,436 @@
     return "/apps/release/terminal";
   }
 
-  function ptyUrl() {
+  function newSessionId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return (
+      "session-" +
+      Date.now().toString(36) +
+      "-" +
+      Math.random().toString(36).slice(2, 10)
+    );
+  }
+
+  function ptyUrl(sessionId) {
     var protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return protocol + "//" + window.location.host + appBasePath() + "/pty";
+    return (
+      protocol +
+      "//" +
+      window.location.host +
+      appBasePath() +
+      "/pty?session=" +
+      encodeURIComponent(sessionId)
+    );
+  }
+
+  function sessionById(id) {
+    for (var i = 0; i < sessions.length; i += 1) {
+      if (sessions[i].id === id) return sessions[i];
+    }
+    return null;
+  }
+
+  function activeSession() {
+    if (!activeSessionId) return null;
+    return sessionById(activeSessionId);
+  }
+
+  function setStatus(session, key) {
+    session.statusKey = key;
+    if (activeSessionId === session.id) renderStatus();
+  }
+
+  function hideStatus(session) {
+    session.statusKey = null;
+    if (activeSessionId === session.id) renderStatus();
   }
 
   function renderStatus() {
-    if (!statusKey) return;
-    var text = messages()[statusKey] || statusKey;
+    var session = activeSession();
+    if (!session || !session.statusKey) {
+      status.hidden = true;
+      return;
+    }
+    var text = messages()[session.statusKey] || session.statusKey;
     statusText.textContent = text;
     reconnectButton.hidden = false;
     reconnectButton.textContent = messages().reconnect;
     status.hidden = false;
   }
 
-  function showStatus(key) {
-    statusKey = key;
-    renderStatus();
+  function renderTabs() {
+    tabList.textContent = "";
+    var copy = messages();
+    for (var i = 0; i < sessions.length; i += 1) {
+      (function (session, index) {
+        var wrapper = document.createElement("div");
+        wrapper.className = "terminal-tab";
+        wrapper.dataset.sessionId = session.id;
+        var selected = session.id === activeSessionId;
+        if (selected) wrapper.dataset.selected = "true";
+
+        var main = document.createElement("button");
+        main.type = "button";
+        main.className = "terminal-tab-main";
+        main.setAttribute("role", "tab");
+        main.setAttribute("aria-selected", selected ? "true" : "false");
+        var title = formatMessage(copy.tabTitle, index + 1);
+        main.textContent = title;
+        main.title = title;
+        main.addEventListener("click", function () {
+          selectSession(session.id);
+        });
+
+        var close = document.createElement("button");
+        close.type = "button";
+        close.className = "terminal-tab-close";
+        var label = formatMessage(copy.closeTab, index + 1);
+        close.setAttribute("aria-label", label);
+        close.title = label;
+        close.textContent = "\u00d7";
+        close.addEventListener("click", function (event) {
+          event.stopPropagation();
+          closeSession(session.id);
+        });
+
+        wrapper.appendChild(main);
+        wrapper.appendChild(close);
+        tabList.appendChild(wrapper);
+      })(sessions[i], i);
+    }
+    newTabButton.textContent = "+";
+    newTabButton.title = copy.newTab;
+    newTabButton.setAttribute("aria-label", copy.newTab);
   }
 
-  function hideStatus() {
-    statusKey = null;
-    status.hidden = true;
+  function sendJson(session, payload) {
+    if (
+      !session.socket ||
+      session.socket.readyState !== WebSocket.OPEN
+    ) {
+      return false;
+    }
+    session.socket.send(JSON.stringify(payload));
+    return true;
+  }
+
+  function sendResize(session) {
+    if (!session.term) return;
+    session.lastSize = { cols: session.term.cols, rows: session.term.rows };
+    sendJson(session, {
+      type: "resize",
+      cols: session.lastSize.cols,
+      rows: session.lastSize.rows,
+    });
+  }
+
+  function fitSession(session) {
+    if (!session || session.disposed) return;
+    if (session.id !== activeSessionId) return;
+    try {
+      session.fitAddon.fit();
+    } catch (error) {
+      // The iframe may be hidden; fit again once it becomes visible.
+    }
+  }
+
+  function scheduleFit(session) {
+    if (!session || session.disposed || session.resizeFrame) return;
+    session.resizeFrame = window.requestAnimationFrame(function () {
+      session.resizeFrame = null;
+      fitSession(session);
+    });
+  }
+
+  function selectSession(id) {
+    var target = sessionById(id);
+    if (!target) return;
+    activeSessionId = id;
+    for (var i = 0; i < sessions.length; i += 1) {
+      sessions[i].paneEl.style.display = sessions[i].id === id ? "block" : "none";
+    }
+    renderTabs();
+    renderStatus();
+    scheduleFit(target);
+    window.requestAnimationFrame(function () {
+      if (activeSessionId !== id || target.disposed) return;
+      fitSession(target);
+      sendResize(target);
+      if (target.term) target.term.focus();
+    });
+  }
+
+  function scheduleReconnect(session) {
+    if (session.closing || session.disposed || session.reconnectTimer) return;
+    session.reconnectTimer = window.setTimeout(function () {
+      session.reconnectTimer = null;
+      connectSession(session);
+    }, 800);
+  }
+
+  function connectSession(session) {
+    if (session.closing || session.disposed) return;
+    if (
+      session.socket &&
+      (session.socket.readyState === WebSocket.OPEN ||
+        session.socket.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    hideStatus(session);
+    var ws;
+    try {
+      ws = new WebSocket(ptyUrl(session.id));
+    } catch (error) {
+      setStatus(session, "connectionFailed");
+      return;
+    }
+    session.socket = ws;
+    session.firstSnapshot = true;
+
+    ws.onopen = function () {
+      if (session.socket !== ws) return;
+      hideStatus(session);
+      fitSession(session);
+      sendResize(session);
+      if (activeSessionId === session.id && session.term) {
+        session.term.focus();
+      }
+    };
+
+    ws.onmessage = function (event) {
+      if (session.socket !== ws) return;
+      var message;
+      try {
+        message = JSON.parse(event.data);
+      } catch (error) {
+        return;
+      }
+      if (!message || typeof message.type !== "string") return;
+      if (message.type === "raw_snapshot") {
+        if (session.firstSnapshot) {
+          // The snapshot replays the full retained raw buffer; clear any
+          // previous connection's screen so reconnect never duplicates it.
+          session.term.reset();
+          session.firstSnapshot = false;
+        }
+        if (typeof message.data === "string" && message.data.length > 0) {
+          session.term.write(message.data);
+        }
+      } else if (message.type === "data") {
+        if (typeof message.data === "string" && message.data.length > 0) {
+          session.term.write(message.data);
+        }
+      } else if (message.type === "exit") {
+        session.term.write(
+          "\r\n\x1b[90m" + messages().exitedBanner + "\x1b[0m\r\n"
+        );
+        setStatus(session, "sessionExited");
+      }
+    };
+
+    ws.onclose = function () {
+      if (session.socket !== ws) return;
+      session.socket = null;
+      if (session.closing || session.disposed) return;
+      if (session.statusKey === "sessionExited") {
+        scheduleReconnect(session);
+      } else {
+        setStatus(session, "disconnected");
+      }
+    };
+
+    ws.onerror = function () {
+      if (session.socket !== ws) return;
+      setStatus(session, "connectionError");
+    };
+  }
+
+  function createSession(id, activate) {
+    var pane = document.createElement("div");
+    pane.className = "terminal-pane";
+    pane.dataset.sessionId = id;
+    pane.setAttribute("role", "tabpanel");
+    pane.style.display = "none";
+    var hostEl = document.createElement("div");
+    hostEl.className = "terminal-host";
+    pane.appendChild(hostEl);
+    panesEl.appendChild(pane);
+
+    var initialFontSize =
+      hostSettings && hostSettings.fontSize ? hostSettings.fontSize : 13;
+    var term = new Terminal({
+      cursorBlink: true,
+      convertEol: false,
+      fontFamily:
+        '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace',
+      fontSize: initialFontSize,
+      lineHeight: 1.15,
+      scrollback: 5000,
+      theme: xtermTheme(currentSkin),
+    });
+    var fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+
+    var session = {
+      id: id,
+      paneEl: pane,
+      hostEl: hostEl,
+      term: term,
+      fitAddon: fitAddon,
+      socket: null,
+      reconnectTimer: null,
+      statusKey: null,
+      lastSize: { cols: term.cols, rows: term.rows },
+      firstSnapshot: true,
+      closing: false,
+      disposed: false,
+      resizeFrame: null,
+      resizeObserver: null,
+    };
+    sessions.push(session);
+
+    term.open(hostEl);
+    if (typeof ResizeObserver !== "undefined") {
+      session.resizeObserver = new ResizeObserver(function () {
+        scheduleFit(session);
+      });
+      session.resizeObserver.observe(hostEl);
+    }
+
+    term.onData(function (data) {
+      sendJson(session, { type: "input", data: data });
+    });
+
+    term.onResize(function (size) {
+      if (
+        size.cols === session.lastSize.cols &&
+        size.rows === session.lastSize.rows
+      ) {
+        return;
+      }
+      session.lastSize = { cols: size.cols, rows: size.rows };
+      sendJson(session, { type: "resize", cols: size.cols, rows: size.rows });
+    });
+
+    renderTabs();
+    if (activate !== false) selectSession(id);
+    connectSession(session);
+    return session;
+  }
+
+  function deletePtySession(id) {
+    try {
+      fetch(appBasePath() + "/pty/sessions/" + encodeURIComponent(id), {
+        method: "DELETE",
+        keepalive: true,
+      }).catch(function () {
+        // The app may already be stopping; nothing else to clean up.
+      });
+    } catch (error) {
+      // ignore
+    }
+  }
+
+  function removeSession(session, deleteRemote) {
+    var index = sessions.indexOf(session);
+    if (index === -1) return;
+    var wasActive = activeSessionId === session.id;
+    var neighbor = sessions[index - 1] || sessions[index + 1] || null;
+    sessions.splice(index, 1);
+    session.closing = true;
+    session.disposed = true;
+    if (session.reconnectTimer) {
+      window.clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+    var oldSocket = session.socket;
+    session.socket = null;
+    if (oldSocket) {
+      try {
+        oldSocket.close();
+      } catch (error) {
+        // ignore
+      }
+    }
+    if (session.resizeFrame) {
+      window.cancelAnimationFrame(session.resizeFrame);
+      session.resizeFrame = null;
+    }
+    if (session.resizeObserver) {
+      session.resizeObserver.disconnect();
+      session.resizeObserver = null;
+    }
+    if (session.term) {
+      try {
+        session.term.dispose();
+      } catch (error) {
+        // ignore
+      }
+      session.term = null;
+    }
+    if (session.paneEl && session.paneEl.parentNode) {
+      session.paneEl.parentNode.removeChild(session.paneEl);
+    }
+    if (deleteRemote) deletePtySession(session.id);
+    if (wasActive) {
+      if (neighbor) {
+        selectSession(neighbor.id);
+      } else {
+        activeSessionId = null;
+        renderTabs();
+        renderStatus();
+      }
+    } else {
+      renderTabs();
+      renderStatus();
+    }
+  }
+
+  function closeSession(id) {
+    var session = sessionById(id);
+    if (!session) return;
+    if (sessions.length <= 1) {
+      // Keep at least one session tab: create its replacement immediately.
+      createSession(newSessionId(), true);
+      removeSession(session, true);
+      return;
+    }
+    removeSession(session, true);
+  }
+
+  function createNewSession() {
+    return createSession(newSessionId(), true);
+  }
+
+  function initSessions() {
+    fetch(appBasePath() + "/pty/sessions", { cache: "no-store" })
+      .then(function (response) {
+        return response.ok ? response.json() : null;
+      })
+      .then(function (payload) {
+        var ids = [];
+        if (payload && Array.isArray(payload.sessions)) {
+          for (var i = 0; i < payload.sessions.length; i += 1) {
+            var value = payload.sessions[i];
+            if (typeof value === "string" && value && ids.indexOf(value) === -1) {
+              ids.push(value);
+            }
+          }
+        }
+        if (ids.length === 0) {
+          ids.push(newSessionId());
+        }
+        for (var j = 0; j < ids.length; j += 1) {
+          createSession(ids[j], j === 0);
+        }
+        if (ids.length > 1) selectSession(ids[0]);
+      })
+      .catch(function () {
+        createSession(newSessionId(), true);
+      });
   }
 
   function applyHostSettings(raw) {
@@ -281,15 +684,16 @@
     };
 
     var paletteSkins = PALETTES[palette] || PALETTES.neutral;
-    var currentSkin = paletteSkins[scheme] || paletteSkins.dark;
+    var current = paletteSkins[scheme] || paletteSkins.dark;
+    currentSkin = current;
     var root = document.documentElement;
     root.dataset.theme = scheme;
     root.dataset.palette = palette;
     root.style.colorScheme = scheme;
-    root.style.setProperty("--term-bg", currentSkin.background);
-    root.style.setProperty("--term-fg", currentSkin.foreground);
-    root.style.setProperty("--term-status-bg", currentSkin.background);
-    root.style.setProperty("--term-border", currentSkin.border);
+    root.style.setProperty("--term-bg", current.background);
+    root.style.setProperty("--term-fg", current.foreground);
+    root.style.setProperty("--term-status-bg", current.background);
+    root.style.setProperty("--term-border", current.border);
     root.style.setProperty(
       "--term-button-bg",
       scheme === "dark" ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)"
@@ -298,19 +702,39 @@
       "--term-button-hover",
       scheme === "dark" ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.12)"
     );
-    term.options.theme = xtermTheme(currentSkin);
+    root.style.setProperty(
+      "--term-tabbar-bg",
+      scheme === "dark" ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.02)"
+    );
+    root.style.setProperty(
+      "--term-tab-active",
+      scheme === "dark" ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.07)"
+    );
+    root.style.setProperty(
+      "--term-tab-hover",
+      scheme === "dark" ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)"
+    );
 
     document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
     document.title = messages().title;
     reconnectButton.textContent = messages().reconnect;
+    renderTabs();
     renderStatus();
 
-    if (term.options.fontSize !== fontSize) {
-      term.options.fontSize = fontSize;
+    for (var i = 0; i < sessions.length; i += 1) {
+      var session = sessions[i];
+      if (!session.term) continue;
+      session.term.options.theme = xtermTheme(current);
+      if (session.term.options.fontSize !== fontSize) {
+        session.term.options.fontSize = fontSize;
+      }
+      scheduleFit(session);
     }
-    scheduleFit();
     window.requestAnimationFrame(function () {
-      sendResize();
+      var active = activeSession();
+      if (!active) return;
+      fitSession(active);
+      sendResize(active);
     });
   }
 
@@ -338,128 +762,45 @@
     }
   }
 
-  function sendJson(payload) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-    socket.send(JSON.stringify(payload));
-    return true;
-  }
-
-  function sendResize() {
-    lastSize = { cols: term.cols, rows: term.rows };
-    sendJson({ type: "resize", cols: lastSize.cols, rows: lastSize.rows });
-  }
-
-  function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = window.setTimeout(function () {
-      reconnectTimer = null;
-      connect();
-    }, 800);
-  }
-
-  function connect() {
-    if (
-      socket &&
-      (socket.readyState === WebSocket.OPEN ||
-        socket.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-    hideStatus();
-    var ws;
-    try {
-      ws = new WebSocket(ptyUrl());
-    } catch (error) {
-      showStatus("connectionFailed");
-      return;
-    }
-    socket = ws;
-    var firstSnapshot = true;
-
-    ws.onopen = function () {
-      if (socket !== ws) return;
-      hideStatus();
-      fitAddon.fit();
-      sendResize();
-      term.focus();
-    };
-
-    ws.onmessage = function (event) {
-      if (socket !== ws) return;
-      var message;
-      try {
-        message = JSON.parse(event.data);
-      } catch (error) {
-        return;
-      }
-      if (!message || typeof message.type !== "string") return;
-      if (message.type === "raw_snapshot") {
-        if (firstSnapshot) {
-          // The snapshot replays the full retained raw buffer; clear any
-          // previous connection's screen so reconnect never duplicates it.
-          term.reset();
-          firstSnapshot = false;
-        }
-        if (typeof message.data === "string" && message.data.length > 0) {
-          term.write(message.data);
-        }
-      } else if (message.type === "data") {
-        if (typeof message.data === "string" && message.data.length > 0) {
-          term.write(message.data);
-        }
-      } else if (message.type === "exit") {
-        term.write(
-          "\r\n\x1b[90m" + messages().exitedBanner + "\x1b[0m\r\n"
-        );
-        showStatus("sessionExited");
-      }
-    };
-
-    ws.onclose = function () {
-      if (socket !== ws) return;
-      socket = null;
-      if (statusKey === "sessionExited") {
-        scheduleReconnect();
-      } else {
-        showStatus("disconnected");
-      }
-    };
-
-    ws.onerror = function () {
-      if (socket !== ws) return;
-      showStatus("connectionError");
-    };
-  }
-
-  term.onData(function (data) {
-    sendJson({ type: "input", data: data });
+  newTabButton.addEventListener("click", function () {
+    createNewSession();
   });
 
-  term.onResize(function (size) {
-    if (size.cols === lastSize.cols && size.rows === lastSize.rows) return;
-    lastSize = { cols: size.cols, rows: size.rows };
-    sendJson({ type: "resize", cols: size.cols, rows: size.rows });
+  reconnectButton.addEventListener("click", function () {
+    var session = activeSession();
+    if (!session) return;
+    if (session.reconnectTimer) {
+      window.clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+    var old = session.socket;
+    session.socket = null;
+    if (old) {
+      try {
+        old.close();
+      } catch (error) {
+        // ignore
+      }
+    }
+    connectSession(session);
   });
 
-  var resizeFrame = null;
-  function scheduleFit() {
-    if (resizeFrame) return;
-    resizeFrame = window.requestAnimationFrame(function () {
-      resizeFrame = null;
-      try {
-        fitAddon.fit();
-      } catch (error) {
-        // The iframe may be hidden (display:none); fit once it becomes visible.
-      }
-    });
-  }
+  panesEl.addEventListener("mousedown", function () {
+    window.setTimeout(function () {
+      var session = activeSession();
+      if (session && session.term) session.term.focus();
+    }, 0);
+  });
 
-  if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(scheduleFit).observe(host);
-  }
-  window.addEventListener("resize", scheduleFit);
+  window.addEventListener("resize", function () {
+    var session = activeSession();
+    if (session) scheduleFit(session);
+  });
+
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) scheduleFit();
+    if (document.hidden) return;
+    var session = activeSession();
+    if (session) scheduleFit(session);
   });
 
   if (window.matchMedia) {
@@ -476,34 +817,15 @@
     }
   }
 
-  reconnectButton.addEventListener("click", function () {
-    if (reconnectTimer) {
-      window.clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (socket) {
-      try {
-        socket.close();
-      } catch (error) {
-        // ignore
-      }
-      socket = null;
-    }
-    connect();
-  });
-
-  host.addEventListener("mousedown", function () {
-    window.setTimeout(function () {
-      term.focus();
-    }, 0);
-  });
-
   window.addEventListener("beforeunload", function () {
-    if (socket) {
-      try {
-        socket.close();
-      } catch (error) {
-        // ignore
+    for (var i = 0; i < sessions.length; i += 1) {
+      var socket = sessions[i].socket;
+      if (socket) {
+        try {
+          socket.close();
+        } catch (error) {
+          // ignore
+        }
       }
     }
     if (settingsSource) {
@@ -516,5 +838,5 @@
   });
 
   connectHostSettings();
-  connect();
+  initSessions();
 })();

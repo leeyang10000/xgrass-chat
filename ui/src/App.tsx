@@ -77,7 +77,9 @@ import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
   appPlatformReducer,
+  createAppInstanceId,
   devTaskIds,
+  isMultiInstanceApp,
   normalizeAppMessageRecord,
 } from "./apps";
 import {
@@ -303,6 +305,10 @@ export default function App() {
     appPlatformReducer,
     EMPTY_APP_PLATFORM_STATE,
   );
+  // App keys whose Launchpad open RPC is in flight, mapped to the generated
+  // instance ids in click order so an `app-open` event racing the RPC response
+  // adopts the same tab instead of opening a duplicate.
+  const pendingAppOpensRef = useRef<Map<string, string[]>>(new Map());
   const [launchpadOpen, setLaunchpadOpen] = useState(false);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
@@ -445,34 +451,68 @@ export default function App() {
     async (key: string) => {
       setLaunchpadOpen(false);
       setAppsError(null);
-      // Re-clicking an already open app only switches to its existing tab.
-      if (appPlatform.open.some((record) => record.app.key === key)) {
-        dispatchApps({ type: "select", key });
+      const existingForKey = appPlatform.open.find(
+        (record) => record.app.key === key,
+      );
+      const summary =
+        appPlatform.apps.find((app) => app.key === key) ?? existingForKey?.app;
+      // Singleton apps only focus their existing host tab.
+      if (!isMultiInstanceApp(summary) && existingForKey) {
+        dispatchApps({ type: "select", key: existingForKey.instanceId });
         return;
       }
+      const instanceId = createAppInstanceId();
+      const pending = pendingAppOpensRef.current;
+      const queue = pending.get(key) ?? [];
+      queue.push(instanceId);
+      pending.set(key, queue);
+      const forget = () => {
+        const current = pending.get(key);
+        if (!current) return;
+        const index = current.indexOf(instanceId);
+        if (index !== -1) current.splice(index, 1);
+        if (current.length === 0) pending.delete(key);
+      };
       try {
         const record = await transport.appsOpen(key);
-        dispatchApps({ type: "opened", record });
+        forget();
+        dispatchApps({ type: "opened", record, instanceId });
       } catch (failure) {
+        forget();
         const messageText =
           failure instanceof Error ? failure.message : String(failure ?? "");
         setAppsError(t("apps.openFailed", { message: messageText }));
         setLaunchpadOpen(true);
       }
     },
-    [appPlatform.open, t],
+    [appPlatform.open, appPlatform.apps, t],
   );
 
-  const closeAppTab = useCallback((key: string) => {
-    dispatchApps({ type: "closed", key });
-    // Closing the tab only forgets UI state; keep the RPC symmetric.
-    void transport.appsClose(key).catch(() => {});
-  }, []);
+  const closeAppTab = useCallback(
+    (instanceId: string) => {
+      const record = appPlatform.open.find(
+        (entry) => entry.instanceId === instanceId,
+      );
+      dispatchApps({ type: "closed", key: instanceId });
+      // Closing one instance tab only forgets UI state; keep the RPC symmetric.
+      if (record) {
+        void transport.appsClose(record.app.key).catch(() => {});
+      }
+    },
+    [appPlatform.open],
+  );
 
-  const refreshApp = useCallback(async (key: string) => {
-    const record = await transport.appsOpen(key);
-    dispatchApps({ type: "opened", record });
-  }, []);
+  const refreshApp = useCallback(
+    async (instanceId: string) => {
+      const record = appPlatform.open.find(
+        (entry) => entry.instanceId === instanceId,
+      );
+      if (!record) return;
+      const next = await transport.appsOpen(record.app.key);
+      dispatchApps({ type: "opened", record: next, instanceId });
+    },
+    [appPlatform.open],
+  );
 
   const changeAppSplitRatio = useCallback((ratio: number) => {
     dispatchApps({ type: "ratio", ratio });
@@ -1247,11 +1287,22 @@ export default function App() {
         case "turn-end":
           break;
 
-        case "app-open":
-          dispatchApps({ type: "opened", record: event.app });
+        case "app-open": {
+          const key = event.app?.app?.key;
+          const queue = key ? pendingAppOpensRef.current.get(key) : undefined;
+          const pendingId = queue?.shift();
+          if (key && queue && queue.length === 0) {
+            pendingAppOpensRef.current.delete(key);
+          }
+          dispatchApps(
+            pendingId
+              ? { type: "opened", record: event.app, instanceId: pendingId }
+              : { type: "opened", record: event.app },
+          );
           setLaunchpadOpen(false);
           setAppsError(null);
           break;
+        }
 
         case "app-list":
           dispatchApps({ type: "catalog", apps: event.apps ?? [] });

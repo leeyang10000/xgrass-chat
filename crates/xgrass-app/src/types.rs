@@ -220,6 +220,14 @@ pub struct AppSummary {
     /// Built-in apps cannot be uninstalled or replaced by an install/zip.
     #[serde(default)]
     pub builtin: bool,
+    /// Whether Launchpad opens a fresh tab on every click. Defaults to true;
+    /// `false` makes the host focus the existing tab for this app.
+    #[serde(default = "default_multi_instance")]
+    pub multi_instance: bool,
+}
+
+fn default_multi_instance() -> bool {
+    true
 }
 
 /// One failed catalog scan that did not produce a usable app. Never blocks the

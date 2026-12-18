@@ -540,9 +540,22 @@ struct HarnessPtySession {
 }
 
 impl AppPtyHost for HarnessPtyHost {
-    fn user_session(&self, app_key: &str, cwd: &Path) -> Result<Arc<dyn AppPtySession>, String> {
-        let session = self.manager.get_or_create_user(app_key, cwd)?;
+    fn user_session(
+        &self,
+        app_key: &str,
+        session_id: &str,
+        cwd: &Path,
+    ) -> Result<Arc<dyn AppPtySession>, String> {
+        let session = self.manager.get_or_create_user(app_key, session_id, cwd)?;
         Ok(Arc::new(HarnessPtySession { session }))
+    }
+
+    fn list_user_sessions(&self, app_key: &str) -> Vec<String> {
+        self.manager.list_user_sessions(app_key)
+    }
+
+    fn close_user_session(&self, app_key: &str, session_id: &str) -> bool {
+        self.manager.close_user_session(app_key, session_id)
     }
 
     fn close_app(&self, app_key: &str) {

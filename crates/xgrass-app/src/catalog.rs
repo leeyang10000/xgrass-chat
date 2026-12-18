@@ -162,6 +162,7 @@ impl InstalledApp {
             skills: self.manifest.skills.clone(),
             path: self.relative_path.clone(),
             builtin: self.builtin,
+            multi_instance: self.manifest.multi_instance,
         }
     }
 

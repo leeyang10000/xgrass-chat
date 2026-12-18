@@ -149,6 +149,8 @@ pub struct AppManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<AppChannel>,
     pub ui: UiSpec,
+    #[serde(default = "default_true")]
+    pub multi_instance: bool,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
     #[serde(default)]
@@ -861,6 +863,31 @@ mod tests {
         let parsed = parse_manifest_str(&value.to_string(), None).unwrap();
         assert!(parsed.manifest.host.pty);
         assert_eq!(parsed.manifest.mcp[0].command, "host");
+    }
+
+    #[test]
+    fn multi_instance_defaults_true_and_terminal_sample_disables_it() {
+        let parsed = parse_manifest_str(&base().to_string(), Some(AppChannel::Dev)).unwrap();
+        assert!(parsed.manifest.multi_instance);
+
+        let mut value = base();
+        value["multiInstance"] = json!(false);
+        let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap();
+        assert!(!parsed.manifest.multi_instance);
+
+        // Any app, not just built-ins, may set the flag.
+        value["multiInstance"] = json!("yes");
+        assert!(parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).is_err());
+
+        let terminal = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("built-in-apps")
+            .join("terminal")
+            .join("app")
+            .join("app.json");
+        let terminal = read_manifest_file(&terminal, Some(AppChannel::Release)).unwrap();
+        assert!(!terminal.manifest.multi_instance);
     }
 
     #[test]

@@ -11,18 +11,21 @@ import {
   appStatusKey,
   appUninstallable,
   clampAppSplitRatio,
+  createAppInstanceId,
   devTaskIds,
   filterApps,
   isAppSourcedMcp,
   isAppSourcedSkill,
   isBuiltinApp,
   isDevApp,
+  isMultiInstanceApp,
   mergeAppMessages,
   normalizeAppMessages,
   normalizeAppSplitRatio,
   splitRatioForKey,
   splitRatioFromPointer,
   upsertApps,
+  type AppTabRecord,
 } from "./apps.ts";
 import { addAppMessage, addAppMessageEntry, newAssistant } from "./turns.ts";
 import { historyToEntries } from "./history.ts";
@@ -67,6 +70,10 @@ function openRecord(app: AppSummary): AppOpenRecord {
     app,
     url: `http://127.0.0.1:4567/apps/${app.channel}/${task}${app.id}/ui/ui/index.html`,
   };
+}
+
+function openTab(app: AppSummary, instanceId = `inst:${app.key}`): AppTabRecord {
+  return { ...openRecord(app), instanceId };
 }
 
 function message(id: string, overrides: Partial<AppMessageRecord> = {}): AppMessageRecord {
@@ -138,15 +145,24 @@ test("launchpad fixture lists release and dev apps with DEV badge, search and ca
   assert.equal(state.selectedKey, null);
 
   // Same id in release and dev are distinct keys and open independently.
-  state = appPlatformReducer(state, { type: "opened", record: openRecord(dev) });
-  assert.equal(state.selectedKey, "dev:5:demo");
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(dev),
+    instanceId: "dev-inst",
+  });
+  assert.equal(state.selectedKey, "dev-inst");
+  assert.equal(state.open[0].instanceId, "dev-inst");
   state = appPlatformReducer(state, { type: "closed", key: "dev:5:6000" });
-  assert.equal(state.selectedKey, "dev:5:demo");
-  state = appPlatformReducer(state, { type: "closed", key: "dev:5:demo" });
+  assert.equal(state.selectedKey, "dev-inst");
+  state = appPlatformReducer(state, { type: "closed", key: "dev-inst" });
   assert.equal(state.selectedKey, null);
   assert.deepEqual(state.open, []);
-  state = appPlatformReducer(state, { type: "opened", record: openRecord(release) });
-  assert.equal(state.selectedKey, "release:demo");
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(release),
+    instanceId: "rel-inst",
+  });
+  assert.equal(state.selectedKey, "rel-inst");
   // The DEV badge condition follows the opened record's channel.
   assert.equal(isDevApp(state.open[0].app), false);
 });
@@ -160,18 +176,44 @@ test("app tabs keep open order, upsert idempotently and pick a neighbor on close
     payload: { apps: [a, b, c], diagnostics: [] },
   });
 
-  state = appPlatformReducer(state, { type: "opened", record: openRecord(a) });
-  state = appPlatformReducer(state, { type: "opened", record: openRecord(b) });
-  state = appPlatformReducer(state, { type: "opened", record: openRecord(c) });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(a),
+    instanceId: "i-a",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(b),
+    instanceId: "i-b",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(c),
+    instanceId: "i-c",
+  });
   assert.deepEqual(
     state.open.map((record) => record.app.key),
     ["release:a", "release:b", "dev:4:c"],
   );
-  assert.equal(state.selectedKey, "dev:4:c");
+  assert.deepEqual(
+    state.open.map((record) => record.instanceId),
+    ["i-a", "i-b", "i-c"],
+  );
+  assert.equal(state.selectedKey, "i-c");
 
-  // RPC return + app-open event both dispatch opened for the same key: upsert.
+  // RPC return + app-open event both dispatch opened for the same instance/key.
   const refreshedA = openRecord({ ...a, status: "stopped" });
-  state = appPlatformReducer(state, { type: "opened", record: refreshedA });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: refreshedA,
+    instanceId: "i-a",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: refreshedA,
+    instanceId: "i-a",
+  });
+  // Event without instanceId refreshes the existing tab in place.
   state = appPlatformReducer(state, { type: "opened", record: refreshedA });
   assert.equal(state.open.length, 3);
   assert.deepEqual(
@@ -179,28 +221,127 @@ test("app tabs keep open order, upsert idempotently and pick a neighbor on close
     ["release:a", "release:b", "dev:4:c"],
   );
   assert.equal(state.open[0].app.status, "stopped");
-  assert.equal(state.selectedKey, "release:a");
+  assert.equal(state.selectedKey, "i-a");
 
-  state = appPlatformReducer(state, { type: "select", key: "release:b" });
-  assert.equal(state.selectedKey, "release:b");
+  state = appPlatformReducer(state, { type: "select", key: "i-b" });
+  assert.equal(state.selectedKey, "i-b");
+  // Event refresh of a background multi-instance app keeps selection.
+  state = appPlatformReducer(state, { type: "opened", record: refreshedA });
+  assert.equal(state.selectedKey, "i-b");
   state = appPlatformReducer(state, { type: "select", key: "missing" });
-  assert.equal(state.selectedKey, "release:b");
+  assert.equal(state.selectedKey, "i-b");
 
   // Closing the selected middle tab selects its neighbor.
-  state = appPlatformReducer(state, { type: "closed", key: "release:b" });
-  assert.equal(state.selectedKey, "release:a");
+  state = appPlatformReducer(state, { type: "closed", key: "i-b" });
+  assert.equal(state.selectedKey, "i-a");
   assert.deepEqual(
     state.open.map((record) => record.app.key),
     ["release:a", "dev:4:c"],
   );
   // Closing a background tab keeps the selection.
-  state = appPlatformReducer(state, { type: "select", key: "dev:4:c" });
-  state = appPlatformReducer(state, { type: "closed", key: "release:a" });
-  assert.equal(state.selectedKey, "dev:4:c");
+  state = appPlatformReducer(state, { type: "select", key: "i-c" });
+  state = appPlatformReducer(state, { type: "closed", key: "i-a" });
+  assert.equal(state.selectedKey, "i-c");
   // Closing the last tab empties the pane.
-  state = appPlatformReducer(state, { type: "closed", key: "dev:4:c" });
+  state = appPlatformReducer(state, { type: "closed", key: "i-c" });
   assert.deepEqual(state.open, []);
   assert.equal(state.selectedKey, null);
+});
+
+test("multi-instance apps open separate tabs; singleton apps focus the existing one", () => {
+  const open = summary("release:demo", { status: "running" });
+  const singleton = summary("release:terminal", {
+    status: "running",
+    multiInstance: false,
+  });
+  assert.equal(isMultiInstanceApp(open), true);
+  assert.equal(isMultiInstanceApp(singleton), false);
+  assert.equal(isMultiInstanceApp(undefined), true);
+  assert.notEqual(createAppInstanceId(), createAppInstanceId());
+
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [open, singleton], diagnostics: [] },
+  });
+  // Default multiInstance: opening the same app twice yields two instances.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(open),
+    instanceId: "demo-1",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(open),
+    instanceId: "demo-2",
+  });
+  assert.equal(state.open.length, 2);
+  assert.deepEqual(
+    state.open.map((record) => record.instanceId),
+    ["demo-1", "demo-2"],
+  );
+  assert.deepEqual(
+    state.open.map((record) => record.app.key),
+    ["release:demo", "release:demo"],
+  );
+  assert.equal(state.selectedKey, "demo-2");
+  // Closing one instance keeps the other alive.
+  state = appPlatformReducer(state, { type: "closed", key: "demo-1" });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].instanceId, "demo-2");
+  assert.equal(state.selectedKey, "demo-2");
+
+  // Singleton: a second open request only selects the existing tab.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(singleton),
+    instanceId: "term-1",
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(singleton),
+    instanceId: "term-2",
+  });
+  assert.equal(
+    state.open.filter((record) => record.app.key === "release:terminal").length,
+    1,
+  );
+  assert.equal(state.selectedKey, "term-1");
+  state = appPlatformReducer(state, { type: "select", key: "demo-2" });
+  // An app-open event for the singleton focuses its existing tab again.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(singleton),
+  });
+  assert.equal(state.selectedKey, "term-1");
+  assert.equal(state.open.length, 2);
+
+  // Event-only open (AppMessageCard) appends one generated instance, then
+  // subsequent events update it without adding duplicates.
+  const eventOnly = summary("release:notes", { status: "running" });
+  state = appPlatformReducer(state, {
+    type: "list",
+    payload: { apps: [open, singleton, eventOnly], diagnostics: [] },
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(eventOnly),
+  });
+  const generated = state.open[state.open.length - 1].instanceId;
+  assert.ok(generated);
+  assert.equal(state.selectedKey, generated);
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord({ ...eventOnly, status: "stopped" }),
+  });
+  assert.equal(state.open.length, 3);
+  assert.equal(
+    state.open.filter((record) => record.app.key === "release:notes").length,
+    1,
+  );
+  assert.equal(
+    state.open.find((record) => record.instanceId === generated)?.app.status,
+    "stopped",
+  );
 });
 
 test("app platform reducer tracks list refresh, uninstall and stop/error states", () => {
@@ -208,8 +349,8 @@ test("app platform reducer tracks list refresh, uninstall and stop/error states"
   let state = appPlatformReducer(
     {
       ...EMPTY_APP_PLATFORM_STATE,
-      open: [openRecord(dev)],
-      selectedKey: "dev:3:demo",
+      open: [openTab(dev)],
+      selectedKey: `inst:${dev.key}`,
     },
     { type: "list", payload: { apps: [dev], diagnostics: [] } },
   );
@@ -227,7 +368,7 @@ test("app platform reducer tracks list refresh, uninstall and stop/error states"
     summary: { ...dev, status: "error", error: "wait timed out" },
   });
   assert.equal(state.open[0].app.status, "error");
-  assert.equal(state.selectedKey, "dev:3:demo");
+  assert.equal(state.selectedKey, `inst:${dev.key}`);
 
   // List refresh also keeps stopped/error tabs and updates their summary.
   state = appPlatformReducer(state, {
@@ -258,8 +399,8 @@ test("app platform reducer tracks list refresh, uninstall and stop/error states"
   let tabs = appPlatformReducer(
     {
       ...EMPTY_APP_PLATFORM_STATE,
-      open: [openRecord(keep), openRecord(gone)],
-      selectedKey: "release:gone",
+      open: [openTab(keep, "keep-1"), openTab(gone, "gone-1")],
+      selectedKey: "gone-1",
     },
     {
       type: "list",
@@ -273,10 +414,35 @@ test("app platform reducer tracks list refresh, uninstall and stop/error states"
     tabs.open.map((record) => record.app.key),
     ["release:keep"],
   );
-  assert.equal(tabs.selectedKey, "release:keep");
+  assert.equal(tabs.selectedKey, "keep-1");
   tabs = appPlatformReducer(tabs, { type: "catalog", apps: [] });
   assert.deepEqual(tabs.open, []);
   assert.equal(tabs.selectedKey, null);
+
+  // Uninstall (or catalog removal) drops every instance of that app key.
+  const demo = summary("release:demo", { status: "running" });
+  const other = summary("release:other", { status: "running" });
+  let instances = appPlatformReducer(
+    {
+      ...EMPTY_APP_PLATFORM_STATE,
+      apps: [demo, other],
+      open: [
+        openTab(demo, "d1"),
+        openTab(other, "o1"),
+        openTab(demo, "d2"),
+      ],
+      selectedKey: "d2",
+    },
+    {
+      type: "summary",
+      summary: { ...demo, status: "uninstalled" },
+    },
+  );
+  assert.deepEqual(
+    instances.open.map((record) => record.instanceId),
+    ["o1"],
+  );
+  assert.equal(instances.selectedKey, "o1");
 });
 
 test("built-in apps are marked and hide uninstall; app-sourced settings rows are read-only", () => {
@@ -339,12 +505,12 @@ test("split ratio clamps to 25%-75% and persists through the reducer", () => {
   assert.equal(normalizeAppSplitRatio(undefined), 0.5);
   assert.equal(normalizeAppSplitRatio("0.6"), 0.6);
   assert.equal(normalizeAppSplitRatio("bogus"), 0.5);
-  assert.equal(splitRatioFromPointer(300, 100, 800), 0.25);
+  assert.equal(splitRatioFromPointer(300, 100, 800), 0.75);
   assert.equal(splitRatioFromPointer(500, 100, 800), 0.5);
-  assert.equal(splitRatioFromPointer(1000, 100, 800), 0.75);
+  assert.equal(splitRatioFromPointer(1000, 100, 800), 0.25);
   assert.equal(splitRatioFromPointer(500, 100, 0), 0.5);
-  assert.equal(splitRatioForKey(0.5, "ArrowLeft"), 0.48);
-  assert.equal(splitRatioForKey(0.5, "ArrowRight"), 0.52);
+  assert.equal(splitRatioForKey(0.5, "ArrowLeft"), 0.52);
+  assert.equal(splitRatioForKey(0.5, "ArrowRight"), 0.48);
   assert.equal(splitRatioForKey(0.3, "Home"), 0.25);
   assert.equal(splitRatioForKey(0.4, "End"), 0.75);
   assert.equal(splitRatioForKey(0.5, "Tab"), null);

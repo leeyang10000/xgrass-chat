@@ -29,23 +29,26 @@ export function normalizeAppSplitRatio(value: unknown): number {
   return DEFAULT_APP_SPLIT_RATIO;
 }
 
-/** Pointer x in the split body rect -> clamped ratio. */
+/**
+ * Pointer x is the chat pane's right edge. `appSplitRatio` is the right-hand
+ * app pane, so invert: dragging right shrinks the app column.
+ */
 export function splitRatioFromPointer(
   clientX: number,
   left: number,
   width: number,
 ): number {
   if (!(width > 0)) return DEFAULT_APP_SPLIT_RATIO;
-  return clampAppSplitRatio((clientX - left) / width);
+  return clampAppSplitRatio(1 - (clientX - left) / width);
 }
 
-/** Keyboard adjustment for the separator (Arrow/Home/End), 2% steps. */
+/** Keyboard: ArrowLeft moves the splitter left (app pane grows). */
 export function splitRatioForKey(current: number, key: string): number | null {
   switch (key) {
     case "ArrowLeft":
-      return clampAppSplitRatio(current - 0.02);
-    case "ArrowRight":
       return clampAppSplitRatio(current + 0.02);
+    case "ArrowRight":
+      return clampAppSplitRatio(current - 0.02);
     case "Home":
       return MIN_APP_SPLIT_RATIO;
     case "End":
@@ -223,11 +226,34 @@ export function mergeAppMessages(
 export interface AppPlatformState {
   apps: AppSummary[];
   diagnostics: AppDiagnostic[];
-  /** Open tabs in open order; each keeps its own iframe alive. */
-  open: AppOpenRecord[];
-  /** Key of the selected tab; always one of `open` when non-empty. */
+  /** Open app instances in open order; each keeps its own iframe alive. */
+  open: AppTabRecord[];
+  /** instanceId of the selected tab; always one of `open` when non-empty. */
   selectedKey: string | null;
   splitRatio: number;
+}
+
+/** One open host tab: backend open record plus a frontend instance id. */
+export interface AppTabRecord extends AppOpenRecord {
+  instanceId: string;
+}
+
+/** Default true: apps open a fresh host tab on every Launchpad click. */
+export function isMultiInstanceApp(
+  app: Pick<AppSummary, "multiInstance"> | null | undefined,
+): boolean {
+  return app?.multiInstance !== false;
+}
+
+/** Frontend-only instance id used as React key / select / close handle. */
+export function createAppInstanceId(): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") {
+    return webCrypto.randomUUID();
+  }
+  return `app-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
 }
 
 export const EMPTY_APP_PLATFORM_STATE: AppPlatformState = {
@@ -241,50 +267,52 @@ export const EMPTY_APP_PLATFORM_STATE: AppPlatformState = {
 export type AppPlatformAction =
   | { type: "list"; payload: AppListPayload }
   | { type: "catalog"; apps: AppSummary[] }
-  | { type: "opened"; record: AppOpenRecord }
+  /** `instanceId` opens a new instance; omitted is the `app-open` event path. */
+  | { type: "opened"; record: AppOpenRecord; instanceId?: string }
   | { type: "closed"; key: string }
   | { type: "select"; key: string }
   | { type: "summary"; summary: AppSummary }
   | { type: "ratio"; ratio: number }
   | { type: "settings"; ratio: unknown };
 
-/** Pick the nearest surviving tab after the selected one disappears. */
+/** Pick the nearest surviving tab (by instanceId) after the selected one disappears. */
 function adjacentKey(
-  previous: readonly AppOpenRecord[],
-  next: readonly AppOpenRecord[],
+  previous: readonly AppTabRecord[],
+  next: readonly AppTabRecord[],
   removedKey: string | null,
 ): string | null {
   if (next.length === 0) return null;
-  const nextKeys = new Set(next.map((record) => record.app.key));
-  const index = previous.findIndex((record) => record.app.key === removedKey);
+  const nextKeys = new Set(next.map((record) => record.instanceId));
+  const index = previous.findIndex((record) => record.instanceId === removedKey);
   if (index !== -1) {
     for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-      const key = previous[cursor].app.key;
+      const key = previous[cursor].instanceId;
       if (nextKeys.has(key)) return key;
     }
     for (let cursor = index + 1; cursor < previous.length; cursor += 1) {
-      const key = previous[cursor].app.key;
+      const key = previous[cursor].instanceId;
       if (nextKeys.has(key)) return key;
     }
   }
-  return next[0].app.key;
+  return next[0].instanceId;
 }
 
 /**
- * Drop tabs whose app left the catalog / was uninstalled and refresh the rest
- * from the new summaries. Stopped/error apps keep their tabs.
+ * Drop tabs whose app left the catalog / was uninstalled (all instances of
+ * that app key) and refresh the rest from the new summaries. Stopped/error
+ * apps keep their tabs.
  */
 function reconcileOpen(
-  previous: readonly AppOpenRecord[],
+  previous: readonly AppTabRecord[],
   selectedKey: string | null,
   apps: readonly AppSummary[],
-): { open: AppOpenRecord[]; selectedKey: string | null } {
+): { open: AppTabRecord[]; selectedKey: string | null } {
   const byKey = new Map(
     apps
       .filter((app) => app.status !== "uninstalled")
       .map((app) => [app.key, app] as const),
   );
-  const open: AppOpenRecord[] = [];
+  const open: AppTabRecord[] = [];
   for (const record of previous) {
     const app = byKey.get(record.app.key);
     if (!app) continue;
@@ -293,7 +321,7 @@ function reconcileOpen(
   if (open.length === 0) return { open, selectedKey: null };
   if (
     selectedKey !== null &&
-    open.some((record) => record.app.key === selectedKey)
+    open.some((record) => record.instanceId === selectedKey)
   ) {
     return { open, selectedKey };
   }
@@ -329,29 +357,91 @@ export function appPlatformReducer(
     }
     case "opened": {
       const record = { ...action.record };
-      const index = state.open.findIndex(
+      const apps = upsertApps(state.apps, record.app);
+      const existingForKey = state.open.find(
         (existing) => existing.app.key === record.app.key,
       );
-      const open =
-        index === -1
-          ? [...state.open, record]
-          : state.open.map((existing, cursor) =>
-              cursor === index ? record : existing,
-            );
+      // `app-open` events carry no instanceId and may duplicate the RPC
+      // return. Refresh existing tabs and only append when the event is the
+      // sole opener (AppMessageCard).
+      if (!action.instanceId) {
+        if (existingForKey) {
+          const open = state.open.map((existing) =>
+            existing.app.key === record.app.key
+              ? {
+                  ...existing,
+                  app: { ...existing.app, ...record.app },
+                  url: record.url,
+                }
+              : existing,
+          );
+          const singleton =
+            !isMultiInstanceApp(existingForKey.app) ||
+            !isMultiInstanceApp(record.app);
+          return {
+            ...state,
+            apps,
+            open,
+            selectedKey: singleton
+              ? existingForKey.instanceId
+              : state.selectedKey,
+          };
+        }
+        const instanceId = createAppInstanceId();
+        return {
+          ...state,
+          apps,
+          open: [...state.open, { ...record, instanceId }],
+          selectedKey: instanceId,
+        };
+      }
+      // Singleton apps only ever focus their existing tab.
+      if (!isMultiInstanceApp(record.app) && existingForKey) {
+        const open = state.open.map((existing) =>
+          existing.instanceId === existingForKey.instanceId
+            ? {
+                ...existing,
+                app: { ...existing.app, ...record.app },
+                url: record.url,
+              }
+            : existing,
+        );
+        return {
+          ...state,
+          apps,
+          open,
+          selectedKey: existingForKey.instanceId,
+        };
+      }
+      const existingInstance = state.open.find(
+        (existing) => existing.instanceId === action.instanceId,
+      );
+      if (existingInstance) {
+        const open = state.open.map((existing) =>
+          existing.instanceId === action.instanceId
+            ? {
+                ...existing,
+                app: { ...existing.app, ...record.app },
+                url: record.url,
+              }
+            : existing,
+        );
+        return { ...state, apps, open, selectedKey: action.instanceId! };
+      }
       return {
         ...state,
-        apps: upsertApps(state.apps, record.app),
-        open,
-        selectedKey: record.app.key,
+        apps,
+        open: [...state.open, { ...record, instanceId: action.instanceId }],
+        selectedKey: action.instanceId,
       };
     }
     case "closed": {
       const index = state.open.findIndex(
-        (record) => record.app.key === action.key,
+        (record) => record.instanceId === action.key,
       );
       if (index === -1) return state;
       const open = state.open.filter(
-        (record) => record.app.key !== action.key,
+        (record) => record.instanceId !== action.key,
       );
       const selectedKey =
         state.selectedKey === action.key
@@ -361,7 +451,7 @@ export function appPlatformReducer(
     }
     case "select": {
       if (state.selectedKey === action.key) return state;
-      if (!state.open.some((record) => record.app.key === action.key)) {
+      if (!state.open.some((record) => record.instanceId === action.key)) {
         return state;
       }
       return { ...state, selectedKey: action.key };

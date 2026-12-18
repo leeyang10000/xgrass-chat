@@ -8,7 +8,13 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <div id="terminal-host" class="terminal-host" aria-label="Terminal"></div>
+    <div class="terminal-shell">
+      <div id="terminal-tabs" class="terminal-tabs">
+        <div id="tab-list" class="terminal-tab-list" role="tablist"></div>
+        <button id="new-tab" class="terminal-new-tab" type="button">+</button>
+      </div>
+      <div id="terminal-panes" class="terminal-panes"></div>
+    </div>
     <div id="status" class="terminal-status" hidden>
       <span id="status-text"></span>
       <button id="reconnect" type="button">Reconnect</button>

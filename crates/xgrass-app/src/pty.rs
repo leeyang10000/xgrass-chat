@@ -43,8 +43,18 @@ pub trait AppPtySession: Send + Sync {
 /// Per-manager PTY integration supplied by core after the harness runtime is
 /// built.
 pub trait AppPtyHost: Send + Sync {
-    /// Return the live user session for `app_key`, creating it when missing.
-    fn user_session(&self, app_key: &str, cwd: &Path) -> Result<Arc<dyn AppPtySession>, String>;
+    /// Return the live user session for `(app_key, session_id)`, creating it
+    /// when missing.
+    fn user_session(
+        &self,
+        app_key: &str,
+        session_id: &str,
+        cwd: &Path,
+    ) -> Result<Arc<dyn AppPtySession>, String>;
+    /// List live user session ids for one app, oldest first.
+    fn list_user_sessions(&self, app_key: &str) -> Vec<String>;
+    /// Close one user session slot. Returns `false` when it does not exist.
+    fn close_user_session(&self, app_key: &str, session_id: &str) -> bool;
     /// Close every user and worker session tied to this app key.
     fn close_app(&self, app_key: &str);
 }

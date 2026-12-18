@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use serde_json::json;
@@ -98,6 +98,14 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/apps/release/{id}/ui/{*path}", get(ui_release_path))
         .route("/apps/release/{id}/pty", get(pty_release))
         .route(
+            "/apps/release/{id}/pty/sessions",
+            get(pty_sessions_release).post(pty_create_release),
+        )
+        .route(
+            "/apps/release/{id}/pty/sessions/{session_id}",
+            delete(pty_delete_release),
+        )
+        .route(
             "/apps/release/{id}/host/settings",
             get(host_settings_release),
         )
@@ -112,6 +120,15 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/{*path}", get(ui_dev_path))
+        .route("/apps/dev/{task_id}/{id}/pty", get(pty_dev))
+        .route(
+            "/apps/dev/{task_id}/{id}/pty/sessions",
+            get(pty_sessions_dev).post(pty_create_dev),
+        )
+        .route(
+            "/apps/dev/{task_id}/{id}/pty/sessions/{session_id}",
+            delete(pty_delete_dev),
+        )
         .route(
             "/apps/dev/{task_id}/{id}/host/settings",
             get(host_settings_dev),
@@ -382,48 +399,196 @@ fn ui_mime(path: &std::path::Path) -> &'static str {
     }
 }
 
-async fn pty_release(
-    State(state): State<GatewayState>,
-    Path(id): Path<String>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let key = match key_for("release", None, &id) {
-        Ok(key) => key,
-        Err(error) => return error_response(error),
-    };
-    let app = match app_for_route(&state.inner, &key, true) {
-        Ok(app) => app,
-        Err(error) => return error_response(error),
-    };
+struct PtyRoute {
+    key: AppKey,
+    host: Arc<dyn crate::pty::AppPtyHost>,
+    cwd: std::path::PathBuf,
+}
+
+fn resolve_pty_route(
+    inner: &Arc<ManagerInner>,
+    key: Result<AppKey, AppError>,
+) -> Result<PtyRoute, AppError> {
+    let key = key?;
+    let app = app_for_route(inner, &key, true)?;
     if !app.manifest.host.pty {
-        return error_response(AppError::new(
+        return Err(AppError::new(
             codes::INVALID_ARGUMENTS,
             format!("app {key} does not expose a host PTY"),
         ));
     }
-    let host = match state.inner.pty.read().expect("pty host lock").clone() {
-        Some(host) => host,
-        None => {
-            return error_response(AppError::new(
-                codes::GATEWAY,
-                "host PTY bridge is not available",
-            ))
-        }
-    };
-    let cwd = state
-        .inner
+    let host = inner
+        .pty
+        .read()
+        .expect("pty host lock")
+        .clone()
+        .ok_or_else(|| AppError::new(codes::GATEWAY, "host PTY bridge is not available"))?;
+    let cwd = inner
         .config
         .read()
         .expect("app config lock")
         .workdir
         .clone();
-    let session = match host.user_session(&key.as_string(), &cwd) {
+    Ok(PtyRoute { key, host, cwd })
+}
+
+fn validate_pty_session_id(raw: Option<&str>) -> Result<String, AppError> {
+    let value = raw.map(str::trim).unwrap_or_default();
+    if value.is_empty() {
+        return Err(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            "pty session query parameter is required",
+        ));
+    }
+    if value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            "pty session id must be 1..=128 characters of ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn serve_pty_websocket(
+    state: &GatewayState,
+    key: Result<AppKey, AppError>,
+    query: &std::collections::HashMap<String, String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let route = match resolve_pty_route(&state.inner, key) {
+        Ok(route) => route,
+        Err(error) => return error_response(error),
+    };
+    let session_id = match validate_pty_session_id(query.get("session").map(String::as_str)) {
+        Ok(session_id) => session_id,
+        Err(error) => return error_response(error),
+    };
+    let app_key = route.key.as_string();
+    let session = match route.host.user_session(&app_key, &session_id, &route.cwd) {
         Ok(session) => session,
         Err(message) => {
             return error_response(AppError::new(codes::SERVICE_FAILED, message));
         }
     };
     ws.on_upgrade(move |socket| handle_pty_socket(socket, session))
+}
+
+fn pty_sessions_response(state: &GatewayState, key: Result<AppKey, AppError>) -> Response {
+    let route = match resolve_pty_route(&state.inner, key) {
+        Ok(route) => route,
+        Err(error) => return error_response(error),
+    };
+    let sessions = route.host.list_user_sessions(&route.key.as_string());
+    (StatusCode::OK, Json(json!({ "sessions": sessions }))).into_response()
+}
+
+fn pty_create_response(state: &GatewayState, key: Result<AppKey, AppError>) -> Response {
+    let route = match resolve_pty_route(&state.inner, key) {
+        Ok(route) => route,
+        Err(error) => return error_response(error),
+    };
+    let session_id = format!("session-{}", uuid::Uuid::new_v4().simple());
+    let app_key = route.key.as_string();
+    match route.host.user_session(&app_key, &session_id, &route.cwd) {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({ "sessionId": session_id, "sessions": route.host.list_user_sessions(&app_key) })),
+        )
+            .into_response(),
+        Err(message) => error_response(AppError::new(codes::SERVICE_FAILED, message)),
+    }
+}
+
+fn pty_delete_response(
+    state: &GatewayState,
+    key: Result<AppKey, AppError>,
+    session_id: String,
+) -> Response {
+    let route = match resolve_pty_route(&state.inner, key) {
+        Ok(route) => route,
+        Err(error) => return error_response(error),
+    };
+    let session_id = match validate_pty_session_id(Some(&session_id)) {
+        Ok(session_id) => session_id,
+        Err(error) => return error_response(error),
+    };
+    let app_key = route.key.as_string();
+    if route.host.close_user_session(&app_key, &session_id) {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "closed": true,
+                "sessions": route.host.list_user_sessions(&app_key),
+            })),
+        )
+            .into_response()
+    } else {
+        error_response(AppError::new(
+            codes::NOT_FOUND,
+            format!("unknown pty session {session_id:?}"),
+        ))
+    }
+}
+
+async fn pty_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    serve_pty_websocket(&state, key_for("release", None, &id), &query, ws)
+}
+
+async fn pty_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    serve_pty_websocket(&state, dev_key(&task_id, &id), &query, ws)
+}
+
+async fn pty_sessions_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Response {
+    pty_sessions_response(&state, key_for("release", None, &id))
+}
+
+async fn pty_sessions_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+) -> Response {
+    pty_sessions_response(&state, dev_key(&task_id, &id))
+}
+
+async fn pty_create_release(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
+    pty_create_response(&state, key_for("release", None, &id))
+}
+
+async fn pty_create_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+) -> Response {
+    pty_create_response(&state, dev_key(&task_id, &id))
+}
+
+async fn pty_delete_release(
+    State(state): State<GatewayState>,
+    Path((id, session_id)): Path<(String, String)>,
+) -> Response {
+    pty_delete_response(&state, key_for("release", None, &id), session_id)
+}
+
+async fn pty_delete_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id, session_id)): Path<(String, String, String)>,
+) -> Response {
+    pty_delete_response(&state, dev_key(&task_id, &id), session_id)
 }
 
 async fn handle_pty_socket(mut socket: WebSocket, session: Arc<dyn crate::pty::AppPtySession>) {
@@ -1135,12 +1300,21 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockPtyState {
-        keys: std::sync::Mutex<Vec<String>>,
+    struct MockPtySessionState {
+        app_key: String,
+        session_id: String,
         writes: std::sync::Mutex<Vec<String>>,
         sizes: std::sync::Mutex<Vec<(u16, u16)>>,
         output:
             std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::pty::AppPtyOutput>>>,
+    }
+
+    #[derive(Default)]
+    struct MockPtyState {
+        sessions: std::sync::Mutex<
+            std::collections::BTreeMap<(String, String), Arc<MockPtySessionState>>,
+        >,
+        closed_sessions: std::sync::Mutex<Vec<(String, String)>>,
         closed: std::sync::Mutex<Vec<String>>,
     }
 
@@ -1149,7 +1323,7 @@ mod tests {
     }
 
     struct MockPtySession {
-        state: Arc<MockPtyState>,
+        state: Arc<MockPtySessionState>,
     }
 
     impl crate::pty::AppPtySession for MockPtySession {
@@ -1179,17 +1353,79 @@ mod tests {
         fn user_session(
             &self,
             app_key: &str,
+            session_id: &str,
             _cwd: &Path,
         ) -> Result<Arc<dyn crate::pty::AppPtySession>, String> {
-            self.state.keys.lock().unwrap().push(app_key.to_string());
+            let key = (app_key.to_string(), session_id.to_string());
+            let session_state = {
+                let mut sessions = self.state.sessions.lock().unwrap();
+                sessions
+                    .entry(key)
+                    .or_insert_with(|| {
+                        Arc::new(MockPtySessionState {
+                            app_key: app_key.to_string(),
+                            session_id: session_id.to_string(),
+                            ..Default::default()
+                        })
+                    })
+                    .clone()
+            };
             Ok(Arc::new(MockPtySession {
-                state: self.state.clone(),
+                state: session_state,
             }))
+        }
+
+        fn list_user_sessions(&self, app_key: &str) -> Vec<String> {
+            self.state
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|session| session.app_key == app_key)
+                .map(|session| session.session_id.clone())
+                .collect()
+        }
+
+        fn close_user_session(&self, app_key: &str, session_id: &str) -> bool {
+            let removed = self
+                .state
+                .sessions
+                .lock()
+                .unwrap()
+                .remove(&(app_key.to_string(), session_id.to_string()));
+            if removed.is_some() {
+                self.state
+                    .closed_sessions
+                    .lock()
+                    .unwrap()
+                    .push((app_key.to_string(), session_id.to_string()));
+                true
+            } else {
+                false
+            }
         }
 
         fn close_app(&self, app_key: &str) {
             self.state.closed.lock().unwrap().push(app_key.to_string());
         }
+    }
+
+    async fn connect_mock_pty_socket(
+        port: u16,
+        key: &AppKey,
+        session: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let base = match key {
+            AppKey::Release { id } => format!("/apps/release/{id}"),
+            AppKey::Dev { task_id, id } => format!("/apps/dev/{task_id}/{id}"),
+        };
+        let (ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}{base}/pty?session={session}"
+        ))
+        .await
+        .unwrap();
+        ws
     }
 
     async fn next_ws_json(
@@ -1248,7 +1484,7 @@ mod tests {
         manager.start(&key).await.unwrap();
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-            "ws://127.0.0.1:{port}/apps/release/ptyapp/pty"
+            "ws://127.0.0.1:{port}/apps/release/ptyapp/pty?session=main"
         ))
         .await
         .unwrap();
@@ -1256,7 +1492,13 @@ mod tests {
         assert_eq!(snapshot["type"], "raw_snapshot");
         assert_eq!(snapshot["data"], "snapshot-data");
         assert_eq!(snapshot["truncated"], false);
-        assert_eq!(state.keys.lock().unwrap().as_slice(), ["release:ptyapp"]);
+        let session = state
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&("release:ptyapp".to_string(), "main".to_string()))
+            .cloned()
+            .expect("mock session registered");
 
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
             r#"{"type":"input","data":"echo hi\r"}"#.into(),
@@ -1269,15 +1511,16 @@ mod tests {
         .await
         .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while (state.writes.lock().unwrap().is_empty() || state.sizes.lock().unwrap().is_empty())
+        while (session.writes.lock().unwrap().is_empty()
+            || session.sizes.lock().unwrap().is_empty())
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(state.writes.lock().unwrap().as_slice(), ["echo hi\r"]);
-        assert_eq!(state.sizes.lock().unwrap().as_slice(), [(120, 40)]);
+        assert_eq!(session.writes.lock().unwrap().as_slice(), ["echo hi\r"]);
+        assert_eq!(session.sizes.lock().unwrap().as_slice(), [(120, 40)]);
 
-        let sender = state
+        let sender = session
             .output
             .lock()
             .unwrap()
@@ -1297,6 +1540,185 @@ mod tests {
 
         // Stopping the app closes its PTY sessions; closing the tab did not.
         assert!(state.closed.lock().unwrap().is_empty());
+        manager.stop(&key).await.unwrap();
+        assert_eq!(state.closed.lock().unwrap().as_slice(), ["release:ptyapp"]);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pty_sessions_are_isolated_listed_created_and_deleted() {
+        use futures_util::SinkExt;
+
+        let root = temp_root("pty-sessions");
+        let release_root = root.join("home/apps");
+        std::fs::create_dir_all(&release_root).unwrap();
+        let host_root = release_root.join("ptyapp");
+        std::fs::create_dir_all(host_root.join("app/ui")).unwrap();
+        std::fs::write(host_root.join(".builtin"), "builtin\n").unwrap();
+        std::fs::write(host_root.join("app/ui/index.html"), "<h1>pty</h1>").unwrap();
+        std::fs::write(
+            host_root.join("app/app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "ptyapp",
+                "name": "PTY App",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "pty": true },
+                "mcp": [{ "name": "pty", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager =
+            AppManager::start_with_gateway(AppConfig::new(&release_root, root.join("work")))
+                .await
+                .unwrap();
+        let state = Arc::new(MockPtyState::default());
+        manager.attach_pty(Arc::new(MockPtyHost {
+            state: state.clone(),
+        }));
+        let port = manager.gateway_port().unwrap();
+        let key = AppKey::release("ptyapp");
+        manager.start(&key).await.unwrap();
+        let http = client();
+
+        // A session query parameter is required and validated.
+        let response = http
+            .get(format!("http://127.0.0.1:{port}/apps/release/ptyapp/pty"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_arguments");
+
+        let mut alpha = connect_mock_pty_socket(port, &key, "alpha").await;
+        assert_eq!(next_ws_json(&mut alpha).await["type"], "raw_snapshot");
+        let mut beta = connect_mock_pty_socket(port, &key, "beta").await;
+        assert_eq!(next_ws_json(&mut beta).await["type"], "raw_snapshot");
+
+        let list_url = format!("http://127.0.0.1:{port}/apps/release/ptyapp/pty/sessions");
+        let listed: Value = http
+            .get(&list_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["sessions"], json!(["alpha", "beta"]));
+
+        let (alpha_state, beta_state) = {
+            let sessions = state.sessions.lock().unwrap();
+            (
+                sessions
+                    .get(&("release:ptyapp".to_string(), "alpha".to_string()))
+                    .cloned()
+                    .unwrap(),
+                sessions
+                    .get(&("release:ptyapp".to_string(), "beta".to_string()))
+                    .cloned()
+                    .unwrap(),
+            )
+        };
+
+        // Output only reaches the attached socket of the same session.
+        alpha_state
+            .output
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(crate::pty::AppPtyOutput::Data(b"alpha-only\r\n".to_vec()))
+            .unwrap();
+        let alpha_message = next_ws_json(&mut alpha).await;
+        assert_eq!(alpha_message["type"], "data");
+        assert_eq!(alpha_message["data"], "alpha-only\r\n");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(150),
+                futures_util::StreamExt::next(&mut beta),
+            )
+            .await
+            .is_err(),
+            "beta socket must not receive alpha output"
+        );
+
+        // Input and resize only reach the addressed session.
+        beta.send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"input","data":"beta\r"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while beta_state.writes.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(beta_state.writes.lock().unwrap().as_slice(), ["beta\r"]);
+        assert!(alpha_state.writes.lock().unwrap().is_empty());
+
+        // Explicit create returns a fresh session slot.
+        let created: Value = http
+            .post(&list_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let created_id = created["sessionId"].as_str().unwrap().to_string();
+        assert!(created_id.starts_with("session-"));
+        let listed: Value = http
+            .get(&list_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            listed["sessions"],
+            json!(["alpha", "beta", created_id.as_str()])
+        );
+
+        // Delete closes only that session slot.
+        let deleted = http
+            .delete(format!("{list_url}/alpha"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), reqwest::StatusCode::OK);
+        let deleted_body: Value = deleted.json().await.unwrap();
+        assert_eq!(deleted_body["closed"], true);
+        assert_eq!(
+            state.closed_sessions.lock().unwrap().as_slice(),
+            [("release:ptyapp".to_string(), "alpha".to_string())]
+        );
+        let listed: Value = http
+            .get(&list_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["sessions"], json!(["beta", created_id.as_str()]));
+        let missing = http
+            .delete(format!("{list_url}/alpha"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let _ = alpha.close(None).await;
+        let _ = beta.close(None).await;
         manager.stop(&key).await.unwrap();
         assert_eq!(state.closed.lock().unwrap().as_slice(), ["release:ptyapp"]);
         manager.shutdown().await;
@@ -1355,17 +1777,21 @@ mod tests {
         };
 
         // Unknown app.
-        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/missing/pty"))
-            .await
-            .unwrap();
+        let response = upgrade(format!(
+            "http://127.0.0.1:{port}/apps/release/missing/pty?session=s1"
+        ))
+        .await
+        .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "unknown_app");
 
         // Not running yet.
-        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/ptyapp/pty"))
-            .await
-            .unwrap();
+        let response = upgrade(format!(
+            "http://127.0.0.1:{port}/apps/release/ptyapp/pty?session=s1"
+        ))
+        .await
+        .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "app_stopped");
@@ -1373,9 +1799,11 @@ mod tests {
         // Running host.pty app without an attached PTY bridge fails cleanly.
         let key = AppKey::release("ptyapp");
         manager.start(&key).await.unwrap();
-        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/ptyapp/pty"))
-            .await
-            .unwrap();
+        let response = upgrade(format!(
+            "http://127.0.0.1:{port}/apps/release/ptyapp/pty?session=s1"
+        ))
+        .await
+        .unwrap();
         assert_eq!(
             response.status(),
             reqwest::StatusCode::INTERNAL_SERVER_ERROR
@@ -1389,9 +1817,11 @@ mod tests {
             .await
             .unwrap();
         manager.start(&AppKey::release("plain")).await.unwrap();
-        let response = upgrade(format!("http://127.0.0.1:{port}/apps/release/plain/pty"))
-            .await
-            .unwrap();
+        let response = upgrade(format!(
+            "http://127.0.0.1:{port}/apps/release/plain/pty?session=s1"
+        ))
+        .await
+        .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "invalid_arguments");

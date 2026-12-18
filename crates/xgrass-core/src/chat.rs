@@ -6946,7 +6946,7 @@ mod tests {
             runtime.pty.clone()
         };
         let user_session = pty
-            .get_or_create_user("release:terminal", &env.config.workdir)
+            .get_or_create_user("release:terminal", "test-session", &env.config.workdir)
             .expect("user terminal session");
         assert!(user_session.is_alive());
         service.apps_stop("release:terminal").await.unwrap();

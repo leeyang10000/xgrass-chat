@@ -5,6 +5,9 @@
   --term-border: rgba(230, 237, 243, 0.16);
   --term-button-bg: rgba(127, 127, 127, 0.16);
   --term-button-hover: rgba(127, 127, 127, 0.28);
+  --term-tabbar-bg: rgba(255, 255, 255, 0.03);
+  --term-tab-active: rgba(255, 255, 255, 0.1);
+  --term-tab-hover: rgba(255, 255, 255, 0.06);
 }
 
 html,
@@ -18,8 +21,142 @@ body {
 
 body {
   position: relative;
+  display: flex;
+  flex-direction: column;
   color: var(--term-fg);
   font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+.terminal-shell {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.terminal-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--term-border);
+  background: var(--term-tabbar-bg);
+  user-select: none;
+}
+
+.terminal-tab-list {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.terminal-tab-list::-webkit-scrollbar {
+  display: none;
+}
+
+.terminal-tab {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  height: 26px;
+  max-width: 190px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--term-fg);
+  opacity: 0.72;
+}
+
+.terminal-tab:hover {
+  background: var(--term-tab-hover);
+  opacity: 1;
+}
+
+.terminal-tab[data-selected] {
+  border-color: var(--term-border);
+  background: var(--term-tab-active);
+  opacity: 1;
+}
+
+.terminal-tab-main {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  padding: 0 6px 0 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.terminal-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.terminal-tab-close:hover {
+  background: var(--term-button-hover);
+}
+
+.terminal-new-tab {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--term-fg);
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.terminal-new-tab:hover {
+  border-color: var(--term-border);
+  background: var(--term-tab-hover);
+}
+
+.terminal-panes {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.terminal-pane {
+  position: absolute;
+  inset: 0;
 }
 
 .terminal-host {
@@ -42,6 +179,7 @@ body {
   position: absolute;
   right: 12px;
   bottom: 12px;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 10px;

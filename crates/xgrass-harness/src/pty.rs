@@ -219,7 +219,7 @@ impl RawOutput {
 /// the app instance; legacy `terminal_*` sessions have `app_key: None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtyOwner {
-    User { app_key: String },
+    User { app_key: String, session_id: String },
     Worker { app_key: Option<String> },
 }
 
@@ -230,13 +230,30 @@ impl PtyOwner {
 
     pub fn app_key(&self) -> Option<&str> {
         match self {
-            Self::User { app_key } => Some(app_key),
+            Self::User { app_key, .. } => Some(app_key),
             Self::Worker { app_key } => app_key.as_deref(),
+        }
+    }
+
+    pub fn user_session_id(&self) -> Option<&str> {
+        match self {
+            Self::User { session_id, .. } => Some(session_id),
+            Self::Worker { .. } => None,
         }
     }
 
     fn is_mcp_worker_for(&self, app_key: &str) -> bool {
         matches!(self, Self::Worker { app_key: Some(owner) } if owner == app_key)
+    }
+
+    fn is_user_slot(&self, app_key: &str, session_id: &str) -> bool {
+        matches!(
+            self,
+            Self::User {
+                app_key: owner,
+                session_id: slot,
+            } if owner == app_key && slot == session_id
+        )
     }
 }
 
@@ -543,30 +560,31 @@ impl PtyManager {
         )
     }
 
-    /// Return the live user session for one Terminal app, creating it on first
-    /// attach. User sessions are unconfined and use the user's preferred shell.
-    pub fn get_or_create_user(&self, app_key: &str, cwd: &Path) -> Result<Arc<PtySession>, String> {
+    /// Return the live user session for one `(app_key, session_id)` slot,
+    /// creating it on first attach. User sessions are unconfined and use the
+    /// user's preferred shell; different session ids stay independent.
+    pub fn get_or_create_user(
+        &self,
+        app_key: &str,
+        session_id: &str,
+        cwd: &Path,
+    ) -> Result<Arc<PtySession>, String> {
+        if session_id.trim().is_empty() {
+            return Err("user terminal session id must not be empty".into());
+        }
         {
             let mut sessions = self.sessions.lock().expect("pty sessions lock");
             let existing = sessions
                 .values()
                 .find(|session| {
-                    session.owner
-                        == (PtyOwner::User {
-                            app_key: app_key.to_string(),
-                        })
-                        && session.is_alive()
+                    session.owner.is_user_slot(app_key, session_id) && session.is_alive()
                 })
                 .cloned();
             if let Some(session) = existing {
                 return Ok(session);
             }
             sessions.retain(|_, session| {
-                !(session.owner
-                    == (PtyOwner::User {
-                        app_key: app_key.to_string(),
-                    })
-                    && !session.is_alive())
+                !(session.owner.is_user_slot(app_key, session_id) && !session.is_alive())
             });
         }
         self.open_with_owner(
@@ -575,9 +593,55 @@ impl PtyManager {
             cwd,
             PtyOwner::User {
                 app_key: app_key.to_string(),
+                session_id: session_id.to_string(),
             },
             true,
         )
+    }
+
+    /// Live user session slots for one app, ordered by creation time.
+    pub fn list_user_sessions(&self, app_key: &str) -> Vec<String> {
+        let sessions = self.sessions.lock().expect("pty sessions lock");
+        let mut matching: Vec<(i64, String)> = sessions
+            .values()
+            .filter(|session| {
+                matches!(
+                    &session.owner,
+                    PtyOwner::User {
+                        app_key: owner,
+                        ..
+                    } if owner == app_key
+                ) && session.is_alive()
+            })
+            .filter_map(|session| {
+                session
+                    .owner
+                    .user_session_id()
+                    .map(|session_id| (session.created_at, session_id.to_string()))
+            })
+            .collect();
+        matching.sort();
+        matching.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Close one user session slot without touching other sessions.
+    pub fn close_user_session(&self, app_key: &str, session_id: &str) -> bool {
+        let removed: Vec<Arc<PtySession>> = {
+            let mut map = self.sessions.lock().expect("pty sessions lock");
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, session)| session.owner.is_user_slot(app_key, session_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            keys.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        if removed.is_empty() {
+            return false;
+        }
+        for session in removed {
+            let _ = session.close();
+        }
+        true
     }
 
     fn open_with_owner(
@@ -1608,9 +1672,23 @@ mod tests {
 
         // A user Terminal app session is invisible and forbidden to workers.
         let user = manager
-            .get_or_create_user("release:terminal", &cwd)
+            .get_or_create_user("release:terminal", "user-main", &cwd)
             .expect("user session");
         let user_id = user.id().to_string();
+        // A second user tab is an independent slot; both are hidden from workers.
+        let second_user = manager
+            .get_or_create_user("release:terminal", "user-second", &cwd)
+            .expect("second user session");
+        assert_ne!(second_user.id(), user.id());
+        assert_eq!(
+            manager.list_user_sessions("release:terminal"),
+            vec!["user-main".to_string(), "user-second".to_string()]
+        );
+        assert_eq!(
+            manager.list_user_sessions("release:other"),
+            Vec::<String>::new()
+        );
+        // Worker MCP cannot resolve a user slot by app session id either.
         for (tool, args) in [
             (read.clone(), json!({ "sessionId": user_id })),
             (
@@ -1737,8 +1815,18 @@ mod tests {
         assert!(!closed.is_error, "{}", outcome_text(&closed));
         assert!(!manager.get(&session_id).unwrap().is_alive());
 
-        manager.close_sessions_for_app("release:terminal");
+        // Closing one user slot leaves the other alive until app cleanup.
+        assert!(manager.close_user_session("release:terminal", "user-main"));
         assert!(!user.is_alive());
+        assert!(second_user.is_alive());
+        assert!(!manager.close_user_session("release:terminal", "user-main"));
+        assert_eq!(
+            manager.list_user_sessions("release:terminal"),
+            vec!["user-second".to_string()]
+        );
+
+        manager.close_sessions_for_app("release:terminal");
+        assert!(!second_user.is_alive());
         assert!(manager.get(&session_id).is_none());
         manager.shutdown();
     }

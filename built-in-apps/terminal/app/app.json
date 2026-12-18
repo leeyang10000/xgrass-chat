@@ -1,11 +1,12 @@
 {
   "id": "terminal",
   "name": "Terminal",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Built-in terminal. The user terminal tab is private; workers use the app-terminal-pty MCP tools for their own sessions.",
   "channel": "release",
   "icon": "💻",
   "category": "system",
+  "multiInstance": false,
   "ui": { "type": "static", "entry": "ui/index.html" },
   "host": { "pty": true },
   "mcp": [{ "name": "pty", "command": "host", "args": [] }],

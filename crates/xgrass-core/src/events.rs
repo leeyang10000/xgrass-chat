@@ -364,6 +364,7 @@ mod tests {
             skills: vec!["skills/helper/SKILL.md".into()],
             path: "tasks/7/apps/demo".into(),
             builtin: false,
+            multi_instance: true,
         }
     }
 

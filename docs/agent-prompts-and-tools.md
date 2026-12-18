@@ -488,7 +488,7 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 - running app 的 MCP/skills 只注入下一次 worker turn，当前 turn 不生效；start/stop 也遵守下一 turn 规则。dev 应用仅所属 task 可见（`dev:<taskId>:<id>`），release 所有 task 可见。
 - App 消息卡片 `AppMessageCard` 已经显示在对话上方；lead 应简要回应或确认请求，**禁止逐字复述卡片正文**。
 - 导出 zip 只包含 `app/`，不含 `data/`；卸载默认保留 `data/`，只有显式 `purgeData=true` 才删除且不可恢复。
-- 右侧 AppPane 可同时打开多个应用标签页，每个 tab 保留独立 iframe 状态；内置 Terminal（`release:terminal`）随安装包 seed 并自动运行，内置应用不会被覆盖或卸载，Launchpad 隐藏其卸载入口。
+- 右侧 AppPane 是宿主应用实例标签页（每个打开项带前端 `instanceId`，每个实例保留独立 keep-alive iframe）；`multiInstance` 缺省 true，`false` 时 Launchpad 只聚焦已打开的那一个应用 tab。内置 Terminal（`release:terminal`，`multiInstance: false`）随安装包 seed 并自动运行，内置应用不会被覆盖或卸载，Launchpad 隐藏其卸载入口；终端自身的多会话 tab 在 Terminal iframe 内，不属于宿主应用 tab。
 
 ### 3.9.2 Worker（`worker_system_prompt` / `worker_delivery_rules` / `app` 工具）
 
@@ -498,13 +498,13 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 - `app` 工具默认进入 `default_worker_tools` 与默认 `worker` class 的工具刷新列表；自定义 class 不会被自动改写，仍由 class `tools` 白名单决定。
 - 内置 Terminal（`release:terminal`）由 `built-in-apps/terminal/` 随安装包分发，启动时 seed 到 `$XGRASS_HOME/apps/terminal`（写 `.builtin`，版本升级只替换 `app/` 并保留 `data/`）并立即 autostart。manifest 声明 `host.pty`、`mcp: [{ name: "pty", command: "host" }]` 和 `skills/terminal/SKILL.md`。
 - 终端 worker 只使用 `mcp__app-terminal-pty__*`：`create`（可选 `name`）创建自己的 `owner=worker` 会话；`list` 只列 worker 会话；`read` 用 `fromLine`/`toLine`（1 起闭区间）或 `offset`/`count`（从最新行倒数，默认 tail）；`write` 默认补 Enter（`submit=false` 关闭）；`close` 结束该会话。未知 id 返回 `TERMINAL_NOT_FOUND`，用户会话返回 `TERMINAL_FORBIDDEN`，绝不泄露用户输出。
-- 用户终端由 AppPane 的 Terminal iframe 通过 `GET /apps/release/{id}/pty` WebSocket 绑定 `owner=user` 会话（未沙箱、cwd 为当前工作区、Windows 优先 PowerShell）；关闭 tab 不停 PTY，应用 stop/shutdown 关闭该 app 下全部用户与 worker 会话。
+- 用户终端由 AppPane 的 Terminal iframe 通过 `GET /apps/{channel}/…/pty?session={sessionId}` WebSocket 绑定独立的 `(appKey, sessionId)` `owner=user` 会话（未沙箱、cwd 为当前工作区、Windows 优先 PowerShell）；Terminal iframe 内自己管理多会话 tab（`GET …/pty/sessions` 恢复、`DELETE …/pty/sessions/{id}` 关闭），关闭宿主应用实例 tab/刷新 iframe 不停 PTY，应用 stop/shutdown 关闭该 app 下全部用户与 worker 会话。
 - 设置页 `meta()` 自动合并运行中应用的 MCP/skills，并附带 `source: "app"`、`appKey`、`appName`；Terminal autostart 后即出现 `app-terminal-pty`（5 个工具）和 skill `terminal`（`app://release:terminal/terminal`）。应用来源行在 UI 与 core 接口都是只读（不可编辑/删除/启停/切换），文案使用 `agent.mcpFromApp` / `agent.skillFromApp`。
 - Host 设置只读暴露：所有 running app 可访问 `GET /apps/release/{id}/host/settings`、`GET /apps/dev/{taskId}/{id}/host/settings` 及同路径 `/events` SSE；只循环 loopback，写入方法返回 405，未运行/未知 app 沿用 UI 路由错误。DTO `HostSettingsView` 仅含 `locale`、`theme`、`palette`、`fontSize`、`workdir`、`colorScheme`，不含 API key/baseUrl/proxy/浏览器/CUA 白名单/permission/agent 策略。core 在 `save_appearance` 成功写库及会改 `workdir`/`locale` 的保存路径后调用 `AppManager::publish_host_settings()` 广播全局快照；设置权威在宿主，app 把推送当作只读 overlay，不得用 inbox 要求改宿主设置。Terminal UI 通过 GET+SSE 实时同步 xterm 主题/字号/zh-en 文案，`theme=system` 时同时监听 `prefers-color-scheme`。
 
 ### 3.9.3 事件契约
 
-`ChatEvent` 新增 `AppOpen { app }`、`AppList { apps }`、`AppMessage { message }`、`AppStateChanged { app }`（camelCase DTO 序列化到 `app`/`message`/`apps` 值中）；history 的 assistant 行新增可选 `appMessages: AppMessageRecord[]`，旧历史缺省字段安全读取，重复 `app/messages` 日志事件按消息 id 去重。token 永不进入 UI 事件或历史。AppPane 为多标签：`AppPlatformState` 使用 `open[] + selectedKey`，每个 tab 各保留一个 keep-alive iframe；`apps_open`/`apps_close`/`AppOpen` 协议不变。
+`ChatEvent` 新增 `AppOpen { app }`、`AppList { apps }`、`AppMessage { message }`、`AppStateChanged { app }`（camelCase DTO 序列化到 `app`/`message`/`apps` 值中）；history 的 assistant 行新增可选 `appMessages: AppMessageRecord[]`，旧历史缺省字段安全读取，重复 `app/messages` 日志事件按消息 id 去重。token 永不进入 UI 事件或历史。AppPane 为多标签：`AppPlatformState` 使用 `open[] + selectedKey`（`selectedKey` 为前端生成的 `instanceId`），每个实例各保留一个 keep-alive iframe；`apps_open`/`apps_close`/`AppOpen` 协议不变；`app-open` 事件无 instanceId 时只更新已有 `app.key` 的 tab，没有才补一张。
 
 ---
 

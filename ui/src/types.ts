@@ -93,6 +93,8 @@ export interface AppSummary {
   path: string;
   /** Seeded bundled app; Launchpad hides uninstall and backend rejects it. */
   builtin?: boolean;
+  /** Every Launchpad click opens a fresh instance tab unless false. */
+  multiInstance?: boolean;
 }
 
 export interface AppDiagnostic {

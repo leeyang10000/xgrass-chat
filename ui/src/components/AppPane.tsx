@@ -1,32 +1,33 @@
 import { useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { Puzzle, RefreshCw, X } from "lucide-react";
-import type { AppOpenRecord } from "../types";
 import {
   appEmojiIcon,
   isDevApp,
   splitRatioForKey,
   splitRatioFromPointer,
+  type AppTabRecord,
 } from "../apps";
 import { useLocale } from "../lib/locale";
 
 export interface AppPaneProps {
-  records: AppOpenRecord[];
+  records: AppTabRecord[];
+  /** Selected instanceId (not app.key): every instance keeps its own tab. */
   selectedKey: string | null;
   /** Split ratio 0.25–0.75; the chat column keeps the remainder. */
   ratio: number;
   onRatioChange: (ratio: number) => void;
   onRatioCommit: (ratio: number) => void;
-  onSelect: (key: string) => void;
-  onCloseTab: (key: string) => void;
-  onRefresh?: (key: string) => Promise<void> | void;
+  onSelect: (instanceId: string) => void;
+  onCloseTab: (instanceId: string) => void;
+  onRefresh?: (instanceId: string) => Promise<void> | void;
 }
 
 /**
- * Right-hand app pane with one tab per open app. Every open app keeps its own
- * iframe mounted (hidden when not selected) so switching tabs preserves state.
- * Iframe src is only ever the backend-returned gateway URL; closing a tab hides
- * its pane without stopping the app runtime.
+ * Right-hand app pane with one tab per open app instance. Every instance keeps
+ * its own iframe mounted (hidden when not selected) so switching tabs preserves
+ * state. Iframe src is only ever the backend-returned gateway URL; closing a
+ * tab hides its pane without stopping the app runtime.
  */
 export function AppPane({
   records,
@@ -52,9 +53,9 @@ export function AppPane({
   const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
 
   const current =
-    records.find((record) => record.app.key === selectedKey) ?? records[0];
+    records.find((record) => record.instanceId === selectedKey) ?? records[0];
   if (!current) return null;
-  const currentKey = current.app.key;
+  const currentKey = current.instanceId;
 
   const beginDrag = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -95,19 +96,22 @@ export function AppPane({
     onRatioCommit(next);
   };
 
-  const refresh = async (key: string) => {
+  const refresh = async (instanceId: string) => {
     if (refreshingKey) return;
-    setRefreshingKey(key);
-    setErrors((value) => ({ ...value, [key]: null }));
+    setRefreshingKey(instanceId);
+    setErrors((value) => ({ ...value, [instanceId]: null }));
     try {
-      await onRefresh?.(key);
-      setNonces((value) => ({ ...value, [key]: (value[key] ?? 0) + 1 }));
+      await onRefresh?.(instanceId);
+      setNonces((value) => ({
+        ...value,
+        [instanceId]: (value[instanceId] ?? 0) + 1,
+      }));
     } catch (failure) {
       const messageText =
         failure instanceof Error ? failure.message : String(failure ?? "");
       setErrors((value) => ({
         ...value,
-        [key]: t("apps.openFailed", { message: messageText }),
+        [instanceId]: t("apps.openFailed", { message: messageText }),
       }));
     } finally {
       setRefreshingKey(null);
@@ -144,13 +148,13 @@ export function AppPane({
             aria-label={t("apps.tabs")}
           >
             {records.map((record) => {
-              const key = record.app.key;
-              const selected = key === selectedKey;
+              const instanceId = record.instanceId;
+              const selected = instanceId === selectedKey;
               const dev = isDevApp(record.app);
               const glyph = appEmojiIcon(record.app.icon);
               return (
                 <div
-                  key={key}
+                  key={instanceId}
                   className="app-pane-tab"
                   data-selected={selected || undefined}
                   role="presentation"
@@ -161,7 +165,7 @@ export function AppPane({
                     aria-selected={selected}
                     className="app-pane-tab-main"
                     title={t("apps.switchTo", { name: record.app.name })}
-                    onClick={() => onSelect(key)}
+                    onClick={() => onSelect(instanceId)}
                   >
                     <span className="app-pane-tab-icon" aria-hidden="true">
                       {glyph ?? (
@@ -193,7 +197,7 @@ export function AppPane({
                     title={t("apps.closeTab", { name: record.app.name })}
                     onClick={(event) => {
                       event.stopPropagation();
-                      onCloseTab(key);
+                      onCloseTab(instanceId);
                     }}
                   >
                     <X size={13} strokeWidth={1.9} aria-hidden="true" />
@@ -221,12 +225,12 @@ export function AppPane({
           </span>
         </header>
         {records.map((record) => {
-          const key = record.app.key;
-          const selected = key === selectedKey;
-          const error = errors[key];
+          const instanceId = record.instanceId;
+          const selected = instanceId === selectedKey;
+          const error = errors[instanceId];
           return (
             <div
-              key={key}
+              key={instanceId}
               className="app-pane-panel"
               role="tabpanel"
               aria-hidden={!selected}
@@ -234,7 +238,7 @@ export function AppPane({
             >
               {error ? <div className="app-pane-error">{error}</div> : null}
               <iframe
-                key={`${record.url}-${nonces[key] ?? 0}`}
+                key={`${record.url}-${nonces[instanceId] ?? 0}`}
                 className="app-pane-frame"
                 src={record.url}
                 title={t("apps.frameTitle", { name: record.app.name })}
