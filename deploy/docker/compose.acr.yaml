@@ -1,0 +1,11 @@
+# Production ACR overlay for deploy/docker/compose.control.yaml.
+# Always load control + acr for production; never load compose.ci.yaml.
+# IMAGE_PREFIX and IMAGE_TAG are intentionally required here as well (Compose
+# interpolates each file before merging, so the values must live in env files).
+services:
+  server:
+    # Fixed Chat-specific repository; cannot be overridden by SERVER_IMAGE_NAME.
+    image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-chat-server:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}
+
+  frps:
+    image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-frps:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}

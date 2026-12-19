@@ -1,0 +1,811 @@
+name: Publish server images
+
+# Manual publish/deploy only. Actions -> Publish server images -> Run workflow.
+# Publish builds and pushes three Chat images to Aliyun ACR:
+#   xgrass-chat-server, xgrass-frps, xgrass-harness
+# It never uses or overwrites the mp repository image xgrass-server.
+# Run manual CI for the same commit SHA first; publishing does not reuse CI images.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "ACR tag (required; the commit SHA7 tag is always pushed as well)"
+        required: true
+        default: latest
+        type: string
+      deploy:
+        description: "SSH deploy the published server image and shared Chat Caddy site (default true; uncheck for publish-only)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-server
+  cancel-in-progress: false
+
+env:
+  REGISTRY: registry.example.com
+  NAMESPACE: xgrass
+  IMAGE_PREFIX: registry.example.com/xgrass
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      sha7: ${{ steps.validate.outputs.sha7 }}
+      server_digest: ${{ steps.build_server.outputs.digest }}
+      frps_digest: ${{ steps.build_frps.outputs.digest }}
+      harness_digest: ${{ steps.build_harness.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag and compute image references
+        id: validate
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          tag="$INPUT_TAG"
+          [ -n "$tag" ] || fail "tag must not be empty"
+          case "$tag" in
+            *$'\n'*|*$'\r'*|*[[:space:]]*) fail "tag must not contain whitespace or newlines" ;;
+          esac
+          tag_re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+          [[ "$tag" =~ $tag_re ]] || fail "tag must match Docker tag rule ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          [ -n "$SOURCE_SHA" ] || fail "missing github.sha"
+          sha7="${SOURCE_SHA::7}"
+          [[ "$sha7" =~ ^[0-9a-f]{7}$ ]] || fail "unexpected github.sha value"
+          if [[ "$tag" =~ ^[0-9A-Fa-f]{7}$ ]] && [ "$tag" != "$sha7" ]; then
+            fail "tag '$tag' looks like a 7-character commit SHA but does not match this commit's SHA7 '$sha7'"
+          fi
+          {
+            echo "tag=$tag"
+            echo "sha7=$sha7"
+            for spec in "server:xgrass-chat-server" "frps:xgrass-frps" "harness:xgrass-harness"; do
+              key="${spec%%:*}"
+              repo="${spec#*:}"
+              printf '%s_tags<<EOF\n' "$key"
+              printf '%s\n' "${IMAGE_PREFIX}/${repo}:${tag}"
+              if [ "$tag" != "$sha7" ]; then
+                printf '%s\n' "${IMAGE_PREFIX}/${repo}:${sha7}"
+              fi
+              printf 'EOF\n'
+            done
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Aliyun ACR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push xgrass-chat-server
+        id: build_server
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.server
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.validate.outputs.server_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=publish-xgrass-chat-server
+          cache-to: type=gha,mode=max,scope=publish-xgrass-chat-server
+          provenance: false
+          sbom: false
+
+      - name: Build and push xgrass-frps
+        id: build_frps
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.frps
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.validate.outputs.frps_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=publish-xgrass-frps
+          cache-to: type=gha,mode=max,scope=publish-xgrass-frps
+          provenance: false
+          sbom: false
+
+      - name: Build and push xgrass-harness
+        id: build_harness
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.harness
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.validate.outputs.harness_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=publish-xgrass-harness
+          cache-to: type=gha,mode=max,scope=publish-xgrass-harness
+          provenance: false
+          sbom: false
+
+      - name: Record publish results
+        if: always()
+        shell: bash
+        env:
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          SHA7: ${{ steps.validate.outputs.sha7 }}
+          SOURCE_SHA: ${{ github.sha }}
+          SERVER_OUTCOME: ${{ steps.build_server.outcome }}
+          SERVER_DIGEST: ${{ steps.build_server.outputs.digest }}
+          FRPS_OUTCOME: ${{ steps.build_frps.outcome }}
+          FRPS_DIGEST: ${{ steps.build_frps.outputs.digest }}
+          HARNESS_OUTCOME: ${{ steps.build_harness.outcome }}
+          HARNESS_DIGEST: ${{ steps.build_harness.outputs.digest }}
+          DEPLOY_REQUESTED: ${{ inputs.deploy }}
+        run: |
+          {
+            echo "### Publish results"
+            echo ""
+            echo "- Source commit: \`${SOURCE_SHA}\`"
+            echo "- Requested tag: \`${TAG:-<invalid>}\`"
+            echo "- Commit SHA7 tag: \`${SHA7:-<invalid>}\`"
+            echo "- Deploy requested: \`${DEPLOY_REQUESTED}\`"
+            echo ""
+            if [ "$VALIDATE_OUTCOME" != "success" ] || [ -z "$SHA7" ]; then
+              echo "Tag validation failed before login/push. No image was pushed and deployment is skipped."
+            else
+              record_image() {
+                local repo="$1" outcome="$2" digest="$3"
+                echo "#### ${repo}"
+                echo "- Push result: \`${outcome:-skipped}\`"
+                echo "- Digest: \`${digest:-none}\`"
+                echo "- Full references:"
+                echo "  - \`${IMAGE_PREFIX}/${repo}:${TAG}\`"
+                if [ "$TAG" != "$SHA7" ]; then
+                  echo "  - \`${IMAGE_PREFIX}/${repo}:${SHA7}\`"
+                fi
+                echo ""
+              }
+              record_image xgrass-chat-server "$SERVER_OUTCOME" "$SERVER_DIGEST"
+              record_image xgrass-frps "$FRPS_OUTCOME" "$FRPS_DIGEST"
+              record_image xgrass-harness "$HARNESS_OUTCOME" "$HARNESS_DIGEST"
+            fi
+            if [ "$DEPLOY_REQUESTED" = "true" ]; then
+              echo "Deployment runs only when all three pushes succeed; otherwise it is skipped."
+            else
+              echo "Deploy was not requested (deploy=false); no deploy credentials are used and no server changes are made."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require all images pushed
+        if: always()
+        shell: bash
+        env:
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          SERVER_OUTCOME: ${{ steps.build_server.outcome }}
+          SERVER_DIGEST: ${{ steps.build_server.outputs.digest }}
+          FRPS_OUTCOME: ${{ steps.build_frps.outcome }}
+          FRPS_DIGEST: ${{ steps.build_frps.outputs.digest }}
+          HARNESS_OUTCOME: ${{ steps.build_harness.outcome }}
+          HARNESS_DIGEST: ${{ steps.build_harness.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ "$VALIDATE_OUTCOME" = "success" ] || { echo "Tag validation did not succeed." >&2; exit 1; }
+          status=0
+          check_push() {
+            local name="$1" outcome="$2" digest="$3"
+            if [ "$outcome" != "success" ]; then
+              echo "ERROR: ${name} push did not succeed (outcome=${outcome:-skipped}); partial push may have occurred and deployment will be skipped." >&2
+              return 1
+            fi
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: ${name} digest missing or invalid (${digest:-<empty>})." >&2
+              return 1
+            fi
+            echo "${name} pushed with digest ${digest}"
+          }
+          check_push xgrass-chat-server "$SERVER_OUTCOME" "$SERVER_DIGEST" || status=1
+          check_push xgrass-frps "$FRPS_OUTCOME" "$FRPS_DIGEST" || status=1
+          check_push xgrass-harness "$HARNESS_OUTCOME" "$HARNESS_DIGEST" || status=1
+          exit "$status"
+
+  deploy:
+    needs: [publish]
+    if: ${{ needs.publish.result == 'success' && inputs.deploy == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Precheck production deployment target
+        id: precheck
+        uses: appleboy/ssh-action@v1
+        env:
+          STAGING_DIR: /opt/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          command_timeout: 5m
+          envs: STAGING_DIR
+          script: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            fail() { echo "[precheck] ERROR: $*" >&2; exit 1; }
+
+            STAGING_DIR="${STAGING_DIR:?missing STAGING_DIR}"
+            case "$STAGING_DIR" in
+              /opt/xgrass-chat/.deploy/staging/[0-9]*-[0-9]*) ;;
+              *) fail "invalid staging directory: $STAGING_DIR" ;;
+            esac
+
+            [ -f /opt/xgrass-chat/.env.control ] || fail "/opt/xgrass-chat/.env.control is missing; operations must create it first (see docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
+            [ -s /opt/xgrass-chat/.env.control ] || fail "/opt/xgrass-chat/.env.control is empty"
+            docker network inspect proxy >/dev/null 2>&1 || fail "shared Docker network 'proxy' does not exist; operations must create it if missing (docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
+
+            matches=()
+            for dir in /root/caddy /opt/caddy; do
+              [ -d "$dir" ] || continue
+              [ -f "$dir/Caddyfile" ] || continue
+              [ -f "$dir/docker-compose.yml" ] || continue
+              [ -d "$dir/sites" ] || continue
+              [ -f "$dir/sites/chat.caddy" ] || continue
+              if [ -e "$dir/sites/notes.caddy" ]; then
+                echo "[precheck] skipping $dir: notes.caddy is still in the import directory (migration incomplete)" >&2
+                continue
+              fi
+              cids_raw="$(cd "$dir" && docker compose -f docker-compose.yml ps -q caddy 2>/dev/null || true)"
+              mapfile -t cid_list < <(printf '%s\n' "$cids_raw" | sed '/^[[:space:]]*$/d')
+              [ "${#cid_list[@]}" -eq 1 ] || continue
+              cid="${cid_list[0]}"
+              [ "$(docker inspect --format '{{.State.Running}}' "$cid" 2>/dev/null || true)" = "true" ] || continue
+              project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null || true)"
+              config_files="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid" 2>/dev/null || true)"
+              [ -n "$project" ] || continue
+              dir_real="$(cd "$dir" && pwd -P)"
+              case ",$config_files," in
+                *",$dir_real/docker-compose.yml,"*|*",$dir/docker-compose.yml,"*) ;;
+                *) continue ;;
+              esac
+              mounts="$(docker inspect --format '{{range .Mounts}}{{printf "%s|%s\n" .Destination .Source}}{{end}}' "$cid" 2>/dev/null || true)"
+              has_caddyfile=0
+              has_sites=0
+              while IFS='|' read -r dest src; do
+                if [ "$dest" = "/etc/caddy/Caddyfile" ] && { [ "$src" = "$dir_real/Caddyfile" ] || [ "$src" = "$dir/Caddyfile" ]; }; then
+                  has_caddyfile=1
+                fi
+                if [ "$dest" = "/etc/caddy/sites" ] && { [ "$src" = "$dir_real/sites" ] || [ "$src" = "$dir/sites" ]; }; then
+                  has_sites=1
+                fi
+              done <<< "$mounts"
+              [ "$has_caddyfile" = 1 ] && [ "$has_sites" = 1 ] || continue
+              docker exec "$cid" test -f /etc/caddy/sites/chat.caddy 2>/dev/null || continue
+              docker exec "$cid" grep -Fq 'import /etc/caddy/sites/*.caddy' /etc/caddy/Caddyfile 2>/dev/null || continue
+              matches+=("$dir_real|$cid|$project")
+            done
+
+            [ "${#matches[@]}" -eq 1 ] || fail "shared Caddy edge is missing or ambiguous: expected exactly one of /root/caddy or /opt/caddy with a running Compose caddy container, directory mount of sites, sites/chat.caddy and import /etc/caddy/sites/*.caddy (matches=${#matches[@]}). Complete the shared-edge migration in docs/docker-deploy.md section '首次迁移、日常发布与回滚' (plan section 6) first; refusing to fall back to a root Caddyfile."
+
+            IFS='|' read -r EDGE_DIR EDGE_CID EDGE_PROJECT <<< "${matches[0]}"
+            install -d -m 0700 "$STAGING_DIR"
+            echo "Precheck OK: edge_dir=$EDGE_DIR container=$EDGE_CID project=$EDGE_PROJECT"
+
+      - name: Upload whitelisted deployment files
+        id: upload
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          source: "deploy/docker/compose.control.yaml,deploy/docker/compose.acr.yaml,deploy/docker/compose.frp.yaml,deploy/docker/env.control.example,deploy/docker/frps.toml,deploy/docker/Caddyfile.site"
+          target: /opt/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
+          strip_components: 2
+          overwrite: true
+          timeout: 60s
+          command_timeout: 5m
+
+      - name: Deploy server and shared Chat site
+        id: deploy
+        uses: appleboy/ssh-action@v1
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          ACR_REGISTRY: ${{ env.REGISTRY }}
+          ACR_PREFIX: ${{ env.IMAGE_PREFIX }}
+          IMAGE_TAG_SHA7: ${{ needs.publish.outputs.sha7 }}
+          SERVER_DIGEST: ${{ needs.publish.outputs.server_digest }}
+          SOURCE_SHA: ${{ github.sha }}
+          STAGING_DIR: /opt/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          command_timeout: 15m
+          envs: ACR_USERNAME,ACR_PASSWORD,ACR_REGISTRY,ACR_PREFIX,IMAGE_TAG_SHA7,SERVER_DIGEST,SOURCE_SHA,STAGING_DIR
+          script: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            umask 077
+
+            ROOT="/opt/xgrass-chat"
+            BACKUP_ROOT="$ROOT/.deploy/backups"
+            OFFICIAL_FILES=(compose.control.yaml compose.acr.yaml compose.frp.yaml env.control.example frps.toml Caddyfile.site)
+
+            STAGE="init"
+            DEPLOY_DONE=0
+            CONFIG_CHANGED=0
+            RELEASE_CHANGED=0
+            SERVER_CHANGED=0
+            SITE_CHANGED=0
+            HAD_OLD_RELEASE=0
+            PREV_CID=""
+            PREV_IMAGE_ID=""
+            PREV_REPO_DIGESTS=""
+            PREV_CONFIG_IMAGE=""
+            NEW_IMAGE_ID=""
+            EDGE_DIR=""
+            EDGE_CID=""
+            EDGE_PROJECT=""
+            EDGE_SITE_DIR=""
+            EDGE_SITE_PATH=""
+            OLD_SITE_BACKUP=""
+            RELEASE_TMP=""
+            BACKUP_DIR=""
+
+            log() { echo "[deploy] $*"; }
+            fail_now() { echo "[deploy] ERROR (stage=$STAGE): $*" >&2; exit 1; }
+
+            unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS || true
+
+            STAGING_DIR="${STAGING_DIR:-}"
+            case "$STAGING_DIR" in
+              "$ROOT"/.deploy/staging/[0-9]*-[0-9]*) ;;
+              *) fail_now "invalid staging directory" ;;
+            esac
+            [ -n "${ACR_USERNAME:-}" ] && [ -n "${ACR_PASSWORD:-}" ] || fail_now "missing ACR credentials"
+            EXPECTED_ACR_PREFIX="registry.example.com/xgrass"
+            EXPECTED_ACR_REGISTRY="registry.example.com"
+            [ "${ACR_PREFIX:-}" = "$EXPECTED_ACR_PREFIX" ] || fail_now "unexpected ACR prefix"
+            [ "${ACR_REGISTRY:-}" = "$EXPECTED_ACR_REGISTRY" ] || fail_now "unexpected ACR registry"
+            [[ "${IMAGE_TAG_SHA7:-}" =~ ^[0-9a-f]{7}$ ]] || fail_now "invalid SHA7 release tag"
+            [[ "${SERVER_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail_now "invalid published server digest"
+            [[ "${SOURCE_SHA:-}" == "${IMAGE_TAG_SHA7}"* ]] || fail_now "release SHA7 does not match source commit"
+            [ -f "$ROOT/.env.control" ] || fail_now "missing $ROOT/.env.control"
+            NEW_SERVER_REF="$ACR_PREFIX/xgrass-chat-server:$IMAGE_TAG_SHA7"
+
+            detect_edge() {
+              local matches=() dir cids_raw cid project config_files dir_real mounts dest src has_caddyfile has_sites
+              local -a cid_list
+              for dir in /root/caddy /opt/caddy; do
+                [ -d "$dir" ] || continue
+                [ -f "$dir/Caddyfile" ] || continue
+                [ -f "$dir/docker-compose.yml" ] || continue
+                [ -d "$dir/sites" ] || continue
+                [ -f "$dir/sites/chat.caddy" ] || continue
+                [ ! -e "$dir/sites/notes.caddy" ] || continue
+                cids_raw="$(cd "$dir" && docker compose -f docker-compose.yml ps -q caddy 2>/dev/null || true)"
+                mapfile -t cid_list < <(printf '%s\n' "$cids_raw" | sed '/^[[:space:]]*$/d')
+                [ "${#cid_list[@]}" -eq 1 ] || continue
+                cid="${cid_list[0]}"
+                [ "$(docker inspect --format '{{.State.Running}}' "$cid" 2>/dev/null || true)" = "true" ] || continue
+                project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null || true)"
+                config_files="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid" 2>/dev/null || true)"
+                [ -n "$project" ] || continue
+                dir_real="$(cd "$dir" && pwd -P)"
+                case ",$config_files," in
+                  *",$dir_real/docker-compose.yml,"*|*",$dir/docker-compose.yml,"*) ;;
+                  *) continue ;;
+                esac
+                mounts="$(docker inspect --format '{{range .Mounts}}{{printf "%s|%s\n" .Destination .Source}}{{end}}' "$cid" 2>/dev/null || true)"
+                has_caddyfile=0
+                has_sites=0
+                while IFS='|' read -r dest src; do
+                  if [ "$dest" = "/etc/caddy/Caddyfile" ] && { [ "$src" = "$dir_real/Caddyfile" ] || [ "$src" = "$dir/Caddyfile" ]; }; then
+                    has_caddyfile=1
+                  fi
+                  if [ "$dest" = "/etc/caddy/sites" ] && { [ "$src" = "$dir_real/sites" ] || [ "$src" = "$dir/sites" ]; }; then
+                    has_sites=1
+                  fi
+                done <<< "$mounts"
+                [ "$has_caddyfile" = 1 ] && [ "$has_sites" = 1 ] || continue
+                docker exec "$cid" test -f /etc/caddy/sites/chat.caddy 2>/dev/null || continue
+                docker exec "$cid" grep -Fq 'import /etc/caddy/sites/*.caddy' /etc/caddy/Caddyfile 2>/dev/null || continue
+                matches+=("$dir_real|$cid|$project")
+              done
+              [ "${#matches[@]}" -eq 1 ] || return 1
+              IFS='|' read -r EDGE_DIR EDGE_CID EDGE_PROJECT <<< "${matches[0]}"
+              EDGE_SITE_DIR="$EDGE_DIR/sites"
+              EDGE_SITE_PATH="$EDGE_SITE_DIR/chat.caddy"
+              return 0
+            }
+
+            restore_site_file() {
+              local src="$1" tmp base
+              [ -f "$src" ] || return 1
+              tmp="$(mktemp "$EDGE_SITE_DIR/.chat.rollback.XXXXXX")" || return 1
+              if ! install -m 0644 "$src" "$tmp"; then rm -f "$tmp"; return 1; fi
+              base="$(basename "$tmp")"
+              if ! docker exec "$EDGE_CID" cat "/etc/caddy/sites/$base" 2>/dev/null | cmp -s - "$tmp"; then
+                rm -f "$tmp"
+                return 1
+              fi
+              if ! mv -f "$tmp" "$EDGE_SITE_PATH"; then rm -f "$tmp"; return 1; fi
+              docker exec "$EDGE_CID" cat /etc/caddy/sites/chat.caddy 2>/dev/null | cmp -s - "$src"
+            }
+
+            validate_and_reload_caddy() {
+              docker exec "$EDGE_CID" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || return 1
+              docker exec "$EDGE_CID" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || return 1
+              return 0
+            }
+
+            restore_config_files() {
+              local rc=0 name
+              for name in "${OFFICIAL_FILES[@]}"; do
+                if [ -f "$BACKUP_DIR/official/$name" ]; then
+                  install -m 0644 "$BACKUP_DIR/official/$name" "$ROOT/$name" || rc=1
+                else
+                  rm -f "$ROOT/$name" || rc=1
+                fi
+              done
+              if [ "$HAD_OLD_RELEASE" = 1 ] && [ -f "$BACKUP_DIR/env.release.bak" ]; then
+                install -m 600 "$BACKUP_DIR/env.release.bak" "$ROOT/.env.release" || rc=1
+              else
+                rm -f "$ROOT/.env.release" || rc=1
+              fi
+              [ -z "${RELEASE_TMP:-}" ] || rm -f "$RELEASE_TMP" 2>/dev/null || true
+              return "$rc"
+            }
+
+            rollback_compose() {
+              local override="$1"; shift
+              (
+                unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS
+                cd "$ROOT"
+                local -a env_args=(--env-file .env.control)
+                [ -f .env.release ] && env_args+=(--env-file .env.release)
+                docker compose "${env_args[@]}" \
+                  -f compose.control.yaml -f compose.acr.yaml -f "$override" "$@"
+              )
+            }
+
+            rollback_server() {
+              if [ -z "$PREV_IMAGE_ID" ]; then
+                log "ROLLBACK_SERVER=unavailable_no_previous_server (first deployment failure; inspect logs, data volumes untouched)"
+                return 1
+              fi
+              if ! docker image inspect "$PREV_IMAGE_ID" >/dev/null 2>&1; then
+                log "ROLLBACK_SERVER=manual_previous_image_missing image_id=$PREV_IMAGE_ID (data volumes untouched)"
+                return 1
+              fi
+              local override="$BACKUP_DIR/rollback-server.override.yaml"
+              printf 'services:\n  server:\n    image: %s\n    pull_policy: never\n' "$PREV_IMAGE_ID" > "$override"
+              log "ROLLBACK_SERVER starting previous image_id=$PREV_IMAGE_ID"
+              if ! rollback_compose "$override" up -d --no-deps --wait --wait-timeout 120 server; then
+                log "ROLLBACK_SERVER=manual_previous_image_unhealthy; stopping server (data volumes untouched)"
+                rollback_compose "$override" stop -t 10 server >/dev/null 2>&1 || true
+                return 1
+              fi
+              local cid image_id health
+              cid="$(rollback_compose "$override" ps -q server 2>/dev/null | head -n 1)"
+              [ -n "$cid" ] || { log "ROLLBACK_SERVER=manual_container_missing"; return 1; }
+              image_id="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
+              if [ "$image_id" != "$PREV_IMAGE_ID" ]; then
+                log "ROLLBACK_SERVER=manual_image_mismatch expected=$PREV_IMAGE_ID actual=${image_id:-unknown}"
+                return 1
+              fi
+              health="$(rollback_compose "$override" exec -T server curl -fsS http://127.0.0.1:3100/health 2>/dev/null || true)"
+              if [ "$health" != '{"ok":true}' ]; then
+                log "ROLLBACK_SERVER=manual_previous_image_unhealthy; stopping server (data volumes untouched)"
+                rollback_compose "$override" stop -t 10 server >/dev/null 2>&1 || true
+                return 1
+              fi
+              log "ROLLBACK_SERVER=restored_previous_image image_id=$PREV_IMAGE_ID"
+              return 0
+            }
+
+            rollback() {
+              local rb_status=0
+              log "ROLLBACK_START stage=$STAGE"
+              if [ "$SITE_CHANGED" = 1 ]; then
+                log "ROLLBACK_SITE restoring previous sites/chat.caddy"
+                if restore_site_file "$OLD_SITE_BACKUP" && validate_and_reload_caddy; then
+                  log "ROLLBACK_SITE=restored"
+                else
+                  log "ROLLBACK_SITE=failed"
+                  rb_status=1
+                fi
+              fi
+              if [ "$CONFIG_CHANGED" = 1 ] || [ "$RELEASE_CHANGED" = 1 ]; then
+                log "ROLLBACK_CONFIG restoring previous compose files and .env.release"
+                if restore_config_files; then
+                  log "ROLLBACK_CONFIG=restored"
+                else
+                  log "ROLLBACK_CONFIG=failed"
+                  rb_status=1
+                fi
+              fi
+              if [ "$SERVER_CHANGED" = 1 ]; then
+                rollback_server || rb_status=1
+              fi
+              if [ "$rb_status" -eq 0 ]; then
+                log "ROLLBACK_RESULT=ok"
+              else
+                log "ROLLBACK_RESULT=manual_intervention_required"
+              fi
+            }
+
+            on_exit() {
+              local status=$?
+              trap - EXIT
+              if [ "$DEPLOY_DONE" = 1 ]; then
+                exit 0
+              fi
+              set +e
+              [ -z "${RELEASE_TMP:-}" ] || rm -f "$RELEASE_TMP" 2>/dev/null
+              log "DEPLOY_FAILED stage=$STAGE exit=$status"
+              if [ "$CONFIG_CHANGED$RELEASE_CHANGED$SERVER_CHANGED$SITE_CHANGED" = "0000" ]; then
+                log "ROLLBACK_RESULT=none_needed"
+              else
+                rollback
+              fi
+              log "DEPLOY_RESULT=failed stage=$STAGE"
+              exit "$status"
+            }
+            trap on_exit EXIT
+
+            # 1. Detect the already-migrated shared edge and validate staging files.
+            STAGE="detect-edge"
+            detect_edge || fail_now "shared Caddy edge is missing or ambiguous (see docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
+            log "edge_dir=$EDGE_DIR edge_container=$EDGE_CID edge_project=$EDGE_PROJECT"
+
+            STAGE="verify-staging"
+            [ -d "$STAGING_DIR" ] || fail_now "staging directory missing"
+            for name in "${OFFICIAL_FILES[@]}"; do
+              [ -s "$STAGING_DIR/$name" ] || fail_now "missing staged file: $name"
+            done
+            while IFS= read -r staged; do
+              [ -n "$staged" ] || continue
+              base="$(basename "$staged")"
+              allowed=0
+              for name in "${OFFICIAL_FILES[@]}"; do
+                [ "$base" = "$name" ] && allowed=1
+              done
+              [ "$allowed" = 1 ] || fail_now "unexpected file in staging directory: $base"
+            done < <(find "$STAGING_DIR" -mindepth 1 -maxdepth 1 -print)
+
+            # 2. Back up previous config, release file, site and previous server digest.
+            STAGE="backup"
+            TS="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+            BACKUP_DIR="$BACKUP_ROOT/$TS"
+            OLD_SITE_BACKUP="$BACKUP_DIR/sites-chat.caddy.bak"
+            install -d -m 0700 "$BACKUP_DIR" "$BACKUP_DIR/official"
+            for name in "${OFFICIAL_FILES[@]}"; do
+              if [ -f "$ROOT/$name" ]; then
+                cp -p "$ROOT/$name" "$BACKUP_DIR/official/$name" || fail_now "failed to back up $name"
+              fi
+            done
+            if [ -f "$ROOT/.env.release" ]; then
+              cp -p "$ROOT/.env.release" "$BACKUP_DIR/env.release.bak" || fail_now "failed to back up .env.release"
+              HAD_OLD_RELEASE=1
+            fi
+            cp -p "$EDGE_SITE_PATH" "$OLD_SITE_BACKUP" || fail_now "failed to back up edge sites/chat.caddy"
+
+            mapfile -t prev_cids < <(docker ps -q --filter 'label=com.docker.compose.project=xgrass-control' --filter 'label=com.docker.compose.service=server')
+            [ "${#prev_cids[@]}" -le 1 ] || fail_now "multiple xgrass-control server containers found"
+            if [ "${#prev_cids[@]}" -eq 1 ]; then
+              PREV_CID="${prev_cids[0]}"
+              PREV_IMAGE_ID="$(docker inspect --format '{{.Image}}' "$PREV_CID")"
+              PREV_CONFIG_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$PREV_CID")"
+              PREV_REPO_DIGESTS="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$PREV_IMAGE_ID" | tr -d '\r' | sed '/^$/d')"
+            fi
+            {
+              echo "backup_created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "previous_container_id=$PREV_CID"
+              echo "previous_image_id=$PREV_IMAGE_ID"
+              echo "previous_config_image=$PREV_CONFIG_IMAGE"
+              if [ -n "$PREV_REPO_DIGESTS" ]; then
+                printf '%s\n' "$PREV_REPO_DIGESTS" | sed 's/^/previous_repo_digest=/'
+              fi
+              echo "previous_release_present=$HAD_OLD_RELEASE"
+              echo "edge_dir=$EDGE_DIR"
+              echo "edge_container=$EDGE_CID"
+              echo "edge_project=$EDGE_PROJECT"
+              echo "source_commit=$SOURCE_SHA"
+              echo "published_server_ref=$NEW_SERVER_REF"
+              echo "published_server_digest=$SERVER_DIGEST"
+            } > "$BACKUP_DIR/metadata.txt"
+            log "backup_dir=$BACKUP_DIR"
+
+            # 3. Install whitelisted compose/env-example files and validated .env.release.
+            STAGE="install-config"
+            CONFIG_CHANGED=1
+            for name in "${OFFICIAL_FILES[@]}"; do
+              install -m 0644 "$STAGING_DIR/$name" "$ROOT/$name" || fail_now "failed to install $name"
+            done
+
+            STAGE="validate-release"
+            RELEASE_TMP="$ROOT/.env.release.tmp.$$"
+            printf 'IMAGE_PREFIX=%s\nIMAGE_TAG=%s\n' "$ACR_PREFIX" "$IMAGE_TAG_SHA7" > "$RELEASE_TMP" || fail_now "failed to write temporary release env"
+            chmod 600 "$RELEASE_TMP" || fail_now "failed to chmod temporary release env"
+            ctl_with_release() {
+              local release_file="$1"; shift
+              (
+                unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS
+                cd "$ROOT"
+                docker compose --env-file .env.control --env-file "$release_file" \
+                  -f compose.control.yaml -f compose.acr.yaml "$@"
+              )
+            }
+            ctl_with_release "$RELEASE_TMP" config -q || fail_now "compose config validation failed"
+            RELEASE_CHANGED=1
+            mv -f "$RELEASE_TMP" "$ROOT/.env.release" || fail_now "failed to install .env.release"
+            chmod 600 "$ROOT/.env.release" || fail_now "failed to chmod .env.release"
+            RELEASE_TMP=""
+            ctl() { ctl_with_release "$ROOT/.env.release" "$@"; }
+
+            # 4. Pull the new server image and verify its RepoDigest matches the publish output.
+            STAGE="pull-server"
+            log "logging in to ACR registry"
+            printf '%s' "$ACR_PASSWORD" | docker login "$ACR_REGISTRY" --username "$ACR_USERNAME" --password-stdin >/dev/null \
+              || fail_now "docker login to ACR failed"
+            ctl pull server || fail_now "compose pull server failed"
+
+            STAGE="verify-pulled-digest"
+            pulled_digests="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$NEW_SERVER_REF" 2>/dev/null | tr -d '\r' | sed '/^$/d' || true)"
+            expected_repo_digest="${ACR_PREFIX}/xgrass-chat-server@${SERVER_DIGEST}"
+            if ! printf '%s\n' "$pulled_digests" | grep -Fxq "$expected_repo_digest"; then
+              echo "[deploy] expected $expected_repo_digest; actual RepoDigests:" >&2
+              printf '%s\n' "${pulled_digests:-<none>}" >&2
+              fail_now "pulled server image RepoDigest does not match published digest"
+            fi
+            NEW_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$NEW_SERVER_REF")"
+            log "server image pulled ref=$NEW_SERVER_REF digest=$SERVER_DIGEST image_id=$NEW_IMAGE_ID"
+
+            # 5. Recreate only server with the verified image and wait for health.
+            STAGE="start-server"
+            SERVER_CHANGED=1
+            ctl up -d --no-deps --wait --wait-timeout 120 server || fail_now "compose up server failed"
+
+            STAGE="verify-server-health"
+            server_cid="$(ctl ps -q server | head -n 1)"
+            [ -n "$server_cid" ] || fail_now "server container missing after up"
+            running_image_id="$(docker inspect --format '{{.Image}}' "$server_cid" 2>/dev/null || true)"
+            [ "$running_image_id" = "$NEW_IMAGE_ID" ] || fail_now "running server image does not match pulled image"
+            health="$(ctl exec -T server curl -fsS http://127.0.0.1:3100/health || true)"
+            [ "$health" = '{"ok":true}' ] || fail_now "server /health did not return {\"ok\":true}"
+            log "server healthy ref=$NEW_SERVER_REF image_id=$NEW_IMAGE_ID"
+
+            # 6. Atomically update only the edge sites/chat.caddy file, validate, reload.
+            STAGE="prepare-edge-site"
+            edge_tmp="$(mktemp "$EDGE_SITE_DIR/.chat.new.XXXXXX")" || fail_now "failed to create edge temp file"
+            install -m 0644 "$ROOT/Caddyfile.site" "$edge_tmp" || { rm -f "$edge_tmp"; fail_now "failed to stage edge site"; }
+            edge_base="$(basename "$edge_tmp")"
+            if ! docker exec "$EDGE_CID" cat "/etc/caddy/sites/$edge_base" 2>/dev/null | cmp -s - "$edge_tmp"; then
+              rm -f "$edge_tmp"
+              fail_now "container does not see staged edge site content"
+            fi
+
+            STAGE="replace-edge-site"
+            SITE_CHANGED=1
+            mv -f "$edge_tmp" "$EDGE_SITE_PATH" || fail_now "failed to replace sites/chat.caddy"
+            if ! docker exec "$EDGE_CID" cat /etc/caddy/sites/chat.caddy 2>/dev/null | cmp -s - "$ROOT/Caddyfile.site"; then
+              fail_now "container view of sites/chat.caddy does not match Caddyfile.site"
+            fi
+
+            STAGE="validate-edge-site"
+            docker exec "$EDGE_CID" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 \
+              || fail_now "caddy validate failed for complete shared edge config"
+
+            STAGE="reload-edge-site"
+            docker exec "$EDGE_CID" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 \
+              || fail_now "caddy reload failed"
+
+            edge_fetch() {
+              local host="$1" path="$2"; shift 2
+              docker run --rm --network "container:$EDGE_CID" --entrypoint curl "$NEW_SERVER_REF" \
+                --noproxy '*' -sS --max-time 8 --resolve "$host:443:127.0.0.1" \
+                -w $'\n__DEPLOY_META__%{http_code}|%{content_type}' "$@" "https://$host$path"
+            }
+            edge_expect() {
+              local host="$1" path="$2" expected="$3" pattern="$4"
+              local raw meta status ctype body
+              if ! raw="$(edge_fetch "$host" "$path" 2>/dev/null)"; then return 1; fi
+              meta="${raw##*$'\n'__DEPLOY_META__}"
+              status="${meta%%|*}"
+              ctype="${meta#*|}"
+              body="${raw%$'\n'__DEPLOY_META__*}"
+              [ "$status" = "$expected" ] || return 1
+              if [ -n "$pattern" ]; then
+                case "$body" in *"$pattern"*) ;; *) return 1 ;; esac
+              fi
+              return 0
+            }
+            verify_edge_once() {
+              edge_expect chat.example.com / 200 '<div id="root">' || return 1
+              edge_expect chat.example.com /v1/auth/me 401 '"code"' || return 1
+              edge_expect chat.example.com /health 404 '' || return 1
+              edge_expect chat-server.example.com /v1/auth/me 401 '"code"' || return 1
+              edge_expect chat-server.example.com / 404 '' || return 1
+              edge_expect mp.example.com /healthz 200 '' || return 1
+              edge_expect admin.example.com / 200 '' || return 1
+              return 0
+            }
+
+            STAGE="verify-edge"
+            edge_ok=0
+            for attempt in $(seq 1 30); do
+              if verify_edge_once; then edge_ok=1; break; fi
+              sleep 2
+            done
+            [ "$edge_ok" = 1 ] || fail_now "shared edge verification failed for chat web/api or mp/admin"
+
+            STAGE="finalize"
+            {
+              echo "deployed_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "deployed_source_sha=$SOURCE_SHA"
+              echo "deployed_server_ref=$NEW_SERVER_REF"
+              echo "deployed_server_digest=$SERVER_DIGEST"
+              echo "deployed_server_image_id=$NEW_IMAGE_ID"
+              echo "deployed_edge_dir=$EDGE_DIR"
+            } >> "$BACKUP_DIR/metadata.txt"
+            printf '%s\n' "$BACKUP_DIR" > "$BACKUP_ROOT/latest.txt"
+            rm -rf "$STAGING_DIR"
+            DEPLOY_DONE=1
+            log "DEPLOY_RESULT=success stage=complete edge_dir=$EDGE_DIR image_ref=$NEW_SERVER_REF digest=$SERVER_DIGEST source_sha=$SOURCE_SHA backup_dir=$BACKUP_DIR"
+
+      - name: Deployment summary
+        if: always()
+        shell: bash
+        env:
+          DEPLOY_REQUESTED: ${{ inputs.deploy }}
+          SHA7: ${{ needs.publish.outputs.sha7 }}
+          SERVER_DIGEST: ${{ needs.publish.outputs.server_digest }}
+          SOURCE_SHA: ${{ github.sha }}
+          PRECHECK_OUTCOME: ${{ steps.precheck.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          {
+            echo "### Deployment result"
+            echo ""
+            echo "- Source commit: \`${SOURCE_SHA}\` (\`${SHA7:-unknown}\`)"
+            echo "- Published server digest: \`${SERVER_DIGEST:-unknown}\`"
+            echo "- Precheck: \`${PRECHECK_OUTCOME:-skipped}\`"
+            echo "- File upload: \`${UPLOAD_OUTCOME:-skipped}\`"
+            echo "- Deploy step: \`${DEPLOY_OUTCOME:-skipped}\`"
+            if [ "$DEPLOY_OUTCOME" = "success" ]; then
+              echo "- Result: deployed \`${IMAGE_PREFIX}/xgrass-chat-server:${SHA7}\` and updated shared edge \`sites/chat.caddy\`."
+            else
+              echo "- Result: deployment did not complete successfully. See the deploy step log for the failed stage, rollback result and backup directory under \`/opt/xgrass-chat/.deploy/backups\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

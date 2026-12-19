@@ -1,0 +1,7 @@
+# Experimental FRP host port mapping overlay. Only needed when FRP is
+# explicitly enabled (together with --profile frp and FRP_IP set).
+services:
+  frps:
+    ports:
+      - "${FRP_IP:?set FRP_IP to the FRP host IP}:7000:7000"
+      - "${FRP_IP:?set FRP_IP to the FRP host IP}:443:8443"

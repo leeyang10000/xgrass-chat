@@ -23,10 +23,15 @@ HARNESS_IMAGE="${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}"
 CADDY_IMAGE="caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 SMOKE_TOKEN="smoke-only-frps-token-not-a-secret"
 
+ACR_PREFIX="registry.example.com/xgrass"
+ACR_TAG="1a2b3c4"
+SMOKE_WEB_HOST="chat.example.com"
+SMOKE_API_HOST="chat-server.example.com"
+
 say() { printf '[docker-smoke] %s\n' "$*"; }
 die() { printf '[docker-smoke] ERROR: %s\n' "$*" >&2; exit 1; }
 
-for tool in docker curl; do
+for tool in docker curl node; do
   command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
 docker info >/dev/null 2>&1 || die "Docker daemon is not available"
@@ -49,17 +54,22 @@ done
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xgrass-docker-smoke.XXXXXX")"
 ENV_CTL_PROD="$TMP_DIR/env.control.prod"
+ENV_CTL_PROD_OVERRIDE="$TMP_DIR/env.control.prod.override"
+ENV_CTL_PROD_FRP="$TMP_DIR/env.control.prod.frp"
 ENV_NODE_PROD="$TMP_DIR/env.node.prod"
+ENV_MISSING_TAG="$TMP_DIR/env.missing-tag"
 ENV_CTL="$TMP_DIR/env.control"
 ENV_NODE="$TMP_DIR/env.node"
-CTL_CONFIG="$TMP_DIR/control-config.yaml"
-NODE_CONFIG="$TMP_DIR/node-config.yaml"
-CTL_CONFIG_CI="$TMP_DIR/control-config.ci.yaml"
+PROD_CTL_JSON="$TMP_DIR/prod-control.json"
+PROD_CTL_ACR_JSON="$TMP_DIR/prod-control-acr.json"
+PROD_CTL_OVERRIDE_JSON="$TMP_DIR/prod-control-override.json"
+PROD_CTL_FRP_JSON="$TMP_DIR/prod-control-frp.json"
+PROD_NODE_JSON="$TMP_DIR/prod-node.json"
+CI_CTL_JSON="$TMP_DIR/ci-control.json"
+CI_NODE_JSON="$TMP_DIR/ci-node.json"
 
 CTL_PROJECT="xgrass-smoke-ctl-$$-$RANDOM"
 NODE_PROJECT="xgrass-smoke-node-$$-$RANDOM"
-CTL_CONFIG_PROJECT="xgrass-smoke-config-ctl-$$"
-NODE_CONFIG_PROJECT="xgrass-smoke-config-node-$$"
 VOL_CHECK="xgrass-smoke-vol-check-$$-$RANDOM"
 VOL_OFFLINE="xgrass-smoke-vol-offline-$$-$RANDOM"
 VOL_NODE="xgrass-smoke-vol-node-$$-$RANDOM"
@@ -68,19 +78,198 @@ NODE_NAME="xgrass-smoke-node-$$-$RANDOM"
 
 PORT_BASE="${SMOKE_PORT_BASE:-$(( 20000 + (($$ * 7) % 2000) * 5 ))}"
 CI_CONTROL_HTTP_PORT=$((PORT_BASE + 0))
-CI_CONTROL_HTTPS_PORT=$((PORT_BASE + 1))
-CI_FRP_BIND_PORT=$((PORT_BASE + 2))
-CI_FRP_HTTPS_PORT=$((PORT_BASE + 3))
+CI_FRP_BIND_PORT=$((PORT_BASE + 1))
+CI_FRP_HTTPS_PORT=$((PORT_BASE + 2))
 
 REDACT_EXPR='s/(xgd_|xfrp_|xgs_|xg_|xe_|xp_|xgb_)[A-Za-z0-9_-]+/\1<redacted>/g; s/(Bearer )[A-Za-z0-9_.-]+/\1<redacted>/g'
 
+# Run Compose without inheriting CI/parent shell overrides so --env-file is the
+# only source of image/compose variables.
+compose_clean() {
+  (
+    unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES COMPOSE_FILE COMPOSE_PROJECT_NAME \
+      FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
+      XGRASS_ALLOWED_ORIGINS XGRASS_FRP_ENABLED XGRASS_FRP_ADDR XGRASS_FRP_NODE_DOMAIN_SUFFIX \
+      XGRASS_FRP_PUBLIC_SCHEME XGRASS_FRPS_AUTH_TOKEN XGRASS_SERVER_URL XGRASS_TLS_CERT XGRASS_TLS_KEY \
+      CI_CONTROL_HTTP_PORT CI_FRP_BIND_PORT CI_FRP_HTTPS_PORT \
+      CADDY_EMAIL CADDY_IMAGE CHAT_WEB_SITE CHAT_API_SITE CHAT_UPSTREAM XGRASS_UPSTREAM
+    docker compose "$@"
+  )
+}
 control() {
-  docker compose -p "$CTL_PROJECT" --env-file "$ENV_CTL" \
+  compose_clean -p "$CTL_PROJECT" --env-file "$ENV_CTL" \
     -f deploy/docker/compose.control.yaml -f deploy/docker/compose.ci.yaml "$@"
 }
 node_stack() {
-  docker compose -p "$NODE_PROJECT" --env-file "$ENV_NODE" \
+  compose_clean -p "$NODE_PROJECT" --env-file "$ENV_NODE" \
     -f deploy/docker/compose.node.yaml "$@"
+}
+expect_config_fail() {
+  local label="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    die "expected compose config to fail: $label"
+  fi
+}
+
+NODE_ASSERT="$(cat <<'NODE'
+const fs = require('fs');
+const config = JSON.parse(fs.readFileSync(0, 'utf8'));
+const [mode, ...args] = process.argv.slice(1);
+
+function fail(message) {
+  console.error(`[docker-smoke] compose config assertion failed (${mode}): ${message}`);
+  process.exit(1);
+}
+function eq(actual, expected, label) {
+  if (actual !== expected) {
+    fail(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+}
+function ok(condition, label) {
+  if (!condition) fail(label);
+}
+function service(name) {
+  const found = config.services && config.services[name];
+  if (!found) fail(`missing service ${name}`);
+  return found;
+}
+function collectPorts() {
+  const result = [];
+  for (const [name, svc] of Object.entries(config.services || {})) {
+    for (const p of (svc.ports || [])) {
+      result.push({
+        service: name,
+        host_ip: String(p.host_ip ?? ''),
+        published: String(p.published ?? ''),
+        target: Number(p.target),
+        protocol: p.protocol,
+      });
+    }
+  }
+  return result;
+}
+function noBuild(configValue) {
+  for (const [name, svc] of Object.entries(configValue.services || {})) {
+    ok(!svc.build, `service ${name} must not define build in compose`);
+  }
+}
+
+if (mode === 'prod-ctl') {
+  const [prefix, tag] = args;
+  eq(config.name, 'xgrass-control', 'project name');
+  ok(!('caddy' in (config.services || {})), 'caddy service must be removed');
+  const server = service('server');
+  eq(server.image, `${prefix}/xgrass-chat-server:${tag}`, 'server image');
+  ok(!server.ports || server.ports.length === 0, 'server must not publish host ports');
+  ok(server.networks && Object.prototype.hasOwnProperty.call(server.networks, 'control'), 'server must join control network');
+  ok(server.networks && Object.prototype.hasOwnProperty.call(server.networks, 'proxy'), 'server must join proxy network');
+  ok(((server.networks.proxy || {}).aliases || []).includes('xgrass-chat-server'), 'server proxy alias xgrass-chat-server');
+  ok(config.networks && Object.prototype.hasOwnProperty.call(config.networks, 'proxy'), 'top-level proxy network missing');
+  eq(config.networks.proxy.external, true, 'proxy network must be external');
+  eq(config.networks.proxy.name, 'proxy', 'proxy network external name');
+  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'server_data'), 'server_data volume preserved');
+  ok(!('caddy_data' in config.volumes) && !('caddy_config' in config.volumes), 'caddy volumes must be removed');
+  const volumes = (server.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
+  ok(volumes.some(v => v.includes('server_data') && v.includes('/data')), 'server_data must mount at /data');
+  if (config.services.frps) {
+    eq(config.services.frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
+  }
+  eq(collectPorts().length, 0, 'default control stack must publish no host ports');
+  noBuild(config);
+  const env = server.environment || {};
+  eq(env.XGRASS_ALLOWED_ORIGINS, 'https://chat.example.com', 'allowed origins');
+  eq(String(env.XGRASS_FRP_ENABLED), '0', 'FRP must default off');
+}
+
+else if (mode === 'prod-frp') {
+  const [prefix, tag, frpIp] = args;
+  eq(config.name, 'xgrass-control', 'project name');
+  ok(!('caddy' in (config.services || {})), 'caddy service must be removed');
+  eq(service('server').image, `${prefix}/xgrass-chat-server:${tag}`, 'server image');
+  const frps = service('frps');
+  eq(frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
+  ok((frps.profiles || []).includes('frp'), 'frps must use frp profile');
+  const ports = collectPorts();
+  eq(ports.length, 2, 'only frps may publish host ports');
+  ok(ports.every(p => p.service === 'frps' && p.host_ip === frpIp), 'frps mappings must bind only FRP_IP');
+  ok(ports.some(p => p.target === 7000 && p.published === '7000'), 'frps missing 7000:7000 mapping');
+  ok(ports.some(p => p.target === 8443 && p.published === '443'), 'frps missing 443:8443 mapping');
+  ok(!ports.some(p => p.service !== 'frps'), 'non-frps service published a port');
+  noBuild(config);
+}
+
+else if (mode === 'node') {
+  const [prefix, tag] = args;
+  eq(config.name, 'xgrass-node', 'project name');
+  const harness = service('harness');
+  eq(harness.image, `${prefix}/xgrass-harness:${tag}`, 'harness image');
+  eq(collectPorts().length, 0, 'node must not publish host ports');
+  ok(!JSON.stringify(config).includes('docker.sock'), 'node must not mount the Docker socket');
+  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'harness_data'), 'harness_data volume preserved');
+  const env = harness.environment || {};
+  eq(env.XGRASS_SERVER_URL, 'https://chat-server.example.com', 'node server URL');
+  eq(env.XGRASS_ALLOWED_ORIGINS, 'https://chat.example.com', 'node allowed origins');
+  noBuild(config);
+}
+
+else if (mode === 'ci') {
+  const [serverImage, frpsImage, caddyImage, httpPort, frpBindPort, frpHttpsPort] = args;
+  ok(!('caddy_data' in (config.volumes || {})) && !('caddy_config' in (config.volumes || {})), 'CI must not define caddy volumes');
+  const server = service('server');
+  const caddy = service('caddy');
+  const frps = service('frps');
+  eq(server.image, serverImage, 'CI server image must be the loaded local image');
+  eq(frps.image, frpsImage, 'CI frps image must be the loaded local image');
+  eq(caddy.image, caddyImage, 'CI caddy image must equal the pinned digest');
+  ok(!JSON.stringify(config).includes('crpi-'), 'CI rendered config must not reference ACR');
+  eq(Object.keys(server.networks || {}).join(','), 'control', 'CI server networks must be only control');
+  ok(!Object.prototype.hasOwnProperty.call(server.networks || {}, 'proxy'), 'CI server must not attach to proxy');
+  ok(config.networks && Object.prototype.hasOwnProperty.call(config.networks, 'control'), 'CI top-level control network missing');
+  if (Object.prototype.hasOwnProperty.call(config.networks, 'proxy')) {
+    ok(config.networks.proxy.external !== true, 'CI proxy network must not be external');
+    ok(config.networks.proxy.name !== 'proxy', 'CI must not reference the host shared proxy network name');
+  }
+  const ports = collectPorts();
+  eq(ports.length, 3, 'CI must render exactly three loopback host ports');
+  ok(ports.every(p => p.host_ip === '127.0.0.1'), 'CI host ports must bind loopback only');
+  const hasPort = (svc, target, published) => ports.some(p =>
+    p.service === svc && p.target === target && p.published === String(published));
+  ok(hasPort('caddy', 80, httpPort), 'caddy HTTP loopback port missing');
+  ok(hasPort('frps', 7000, frpBindPort), 'frps control loopback port missing');
+  ok(hasPort('frps', 8443, frpHttpsPort), 'frps HTTPS loopback port missing');
+  ok(!ports.some(p => p.service === 'server'), 'CI server must not publish host ports');
+  eq(caddy.depends_on && caddy.depends_on.server && caddy.depends_on.server.condition, 'service_healthy', 'caddy must depend on healthy server');
+  eq(Object.keys(caddy.networks || {}).join(','), 'control', 'CI caddy networks must be only control');
+  const env = caddy.environment || {};
+  eq(env.CHAT_WEB_SITE, 'http://chat.example.com', 'CI caddy web site');
+  eq(env.CHAT_API_SITE, 'http://chat-server.example.com', 'CI caddy API site');
+  eq(env.CHAT_UPSTREAM, 'server:3100', 'CI caddy upstream');
+  const mounts = (caddy.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
+  ok(mounts.some(v => v.includes('Caddyfile') && v.includes('/etc/caddy/Caddyfile')), 'CI caddy must mount main Caddyfile');
+  ok(mounts.some(v => v.includes('Caddyfile.site') && v.includes('/etc/caddy/Caddyfile.site')), 'CI caddy must mount Caddyfile.site');
+  eq((caddy.ports || []).length, 1, 'CI caddy must have exactly one port mapping');
+  ok((frps.profiles || []).includes('frp'), 'CI frps must use frp profile');
+  noBuild(config);
+}
+
+else if (mode === 'ci-node') {
+  const [harnessImage] = args;
+  const harness = service('harness');
+  eq(harness.image, harnessImage, 'CI harness image must be the loaded local image');
+  eq(collectPorts().length, 0, 'CI node must not publish host ports');
+  ok(!JSON.stringify(config).includes('docker.sock'), 'CI node must not mount Docker socket');
+  ok(!JSON.stringify(config).includes('crpi-'), 'CI node config must not reference ACR');
+  noBuild(config);
+}
+
+else {
+  fail(`unknown mode ${mode}`);
+}
+NODE
+)"
+node_config_check() {
+  local mode="$1" file="$2"; shift 2
+  node -e "$NODE_ASSERT" "$mode" "$@" < "$file"
 }
 
 cleanup() {
@@ -101,8 +290,6 @@ cleanup() {
   done
   if [ -f "$ENV_CTL" ]; then
     control --profile frp down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
-    docker compose -p "$CTL_PROJECT" --env-file "$ENV_CTL" \
-      -f deploy/docker/compose.control.yaml down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
   fi
   if [ -f "$ENV_NODE" ]; then
     node_stack down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
@@ -116,11 +303,20 @@ trap cleanup EXIT
 fetch_docker() {
   local network="$1" url="$2"; shift 2
   docker run --rm --network "$network" --entrypoint curl "$SERVER_IMAGE" \
-    -sS --max-time 10 -w $'\n__SMOKE_META__%{http_code}|%{content_type}' "$@" "$url"
+    --noproxy '*' -sS --max-time 10 -w $'\n__SMOKE_META__%{http_code}|%{content_type}' "$@" "$url"
 }
 fetch_host() {
   local url="$1"; shift
-  curl -sS --max-time 10 -w $'\n__SMOKE_META__%{http_code}|%{content_type}' "$@" "$url"
+  curl --noproxy '*' -sS --max-time 10 -w $'\n__SMOKE_META__%{http_code}|%{content_type}' "$@" "$url"
+}
+fetch_site() {
+  local host="$1" path="$2"; shift 2
+  fetch_host "http://127.0.0.1:${CI_CONTROL_HTTP_PORT}${path}" -H "Host: ${host}" "$@"
+}
+fetch_site_head() {
+  local host="$1" path="$2"
+  curl --noproxy '*' -sS --max-time 10 --head -o /dev/null -w '%{http_code}|%{content_type}' \
+    -H "Host: ${host}" "http://127.0.0.1:${CI_CONTROL_HTTP_PORT}${path}"
 }
 split_response() {
   local raw="$1"
@@ -156,6 +352,21 @@ wait_healthy() {
   done
   die "$label did not become healthy"
 }
+wait_edge_ready() {
+  local tries=0 raw=""
+  while [ "$tries" -lt 60 ]; do
+    raw="$(fetch_site "$SMOKE_WEB_HOST" "/" 2>/dev/null || true)"
+    if [ -n "$raw" ]; then
+      split_response "$raw"
+      if [ "$RESP_STATUS" = "200" ]; then
+        return 0
+      fi
+    fi
+    tries=$((tries + 1))
+    sleep 0.5
+  done
+  die "edge did not answer on 127.0.0.1:${CI_CONTROL_HTTP_PORT} in time"
+}
 wait_meta_401() {
   local container="$1" tries=0 raw=""
   while [ "$tries" -lt 60 ]; do
@@ -175,65 +386,101 @@ wait_meta_401() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Compose config validation (production defaults + CI port replacement).
+# 1. Compose config validation (production ACR + CI isolated + node).
 # ---------------------------------------------------------------------------
 say "validating compose configuration and overrides"
 cat >"$ENV_CTL_PROD" <<EOF
-IMAGE_PREFIX=${IMAGE_PREFIX}
-IMAGE_TAG=${IMAGE_TAG}
-CONTROL_IP=127.0.0.1
-FRP_IP=127.0.0.2
-XGRASS_SITE_ADDRESS=control.example.com
-XGRASS_ALLOWED_ORIGINS=https://control.example.com
+IMAGE_PREFIX=${ACR_PREFIX}
+IMAGE_TAG=${ACR_TAG}
+XGRASS_ALLOWED_ORIGINS=https://chat.example.com
 XGRASS_FRP_ENABLED=0
 XGRASS_FRP_ADDR=frps.example.com:7000
 XGRASS_FRP_NODE_DOMAIN_SUFFIX=nodes.example.com
 XGRASS_FRP_PUBLIC_SCHEME=https
+EOF
+cp "$ENV_CTL_PROD" "$ENV_CTL_PROD_OVERRIDE"
+printf 'SERVER_IMAGE_NAME=xgrass-server\n' >>"$ENV_CTL_PROD_OVERRIDE"
+cp "$ENV_CTL_PROD" "$ENV_CTL_PROD_FRP"
+cat >>"$ENV_CTL_PROD_FRP" <<EOF
+FRP_IP=127.0.0.2
 XGRASS_FRPS_AUTH_TOKEN=${SMOKE_TOKEN}
 EOF
 cat >"$ENV_NODE_PROD" <<EOF
-IMAGE_PREFIX=${IMAGE_PREFIX}
-IMAGE_TAG=${IMAGE_TAG}
-XGRASS_SERVER_URL=https://control.example.com
-XGRASS_ALLOWED_ORIGINS=https://control.example.com
+IMAGE_PREFIX=${ACR_PREFIX}
+IMAGE_TAG=${ACR_TAG}
+XGRASS_SERVER_URL=https://chat-server.example.com
+XGRASS_ALLOWED_ORIGINS=https://chat.example.com
 XGRASS_TLS_CERT=/etc/xgrass/certs/node.crt
 XGRASS_TLS_KEY=/etc/xgrass/certs/node.key
 EOF
-docker compose -p "$CTL_CONFIG_PROJECT" --env-file "$ENV_CTL_PROD" \
-  -f deploy/docker/compose.control.yaml config -q
-docker compose -p "$CTL_CONFIG_PROJECT" --env-file "$ENV_CTL_PROD" \
-  -f deploy/docker/compose.control.yaml --profile frp config -q
-docker compose -p "$NODE_CONFIG_PROJECT" --env-file "$ENV_NODE_PROD" \
-  -f deploy/docker/compose.node.yaml config -q
-docker compose --env-file "$ENV_CTL_PROD" -f deploy/docker/compose.control.yaml --profile frp config >"$CTL_CONFIG"
-docker compose --env-file "$ENV_NODE_PROD" -f deploy/docker/compose.node.yaml config >"$NODE_CONFIG"
-grep -q '^name: xgrass-control$' "$CTL_CONFIG" || die "control compose project name must be xgrass-control"
-grep -q '^name: xgrass-node$' "$NODE_CONFIG" || die "node compose project name must be xgrass-node"
-grep -q 'published: "80"' "$CTL_CONFIG" || die "control compose must publish port 80"
-grep -q 'published: "443"' "$CTL_CONFIG" || die "control compose must publish port 443"
-grep -q 'published: "7000"' "$CTL_CONFIG" || die "frps must publish port 7000"
-grep -q 'target: 8443' "$CTL_CONFIG" || die "frps must map :443 to container 8443"
-if grep -q 'published:' "$NODE_CONFIG"; then
-  die "node compose must not publish any host port"
-fi
-if grep -q 'docker.sock' "$NODE_CONFIG"; then
-  die "node compose must not mount the Docker socket"
-fi
+cat >"$ENV_MISSING_TAG" <<EOF
+IMAGE_PREFIX=${ACR_PREFIX}
+XGRASS_ALLOWED_ORIGINS=https://chat.example.com
+EOF
 
+# control default and control+acr, without FRP_IP.
+compose_clean --env-file "$ENV_CTL_PROD" \
+  -f deploy/docker/compose.control.yaml config -q
+compose_clean --env-file "$ENV_CTL_PROD" \
+  -f deploy/docker/compose.control.yaml config --format json >"$PROD_CTL_JSON"
+node_config_check prod-ctl "$PROD_CTL_JSON" "$ACR_PREFIX" "$ACR_TAG"
+
+compose_clean --env-file "$ENV_CTL_PROD" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
+compose_clean --env-file "$ENV_CTL_PROD" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config --format json >"$PROD_CTL_ACR_JSON"
+node_config_check prod-ctl "$PROD_CTL_ACR_JSON" "$ACR_PREFIX" "$ACR_TAG"
+
+# ACR overlay must ignore a local SERVER_IMAGE_NAME override.
+compose_clean --env-file "$ENV_CTL_PROD_OVERRIDE" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
+compose_clean --env-file "$ENV_CTL_PROD_OVERRIDE" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config --format json >"$PROD_CTL_OVERRIDE_JSON"
+node_config_check prod-ctl "$PROD_CTL_OVERRIDE_JSON" "$ACR_PREFIX" "$ACR_TAG"
+
+# FRP host port overlay requires FRP_IP; missing IP must fail.
+expect_config_fail "control+acr+frp without FRP_IP" \
+  compose_clean --env-file "$ENV_CTL_PROD" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml \
+  -f deploy/docker/compose.frp.yaml --profile frp config -q
+compose_clean --env-file "$ENV_CTL_PROD_FRP" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml \
+  -f deploy/docker/compose.frp.yaml --profile frp config -q
+compose_clean --env-file "$ENV_CTL_PROD_FRP" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml \
+  -f deploy/docker/compose.frp.yaml --profile frp config --format json >"$PROD_CTL_FRP_JSON"
+node_config_check prod-frp "$PROD_CTL_FRP_JSON" "$ACR_PREFIX" "$ACR_TAG" "127.0.0.2"
+
+# Required IMAGE_TAG must fail for base control, ACR overlay and node.
+expect_config_fail "base control without IMAGE_TAG" \
+  compose_clean --env-file "$ENV_MISSING_TAG" \
+  -f deploy/docker/compose.control.yaml config -q
+expect_config_fail "control+acr without IMAGE_TAG" \
+  compose_clean --env-file "$ENV_MISSING_TAG" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
+expect_config_fail "node without IMAGE_TAG" \
+  compose_clean --env-file "$ENV_MISSING_TAG" \
+  -f deploy/docker/compose.node.yaml config -q
+
+# Node production config.
+compose_clean --env-file "$ENV_NODE_PROD" \
+  -f deploy/docker/compose.node.yaml config -q
+compose_clean --env-file "$ENV_NODE_PROD" \
+  -f deploy/docker/compose.node.yaml config --format json >"$PROD_NODE_JSON"
+node_config_check node "$PROD_NODE_JSON" "$ACR_PREFIX" "$ACR_TAG"
+
+# CI isolated stack (local loaded images only).
 cat >"$ENV_CTL" <<EOF
 IMAGE_PREFIX=${IMAGE_PREFIX}
 IMAGE_TAG=${IMAGE_TAG}
-CONTROL_IP=127.0.0.1
-FRP_IP=127.0.0.1
-XGRASS_SITE_ADDRESS=http://:80
-XGRASS_ALLOWED_ORIGINS=https://control.smoke.invalid
+SERVER_IMAGE_NAME=xgrass-server
+XGRASS_ALLOWED_ORIGINS=https://chat.example.com
 XGRASS_FRP_ENABLED=0
 XGRASS_FRP_ADDR=frps.example.com:7000
 XGRASS_FRP_NODE_DOMAIN_SUFFIX=nodes.example.com
 XGRASS_FRP_PUBLIC_SCHEME=https
 XGRASS_FRPS_AUTH_TOKEN=${SMOKE_TOKEN}
 CI_CONTROL_HTTP_PORT=${CI_CONTROL_HTTP_PORT}
-CI_CONTROL_HTTPS_PORT=${CI_CONTROL_HTTPS_PORT}
 CI_FRP_BIND_PORT=${CI_FRP_BIND_PORT}
 CI_FRP_HTTPS_PORT=${CI_FRP_HTTPS_PORT}
 EOF
@@ -241,24 +488,19 @@ cat >"$ENV_NODE" <<EOF
 IMAGE_PREFIX=${IMAGE_PREFIX}
 IMAGE_TAG=${IMAGE_TAG}
 XGRASS_SERVER_URL=
-XGRASS_ALLOWED_ORIGINS=https://control.smoke.invalid
+XGRASS_ALLOWED_ORIGINS=https://chat.example.com
 XGRASS_TLS_CERT=
 XGRASS_TLS_KEY=
 EOF
 control config -q
 control --profile frp config -q
 node_stack config -q
-control --profile frp config >"$CTL_CONFIG_CI"
-if grep -Eq 'published: "(80|443|7000)"' "$CTL_CONFIG_CI"; then
-  die "CI override leaked production ports"
-fi
-if grep -q 'host_ip: 0\.0\.0\.0' "$CTL_CONFIG_CI"; then
-  die "CI override must bind loopback only"
-fi
-for port in "$CI_CONTROL_HTTP_PORT" "$CI_CONTROL_HTTPS_PORT" "$CI_FRP_BIND_PORT" "$CI_FRP_HTTPS_PORT"; do
-  grep -q "published: \"${port}\"" "$CTL_CONFIG_CI" || die "CI override missing published port ${port}"
-done
-node_stack config | grep -q 'published:' && die "node compose rendered ports" || true
+control --profile frp config --format json >"$CI_CTL_JSON"
+node_stack config --format json >"$CI_NODE_JSON"
+node_config_check ci "$CI_CTL_JSON" \
+  "$SERVER_IMAGE" "$FRPS_IMAGE" "$CADDY_IMAGE" \
+  "$CI_CONTROL_HTTP_PORT" "$CI_FRP_BIND_PORT" "$CI_FRP_HTTPS_PORT"
+node_config_check ci-node "$CI_NODE_JSON" "$HARNESS_IMAGE"
 
 # ---------------------------------------------------------------------------
 # 2. Image metadata, non-root, binaries and config tools.
@@ -294,9 +536,16 @@ frpc_v="$(docker run --rm --entrypoint /usr/local/bin/frpc "$HARNESS_IMAGE" -v 2
 docker run --rm -e XGRASS_FRPS_AUTH_TOKEN="$SMOKE_TOKEN" \
   -v "$ROOT/deploy/docker/frps.toml:/etc/frp/frps.toml:ro" \
   "$FRPS_IMAGE" verify -c /etc/frp/frps.toml >/dev/null
-docker run --rm -e XGRASS_SITE_ADDRESS=http://:80 \
+
+if ! docker run --rm \
+  -e CHAT_WEB_SITE="http://${SMOKE_WEB_HOST}" \
+  -e CHAT_API_SITE="http://${SMOKE_API_HOST}" \
+  -e CHAT_UPSTREAM="server:3100" \
   -v "$ROOT/deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \
-  "$CADDY_IMAGE" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
+  -v "$ROOT/deploy/docker/Caddyfile.site:/etc/caddy/Caddyfile.site:ro" \
+  "$CADDY_IMAGE" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; then
+  die "caddy validate failed for smoke Caddyfile + Caddyfile.site"
+fi
 
 docker volume create "$VOL_CHECK" >/dev/null
 for image in "$SERVER_IMAGE" "$HARNESS_IMAGE" "$FRPS_IMAGE"; do
@@ -306,9 +555,9 @@ done
 docker volume rm "$VOL_CHECK" >/dev/null
 
 # ---------------------------------------------------------------------------
-# 3. Isolated control stack with frps profile, probes, rebuild and persistence.
+# 3. Isolated control stack with frps profile and CI caddy, probes and recovery.
 # ---------------------------------------------------------------------------
-say "starting isolated control plane with frps profile"
+say "starting isolated control plane with frps profile and smoke caddy"
 control --profile frp up -d --wait --wait-timeout 120
 server_cid="$(control ps -q server)"
 caddy_cid="$(control ps -q caddy)"
@@ -320,66 +569,120 @@ frps_cid="$(control ps -q frps)"
 [ "$(docker inspect --format '{{.State.Status}}' "$frps_cid")" = "running" ] || die "frps is not running"
 [ -z "$(docker port "$server_cid" 2>/dev/null || true)" ] || die "server must not publish host ports"
 net_ctl="${CTL_PROJECT}_control"
+wait_edge_ready
 
 raw="$(fetch_docker "$net_ctl" "http://server:3100/health")" || die "same-network probe to server:3100 failed"
 split_response "$raw"
 expect_json 200 "internal /health"
 [ "$RESP_BODY" = '{"ok":true}' ] || die "internal /health body must be exactly {\"ok\":true}"
 
-public="http://127.0.0.1:${CI_CONTROL_HTTP_PORT}"
-raw="$(fetch_host "$public/")" || die "public GET / failed"
+say "checking Web domain (${SMOKE_WEB_HOST}) routing"
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/")" || die "Web GET / failed"
 split_response "$raw"
-expect_status 200 "public /"
-[[ "$RESP_CTYPE" == *text/html* ]] || die "public / must be HTML (got '$RESP_CTYPE')"
-contains "$RESP_BODY" '<div id="root">' "public / must serve the SPA index"
+expect_status 200 "Web /"
+[[ "$RESP_CTYPE" == *text/html* ]] || die "Web / must be HTML (got '$RESP_CTYPE')"
+contains "$RESP_BODY" '<div id="root">' "Web / must serve the SPA index"
 index_body="$RESP_BODY"
 
 asset_path="$(printf '%s' "$index_body" | grep -oE '/assets/[A-Za-z0-9._-]+\.js' | head -n 1 || true)"
 [ -n "$asset_path" ] || die "could not find built JS asset in index.html"
-raw="$(fetch_host "$public$asset_path")" || die "public GET asset failed"
+raw="$(fetch_site "$SMOKE_WEB_HOST" "$asset_path")" || die "Web GET asset failed"
 split_response "$raw"
-expect_status 200 "public asset $asset_path"
+expect_status 200 "Web asset $asset_path"
 [[ "$RESP_CTYPE" == *javascript* ]] || die "asset content-type must be JavaScript (got '$RESP_CTYPE')"
 [ -n "$RESP_BODY" ] || die "asset body is empty"
 
-raw="$(fetch_host "$public/favicon.svg")" || die "public GET favicon failed"
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/favicon.svg")" || die "Web GET favicon failed"
 split_response "$raw"
-expect_status 200 "public favicon.svg"
+expect_status 200 "Web favicon.svg"
 [[ "$RESP_CTYPE" == *svg* ]] || die "favicon content-type must be SVG (got '$RESP_CTYPE')"
 contains "$RESP_BODY" '<svg' "favicon must be a real static file"
 
-raw="$(fetch_host "$public/some/spa/deep/link")" || die "public SPA deep link failed"
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/some/spa/deep/link")" || die "Web SPA deep link failed"
 split_response "$raw"
-expect_status 200 "public SPA deep link"
-[[ "$RESP_CTYPE" == *text/html* ]] || die "SPA deep link must be HTML"
-contains "$RESP_BODY" '<div id="root">' "SPA deep link must fall back to index.html"
+expect_status 200 "Web SPA deep link"
+[[ "$RESP_CTYPE" == *text/html* ]] || die "Web SPA deep link must be HTML"
+contains "$RESP_BODY" '<div id="root">' "Web SPA deep link must fall back to index.html"
 
-raw="$(fetch_host "$public/v1/unknown-smoke-route")" || die "public unknown API request failed"
+head_meta="$(fetch_site_head "$SMOKE_WEB_HOST" "/")" || die "Web HEAD / failed"
+head_status="${head_meta%%|*}"
+head_ctype="${head_meta#*|}"
+[ "$head_status" = "200" ] || die "Web HEAD /: expected HTTP 200, got $head_status"
+[[ "$head_ctype" == *text/html* ]] || die "Web HEAD / must be HTML (got '$head_ctype')"
+
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/not-an-api" -X POST --data 'smoke')" || die "Web POST non-API failed"
 split_response "$raw"
-expect_json 404 "public unknown API"
+expect_status 405 "Web POST non-API"
+not_contains "$RESP_BODY" '<div id="root">' "Web POST non-API must not serve SPA"
+
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/v10/test" -X POST --data 'smoke')" || die "Web POST /v10/test failed"
+split_response "$raw"
+expect_status 405 "Web POST /v10/test"
+not_contains "$RESP_BODY" '"code":"not_found"' "Web /v10 must not be treated as /v1 API"
+
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/v1/unknown-smoke-route")" || die "Web unknown API request failed"
+split_response "$raw"
+expect_json 404 "Web unknown API"
 contains "$RESP_BODY" '"code":"not_found"' "unknown API must return JSON 404 code not_found"
 not_contains "$RESP_BODY" '<div id="root">' "unknown API must not fall back to SPA"
 
-raw="$(fetch_host "$public/v1/auth/me")" || die "public protected API request failed"
+raw="$(fetch_site "$SMOKE_WEB_HOST" "/v1/auth/me")" || die "Web protected API request failed"
 split_response "$raw"
-expect_json 401 "anonymous protected API"
+expect_json 401 "Web anonymous protected API"
 contains "$RESP_BODY" '"code"' "anonymous protected API must return JSON error code"
 
-for blocked_path in /internal /internal/frp-plugin /health; do
-  raw="$(fetch_host "$public$blocked_path")" || die "public blocked $blocked_path request failed"
-  split_response "$raw"
-  expect_status 404 "public blocked $blocked_path"
-  [[ "$RESP_CTYPE" != *application/json* ]] || die "public $blocked_path must be blocked at the edge, not proxied JSON"
-  not_contains "$RESP_BODY" '<div id="root">' "blocked $blocked_path must not serve SPA"
-  not_contains "$RESP_BODY" '"ok":true' "blocked $blocked_path must not expose health"
-done
-raw="$(fetch_host "$public/internal/frp-plugin" -X POST -H 'Content-Type: application/json' \
-  --data '{"op":"Login","content":{"metas":{"xgrass_proxy":"smoke","xgrass_credential":"smoke"}}}')" \
-  || die "public POST /internal/frp-plugin failed"
+say "checking API domain (${SMOKE_API_HOST}) routing"
+raw="$(fetch_site "$SMOKE_API_HOST" "/v1/unknown-smoke-route")" || die "API domain unknown API request failed"
 split_response "$raw"
-expect_status 404 "public POST /internal/frp-plugin"
-[[ "$RESP_CTYPE" != *application/json* ]] || die "public POST plugin must be blocked at the edge"
-not_contains "$RESP_BODY" '"reject"' "public plugin route must not return plugin JSON"
+expect_json 404 "API domain unknown API"
+contains "$RESP_BODY" '"code":"not_found"' "API domain unknown API must return JSON 404 code not_found"
+not_contains "$RESP_BODY" '<div id="root">' "API domain unknown API must not serve SPA"
+
+raw="$(fetch_site "$SMOKE_API_HOST" "/v1/auth/me")" || die "API domain protected API request failed"
+split_response "$raw"
+expect_json 401 "API domain anonymous protected API"
+contains "$RESP_BODY" '"code"' "API domain anonymous protected API must return JSON error code"
+
+for api_path in "/" "/favicon.svg" "/some/spa/deep/link" "/v10/test"; do
+  raw="$(fetch_site "$SMOKE_API_HOST" "$api_path")" || die "API domain $api_path request failed"
+  split_response "$raw"
+  expect_status 404 "API domain $api_path"
+  not_contains "$RESP_BODY" '<div id="root">' "API domain $api_path must not serve SPA"
+  [[ "$RESP_CTYPE" != *application/json* ]] || die "API domain $api_path must be rejected at the edge, not proxied JSON"
+  if [ "$api_path" = "/favicon.svg" ]; then
+    not_contains "$RESP_BODY" '<svg' "API domain static assets must not be served"
+  fi
+done
+
+for host in "$SMOKE_WEB_HOST" "$SMOKE_API_HOST"; do
+  for blocked_path in /internal /internal/frp-plugin /internal/anything /health /health/anything; do
+    raw="$(fetch_site "$host" "$blocked_path")" || die "$host blocked $blocked_path request failed"
+    split_response "$raw"
+    expect_status 404 "$host blocked $blocked_path"
+    [[ "$RESP_CTYPE" != *application/json* ]] || die "$host $blocked_path must be blocked at the edge, not proxied JSON"
+    not_contains "$RESP_BODY" '<div id="root">' "$host blocked $blocked_path must not serve SPA"
+    not_contains "$RESP_BODY" '"ok":true' "$host blocked $blocked_path must not expose health"
+  done
+  for bare_api in /v1 /v1/; do
+    raw="$(fetch_site "$host" "$bare_api")" || die "$host bare API $bare_api request failed"
+    split_response "$raw"
+    expect_status 404 "$host bare API $bare_api"
+    [[ "$RESP_CTYPE" != *application/json* ]] || die "$host bare API $bare_api must be edge 404, not Server JSON"
+    not_contains "$RESP_BODY" '<div id="root">' "$host bare API $bare_api must not serve SPA"
+  done
+  raw="$(fetch_site "$host" "/internal/frp-plugin" -X POST -H 'Content-Type: application/json' \
+    --data '{"op":"Login","content":{"metas":{"xgrass_proxy":"smoke","xgrass_credential":"smoke"}}}')" \
+    || die "$host POST /internal/frp-plugin failed"
+  split_response "$raw"
+  expect_status 404 "$host POST /internal/frp-plugin"
+  [[ "$RESP_CTYPE" != *application/json* ]] || die "$host POST plugin must be blocked at the edge"
+  not_contains "$RESP_BODY" '"reject"' "$host POST plugin route must not return plugin JSON"
+done
+raw="$(fetch_site "$SMOKE_API_HOST" "/health" -X POST --data 'smoke')" || die "API domain POST /health failed"
+split_response "$raw"
+expect_status 404 "API domain POST /health"
+[[ "$RESP_CTYPE" != *application/json* ]] || die "API domain POST /health must be blocked at the edge"
+not_contains "$RESP_BODY" '"ok":true' "API domain POST /health must not expose health"
 
 raw="$(fetch_docker "$net_ctl" "http://server:3100/internal/frp-plugin" -X POST \
   -H 'Content-Type: application/json' \
@@ -450,7 +753,7 @@ node_url="http://localhost"
 run_node_cli() {
   docker run --rm --network "container:${caddy_cid}" -v "$VOL_NODE:/data" \
     -e XGRASS_HOME=/data -e XGRASS_SERVER_URL="$node_url" \
-    -e XGRASS_ALLOWED_ORIGINS=https://control.smoke.invalid \
+    -e XGRASS_ALLOWED_ORIGINS=https://chat.example.com \
     "$HARNESS_IMAGE" "$@"
 }
 code_out="$(control exec -T server xgrass-server enroll-code --ttl-minutes 5)"
@@ -474,7 +777,7 @@ unset status_out
 
 docker run -d --name "$NODE_NAME" --network "container:${caddy_cid}" -v "$VOL_NODE:/data" \
   -e XGRASS_HOME=/data -e XGRASS_SERVER_URL="$node_url" \
-  -e XGRASS_ALLOWED_ORIGINS=https://control.smoke.invalid \
+  -e XGRASS_ALLOWED_ORIGINS=https://chat.example.com \
   "$HARNESS_IMAGE" >/dev/null
 [ -z "$(docker port "$NODE_NAME" 2>/dev/null || true)" ] || die "started harness must not publish host ports"
 wait_meta_401 "$NODE_NAME"

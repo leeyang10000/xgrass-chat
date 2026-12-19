@@ -6,6 +6,12 @@ or TemporaryDirectory data dirs; no real user database or credentials were used.
 Docker acceptance used temporary project names, temporary volumes/env files and
 local high ports only; no GHCR push, tag or release was performed.
 
+> 历史记录说明：以下 2026-12-19 及更早的 Stage verification / Ordered release
+> acceptance checklist / Known limitations 是旧版本（GHCR 自动发布、旧单域 Caddy
+> 方案等）当时的历史验收事实，保留原文；它们**不能**作为 2026-12-20 手动 CI、
+> ACR 镜像与共享 Caddy 版本的通过证据。本次变更的本地验证、未验证项和上线
+> 前置条件见文末“2026-12-20 手动 CI、ACR 与共享 Caddy 变更”。
+
 ## Stage verification (commands actually run)
 
 | Stage | Command | Result |
@@ -104,3 +110,47 @@ dependencies plus `libdbus-1-dev` for `keyring`.
 - No final claim of "three-end delivery" is made; evidence above is the
   reproducible local automated baseline, with real-device/tunnel/packaged steps
   marked blocked/unverified.
+
+## 2026-12-20 手动 CI、ACR 与共享 Caddy 变更（本地验证）
+
+本轮仅完成代码/配置/工作流/测试脚本/文档与本地验证，未 commit/push、未触发
+GitHub Actions、未登录 ACR 或 SSH、未切换生产共享边缘、未停止 notes、未重启
+生产 Caddy。以下结果只证明本地仓库与隔离 Docker 环境中的行为。执行时 Chat
+工作树已含 Docker/CI 改动（HEAD `479728e` 之后未提交），mp 仓仅有
+`server/docker/caddy/shared-host/` 改动。
+
+### 本地执行的命令与结果
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| 两仓工作区 | `git -C D:\Projects\xgrass-chat status --short` / `git -C D:\Projects\xgrass-mp status --short` | Chat：已修改 compose/Caddy/CI/docs，新增 `publish-server.yml`、`Caddyfile.site`、`compose.acr.yaml`、`compose.frp.yaml`。mp：修改 shared-host Caddyfile/compose/README，删除 `sites/notes.caddy`，新增 `sites/chat.caddy` |
+| 差异检查 | 两仓 `git diff --check` | passed（无空白错误；Git 提示部分文件工作副本 LF 将按 `core.autocrlf` 处理） |
+| Shell 语法 | WSL `bash -n scripts/docker-smoke.sh` | passed |
+| FRP 下载器测试 | `node --test scripts/fetch-frp.test.mjs` | 10/10 passed |
+| 工作流 lint | `docker run --rm -v D:\Projects\xgrass-chat:/repo:ro -w /repo rhysd/actionlint:latest .github/workflows/ci.yml .github/workflows/publish-server.yml` | passed（无输出，exit 0） |
+| 工作流结构 | 只读检索 `publish-server.yml` | 仅 `workflow_dispatch`/`contents: read`；tag 校验在 ACR 登录前；`deploy` job `if` 要求 publish 成功且 `inputs.deploy == true`，`environment: production`；无 `ghcr.io`、无 `/xgrass-server:` 发布引用、无 `down -v`、无边缘 `compose up` 回退 |
+| Tag 校验 | 本地 Bash 复现 validate 规则（不登录/不推送） | 空值、空白、换行、`bad/tag`、其他 7 位十六进制 SHA 均失败；`latest`、`v1.2.3`、`_ok`、与源提交相同的 SHA7 成功 |
+| 三镜像 | 已加载的 `xgrass-local/xgrass-{server,frps,harness}:test` | 本轮 Dockerfile 未改，未重新 build；冒烟使用已 load 镜像，未推送 |
+| Docker 冒烟 | WSL `IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`（WSL 无 node，临时 wrapper 调宿主 Node；CI 用 Node 22） | **passed**：生产 ACR 默认/control+acr 无 `FRP_IP`、overlay 忽略 `SERVER_IMAGE_NAME`、control+acr+frp 仅两条 FRP_IP 映射、缺 IP/`IMAGE_TAG` 失败、node 无端口/无 docker.sock；CI 仅三条 loopback 高端口、server 仅 control、无外部 proxy；双域 Web/API 路由与 404/405/401 JSON；内网 `/health`、无效 Login `reject:true`；Server 重建持久化、SIGINT；离线 Harness 401；localhost 登记/status/启动一致 |
+| B 仓 Compose | `D:\Projects\xgrass-mp\server\docker\caddy\shared-host` `docker compose config -q` | passed |
+| B 仓边缘校验 | 临时容器只读挂载 B 仓 `Caddyfile`+`sites/`，`caddy validate` 与 `caddy adapt` | **passed**：Valid configuration；adapt 仅 `mp.example.com`、`admin.example.com`、`chat.example.com`、`chat-server.example.com`，无 `notes.example.com`/`localhost`/`NOTES_UPSTREAM` |
+| 站点一致性 | A `deploy/docker/Caddyfile.site` 与 B `sites/chat.caddy` | 逐字节一致 LF SHA-256 `a68af969eca9e6589aaf5815a439ad7fb10221abe3cd007213e9d6b4dab72405` |
+| 发布脏文件保护 | `.gitignore` / `.dockerignore` / `git ls-files` | `.env.control`、`.env.node`、`.env.release` 未入库；`publish-desktop.yml` 未修改 |
+
+### 未验证项（外部环境/授权阻塞）
+
+- GitHub-hosted `ci.yml` / `publish-server.yml` 实际运行、`production` environment
+  审批、Secrets、受保护 ref 与分支保护配置未验证；workflow 需已进入默认分支才可在
+  Actions 页面手动触发，本次未 commit/push。
+- 阿里云 ACR 三仓（`xgrass-chat-server`、`xgrass-frps`、`xgrass-harness`）预建、
+  权限、实际 `docker login`/push/pull/RepoDigest 匹配未验证（禁止本轮推送）。
+- SSH/SCP 实际连接、`DEPLOY_FINGERPRINT`、预检真实边缘目录、远端 `caddy validate` /
+  `caddy reload`、失败自动回滚和真实 `sites/chat.caddy` 原子替换未在真实服务器执行。
+- 真实 HTTPS 证书签发、公网 DNS、共享边缘首次迁移/重建、mp/admin 真实基线与
+  notes 手动停止/回报未执行。
+- 共享边缘生产 `docker compose up -d --no-deps --force-recreate caddy` 与最终
+  `sites/` 清点、旧 notes 发布入口停用/权限撤销由运维在窗口内完成。
+- FRP 互通门禁仍失败（见上文 F 及 `docs/deploy-frp.md`），`compose.frp.yaml` +
+  `--profile frp` 未做真实端到端隧道/证书验收；共享 Caddy 占 `*:443` 的同机冲突
+  也未改变。
+- 未在真实浏览器手工验证 Web 登录/CSRF 与节点登记 URL（仅本地 UI/断言与 HTTP 流程）。
