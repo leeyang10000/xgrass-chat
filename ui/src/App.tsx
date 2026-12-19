@@ -21,7 +21,12 @@ import {
 import { transport } from "./transport";
 import type { NodeConnection } from "./connection";
 import { ConnectionPanel } from "./components/ConnectionPanel";
-import { initSidecarBridge } from "./sidecarConnection";
+import {
+  getSidecarConnectionState,
+  initSidecarBridge,
+  subscribeSidecarConnectionState,
+} from "./sidecarConnection";
+import { armSplashWatchdog, dismissSplash } from "./lib/splash";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import {
   historyToEntries,
@@ -459,6 +464,30 @@ export default function App() {
   }, []);
 
   useEffect(() => initSidecarBridge(), []);
+
+  useEffect(() => armSplashWatchdog(), []);
+
+  useLayoutEffect(() => {
+    if (!transport.isTauri) {
+      dismissSplash();
+      return;
+    }
+    const maybeDismiss = () => {
+      if (
+        getSidecarConnectionState().phase !== "connecting" ||
+        transport.getConnection()?.tokenKind === "api"
+      ) {
+        dismissSplash();
+      }
+    };
+    maybeDismiss();
+    const offSidecar = subscribeSidecarConnectionState(maybeDismiss);
+    const offConnection = transport.subscribeConnection(maybeDismiss);
+    return () => {
+      offSidecar();
+      offConnection();
+    };
+  }, []);
 
   const loadComposerMeta = useCallback(async () => {
     if (!transport.getConnection() || transport.getConnection()?.tokenKind !== "api") {
@@ -2117,14 +2146,7 @@ export default function App() {
       >
         <div className="app">
           <header className="topbar">
-            <div className="brand topbar-drag" {...dragRegion}>
-              <span className="brand-mark" aria-hidden="true" {...dragRegion}>
-                <BrandMark size={21} />
-              </span>
-              <span className="brand-name" {...dragRegion}>
-                Xgrass
-              </span>
-            </div>
+            <div className="brand topbar-drag" {...dragRegion} />
             <div className="topbar-actions">
               {transport.isTauri ? <WindowControls /> : null}
             </div>
@@ -2154,7 +2176,7 @@ export default function App() {
         <div className="topbar-actions">
           <button
             type="button"
-            className="settings-trigger connection-trigger"
+            className="connection-trigger"
             title={`${connection?.label ?? "未连接"} · ${connection?.origin ?? ""}${connection?.local ? "（本机）" : "（远程）"}`}
             aria-label="连接节点与账号"
             aria-haspopup="dialog"
