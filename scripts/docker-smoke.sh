@@ -186,7 +186,6 @@ function assertMysqlWiring(server, expectedMysqlImage, appPassword, rootPassword
   ok(healthText.includes('127.0.0.1') && healthText.includes('SELECT 1') && healthText.includes('xgrass_chat'), 'mysql healthcheck must query application database over local TCP');
   ok(healthText.includes('MYSQL_USER') && healthText.includes('MYSQL_PASSWORD'), 'mysql healthcheck must use container application credentials');
   ok(server.depends_on && server.depends_on.mysql && server.depends_on.mysql.condition === 'service_healthy', 'server must depend on healthy mysql');
-  ok(!server.ports || server.ports.length === 0, 'server must not publish host ports');
   const env = server.environment || {};
   ok(!Object.prototype.hasOwnProperty.call(env, 'MYSQL_ROOT_PASSWORD'), 'server must not expose MYSQL_ROOT_PASSWORD');
   ok(!Object.prototype.hasOwnProperty.call(env, 'MYSQL_PASSWORD'), 'server must not expose MYSQL_PASSWORD');
@@ -195,17 +194,24 @@ function assertMysqlWiring(server, expectedMysqlImage, appPassword, rootPassword
   eq(env.XGRASS_ALLOWED_ORIGINS, 'https://chat.xgrass.top', 'allowed origins');
 }
 
+function assertServerLoopback3100(server) {
+  const ports = server.ports || [];
+  eq(ports.length, 1, 'server must publish exactly one host port');
+  const p = ports[0];
+  eq(String(p.host_ip || ''), '127.0.0.1', 'server must bind 127.0.0.1 only');
+  eq(String(p.published), '3100', 'server published port must be 3100');
+  eq(Number(p.target), 3100, 'server target port must be 3100');
+}
+
 function assertProdCommon(prefix, tag, modeLabel, appPassword, rootPassword) {
   const server = service('server');
   eq(config.name, 'xgrass-control', 'project name');
   ok(!('caddy' in (config.services || {})), 'caddy service must be removed');
   eq(server.image, `${prefix}/xgrass-chat-server:${tag}`, `${modeLabel} server image`);
-  ok(server.networks && Object.prototype.hasOwnProperty.call(server.networks, 'control'), 'server must join control network');
-  ok(server.networks && Object.prototype.hasOwnProperty.call(server.networks, 'proxy'), 'server must join proxy network');
-  ok(((server.networks.proxy || {}).aliases || []).includes('xgrass-chat-server'), 'server proxy alias xgrass-chat-server');
-  ok(config.networks && Object.prototype.hasOwnProperty.call(config.networks, 'proxy'), 'top-level proxy network missing');
-  eq(config.networks.proxy.external, true, 'proxy network must be external');
-  eq(config.networks.proxy.name, 'proxy', 'proxy network external name');
+  eq(Object.keys(server.networks || {}).join(','), 'control', 'server networks must be only control');
+  ok(!Object.prototype.hasOwnProperty.call(server.networks || {}, 'proxy'), 'server must not attach to proxy');
+  ok(!config.networks || !Object.prototype.hasOwnProperty.call(config.networks, 'proxy'), 'control compose must not define a proxy network');
+  assertServerLoopback3100(server);
   ok(!('caddy_data' in config.volumes) && !('caddy_config' in config.volumes), 'caddy volumes must be removed');
   if (config.services.frps) {
     eq(config.services.frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
@@ -218,7 +224,9 @@ function assertProdCommon(prefix, tag, modeLabel, appPassword, rootPassword) {
 if (mode === 'prod-ctl-base') {
   const [prefix, tag, appPassword, rootPassword] = args;
   assertProdCommon(prefix, tag, 'base', appPassword, rootPassword);
-  eq(collectPorts().length, 0, 'default control stack must publish no host ports');
+  const ports = collectPorts();
+  eq(ports.length, 1, 'default control stack must publish only loopback 3100');
+  ok(ports.every(p => p.service === 'server' && p.host_ip === '127.0.0.1' && p.published === '3100'), 'only server 127.0.0.1:3100 may be published');
   const env = service('server').environment || {};
   eq(String(env.XGRASS_FRP_ENABLED), '0', 'FRP must default off');
 }
@@ -226,7 +234,9 @@ if (mode === 'prod-ctl-base') {
 else if (mode === 'prod-ctl-acr') {
   const [prefix, tag, appPassword, rootPassword] = args;
   assertProdCommon(prefix, tag, 'acr', appPassword, rootPassword);
-  eq(collectPorts().length, 0, 'default ACR control stack must publish no host ports');
+  const ports = collectPorts();
+  eq(ports.length, 1, 'default ACR control stack must publish only loopback 3100');
+  ok(ports.every(p => p.service === 'server' && p.host_ip === '127.0.0.1' && p.published === '3100'), 'only server 127.0.0.1:3100 may be published');
   const env = service('server').environment || {};
   eq(String(env.XGRASS_FRP_ENABLED), '0', 'FRP must default off');
 }
@@ -234,7 +244,9 @@ else if (mode === 'prod-ctl-acr') {
 else if (mode === 'prod-ctl-acr-override') {
   const [prefix, tag, appPassword, rootPassword] = args;
   assertProdCommon(prefix, tag, 'acr-override', appPassword, rootPassword);
-  eq(collectPorts().length, 0, 'ACR override control stack must publish no host ports');
+  const ports = collectPorts();
+  eq(ports.length, 1, 'ACR override control stack must publish only loopback 3100');
+  ok(ports.every(p => p.service === 'server' && p.host_ip === '127.0.0.1' && p.published === '3100'), 'only server 127.0.0.1:3100 may be published');
   ok(!service('server').image.includes('/xgrass-server:'), 'ACR overlay must ignore SERVER_IMAGE_NAME override');
 }
 
@@ -245,11 +257,12 @@ else if (mode === 'prod-frp') {
   eq(frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
   ok((frps.profiles || []).includes('frp'), 'frps must use frp profile');
   const ports = collectPorts();
-  eq(ports.length, 2, 'only frps may publish host ports');
-  ok(ports.every(p => p.service === 'frps' && p.host_ip === frpIp), 'frps mappings must bind only FRP_IP');
-  ok(ports.some(p => p.target === 7000 && p.published === '7000'), 'frps missing 7000:7000 mapping');
-  ok(ports.some(p => p.target === 8443 && p.published === '443'), 'frps missing 443:8443 mapping');
-  ok(!ports.some(p => p.service !== 'frps'), 'non-frps service published a port');
+  eq(ports.length, 3, 'control loopback 3100 plus two FRP_IP frps mappings');
+  ok(ports.some(p => p.service === 'server' && p.host_ip === '127.0.0.1' && p.published === '3100' && p.target === 3100), 'server loopback 3100 missing');
+  ok(ports.filter(p => p.service === 'frps').every(p => p.host_ip === frpIp), 'frps mappings must bind only FRP_IP');
+  ok(ports.some(p => p.service === 'frps' && p.target === 7000 && p.published === '7000'), 'frps missing 7000:7000 mapping');
+  ok(ports.some(p => p.service === 'frps' && p.target === 8443 && p.published === '443'), 'frps missing 443:8443 mapping');
+  ok(!ports.some(p => p.service !== 'server' && p.service !== 'frps'), 'unexpected published service');
 }
 
 else if (mode === 'node') {
@@ -279,10 +292,7 @@ else if (mode === 'ci') {
   eq(Object.keys(server.networks || {}).join(','), 'control', 'CI server networks must be only control');
   ok(!Object.prototype.hasOwnProperty.call(server.networks || {}, 'proxy'), 'CI server must not attach to proxy');
   ok(config.networks && Object.prototype.hasOwnProperty.call(config.networks, 'control'), 'CI top-level control network missing');
-  if (Object.prototype.hasOwnProperty.call(config.networks, 'proxy')) {
-    ok(config.networks.proxy.external !== true, 'CI proxy network must not be external');
-    ok(config.networks.proxy.name !== 'proxy', 'CI must not reference the host shared proxy network name');
-  }
+  ok(!config.networks || !Object.prototype.hasOwnProperty.call(config.networks, 'proxy'), 'CI must not define a proxy network');
   const ports = collectPorts();
   eq(ports.length, 3, 'CI must render exactly three loopback host ports');
   ok(ports.every(p => p.host_ip === '127.0.0.1'), 'CI host ports must bind loopback only');

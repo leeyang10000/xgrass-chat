@@ -46,7 +46,7 @@ node_stack run --rm --no-deps harness status
 node_stack up -d
 ```
 
-Chat `server` 不发布宿主机端口，只通过共享 `proxy` 网络别名 `xgrass-chat-server:3100` 供共享边缘 Caddy 访问；`proxy` 上其他容器均视为受信服务。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.xgrass.top`，不承诺跨域共享会话。生产默认不启动 `frps`（`frp` profile 实验性；启用还必须叠加 `compose.frp.yaml` 与 `FRP_IP`，且当前版本门禁未通过），详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
+共享边缘 Caddy 使用 `network_mode: host`，Chat `server` 只把 `127.0.0.1:3100` 映射到容器 3100，供 Caddy 反代；不要对公网暴露 3100。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.xgrass.top`，不承诺跨域共享会话。生产默认不启动 `frps`（`frp` profile 实验性；启用还必须叠加 `compose.frp.yaml` 与 `FRP_IP`，且当前版本门禁未通过），详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
 
 ### 首次连接（Harness / 桌面 / Server）
 
