@@ -106,13 +106,48 @@ export function managementTokenForActive(): string | null {
 }
 
 /**
- * Switch the active node. Every switch increments the generation and notifies
- * listeners so old requests/streams and cached blobs can be cancelled/cleared.
+ * Two connections address the same node credential when id/origin/token/kind
+ * all match. Re-configuring the same identity must not cancel active work.
+ */
+export function connectionIdentityEqual(
+  left: NodeConnection | null,
+  right: NodeConnection | null,
+): boolean {
+  if (!left || !right) return left === right;
+  return (
+    left.id === right.id &&
+    left.origin === right.origin &&
+    left.token === right.token &&
+    left.tokenKind === right.tokenKind
+  );
+}
+
+/**
+ * Switch the active node. Every real switch increments the generation and
+ * notifies listeners so old requests/streams and cached blobs can be
+ * cancelled/cleared. Re-applying the same identity only refreshes surface
+ * fields (label, manageToken, capabilities) without aborting in-flight work.
  */
 export function setNodeConnection(
   next: NodeConnection | null,
   reason = "switch",
 ): ConnectionChange {
+  if (activeConnection && next && connectionIdentityEqual(activeConnection, next)) {
+    activeConnection = next;
+    const change: ConnectionChange = {
+      generation,
+      connection: next,
+      reason,
+    };
+    for (const listener of Array.from(connectionListeners)) {
+      try {
+        listener(next);
+      } catch {
+        // ignore
+      }
+    }
+    return change;
+  }
   generation += 1;
   activeConnection = next;
   const change: ConnectionChange = {

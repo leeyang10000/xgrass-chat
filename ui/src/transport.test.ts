@@ -407,6 +407,59 @@ test("SSE uses fetch with auth, reconnects on cut, stops on 401 and cancels on s
   unsubscribe();
 });
 
+test("SSE reconnect awaits async onReconnected before reading the live snapshot frame", async () => {
+  let eventCalls = 0;
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) return jsonResponse(metaFor("h_reconnect"));
+    if (call.url.endsWith("/api/events")) {
+      eventCalls += 1;
+      const body =
+        eventCalls === 1
+          ? 'data: {"type":"turn-start","turn":1}\n\n'
+          : 'data: {"type":"live-snapshot","busy":true,"turn":1,"thinking":"","text":"hi","tools":[],"approvals":[],"questions":[],"plan_reviews":[],"compaction":false}\n\n';
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4561",
+    token: "xg_reconnect",
+  });
+  const order: string[] = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const unsubscribe = await transport.subscribe(
+    (event) => order.push(`event:${event.type}`),
+    undefined,
+    {
+      backoffMs: [5],
+      onReconnected: async () => {
+        order.push("reconnect:start");
+        await gate;
+        order.push("reconnect:done");
+      },
+    },
+  );
+  await waitFor(() => eventCalls >= 2 && order.includes("reconnect:start"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  // Snapshot stays unread until the reconnect refresh promise resolves.
+  assert.deepEqual(order, ["event:turn-start", "reconnect:start"]);
+  release();
+  await waitFor(() => order.includes("event:live-snapshot"));
+  assert.deepEqual(order, [
+    "event:turn-start",
+    "reconnect:start",
+    "reconnect:done",
+    "event:live-snapshot",
+  ]);
+  unsubscribe();
+});
+
 test("SSE treats 401 as unauthorized and never retries as a network failure", async () => {
   let eventCalls = 0;
   installFetch((call) => {

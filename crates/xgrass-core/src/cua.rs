@@ -173,7 +173,7 @@ struct CuaSettingsStore {
 /// State shared by the gate, the task runtime and the app-exit sweep.
 pub struct CuaShared {
     approvals: ApprovalRegistry,
-    events: tokio::sync::broadcast::Sender<ChatEvent>,
+    events: crate::events::ChatEventBus,
     /// `(task_id, app identity) -> allowed`. Session-scoped and revocable.
     allowed: Mutex<HashMap<(i64, String), bool>>,
     /// `task_id -> request_id` for consent prompts still waiting on the user.
@@ -197,10 +197,13 @@ struct Lease {
 }
 
 impl CuaShared {
-    fn new(approvals: ApprovalRegistry, events: tokio::sync::broadcast::Sender<ChatEvent>) -> Self {
+    fn new(
+        approvals: ApprovalRegistry,
+        events: impl Into<crate::events::ChatEventBus>,
+    ) -> Self {
         Self {
             approvals,
-            events,
+            events: events.into(),
             allowed: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             apps: Mutex::new(HashMap::new()),
@@ -794,7 +797,7 @@ impl CuaRuntime {
     pub fn new(
         data_dir: &Path,
         approvals: ApprovalRegistry,
-        events: tokio::sync::broadcast::Sender<ChatEvent>,
+        events: impl Into<crate::events::ChatEventBus>,
     ) -> Self {
         Self {
             layout: CuaLayout::for_data_dir(data_dir),
@@ -927,7 +930,7 @@ impl CuaRuntime {
         }
     }
 
-    pub fn spawn_install(self: &Arc<Self>, events: tokio::sync::broadcast::Sender<ChatEvent>) {
+    pub fn spawn_install(self: &Arc<Self>, events: crate::events::ChatEventBus) {
         use std::sync::atomic::Ordering;
         if self
             .installing
@@ -1436,7 +1439,7 @@ pub fn probe(data_dir: &Path) -> Value {
     let runtime = CuaRuntime::new(
         data_dir,
         ApprovalRegistry::default(),
-        tokio::sync::broadcast::channel(1).0,
+        crate::events::ChatEventBus::channel(1).0,
     );
     runtime.status().view()
 }
@@ -1539,7 +1542,7 @@ mod tests {
     fn consent_identities_prefer_the_learned_executable() {
         let shared = CuaShared::new(
             Arc::new(Mutex::new(HashMap::new())),
-            tokio::sync::broadcast::channel(1).0,
+            crate::events::ChatEventBus::channel(1).0,
         );
         assert_eq!(shared.identity(&json!({})), "desktop");
         assert_eq!(shared.identity(&json!({ "pid": 42 })), "pid:42");
@@ -1588,7 +1591,7 @@ mod tests {
     fn test_shared() -> Arc<CuaShared> {
         Arc::new(CuaShared::new(
             Arc::new(Mutex::new(HashMap::new())),
-            tokio::sync::broadcast::channel(1).0,
+            crate::events::ChatEventBus::channel(1).0,
         ))
     }
 
@@ -1747,7 +1750,7 @@ mod tests {
         let status = CuaRuntime::new(
             &dir,
             Arc::new(Mutex::new(HashMap::new())),
-            tokio::sync::broadcast::channel(1).0,
+            crate::events::ChatEventBus::channel(1).0,
         )
         .status();
         assert_eq!(status.state, "not-installed");
@@ -1774,7 +1777,7 @@ mod tests {
     async fn lease_is_exclusive_and_released_by_its_owner() {
         let shared = CuaShared::new(
             Arc::new(Mutex::new(HashMap::new())),
-            tokio::sync::broadcast::channel(1).0,
+            crate::events::ChatEventBus::channel(1).0,
         );
         shared.acquire_lease(1, "first").await.unwrap();
         assert_eq!(shared.lease_holder().unwrap().0, 1);
@@ -1875,7 +1878,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xgrass-cua-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
-        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let (events, mut rx) = crate::events::ChatEventBus::channel(8);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let shared = Arc::new(CuaShared::new(approvals.clone(), events));
         let settings = Arc::new(RwLock::new(Settings::default()));
@@ -1926,7 +1929,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xgrass-cua-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
-        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let (events, mut rx) = crate::events::ChatEventBus::channel(8);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let shared = Arc::new(CuaShared::new(approvals.clone(), events));
         let settings = Arc::new(RwLock::new(Settings::default()));
@@ -1972,7 +1975,7 @@ mod tests {
 
     #[tokio::test]
     async fn fail_pending_for_denies_cua_wait_and_dismisses_only_its_request() {
-        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let (events, mut rx) = crate::events::ChatEventBus::channel(8);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let shared = Arc::new(CuaShared::new(approvals.clone(), events));
         let waiter = {

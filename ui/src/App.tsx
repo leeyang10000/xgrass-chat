@@ -19,7 +19,11 @@ import {
   X,
 } from "lucide-react";
 import { transport } from "./transport";
-import type { NodeConnection } from "./connection";
+import {
+  addGenerationListener,
+  connectionIdentityEqual,
+  type NodeConnection,
+} from "./connection";
 import { ConnectionPanel } from "./components/ConnectionPanel";
 import {
   getSidecarConnectionState,
@@ -108,8 +112,10 @@ import {
   appendThinking,
   applyContextUsage,
   applyDoneUsage,
+  applyLiveSnapshot,
   applySubagent,
   applyTodo,
+  applyUserEvent,
   assistantSteps,
   assistantText,
   bindQuestionAsk,
@@ -309,6 +315,9 @@ export default function App() {
   const [connection, setConnection] = useState<NodeConnection | null>(
     transport.getConnection(),
   );
+  const [generation, setGeneration] = useState(() =>
+    transport.getConnectionGeneration(),
+  );
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [sseStatus, setSseStatus] = useState<
@@ -455,13 +464,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let previous = transport.getConnection();
     const unsubscribe = transport.subscribeConnection((next) => {
+      if (!connectionIdentityEqual(previous, next)) {
+        setConnectionError(null);
+        setSseStatus("idle");
+      }
+      previous = next;
       setConnection(next);
-      setConnectionError(null);
-      setSseStatus("idle");
     });
     return unsubscribe;
   }, []);
+
+  useEffect(
+    () => addGenerationListener((change) => setGeneration(change.generation)),
+    [],
+  );
 
   useEffect(() => initSidecarBridge(), []);
 
@@ -892,6 +910,62 @@ export default function App() {
       flushDeltas();
 
       switch (event.type) {
+        case "user":
+          setEntries((previous) => applyUserEvent(previous, event));
+          break;
+
+        case "live-snapshot": {
+          setRunning(Boolean(event.busy));
+          if (event.busy) {
+            setNow(Date.now());
+            const approvals: ApprovalAsk[] = (event.approvals ?? []).map((item) => ({
+              requestId: item.request_id,
+              toolName: item.tool_name,
+              permissions: item.permissions,
+              justification: item.justification,
+              command: item.command ?? undefined,
+              rememberable: Boolean(item.rememberable),
+            }));
+            const questions: QuestionAsk[] = (event.questions ?? []).map((item) => ({
+              requestId: item.request_id,
+              questions: (item.questions ?? []).map((question, index) => ({
+                id: question.id?.trim() || `q${index + 1}`,
+                question: question.question,
+                header: question.header ?? "",
+                options: question.options ?? [],
+                multi_select: Boolean(question.multi_select),
+              })),
+            }));
+            const reviews: PlanReviewAsk[] = (event.plan_reviews ?? []).map((item) => ({
+              requestId: item.request_id,
+              plan: item.plan,
+              title: item.title,
+              path: item.path ?? undefined,
+            }));
+            answeredApprovalRef.current = null;
+            answeredQuestionRef.current = null;
+            setApprovalQueue(approvals);
+            setQuestionQueue(questions);
+            setPlanReviewQueue(reviews);
+            setEntries((previous) => {
+              let next = applyLiveSnapshot(previous, event);
+              for (const ask of questions) {
+                next = withLiveAssistant(
+                  next,
+                  (assistant) => bindQuestionAsk(assistant, ask),
+                  false,
+                );
+              }
+              return next;
+            });
+          } else {
+            setApprovalQueue([]);
+            setQuestionQueue([]);
+            setPlanReviewQueue([]);
+          }
+          break;
+        }
+
         case "turn-start":
           setRunning(true);
           setNow(Date.now());
@@ -1529,6 +1603,15 @@ export default function App() {
     }
     const stale = () =>
       cancelled || transport.getConnectionGeneration() !== generation;
+    const recoverIfStale = () => {
+      if (!stale()) return false;
+      // Generation bumped while this boot was in flight: re-run with the new
+      // generation instead of leaving the transcript on "正在载入对话…".
+      if (!cancelled && transport.getConnectionGeneration() !== generation) {
+        setGeneration(transport.getConnectionGeneration());
+      }
+      return true;
+    };
     const applyHistory = (
       history: Awaited<ReturnType<typeof transport.history>>,
     ) => {
@@ -1561,14 +1644,14 @@ export default function App() {
     const boot = async () => {
       try {
         const meta = await transport.meta();
-        if (stale()) return;
+        if (recoverIfStale()) return;
         if (meta.mode) setMode(meta.mode);
       } catch {
         // A fresh install has no provider yet; keep the default Agent chip.
       }
       try {
         const history = await transport.history();
-        if (stale()) return;
+        if (recoverIfStale()) return;
         applyHistory(history);
         setLoaded(true);
         const unsubscribe = await transport.subscribe(
@@ -1588,18 +1671,16 @@ export default function App() {
             }
           },
           {
-            onReconnected: () => {
-              void refreshAfterReconnect();
-            },
+            onReconnected: () => refreshAfterReconnect(),
           },
         );
-        if (stale()) {
+        if (recoverIfStale()) {
           unsubscribe();
           return;
         }
         unsubscribeRef.current = unsubscribe;
       } catch (failure) {
-        if (stale()) return;
+        if (recoverIfStale()) return;
         setLoaded(true);
         if (failure instanceof Error) setConnectionError(failure.message);
       }
@@ -1610,7 +1691,7 @@ export default function App() {
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
     };
-  }, [connectionKey, connectionReady, handleEvent, commitQueue]);
+  }, [connectionKey, connectionReady, generation, handleEvent, commitQueue]);
 
   useEffect(() => {
     if (!running) return;

@@ -8,9 +8,11 @@ import type {
   AppMessageRecord,
   ApprovalAsk,
   AssistantEntry,
+  AttachmentRef,
   Entry,
   InjectStep,
   JobView,
+  LiveSnapshotEvent,
   PlanCard,
   PresentedFile,
   ProcessBlock,
@@ -22,6 +24,7 @@ import type {
   ToolStep,
   TodoItem,
   TurnBlock,
+  UserEntry,
   WorkspaceChangesSummary,
 } from "./types.ts";
 import { mergePresentedFiles } from "./present.ts";
@@ -706,4 +709,114 @@ export function applyDoneUsage(
   if (hasTokenTotal(assistant)) return assistant;
   if (!hasContextUsage(event) && !assistant.metrics) return assistant;
   return { ...assistant, metrics: addContextUsage(assistant.metrics, event) };
+}
+
+/**
+ * Fold a broadcast `user` event into the transcript. A sender that already
+ * painted the optimistic row gets the server id stamped instead of a second
+ * bubble; every other client appends the row.
+ */
+export function applyUserEvent(
+  entries: Entry[],
+  event: { id: string; text: string; attachments?: AttachmentRef[]; plan?: boolean },
+): Entry[] {
+  if (
+    entries.some(
+      (entry) => entry.kind === "user" && entry.serverId === event.id,
+    )
+  ) {
+    return entries;
+  }
+  // The sender's optimistic row may be followed by the empty live assistant
+  // that `launch()` opens immediately; look past that pair only.
+  let index = entries.length - 1;
+  while (index >= 0) {
+    const candidate = entries[index];
+    if (
+      candidate.kind === "assistant" &&
+      candidate.live &&
+      !candidate.finalized &&
+      isEmptyAssistant(candidate)
+    ) {
+      index -= 1;
+      continue;
+    }
+    break;
+  }
+  const candidate = index >= 0 ? entries[index] : undefined;
+  if (
+    candidate?.kind === "user" &&
+    !candidate.serverId &&
+    candidate.text === event.text
+  ) {
+    const next = [...entries];
+    next[index] = {
+      ...candidate,
+      serverId: event.id,
+      attachments:
+        candidate.attachments && candidate.attachments.length > 0
+          ? candidate.attachments
+          : event.attachments && event.attachments.length > 0
+            ? event.attachments
+            : candidate.attachments,
+      plan: candidate.plan || event.plan || undefined,
+    };
+    return next;
+  }
+  const entry: UserEntry = {
+    kind: "user",
+    id: event.id,
+    serverId: event.id,
+    text: event.text,
+    timestamp: Date.now(),
+    attachments:
+      event.attachments && event.attachments.length > 0
+        ? event.attachments
+        : undefined,
+    plan: event.plan || undefined,
+  };
+  return [...entries, entry];
+}
+
+/**
+ * Hydrate the live turn from the first SSE `live-snapshot` frame. A busy
+ * snapshot replaces (or opens) the live assistant and fills thinking, running
+ * tools and answer text; an idle snapshot leaves the transcript untouched.
+ */
+export function applyLiveSnapshot(
+  entries: Entry[],
+  snapshot: LiveSnapshotEvent,
+): Entry[] {
+  if (!snapshot.busy) return entries;
+  const existingIndex = liveAssistantIndex(entries);
+  const existing =
+    existingIndex !== -1 ? (entries[existingIndex] as AssistantEntry) : null;
+  const blank = newAssistant(existing?.startedAt ?? Date.now());
+  let hydrated: AssistantEntry = existing
+    ? { ...blank, id: existing.id, startedAt: existing.startedAt }
+    : blank;
+  if (snapshot.thinking) {
+    hydrated = startThinking(hydrated);
+    hydrated = appendThinking(hydrated, snapshot.thinking);
+  }
+  for (const tool of snapshot.tools ?? []) {
+    hydrated = startTool(hydrated, {
+      kind: "tool",
+      id: tool.tool_call_id,
+      name: tool.tool_name,
+      args:
+        tool.args && typeof tool.args === "object" && !Array.isArray(tool.args)
+          ? tool.args
+          : {},
+      content: tool.content ?? "",
+      isError: Boolean(tool.is_error),
+      running: tool.running !== false,
+      details: tool.details ?? null,
+    });
+  }
+  if (snapshot.text) hydrated = appendText(hydrated, snapshot.text);
+  if (existingIndex === -1) return [...entries, hydrated];
+  const next = [...entries];
+  next[existingIndex] = hydrated;
+  return next;
 }

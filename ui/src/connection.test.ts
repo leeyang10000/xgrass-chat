@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  connectionIdentityEqual,
   deriveCapabilities,
+  getConnectionGeneration,
   isLoopbackOrigin,
   managementTokenForActive,
   normalizeNodeOrigin,
   planCandidates,
+  setNodeConnection,
   type NodeConnection,
 } from "./connection.ts";
 
@@ -164,4 +167,41 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   assert.equal(offline.apps, false);
   assert.equal(offline.nodeConfig, false);
   assert.equal(offline.scanLan, true);
+});
+
+test("re-applying the same connection identity keeps the generation", () => {
+  const first: NodeConnection = {
+    id: "h_local",
+    label: "这台电脑",
+    origin: "http://127.0.0.1:4000",
+    token: "xg_same",
+    tokenKind: "api",
+    protocolVersion: 1,
+    capabilities: { apps: true },
+    local: true,
+    shell: "web",
+    manageToken: null,
+    source: "sidecar",
+  };
+  const initial = setNodeConnection(first, "connect");
+  assert.equal(getConnectionGeneration(), initial.generation);
+
+  // Same identity with refreshed surface fields must not cancel in-flight work.
+  const refreshed = setNodeConnection(
+    { ...first, label: "这台电脑（新）", manageToken: "manage_new", capabilities: { apps: false } },
+    "connect",
+  );
+  assert.equal(refreshed.generation, initial.generation);
+  assert.equal(getConnectionGeneration(), initial.generation);
+  assert.equal(refreshed.connection?.label, "这台电脑（新）");
+  assert.equal(refreshed.connection?.manageToken, "manage_new");
+  assert.equal(connectionIdentityEqual(first, refreshed.connection), true);
+
+  // A different token, origin, id or kind is a real switch and bumps.
+  const switched = setNodeConnection({ ...first, token: "xg_other" }, "connect");
+  assert.equal(switched.generation, initial.generation + 1);
+  assert.equal(getConnectionGeneration(), switched.generation);
+  assert.equal(connectionIdentityEqual(first, switched.connection), false);
+
+  setNodeConnection(null, "disconnect");
 });

@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::events::UserAttachment as AttachmentRef;
 use crate::schedule::ScheduleRecord;
 use xgrass_app::AppMessageRecord;
 use xgrass_harness::llm::{ContentBlock, Message};
@@ -63,15 +64,6 @@ struct ToolItem {
     is_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AttachmentRef {
-    name: String,
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1020,7 +1012,9 @@ fn subagent_tool(value: &Value) -> Option<Value> {
     }
 }
 
-fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
+pub(crate) fn split_attachments(
+    content: &[ContentBlock],
+) -> (String, Vec<AttachmentRef>) {
     let mut text = String::new();
     let mut attachments = Vec::new();
     for block in content {

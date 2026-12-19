@@ -63,7 +63,7 @@ impl WorkerAppInjection {
 pub(crate) struct AppRuntime {
     pub(crate) manager: Arc<AppManager>,
     mcp: Mutex<HashMap<AppKey, AppMcpEntry>>,
-    events: broadcast::Sender<ChatEvent>,
+    events: crate::events::ChatEventBus,
     pty: RwLock<Option<Arc<PtyManager>>>,
     /// Tool names reported for running app MCP servers, surfaced in settings.
     loaded_mcp_tools: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
@@ -87,8 +87,9 @@ pub(crate) struct AppRuntime {
 impl AppRuntime {
     pub(crate) async fn new(
         config: &Config,
-        events: broadcast::Sender<ChatEvent>,
+        events: impl Into<crate::events::ChatEventBus>,
     ) -> Result<Arc<Self>, String> {
+        let events = events.into();
         let release_root = config.app_release_root()?;
         let layout = RuntimeLayout::for_data_dir(&config.data_dir);
         let python = layout.python().is_file().then(|| layout.python());
@@ -1333,7 +1334,7 @@ impl AppBackend for WorkerAppTool {
 }
 
 fn emit_app_open(
-    events: &broadcast::Sender<ChatEvent>,
+    events: &crate::events::ChatEventBus,
     record: &AppOpenRecord,
     source: Option<&str>,
 ) {
@@ -1348,7 +1349,7 @@ fn emit_app_open(
 /// running, publishes the generic `app` focus intent and emits `app-open`.
 pub(crate) fn show_running_app_record(
     manager: &Arc<AppManager>,
-    events: &broadcast::Sender<ChatEvent>,
+    events: &crate::events::ChatEventBus,
     key: &AppKey,
     source: Option<&str>,
 ) -> Result<AppOpenRecord, AppError> {
@@ -1362,7 +1363,7 @@ pub(crate) fn show_running_app_record(
 
 struct ActivityToolContext {
     manager: Arc<AppManager>,
-    events: broadcast::Sender<ChatEvent>,
+    events: crate::events::ChatEventBus,
     pty: Option<Arc<PtyManager>>,
     app_key: AppKey,
 }
@@ -1776,7 +1777,7 @@ mod tests {
             inner,
             ctx: Arc::new(ActivityToolContext {
                 manager: manager.clone(),
-                events: events.clone(),
+                events: events.clone().into(),
                 pty: None,
                 app_key: key.clone(),
             }),

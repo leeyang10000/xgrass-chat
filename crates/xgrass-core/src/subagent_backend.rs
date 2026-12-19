@@ -1684,7 +1684,7 @@ impl SubAgentRuntime {
 /// One task's worker-tool side effects.
 struct WorkerTaskTools {
     classes: ClassStore,
-    events: tokio::sync::broadcast::Sender<ChatEvent>,
+    events: crate::events::ChatEventBus,
     progress: Arc<RunProgress>,
     class_id: i64,
     sub_agent_id: i64,
@@ -1963,12 +1963,13 @@ fn persisted_task_usage(usage: &Value, duration_ms: u64) -> Value {
 }
 
 fn worker_sink(
-    events: tokio::sync::broadcast::Sender<ChatEvent>,
+    events: impl Into<crate::events::ChatEventBus>,
     name: String,
     sub_agent_id: i64,
     task_id: i64,
     child_id: String,
 ) -> EventSink {
+    let events = events.into();
     Arc::new(move |event: AgentEvent| {
         let base = json!({
             "name": name,
@@ -2609,7 +2610,7 @@ mod tests {
         let task = classes
             .create_task(class.id, sub.id, "write it", None)
             .unwrap();
-        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let (events, mut rx) = crate::events::ChatEventBus::channel(8);
         let progress = Arc::new(RunProgress::default());
         let tools = WorkerTaskTools {
             classes: classes.clone(),
@@ -2757,7 +2758,7 @@ mod tests {
         let task = classes
             .create_task(class.id, sub.id, "write it", None)
             .unwrap();
-        let (events, _) = tokio::sync::broadcast::channel(8);
+        let (events, _) = crate::events::ChatEventBus::channel(8);
         let tools = WorkerTaskTools {
             classes: classes.clone(),
             events,
@@ -2801,7 +2802,7 @@ mod tests {
         let task = classes
             .create_task(class.id, sub.id, "write it", None)
             .unwrap();
-        let (events, _) = tokio::sync::broadcast::channel(8);
+        let (events, _) = crate::events::ChatEventBus::channel(8);
         let progress = Arc::new(RunProgress::default());
         let tools = WorkerTaskTools {
             classes: classes.clone(),
@@ -3000,7 +3001,7 @@ mod tests {
 
     #[test]
     fn worker_sink_forwards_retry_events_as_retrying() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
         let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
         sink(AgentEvent::Retry {
             turn: 1,
@@ -3025,7 +3026,7 @@ mod tests {
 
     #[test]
     fn worker_sink_forwards_usage_as_context_events() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
         let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
         sink(AgentEvent::Usage {
             usage: xgrass_harness::llm::TokenUsage {
@@ -3052,7 +3053,7 @@ mod tests {
 
     #[test]
     fn worker_sink_forwards_timing_as_context_events() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
         let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
         sink(AgentEvent::Timing {
             turn: 1,

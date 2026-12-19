@@ -1290,7 +1290,9 @@ async fn events(
             "events require a node API key",
         );
     };
-    let receiver = state.service.subscribe();
+    // Subscribe and snapshot the live turn under one lock: the first SSE frame
+    // is the snapshot, followed by every event broadcast after subscribe.
+    let (receiver, snapshot) = state.service.subscribe_with_snapshot();
     let (_, cancel, guard) = state.cancels.register(&key_id);
     let replay_headers = headers.clone();
     let stream_state = (
@@ -1300,11 +1302,19 @@ async fn events(
         cancel,
         guard,
         replay_headers,
+        Some(snapshot.to_json()),
     );
     let stream = futures::stream::unfold(
         stream_state,
-        |(state, key_id, mut rx, cancel, guard, headers)| async move {
+        |(state, key_id, mut rx, cancel, guard, headers, mut pending)| async move {
             loop {
+                if let Some(data) = pending.take() {
+                    let frame = Ok::<Event, Infallible>(Event::default().data(data));
+                    return Some((
+                        frame,
+                        (state, key_id, rx, cancel, guard, headers, pending),
+                    ));
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => return None,
                     result = rx.recv() => {
@@ -1313,7 +1323,7 @@ async fn events(
                                 let mut mutable_headers = headers.clone();
                                 let data = event_payload(&state, &key_id, &event, &mut mutable_headers);
                                 let frame = Ok::<Event, Infallible>(Event::default().data(data));
-                                return Some((frame, (state, key_id, rx, cancel, guard, headers)));
+                                return Some((frame, (state, key_id, rx, cancel, guard, headers, pending)));
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 // Clients reload history/meta on reconnect and

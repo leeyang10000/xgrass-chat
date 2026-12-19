@@ -814,7 +814,7 @@ export function ConnectionPanel({
                   <button
                     type="button"
                     className="connection-primary connection-submit"
-                    disabled={sidecarRestarting}
+                    disabled={sidecarRestarting || Boolean(connection?.local)}
                     onClick={() => void connectLocalSidecar()}
                   >
                     {sidecarRestarting ? (

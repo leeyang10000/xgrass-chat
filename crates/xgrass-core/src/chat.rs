@@ -61,7 +61,7 @@ use crate::agent_class::{
 use crate::apps::{AppRuntime, WorkerAppInjection};
 use crate::config::Config;
 use crate::db::Db;
-use crate::events::{ChatEvent, QuestionAnswer, QuestionSpec};
+use crate::events::{ChatEvent, ChatEventBus, QuestionAnswer, QuestionSpec};
 use crate::kb::KbService;
 use crate::mcp::{McpManager as McpUi, McpServerInput};
 use crate::memory::MemoryStore;
@@ -420,7 +420,7 @@ struct Inner {
     environment: Config,
     settings: Arc<RwLock<Settings>>,
     db: Db,
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
     schedules: ScheduleStore,
     memories: MemoryStore,
     classes: ClassStore,
@@ -460,6 +460,13 @@ struct Inner {
     /// App messages drained for the in-flight lead turn; attached to that
     /// turn's assistant row and emitted as `AppMessage` events.
     pending_app_messages: Mutex<Vec<AppMessageRecord>>,
+}
+
+impl Inner {
+    /// Single publish path: updates the live-turn mirror and broadcasts.
+    fn publish(&self, event: ChatEvent) {
+        let _ = self.events.send(event);
+    }
 }
 
 impl Clone for ChatService {
@@ -517,7 +524,7 @@ impl ChatService {
         let main_pool: MainPool = Arc::new(Mutex::new(Vec::new()));
         let (main_pool_tx, main_pool_rx) = mpsc::unbounded_channel();
         let session_id = Arc::new(Mutex::new(db.meta_get("session_id").ok().flatten()));
-        let (events, _) = broadcast::channel::<ChatEvent>(4096);
+        let (events, _) = ChatEventBus::channel(4096);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plan_reviews: PlanReviewRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -690,7 +697,15 @@ impl ChatService {
         self.inner.events.subscribe()
     }
 
-    pub fn events_sender(&self) -> broadcast::Sender<ChatEvent> {
+    /// Subscribe to live events and return the current live-turn snapshot as
+    /// one atomic step for a newly connected SSE client.
+    pub fn subscribe_with_snapshot(
+        &self,
+    ) -> (broadcast::Receiver<ChatEvent>, crate::events::LiveSnapshot) {
+        self.inner.events.subscribe_with_snapshot()
+    }
+
+    pub fn events_sender(&self) -> ChatEventBus {
         self.inner.events.clone()
     }
 
@@ -975,7 +990,7 @@ impl ChatService {
             self.inner.cua.apply_settings(&settings);
             *self.inner.settings.write().expect("settings lock") = settings;
             self.publish_host_settings();
-            let _ = self.inner.events.send(ChatEvent::Context {
+            self.inner.publish(ChatEvent::Context {
                 input_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
@@ -1965,6 +1980,7 @@ impl ChatService {
                 .remove(&request_id)
             {
                 let _ = sender.send(QuestionReply::unanswered("ignored"));
+                self.inner.events.remove_question(&request_id);
             }
         }
     }
@@ -2023,6 +2039,7 @@ impl ChatService {
         // `tasks/{id}/` directories; the lead stops one explicitly with
         // `send_subagent` `action: "interrupt"`.
         cancel.cancel();
+        self.inner.events.clear_live();
     }
 
     /// Compact the current session on demand for `/compact`.
@@ -2169,9 +2186,13 @@ impl ChatService {
             ApprovalDecision::Allow
         };
         match sender {
-            Some(sender) => sender
-                .send(decision)
-                .map_err(|_| "审批请求已失效".to_string()),
+            Some(sender) => {
+                let result = sender
+                    .send(decision)
+                    .map_err(|_| "审批请求已失效".to_string());
+                self.inner.events.remove_approval(request_id);
+                result
+            }
             None => Err("审批请求不存在或已失效".to_string()),
         }
     }
@@ -2188,9 +2209,13 @@ impl ChatService {
             .expect("questions lock")
             .remove(request_id);
         match sender {
-            Some(sender) => sender
-                .send(QuestionReply::answered(answers))
-                .map_err(|_| "提问已失效".to_string()),
+            Some(sender) => {
+                let result = sender
+                    .send(QuestionReply::answered(answers))
+                    .map_err(|_| "提问已失效".to_string());
+                self.inner.events.remove_question(request_id);
+                result
+            }
             None => Err("提问不存在或已失效".to_string()),
         }
     }
@@ -2204,9 +2229,13 @@ impl ChatService {
             .expect("questions lock")
             .remove(request_id);
         match sender {
-            Some(sender) => sender
-                .send(QuestionReply::unanswered("skipped"))
-                .map_err(|_| "提问已失效".to_string()),
+            Some(sender) => {
+                let result = sender
+                    .send(QuestionReply::unanswered("skipped"))
+                    .map_err(|_| "提问已失效".to_string());
+                self.inner.events.remove_question(request_id);
+                result
+            }
             None => Err("提问不存在或已失效".to_string()),
         }
     }
@@ -2231,9 +2260,13 @@ impl ChatService {
             PlanReviewOutcome::Closed
         };
         match sender {
-            Some(sender) => sender
-                .send(outcome)
-                .map_err(|_| "计划审阅已失效".to_string()),
+            Some(sender) => {
+                let result = sender
+                    .send(outcome)
+                    .map_err(|_| "计划审阅已失效".to_string());
+                self.inner.events.remove_plan_review(request_id);
+                result
+            }
             None => Err("计划审阅不存在或已失效".to_string()),
         }
     }
@@ -2253,7 +2286,7 @@ impl ChatService {
             runtime.plan.set_active(active);
         }
         let projection = runtime.plan.projection();
-        let _ = self.inner.events.send(ChatEvent::Mode {
+        self.inner.publish(ChatEvent::Mode {
             active: projection.active,
             pending: projection.pending,
         });
@@ -2386,7 +2419,7 @@ impl ChatService {
                         service.inner.apps.prune_mcp();
                         let apps = serde_json::to_value(service.inner.apps.manager.summaries())
                             .unwrap_or_else(|_| json!([]));
-                        let _ = service.inner.events.send(ChatEvent::AppList { apps });
+                        service.inner.publish(ChatEvent::AppList { apps });
                     }
                     Ok(AppEvent::StateChanged(summary)) => {
                         if matches!(
@@ -2404,7 +2437,7 @@ impl ChatService {
                             .send(ChatEvent::AppStateChanged { app });
                     }
                     Ok(AppEvent::Activity { key, event }) => {
-                        let _ = service.inner.events.send(ChatEvent::AppActivity {
+                        service.inner.publish(ChatEvent::AppActivity {
                             app_key: key.as_string(),
                             event,
                         });
@@ -2545,6 +2578,11 @@ impl ChatService {
                 .remove(first.id());
             if let Some(extra) = extra {
                 messages.extend(extra);
+            }
+        }
+        for message in &messages {
+            if let Some(event) = user_event_from_message(message) {
+                self.inner.publish(event);
             }
         }
         let runtime = {
@@ -2692,7 +2730,7 @@ impl ChatService {
     }
 
     fn emit(&self, event: ChatEvent) {
-        let _ = self.inner.events.send(event);
+        self.inner.publish(event);
     }
 
     fn emit_done(&self, provider: Option<String>, model: Option<String>) {
@@ -3071,7 +3109,7 @@ pub(crate) struct PipelineEnv {
     pub(crate) schedules: ScheduleStore,
     pub(crate) memories: MemoryStore,
     pub(crate) question_bridge: QuestionBridge,
-    pub(crate) events: broadcast::Sender<ChatEvent>,
+    pub(crate) events: ChatEventBus,
     pub(crate) approvals: ApprovalRegistry,
     pub(crate) questions: QuestionRegistry,
     pub(crate) plan_reviews: PlanReviewRegistry,
@@ -3578,7 +3616,7 @@ impl RunState {
     }
 }
 
-fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, event: AgentEvent) {
+fn emit_agent_event(events: &ChatEventBus, state: &RunState, event: AgentEvent) {
     match event {
         AgentEvent::TurnStart { turn } => {
             let _ = events.send(ChatEvent::TurnStart { turn });
@@ -3811,7 +3849,7 @@ fn emit_agent_event(events: &broadcast::Sender<ChatEvent>, state: &RunState, eve
 // ---------------------------------------------------------------------------
 
 /// Forward raw PTY output into the one wire event stream both shells share.
-fn terminal_event_sink(events: broadcast::Sender<ChatEvent>) -> TerminalEventSink {
+fn terminal_event_sink(events: ChatEventBus) -> TerminalEventSink {
     Arc::new(move |event: TerminalEvent| {
         let _ = events.send(ChatEvent::Terminal {
             session_id: event.session_id,
@@ -3827,7 +3865,7 @@ async fn build_runtime(
     db: Db,
     schedules: &ScheduleStore,
     memories: &MemoryStore,
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
     approvals: ApprovalRegistry,
     questions: QuestionRegistry,
     plan_reviews: PlanReviewRegistry,
@@ -4312,7 +4350,7 @@ fn model_supports_images(provider: &str, model: &str, api: &str) -> bool {
 
 struct UiSandboxApproval {
     host: Arc<SandboxedEnv>,
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
     approvals: ApprovalRegistry,
 }
 
@@ -4358,7 +4396,7 @@ impl SandboxApproval for UiSandboxApproval {
 const SUBAGENT_QUESTION_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct MainQuestionAsker {
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
     questions: QuestionRegistry,
     bridge: QuestionBridge,
     timeout: Duration,
@@ -4401,6 +4439,7 @@ impl QuestionAsker for MainQuestionAsker {
                     .lock()
                     .expect("questions lock")
                     .remove(&request_id);
+                self.events.remove_question(&request_id);
                 QuestionReply::unanswered("timeout")
             }
         };
@@ -4432,7 +4471,7 @@ impl QuestionAsker for MainQuestionAsker {
 pub(crate) struct WorkerQuestionAsker {
     pub(crate) bridge: QuestionBridge,
     pub(crate) classes: ClassStore,
-    pub(crate) events: broadcast::Sender<ChatEvent>,
+    pub(crate) events: ChatEventBus,
     pub(crate) main_pool: MainPool,
     pub(crate) main_pool_tx: mpsc::UnboundedSender<()>,
     pub(crate) sub_agent_id: i64,
@@ -4523,7 +4562,7 @@ impl QuestionAsker for WorkerQuestionAsker {
 }
 
 struct UiPlanReviewer {
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
     reviews: PlanReviewRegistry,
 }
 
@@ -4591,7 +4630,7 @@ fn job_notice(notification: &JobNotification) -> (Value, Message) {
 }
 
 struct UiJobNotifier {
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
     wakeup: mpsc::UnboundedSender<Message>,
 }
 
@@ -4648,7 +4687,7 @@ impl TodoBackend for DbTodoStore {
 
 struct UiTodoBackend {
     inner: Arc<dyn TodoBackend>,
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
 }
 
 #[async_trait]
@@ -4672,7 +4711,7 @@ impl TodoBackend for UiTodoBackend {
 
 struct UiScheduleBackend {
     schedules: ScheduleStore,
-    events: broadcast::Sender<ChatEvent>,
+    events: ChatEventBus,
 }
 
 #[async_trait]
@@ -5730,6 +5769,38 @@ fn normalize_source(source: Option<&str>) -> &'static str {
         Some("catalog") => "catalog",
         _ => "custom",
     }
+}
+
+/// Build the broadcast `user` row from a harness user message placed in a
+/// turn. Only direct human prompts are mirrored; notice/reminder injections
+/// keep their own transcript cards.
+fn user_event_from_message(message: &Message) -> Option<ChatEvent> {
+    let Message::User {
+        id,
+        content,
+        source,
+    } = message
+    else {
+        return None;
+    };
+    if source.kind != "user" {
+        return None;
+    }
+    let (text, attachments) = crate::history::split_attachments(content);
+    if text.trim_start().starts_with("[SCHEDULE REMINDER]") {
+        return None;
+    }
+    let plan = source
+        .extra
+        .get("plan")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(ChatEvent::User {
+        id: id.clone(),
+        text,
+        attachments,
+        plan,
+    })
 }
 
 fn build_user_message(
@@ -7630,7 +7701,7 @@ mod tests {
         let classes = ClassStore::new(db.clone());
         let schedules = ScheduleStore::load(&db).unwrap();
         let memories = MemoryStore::load(&db).unwrap();
-        let (events, _) = broadcast::channel(16);
+        let (events, _) = ChatEventBus::channel(16);
         let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
         let questions: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let plan_reviews: PlanReviewRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -8084,6 +8155,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_turn_broadcasts_user_row_before_turn_start() {
+        let (service, root) = test_service("live-user-event").await;
+        let adapter = AppReplyAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+        };
+        install_reply_adapter(&service, adapter);
+        {
+            let mut runtime = service.inner.runtime.write().expect("runtime lock");
+            runtime.config.base_url = "http://127.0.0.1".into();
+            runtime.config.api_key = Some("sk-test".into());
+        }
+        let mut events = service.subscribe();
+        service
+            .send_user_message("hello peer", Vec::new(), Vec::new(), true)
+            .unwrap();
+
+        let mut user: Option<(String, String, Vec<crate::events::UserAttachment>, bool)> = None;
+        let mut turn_start = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = tokio::time::timeout(remaining, events.recv())
+                .await
+                .expect("lead turn did not finish")
+                .unwrap();
+            match event {
+                ChatEvent::User {
+                    id,
+                    text,
+                    attachments,
+                    plan,
+                } => {
+                    assert!(!turn_start, "user must be broadcast before turn-start");
+                    assert!(!id.is_empty());
+                    user = Some((id, text, attachments, plan));
+                }
+                ChatEvent::TurnStart { .. } => {
+                    assert!(user.is_some(), "turn-start must follow the user row");
+                    turn_start = true;
+                }
+                ChatEvent::Done { .. } => break,
+                _ => {}
+            }
+        }
+        let (id, text, attachments, plan) = user.expect("user event");
+        assert!(!id.is_empty());
+        assert_eq!(text, "hello peer");
+        assert!(attachments.is_empty());
+        assert!(plan);
+        assert!(turn_start);
+        wait_until_idle(&service).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn live_snapshot_carries_pending_approval_for_a_late_client() {
+        let (service, root) = test_service("live-snapshot-approval").await;
+        let host = service
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .host
+            .clone();
+        service.inner.publish(ChatEvent::TurnStart { turn: 1 });
+        let approval = UiSandboxApproval {
+            host,
+            events: service.inner.events.clone(),
+            approvals: service.inner.approvals.clone(),
+        };
+        let mut rx = service.subscribe();
+        let task = tokio::spawn(async move {
+            approval
+                .approve(SandboxEscalationRequest {
+                    call_id: "c1".into(),
+                    tool_name: "bash".into(),
+                    current_mode: "workspace-write".into(),
+                    requested_mode: "danger-full-access".into(),
+                    justification: "need network".into(),
+                })
+                .await
+        });
+        let ChatEvent::ApprovalAsk { request_id, .. } =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected approval ask");
+        };
+        let (_, snapshot) = service.subscribe_with_snapshot();
+        assert!(snapshot.busy);
+        assert_eq!(snapshot.approvals.len(), 1);
+        assert_eq!(snapshot.approvals[0].request_id, request_id);
+        assert_eq!(snapshot.approvals[0].tool_name, "bash");
+
+        service.answer_approval(&request_id, false, false).unwrap();
+        assert!(task.await.unwrap() == false);
+        // Clear the synthetic turn: idle snapshot carries no pending overlay.
+        service.emit_done(None, None);
+        let idle = service.inner.events.snapshot();
+        assert!(!idle.busy);
+        assert!(idle.approvals.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn main_pipeline_never_gets_browser_or_desktop_tools() {
         let (service, root) = test_service("main-no-capabilities").await;
         {
@@ -8350,7 +8529,7 @@ mod tests {
         let jobs = xgrass_harness::jobs::JobRegistry::new(Some(notifier));
         // Stands in for the main transcript channel: the worker notifier has no
         // handle to it, so a settled job must never surface a `ChatEvent::Job`.
-        let (_main_events, mut main_rx) = broadcast::channel::<ChatEvent>(8);
+        let (_main_events, mut main_rx) = ChatEventBus::channel(8);
         jobs.start("bash", "weather fetch", |_job| async {
             xgrass_harness::jobs::JobCompletion::completed(0, "Beijing: sunny")
         });
@@ -8375,7 +8554,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lead_question_opens_a_card_without_a_worker() {
-        let (events, mut event_rx) = broadcast::channel(8);
+        let (events, mut event_rx) = ChatEventBus::channel(8);
         let bridge = QuestionBridge::default();
         let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
         let asker = Arc::new(MainQuestionAsker {
@@ -8422,7 +8601,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_relayed_question_keeps_the_worker_wording() {
-        let (events, mut event_rx) = broadcast::channel(8);
+        let (events, mut event_rx) = ChatEventBus::channel(8);
         let bridge = QuestionBridge::default();
         let (worker_rx, _) = pending_question(&bridge);
         let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -8460,7 +8639,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lead_question_needs_a_valid_question_list() {
-        let (events, _) = broadcast::channel(8);
+        let (events, _) = ChatEventBus::channel(8);
         let asker = MainQuestionAsker {
             events,
             questions: Arc::new(Mutex::new(HashMap::new())),
@@ -8530,7 +8709,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipping_the_card_resolves_the_worker_as_unanswered() {
-        let (events, mut event_rx) = broadcast::channel(8);
+        let (events, mut event_rx) = ChatEventBus::channel(8);
         let bridge = QuestionBridge::default();
         let (worker_rx, questions) = pending_question(&bridge);
         let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -8566,7 +8745,7 @@ mod tests {
 
     #[tokio::test]
     async fn answering_the_card_returns_the_user_choice_to_the_worker() {
-        let (events, mut event_rx) = broadcast::channel(8);
+        let (events, mut event_rx) = ChatEventBus::channel(8);
         let bridge = QuestionBridge::default();
         let (worker_rx, _) = pending_question(&bridge);
         let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -8600,7 +8779,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ignored_question_also_wakes_the_worker() {
-        let (events, mut event_rx) = broadcast::channel(8);
+        let (events, mut event_rx) = ChatEventBus::channel(8);
         let bridge = QuestionBridge::default();
         let (worker_rx, _) = pending_question(&bridge);
         let registry: QuestionRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -8643,7 +8822,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_timed_out_question_wakes_the_worker_with_timeout() {
-        let (events, _) = broadcast::channel(8);
+        let (events, _) = ChatEventBus::channel(8);
         let bridge = QuestionBridge::default();
         let (worker_rx, _) = pending_question(&bridge);
         let asker = MainQuestionAsker {
