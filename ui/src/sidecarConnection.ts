@@ -48,7 +48,11 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
-export async function syncSidecarConnection(): Promise<void> {
+// Concurrent auto-connect, sidecar `ready` and button clicks must never run
+// overlapping `configureNode` calls; every caller shares the same attempt.
+let inflight: Promise<void> | null = null;
+
+async function runSyncSidecarConnection(): Promise<void> {
   if (!desktop.isTauri) return;
   update({ phase: "connecting", error: null });
   const info = await desktop.sidecarInfo();
@@ -110,17 +114,35 @@ export async function syncSidecarConnection(): Promise<void> {
   }
 }
 
-export async function restartSidecarAndConnect(): Promise<void> {
-  if (!desktop.isTauri) return;
-  update({ phase: "connecting", error: null });
-  try {
-    const info = await desktop.restartSidecar();
-    if (info) update({ info });
-  } catch (error) {
-    update({ phase: "failed", error: describeError(error) });
-    return;
-  }
-  await syncSidecarConnection();
+export function syncSidecarConnection(): Promise<void> {
+  if (!desktop.isTauri) return Promise.resolve();
+  if (inflight) return inflight;
+  const task = runSyncSidecarConnection().finally(() => {
+    if (inflight === task) inflight = null;
+  });
+  inflight = task;
+  return task;
+}
+
+export function restartSidecarAndConnect(): Promise<void> {
+  if (!desktop.isTauri) return Promise.resolve();
+  const previous = inflight;
+  const task = (async () => {
+    if (previous) await previous.catch(() => {});
+    update({ phase: "connecting", error: null });
+    try {
+      const info = await desktop.restartSidecar();
+      if (info) update({ info });
+    } catch (error) {
+      update({ phase: "failed", error: describeError(error) });
+      return;
+    }
+    await runSyncSidecarConnection();
+  })().finally(() => {
+    if (inflight === task) inflight = null;
+  });
+  inflight = task;
+  return task;
 }
 
 export function initSidecarBridge(): () => void {

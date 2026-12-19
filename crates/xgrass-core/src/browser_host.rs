@@ -356,7 +356,7 @@ pub(crate) struct HostInner {
     pub(crate) data_dir: PathBuf,
     pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) db: Db,
-    pub(crate) events: broadcast::Sender<ChatEvent>,
+    pub(crate) events: crate::events::ChatEventBus,
     pub(crate) approvals: ApprovalRegistry,
     state: Mutex<HostState>,
     launch_locks: Mutex<HashMap<InstanceKind, Arc<AsyncMutex<()>>>>,
@@ -380,9 +380,10 @@ impl BrowserHost {
         data_dir: &Path,
         settings: Arc<RwLock<Settings>>,
         db: Db,
-        events: broadcast::Sender<ChatEvent>,
+        events: impl Into<crate::events::ChatEventBus>,
         approvals: ApprovalRegistry,
     ) -> Arc<Self> {
+        let events = events.into();
         let runtime = data_dir.join("runtime");
         let _ = std::fs::create_dir_all(&runtime);
         cleanup_stale_files(&runtime);

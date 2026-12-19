@@ -657,7 +657,61 @@ export interface SessionStats {
   lastOutputTokens?: number;
 }
 
+/** One live tool row in the initial SSE `live-snapshot` frame. */
+export interface LiveToolSnapshot {
+  tool_call_id: string;
+  tool_name: string;
+  args?: Record<string, unknown>;
+  content?: string;
+  is_error?: boolean;
+  running?: boolean;
+  details?: Record<string, unknown> | null;
+}
+
+/** One pending approval overlay in the initial SSE `live-snapshot` frame. */
+export interface LiveApprovalAskSnapshot {
+  request_id: string;
+  tool_name: string;
+  permissions: string;
+  justification: string;
+  command?: string | null;
+  rememberable?: boolean;
+}
+
+/** One pending question overlay in the initial SSE `live-snapshot` frame. */
+export interface LiveQuestionAskSnapshot {
+  request_id: string;
+  questions: QuestionSpec[];
+}
+
+/** One pending plan review overlay in the initial SSE `live-snapshot` frame. */
+export interface LivePlanReviewAskSnapshot {
+  request_id: string;
+  plan: string;
+  title: string;
+  path?: string | null;
+}
+
+/**
+ * First frame on every `/api/events` connection: the live turn state at the
+ * moment of subscribe, followed by every event broadcast after it.
+ */
+export interface LiveSnapshotEvent {
+  type: "live-snapshot";
+  busy: boolean;
+  turn?: number | null;
+  thinking: string;
+  text: string;
+  tools: LiveToolSnapshot[];
+  approvals: LiveApprovalAskSnapshot[];
+  questions: LiveQuestionAskSnapshot[];
+  plan_reviews: LivePlanReviewAskSnapshot[];
+  compaction?: boolean;
+}
+
 export type ChatEvent =
+  | { type: "user"; id: string; text: string; attachments?: AttachmentRef[]; plan?: boolean }
+  | LiveSnapshotEvent
   | { type: "thinking-start" }
   | { type: "thinking-delta"; delta: string }
   | { type: "thinking-end" }
@@ -1101,6 +1155,8 @@ export interface QuestionResult {
 export interface UserEntry {
   kind: "user";
   id: string;
+  /** Server-assigned harness message id once the `user` event arrived. */
+  serverId?: string;
   text: string;
   timestamp: number;
   attachments?: AttachmentRef[];

@@ -466,8 +466,10 @@ export type SseStatus = "open" | "reconnecting" | "unauthorized" | "forbidden";
 export interface SseHandlers {
   onEvent: (event: ChatEvent) => void;
   onStatus?: (status: SseStatus) => void;
-  /** Called after a reconnect succeeds (not on the first open). */
-  onReconnected?: () => void;
+  /** Called after a reconnect succeeds (not on the first open). May be async:
+   * the new connection's body is consumed only after it settles, so history
+   * refresh lands before the connection's first `live-snapshot` frame. */
+  onReconnected?: () => void | Promise<void>;
 }
 
 export interface SubscribeSseOptions {
@@ -561,7 +563,14 @@ export function subscribeHarnessEvents(
         throw new HarnessError("事件流没有响应体", { code: "empty_stream" });
       }
       attempt = 0;
-      if (everOpened) handlers.onReconnected?.();
+      if (everOpened) {
+        await handlers.onReconnected?.();
+        if (closed || controller.signal.aborted) return;
+        if (getConnectionGeneration() !== generation) {
+          stop();
+          return;
+        }
+      }
       everOpened = true;
       handlers.onStatus?.("open");
       await consumeSseBody(

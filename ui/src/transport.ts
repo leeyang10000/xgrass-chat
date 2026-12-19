@@ -871,7 +871,7 @@ export const transport = {
   async subscribe(
     onEvent: (event: ChatEvent) => void,
     onStatus?: (status: SseStatus) => void,
-    options: SubscribeSseOptions & { onReconnected?: () => void } = {},
+    options: SubscribeSseOptions & { onReconnected?: () => void | Promise<void> } = {},
   ): Promise<() => void> {
     return subscribeHarnessEvents(
       {

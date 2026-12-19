@@ -8,8 +8,12 @@ import {
   appendThinking,
   applyContextUsage,
   applyDoneUsage,
+  applyLiveSnapshot,
   applySubagent,
   applyTodo,
+  applyUserEvent,
+  assistantSteps,
+  assistantText,
   bindQuestionAsk,
   continueLatestAssistant,
   dismissApproval,
@@ -24,7 +28,7 @@ import {
   withLatestAssistant,
   withLiveAssistant,
 } from "./turns.ts";
-import type { AssistantEntry, Entry, ToolStep } from "./types";
+import type { AssistantEntry, Entry, LiveSnapshotEvent, ToolStep } from "./types";
 
 const usage = {
   input_tokens: 16274,
@@ -744,4 +748,104 @@ test("a report follows the dispatch card once an empty live row is dropped", () 
     ),
     false,
   );
+});
+
+test("user event dedupes the sender's optimistic row and inserts for peers", () => {
+  const local: Entry = {
+    kind: "user",
+    id: "local-1",
+    text: "hello",
+    timestamp: 1,
+  };
+  const painted: Entry[] = [local, newAssistant()];
+  const deduped = applyUserEvent(painted, {
+    id: "server-1",
+    text: "hello",
+    plan: true,
+  });
+  assert.equal(deduped.length, 2);
+  const row = deduped[0];
+  assert.equal(row.kind, "user");
+  if (row.kind === "user") {
+    assert.equal(row.id, "local-1");
+    assert.equal(row.serverId, "server-1");
+    assert.equal(row.plan, true);
+  }
+  assert.equal(assistantAt(deduped, 1).live, true);
+  // A repeated delivery of the same server id is a no-op.
+  assert.equal(applyUserEvent(deduped, { id: "server-1", text: "hello" }), deduped);
+
+  // Another client has no local row: it appends one with the server id.
+  const inserted = applyUserEvent([], {
+    id: "server-2",
+    text: "hi",
+    attachments: [{ name: "a.txt", path: "/tmp/a.txt" }],
+    plan: false,
+  });
+  assert.equal(inserted.length, 1);
+  const peer = inserted[0];
+  assert.equal(peer.kind, "user");
+  if (peer.kind === "user") {
+    assert.equal(peer.id, "server-2");
+    assert.equal(peer.serverId, "server-2");
+    assert.equal(peer.text, "hi");
+    assert.equal(peer.attachments?.[0]?.name, "a.txt");
+  }
+});
+
+test("live-snapshot hydrates the live assistant and ignores idle snapshots", () => {
+  const snapshot: LiveSnapshotEvent = {
+    type: "live-snapshot",
+    busy: true,
+    turn: 3,
+    thinking: "weighing options",
+    text: "final answer",
+    tools: [
+      {
+        tool_call_id: "t1",
+        tool_name: "read",
+        args: { path: "a.txt" },
+        content: "done",
+        is_error: false,
+        running: false,
+      },
+      {
+        tool_call_id: "t2",
+        tool_name: "bash",
+        args: {},
+        content: "",
+        running: true,
+      },
+    ],
+    approvals: [],
+    questions: [],
+    plan_reviews: [],
+    compaction: false,
+  };
+  const hydrated = applyLiveSnapshot([], snapshot);
+  assert.equal(hydrated.length, 1);
+  const assistant = assistantAt(hydrated, 0);
+  assert.equal(assistant.live, true);
+  assert.equal(assistantText(assistant), "final answer");
+  const steps = assistantSteps(assistant);
+  assert.equal(steps.filter((step) => step.kind === "thinking").length, 1);
+  assert.equal(
+    steps.find((step) => step.kind === "thinking")?.text,
+    "weighing options",
+  );
+  const tools = steps.filter((step) => step.kind === "tool");
+  assert.equal(tools.length, 2);
+  assert.equal(tools[0].id, "t1");
+  assert.equal(tools[0].running, false);
+  assert.equal(tools[1].id, "t2");
+  assert.equal(tools[1].running, true);
+
+  const idle = applyLiveSnapshot(hydrated, {
+    ...snapshot,
+    busy: false,
+    text: "",
+    thinking: "",
+    tools: [],
+  });
+  assert.equal(idle, hydrated);
 });

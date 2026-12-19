@@ -38,7 +38,10 @@ pub mod web_backend;
 pub use chat::{AttachmentInput, ChatService, WorkspaceMention};
 pub use config::Config;
 pub use db::Db;
-pub use events::{ChatEvent, QuestionAnswer, QuestionOption, QuestionSpec};
+pub use events::{
+    ChatEvent, ChatEventBus, LiveApprovalAsk, LivePlanReviewAsk, LiveQuestionAsk, LiveSnapshot,
+    LiveTool, QuestionAnswer, QuestionOption, QuestionSpec, UserAttachment,
+};
 pub use mcp::{McpKeyValueInput, McpServerInput};
 pub use memory::{MemoryRecord, MemoryStore};
 pub use schedule::{ScheduleRecord, ScheduleStore};

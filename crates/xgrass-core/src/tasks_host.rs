@@ -91,8 +91,9 @@ impl TasksHost {
         classes: ClassStore,
         data_dir: PathBuf,
         workdir: PathBuf,
-        events: broadcast::Sender<ChatEvent>,
+        events: impl Into<crate::events::ChatEventBus>,
     ) -> Self {
+        let events = events.into();
         let (invalidate_tx, _) = broadcast::channel(64);
         let mut receiver = events.subscribe();
         let sender = invalidate_tx.clone();
@@ -469,7 +470,7 @@ pub(crate) struct TasksMcpProvider {
     pub(crate) app_key: AppKey,
     pub(crate) server: String,
     pub(crate) tasks: Arc<TasksHost>,
-    pub(crate) events: broadcast::Sender<ChatEvent>,
+    pub(crate) events: crate::events::ChatEventBus,
 }
 
 impl TasksMcpProvider {
@@ -495,7 +496,7 @@ struct TasksFocusTool {
     app_key: AppKey,
     server: String,
     tasks: Arc<TasksHost>,
-    events: broadcast::Sender<ChatEvent>,
+    events: crate::events::ChatEventBus,
 }
 
 #[async_trait]
@@ -681,7 +682,7 @@ mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let db = Db::open(&root.join("data/xgrass.db")).unwrap();
         let classes = ClassStore::new(db);
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = crate::events::ChatEventBus::channel(64);
         let host = Arc::new(TasksHost::new(
             classes.clone(),
             root.join("data"),
@@ -998,7 +999,7 @@ mod tests {
         let task = classes
             .create_task(class.id, sub.id, "secret task text", None)
             .unwrap();
-        let (chat_events, _) = broadcast::channel(64);
+        let (chat_events, _) = crate::events::ChatEventBus::channel(64);
         let tasks = Arc::new(TasksHost::new(
             classes.clone(),
             root.join("data"),
@@ -1160,7 +1161,7 @@ mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let db = Db::open(&root.join("data/xgrass.db")).unwrap();
         let classes = ClassStore::new(db);
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = crate::events::ChatEventBus::channel(64);
         let host = TasksHost::new(classes, root.join("data"), workdir, events.clone());
         let mut invalidations = host.subscribe_changes("release:tasks").unwrap();
         // Token deltas never invalidate.

@@ -3,9 +3,20 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::broadcast;
+
+/// One attachment chip on a live user message (same shape as history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAttachment {
+    pub name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
 
 /// One selectable answer on a [`QuestionSpec`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestionOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14,7 +25,7 @@ pub struct QuestionOption {
 
 /// One question the model asks the user. Mirrors the harness `questions[]`
 /// argument of `ask_user_question`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestionSpec {
     #[serde(default)]
     pub id: String,
@@ -243,6 +254,16 @@ pub enum ChatEvent {
         app_key: String,
         event: xgrass_app::AppActivityEvent,
     },
+    /// A direct user prompt claimed by a turn. Broadcast before `turn-start`
+    /// so other connected clients can render the user bubble.
+    User {
+        id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<UserAttachment>,
+        #[serde(default)]
+        plan: bool,
+    },
     TurnStart {
         turn: u64,
     },
@@ -338,6 +359,399 @@ pub enum ChatEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         log_path: Option<String>,
     },
+}
+
+/// One live tool invocation mirrored for late-joining clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveTool {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+/// Complete payload of a pending approval overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveApprovalAsk {
+    pub request_id: String,
+    pub tool_name: String,
+    pub permissions: String,
+    pub justification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub rememberable: bool,
+}
+
+/// Complete payload of a pending question overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveQuestionAsk {
+    pub request_id: String,
+    pub questions: Vec<QuestionSpec>,
+}
+
+/// Complete payload of a pending plan-review overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LivePlanReviewAsk {
+    pub request_id: String,
+    pub plan: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Snapshot of the in-flight turn sent once as the first SSE frame.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveSnapshot {
+    pub busy: bool,
+    pub turn: Option<u64>,
+    pub thinking: String,
+    pub text: String,
+    pub tools: Vec<LiveTool>,
+    pub approvals: Vec<LiveApprovalAsk>,
+    pub questions: Vec<LiveQuestionAsk>,
+    pub plan_reviews: Vec<LivePlanReviewAsk>,
+    pub compaction: bool,
+}
+
+impl LiveSnapshot {
+    /// Wire frame for the first SSE message: `{ "type": "live-snapshot", ... }`.
+    pub fn to_json(&self) -> String {
+        let mut value = serde_json::to_value(self)
+            .unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("type".into(), Value::String("live-snapshot".into()));
+        }
+        value.to_string()
+    }
+}
+
+#[derive(Default)]
+struct LiveMirrorState {
+    busy: bool,
+    turn: Option<u64>,
+    thinking: String,
+    text: String,
+    tools: Vec<LiveTool>,
+    approvals: Vec<LiveApprovalAsk>,
+    questions: Vec<LiveQuestionAsk>,
+    plan_reviews: Vec<LivePlanReviewAsk>,
+    compaction: bool,
+}
+
+impl LiveMirrorState {
+    fn clear(&mut self) {
+        self.busy = false;
+        self.turn = None;
+        self.thinking.clear();
+        self.text.clear();
+        self.tools.clear();
+        self.approvals.clear();
+        self.questions.clear();
+        self.plan_reviews.clear();
+        self.compaction = false;
+    }
+
+    fn snapshot(&self) -> LiveSnapshot {
+        LiveSnapshot {
+            busy: self.busy,
+            turn: self.turn,
+            thinking: self.thinking.clone(),
+            text: self.text.clone(),
+            tools: self.tools.clone(),
+            approvals: self.approvals.clone(),
+            questions: self.questions.clone(),
+            plan_reviews: self.plan_reviews.clone(),
+            compaction: self.compaction,
+        }
+    }
+
+    fn apply(&mut self, event: &ChatEvent) {
+        match event {
+            ChatEvent::User { .. } => {}
+            ChatEvent::TurnStart { turn } => {
+                self.busy = true;
+                self.turn = Some(*turn);
+                self.thinking.clear();
+                self.text.clear();
+                self.tools.clear();
+                self.approvals.clear();
+                self.questions.clear();
+                self.plan_reviews.clear();
+                self.compaction = false;
+            }
+            ChatEvent::Retry { turn, .. } | ChatEvent::StepStart { turn, .. } => {
+                self.busy = true;
+                self.turn = Some(*turn);
+            }
+            ChatEvent::ThinkingStart => {}
+            ChatEvent::ThinkingDelta { delta } => self.thinking.push_str(delta),
+            ChatEvent::ThinkingEnd => {}
+            ChatEvent::TextDelta { delta } => self.text.push_str(delta),
+            ChatEvent::ToolStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } => {
+                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                {
+                    tool.tool_name = tool_name.clone();
+                    tool.args = args.clone();
+                    tool.running = true;
+                } else {
+                    self.tools.push(LiveTool {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        args: args.clone(),
+                        content: String::new(),
+                        is_error: false,
+                        running: true,
+                        details: None,
+                    });
+                }
+            }
+            ChatEvent::ToolUpdate {
+                tool_call_id,
+                tool_name,
+                args,
+                text,
+            } => {
+                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                {
+                    tool.tool_name = tool_name.clone();
+                    if !args.is_null() {
+                        tool.args = args.clone();
+                    }
+                    if !text.is_empty() {
+                        tool.content = text.clone();
+                    }
+                }
+            }
+            ChatEvent::ToolCallDelta {
+                tool_call_id,
+                tool_name,
+                delta,
+            } => {
+                // Argument streaming is not rendered as its own row; keep an
+                // existing mirrored entry's name fresh if one was opened.
+                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                {
+                    if tool.tool_name.is_empty() {
+                        tool.tool_name = tool_name.clone();
+                    }
+                    if tool.content.is_empty() {
+                        tool.content = delta.clone();
+                    }
+                }
+            }
+            ChatEvent::ToolEnd {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                details,
+            } => {
+                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                {
+                    tool.tool_name = tool_name.clone();
+                    tool.content = content.clone();
+                    tool.is_error = *is_error;
+                    tool.running = false;
+                    tool.details = details.clone();
+                } else {
+                    self.tools.push(LiveTool {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        args: Value::Object(Default::default()),
+                        content: content.clone(),
+                        is_error: *is_error,
+                        running: false,
+                        details: details.clone(),
+                    });
+                }
+            }
+            ChatEvent::ApprovalAsk {
+                request_id,
+                tool_name,
+                permissions,
+                justification,
+                command,
+                rememberable,
+            } => {
+                let ask = LiveApprovalAsk {
+                    request_id: request_id.clone(),
+                    tool_name: tool_name.clone(),
+                    permissions: permissions.clone(),
+                    justification: justification.clone(),
+                    command: command.clone(),
+                    rememberable: *rememberable,
+                };
+                if let Some(existing) = self
+                    .approvals
+                    .iter_mut()
+                    .find(|item| item.request_id == *request_id)
+                {
+                    *existing = ask;
+                } else {
+                    self.approvals.push(ask);
+                }
+            }
+            ChatEvent::ApprovalDismiss { request_id } => {
+                self.approvals.retain(|item| item.request_id != *request_id);
+            }
+            ChatEvent::QuestionAsk {
+                request_id,
+                questions,
+            } => {
+                let ask = LiveQuestionAsk {
+                    request_id: request_id.clone(),
+                    questions: questions.clone(),
+                };
+                if let Some(existing) = self
+                    .questions
+                    .iter_mut()
+                    .find(|item| item.request_id == *request_id)
+                {
+                    *existing = ask;
+                } else {
+                    self.questions.push(ask);
+                }
+            }
+            ChatEvent::PlanReviewAsk {
+                request_id,
+                plan,
+                title,
+                path,
+            } => {
+                let ask = LivePlanReviewAsk {
+                    request_id: request_id.clone(),
+                    plan: plan.clone(),
+                    title: title.clone(),
+                    path: path.clone(),
+                };
+                if let Some(existing) = self
+                    .plan_reviews
+                    .iter_mut()
+                    .find(|item| item.request_id == *request_id)
+                {
+                    *existing = ask;
+                } else {
+                    self.plan_reviews.push(ask);
+                }
+            }
+            ChatEvent::CompactionStart { .. } => self.compaction = true,
+            ChatEvent::CompactionEnd { .. } => self.compaction = false,
+            ChatEvent::Done { .. } => self.clear(),
+            ChatEvent::Error { .. } => {}
+            _ => {}
+        }
+    }
+}
+
+/// Broadcast sender shared by every host event producer. Every `send` updates
+/// the live turn mirror under the same lock that `subscribe_with_snapshot`
+/// uses, so a late subscriber gets an atomic snapshot + subsequent stream.
+#[derive(Clone)]
+pub struct ChatEventBus {
+    sender: broadcast::Sender<ChatEvent>,
+    live: std::sync::Arc<std::sync::Mutex<LiveMirrorState>>,
+}
+
+impl ChatEventBus {
+    pub fn new(sender: broadcast::Sender<ChatEvent>) -> Self {
+        Self {
+            sender,
+            live: std::sync::Arc::new(std::sync::Mutex::new(LiveMirrorState::default())),
+        }
+    }
+
+    /// Create a paired bus and receiver (for tests and standalone hosts).
+    pub fn channel(capacity: usize) -> (Self, broadcast::Receiver<ChatEvent>) {
+        let (sender, receiver) = broadcast::channel(capacity);
+        (Self::new(sender), receiver)
+    }
+
+    pub fn raw_sender(&self) -> broadcast::Sender<ChatEvent> {
+        self.sender.clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ChatEvent> {
+        self.sender.subscribe()
+    }
+
+    /// Subscribe and clone the live snapshot atomically: no event can fall
+    /// between the snapshot and the receiver, and none is duplicated.
+    pub fn subscribe_with_snapshot(&self) -> (broadcast::Receiver<ChatEvent>, LiveSnapshot) {
+        let live = self.live.lock().expect("chat event live mirror lock");
+        let receiver = self.sender.subscribe();
+        let snapshot = live.snapshot();
+        (receiver, snapshot)
+    }
+
+    pub fn snapshot(&self) -> LiveSnapshot {
+        self.live
+            .lock()
+            .expect("chat event live mirror lock")
+            .snapshot()
+    }
+
+    pub fn send(
+        &self,
+        event: ChatEvent,
+    ) -> Result<usize, broadcast::error::SendError<ChatEvent>> {
+        let mut live = self.live.lock().expect("chat event live mirror lock");
+        live.apply(&event);
+        let result = self.sender.send(event);
+        drop(live);
+        result
+    }
+
+    /// A pending approval was answered locally; drop it from the mirror
+    /// without emitting another broadcast frame.
+    pub fn remove_approval(&self, request_id: &str) {
+        self.live
+            .lock()
+            .expect("chat event live mirror lock")
+            .approvals
+            .retain(|item| item.request_id != request_id);
+    }
+
+    pub fn remove_question(&self, request_id: &str) {
+        self.live
+            .lock()
+            .expect("chat event live mirror lock")
+            .questions
+            .retain(|item| item.request_id != request_id);
+    }
+
+    pub fn remove_plan_review(&self, request_id: &str) {
+        self.live
+            .lock()
+            .expect("chat event live mirror lock")
+            .plan_reviews
+            .retain(|item| item.request_id != request_id);
+    }
+
+    /// Abort / Done housekeeping: clear live text and pending overlays.
+    pub fn clear_live(&self) {
+        self.live
+            .lock()
+            .expect("chat event live mirror lock")
+            .clear();
+    }
+}
+
+impl From<broadcast::Sender<ChatEvent>> for ChatEventBus {
+    fn from(sender: broadcast::Sender<ChatEvent>) -> Self {
+        Self::new(sender)
+    }
 }
 
 impl ChatEvent {
@@ -492,5 +906,119 @@ mod tests {
         let value: Value = serde_json::from_str(&event.to_json()).unwrap();
         assert_eq!(value["type"], "mcp-tools-loaded");
         assert_eq!(value["server"], "docs");
+    }
+
+    #[test]
+    fn user_event_carries_id_text_attachments_and_plan() {
+        let event = ChatEvent::User {
+            id: "m1".into(),
+            text: "hello".into(),
+            attachments: vec![UserAttachment {
+                name: "a.txt".into(),
+                path: "/tmp/a.txt".into(),
+                size: Some(3),
+            }],
+            plan: true,
+        };
+        let value: Value = serde_json::from_str(&event.to_json()).unwrap();
+        assert_eq!(value["type"], "user");
+        assert_eq!(value["id"], "m1");
+        assert_eq!(value["text"], "hello");
+        assert_eq!(value["attachments"][0]["name"], "a.txt");
+        assert_eq!(value["plan"], true);
+    }
+
+    #[tokio::test]
+    async fn two_subscribers_both_receive_the_same_text_delta() {
+        let (bus, mut first) = ChatEventBus::channel(16);
+        let mut second = bus.subscribe();
+        bus.send(ChatEvent::TextDelta {
+            delta: "shared".into(),
+        })
+        .unwrap();
+        for receiver in [&mut first, &mut second] {
+            match receiver.recv().await.unwrap() {
+                ChatEvent::TextDelta { delta } => assert_eq!(delta, "shared"),
+                other => panic!("expected text-delta, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_subscriber_gets_snapshot_and_only_later_deltas() {
+        let (bus, _ignored) = ChatEventBus::channel(16);
+        bus.send(ChatEvent::TurnStart { turn: 7 }).unwrap();
+        bus.send(ChatEvent::ThinkingDelta {
+            delta: "think ".into(),
+        })
+        .unwrap();
+        bus.send(ChatEvent::TextDelta { delta: "hel".into() })
+            .unwrap();
+        bus.send(ChatEvent::TextDelta { delta: "lo".into() })
+            .unwrap();
+        let (mut late, snapshot) = bus.subscribe_with_snapshot();
+        assert!(snapshot.busy);
+        assert_eq!(snapshot.turn, Some(7));
+        assert_eq!(snapshot.thinking, "think ");
+        assert_eq!(snapshot.text, "hello");
+        let wire: Value = serde_json::from_str(&snapshot.to_json()).unwrap();
+        assert_eq!(wire["type"], "live-snapshot");
+        assert_eq!(wire["text"], "hello");
+
+        // Only the post-subscribe delta arrives; earlier text is not replayed.
+        bus.send(ChatEvent::TextDelta { delta: "!".into() })
+            .unwrap();
+        match late.recv().await.unwrap() {
+            ChatEvent::TextDelta { delta } => assert_eq!(delta, "!"),
+            other => panic!("expected live delta, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_pending_approval_and_clears_on_done() {
+        let (bus, _ignored) = ChatEventBus::channel(16);
+        bus.send(ChatEvent::TurnStart { turn: 2 }).unwrap();
+        bus.send(ChatEvent::ApprovalAsk {
+            request_id: "req-1".into(),
+            tool_name: "bash".into(),
+            permissions: "danger-full-access".into(),
+            justification: "needs network".into(),
+            command: Some("curl".into()),
+            rememberable: true,
+        })
+        .unwrap();
+        let snapshot = bus.snapshot();
+        assert!(snapshot.busy);
+        assert_eq!(snapshot.approvals.len(), 1);
+        assert_eq!(snapshot.approvals[0].request_id, "req-1");
+        assert_eq!(snapshot.approvals[0].tool_name, "bash");
+        assert_eq!(snapshot.approvals[0].command.as_deref(), Some("curl"));
+        assert!(snapshot.approvals[0].rememberable);
+
+        bus.send(ChatEvent::Done {
+            duration_ms: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            output_tokens: None,
+            provider: None,
+            model: None,
+            first_token_ms: None,
+            decode_ms: None,
+            context_window: None,
+            pressure_tokens: None,
+            system_tokens: None,
+            tools_tokens: None,
+            message_tokens: None,
+            skills_tokens: None,
+            mcp_tokens: None,
+            subagent_tokens: None,
+        })
+        .unwrap();
+        let idle = bus.snapshot();
+        assert!(!idle.busy);
+        assert!(idle.approvals.is_empty());
+        assert_eq!(idle.text, "");
     }
 }
