@@ -48,6 +48,10 @@ services:
       XGRASS_FRP_PUBLIC_SCHEME: ${XGRASS_FRP_PUBLIC_SCHEME:-https}
     volumes:
       - server_data:/data
+    # Shared Caddy uses network_mode: host and cannot resolve Docker DNS.
+    # Bind loopback only so the host-network edge can reach 127.0.0.1:3100.
+    ports:
+      - "127.0.0.1:3100:3100"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3100/health"]
       interval: 5s
@@ -56,9 +60,6 @@ services:
       start_period: 20s
     networks:
       control:
-      proxy:
-        aliases:
-          - xgrass-chat-server
 
   frps:
     image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-frps:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}
@@ -81,8 +82,3 @@ volumes:
 networks:
   control:
     driver: bridge
-  # Shared edge network created by operations. Other containers attached to
-  # proxy are trusted and can reach the server directly on 3100.
-  proxy:
-    external: true
-    name: proxy

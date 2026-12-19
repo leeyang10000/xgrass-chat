@@ -1,11 +1,10 @@
 # CI/smoke override for deploy/docker/compose.control.yaml.
 # Requires Docker Compose >= 2.24.4 for !override. Replaces production ports
-# and networks so nothing binds 0.0.0.0:80/443, *:7000/443 or attaches to the
-# host shared "proxy" network.
+# so nothing binds host 3100 / 80 / 443. Smoke Caddy stays on the project
+# `control` network and talks to `server:3100` (not 127.0.0.1).
 services:
   server:
-    networks: !override
-      - control
+    ports: !override []
 
   caddy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
@@ -28,9 +27,3 @@ services:
     ports: !override
       - "127.0.0.1:${CI_FRP_BIND_PORT:-17000}:7000"
       - "127.0.0.1:${CI_FRP_HTTPS_PORT:-18444}:8443"
-
-networks:
-  # The base file defines the shared external proxy network. CI runs without
-  # that host network; turn it into an unused project-scoped bridge network.
-  proxy: !override
-    driver: bridge

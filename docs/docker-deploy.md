@@ -52,11 +52,11 @@ IMAGE_PREFIX=registry.example.com/xgrass
 
 | 文件 | 用途 | 关键约束 |
 |---|---|---|
-| `deploy/docker/compose.control.yaml` | 控制面基础文件 | 项目名固定 `xgrass-control`；保留命名卷 `server_data:/data`，新增 `mysql_data:/var/lib/mysql`；新增 `mysql:8.4` 服务（`restart: unless-stopped`、InnoDB/utf8mb4、默认时区 `+08:00`（应用时间仍 UTC）、仅 `control` 网络、不发布宿主端口、不接 `proxy`、应用账号 TCP `127.0.0.1` 对 `xgrass_chat` 执行 `SELECT 1` 的健康检查）。`server` 通过 `depends_on.mysql.condition: service_healthy` 等待 MySQL，只注入 `XGRASS_SERVER_DATABASE_URL=mysql://xgrass:${MYSQL_PASSWORD}@mysql:3306/xgrass_chat`，不传 root 密码；保留健康检查、`XGRASS_SERVER_BIND=0.0.0.0`、`/app/ui`、`/data/server-master.key`。**已删除生产 Caddy 服务及 `caddy_data`/`caddy_config` 卷定义和 `CONTROL_IP`/`XGRASS_SITE_ADDRESS`**（不删除宿主机已有旧卷）。`server` 不发布端口，同时接入 `control` 与 `external: true, name: proxy`，网络别名 `xgrass-chat-server`；共享网络上不能依赖通用服务名 `server`。基础 `frps` 不带宿主端口映射。 |
+| `deploy/docker/compose.control.yaml` | 控制面基础文件 | 项目名固定 `xgrass-control`；保留命名卷 `server_data:/data`，新增 `mysql_data:/var/lib/mysql`；新增 `mysql:8.4` 服务（`restart: unless-stopped`、InnoDB/utf8mb4、默认时区 `+08:00`（应用时间仍 UTC）、仅 `control` 网络、不发布宿主端口、应用账号 TCP `127.0.0.1` 对 `xgrass_chat` 执行 `SELECT 1` 的健康检查）。`server` 通过 `depends_on.mysql.condition: service_healthy` 等待 MySQL，只注入 `XGRASS_SERVER_DATABASE_URL=mysql://xgrass:${MYSQL_PASSWORD}@mysql:3306/xgrass_chat`，不传 root 密码；保留健康检查、`XGRASS_SERVER_BIND=0.0.0.0`、`/app/ui`、`/data/server-master.key`。**已删除生产 Caddy 服务及 `caddy_data`/`caddy_config` 卷定义和 `CONTROL_IP`/`XGRASS_SITE_ADDRESS`**（不删除宿主机已有旧卷）。`server` 仅接入 `control` 网络，并把 `127.0.0.1:3100:3100` 映射给 host 网络的共享 Caddy（`CHAT_UPSTREAM=127.0.0.1:3100`）；不要对公网暴露 3100，也不再使用共享 `proxy` 网络。基础 `frps` 不带宿主端口映射。 |
 | `deploy/docker/compose.acr.yaml` | 生产 ACR 覆盖层 | **有实际作用**：固定 `server` 镜像为 `${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}`、`frps` 为 `${IMAGE_PREFIX}/xgrass-frps:${IMAGE_TAG}`、`mysql` 为 `${IMAGE_PREFIX}/mysql:8.4`（不跟随 Server 发布 tag）；两文件都要求 env 提供 `IMAGE_PREFIX` 和 `IMAGE_TAG`（Compose 逐文件插值后才合并，前缀来自 env 文件而非只在 overlay 默认值）。目标 ACR 的 `xgrass/mysql:8.4` 镜像存在性由运维切换前确认，渲染成功不代表已拉取。生产 pull/up 必须同时带 `compose.control.yaml` + `compose.acr.yaml`，**不带 `compose.ci.yaml`**；不引入 build。 |
 | `deploy/docker/compose.frp.yaml` | 实验性 FRP 端口覆盖 | 仅添加 `frps` 的 `${FRP_IP:?...}:7000:7000` 和 `${FRP_IP:?...}:443:8443`。默认部署不需要 `FRP_IP`；实验启用还必须加 `--profile frp`，缺 `FRP_IP` 在解析阶段直接失败。共享 Caddy 监听 `*:443`，同机另一个 IP 也不能直接解决 443 冲突；生产默认不开 FRP，不修改共享端口绑定，也不宣称 FRP 端到端可用。 |
 | `deploy/docker/compose.node.yaml` | 节点栈 | 项目名 `xgrass-node`，只运行 Harness；无端口、无 Docker socket；镜像 `${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}`。 |
-| `deploy/docker/compose.ci.yaml` | **仅 CI/本地冒烟**覆盖 | 完整临时 `caddy` 服务（固定 digest，仅接 `control`，挂载 `Caddyfile` + `Caddyfile.site`，`CHAT_UPSTREAM=server:3100`，站点变量 `http://chat.example.com`/`http://chat-server.example.com`）；仅映射 `127.0.0.1:${CI_CONTROL_HTTP_PORT}:80`；`frps` 两条 loopback 高端口；`server.networks` 用 `!override` 只留 `control`；`proxy` 改为项目隔离网络且 CI 不创建、不连接、不清理宿主共享 `proxy`。不得用于生产。 |
+| `deploy/docker/compose.ci.yaml` | **仅 CI/本地冒烟**覆盖 | 完整临时 `caddy` 服务（固定 digest，仅接 `control`，挂载 `Caddyfile` + `Caddyfile.site`，`CHAT_UPSTREAM=server:3100`，站点变量 `http://chat.example.com`/`http://chat-server.example.com`）；仅映射 `127.0.0.1:${CI_CONTROL_HTTP_PORT}:80`；`frps` 两条 loopback 高端口；`server.ports` 用 `!override []` 取消生产 loopback 3100。不得用于生产。 |
 
 ## 环境变量契约
 
@@ -108,7 +108,7 @@ IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 
 `scripts/docker-smoke.sh` 验证：
 
-1. **配置矩阵（Node 断言 `config --format json`）**：生产 ACR 示例值下 base、`control+acr`、忽略 `SERVER_IMAGE_NAME` 的 ACR override、`control+acr+frp` 与 CI 分别断言预期 MySQL/Server/frps/本地镜像：base 用 `mysql:8.4`，ACR/override/FRP 用 `${IMAGE_PREFIX}/mysql:8.4`（不跟随标签），CI 用 `mysql:8.4` 且不引用 ACR。断言双卷 `server_data`/`mysql_data` 及挂载、MySQL 仅 `control` 网络且无宿主端口、Server 依赖 MySQL healthy、Server 只得到指向 `xgrass_chat` 的应用 URL 且无 root 密码变量、健康检查使用容器内应用账号从 `127.0.0.1` 执行 `SELECT 1`；同时保留项目名、无 `caddy` 服务/卷、无宿主端口、`proxy` 别名、FRP 端口仅绑定 `FRP_IP`、Node 无端口/无 Docker socket、CI 仅三条 loopback 端口和本地镜像等断言；缺 `FRP_IP`、`IMAGE_PREFIX`、`IMAGE_TAG`、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD` 的负例分别只缺目标变量并必须失败。
+1. **配置矩阵（Node 断言 `config --format json`）**：生产 ACR 示例值下 base、`control+acr`、忽略 `SERVER_IMAGE_NAME` 的 ACR override、`control+acr+frp` 与 CI 分别断言预期 MySQL/Server/frps/本地镜像：base 用 `mysql:8.4`，ACR/override/FRP 用 `${IMAGE_PREFIX}/mysql:8.4`（不跟随标签），CI 用 `mysql:8.4` 且不引用 ACR。断言双卷 `server_data`/`mysql_data` 及挂载、MySQL 仅 `control` 网络且无宿主端口、Server 依赖 MySQL healthy、Server 只得到指向 `xgrass_chat` 的应用 URL 且无 root 密码变量、健康检查使用容器内应用账号从 `127.0.0.1` 执行 `SELECT 1`；同时保留项目名、无 `caddy` 服务/卷、无 `proxy` 网络、生产 Server 仅 `127.0.0.1:3100:3100`、FRP 端口仅绑定 `FRP_IP`、Node 无端口/无 Docker socket、CI 取消 Server 3100 且仅三条 loopback 端口和本地镜像等断言；缺 `FRP_IP`、`IMAGE_PREFIX`、`IMAGE_TAG`、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD` 的负例分别只缺目标变量并必须失败。
 2. 镜像非 root `10001:10001`、`STOPSIGNAL SIGINT`、二进制不混装、版本 v0.72.1、`frps verify`、挂载 `Caddyfile` + `Caddyfile.site` 并注入 HTTP 变量后的 `caddy validate`、可写 `/data`。
 3. 隔离控制栈（含 MySQL、`frps` 与临时 `caddy`）：等待 MySQL 健康并核对无宿主端口、全新卷无 `server.db`；内网 `/health` 200 `{"ok":true}`，Web `chat.example.com` 的 `/`、真实 JS、favicon、SPA 深链、HEAD `/`，POST 非 API 405；两域 `/v1/unknown-smoke-route` JSON 404 `not_found`、`/v1/auth/me` 匿名 JSON 401；裸 `/v1`、`/v1/` 与 `/internal*`、`/health*` 两域边缘 404（POST `/internal/frp-plugin` 不返回插件 JSON）；API 域 `/`、静态资源、深链、`/v10/test` 均 404 且无 SPA；内网无效 Login 仍返回 `reject:true`。
 4. Server 重建（`--force-recreate --no-deps ... server`）断言 Server CID 变化、MySQL CID 不变、主密钥内容仅比较不打印且一致、无 `server.db`，CLI 签码在重建后登记成功；MySQL 保卷重建另在独立临时项目验证重建 MySQL 容器但卷不变、重建并重连 Server 后原账号可登录取回数据。保留 SIGINT 正确停止/重启；离线 Harness 401 JSON、无端口、SIGINT；一次性登记码 enroll/status/后续启动一致（Harness 仍用 `--network container:<caddy>` + `http://localhost`，仅测试 Caddyfile 的 `http://localhost` 入口代理 `/v1/*`）。
@@ -208,7 +208,7 @@ Docker 控制面双卷：`xgrass-control_server_data` 保存 `/data/server-maste
 
 同一 commit checkout；使用 `appleboy/ssh-action` / `appleboy/scp-action`，均校验 `DEPLOY_FINGERPRINT`；远端脚本使用 Bash 严格模式（`set -Eeuo pipefail` / `set -euo pipefail`），无命令跟踪。
 
-1. **预检**：确认 `/opt/xgrass-chat/.env.control` 已由运维创建、共享网络 `proxy` 存在、共享边缘 Caddy 已按第 5 节迁移且正在运行。只认 `/root/caddy`、`/opt/caddy` 中与运行容器挂载源（`/etc/caddy/Caddyfile`、目录 `/etc/caddy/sites`）、Compose 项目/配置文件标签、容器内 `sites/chat.caddy` 与 `import /etc/caddy/sites/*.caddy` 唯一对应的目录；缺失、含 `notes.caddy` 或有歧义直接失败并提示第 6 节，**绝不回退覆盖根 Caddyfile**。预检通过后创建本次 run 独立暂存目录 `/opt/xgrass-chat/.deploy/staging/<run_id>-<run_attempt>`。
+1. **预检**：确认 `/opt/xgrass-chat/.env.control` 已由运维创建、共享边缘 Caddy 已按第 5 节迁移且正在运行（`network_mode: host`）。只认 `/root/caddy`、`/opt/caddy` 中与运行容器挂载源（`/etc/caddy/Caddyfile`、目录 `/etc/caddy/sites`）、Compose 项目/配置文件标签、容器内 `sites/chat.caddy` 与 `import /etc/caddy/sites/*.caddy` 唯一对应的目录；缺失、含 `notes.caddy` 或有歧义直接失败并提示第 6 节，**绝不回退覆盖根 Caddyfile**。预检通过后创建本次 run 独立暂存目录 `/opt/xgrass-chat/.deploy/staging/<run_id>-<run_attempt>`。
 2. **SCP 白名单**：仅上传 `deploy/docker/` 下 `compose.control.yaml`、`compose.acr.yaml`、`compose.frp.yaml`、`env.control.example`、`frps.toml`、`Caddyfile.site`（`strip_components: 2` 平铺到暂存目录）。禁止上传真实 `.env*`、证书、整个目录，也不覆盖 `/opt/xgrass-chat/.env.control`。
 3. **备份与更新本地配置**：远端核对暂存目录只含六个预期文件，创建 `/opt/xgrass-chat/.deploy/backups/<UTC时间>-<pid>/`，保存旧白名单文件、旧 `.env.release`、旧边缘 `sites/chat.caddy` 和旧 Server 容器 image ID/RepoDigest/配置引用到 `metadata.txt`；随后用暂存文件更新 `/opt/xgrass-chat` 下正式白名单文件。备份放在边缘导入 glob 之外。
 4. **释放文件**：写入仅含 `IMAGE_PREFIX`（固定 ACR 前缀）与 `IMAGE_TAG`（本次 SHA7，不接受旧 `.env.control`/`latest`）的临时 `.env.release.tmp.<pid>`，用 `--env-file .env.control --env-file <tmp>` 和 `-f compose.control.yaml -f compose.acr.yaml` 执行 `config -q` 验收通过后再同目录原子 `mv` 为 `.env.release`；所有正常/回滚 Compose 调用都在子 shell 中清理 `IMAGE_PREFIX`/`IMAGE_TAG`/`SERVER_IMAGE_NAME`/`COMPOSE_PROFILES` 以及 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`/`XGRASS_SERVER_DATABASE_URL` 等继承覆盖变量，只使用 `.env.control`/`.env.release`。
@@ -226,14 +226,14 @@ Docker 控制面双卷：`xgrass-control_server_data` 保存 `/data/server-maste
 - API：`https://chat-server.example.com`（`Chat API site`），桌面端与节点登记/同步使用此地址（`XGRASS_SERVER_URL=https://chat-server.example.com`）。
 - 不承诺跨域共享会话；`XGRASS_ALLOWED_ORIGINS=https://chat.example.com`。
 
-唯一站点源文件为 `deploy/docker/Caddyfile.site`（只有站点块，无全局选项；站点变量 `{$CHAT_WEB_SITE:chat.example.com}`、`{$CHAT_API_SITE:chat-server.example.com}`，上游 `{$CHAT_UPSTREAM:xgrass-chat-server:3100}`），从 `xgrass-mp` 原样复制为 `sites/chat.caddy`，后续必须同步两仓：
+唯一站点源文件为 `deploy/docker/Caddyfile.site`（只有站点块，无全局选项；站点变量 `{$CHAT_WEB_SITE:chat.example.com}`、`{$CHAT_API_SITE:chat-server.example.com}`，上游 `{$CHAT_UPSTREAM:127.0.0.1:3100}`），从 `xgrass-mp` 原样复制为 `sites/chat.caddy`，后续必须同步两仓：
 
 1. 两域先用有序 `route` 拦截 `/internal`、`/internal/*`、`/health`、`/health/*` 所有方法，边缘 404，不返回 Server JSON、健康或 SPA。
 2. 两域仅将 `/v1/*` 反代 API；裸 `/v1`、`/v1/` 显式边缘 404；不用 `/v1*` 匹配 `/v10`；不使用 `handle_path` 剥前缀，保留路径、查询、方法和代理头。
 3. Web 其余 GET/HEAD 反代 Server（SPA 深链可用），其它方法 405；API 域其余全部 404，绝不回 SPA。
 4. `deploy/docker/Caddyfile` **仅供冒烟**：相对 `import Caddyfile.site`，另设仅测试的 `http://localhost` 入口代理 `/v1/*`，其余 404，供 Harness 以 `--network container:<caddy>` + `http://localhost` 登记/同步；生产只复制 `Caddyfile.site` 到共享边缘 `sites/`，不复制带 `localhost` 的入口。
 
-共享边缘 `proxy` 网络信任边界：Chat `server` 通过 `proxy` 别名 `xgrass-chat-server` 暴露 `3100`，**只允许受信服务接入 `proxy`**；同一网络上的其他容器可直连 `3100`。`control` 网络仅用于控制面内部（Server/frps），Server 无宿主机端口。
+共享边缘 Caddy 使用 `network_mode: host`，不能解析 Docker DNS。Chat `server` 只把 `127.0.0.1:3100` 映射到容器 3100，由 Caddy `CHAT_UPSTREAM=127.0.0.1:3100` 反代；不要把 3100 绑到 `0.0.0.0`。`control` 网络仅用于控制面内部（Server/MySQL/frps）。
 
 默认生产只需要共享边缘占用的 TCP 80/443（及 443/UDP）；单公网 IP、FRP 关闭。FRP 实验启用方式与端口冲突见 `docs/deploy-frp.md`。
 
@@ -322,10 +322,10 @@ node_stack up -d
 
 确认两仓版本、受保护 `production` environment、Secrets（ACR + 部署四项）、ACR 三仓/`xgrass/mysql:8.4` 归属、DNS A/AAAA 指向 `chat.example.com`/`chat-server.example.com`（以及既有 mp/admin）、80/443 可达及 Caddy 邮箱。记录 mp `/healthz`、admin `/` 基线、现有容器项目/挂载、卷、镜像 digest；备份边缘配置、站点、Chat 配置及旧 SQLite 一致快照与旧主密钥。确认是否有旧 Chat 独立 Caddy 占用 80/443，若有由运维在窗口内仅停移旧 Chat caddy，保留其卷。确认 notes 下线授权和回退办法，冻结其发布任务。
 
-### 2. 同 SHA 手动 CI、仅发布、准备共享网络与 Chat 控制面
+### 2. 同 SHA 手动 CI、仅发布、准备共享边缘与 Chat 控制面
 
 1. 在 Actions 手动执行同提交 SHA 的 `CI` 并等待通过，再运行 `Publish server images` 且 **deploy=false**；确认三张镜像摘要。
-2. 若共享 `proxy` 网络不存在（只在首次确认不存在时由运维创建）：`docker network create proxy`。
+2. 确认共享边缘 Caddy 为 `network_mode: host`，且 `CHAT_UPSTREAM=127.0.0.1:3100`（mp `shared-host` compose 已注入）。不要再创建或依赖 Docker 网络 `proxy`。
 3. 将白名单六文件平铺到 `/opt/xgrass-chat`（可从发布工作流暂存或由运维同步）：`compose.control.yaml`、`compose.acr.yaml`、`compose.frp.yaml`、`env.control.example`、`frps.toml`、`Caddyfile.site`。从 `env.control.example` 创建并核对 `/opt/xgrass-chat/.env.control`（已有不覆盖，权限 `600`），准备 `/opt/xgrass-chat/.env.release`（仅 `IMAGE_PREFIX` 固定前缀和已发布 SHA7，权限 `600`，不含密码）。
 4. 检查 Compose 项目名 `xgrass-control` 与旧 `server_data` 卷的对应关系，不能因项目名变化意外创建空数据卷。登录 ACR 后先按上文“0. 首次切换操作手册”在相同项目 `xgrass-control` 预置并验证 MySQL，再在该目录执行（注意清理 shell 继承变量）：
 
@@ -347,7 +347,7 @@ ctl exec -T server curl -fsS http://127.0.0.1:3100/health
 
 ### 3. 共享边缘切换（维护窗口，一次）
 
-1. 检查 `proxy` 内 `xgrass-chat-server:3100/health`，确认网络别名唯一。
+1. 检查宿主 `curl -fsS http://127.0.0.1:3100/health` 返回 `{"ok":true}`（仅 loopback，Caddy host 网络经此反代）。
 2. 将 `xgrass-mp` 仓库新的 `server/docker/caddy/shared-host/` 配置在边缘目录外暂存，确认 `sites/` 目录内容并完整 `caddy validate`（见该目录 `README.md`）。
 3. 确定实际边缘目录与 Compose 项目，保留 `.env`、`www/xgrass`、证书卷；只同步审核过的文件，将旧 `notes.caddy` 移到导入目录外。
 4. 因挂载和环境变化，在维护窗口内于边缘目录执行一次：
@@ -411,10 +411,10 @@ dump_status=("${PIPESTATUS[@]}")
 ## 故障排查
 
 - `docker compose ... config -q` 校验插值（错误可读但要脱敏，不要直接打印/粘贴完整 `compose config`、渲染环境或密码）；`caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` 与 `frps verify -c /etc/frp/frps.toml` 应使用与运行相同的固定版本镜像。排查 `IMAGE_PREFIX`/`IMAGE_TAG`/`MYSQL_*` 被 shell 环境变量抢占时，在子 shell 中先 `unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES MYSQL_ROOT_PASSWORD MYSQL_PASSWORD XGRASS_SERVER_DATABASE_URL`。
-- 控制面不健康：查看 `control ps`、`control logs server`（日志应脱敏，勿直接外发密码/URL）；确认 `curl http://127.0.0.1:3100/health` 在容器内返回 `{"ok":true}`，且没有宿主机 3100 端口。确认 `proxy` 网络存在且别名 `xgrass-chat-server` 唯一。
+- 控制面不健康：查看 `control ps`、`control logs server`（日志应脱敏，勿直接外发密码/URL）；确认容器内与宿主机 loopback `curl http://127.0.0.1:3100/health` 均返回 `{"ok":true}`，且 `docker port` 只显示 `127.0.0.1:3100`。确认共享 Caddy 为 host 网络且 `CHAT_UPSTREAM=127.0.0.1:3100`。
 - MySQL/Server 启动失败：确认同项目 `control ps -q mysql` 存在且 `healthy`，容器内应用账号经 `127.0.0.1` TCP 对 `xgrass_chat` `SELECT 1` 成功，MySQL 无宿主端口；`server` 日志若提示 `XGRASS_SERVER_DATABASE_URL` 缺失/格式/连接/schema 阶段，先核对 `.env.control` 两个密码、仅 URL 安全字符及网络 `control`。MYSQL 密码变更不会自动更新已有 `mysql_data` 卷内账号。若提示已有密文但 `server-master.key` 缺失或损坏，停止写入并从配套备份恢复原密钥，不要让应用覆盖或生成新密钥。
 - 测试环境：`XGRASS_TEST_MYSQL_ADMIN_URL` 只供 ignored 真库测试连接一次性 MySQL 8.4 测试实例，必须与 `XGRASS_SERVER_DATABASE_URL` 分开；缺失该变量或连接/建删库失败时测试直接失败，不应用生产库或未隔离实例。
 - 共享边缘证书/路由：确认 `chat.example.com`、`chat-server.example.com`（及既有 mp/admin）DNS 指向边缘主机、80/443 可达；检查 `/internal*`、`/health*`、裸 `/v1` 公网应为 404，Web SPA 与 Web/API 的 `/v1/*` 正常。生产只使用共享边缘 `sites/chat.caddy`，不要运行 `deploy/docker/Caddyfile` 的 `localhost` 入口。
-- 发布失败：查看 publish job summary 的每张镜像完整引用/digest/outcome 与“Require all images pushed”日志；查看 deploy job 日志中的 `DEPLOY_FAILED stage=...`、`ROLLBACK_*`、`backup_dir`。缺 `.env.control`、缺 `proxy`、边缘未迁移/有歧义会预检直接失败；边缘校验失败不会重启或重建共享 Caddy。
+- 发布失败：查看 publish job summary 的每张镜像完整引用/digest/outcome 与“Require all images pushed”日志；查看 deploy job 日志中的 `DEPLOY_FAILED stage=...`、`ROLLBACK_*`、`backup_dir`。缺 `.env.control`、边缘未迁移/有歧义会预检直接失败；边缘校验失败不会重启或重建共享 Caddy。
 - 节点启动失败：检查 `/data` 卷权限（UID/GID 10001）与 `/etc/xgrass/certs` 只读文件权限；检查 `XGRASS_TLS_CERT`/`KEY` 成对且文件存在；检查日志中是否有 `lan_requires_tls` 或证书加载错误。
 - 登记失败：确认一次性码未过期/未使用、`XGRASS_SERVER_URL=https://chat-server.example.com` 与登记时一致、HTTPS 证书受信任；重新登记先 `node_stack stop harness`，不要对运行中节点执行 `exec ... status/enroll/keys`。

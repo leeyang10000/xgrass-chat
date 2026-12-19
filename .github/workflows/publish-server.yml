@@ -268,7 +268,6 @@ jobs:
 
             [ -f /opt/xgrass-chat/.env.control ] || fail "/opt/xgrass-chat/.env.control is missing; operations must create it first (see docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
             [ -s /opt/xgrass-chat/.env.control ] || fail "/opt/xgrass-chat/.env.control is empty"
-            docker network inspect proxy >/dev/null 2>&1 || fail "shared Docker network 'proxy' does not exist; operations must create it if missing (docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
 
             matches=()
             for dir in /root/caddy /opt/caddy; do
