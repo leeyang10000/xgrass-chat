@@ -136,7 +136,9 @@ export class ServerClient {
     this.bearer = options.bearer ?? null;
     this.csrf = options.csrf ?? null;
     this.useCookies = options.useCookies ?? true;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    // Browser `fetch` must keep Window as `this`. Calling the unbound function as
+    // `this.fetchImpl(...)` throws "Failed to execute 'fetch' on 'Window': Illegal invocation".
+    this.fetchImpl = (options.fetchImpl ?? globalThis.fetch).bind(globalThis);
   }
 
   setBaseUrl(raw: string | undefined): void {
