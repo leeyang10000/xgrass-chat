@@ -213,20 +213,24 @@ struct CredentialsRequest {
     client: Option<String>,
 }
 
-fn issue_web_or_desktop_session(state: &ServerState, user: &User, desktop: bool) -> Response {
+async fn issue_web_or_desktop_session(state: &ServerState, user: &User, desktop: bool) -> Response {
     let csrf = if desktop {
         None
     } else {
         Some(random_token("xcs_"))
     };
-    let (token, session_id, expires_at) = match state.store.create_session(
-        &user.id,
-        "session",
-        None,
-        &[],
-        SESSION_TTL_SECS,
-        csrf.as_deref(),
-    ) {
+    let (token, session_id, expires_at) = match state
+        .store
+        .create_session(
+            &user.id,
+            "session",
+            None,
+            &[],
+            SESSION_TTL_SECS,
+            csrf.as_deref(),
+        )
+        .await
+    {
         Ok(value) => value,
         Err(error) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
@@ -287,7 +291,7 @@ async fn register(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "hash_error", &error)
         }
     };
-    let user = match state.store.create_user(&email, &hash) {
+    let user = match state.store.create_user(&email, &hash).await {
         Ok(user) => user,
         Err(error) if error.starts_with("email_taken") => {
             return error_response(StatusCode::CONFLICT, "email_taken", &error)
@@ -300,7 +304,7 @@ async fn register(
     if !desktop {
         state.rate.reset(&rate_key);
     }
-    issue_web_or_desktop_session(&state, &user, desktop)
+    issue_web_or_desktop_session(&state, &user, desktop).await
 }
 
 async fn login(
@@ -317,7 +321,7 @@ async fn login(
             "too many login attempts; wait a few minutes and retry",
         );
     }
-    let found = match state.store.find_user_by_email(&request.email) {
+    let found = match state.store.find_user_by_email(&request.email).await {
         Ok(found) => found,
         Err(error) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
@@ -341,11 +345,15 @@ async fn login(
     }
     state.rate.reset(&rate_key);
     let desktop = wants_desktop_client(request.client.as_deref(), &headers);
-    issue_web_or_desktop_session(&state, &user, desktop)
+    issue_web_or_desktop_session(&state, &user, desktop).await
 }
 
 async fn logout(State(state): State<ServerState>, user: AuthUser) -> Response {
-    if let Err(error) = state.store.revoke_by_id_any_user(&user.session.session_id) {
+    if let Err(error) = state
+        .store
+        .revoke_by_id_any_user(&user.session.session_id)
+        .await
+    {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error);
     }
     let mut response = json_no_store(json!({ "ok": true }));
@@ -356,7 +364,7 @@ async fn logout(State(state): State<ServerState>, user: AuthUser) -> Response {
 }
 
 async fn me(State(state): State<ServerState>, user: AuthUser) -> Response {
-    match state.store.get_user(&user.session.user_id) {
+    match state.store.get_user(&user.session.user_id).await {
         Ok(Some(account)) => json_no_store(json!({
             "user": user_json(&account),
             "session": {
@@ -433,14 +441,18 @@ async fn create_pat(
         );
     }
     let ttl = days * 24 * 60 * 60;
-    let (token, id, expires_at) = match state.store.create_session(
-        &user.session.user_id,
-        "pat",
-        Some(&name),
-        &scopes,
-        ttl,
-        None,
-    ) {
+    let (token, id, expires_at) = match state
+        .store
+        .create_session(
+            &user.session.user_id,
+            "pat",
+            Some(&name),
+            &scopes,
+            ttl,
+            None,
+        )
+        .await
+    {
         Ok(value) => value,
         Err(error) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
@@ -468,7 +480,7 @@ async fn list_pats(State(state): State<ServerState>, user: AuthUser) -> Response
             "PAT metadata requires a user session",
         );
     }
-    match state.store.list_pats(&user.session.user_id) {
+    match state.store.list_pats(&user.session.user_id).await {
         Ok(tokens) => json_no_store(json!({ "tokens": tokens })),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
     }
@@ -486,7 +498,7 @@ async fn delete_pat(
             "revoking a PAT requires a user session",
         );
     }
-    match state.store.revoke_pat(&user.session.user_id, &id) {
+    match state.store.revoke_pat(&user.session.user_id, &id).await {
         Ok(_) => json_no_store(json!({ "ok": true })),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
     }
@@ -518,6 +530,7 @@ async fn enroll_harness(
     match state
         .store
         .enroll_harness(&request.harness_id, &request.name, &request.enroll_code)
+        .await
     {
         Ok((harness, device_credential)) => json_no_store(json!({
             "harness_id": harness.id,
@@ -534,6 +547,9 @@ async fn enroll_harness(
             "harness_already_enrolled",
             "this harness id is already bound; an administrator must rebind it locally",
         ),
+        Err(EnrollError::Store(error)) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
     }
 }
 
@@ -572,7 +588,7 @@ async fn sync_harness(
             "missing harness device credential",
         );
     };
-    let harness = match state.store.authenticate_harness(&token) {
+    let harness = match state.store.authenticate_harness(&token).await {
         Ok(Some(harness)) => harness,
         Ok(None) => {
             return error_response(
@@ -585,13 +601,17 @@ async fn sync_harness(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
-    let outcome = match state.store.sync_harness(
-        &harness,
-        &request.harness_id,
-        &request.name,
-        request.revision,
-        &request.keys,
-    ) {
+    let outcome = match state
+        .store
+        .sync_harness(
+            &harness,
+            &request.harness_id,
+            &request.name,
+            request.revision,
+            &request.keys,
+        )
+        .await
+    {
         Ok(outcome) => outcome,
         Err(SyncError::Forbidden) => {
             return error_response(
@@ -635,7 +655,7 @@ async fn sync_harness(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
-    let frp: Option<FrpIssued> = match state.store.issue_frp(&harness.id, &state.frp) {
+    let frp: Option<FrpIssued> = match state.store.issue_frp(&harness.id, &state.frp).await {
         Ok(issued) => issued,
         Err(error) => {
             tracing::warn!("issue FRP config for {}: {error}", harness.id);
@@ -683,7 +703,7 @@ async fn claim_key(
             "api_key is required",
         );
     }
-    match state.store.claim_key(&user.session.user_id, api_key) {
+    match state.store.claim_key(&user.session.user_id, api_key).await {
         Ok(key) => json_no_store(json!({ "key": key })),
         Err(ClaimError::NotFound) => error_response(
             StatusCode::NOT_FOUND,
@@ -709,14 +729,14 @@ async fn list_keys(State(state): State<ServerState>, user: AuthUser) -> Response
             "this credential cannot read claimed keys",
         );
     }
-    match state.store.list_user_keys(&user.session.user_id) {
+    match state.store.list_user_keys(&user.session.user_id).await {
         Ok(keys) => json_no_store(json!({ "keys": keys })),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
     }
 }
 
 async fn frp_plugin(State(state): State<ServerState>, Json(request): Json<Value>) -> Response {
-    let response = handle_frp_plugin(&state.store, &request);
+    let response = handle_frp_plugin(&state.store, &request).await;
     json_no_store(response)
 }
 

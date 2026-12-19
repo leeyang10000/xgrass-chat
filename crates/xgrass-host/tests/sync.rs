@@ -1,15 +1,21 @@
 //! End-to-end Harness <-> Server enrollment and sync checks with isolated data
 //! directories. Covers offline edits and restart convergence.
 
+#[path = "../../xgrass-server/tests/support/mod.rs"]
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use support::with_mysql_database;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use xgrass_host::ReadyInfo;
-use xgrass_server::{start_server, FrpServerConfig, ServerOptions};
+use xgrass_server::store::ServerStore;
+use xgrass_server::{start_server_with_store, FrpServerConfig, ServerOptions};
 
 struct RunningChild {
     child: Child,
@@ -59,6 +65,9 @@ async fn spawn_harness(
         .env_remove("PORT")
         .env_remove("XGRASS_PORT")
         .env_remove("XGRASS_HARNESS_PORT")
+        .env_remove("XGRASS_TEST_MYSQL_ADMIN_URL")
+        .env_remove("XGRASS_SERVER_DATABASE_URL")
+        .env_remove("XGRASS_SERVER_MASTER_KEY_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -109,19 +118,29 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn host_enrolls_syncs_claims_and_converges_after_offline_restart() {
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart() {
+    with_mysql_database(|db| async move {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("harness-home");
     let server_data = temp.path().join("server-data");
     let manage_token = "manage_sync_token_0123456789abcdef0123456789";
 
-    let server = start_server(ServerOptions {
-        port: Some(0),
-        data_dir: Some(server_data.clone()),
-        ui_dir: None,
-        frp: Some(FrpServerConfig::default()),
-        ..Default::default()
-    })
+    let store = Arc::new(
+        ServerStore::open_url(db.url(), &server_data)
+            .await
+            .unwrap(),
+    );
+    let server = start_server_with_store(
+        ServerOptions {
+            port: Some(0),
+            data_dir: Some(server_data.clone()),
+            ui_dir: None,
+            frp: Some(FrpServerConfig::default()),
+            ..Default::default()
+        },
+        store,
+    )
     .await
     .unwrap();
     let server_port = server.port;
@@ -143,7 +162,7 @@ async fn host_enrolls_syncs_claims_and_converges_after_offline_restart() {
 
     let (running, ready) = spawn_harness(&home, manage_token, &server_base).await;
     let harness_base = format!("http://127.0.0.1:{}", ready.port);
-    let (code, _) = server.state.store.issue_enroll_code(120).unwrap();
+    let (code, _) = server.state.store.issue_enroll_code(120).await.unwrap();
     let response = http
         .post(format!("{harness_base}/api/node/enroll"))
         .bearer_auth(manage_token)
@@ -249,14 +268,19 @@ async fn host_enrolls_syncs_claims_and_converges_after_offline_restart() {
         .unwrap();
     assert_eq!(response.status(), 200);
 
-    // Restart server on the same data dir; harness retries and converges.
-    let server = start_server(ServerOptions {
-        port: Some(server_port),
-        data_dir: Some(server_data),
-        ui_dir: None,
-        frp: Some(FrpServerConfig::default()),
-        ..Default::default()
-    })
+    // Restart server on the same database and master key directory, reopening
+    // a fresh connection pool; harness retries and converges.
+    let store = Arc::new(ServerStore::open_url(db.url(), &server_data).await.unwrap());
+    let server = start_server_with_store(
+        ServerOptions {
+            port: Some(server_port),
+            data_dir: Some(server_data),
+            ui_dir: None,
+            frp: Some(FrpServerConfig::default()),
+            ..Default::default()
+        },
+        store,
+    )
     .await
     .unwrap();
     let server_base = format!("http://127.0.0.1:{}", server.port);
@@ -275,24 +299,38 @@ async fn host_enrolls_syncs_claims_and_converges_after_offline_restart() {
         },
     )
     .await;
-    let response = http
-        .get(format!("{server_base}/v1/keys"))
-        .bearer_auth(&user_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let body = response.json::<Value>().await.unwrap();
-    let offline_listed = body["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|key| key["id"] == offline_id.as_str())
-        .expect("offline key listed after claim");
-    assert_eq!(offline_listed["name"], "Offline Renamed");
-    assert_eq!(offline_listed["token"], offline_token);
+    // A pending pre-restart request may carry the earlier offline snapshot;
+    // wait for the renamed revision to converge before asserting the final row.
+    wait_for(
+        "offline key renamed and converged after restart",
+        Duration::from_secs(15),
+        || async {
+            let response = http
+                .get(format!("{server_base}/v1/keys"))
+                .bearer_auth(&user_token)
+                .send()
+                .await
+                .unwrap();
+            if response.status() != 200 {
+                return false;
+            }
+            let body = response.json::<Value>().await.unwrap();
+            body["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| {
+                    key["id"] == offline_id.as_str()
+                        && key["name"] == "Offline Renamed"
+                        && key["token"] == offline_token.as_str()
+                })
+        },
+    )
+    .await;
     // Node still has local history/settings database tables after restart.
     assert!(home.join("data/xgrass.db").exists());
     running.stop().await;
     server.stop().await;
+    })
+    .await;
 }

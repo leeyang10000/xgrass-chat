@@ -153,8 +153,12 @@ not be presented as a working public deployment until the gate above passes.
    admission fails with per-node credentials.
    In Docker the plugin address is `server:3100` on the internal compose network;
    in bare metal keep 3100 on loopback/private network.
-4. Server environment (experimental; keep disabled until gate passes):
+4. Server environment (experimental; keep disabled until gate passes). The
+   Server control plane now requires MySQL 8.4 via `XGRASS_SERVER_DATABASE_URL`
+   (pre-created database/account) and keeps `server-master.key` as a separate
+   file key; see `docs/docker-deploy.md` for schema/backup details:
    ```text
+   XGRASS_SERVER_DATABASE_URL=mysql://xgrass:<url-safe-password>@127.0.0.1:3306/xgrass_chat
    XGRASS_FRP_ENABLED=0   # default; set 1 only after the compatibility gate is fixed and re-tested
    XGRASS_FRP_ADDR=frps.example.com:7000
    XGRASS_FRP_NODE_DOMAIN_SUFFIX=nodes.example.com

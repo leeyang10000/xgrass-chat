@@ -123,7 +123,14 @@ pub async fn start_server(options: ServerOptions) -> Result<RunningServer, Strin
         Some(dir) => dir,
         None => default_data_dir()?,
     };
-    let store = Arc::new(ServerStore::open(&data_dir)?);
+    let store = Arc::new(ServerStore::open(&data_dir).await?);
+    start_server_with_store(options, store).await
+}
+
+pub async fn start_server_with_store(
+    options: ServerOptions,
+    store: Arc<ServerStore>,
+) -> Result<RunningServer, String> {
     let port = resolve_port(options.port)?;
     let bind_ip = resolve_bind(options.bind)?;
     let addr = SocketAddr::new(bind_ip, port);

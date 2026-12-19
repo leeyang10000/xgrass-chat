@@ -212,6 +212,7 @@ impl FromRequestParts<ServerState> for AuthUser {
             let session = state
                 .store
                 .find_session(&token)
+                .await
                 .map_err(|error| {
                     error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
                 })?
@@ -237,6 +238,7 @@ impl FromRequestParts<ServerState> for AuthUser {
         let session = state
             .store
             .find_session(&token)
+            .await
             .map_err(|error| {
                 error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
             })?

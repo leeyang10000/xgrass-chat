@@ -22,6 +22,8 @@ FRPS_IMAGE="${IMAGE_PREFIX}/xgrass-frps:${IMAGE_TAG}"
 HARNESS_IMAGE="${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}"
 CADDY_IMAGE="caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 SMOKE_TOKEN="smoke-only-frps-token-not-a-secret"
+SMOKE_DB_ROOT_PASSWORD="smoke-root-only-not-secret-9f3a7c1e"
+SMOKE_DB_PASSWORD="smoke-app-only-not-secret-7c2b4d8e"
 
 ACR_PREFIX="crpi-svs732k3iy8l4cmx.cn-shenzhen.personal.cr.aliyuncs.com/xgrass"
 ACR_TAG="1a2b3c4"
@@ -58,6 +60,8 @@ ENV_CTL_PROD_OVERRIDE="$TMP_DIR/env.control.prod.override"
 ENV_CTL_PROD_FRP="$TMP_DIR/env.control.prod.frp"
 ENV_NODE_PROD="$TMP_DIR/env.node.prod"
 ENV_MISSING_TAG="$TMP_DIR/env.missing-tag"
+ENV_MISSING_ROOT_PW="$TMP_DIR/env.missing-root-password"
+ENV_MISSING_APP_PW="$TMP_DIR/env.missing-app-password"
 ENV_CTL="$TMP_DIR/env.control"
 ENV_NODE="$TMP_DIR/env.node"
 PROD_CTL_JSON="$TMP_DIR/prod-control.json"
@@ -69,6 +73,7 @@ CI_CTL_JSON="$TMP_DIR/ci-control.json"
 CI_NODE_JSON="$TMP_DIR/ci-node.json"
 
 CTL_PROJECT="xgrass-smoke-ctl-$$-$RANDOM"
+MYSQL_REBUILD_PROJECT="xgrass-smoke-mysql-$$-$RANDOM"
 NODE_PROJECT="xgrass-smoke-node-$$-$RANDOM"
 VOL_CHECK="xgrass-smoke-vol-check-$$-$RANDOM"
 VOL_OFFLINE="xgrass-smoke-vol-offline-$$-$RANDOM"
@@ -81,7 +86,7 @@ CI_CONTROL_HTTP_PORT=$((PORT_BASE + 0))
 CI_FRP_BIND_PORT=$((PORT_BASE + 1))
 CI_FRP_HTTPS_PORT=$((PORT_BASE + 2))
 
-REDACT_EXPR='s/(xgd_|xfrp_|xgs_|xg_|xe_|xp_|xgb_)[A-Za-z0-9_-]+/\1<redacted>/g; s/(Bearer )[A-Za-z0-9_.-]+/\1<redacted>/g'
+REDACT_EXPR='s/(xgd_|xfrp_|xgs_|xg_|xe_|xp_|xgb_)[A-Za-z0-9_-]+/\1<redacted>/g; s/(Bearer )[A-Za-z0-9_.-]+/\1<redacted>/g; s#mysql://[^[:space:]]+#mysql://<redacted>#g; s/(MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD)=[^[:space:]]+/\1=<redacted>/g'
 
 # Run Compose without inheriting CI/parent shell overrides so --env-file is the
 # only source of image/compose variables.
@@ -91,6 +96,7 @@ compose_clean() {
       FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
       XGRASS_ALLOWED_ORIGINS XGRASS_FRP_ENABLED XGRASS_FRP_ADDR XGRASS_FRP_NODE_DOMAIN_SUFFIX \
       XGRASS_FRP_PUBLIC_SCHEME XGRASS_FRPS_AUTH_TOKEN XGRASS_SERVER_URL XGRASS_TLS_CERT XGRASS_TLS_KEY \
+      MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
       CI_CONTROL_HTTP_PORT CI_FRP_BIND_PORT CI_FRP_HTTPS_PORT \
       CADDY_EMAIL CADDY_IMAGE CHAT_WEB_SITE CHAT_API_SITE CHAT_UPSTREAM XGRASS_UPSTREAM
     docker compose "$@"
@@ -98,6 +104,10 @@ compose_clean() {
 }
 control() {
   compose_clean -p "$CTL_PROJECT" --env-file "$ENV_CTL" \
+    -f deploy/docker/compose.control.yaml -f deploy/docker/compose.ci.yaml "$@"
+}
+mysql_rebuild() {
+  compose_clean -p "$MYSQL_REBUILD_PROJECT" --env-file "$ENV_CTL" \
     -f deploy/docker/compose.control.yaml -f deploy/docker/compose.ci.yaml "$@"
 }
 node_stack() {
@@ -153,39 +163,84 @@ function noBuild(configValue) {
     ok(!svc.build, `service ${name} must not define build in compose`);
   }
 }
+function assertMysqlWiring(server, expectedMysqlImage, appPassword, rootPassword) {
+  const mysql = service('mysql');
+  eq(mysql.image, expectedMysqlImage, 'mysql image');
+  ok(!mysql.ports || mysql.ports.length === 0, 'mysql must not publish host ports');
+  eq(Object.keys(mysql.networks || {}).join(','), 'control', 'mysql networks must be only control');
+  ok(!Object.prototype.hasOwnProperty.call(mysql.networks || {}, 'proxy'), 'mysql must not attach to proxy');
+  eq(String(mysql.restart), 'unless-stopped', 'mysql restart policy');
+  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'server_data'), 'server_data volume preserved');
+  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'mysql_data'), 'mysql_data volume missing');
+  const mysqlMounts = (mysql.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
+  ok(mysqlMounts.some(v => v.includes('mysql_data') && v.includes('/var/lib/mysql')), 'mysql_data must mount at /var/lib/mysql');
+  const serverMounts = (server.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
+  ok(serverMounts.some(v => v.includes('server_data') && v.includes('/data')), 'server_data must mount at /data');
+  const mysqlEnv = mysql.environment || {};
+  eq(String(mysqlEnv.MYSQL_DATABASE), 'xgrass_chat', 'mysql database name');
+  eq(String(mysqlEnv.MYSQL_USER), 'xgrass', 'mysql application user');
+  ok(String(mysqlEnv.MYSQL_ROOT_PASSWORD) === rootPassword, 'mysql root password must come from environment');
+  ok(String(mysqlEnv.MYSQL_PASSWORD) === appPassword, 'mysql application password must come from environment');
+  const healthTest = (mysql.healthcheck && mysql.healthcheck.test) || [];
+  const healthText = Array.isArray(healthTest) ? healthTest.join(' ') : String(healthTest);
+  ok(healthText.includes('127.0.0.1') && healthText.includes('SELECT 1') && healthText.includes('xgrass_chat'), 'mysql healthcheck must query application database over local TCP');
+  ok(healthText.includes('MYSQL_USER') && healthText.includes('MYSQL_PASSWORD'), 'mysql healthcheck must use container application credentials');
+  ok(server.depends_on && server.depends_on.mysql && server.depends_on.mysql.condition === 'service_healthy', 'server must depend on healthy mysql');
+  ok(!server.ports || server.ports.length === 0, 'server must not publish host ports');
+  const env = server.environment || {};
+  ok(!Object.prototype.hasOwnProperty.call(env, 'MYSQL_ROOT_PASSWORD'), 'server must not expose MYSQL_ROOT_PASSWORD');
+  ok(!Object.prototype.hasOwnProperty.call(env, 'MYSQL_PASSWORD'), 'server must not expose MYSQL_PASSWORD');
+  ok(!JSON.stringify(env).includes(rootPassword), 'server environment must not contain root password');
+  ok(env.XGRASS_SERVER_DATABASE_URL === `mysql://xgrass:${appPassword}@mysql:3306/xgrass_chat`, 'server database URL must target xgrass_chat via mysql service');
+  eq(env.XGRASS_ALLOWED_ORIGINS, 'https://chat.xgrass.top', 'allowed origins');
+}
 
-if (mode === 'prod-ctl') {
-  const [prefix, tag] = args;
+function assertProdCommon(prefix, tag, modeLabel, appPassword, rootPassword) {
+  const server = service('server');
   eq(config.name, 'xgrass-control', 'project name');
   ok(!('caddy' in (config.services || {})), 'caddy service must be removed');
-  const server = service('server');
-  eq(server.image, `${prefix}/xgrass-chat-server:${tag}`, 'server image');
-  ok(!server.ports || server.ports.length === 0, 'server must not publish host ports');
+  eq(server.image, `${prefix}/xgrass-chat-server:${tag}`, `${modeLabel} server image`);
   ok(server.networks && Object.prototype.hasOwnProperty.call(server.networks, 'control'), 'server must join control network');
   ok(server.networks && Object.prototype.hasOwnProperty.call(server.networks, 'proxy'), 'server must join proxy network');
   ok(((server.networks.proxy || {}).aliases || []).includes('xgrass-chat-server'), 'server proxy alias xgrass-chat-server');
   ok(config.networks && Object.prototype.hasOwnProperty.call(config.networks, 'proxy'), 'top-level proxy network missing');
   eq(config.networks.proxy.external, true, 'proxy network must be external');
   eq(config.networks.proxy.name, 'proxy', 'proxy network external name');
-  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'server_data'), 'server_data volume preserved');
   ok(!('caddy_data' in config.volumes) && !('caddy_config' in config.volumes), 'caddy volumes must be removed');
-  const volumes = (server.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
-  ok(volumes.some(v => v.includes('server_data') && v.includes('/data')), 'server_data must mount at /data');
   if (config.services.frps) {
     eq(config.services.frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
   }
-  eq(collectPorts().length, 0, 'default control stack must publish no host ports');
   noBuild(config);
-  const env = server.environment || {};
-  eq(env.XGRASS_ALLOWED_ORIGINS, 'https://chat.xgrass.top', 'allowed origins');
+  const expectedMysql = modeLabel === 'base' ? 'mysql:8.4' : `${prefix}/mysql:8.4`;
+  assertMysqlWiring(server, expectedMysql, appPassword, rootPassword);
+}
+
+if (mode === 'prod-ctl-base') {
+  const [prefix, tag, appPassword, rootPassword] = args;
+  assertProdCommon(prefix, tag, 'base', appPassword, rootPassword);
+  eq(collectPorts().length, 0, 'default control stack must publish no host ports');
+  const env = service('server').environment || {};
   eq(String(env.XGRASS_FRP_ENABLED), '0', 'FRP must default off');
 }
 
+else if (mode === 'prod-ctl-acr') {
+  const [prefix, tag, appPassword, rootPassword] = args;
+  assertProdCommon(prefix, tag, 'acr', appPassword, rootPassword);
+  eq(collectPorts().length, 0, 'default ACR control stack must publish no host ports');
+  const env = service('server').environment || {};
+  eq(String(env.XGRASS_FRP_ENABLED), '0', 'FRP must default off');
+}
+
+else if (mode === 'prod-ctl-acr-override') {
+  const [prefix, tag, appPassword, rootPassword] = args;
+  assertProdCommon(prefix, tag, 'acr-override', appPassword, rootPassword);
+  eq(collectPorts().length, 0, 'ACR override control stack must publish no host ports');
+  ok(!service('server').image.includes('/xgrass-server:'), 'ACR overlay must ignore SERVER_IMAGE_NAME override');
+}
+
 else if (mode === 'prod-frp') {
-  const [prefix, tag, frpIp] = args;
-  eq(config.name, 'xgrass-control', 'project name');
-  ok(!('caddy' in (config.services || {})), 'caddy service must be removed');
-  eq(service('server').image, `${prefix}/xgrass-chat-server:${tag}`, 'server image');
+  const [prefix, tag, frpIp, appPassword, rootPassword] = args;
+  assertProdCommon(prefix, tag, 'frp', appPassword, rootPassword);
   const frps = service('frps');
   eq(frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
   ok((frps.profiles || []).includes('frp'), 'frps must use frp profile');
@@ -195,7 +250,6 @@ else if (mode === 'prod-frp') {
   ok(ports.some(p => p.target === 7000 && p.published === '7000'), 'frps missing 7000:7000 mapping');
   ok(ports.some(p => p.target === 8443 && p.published === '443'), 'frps missing 443:8443 mapping');
   ok(!ports.some(p => p.service !== 'frps'), 'non-frps service published a port');
-  noBuild(config);
 }
 
 else if (mode === 'node') {
@@ -213,7 +267,7 @@ else if (mode === 'node') {
 }
 
 else if (mode === 'ci') {
-  const [serverImage, frpsImage, caddyImage, httpPort, frpBindPort, frpHttpsPort] = args;
+  const [serverImage, frpsImage, caddyImage, httpPort, frpBindPort, frpHttpsPort, appPassword, rootPassword] = args;
   ok(!('caddy_data' in (config.volumes || {})) && !('caddy_config' in (config.volumes || {})), 'CI must not define caddy volumes');
   const server = service('server');
   const caddy = service('caddy');
@@ -238,6 +292,7 @@ else if (mode === 'ci') {
   ok(hasPort('frps', 7000, frpBindPort), 'frps control loopback port missing');
   ok(hasPort('frps', 8443, frpHttpsPort), 'frps HTTPS loopback port missing');
   ok(!ports.some(p => p.service === 'server'), 'CI server must not publish host ports');
+  ok(!ports.some(p => p.service === 'mysql'), 'CI mysql must not publish host ports');
   eq(caddy.depends_on && caddy.depends_on.server && caddy.depends_on.server.condition, 'service_healthy', 'caddy must depend on healthy server');
   eq(Object.keys(caddy.networks || {}).join(','), 'control', 'CI caddy networks must be only control');
   const env = caddy.environment || {};
@@ -249,6 +304,7 @@ else if (mode === 'ci') {
   ok(mounts.some(v => v.includes('Caddyfile.site') && v.includes('/etc/caddy/Caddyfile.site')), 'CI caddy must mount Caddyfile.site');
   eq((caddy.ports || []).length, 1, 'CI caddy must have exactly one port mapping');
   ok((frps.profiles || []).includes('frp'), 'CI frps must use frp profile');
+  assertMysqlWiring(server, 'mysql:8.4', appPassword, rootPassword);
   noBuild(config);
 }
 
@@ -280,6 +336,8 @@ cleanup() {
     printf '[docker-smoke] FAILED (exit %s); sanitized diagnostics:\n' "$status" >&2
     control ps 2>/dev/null | sed -E "$REDACT_EXPR" | tail -n 20 >&2
     control logs --no-color --tail=40 2>/dev/null | sed -E "$REDACT_EXPR" | tail -n 80 >&2
+    mysql_rebuild ps 2>/dev/null | sed -E "$REDACT_EXPR" | tail -n 20 >&2
+    mysql_rebuild logs --no-color --tail=40 2>/dev/null | sed -E "$REDACT_EXPR" | tail -n 80 >&2
     if [ -f "$ENV_NODE" ]; then
       node_stack ps 2>/dev/null | sed -E "$REDACT_EXPR" | tail -n 20 >&2
       node_stack logs --no-color --tail=40 2>/dev/null | sed -E "$REDACT_EXPR" | tail -n 80 >&2
@@ -290,6 +348,7 @@ cleanup() {
   done
   if [ -f "$ENV_CTL" ]; then
     control --profile frp down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
+    mysql_rebuild down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
   fi
   if [ -f "$ENV_NODE" ]; then
     node_stack down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
@@ -392,6 +451,8 @@ say "validating compose configuration and overrides"
 cat >"$ENV_CTL_PROD" <<EOF
 IMAGE_PREFIX=${ACR_PREFIX}
 IMAGE_TAG=${ACR_TAG}
+MYSQL_ROOT_PASSWORD=${SMOKE_DB_ROOT_PASSWORD}
+MYSQL_PASSWORD=${SMOKE_DB_PASSWORD}
 XGRASS_ALLOWED_ORIGINS=https://chat.xgrass.top
 XGRASS_FRP_ENABLED=0
 XGRASS_FRP_ADDR=frps.example.com:7000
@@ -405,6 +466,8 @@ cat >>"$ENV_CTL_PROD_FRP" <<EOF
 FRP_IP=127.0.0.2
 XGRASS_FRPS_AUTH_TOKEN=${SMOKE_TOKEN}
 EOF
+grep -v '^MYSQL_ROOT_PASSWORD=' "$ENV_CTL_PROD" >"$ENV_MISSING_ROOT_PW"
+grep -v '^MYSQL_PASSWORD=' "$ENV_CTL_PROD" >"$ENV_MISSING_APP_PW"
 cat >"$ENV_NODE_PROD" <<EOF
 IMAGE_PREFIX=${ACR_PREFIX}
 IMAGE_TAG=${ACR_TAG}
@@ -415,6 +478,8 @@ XGRASS_TLS_KEY=/etc/xgrass/certs/node.key
 EOF
 cat >"$ENV_MISSING_TAG" <<EOF
 IMAGE_PREFIX=${ACR_PREFIX}
+MYSQL_ROOT_PASSWORD=${SMOKE_DB_ROOT_PASSWORD}
+MYSQL_PASSWORD=${SMOKE_DB_PASSWORD}
 XGRASS_ALLOWED_ORIGINS=https://chat.xgrass.top
 EOF
 
@@ -423,20 +488,20 @@ compose_clean --env-file "$ENV_CTL_PROD" \
   -f deploy/docker/compose.control.yaml config -q
 compose_clean --env-file "$ENV_CTL_PROD" \
   -f deploy/docker/compose.control.yaml config --format json >"$PROD_CTL_JSON"
-node_config_check prod-ctl "$PROD_CTL_JSON" "$ACR_PREFIX" "$ACR_TAG"
+node_config_check prod-ctl-base "$PROD_CTL_JSON" "$ACR_PREFIX" "$ACR_TAG" "$SMOKE_DB_PASSWORD" "$SMOKE_DB_ROOT_PASSWORD"
 
 compose_clean --env-file "$ENV_CTL_PROD" \
   -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
 compose_clean --env-file "$ENV_CTL_PROD" \
   -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config --format json >"$PROD_CTL_ACR_JSON"
-node_config_check prod-ctl "$PROD_CTL_ACR_JSON" "$ACR_PREFIX" "$ACR_TAG"
+node_config_check prod-ctl-acr "$PROD_CTL_ACR_JSON" "$ACR_PREFIX" "$ACR_TAG" "$SMOKE_DB_PASSWORD" "$SMOKE_DB_ROOT_PASSWORD"
 
 # ACR overlay must ignore a local SERVER_IMAGE_NAME override.
 compose_clean --env-file "$ENV_CTL_PROD_OVERRIDE" \
   -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
 compose_clean --env-file "$ENV_CTL_PROD_OVERRIDE" \
   -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config --format json >"$PROD_CTL_OVERRIDE_JSON"
-node_config_check prod-ctl "$PROD_CTL_OVERRIDE_JSON" "$ACR_PREFIX" "$ACR_TAG"
+node_config_check prod-ctl-acr-override "$PROD_CTL_OVERRIDE_JSON" "$ACR_PREFIX" "$ACR_TAG" "$SMOKE_DB_PASSWORD" "$SMOKE_DB_ROOT_PASSWORD"
 
 # FRP host port overlay requires FRP_IP; missing IP must fail.
 expect_config_fail "control+acr+frp without FRP_IP" \
@@ -449,7 +514,7 @@ compose_clean --env-file "$ENV_CTL_PROD_FRP" \
 compose_clean --env-file "$ENV_CTL_PROD_FRP" \
   -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml \
   -f deploy/docker/compose.frp.yaml --profile frp config --format json >"$PROD_CTL_FRP_JSON"
-node_config_check prod-frp "$PROD_CTL_FRP_JSON" "$ACR_PREFIX" "$ACR_TAG" "127.0.0.2"
+node_config_check prod-frp "$PROD_CTL_FRP_JSON" "$ACR_PREFIX" "$ACR_TAG" "127.0.0.2" "$SMOKE_DB_PASSWORD" "$SMOKE_DB_ROOT_PASSWORD"
 
 # Required IMAGE_TAG must fail for base control, ACR overlay and node.
 expect_config_fail "base control without IMAGE_TAG" \
@@ -461,6 +526,20 @@ expect_config_fail "control+acr without IMAGE_TAG" \
 expect_config_fail "node without IMAGE_TAG" \
   compose_clean --env-file "$ENV_MISSING_TAG" \
   -f deploy/docker/compose.node.yaml config -q
+
+# Both MySQL passwords are required; each negative only omits its target var.
+expect_config_fail "base control without MYSQL_ROOT_PASSWORD" \
+  compose_clean --env-file "$ENV_MISSING_ROOT_PW" \
+  -f deploy/docker/compose.control.yaml config -q
+expect_config_fail "base control without MYSQL_PASSWORD" \
+  compose_clean --env-file "$ENV_MISSING_APP_PW" \
+  -f deploy/docker/compose.control.yaml config -q
+expect_config_fail "control+acr without MYSQL_ROOT_PASSWORD" \
+  compose_clean --env-file "$ENV_MISSING_ROOT_PW" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
+expect_config_fail "control+acr without MYSQL_PASSWORD" \
+  compose_clean --env-file "$ENV_MISSING_APP_PW" \
+  -f deploy/docker/compose.control.yaml -f deploy/docker/compose.acr.yaml config -q
 
 # Node production config.
 compose_clean --env-file "$ENV_NODE_PROD" \
@@ -474,6 +553,8 @@ cat >"$ENV_CTL" <<EOF
 IMAGE_PREFIX=${IMAGE_PREFIX}
 IMAGE_TAG=${IMAGE_TAG}
 SERVER_IMAGE_NAME=xgrass-server
+MYSQL_ROOT_PASSWORD=${SMOKE_DB_ROOT_PASSWORD}
+MYSQL_PASSWORD=${SMOKE_DB_PASSWORD}
 XGRASS_ALLOWED_ORIGINS=https://chat.xgrass.top
 XGRASS_FRP_ENABLED=0
 XGRASS_FRP_ADDR=frps.example.com:7000
@@ -499,7 +580,8 @@ control --profile frp config --format json >"$CI_CTL_JSON"
 node_stack config --format json >"$CI_NODE_JSON"
 node_config_check ci "$CI_CTL_JSON" \
   "$SERVER_IMAGE" "$FRPS_IMAGE" "$CADDY_IMAGE" \
-  "$CI_CONTROL_HTTP_PORT" "$CI_FRP_BIND_PORT" "$CI_FRP_HTTPS_PORT"
+  "$CI_CONTROL_HTTP_PORT" "$CI_FRP_BIND_PORT" "$CI_FRP_HTTPS_PORT" \
+  "$SMOKE_DB_PASSWORD" "$SMOKE_DB_ROOT_PASSWORD"
 node_config_check ci-node "$CI_NODE_JSON" "$HARNESS_IMAGE"
 
 # ---------------------------------------------------------------------------
@@ -557,17 +639,22 @@ docker volume rm "$VOL_CHECK" >/dev/null
 # ---------------------------------------------------------------------------
 # 3. Isolated control stack with frps profile and CI caddy, probes and recovery.
 # ---------------------------------------------------------------------------
-say "starting isolated control plane with frps profile and smoke caddy"
-control --profile frp up -d --wait --wait-timeout 120
+say "starting isolated control plane with MySQL, frps profile and smoke caddy"
+control --profile frp up -d --wait --wait-timeout 180
 server_cid="$(control ps -q server)"
+mysql_cid="$(control ps -q mysql)"
 caddy_cid="$(control ps -q caddy)"
 frps_cid="$(control ps -q frps)"
-[ -n "$server_cid" ] && [ -n "$caddy_cid" ] && [ -n "$frps_cid" ] || die "missing control containers"
+[ -n "$server_cid" ] && [ -n "$mysql_cid" ] && [ -n "$caddy_cid" ] && [ -n "$frps_cid" ] || die "missing control containers"
+wait_healthy "$mysql_cid" "mysql"
 [ "$(docker inspect --format '{{.State.Status}}' "$server_cid")" = "running" ] || die "server is not running"
 [ "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$server_cid")" = "healthy" ] || die "server is not healthy"
 [ "$(docker inspect --format '{{.State.Status}}' "$caddy_cid")" = "running" ] || die "caddy is not running"
 [ "$(docker inspect --format '{{.State.Status}}' "$frps_cid")" = "running" ] || die "frps is not running"
 [ -z "$(docker port "$server_cid" 2>/dev/null || true)" ] || die "server must not publish host ports"
+[ -z "$(docker port "$mysql_cid" 2>/dev/null || true)" ] || die "mysql must not publish host ports"
+control exec -T server sh -c 'test ! -e /data/server.db && test ! -e /data/server.db-wal && test ! -e /data/server.db-shm' \
+  || die "fresh server_data volume must not contain SQLite server.db files"
 net_ctl="${CTL_PROJECT}_control"
 wait_edge_ready
 
@@ -698,10 +785,20 @@ code="$(printf '%s' "$code_out" | grep -oE 'xe_[A-Za-z0-9_-]+' | head -n 1 || tr
 unset code_out
 [ -n "$code" ] || die "failed to obtain one-time enroll code"
 old_server_cid="$server_cid"
+old_mysql_cid="$mysql_cid"
+before_key_hash="$(control exec -T server sha256sum /data/server-master.key | awk '{print $1}')"
+[ -n "$before_key_hash" ] || die "server master key missing before recreate"
 control up -d --force-recreate --no-deps --wait --wait-timeout 120 server
 server_cid="$(control ps -q server)"
+mysql_cid="$(control ps -q mysql)"
 [ "$server_cid" != "$old_server_cid" ] || die "server was not recreated"
+[ "$mysql_cid" = "$old_mysql_cid" ] || die "mysql container must not change when recreating only server"
 wait_healthy "$server_cid" "recreated server"
+after_key_hash="$(control exec -T server sha256sum /data/server-master.key | awk '{print $1}')"
+[ "$after_key_hash" = "$before_key_hash" ] || die "server master key file content changed across recreate"
+unset before_key_hash after_key_hash
+control exec -T server sh -c 'test ! -e /data/server.db && test ! -e /data/server.db-wal && test ! -e /data/server.db-shm' \
+  || die "server_data volume must still not contain SQLite server.db files"
 persist_id="h_smoke_persist_$$"
 raw="$(printf '{"harness_id":"%s","name":"Smoke Persist","enroll_code":"%s"}' "$persist_id" "$code" | \
   docker run --rm -i --network "$net_ctl" --entrypoint curl "$SERVER_IMAGE" \
@@ -786,5 +883,39 @@ sleep 2
 [ "$(docker inspect --format '{{.State.Running}}' "$NODE_NAME")" = "true" ] || die "enrolled harness exited after startup"
 docker stop -t 10 "$NODE_NAME" >/dev/null
 [ "$(docker inspect --format '{{.State.ExitCode}}' "$NODE_NAME")" = "0" ] || die "enrolled harness did not stop cleanly on SIGINT"
+
+# ---------------------------------------------------------------------------
+# 6. MySQL volume-preserving recreate in a separate temporary project.
+# ---------------------------------------------------------------------------
+say "checking MySQL volume-preserving recreate and data retrieval in a temporary project"
+mysql_rebuild up -d --wait --wait-timeout 180 mysql server >/dev/null
+mysql_rebuild_server_cid="$(mysql_rebuild ps -q server)"
+mysql_rebuild_mysql_cid="$(mysql_rebuild ps -q mysql)"
+[ -n "$mysql_rebuild_server_cid" ] && [ -n "$mysql_rebuild_mysql_cid" ] || die "missing temporary MySQL rebuild containers"
+wait_healthy "$mysql_rebuild_mysql_cid" "temporary mysql"
+[ -z "$(docker port "$mysql_rebuild_mysql_cid" 2>/dev/null || true)" ] || die "temporary mysql must not publish host ports"
+mysql_rebuild exec -T server xgrass-server create-user --email persist@example.com --password 'smoke-password-123' >/dev/null \
+  || die "create-user before MySQL recreate failed"
+mysql_volume_before="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}' "$mysql_rebuild_mysql_cid")"
+[ -n "$mysql_volume_before" ] || die "temporary mysql data volume name missing"
+mysql_rebuild up -d --force-recreate --no-deps --wait --wait-timeout 180 mysql >/dev/null \
+  || die "force-recreate temporary mysql failed"
+mysql_rebuild_mysql_cid_after="$(mysql_rebuild ps -q mysql)"
+[ "$mysql_rebuild_mysql_cid_after" != "$mysql_rebuild_mysql_cid" ] || die "temporary mysql was not recreated"
+mysql_volume_after="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}' "$mysql_rebuild_mysql_cid_after")"
+[ "$mysql_volume_after" = "$mysql_volume_before" ] || die "temporary mysql data volume changed across recreate"
+mysql_rebuild up -d --force-recreate --no-deps --wait --wait-timeout 120 server >/dev/null \
+  || die "recreate server after MySQL recreate failed"
+rebuild_net="${MYSQL_REBUILD_PROJECT}_control"
+raw="$(docker run --rm --network "$rebuild_net" --entrypoint curl "$SERVER_IMAGE" \
+  --noproxy '*' -sS --max-time 10 -w $'\n__SMOKE_META__%{http_code}|%{content_type}' \
+  -X POST -H 'Content-Type: application/json' \
+  --data '{"email":"persist@example.com","password":"smoke-password-123","client":"desktop"}' \
+  http://server:3100/v1/auth/login)" || die "login after MySQL volume-preserving recreate failed"
+split_response "$raw"
+expect_json 200 "login after MySQL volume-preserving recreate"
+contains "$RESP_BODY" '"email":"persist@example.com"' "account data must survive MySQL volume-preserving recreate"
+unset raw RESP_BODY mysql_volume_before mysql_volume_after
+mysql_rebuild down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
 
 say "PASS: all Docker smoke assertions succeeded"

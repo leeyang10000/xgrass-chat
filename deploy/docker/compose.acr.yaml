@@ -3,6 +3,10 @@
 # IMAGE_PREFIX and IMAGE_TAG are intentionally required here as well (Compose
 # interpolates each file before merging, so the values must live in env files).
 services:
+  mysql:
+    # MySQL image is pinned by major version and does not follow the Server release tag.
+    image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/mysql:8.4
+
   server:
     # Fixed Chat-specific repository; cannot be overridden by SERVER_IMAGE_NAME.
     image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-chat-server:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}

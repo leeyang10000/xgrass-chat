@@ -154,3 +154,31 @@ GitHub Actions、未登录 ACR 或 SSH、未切换生产共享边缘、未停止
   `--profile frp` 未做真实端到端隧道/证书验收；共享 Caddy 占 `*:443` 的同机冲突
   也未改变。
 - 未在真实浏览器手工验证 Web 登录/CSRF 与节点登记 URL（仅本地 UI/断言与 HTTP 流程）。
+
+## 2026-12-20 Server MySQL 8.4 存储切换（本地验证）
+
+本轮仅将控制面 `xgrass-server` 切到 `sqlx 0.8` + MySQL 8.4，保留 `server-master.key` 文件主密钥与 Harness/Host/Core/App/inbox 的 SQLite WAL；未迁移旧 `server.db`，未 commit/push、未登录 ACR、未触发发布或操作线上库。以下结果仅证明本地隔离 Windows/Docker 环境。
+
+### 实际执行的命令与结果
+
+| 项目 | 命令/范围 | 结果 |
+|---|---|---|
+| 编译检查 | `cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets` | passed（仅原有 xgrass-core warnings） |
+| 依赖树 | `cargo tree --locked -p xgrass-server -e normal` | 无 `rusqlite`/SQLite 驱动；仅 Server 使用 sqlx MySQL/rustls |
+| 默认测试 | `cargo test --locked -p xgrass-server -p xgrass-host` | **21 passed / 0 failed / 12 ignored**（Server 11 ignored：store/frp 7 + api 4；Host sync 1 ignored）；CLI 无库负例与 help 离线运行通过 |
+| 真库测试发现 | `cargo test --locked -p xgrass-server mysql_ -- --ignored --list` | Server 11 例（store 5、FRP 2、API 4）；`cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --list` Host 1 例；分组无漏跑 |
+| 真库 Server | `cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2` | **11 passed / 0 failed**（空库重复打开、哨兵 server.db/WAL 未变、重开解密、缺/损坏密钥拒启、邮箱重音与 ID 大小写、过期/重放/同码同 ID 并发、认领竞争/重试、墓碑/owner、跨节点 token 冲突回滚、FRP 复用/碰撞/插件异常拒绝、PAT 重复撤销、HTTP 完整流程） |
+| 真库 Host sync | `cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1` | **1 passed**（同库同密钥目录两次启动重开池，离线 CRUD 与重启收敛） |
+| 格式/脚本/工作流 | touched Rust files `rustfmt --check`、`bash -n scripts/docker-smoke.sh`、`docker run ... actionlint ci.yml publish-server.yml`、`git diff --check` | passed |
+| 镜像构建 | 从当前源码 `docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false` 构建 `xgrass-local/xgrass-server:test`、`xgrass-frps:test`、`xgrass-harness:test` | 3 张成功；Dockerfile.server 使用 Rust 1.89.0 `--locked` 构建 Server；运行镜像非 root、无 MySQL 客户端运行库 |
+| Docker Compose/冒烟 | WSL Bash `IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`（MySQL 8.4 镜像本地） | **passed**：base/ACR/ACR+override/FRP/CI 预期镜像与双卷/挂载/网络/无 MySQL 宿主端口/依赖健康/应用库 URL/无 root 变量/健康检查断言；缺两种 MySQL 密码等负例；MySQL 健康、Server 重建 CID 变化且 MySQL CID 不变、主密钥哈希一致（不打印）、无 `server.db`、旧码登记成功；SIGINT、离线/在线 Harness、双域路由全部通过 |
+| 保卷重建 MySQL | smoke 内独立临时项目重建 MySQL 容器并重建 Server 后登录 | **passed**：MySQL CID 变化、数据卷不变、原账号登录 200 可取回数据；退出清理仅删除随机临时项目/卷 |
+| 隔离备份恢复演练 | 本地临时 MySQL 8.4 + 隔离 network/volume：`create-user` 后 `mysqldump --single-transaction --no-tablespaces --routines --events --triggers`（8299 bytes）→ 导入空目标库 + 同一 `server-master.key` 卷 → 新 Server 登录并 `GET /v1/keys` | **passed**：dump 非空，登录 200，keys 200；演练结束清理临时容器/卷/网络 |
+
+### 未验证项（外部环境/授权阻塞）
+
+- GitHub-hosted `ci.yml` 新独立 MySQL job、三平台矩阵、Docker job、`publish-server.yml` 实际运行未触发（未 commit/push）；workflow 已通过本地 actionlint 与结构检查。
+- 阿里云 ACR `xgrass/mysql:8.4` 镜像存在性/归属、`docker pull mysql`/digest 校验与推送未验证（禁止本轮登录 ACR/推送）；`compose.acr.yaml` 只通过本地渲染断言。
+- SSH/SCP 真实部署、`publish-server.yml` 的 `check-mysql` 成功/缺失失败真实回滚、真实共享边缘 `sites/chat.caddy` 更新未验证；未执行任何首次切换操作。
+- 生产旧 SQLite 数据迁移不在范围内（空 MySQL 不含旧数据）；真实生产备份恢复、旧节点重新登记与账号重建需运维在维护窗口另行执行验收。
+- Windows 主机外（macOS/Linux 本地 Rust、真实浏览器手工 UI）未在本轮验证；仅完成 Windows Rust 测试与 Linux/amd64 Docker 构建及 WSL Bash 冒烟。

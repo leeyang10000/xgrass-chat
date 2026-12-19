@@ -43,9 +43,87 @@ jobs:
           cargo test -p xgrass-harness -- --test-threads=1
           cargo test -p xgrass-app
           cargo test -p xgrass-core
-          cargo test -p xgrass-host
-          cargo test -p xgrass-server
-          cargo check -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
+          cargo test --locked -p xgrass-host
+          cargo test --locked -p xgrass-server
+          cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
+
+  mysql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: xgrass-ci-test-root-only
+          MYSQL_ROOT_HOST: "%"
+        ports:
+          - 3306
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+
+      - name: Wait for MySQL and verify admin TCP access
+        env:
+          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+          MYSQL_ADMIN_PASSWORD: xgrass-ci-test-root-only
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            if docker run --rm --network host -e MYSQL_PWD="$MYSQL_ADMIN_PASSWORD" mysql:8.4 \
+              mysql --protocol=TCP -h 127.0.0.1 -P "$MYSQL_PORT" -uroot -e "SELECT 1" >/dev/null 2>&1; then
+              echo "MySQL reachable on 127.0.0.1:${MYSQL_PORT}"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MySQL did not become reachable via TCP" >&2
+          exit 1
+
+      - name: Verify required ignored MySQL test groups are discovered
+        run: |
+          set -euo pipefail
+          server_list="$(cargo test --locked -p xgrass-server mysql_ -- --ignored --list)"
+          host_list="$(cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --list)"
+          require_case() {
+            local label="$1" pattern="$2" list="$3"
+            if ! grep -Fq "$pattern" <<<"$list"; then
+              echo "missing expected MySQL test group (${label}): ${pattern}" >&2
+              exit 1
+            fi
+          }
+          require_case "server store" "store::tests::mysql_master_key_lifecycle" "$server_list"
+          require_case "server frp" "frp::tests::mysql_frp_plugin" "$server_list"
+          require_case "server api" "mysql_accounts_sync_claim_pat_frp_and_spa_separation" "$server_list"
+          require_case "host sync" "mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart" "$host_list"
+          grep -Ec 'mysql_.*: test$' <<<"$server_list"
+          grep -Ec 'mysql_.*: test$' <<<"$host_list"
+
+      - name: Run Server MySQL tests
+        env:
+          XGRASS_TEST_MYSQL_ADMIN_URL: mysql://root:xgrass-ci-test-root-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/mysql
+        run: |
+          set -euo pipefail
+          cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2
+
+      - name: Run Host MySQL sync tests
+        env:
+          XGRASS_TEST_MYSQL_ADMIN_URL: mysql://root:xgrass-ci-test-root-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/mysql
+        run: |
+          set -euo pipefail
+          mkdir -p target/session-tests
+          cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
 
   ui:
     runs-on: ubuntu-latest
