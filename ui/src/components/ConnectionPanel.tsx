@@ -2,17 +2,25 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
+  Eye,
+  EyeOff,
+  Globe,
   KeyRound,
   Laptop,
+  LoaderCircle,
+  LockKeyhole,
   LogIn,
   LogOut,
+  Mail,
   Plus,
   RefreshCw,
   Server,
   Trash2,
   Unplug,
   UserPlus,
+  X,
 } from "lucide-react";
+import { BrandMark } from "../brand/BrandMark";
 import { transport } from "../transport";
 import { useLocale } from "../lib/locale";
 import * as desktop from "../desktopBridge";
@@ -142,6 +150,9 @@ export function ConnectionPanel({
   const [claimedKeys, setClaimedKeys] = useState<ClaimedKey[]>([]);
   const [connectingKeyId, setConnectingKeyId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showManualKey, setShowManualKey] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showClaimInput, setShowClaimInput] = useState(false);
   const initializedServer = useRef(false);
 
   useEffect(() => transport.subscribeConnection(setConnection), []);
@@ -715,38 +726,27 @@ export function ConnectionPanel({
   const content = (
     <div className="connection-panel" role="dialog" aria-modal={blocking || undefined} aria-label={L("连接与账号", "Connections & account")}>
       <header className="connection-panel-head">
-        <div>
-          <h2>{L("连接节点与账号", "Connect node & account")}</h2>
-          <p className="connection-panel-current" title={currentLabel}>
-            {L("当前节点", "Current node")}：{currentLabel}
-          </p>
+        <div className="connection-brand">
+          <span className="connection-brand-mark" aria-hidden="true">
+            <BrandMark size={56} />
+          </span>
+          <h2>Xgrass</h2>
+          <p>{L("连接节点与账号", "Connect node & account")}</p>
         </div>
+        <p className="connection-panel-current" title={currentLabel}>
+          {L("当前节点", "Current node")}：{currentLabel}
+        </p>
         {!blocking ? (
           <button
             type="button"
-            className="connection-close"
+            className="dialog-close"
             onClick={() => onClose?.()}
             aria-label={L("关闭", "Close")}
           >
-            ×
+            <X size={16} />
           </button>
         ) : null}
       </header>
-      <div className="connection-hint">
-        {L(
-          "仅向可信人员分发 key：知晓有效 key 即可直连，工具在节点机器执行；不承诺不可信多租户隔离。",
-          "Share keys only with trusted people: anyone with a valid key can connect directly and tools execute on the node machine. Untrusted multi-tenant isolation is not promised.",
-        )}
-      </div>
-      {connectionError ? <div className="connection-error">{connectionError}</div> : null}
-      {connection?.tokenKind === "bootstrap" ? (
-        <div className="connection-warning">
-          {L(
-            "本机当前使用临时管理凭据（所有业务 key 已撤销或不存在）。请创建并复制新 key 后连接；bootstrap 不能聊天。",
-            "This computer is using a temporary management credential (all business keys are revoked or absent). Create and copy a new key to connect; bootstrap cannot chat.",
-          )}
-        </div>
-      ) : null}
 
       <nav className="connection-tabs" aria-label={L("连接方式", "Connection method")}>
         <button
@@ -771,6 +771,16 @@ export function ConnectionPanel({
           <Server size={14} /> {L("登录 Server", "Sign in to Server")}
         </button>
       </nav>
+
+      {connectionError ? <div className="connection-error">{connectionError}</div> : null}
+      {connection?.tokenKind === "bootstrap" ? (
+        <div className="connection-warning">
+          {L(
+            "本机当前使用临时管理凭据（所有业务 key 已撤销或不存在）。请创建并复制新 key 后连接；bootstrap 不能聊天。",
+            "This computer is using a temporary management credential (all business keys are revoked or absent). Create and copy a new key to connect; bootstrap cannot chat.",
+          )}
+        </div>
+      ) : null}
 
       {tab === "local" ? (
         <section className="connection-section">
@@ -803,11 +813,16 @@ export function ConnectionPanel({
                 {isTauri ? (
                   <button
                     type="button"
-                    className="connection-primary"
+                    className="connection-primary connection-submit"
                     disabled={sidecarRestarting}
                     onClick={() => void connectLocalSidecar()}
                   >
-                    <RefreshCw size={14} /> {L("连接这台电脑", "Connect this computer")}
+                    {sidecarRestarting ? (
+                      <LoaderCircle size={16} className="connection-spin" />
+                    ) : (
+                      <RefreshCw size={16} />
+                    )}
+                    {L("连接这台电脑", "Connect this computer")}
                   </button>
                 ) : null}
                 {isTauri && sidecarState.phase === "failed" ? (
@@ -876,7 +891,12 @@ export function ConnectionPanel({
                           disabled={keyBusy}
                           onClick={() => void useCreatedKeyForLocal()}
                         >
-                          <LogIn size={13} /> {L("使用此 key 连接", "Use this key to connect")}
+                          {keyBusy ? (
+                            <LoaderCircle size={13} className="connection-spin" />
+                          ) : (
+                            <LogIn size={13} />
+                          )}
+                          {L("使用此 key 连接", "Use this key to connect")}
                         </button>
                       </div>
                     </div>
@@ -895,7 +915,12 @@ export function ConnectionPanel({
                       disabled={keyBusy}
                       onClick={() => void createLocalKey()}
                     >
-                      <Plus size={14} /> {L("创建 key", "Create key")}
+                      {keyBusy ? (
+                        <LoaderCircle size={14} className="connection-spin" />
+                      ) : (
+                        <Plus size={14} />
+                      )}
+                      {L("创建 key", "Create key")}
                     </button>
                   </div>
                   {keyError ? <div className="connection-error">{keyError}</div> : null}
@@ -1036,37 +1061,57 @@ export function ConnectionPanel({
         <section className="connection-section">
           <label className="connection-field">
             <span>{L("节点地址", "Node address")}</span>
-            <input
-              className="connection-input"
-              value={manualAddress}
-              onChange={(event) => setManualAddress(event.target.value)}
-              placeholder="https://node.example.com  /  http://127.0.0.1:3000"
-              autoComplete="off"
-            />
+            <div className="connection-input-wrap">
+              <Globe className="connection-input-icon" size={16} />
+              <input
+                className="connection-input"
+                value={manualAddress}
+                onChange={(event) => setManualAddress(event.target.value)}
+                placeholder="https://node.example.com  /  http://127.0.0.1:3000"
+                autoComplete="off"
+              />
+            </div>
           </label>
           <label className="connection-field">
             <span>{L("节点 key（xg_…）", "Node key (xg_…)")}</span>
-            <input
-              className="connection-input"
-              type="password"
-              value={manualKey}
-              onChange={(event) => setManualKey(event.target.value)}
-              placeholder="xg_..."
-              autoComplete="off"
-              onKeyDown={(event) => {
-                if (event.key === "Enter") void connectManual();
-              }}
-            />
+            <div className="connection-input-wrap">
+              <KeyRound className="connection-input-icon" size={16} />
+              <input
+                className="connection-input"
+                type={showManualKey ? "text" : "password"}
+                value={manualKey}
+                onChange={(event) => setManualKey(event.target.value)}
+                placeholder="xg_..."
+                autoComplete="off"
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void connectManual();
+                }}
+              />
+              <button
+                type="button"
+                className="connection-reveal"
+                onClick={() => setShowManualKey((value) => !value)}
+                aria-label={showManualKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
+                title={showManualKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
+              >
+                {showManualKey ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
           </label>
           {manualError ? <div className="connection-error">{manualError}</div> : null}
           <div className="connection-row">
             <button
               type="button"
-              className="connection-primary"
+              className="connection-primary connection-submit"
               disabled={manualBusy}
               onClick={() => void connectManual()}
             >
-              <LogIn size={14} /> {manualBusy ? L("连接中…", "Connecting…") : L("连接", "Connect")}
+              {manualBusy ? (
+                <LoaderCircle size={16} className="connection-spin" />
+              ) : (
+                <LogIn size={16} />
+              )}
+              {manualBusy ? L("连接中…", "Connecting…") : L("连接", "Connect")}
             </button>
             {connection ? (
               <button
@@ -1092,13 +1137,16 @@ export function ConnectionPanel({
           {isTauri ? (
             <label className="connection-field">
               <span>{L("Server 地址", "Server URL")}</span>
-              <input
-                className="connection-input"
-                value={serverUrl}
-                onChange={(event) => setServerUrl(event.target.value)}
-                placeholder="https://server.example.com"
-                autoComplete="off"
-              />
+              <div className="connection-input-wrap">
+                <Globe className="connection-input-icon" size={16} />
+                <input
+                  className="connection-input"
+                  value={serverUrl}
+                  onChange={(event) => setServerUrl(event.target.value)}
+                  placeholder="https://server.example.com"
+                  autoComplete="off"
+                />
+              </div>
             </label>
           ) : (
             <div className="connection-muted">
@@ -1130,16 +1178,28 @@ export function ConnectionPanel({
                 </button>
               </div>
               <div className="connection-row">
-                <input
-                  className="connection-input"
-                  type="password"
-                  value={claimInput}
-                  onChange={(event) => setClaimInput(event.target.value)}
-                  placeholder={L("粘贴节点 key 进行认领（xg_…）", "Paste a node key to claim (xg_…)")}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void claimKey();
-                  }}
-                />
+                <div className="connection-input-wrap">
+                  <KeyRound className="connection-input-icon" size={16} />
+                  <input
+                    className="connection-input"
+                    type={showClaimInput ? "text" : "password"}
+                    value={claimInput}
+                    onChange={(event) => setClaimInput(event.target.value)}
+                    placeholder={L("粘贴节点 key 进行认领（xg_…）", "Paste a node key to claim (xg_…)")}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void claimKey();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="connection-reveal"
+                    onClick={() => setShowClaimInput((value) => !value)}
+                    aria-label={showClaimInput ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
+                    title={showClaimInput ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
+                  >
+                    {showClaimInput ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
                 <button
                   type="button"
                   className="connection-primary"
@@ -1184,7 +1244,11 @@ export function ConnectionPanel({
                           disabled={connectingKeyId === key.id}
                           onClick={() => void connectClaimedKey(key)}
                         >
-                          <LogIn size={13} />{" "}
+                          {connectingKeyId === key.id ? (
+                            <LoaderCircle size={13} className="connection-spin" />
+                          ) : (
+                            <LogIn size={13} />
+                          )}
                           {connectingKeyId === key.id ? L("连接中…", "Connecting…") : L("连接", "Connect")}
                         </button>
                       </div>
@@ -1201,57 +1265,74 @@ export function ConnectionPanel({
             </div>
           ) : (
             <>
-              <div className="connection-row">
+              <div className="connection-auth-toggle-row">
                 <button
                   type="button"
-                  className={authMode === "login" ? "connection-tab active" : "connection-tab"}
+                  className={authMode === "login" ? "connection-auth-toggle active" : "connection-auth-toggle"}
                   onClick={() => setAuthMode("login")}
                 >
-                  <LogIn size={13} /> {L("登录", "Sign in")}
+                  <LogIn size={14} /> {L("登录", "Sign in")}
                 </button>
                 <button
                   type="button"
-                  className={authMode === "register" ? "connection-tab active" : "connection-tab"}
+                  className={authMode === "register" ? "connection-auth-toggle active" : "connection-auth-toggle"}
                   onClick={() => setAuthMode("register")}
                 >
-                  <UserPlus size={13} /> {L("注册", "Register")}
+                  <UserPlus size={14} /> {L("注册", "Register")}
                 </button>
               </div>
               <label className="connection-field">
                 <span>{L("邮箱", "Email")}</span>
-                <input
-                  className="connection-input"
-                  type="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  autoComplete="username"
-                />
+                <div className="connection-input-wrap">
+                  <Mail className="connection-input-icon" size={16} />
+                  <input
+                    className="connection-input"
+                    type="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    autoComplete="username"
+                  />
+                </div>
               </label>
               <label className="connection-field">
                 <span>{L("密码（至少 8 位）", "Password (8+ chars)")}</span>
-                <input
-                  className="connection-input"
-                  type="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  autoComplete={authMode === "register" ? "new-password" : "current-password"}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void submitAuth();
-                  }}
-                />
+                <div className="connection-input-wrap">
+                  <LockKeyhole className="connection-input-icon" size={16} />
+                  <input
+                    className="connection-input"
+                    type={showPassword ? "text" : "password"}
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    autoComplete={authMode === "register" ? "new-password" : "current-password"}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void submitAuth();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="connection-reveal"
+                    onClick={() => setShowPassword((value) => !value)}
+                    aria-label={showPassword ? L("隐藏密码", "Hide password") : L("显示密码", "Show password")}
+                    title={showPassword ? L("隐藏密码", "Hide password") : L("显示密码", "Show password")}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
               </label>
               <div className="connection-row">
                 <button
                   type="button"
-                  className="connection-primary"
+                  className="connection-primary connection-submit"
                   disabled={serverBusy}
                   onClick={() => void submitAuth()}
                 >
-                  {authMode === "register" ? (
-                    <UserPlus size={14} />
+                  {serverBusy ? (
+                    <LoaderCircle size={16} className="connection-spin" />
+                  ) : authMode === "register" ? (
+                    <UserPlus size={16} />
                   ) : (
-                    <LogIn size={14} />
-                  )}{" "}
+                    <LogIn size={16} />
+                  )}
                   {serverBusy
                     ? L("请稍候…", "Please wait…")
                     : authMode === "register"
@@ -1265,6 +1346,13 @@ export function ConnectionPanel({
           {serverNotice ? <div className="connection-notice">{serverNotice}</div> : null}
         </section>
       ) : null}
+
+      <p className="connection-footer">
+        {L(
+          "仅向可信人员分发 key：知晓有效 key 即可直连，工具在节点机器执行；不承诺不可信多租户隔离。",
+          "Share keys only with trusted people: anyone with a valid key can connect directly and tools execute on the node machine. Untrusted multi-tenant isolation is not promised.",
+        )}
+      </p>
     </div>
   );
 
