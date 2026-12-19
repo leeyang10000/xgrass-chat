@@ -543,7 +543,6 @@ export function subscribeHarnessEvents(
         method: "GET",
         headers: {
           Accept: "text/event-stream",
-          "Cache-Control": "no-cache",
         },
         signal: controller.signal,
         stream: true,

@@ -133,11 +133,26 @@ fn build_body(options: &GenerateOptions, route: &ProviderRoute) -> Value {
                     .get(tool_call_id)
                     .cloned()
                     .unwrap_or_else(|| "tool".to_string());
+                let mut result_content = Vec::new();
+                let text = crate::llm::tool_result_text(content);
+                if !text.is_empty() {
+                    result_content.push(json!({ "type": "text", "text": text }));
+                }
+                for image in crate::llm::inline_images(content) {
+                    result_content.push(json!({
+                        "type": "image",
+                        "data": image.data,
+                        "mimeType": image.media_type,
+                    }));
+                }
+                if result_content.is_empty() {
+                    result_content.push(json!({ "type": "text", "text": "" }));
+                }
                 messages.push(json!({
                     "role": "toolResult",
                     "toolCallId": tool_call_id,
                     "toolName": name,
-                    "content": [{ "type": "text", "text": crate::llm::extract_text_content(content, "\n") }],
+                    "content": result_content,
                     "isError": is_error,
                     "timestamp": now,
                 }));

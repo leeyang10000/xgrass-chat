@@ -120,6 +120,53 @@ pub fn extract_text_content(content: &[ContentBlock], separator: &str) -> String
         .join(separator)
 }
 
+/// Base64 image payload taken from a [`ContentBlock::Image`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineImage {
+    pub media_type: String,
+    pub data: String,
+    pub label: String,
+}
+
+/// Images that already carry bytes, in content order.
+pub fn inline_images(content: &[ContentBlock]) -> Vec<InlineImage> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image { attachment, .. } => {
+                let data = attachment.data.clone()?;
+                Some(InlineImage {
+                    media_type: attachment
+                        .media_type
+                        .clone()
+                        .unwrap_or_else(|| "image/png".into()),
+                    data,
+                    label: attachment
+                        .path
+                        .clone()
+                        .or_else(|| attachment.media_type.clone())
+                        .unwrap_or_else(|| attachment.id.clone()),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Text a provider can put on a tool result. Image-only results still get a
+/// path caption so the model knows the call succeeded.
+pub fn tool_result_text(content: &[ContentBlock]) -> String {
+    let text = extract_text_content(content, "\n");
+    if !text.is_empty() {
+        return text;
+    }
+    inline_images(content)
+        .into_iter()
+        .map(|image| format!("[image: {}]", image.label))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Where a message came from. `kind` is an extensible namespace; the optional
 /// fields carry what the common producers need (`model` identity, a `tool`
 /// call id, or a rich `form`-typed context descriptor).

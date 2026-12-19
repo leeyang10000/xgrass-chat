@@ -64,7 +64,9 @@ fn preflight_response(origin: &str) -> Response {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type, last-event-id, x-csrf-token"),
+        HeaderValue::from_static(
+            "authorization, content-type, accept, cache-control, last-event-id, x-csrf-token",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -202,4 +204,33 @@ pub fn no_store_headers(headers: &mut axum::http::HeaderMap) {
         HeaderName::from_static("pragma"),
         HeaderValue::from_static("no-cache"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_allows_sse_cache_control_and_accept() {
+        let response = preflight_response("http://127.0.0.1:1420");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let allow = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        for name in [
+            "authorization",
+            "content-type",
+            "accept",
+            "cache-control",
+            "last-event-id",
+        ] {
+            assert!(
+                allow.contains(name),
+                "missing CORS allow header {name}: {allow}"
+            );
+        }
+    }
 }

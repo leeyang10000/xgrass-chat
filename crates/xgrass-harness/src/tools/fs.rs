@@ -784,14 +784,22 @@ impl Tool for ReadImageTool {
             extra: Default::default(),
         };
         let _ = extension;
-        ToolOutcome::blocks(vec![ContentBlock::Image {
-            attachment,
-            offloaded: None,
-        }])
+        ToolOutcome::blocks(vec![
+            ContentBlock::text(format!(
+                "Read image {display} ({media_type}, {} bytes).",
+                bytes.len()
+            )),
+            ContentBlock::Image {
+                attachment,
+                offloaded: None,
+            },
+        ])
     }
 }
 
-fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+/// Detect PNG/JPEG/GIF/WebP from magic bytes. `None` if the payload is not a
+/// raster the `read_image` tool and direct-inline path accept.
+pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some(("image/png", "png"));
     }
@@ -1051,8 +1059,17 @@ mod tests {
             .execute(&ctx(&dir), json!({ "file_path": "p.png" }))
             .await;
         assert!(outcome.error.is_none());
-        match &outcome.content[0] {
-            ContentBlock::Image { attachment, .. } => {
+        assert!(
+            outcome.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("p.png"))),
+            "read_image should caption the path: {:?}",
+            outcome.content
+        );
+        match outcome
+            .content
+            .iter()
+            .find(|block| matches!(block, ContentBlock::Image { .. }))
+        {
+            Some(ContentBlock::Image { attachment, .. }) => {
                 assert_eq!(attachment.media_type.as_deref(), Some("image/png"));
                 assert!(attachment.data.is_some());
             }
