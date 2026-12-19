@@ -384,7 +384,8 @@ jobs:
             log() { echo "[deploy] $*"; }
             fail_now() { echo "[deploy] ERROR (stage=$STAGE): $*" >&2; exit 1; }
 
-            unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS || true
+            unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
+              MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL || true
 
             STAGING_DIR="${STAGING_DIR:-}"
             case "$STAGING_DIR" in
@@ -489,7 +490,8 @@ jobs:
             rollback_compose() {
               local override="$1"; shift
               (
-                unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS
+                unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
+                  MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL
                 cd "$ROOT"
                 local -a env_args=(--env-file .env.control)
                 [ -f .env.release ] && env_args+=(--env-file .env.release)
@@ -660,7 +662,8 @@ jobs:
             ctl_with_release() {
               local release_file="$1"; shift
               (
-                unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS
+                unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
+                  MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL
                 cd "$ROOT"
                 docker compose --env-file .env.control --env-file "$release_file" \
                   -f compose.control.yaml -f compose.acr.yaml "$@"
@@ -672,6 +675,20 @@ jobs:
             chmod 600 "$ROOT/.env.release" || fail_now "failed to chmod .env.release"
             RELEASE_TMP=""
             ctl() { ctl_with_release "$ROOT/.env.release" "$@"; }
+
+            # 3b. Require an operations-managed, healthy MySQL in the same project.
+            # Deployments never create, upgrade, delete or replace MySQL containers.
+            STAGE="check-mysql"
+            mysql_cid="$(ctl ps -q mysql 2>/dev/null | head -n 1)"
+            if [ -z "$mysql_cid" ]; then
+              fail_now "control-plane MySQL container is missing for project xgrass-control; first deployment requires operations to pre-provision MySQL in the same project (pull mysql and up -d --wait mysql per docs/docker-deploy.md 首次切换操作手册); refusing to touch the existing Server"
+            fi
+            mysql_status="$(docker inspect --format '{{.State.Status}}' "$mysql_cid" 2>/dev/null || true)"
+            mysql_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$mysql_cid" 2>/dev/null || true)"
+            if [ "$mysql_status" != "running" ] || [ "$mysql_health" != "healthy" ]; then
+              fail_now "control-plane MySQL container is not running and healthy for project xgrass-control; first deployment requires operations to pre-provision MySQL (see docs/docker-deploy.md 首次切换操作手册); refusing to touch the existing Server"
+            fi
+            log "mysql precheck ok container=$mysql_cid"
 
             # 4. Pull the new server image and verify its RepoDigest matches the publish output.
             STAGE="pull-server"

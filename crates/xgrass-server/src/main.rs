@@ -91,7 +91,7 @@ fn data_dir_from(args: &[String]) -> PathBuf {
     default_data_dir().unwrap_or_else(|error| exit_error(error))
 }
 
-fn cli_enroll_code(args: &[String]) -> ! {
+async fn cli_enroll_code(args: &[String]) -> ! {
     let mut ttl_minutes: i64 = 30;
     let mut index = 0;
     while index < args.len() {
@@ -113,9 +113,12 @@ fn cli_enroll_code(args: &[String]) -> ! {
         exit_error("--ttl-minutes must be between 1 and 1440");
     }
     let dir = data_dir_from(args);
-    let store = ServerStore::open(&dir).unwrap_or_else(|error| exit_error(error));
+    let store = ServerStore::open(&dir)
+        .await
+        .unwrap_or_else(|error| exit_error(error));
     let (code, expires_at) = store
         .issue_enroll_code(ttl_minutes * 60)
+        .await
         .unwrap_or_else(|error| exit_error(error));
     println!(
         "{}",
@@ -129,7 +132,7 @@ fn cli_enroll_code(args: &[String]) -> ! {
     std::process::exit(0);
 }
 
-fn cli_create_user(args: &[String]) -> ! {
+async fn cli_create_user(args: &[String]) -> ! {
     let mut email = None;
     let mut password = None;
     let mut index = 0;
@@ -147,9 +150,11 @@ fn cli_create_user(args: &[String]) -> ! {
     let email = email.unwrap_or_else(|| exit_error("create-user requires --email"));
     let password = password.unwrap_or_else(|| exit_error("create-user requires --password"));
     let dir = data_dir_from(args);
-    let store = ServerStore::open(&dir).unwrap_or_else(|error| exit_error(error));
+    let store = ServerStore::open(&dir)
+        .await
+        .unwrap_or_else(|error| exit_error(error));
     let hash = hash_password(&password).unwrap_or_else(|error| exit_error(error));
-    match store.create_user(&email, &hash) {
+    match store.create_user(&email, &hash).await {
         Ok(user) => {
             println!(
                 "{}",
@@ -177,29 +182,18 @@ async fn run_serve(args: &[String]) -> ! {
     std::process::exit(0);
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     init_tracing();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("enroll-code") => cli_enroll_code(&args[1..]),
-        Some("create-user") => cli_create_user(&args[1..]),
-        Some("serve") => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap_or_else(|error| exit_error(error));
-            runtime.block_on(run_serve(&args[1..]));
-        }
+        Some("enroll-code") => cli_enroll_code(&args[1..]).await,
+        Some("create-user") => cli_create_user(&args[1..]).await,
+        Some("serve") => run_serve(&args[1..]).await,
         Some("--help") | Some("-h") => {
             print_help();
             std::process::exit(0);
         }
-        _ => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap_or_else(|error| exit_error(error));
-            runtime.block_on(run_serve(&args));
-        }
+        _ => run_serve(&args).await,
     }
 }

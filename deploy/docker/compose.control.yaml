@@ -1,17 +1,47 @@
 name: xgrass-control
 
 services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --default-storage-engine=InnoDB
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+    environment:
+      MYSQL_DATABASE: xgrass_chat
+      MYSQL_USER: xgrass
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - MYSQL_PWD="$$MYSQL_PASSWORD" mysql --protocol=TCP -h 127.0.0.1 -u"$$MYSQL_USER" -D xgrass_chat -e 'SELECT 1' >/dev/null 2>&1
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks:
+      control:
+
   server:
     # Base defaults to the Chat-specific repository. CI (compose.ci.yaml env)
     # explicitly sets SERVER_IMAGE_NAME=xgrass-server for local smoke images.
     image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/${SERVER_IMAGE_NAME:-xgrass-chat-server}:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}
     restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
     environment:
       XGRASS_SERVER_DATA_DIR: /data
       XGRASS_UI_DIR: /app/ui
       XGRASS_SERVER_BIND: 0.0.0.0
       XGRASS_SERVER_PORT: "3100"
       XGRASS_ALLOWED_ORIGINS: ${XGRASS_ALLOWED_ORIGINS:?set XGRASS_ALLOWED_ORIGINS}
+      XGRASS_SERVER_DATABASE_URL: mysql://xgrass:${MYSQL_PASSWORD:?set MYSQL_PASSWORD}@mysql:3306/xgrass_chat
       XGRASS_FRP_ENABLED: ${XGRASS_FRP_ENABLED:-0}
       XGRASS_FRP_ADDR: ${XGRASS_FRP_ADDR:-}
       XGRASS_FRP_NODE_DOMAIN_SUFFIX: ${XGRASS_FRP_NODE_DOMAIN_SUFFIX:-}
@@ -46,6 +76,7 @@ services:
 
 volumes:
   server_data:
+  mysql_data:
 
 networks:
   control:

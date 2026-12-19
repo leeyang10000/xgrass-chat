@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-rusqlite.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "mysql", "tls-rustls"] }
 chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true

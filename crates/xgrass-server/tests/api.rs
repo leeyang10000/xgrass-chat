@@ -1,10 +1,18 @@
 //! End-to-end control-plane checks against the real server router.
 
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use support::{with_mysql_database, TestDatabase};
+use tokio::process::Command;
 use xgrass_server::frp::FrpServerConfig;
-use xgrass_server::{start_server, ServerOptions};
+use xgrass_server::store::ServerStore;
+use xgrass_server::{start_server_with_store, RunningServer, ServerOptions};
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -28,836 +36,889 @@ fn write_ui(dir: &std::path::Path) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn accounts_sync_claim_pat_frp_and_spa_separation() {
-    let temp = tempfile::tempdir().unwrap();
-    let ui_dir = temp.path().join("ui-dist");
-    write_ui(&ui_dir);
-    let server = start_server(ServerOptions {
-        port: Some(0),
-        data_dir: Some(temp.path().join("server-data")),
-        ui_dir: Some(ui_dir),
-        frp: Some(FrpServerConfig {
-            enabled: true,
-            frps_addr: Some("frps.example.com:7000".into()),
-            node_domain_suffix: Some("nodes.example.com".into()),
-            public_scheme: "https".into(),
-        }),
-        ..Default::default()
-    })
+async fn start_test_server(
+    db: &TestDatabase,
+    data_dir: &Path,
+    ui_dir: Option<PathBuf>,
+    frp: FrpServerConfig,
+) -> RunningServer {
+    let store = Arc::new(
+        ServerStore::open_url(db.url(), data_dir)
+            .await
+            .expect("open isolated MySQL store"),
+    );
+    start_server_with_store(
+        ServerOptions {
+            port: Some(0),
+            ui_dir,
+            frp: Some(frp),
+            ..Default::default()
+        },
+        store,
+    )
     .await
-    .unwrap();
-    let base = format!("http://127.0.0.1:{}", server.port);
-    let http = client();
+    .expect("start test server")
+}
 
-    // Anonymous health endpoint reports only liveness.
-    let response = http.get(format!("{base}/health")).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("application/json")));
-    assert_eq!(body(response).await, json!({"ok": true}));
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui-dist");
+        write_ui(&ui_dir);
+        let server = start_test_server(
+            &db,
+            &temp.path().join("server-data"),
+            Some(ui_dir),
+            FrpServerConfig {
+                enabled: true,
+                frps_addr: Some("frps.example.com:7000".into()),
+                node_domain_suffix: Some("nodes.example.com".into()),
+                public_scheme: "https".into(),
+            },
+        )
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
 
-    // SPA refresh works, unknown APIs stay JSON 404.
-    let response = http
-        .get(format!("{base}/some/spa/route"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response.text().await.unwrap().contains("spa-marker"));
-    for path in ["/v1/unknown", "/v1/keys/unknown/deep", "/api/anything"] {
-        let response = http.get(format!("{base}{path}")).send().await.unwrap();
-        assert_eq!(response.status(), 404, "{path}");
+        // Anonymous health endpoint reports only liveness.
+        let response = http.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
         assert!(response
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("application/json")));
-        assert_eq!(body(response).await["code"], "not_found");
-    }
+        assert_eq!(body(response).await, json!({"ok": true}));
 
-    // Registration validation, desktop bearer session.
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(&json!({"email": "not-an-email", "password": "password-one", "client": "desktop"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 400);
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(&json!({"email": "a@example.com", "password": "short", "client": "desktop"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 400);
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(
-            &json!({"email": "a@example.com", "password": "password-one-123", "client": "desktop"}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let reg_a = body(response).await;
-    let token_a = reg_a["token"].as_str().unwrap().to_string();
-    assert!(token_a.starts_with("xs_"));
-    let user_a = reg_a["user"]["id"].as_str().unwrap().to_string();
-    // Duplicate registration conflicts.
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(
-            &json!({"email": "A@example.com", "password": "password-one-123", "client": "desktop"}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 409);
-    assert_eq!(body(response).await["code"], "email_taken");
+        // SPA refresh works, unknown APIs stay JSON 404.
+        let response = http
+            .get(format!("{base}/some/spa/route"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains("spa-marker"));
+        for path in ["/v1/unknown", "/v1/keys/unknown/deep", "/api/anything"] {
+            let response = http.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 404, "{path}");
+            assert!(response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("application/json")));
+            assert_eq!(body(response).await["code"], "not_found");
+        }
 
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(
-            &json!({"email": "b@example.com", "password": "password-two-123", "client": "desktop"}),
-        )
-        .send()
-        .await
-        .unwrap();
-    let token_b = body(response).await["token"].as_str().unwrap().to_string();
+        // Registration validation, desktop bearer session.
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "not-an-email", "password": "password-one", "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "a@example.com", "password": "short", "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(
+                &json!({"email": "a@example.com", "password": "password-one-123", "client": "desktop"}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let reg_a = body(response).await;
+        let token_a = reg_a["token"].as_str().unwrap().to_string();
+        assert!(token_a.starts_with("xs_"));
+        let user_a = reg_a["user"]["id"].as_str().unwrap().to_string();
+        // Duplicate registration conflicts.
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(
+                &json!({"email": "A@example.com", "password": "password-one-123", "client": "desktop"}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "email_taken");
 
-    let response = http
-        .get(format!("{base}/v1/auth/me"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let me = body(response).await;
-    assert_eq!(me["user"]["email"], "a@example.com");
-    assert_eq!(me["session"]["kind"], "session");
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(
+                &json!({"email": "b@example.com", "password": "password-two-123", "client": "desktop"}),
+            )
+            .send()
+            .await
+            .unwrap();
+        let token_b = body(response).await["token"].as_str().unwrap().to_string();
 
-    // Login rate limit on a separate account.
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(&json!({"email": "limit@example.com", "password": "password-three-123", "client": "desktop"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    for attempt in 0..8 {
+        let response = http
+            .get(format!("{base}/v1/auth/me"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let me = body(response).await;
+        assert_eq!(me["user"]["email"], "a@example.com");
+        assert_eq!(me["session"]["kind"], "session");
+
+        // Login rate limit on a separate account.
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "limit@example.com", "password": "password-three-123", "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        for attempt in 0..8 {
+            let response = http
+                .post(format!("{base}/v1/auth/login"))
+                .json(&json!({"email": "limit@example.com", "password": "wrong-password", "client": "desktop"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401, "attempt {attempt}");
+        }
         let response = http
             .post(format!("{base}/v1/auth/login"))
             .json(&json!({"email": "limit@example.com", "password": "wrong-password", "client": "desktop"}))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 401, "attempt {attempt}");
-    }
-    let response = http
-        .post(format!("{base}/v1/auth/login"))
-        .json(&json!({"email": "limit@example.com", "password": "wrong-password", "client": "desktop"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 429);
-    assert_eq!(body(response).await["code"], "rate_limited");
+        assert_eq!(response.status(), 429);
+        assert_eq!(body(response).await["code"], "rate_limited");
 
-    // Web cookie session: HttpOnly/Secure/SameSite and CSRF write protection.
-    let response = http
-        .post(format!("{base}/v1/auth/login"))
-        .json(&json!({"email": "a@example.com", "password": "password-one-123"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let cookies: Vec<String> = response
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .map(|value| value.to_str().unwrap().to_string())
-        .collect();
-    let session_cookie = cookies
-        .iter()
-        .find(|c| c.starts_with("xg_session="))
-        .expect("session cookie");
-    assert!(session_cookie.contains("HttpOnly"));
-    assert!(session_cookie.contains("Secure"));
-    assert!(session_cookie.contains("SameSite=Lax"));
-    assert!(!session_cookie.contains("Domain="));
-    let csrf_cookie = cookies
-        .iter()
-        .find(|c| c.starts_with("xg_csrf="))
-        .expect("csrf cookie");
-    let csrf_value = csrf_cookie
-        .split(';')
-        .next()
-        .unwrap()
-        .trim_start_matches("xg_csrf=")
-        .to_string();
-    let session_pair = session_cookie.split(';').next().unwrap().to_string();
-    let response = http
-        .get(format!("{base}/v1/auth/me"))
-        .header("Cookie", &session_pair)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    // Cookie write without CSRF is rejected before the handler runs.
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .header("Cookie", &session_pair)
-        .json(&json!({"api_key": "xg_unknown"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 403);
-    assert_eq!(body(response).await["code"], "csrf_required");
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .header("Cookie", &session_pair)
-        .header("X-CSRF-Token", "wrong")
-        .json(&json!({"api_key": "xg_unknown"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 403);
-    assert_eq!(body(response).await["code"], "csrf_invalid");
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .header("Cookie", &session_pair)
-        .header("X-CSRF-Token", &csrf_value)
-        .json(&json!({"api_key": "xg_unknown"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 404);
-    assert_eq!(body(response).await["code"], "key_not_found");
-
-    // Enrollment: one-time, expiring, no overwrite by UUID.
-    let (expired_code, _) = server.state.store.issue_enroll_code(-60).unwrap();
-    let response = http
-        .post(format!("{base}/v1/harness/enroll"))
-        .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "enroll_code": expired_code}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    let (code, _) = server.state.store.issue_enroll_code(120).unwrap();
-    let response = http
-        .post(format!("{base}/v1/harness/enroll"))
-        .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "enroll_code": "xe_wrong"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    let response = http
-        .post(format!("{base}/v1/harness/enroll"))
-        .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "enroll_code": code}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response
-        .headers()
-        .get("cache-control")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("no-store")));
-    let enrolled = body(response).await;
-    let device_credential = enrolled["device_credential"].as_str().unwrap().to_string();
-    assert!(device_credential.starts_with("xgd_"));
-    // Reusing the code fails.
-    let response = http
-        .post(format!("{base}/v1/harness/enroll"))
-        .json(&json!({"harness_id": "h_node_2", "name": "Other", "enroll_code": code}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    // Re-enrolling the same harness id needs a fresh code but is still rejected.
-    let (code2, _) = server.state.store.issue_enroll_code(120).unwrap();
-    let response = http
-        .post(format!("{base}/v1/harness/enroll"))
-        .json(&json!({"harness_id": "h_node_1", "name": "Hijack", "enroll_code": code2}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 409);
-    assert_eq!(body(response).await["code"], "harness_already_enrolled");
-
-    // Sync: credential binding, revisions, idempotency, conflict, tombstones.
-    let sync_url = format!("{base}/v1/harness/sync");
-    let response = http
-        .post(&sync_url)
-        .bearer_auth("xgd_wrong")
-        .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "revision": 1, "keys": []}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({"harness_id": "h_other", "name": "Office PC", "revision": 1, "keys": []}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 403);
-
-    let token_one = "xg_node_key_one_abcdefghijklmnop";
-    let token_two = "xg_node_key_two_abcdefghijklmnop";
-    let token_three = "xg_node_key_three_abcdefghijklmnop";
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({
-            "harness_id": "h_node_1",
-            "name": "Office PC",
-            "revision": 1,
-            "keys": [
-                {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
-                {"id": "key_2", "name": "Old", "token": token_two, "revoked_at": null}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let synced = body(response).await;
-    assert_eq!(synced["accepted_revision"], 1);
-    assert!(synced["frp"].is_object(), "FRP enabled must issue config");
-    assert!(synced["frp"]["frps_addr"]
-        .as_str()
-        .unwrap()
-        .contains("frps.example.com"));
-    assert!(synced["frp"]["credential"]
-        .as_str()
-        .unwrap()
-        .starts_with("xfrp_"));
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({
-            "harness_id": "h_node_1",
-            "name": "Office PC",
-            "revision": 1,
-            "keys": [
-                {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
-                {"id": "key_2", "name": "Old", "token": token_two, "revoked_at": null}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({
-            "harness_id": "h_node_1",
-            "name": "Office PC",
-            "revision": 1,
-            "keys": [
-                {"id": "key_1", "name": "Changed", "token": token_one, "revoked_at": null}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 409);
-    assert_eq!(body(response).await["code"], "revision_conflict");
-
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({
-            "harness_id": "h_node_1",
-            "name": "Office PC",
-            "revision": 2,
-            "keys": [
-                {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
-                {"id": "key_2", "name": "Old", "revoked_at": "2026-01-01T00:00:00Z"},
-                {"id": "key_3", "name": "Laptop", "token": token_three, "revoked_at": null}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(body(response).await["accepted_revision"], 2);
-
-    // Claim: A succeeds; B conflicts without learning the owner; A repeats idempotently.
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&token_a)
-        .json(&json!({"api_key": token_one}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response
-        .headers()
-        .get("cache-control")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("no-store")));
-    let claimed = body(response).await;
-    assert_eq!(claimed["key"]["token"], token_one);
-    assert_eq!(claimed["key"]["harness_id"], "h_node_1");
-    assert_eq!(claimed["key"]["local"], false);
-    assert!(claimed["key"]["frp_endpoint"]
-        .as_str()
-        .unwrap()
-        .starts_with("https://"));
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&token_b)
-        .json(&json!({"api_key": token_one}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 409);
-    let conflict_text = response.text().await.unwrap();
-    assert!(!conflict_text.contains("a@example.com"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&conflict_text).unwrap()["code"],
-        "claim_conflict"
-    );
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&token_a)
-        .json(&json!({"api_key": token_one}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    // Revoked key cannot be claimed.
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&token_a)
-        .json(&json!({"api_key": token_two}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 404);
-
-    // Claim A's second key too, then list keys for A/B.
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&token_a)
-        .json(&json!({"api_key": token_three}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let response = http
-        .get(format!("{base}/v1/keys"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response
-        .headers()
-        .get("cache-control")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("no-store")));
-    let keys_a = body(response).await;
-    assert_eq!(keys_a["keys"].as_array().unwrap().len(), 2);
-    let listed_one = keys_a["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|k| k["id"] == "key_1")
-        .unwrap()
-        .clone();
-    assert_eq!(listed_one["token"], token_one);
-    assert!(listed_one["frp_endpoint"]
-        .as_str()
-        .unwrap()
-        .starts_with("https://"));
-    assert!(listed_one["last_seen"].is_string());
-    let response = http
-        .get(format!("{base}/v1/keys"))
-        .bearer_auth(&token_b)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body(response).await["keys"].as_array().unwrap().len(), 0);
-
-    // PAT: read keys only, raw value returned once, revocable.
-    let response = http
-        .post(format!("{base}/v1/auth/tokens"))
-        .bearer_auth(&token_a)
-        .json(&json!({"name": "CI", "scopes": ["keys:read"], "expires_in_days": 7}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let created_pat = body(response).await;
-    let pat_token = created_pat["token"].as_str().unwrap().to_string();
-    let pat_id = created_pat["token_meta"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(pat_token.starts_with("xp_"));
-    let response = http
-        .post(format!("{base}/v1/auth/tokens"))
-        .bearer_auth(&token_a)
-        .json(&json!({"name": "Bad", "scopes": ["admin"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 400);
-    let response = http
-        .get(format!("{base}/v1/auth/tokens"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    let pats = body(response).await;
-    let pat_text = pats.to_string();
-    assert!(pat_text.contains("CI"));
-    assert!(!pat_text.contains(&pat_token), "list never returns raw PAT");
-    let response = http
-        .get(format!("{base}/v1/keys"))
-        .bearer_auth(&pat_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(body(response).await["keys"].as_array().unwrap().len(), 2);
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&pat_token)
-        .json(&json!({"api_key": token_one}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 403);
-    assert_eq!(body(response).await["code"], "insufficient_scope");
-    let response = http
-        .post(format!("{base}/v1/auth/tokens"))
-        .bearer_auth(&pat_token)
-        .json(&json!({"name": "nested"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 403);
-    // B cannot revoke A's PAT.
-    let response = http
-        .delete(format!("{base}/v1/auth/tokens/{pat_id}"))
-        .bearer_auth(&token_b)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let response = http
-        .get(format!("{base}/v1/keys"))
-        .bearer_auth(&pat_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let response = http
-        .delete(format!("{base}/v1/auth/tokens/{pat_id}"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let response = http
-        .get(format!("{base}/v1/keys"))
-        .bearer_auth(&pat_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-
-    // Deleting the last key still syncs; tombstones cannot revive; old revisions fail.
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({
-            "harness_id": "h_node_1",
-            "name": "Office PC",
-            "revision": 3,
-            "keys": []
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(body(response).await["accepted_revision"], 3);
-    let response = http
-        .get(format!("{base}/v1/keys"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body(response).await["keys"].as_array().unwrap().len(), 0);
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({
-            "harness_id": "h_node_1",
-            "name": "Office PC",
-            "revision": 4,
-            "keys": [{"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null}]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 409);
-    assert_eq!(body(response).await["code"], "tombstone_revive");
-    let response = http
-        .post(&sync_url)
-        .bearer_auth(&device_credential)
-        .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "revision": 2, "keys": []}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 409);
-    assert_eq!(body(response).await["code"], "stale_revision");
-
-    // FRP plugin route authorizes node-owned proxy only.
-    let frp_credential = synced["frp"]["credential"].as_str().unwrap().to_string();
-    let proxy_name = synced["frp"]["proxy_name"].as_str().unwrap().to_string();
-    let response = http
-        .post(format!("{base}/internal/frp-plugin"))
-        .json(&json!({
-            "op": "Login",
-            "content": {"metas": {"xgrass_proxy": proxy_name, "xgrass_credential": frp_credential}}
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body(response).await["reject"], false);
-    let response = http
-        .post(format!("{base}/internal/frp-plugin"))
-        .json(&json!({
-            "op": "NewProxy",
-            "content": {"user": proxy_name, "proxy_name": "someone-else"}
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body(response).await["reject"], true);
-
-    // Logout revokes the session.
-    let response = http
-        .post(format!("{base}/v1/auth/logout"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let response = http
-        .get(format!("{base}/v1/auth/me"))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    let _ = user_a;
-
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_claimed() {
-    let temp = tempfile::tempdir().unwrap();
-    std::env::remove_var("XGRASS_FRP_ENABLED");
-    std::env::remove_var("XGRASS_FRP_ADDR");
-    std::env::remove_var("XGRASS_FRP_NODE_DOMAIN_SUFFIX");
-    let server = start_server(ServerOptions {
-        port: Some(0),
-        data_dir: Some(temp.path().join("server-data")),
-        ui_dir: None,
-        frp: Some(FrpServerConfig::default()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    let base = format!("http://127.0.0.1:{}", server.port);
-    let http = client();
-    let response = http.get(format!("{base}/health")).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(body(response).await, json!({"ok": true}));
-    let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
-    assert_eq!(response.status(), 404);
-    assert_eq!(body(response).await["code"], "not_found");
-    let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
-    assert_eq!(response.status(), 401);
-    let response = http
-        .post(format!("{base}/v1/auth/register"))
-        .json(&json!({"email": "frp@example.com", "password": "password-frp-123", "client": "desktop"}))
-        .send()
-        .await
-        .unwrap();
-    let user_token = body(response).await["token"].as_str().unwrap().to_string();
-    let (code, _) = server.state.store.issue_enroll_code(120).unwrap();
-    let response = http
-        .post(format!("{base}/v1/harness/enroll"))
-        .json(&json!({"harness_id": "h_frp_off", "name": "Node", "enroll_code": code}))
-        .send()
-        .await
-        .unwrap();
-    let credential = body(response).await["device_credential"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let key_token = "xg_local_key_token_abcdefghijkl";
-    let response = http
-        .post(format!("{base}/v1/harness/sync"))
-        .bearer_auth(&credential)
-        .json(&json!({
-            "harness_id": "h_frp_off",
-            "name": "Node",
-            "revision": 1,
-            "keys": [{"id": "key_1", "name": "Default", "token": key_token, "revoked_at": null}]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let sync_body = body(response).await;
-    assert!(sync_body["frp"].is_null(), "no fake endpoint without FRP");
-    let response = http
-        .post(format!("{base}/v1/keys/claim"))
-        .bearer_auth(&user_token)
-        .json(&json!({"api_key": key_token}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let claimed = body(response).await;
-    assert!(claimed["key"]["frp_endpoint"].is_null());
-    let _ = claimed;
-    server.stop().await;
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{json, Value};
-    use std::sync::Arc;
-    use xgrass_server::api::build_router;
-    use xgrass_server::auth::ServerState;
-    use xgrass_server::frp::FrpServerConfig;
-    use xgrass_server::store::ServerStore;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn health_unknown_api_and_auth_work_without_ui() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(ServerStore::open(&temp.path().join("data")).unwrap());
-        let state = ServerState::new(store, FrpServerConfig::default(), None);
-        let router = build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let base = format!("http://{addr}");
-
-        let response = http.get(format!("{base}/health")).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body, json!({"ok": true}));
-
-        let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
-        assert_eq!(response.status(), 404);
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body["code"], "not_found");
-
+        // Web cookie session: HttpOnly/Secure/SameSite and CSRF write protection.
         let response = http
-            .get(format!("{base}/some/spa/route"))
+            .post(format!("{base}/v1/auth/login"))
+            .json(&json!({"email": "a@example.com", "password": "password-one-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        let session_cookie = cookies
+            .iter()
+            .find(|c| c.starts_with("xg_session="))
+            .expect("session cookie");
+        assert!(session_cookie.contains("HttpOnly"));
+        assert!(session_cookie.contains("Secure"));
+        assert!(session_cookie.contains("SameSite=Lax"));
+        assert!(!session_cookie.contains("Domain="));
+        let csrf_cookie = cookies
+            .iter()
+            .find(|c| c.starts_with("xg_csrf="))
+            .expect("csrf cookie");
+        let csrf_value = csrf_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .trim_start_matches("xg_csrf=")
+            .to_string();
+        let session_pair = session_cookie.split(';').next().unwrap().to_string();
+        let response = http
+            .get(format!("{base}/v1/auth/me"))
+            .header("Cookie", &session_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        // Cookie write without CSRF is rejected before the handler runs.
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .header("Cookie", &session_pair)
+            .json(&json!({"api_key": "xg_unknown"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "csrf_required");
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", "wrong")
+            .json(&json!({"api_key": "xg_unknown"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "csrf_invalid");
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", &csrf_value)
+            .json(&json!({"api_key": "xg_unknown"}))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 404);
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body["code"], "ui_not_found");
+        assert_eq!(body(response).await["code"], "key_not_found");
 
-        let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
+        // Enrollment: one-time, expiring, no overwrite by UUID.
+        let (expired_code, _) = server
+            .state
+            .store
+            .issue_enroll_code(-60)
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/harness/enroll"))
+            .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "enroll_code": expired_code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let (code, _) = server
+            .state
+            .store
+            .issue_enroll_code(120)
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/harness/enroll"))
+            .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "enroll_code": "xe_wrong"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(format!("{base}/v1/harness/enroll"))
+            .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "enroll_code": code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-store")));
+        let enrolled = body(response).await;
+        let device_credential = enrolled["device_credential"].as_str().unwrap().to_string();
+        assert!(device_credential.starts_with("xgd_"));
+        // Reusing the code fails.
+        let response = http
+            .post(format!("{base}/v1/harness/enroll"))
+            .json(&json!({"harness_id": "h_node_2", "name": "Other", "enroll_code": code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        // Re-enrolling the same harness id needs a fresh code but is still rejected.
+        let (code2, _) = server
+            .state
+            .store
+            .issue_enroll_code(120)
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/harness/enroll"))
+            .json(&json!({"harness_id": "h_node_1", "name": "Hijack", "enroll_code": code2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "harness_already_enrolled");
+
+        // Sync: credential binding, revisions, idempotency, conflict, tombstones.
+        let sync_url = format!("{base}/v1/harness/sync");
+        let response = http
+            .post(&sync_url)
+            .bearer_auth("xgd_wrong")
+            .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "revision": 1, "keys": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({"harness_id": "h_other", "name": "Office PC", "revision": 1, "keys": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+
+        let token_one = "xg_node_key_one_abcdefghijklmnop";
+        let token_two = "xg_node_key_two_abcdefghijklmnop";
+        let token_three = "xg_node_key_three_abcdefghijklmnop";
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": "h_node_1",
+                "name": "Office PC",
+                "revision": 1,
+                "keys": [
+                    {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
+                    {"id": "key_2", "name": "Old", "token": token_two, "revoked_at": null}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let synced = body(response).await;
+        assert_eq!(synced["accepted_revision"], 1);
+        assert!(synced["frp"].is_object(), "FRP enabled must issue config");
+        assert!(synced["frp"]["frps_addr"]
+            .as_str()
+            .unwrap()
+            .contains("frps.example.com"));
+        assert!(synced["frp"]["credential"]
+            .as_str()
+            .unwrap()
+            .starts_with("xfrp_"));
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": "h_node_1",
+                "name": "Office PC",
+                "revision": 1,
+                "keys": [
+                    {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
+                    {"id": "key_2", "name": "Old", "token": token_two, "revoked_at": null}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": "h_node_1",
+                "name": "Office PC",
+                "revision": 1,
+                "keys": [
+                    {"id": "key_1", "name": "Changed", "token": token_one, "revoked_at": null}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "revision_conflict");
+
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": "h_node_1",
+                "name": "Office PC",
+                "revision": 2,
+                "keys": [
+                    {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
+                    {"id": "key_2", "name": "Old", "revoked_at": "2026-01-01T00:00:00Z"},
+                    {"id": "key_3", "name": "Laptop", "token": token_three, "revoked_at": null}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["accepted_revision"], 2);
+
+        // Claim: A succeeds; B conflicts without learning the owner; A repeats idempotently.
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token_a)
+            .json(&json!({"api_key": token_one}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-store")));
+        let claimed = body(response).await;
+        assert_eq!(claimed["key"]["token"], token_one);
+        assert_eq!(claimed["key"]["harness_id"], "h_node_1");
+        assert_eq!(claimed["key"]["local"], false);
+        assert!(claimed["key"]["frp_endpoint"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://"));
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token_b)
+            .json(&json!({"api_key": token_one}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        let conflict_text = response.text().await.unwrap();
+        assert!(!conflict_text.contains("a@example.com"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&conflict_text).unwrap()["code"],
+            "claim_conflict"
+        );
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token_a)
+            .json(&json!({"api_key": token_one}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        // Revoked key cannot be claimed.
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token_a)
+            .json(&json!({"api_key": token_two}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+
+        // Claim A's second key too, then list keys for A/B.
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token_a)
+            .json(&json!({"api_key": token_three}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-store")));
+        let keys_a = body(response).await;
+        assert_eq!(keys_a["keys"].as_array().unwrap().len(), 2);
+        let listed_one = keys_a["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == "key_1")
+            .unwrap()
+            .clone();
+        assert_eq!(listed_one["token"], token_one);
+        assert!(listed_one["frp_endpoint"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://"));
+        assert!(listed_one["last_seen"].is_string());
+        let response = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["keys"].as_array().unwrap().len(), 0);
+
+        // PAT: read keys only, raw value returned once, revocable.
+        let response = http
+            .post(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&token_a)
+            .json(&json!({"name": "CI", "scopes": ["keys:read"], "expires_in_days": 7}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let created_pat = body(response).await;
+        let pat_token = created_pat["token"].as_str().unwrap().to_string();
+        let pat_id = created_pat["token_meta"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(pat_token.starts_with("xp_"));
+        let response = http
+            .post(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&token_a)
+            .json(&json!({"name": "Bad", "scopes": ["admin"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let response = http
+            .get(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        let pats = body(response).await;
+        let pat_text = pats.to_string();
+        assert!(pat_text.contains("CI"));
+        assert!(!pat_text.contains(&pat_token), "list never returns raw PAT");
+        let response = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&pat_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["keys"].as_array().unwrap().len(), 2);
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&pat_token)
+            .json(&json!({"api_key": token_one}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "insufficient_scope");
+        let response = http
+            .post(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&pat_token)
+            .json(&json!({"name": "nested"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        // B cannot revoke A's PAT.
+        let response = http
+            .delete(format!("{base}/v1/auth/tokens/{pat_id}"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&pat_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .delete(format!("{base}/v1/auth/tokens/{pat_id}"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&pat_token)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 401);
 
-        server.abort();
-    }
+        // Deleting the last key still syncs; tombstones cannot revive; old revisions fail.
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": "h_node_1",
+                "name": "Office PC",
+                "revision": 3,
+                "keys": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["accepted_revision"], 3);
+        let response = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["keys"].as_array().unwrap().len(), 0);
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": "h_node_1",
+                "name": "Office PC",
+                "revision": 4,
+                "keys": [{"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "tombstone_revive");
+        let response = http
+            .post(&sync_url)
+            .bearer_auth(&device_credential)
+            .json(&json!({"harness_id": "h_node_1", "name": "Office PC", "revision": 2, "keys": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "stale_revision");
+
+        // FRP plugin route authorizes node-owned proxy only.
+        let frp_credential = synced["frp"]["credential"].as_str().unwrap().to_string();
+        let proxy_name = synced["frp"]["proxy_name"].as_str().unwrap().to_string();
+        let response = http
+            .post(format!("{base}/internal/frp-plugin"))
+            .json(&json!({
+                "op": "Login",
+                "content": {"metas": {"xgrass_proxy": proxy_name, "xgrass_credential": frp_credential}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["reject"], false);
+        let response = http
+            .post(format!("{base}/internal/frp-plugin"))
+            .json(&json!({
+                "op": "NewProxy",
+                "content": {"user": proxy_name, "proxy_name": "someone-else"}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["reject"], true);
+
+        // Logout revokes the session.
+        let response = http
+            .post(format!("{base}/v1/auth/logout"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .get(format!("{base}/v1/auth/me"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let _ = user_a;
+
+        server.stop().await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cors_allows_tauri_and_same_origin_but_rejects_unknown_origins() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = start_server(ServerOptions {
-        port: Some(0),
-        data_dir: Some(temp.path().join("server-data")),
-        ui_dir: None,
-        frp: Some(FrpServerConfig::default()),
-        ..Default::default()
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_claimed() {
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let server = start_test_server(
+            &db,
+            &temp.path().join("server-data"),
+            None,
+            FrpServerConfig::default(),
+        )
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
+        let response = http.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await, json!({"ok": true}));
+        let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(body(response).await["code"], "not_found");
+        let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "frp@example.com", "password": "password-frp-123", "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        let user_token = body(response).await["token"].as_str().unwrap().to_string();
+        let (code, _) = server
+            .state
+            .store
+            .issue_enroll_code(120)
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/harness/enroll"))
+            .json(&json!({"harness_id": "h_frp_off", "name": "Node", "enroll_code": code}))
+            .send()
+            .await
+            .unwrap();
+        let credential = body(response).await["device_credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let key_token = "xg_local_key_token_abcdefghijkl";
+        let response = http
+            .post(format!("{base}/v1/harness/sync"))
+            .bearer_auth(&credential)
+            .json(&json!({
+                "harness_id": "h_frp_off",
+                "name": "Node",
+                "revision": 1,
+                "keys": [{"id": "key_1", "name": "Default", "token": key_token, "revoked_at": null}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let sync_body = body(response).await;
+        assert!(sync_body["frp"].is_null(), "no fake endpoint without FRP");
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&user_token)
+            .json(&json!({"api_key": key_token}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let claimed = body(response).await;
+        assert!(claimed["key"]["frp_endpoint"].is_null());
+        let _ = claimed;
+        server.stop().await;
     })
-    .await
-    .unwrap();
-    let base = format!("http://127.0.0.1:{}", server.port);
-    let http = client();
-    let response = http
-        .request(reqwest::Method::OPTIONS, format!("{base}/v1/auth/login"))
-        .header("Origin", "http://tauri.localhost")
-        .header("Access-Control-Request-Method", "POST")
-        .header("Access-Control-Request-Headers", "content-type")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 204);
-    assert_eq!(
-        response
-            .headers()
-            .get("access-control-allow-origin")
-            .and_then(|value| value.to_str().ok()),
-        Some("http://tauri.localhost")
-    );
-    let response = http
-        .post(format!("{base}/v1/auth/login"))
-        .header("Origin", "http://tauri.localhost")
-        .json(&json!({"email": "nobody@example.com", "password": "password-123", "client": "desktop"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    assert_eq!(
-        response
-            .headers()
-            .get("access-control-allow-origin")
-            .and_then(|value| value.to_str().ok()),
-        Some("http://tauri.localhost")
-    );
-    let response = http
-        .post(format!("{base}/v1/auth/login"))
-        .header("Origin", "https://evil.example")
-        .json(&json!({"email": "nobody@example.com", "password": "password-123"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 403);
-    assert_eq!(body(response).await["code"], "forbidden_origin");
-    // Same-origin browser requests (Origin matches Host) are accepted.
-    let response = http
-        .get(format!("{base}/v1/auth/me"))
-        .header("Origin", &base)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    assert_eq!(
-        response
-            .headers()
-            .get("access-control-allow-origin")
-            .and_then(|value| value.to_str().ok()),
-        Some(base.as_str())
-    );
-    server.stop().await;
+    .await;
+}
+
+#[cfg(test)]
+mod mysql_router_tests {
+    use super::*;
+    use xgrass_server::api::build_router;
+    use xgrass_server::auth::ServerState;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires isolated MySQL 8.4"]
+    async fn mysql_health_unknown_api_and_auth_work_without_ui() {
+        with_mysql_database(|db| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                ServerStore::open_url(db.url(), &temp.path().join("data"))
+                    .await
+                    .unwrap(),
+            );
+            let state = ServerState::new(store, FrpServerConfig::default(), None);
+            let router = build_router(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let base = format!("http://{addr}");
+
+            let response = http.get(format!("{base}/health")).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body, json!({"ok": true}));
+
+            let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
+            assert_eq!(response.status(), 404);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["code"], "not_found");
+
+            let response = http
+                .get(format!("{base}/some/spa/route"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["code"], "ui_not_found");
+
+            let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
+            assert_eq!(response.status(), 401);
+
+            server.abort();
+            let _ = server.await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires isolated MySQL 8.4"]
+    async fn mysql_cors_allows_tauri_and_same_origin_but_rejects_unknown_origins() {
+        with_mysql_database(|db| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let server = start_test_server(
+                &db,
+                &temp.path().join("server-data"),
+                None,
+                FrpServerConfig::default(),
+            )
+            .await;
+            let base = format!("http://127.0.0.1:{}", server.port);
+            let http = client();
+            let response = http
+                .request(reqwest::Method::OPTIONS, format!("{base}/v1/auth/login"))
+                .header("Origin", "http://tauri.localhost")
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "content-type")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 204);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok()),
+                Some("http://tauri.localhost")
+            );
+            let response = http
+                .post(format!("{base}/v1/auth/login"))
+                .header("Origin", "http://tauri.localhost")
+                .json(&json!({"email": "nobody@example.com", "password": "password-123", "client": "desktop"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok()),
+                Some("http://tauri.localhost")
+            );
+            let response = http
+                .post(format!("{base}/v1/auth/login"))
+                .header("Origin", "https://evil.example")
+                .json(&json!({"email": "nobody@example.com", "password": "password-123"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403);
+            assert_eq!(body(response).await["code"], "forbidden_origin");
+            // Same-origin browser requests (Origin matches Host) are accepted.
+            let response = http
+                .get(format!("{base}/v1/auth/me"))
+                .header("Origin", &base)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok()),
+                Some(base.as_str())
+            );
+            server.stop().await;
+        })
+        .await;
+    }
 }
 
 #[test]
@@ -882,4 +943,202 @@ fn contract_fixtures_match_server_wire_shapes() {
     assert!(conflict["message"].is_string());
     let ready = load("ready.json");
     assert_eq!(ready["protocol_version"], 1);
+}
+
+async fn run_cli(label: &str, args: Vec<String>, envs: Vec<(&str, &str)>) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xgrass-server"));
+    command
+        .args(&args)
+        .env_remove("XGRASS_SERVER_DATABASE_URL")
+        .env_remove("XGRASS_SERVER_MASTER_KEY_FILE")
+        .env_remove("XGRASS_SERVER_DATA_DIR")
+        .env_remove("XGRASS_HOME")
+        .env_remove("XGRASS_SERVER_PORT")
+        .env_remove("XGRASS_SERVER_BIND")
+        .env_remove("XGRASS_FRP_ENABLED")
+        .env_remove("XGRASS_FRP_ADDR")
+        .env_remove("XGRASS_FRP_NODE_DOMAIN_SUFFIX")
+        .env_remove("XGRASS_FRP_PUBLIC_SCHEME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let child = command.spawn().expect("spawn xgrass-server subprocess");
+    match tokio::time::timeout(Duration::from_secs(25), child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("{label}: wait failed: {error}"),
+        Err(_) => panic!("{label}: timed out"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_missing_or_invalid_database_url_fails_without_creating_secrets() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("cli-data");
+    let dir_arg = data_dir.to_string_lossy().to_string();
+    let password = "super-secret-test-password";
+
+    let cases: Vec<(&str, Vec<String>, Vec<(&str, &str)>)> = vec![
+        (
+            "default missing URL",
+            vec![
+                "--port".into(),
+                "0".into(),
+                "--bind".into(),
+                "127.0.0.1".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![],
+        ),
+        (
+            "serve missing URL",
+            vec![
+                "serve".into(),
+                "--port".into(),
+                "0".into(),
+                "--bind".into(),
+                "127.0.0.1".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![],
+        ),
+        (
+            "enroll-code missing URL",
+            vec![
+                "enroll-code".into(),
+                "--ttl-minutes".into(),
+                "5".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![],
+        ),
+        (
+            "create-user missing URL",
+            vec![
+                "create-user".into(),
+                "--email".into(),
+                "cli@example.com".into(),
+                "--password".into(),
+                password.into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![],
+        ),
+        (
+            "blank URL",
+            vec![
+                "serve".into(),
+                "--port".into(),
+                "0".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![("XGRASS_SERVER_DATABASE_URL", "   ")],
+        ),
+        (
+            "wrong scheme",
+            vec![
+                "serve".into(),
+                "--port".into(),
+                "0".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![(
+                "XGRASS_SERVER_DATABASE_URL",
+                "postgres://tester:super-secret-test-password@127.0.0.1:3306/xgrass_chat",
+            )],
+        ),
+        (
+            "missing database name",
+            vec![
+                "serve".into(),
+                "--port".into(),
+                "0".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![(
+                "XGRASS_SERVER_DATABASE_URL",
+                "mysql://tester:super-secret-test-password@127.0.0.1:3306/",
+            )],
+        ),
+        (
+            "missing host",
+            vec![
+                "serve".into(),
+                "--port".into(),
+                "0".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![(
+                "XGRASS_SERVER_DATABASE_URL",
+                "mysql://tester:super-secret-test-password@/xgrass_chat",
+            )],
+        ),
+        (
+            "unreachable server",
+            vec![
+                "--port".into(),
+                "0".into(),
+                "--bind".into(),
+                "127.0.0.1".into(),
+                "--data-dir".into(),
+                dir_arg.clone(),
+            ],
+            vec![(
+                "XGRASS_SERVER_DATABASE_URL",
+                "mysql://tester:super-secret-test-password@127.0.0.1:1/xgrass_chat",
+            )],
+        ),
+    ];
+
+    for (label, args, envs) in cases {
+        let output = run_cli(label, args, envs).await;
+        assert!(
+            !output.status.success(),
+            "{label}: expected non-zero exit, got {:?}",
+            output.status
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("XGRASS_SERVER_DATABASE_URL"),
+            "{label}: stderr must name the variable, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains(password),
+            "{label}: stderr must not contain the password"
+        );
+        assert!(
+            !data_dir.join("server-master.key").exists(),
+            "{label}: invalid config must not create a key"
+        );
+        assert!(
+            !data_dir.join("server.db").exists(),
+            "{label}: invalid config must not create a sqlite database"
+        );
+    }
+
+    for (label, args) in [
+        ("help", vec!["--help".to_string()]),
+        (
+            "serve help",
+            vec!["serve".to_string(), "--help".to_string()],
+        ),
+    ] {
+        let output = run_cli(label, args, vec![]).await;
+        assert!(
+            output.status.success(),
+            "{label}: expected help to exit successfully"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("xgrass-server"), "{label}: {stdout}");
+    }
 }

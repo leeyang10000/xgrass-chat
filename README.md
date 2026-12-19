@@ -7,15 +7,15 @@
 | Harness 数据面 `xgrass-harness` | `cargo run -p xgrass-host --bin xgrass-harness`（或 `pnpm dev`） | 鉴权 Bearer HTTP `/api/*` + fetch SSE `/api/events` |
 | 兼容入口 `xgrass-web` | `cargo run -p xgrass-web`（`pnpm dev:web`） | 同一 `xgrass-host` 实现的薄入口，不再是无鉴权第二套服务 |
 | Tauri 2 桌面 | `npm run tauri dev` | 自动拉起自有 `xgrass-harness` sidecar，经 HTTP/SSE 连接；本机窗口/托盘/截图/安全存储走 IPC |
-| Server 控制面 `xgrass-server` | `cargo run -p xgrass-server` → <http://127.0.0.1:3100> | 账号、设备登记、认领、版本化同步、FRP 授权、托管 `ui/dist` 的 `/v1/*` |
+| Server 控制面 `xgrass-server` | 需 MySQL 8.4 `XGRASS_SERVER_DATABASE_URL`，`cargo run -p xgrass-server -- serve` → <http://127.0.0.1:3100> | 账号、设备登记、认领、版本化同步、FRP 授权、托管 `ui/dist` 的 `/v1/*` |
 
 三端共用 `ui/`（Vite + React 19）。数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-frp.md`、`docs/docker-deploy.md`、`docs/release-acceptance.md`。
 
 ## Docker 快速入口（linux/amd64）
 
-三张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）、`xgrass-frps`、`xgrass-harness` 与控制面/节点 Compose 位于 `deploy/docker/`；完整端口/DNS/证书/备份/升级/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment。不再使用 GHCR 或 push/PR 自动发布。
+三张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）、`xgrass-frps`、`xgrass-harness` 与控制面/节点 Compose 位于 `deploy/docker/`；控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面双卷为 `server_data`（主密钥）与 `mysql_data`。完整端口/DNS/证书/备份/升级/首次切换/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment。不再使用 GHCR 或 push/PR 自动发布。
 
-要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG` 等真实值（已 gitignore，权限建议 `600`）。源码构建与本地验收：
+要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）。源码构建与本地验收：
 
 ```bash
 set -euo pipefail
@@ -33,6 +33,8 @@ IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 control() { docker compose -p xgrass-control --env-file .env.control -f compose.control.yaml -f compose.acr.yaml "$@"; }
 node_stack() { docker compose -p xgrass-node --env-file .env.node -f compose.node.yaml "$@"; }
 control config -q
+control pull mysql
+control up -d --wait --wait-timeout 180 mysql
 control up -d --no-deps --wait --wait-timeout 120 server
 control exec -T server curl -fsS http://127.0.0.1:3100/health
 control exec -T server xgrass-server enroll-code
@@ -80,8 +82,9 @@ cargo run -p xgrass-host --bin xgrass-harness -- keys copy
 # 前端热更新（Vite 1420；/api → 3000，/v1 → 3100）
 pnpm --dir ui dev             # 连接页手填 http://127.0.0.1:3000 与 xg_… key
 
-# Server 控制面（默认 127.0.0.1:3100，托管 ui/dist）
-cargo run -p xgrass-server
+# Server 控制面（默认 127.0.0.1:3100，托管 ui/dist；需先预建 MySQL 库并设置 XGRASS_SERVER_DATABASE_URL）
+export XGRASS_SERVER_DATABASE_URL='mysql://xgrass:<url-safe-password>@127.0.0.1:3306/xgrass_chat'
+cargo run -p xgrass-server -- serve
 
 # Tauri 2（自动拉起自有 sidecar、Vite；无需手填本机 key）
 npm run tauri dev
@@ -192,8 +195,11 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_SERVER_URL` | — | 显式启用节点向 Server 同步的地址（生产 `https://chat-server.example.com`）；未设置/未登记不外发 |
 | `XGRASS_SERVER_PORT` | `3100` | Server 监听端口（`--port` 优先） |
 | `XGRASS_SERVER_BIND` | `127.0.0.1` | Server 绑定地址；`--bind`/`ServerOptions.bind` 优先于环境变量，非空非法值启动失败（指明变量），Docker Compose 设为 `0.0.0.0` |
-| `XGRASS_SERVER_DATA_DIR` | `$XGRASS_HOME/server` | Server 独立数据目录（`server.db`、`server-master.key`） |
+| `XGRASS_SERVER_DATABASE_URL` | —（必填） | 仅 Server 使用：`mysql://用户名:密码@主机:端口/库名`，要求 `mysql://`、主机和非空库名；库由运维预建，应用不创建/删除数据库。旧 `server.db` 不迁移也不读取 |
+| `XGRASS_SERVER_DATA_DIR` | `$XGRASS_HOME/server` | Server 数据目录（`server-master.key` 与文件锁；不再保存 SQLite `server.db`） |
+| `XGRASS_SERVER_MASTER_KEY_FILE` | `<data_dir>/server-master.key` | Server 文件主密钥路径；保持 32 字节 Base64、Unix `0600`，已有密文缺密钥时拒绝启动并提示恢复 |
 | `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
+| `XGRASS_TEST_MYSQL_ADMIN_URL` | 未设置 | **仅测试工具**读取：指向一次性临时 MySQL 8.4 的管理员 URL（需建删测试库权限），与生产 `XGRASS_SERVER_DATABASE_URL` 分开；禁止指向线上库或传给 Harness 子进程 |
 | `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` / `XGRASS_FRP_PUBLIC_SCHEME` | 未启用（`XGRASS_FRP_ENABLED=0`） | 实验性；固定 v0.72.1 互通门禁未通过，保持默认关闭；启用还需叠加 `compose.frp.yaml`、`FRP_IP` 与 `--profile frp`，缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
 | `XGRASS_FRPC_PATH` | 安装目录/`src-tauri/binaries` | Host 管理的 frpc 路径（可选能力，缺失不影响本地聊天） |
 | `XGRASS_UI_DIR` | `ui/dist` | Server 静态文件目录覆盖（Harness 仅 `--ui-dir` 显式兼容托管） |
@@ -209,18 +215,37 @@ xgrass-harness enroll --server-url https://chat-server.example.com --code xe_...
 # 浏览器 UI 开发：终端 1 运行 Harness，终端 2 运行 Vite（/api、/v1 代理）
 pnpm --dir ui dev
 
-# Server（独立数据库，托管 ui/dist）
-cargo run -p xgrass-server
+# Server（MySQL 8.4；库与账号需先由运维/容器预建，托管 ui/dist）
+# Linux / macOS（密码直接拼 URL 时只用 URL 安全字符，不要把百分号编码值当原密码）
+# 示例主密钥仍保存在 XGRASS_SERVER_DATA_DIR/server-master.key
+export XGRASS_SERVER_DATABASE_URL='mysql://xgrass:<url-safe-password>@127.0.0.1:3306/xgrass_chat'
+cargo run -p xgrass-server -- serve
 xgrass-server enroll-code --ttl-minutes 30
 xgrass-server create-user --email admin@example.com --password 'strong-password'
 
 # 桌面
 npm run tauri dev
 
-# 共享契约与测试
-cargo test -p xgrass-host -p xgrass-server
+# 共享契约与测试（真库测试默认 ignored，需另设一次性 MySQL 8.4 测试容器的管理员 URL）
+cargo test --locked -p xgrass-host -p xgrass-server
+XGRASS_TEST_MYSQL_ADMIN_URL='mysql://root:<test-admin-password>@127.0.0.1:<port>/mysql' \
+  cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2
+XGRASS_TEST_MYSQL_ADMIN_URL='mysql://root:<test-admin-password>@127.0.0.1:<port>/mysql' \
+  cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
 pnpm --dir ui test
 ```
+
+PowerShell 示例（配置和 CLI 共用同一进程环境变量）：
+
+```powershell
+$env:XGRASS_SERVER_DATABASE_URL = 'mysql://xgrass:<url-safe-password>@127.0.0.1:3306/xgrass_chat'
+cargo run -p xgrass-server -- serve
+# 另开终端并设置同样的 XGRASS_SERVER_DATABASE_URL 与主密钥路径后：
+cargo run -p xgrass-server -- enroll-code --ttl-minutes 30
+cargo run -p xgrass-server -- create-user --email admin@example.com --password 'strong-password'
+```
+
+Server 只把账号/会话/登记/节点/认领/FRP 元数据存入 MySQL；`server-master.key` 仍是独立文件主密钥。首次启动空库会生成新主密钥，已存在 API 或 FRP 密文但缺密钥会拒绝启动并提示恢复；空 MySQL 不含旧 `server.db` 的用户、节点或认领数据，旧 SQLite 文件不读、不删、不改。Docker 控制面因此有两个命名卷（`server_data` 与 `mysql_data`），Compose 配置与首次切换步骤见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
 
 - 数据目录互斥：同一规范化数据目录只允许一个 Harness 实例；第二实例返回可识别的 `already_running`，不会接管已有独立实例（桌面可改用手填连接）。
 - `--ensure-key` sidecar 握手在锁、迁移、服务与监听都成功后向 stdout 仅输出一行 `{protocol_version,harness_id,port,token,token_kind}`；日志走 stderr 且不输出 key。
