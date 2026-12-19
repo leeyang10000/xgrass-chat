@@ -247,7 +247,7 @@ jobs:
         id: precheck
         uses: appleboy/ssh-action@v1
         env:
-          STAGING_DIR: /opt/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
+          STAGING_DIR: /root/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -262,12 +262,12 @@ jobs:
 
             STAGING_DIR="${STAGING_DIR:?missing STAGING_DIR}"
             case "$STAGING_DIR" in
-              /opt/xgrass-chat/.deploy/staging/[0-9]*-[0-9]*) ;;
+              /root/xgrass-chat/.deploy/staging/[0-9]*-[0-9]*) ;;
               *) fail "invalid staging directory: $STAGING_DIR" ;;
             esac
 
-            [ -f /opt/xgrass-chat/.env.control ] || fail "/opt/xgrass-chat/.env.control is missing; operations must create it first (see docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
-            [ -s /opt/xgrass-chat/.env.control ] || fail "/opt/xgrass-chat/.env.control is empty"
+            [ -f /root/xgrass-chat/.env.control ] || fail "/root/xgrass-chat/.env.control is missing; operations must create it first (see docs/docker-deploy.md section '首次迁移、日常发布与回滚', plan section 6)"
+            [ -s /root/xgrass-chat/.env.control ] || fail "/root/xgrass-chat/.env.control is empty"
 
             matches=()
             for dir in /root/caddy /opt/caddy; do
@@ -325,7 +325,7 @@ jobs:
           password: ${{ secrets.DEPLOY_PASSWORD }}
           fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
           source: "deploy/docker/compose.control.yaml,deploy/docker/compose.acr.yaml,deploy/docker/compose.frp.yaml,deploy/docker/env.control.example,deploy/docker/frps.toml,deploy/docker/Caddyfile.site"
-          target: /opt/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
+          target: /root/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: 2
           overwrite: true
           timeout: 60s
@@ -342,7 +342,7 @@ jobs:
           IMAGE_TAG_SHA7: ${{ needs.publish.outputs.sha7 }}
           SERVER_DIGEST: ${{ needs.publish.outputs.server_digest }}
           SOURCE_SHA: ${{ github.sha }}
-          STAGING_DIR: /opt/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
+          STAGING_DIR: /root/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -355,8 +355,11 @@ jobs:
             set -euo pipefail
             umask 077
 
-            ROOT="/opt/xgrass-chat"
+            ROOT="/root/xgrass-chat"
             BACKUP_ROOT="$ROOT/.deploy/backups"
+            install -d -m 0755 "$ROOT" "$ROOT/data/mysql" "$BACKUP_ROOT"
+            install -d -m 0700 "$ROOT/data/server"
+            chown 10001:10001 "$ROOT/data/server" || true
             OFFICIAL_FILES=(compose.control.yaml compose.acr.yaml compose.frp.yaml env.control.example frps.toml Caddyfile.site)
 
             STAGE="init"
@@ -384,7 +387,8 @@ jobs:
             fail_now() { echo "[deploy] ERROR (stage=$STAGE): $*" >&2; exit 1; }
 
             unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
-              MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL || true
+              MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
+              XGRASS_CONTROL_DATA_DIR || true
 
             STAGING_DIR="${STAGING_DIR:-}"
             case "$STAGING_DIR" in
@@ -490,7 +494,8 @@ jobs:
               local override="$1"; shift
               (
                 unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
-                  MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL
+                  MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
+                  XGRASS_CONTROL_DATA_DIR
                 cd "$ROOT"
                 local -a env_args=(--env-file .env.control)
                 [ -f .env.release ] && env_args+=(--env-file .env.release)
@@ -662,7 +667,8 @@ jobs:
               local release_file="$1"; shift
               (
                 unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
-                  MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL
+                  MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
+                  XGRASS_CONTROL_DATA_DIR
                 cd "$ROOT"
                 docker compose --env-file .env.control --env-file "$release_file" \
                   -f compose.control.yaml -f compose.acr.yaml "$@"
@@ -822,6 +828,6 @@ jobs:
             if [ "$DEPLOY_OUTCOME" = "success" ]; then
               echo "- Result: deployed \`${IMAGE_PREFIX}/xgrass-chat-server:${SHA7}\` and updated shared edge \`sites/chat.caddy\`."
             else
-              echo "- Result: deployment did not complete successfully. See the deploy step log for the failed stage, rollback result and backup directory under \`/opt/xgrass-chat/.deploy/backups\`."
+              echo "- Result: deployment did not complete successfully. See the deploy step log for the failed stage, rollback result and backup directory under \`/root/xgrass-chat/.deploy/backups\`."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

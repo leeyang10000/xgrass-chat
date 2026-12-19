@@ -13,7 +13,7 @@
 
 ## Docker 快速入口（linux/amd64）
 
-三张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）、`xgrass-frps`、`xgrass-harness` 与控制面/节点 Compose 位于 `deploy/docker/`；控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面双卷为 `server_data`（主密钥）与 `mysql_data`。完整端口/DNS/证书/备份/升级/首次切换/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment。不再使用 GHCR 或 push/PR 自动发布。
+三张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）、`xgrass-frps`、`xgrass-harness` 与控制面/节点 Compose 位于 `deploy/docker/`；控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面数据目录为 `data/server`（主密钥）与 `data/mysql`（生产在 `/root/xgrass-chat/data/`）。完整端口/DNS/证书/备份/升级/首次切换/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment。不再使用 GHCR 或 push/PR 自动发布。
 
 要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）。源码构建与本地验收：
 
@@ -27,7 +27,7 @@ done
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
 
-最短流程（在 `deploy/docker` 本地示例；生产使用 `/opt/xgrass-chat` 下的平铺文件、`.env.control` 与 `.env.release`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写；节点登记先于常驻，重新登记先停 `harness`；一次性码仅本地交互输入）：
+最短流程（在 `deploy/docker` 本地示例；生产使用 `/root/xgrass-chat` 下的平铺文件、`.env.control` 与 `.env.release`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写；节点登记先于常驻，重新登记先停 `harness`；一次性码仅本地交互输入）：
 
 ```bash
 control() { docker compose -p xgrass-control --env-file .env.control -f compose.control.yaml -f compose.acr.yaml "$@"; }
@@ -245,7 +245,7 @@ cargo run -p xgrass-server -- enroll-code --ttl-minutes 30
 cargo run -p xgrass-server -- create-user --email admin@example.com --password 'strong-password'
 ```
 
-Server 只把账号/会话/登记/节点/认领/FRP 元数据存入 MySQL；`server-master.key` 仍是独立文件主密钥。首次启动空库会生成新主密钥，已存在 API 或 FRP 密文但缺密钥会拒绝启动并提示恢复；空 MySQL 不含旧 `server.db` 的用户、节点或认领数据，旧 SQLite 文件不读、不删、不改。Docker 控制面因此有两个命名卷（`server_data` 与 `mysql_data`），Compose 配置与首次切换步骤见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+Server 只把账号/会话/登记/节点/认领/FRP 元数据存入 MySQL；`server-master.key` 仍是独立文件主密钥。首次启动空库会生成新主密钥，已存在 API 或 FRP 密文但缺密钥会拒绝启动并提示恢复；空 MySQL 不含旧 `server.db` 的用户、节点或认领数据，旧 SQLite 文件不读、不删、不改。Docker 控制面数据放在 compose 旁的 `data/server` 与 `data/mysql`（生产为 `/root/xgrass-chat/data/`），Compose 配置与首次切换步骤见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
 
 - 数据目录互斥：同一规范化数据目录只允许一个 Harness 实例；第二实例返回可识别的 `already_running`，不会接管已有独立实例（桌面可改用手填连接）。
 - `--ensure-key` sidecar 握手在锁、迁移、服务与监听都成功后向 stdout 仅输出一行 `{protocol_version,harness_id,port,token,token_kind}`；日志走 stderr 且不输出 key。
