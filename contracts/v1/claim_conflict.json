@@ -1,0 +1,4 @@
+{
+  "code": "claim_conflict",
+  "message": "this API key is already claimed"
+}

@@ -6,15 +6,4 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-xgrass-core.workspace = true
-axum.workspace = true
-tower-http.workspace = true
-tokio = { workspace = true, features = ["signal"] }
-tokio-util.workspace = true
-tokio-stream.workspace = true
-futures.workspace = true
-base64.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+xgrass-host.workspace = true

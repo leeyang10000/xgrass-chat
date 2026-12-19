@@ -1,0 +1,4 @@
+{
+  "code": "unauthorized",
+  "message": "missing or invalid node API key"
+}

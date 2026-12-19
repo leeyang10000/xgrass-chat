@@ -1,0 +1,986 @@
+//! Isolated Apps proxy for the Harness outward port.
+//!
+//! The private AppGateway stays on `127.0.0.1:0`. The public listener only
+//! proxies allow-listed `/apps/release/{id}/...` and `/apps/dev/{task}/{id}/...`
+//! paths after a one-time launch ticket is exchanged for a path-scoped HttpOnly
+//! session cookie bound to the node key that called `POST /api/apps/open`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::header::{self, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use futures::{SinkExt, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
+use tokio_util::sync::CancellationToken;
+
+use crate::keys::{constant_time_eq, random_bytes, token_digest};
+use crate::state::HostState;
+
+const TICKET_TTL: Duration = Duration::from_secs(60);
+const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const MAX_TICKETS: usize = 2048;
+const MAX_SESSIONS: usize = 4096;
+
+#[derive(Debug, Clone)]
+struct LaunchTicket {
+    key_id: String,
+    app_key: String,
+    path_prefix: String,
+    redirect_url: String,
+    parent_origin: Option<String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct AppSession {
+    key_id: String,
+    app_key: String,
+    path_prefix: String,
+    cookie_name: String,
+    expires_at: Instant,
+    cancel: CancellationToken,
+}
+
+struct SessionState {
+    tickets: HashMap<String, LaunchTicket>,
+    sessions: HashMap<String, AppSession>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            tickets: HashMap::new(),
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AppSessions {
+    inner: Mutex<SessionState>,
+}
+
+/// Authorized app-session context attached to one proxied request.
+#[derive(Clone)]
+pub struct AppSessionAuth {
+    pub key_id: String,
+    pub app_key: String,
+    pub path_prefix: String,
+    pub cancel: CancellationToken,
+    pub cookie_name: String,
+    pub session_key: String,
+}
+
+fn random_secret(prefix: &str) -> String {
+    let bytes = random_bytes(32);
+    format!(
+        "{prefix}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
+fn release_prefix(id: &str) -> String {
+    format!("/apps/release/{id}")
+}
+
+fn dev_prefix(task_id: i64, id: &str) -> String {
+    format!("/apps/dev/{task_id}/{id}")
+}
+
+/// Derive the session path prefix from an app key and validate that a
+/// controlled relative URL belongs to that same app.
+pub fn app_path_prefix(app_key: &str, relative_url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(&format!("http://node.invalid{relative_url}"))
+        .map_err(|_| "invalid app URL".to_string())?;
+    if parsed.host_str() != Some("node.invalid") {
+        return Err("app URL must be a controlled relative path".into());
+    }
+    let path = parsed.path();
+    if path.contains("..") || path.contains('\\') || !path.starts_with("/apps/") {
+        return Err("app URL escapes the controlled apps prefix".into());
+    }
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let expected = if let Some(id) = app_key.strip_prefix("release:") {
+        if id.is_empty() {
+            return Err("invalid release app key".into());
+        }
+        release_prefix(id)
+    } else if let Some(rest) = app_key.strip_prefix("dev:") {
+        let Some((task, id)) = rest.split_once(':') else {
+            return Err("invalid dev app key".into());
+        };
+        let task_id: i64 = task
+            .parse()
+            .map_err(|_| "invalid dev task id".to_string())?;
+        if task_id <= 0 || id.is_empty() {
+            return Err("invalid dev app key".into());
+        }
+        dev_prefix(task_id, id)
+    } else {
+        return Err("invalid app key".into());
+    };
+    let expected_segments: Vec<&str> = expected.split('/').filter(|p| !p.is_empty()).collect();
+    if segments.len() < expected_segments.len()
+        || segments[..expected_segments.len()] != expected_segments[..]
+    {
+        return Err("app URL does not belong to the requested app".into());
+    }
+    if segments.len() == expected_segments.len() {
+        return Err("app URL is missing its gateway route".into());
+    }
+    Ok(expected)
+}
+
+/// Rewrite an absolute loopback gateway URL from core `AppOpenRecord` into a
+/// controlled relative path, preserving query (for example `ptyAccess`) and
+/// fragment (per-run host access tokens). Absolute non-loopback URLs are
+/// rejected.
+pub fn relative_gateway_url(raw: &str) -> Result<String, String> {
+    if raw.starts_with('/') {
+        let parsed = url::Url::parse(&format!("http://node.invalid{raw}"))
+            .map_err(|_| "invalid app URL".to_string())?;
+        let mut out = parsed.path().to_string();
+        if let Some(query) = parsed.query() {
+            out.push('?');
+            out.push_str(query);
+        }
+        if let Some(fragment) = parsed.fragment() {
+            out.push('#');
+            out.push_str(fragment);
+        }
+        return Ok(out);
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| "invalid app URL".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "http" || (host != "127.0.0.1" && host != "localhost") {
+        return Err("app gateway URL must point at the loopback gateway".into());
+    }
+    let mut out = parsed.path().to_string();
+    if !out.starts_with("/apps/") {
+        return Err("app gateway URL escapes the apps prefix".into());
+    }
+    if let Some(query) = parsed.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = parsed.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    Ok(out)
+}
+
+impl AppSessions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn cleanup(state: &mut SessionState) {
+        let now = Instant::now();
+        state.tickets.retain(|_, ticket| ticket.expires_at > now);
+        let expired: Vec<String> = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.expires_at <= now)
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        for digest in expired {
+            if let Some(session) = state.sessions.remove(&digest) {
+                session.cancel.cancel();
+            }
+        }
+    }
+
+    pub fn issue_ticket(
+        &self,
+        key_id: &str,
+        app_key: &str,
+        relative_url: &str,
+        parent_origin: Option<String>,
+    ) -> Result<(String, String), String> {
+        let path_prefix = app_path_prefix(app_key, relative_url)?;
+        let ticket = random_secret("lt_");
+        let expires_at = Instant::now() + TICKET_TTL;
+        let expires_rfc = (chrono::Utc::now()
+            + chrono::Duration::seconds(TICKET_TTL.as_secs() as i64))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "app session lock poisoned".to_string())?;
+        Self::cleanup(&mut guard);
+        if guard.tickets.len() >= MAX_TICKETS {
+            return Err("too many pending app launch tickets".into());
+        }
+        guard.tickets.insert(
+            token_digest(&ticket),
+            LaunchTicket {
+                key_id: key_id.to_string(),
+                app_key: app_key.to_string(),
+                path_prefix,
+                redirect_url: relative_url.to_string(),
+                parent_origin,
+                expires_at,
+            },
+        );
+        Ok((ticket, expires_rfc))
+    }
+
+    /// Exchange one one-time ticket for a path-scoped session cookie.
+    /// Returns `(cookie_header_value, redirect_url, cookie_name)`.
+    pub fn exchange_ticket(
+        &self,
+        state: &HostState,
+        ticket: &str,
+        parent_origin: &str,
+    ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
+        if ticket.is_empty() || ticket.len() > 256 || parent_origin.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_launch",
+                "launch ticket and parent origin are required".into(),
+            ));
+        }
+        let digest = token_digest(ticket);
+        let mut guard = self.inner.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "app session lock poisoned".into(),
+            )
+        })?;
+        Self::cleanup(&mut guard);
+        // One-time: remove before any further validation failure would leave a
+        // replayable ticket behind.
+        let Some(entry) = guard.tickets.remove(&digest) else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid_launch_ticket",
+                "launch ticket is invalid, expired, or already used".into(),
+            ));
+        };
+        if entry.expires_at <= Instant::now() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid_launch_ticket",
+                "launch ticket is invalid, expired, or already used".into(),
+            ));
+        }
+        let origin_ok = match entry.parent_origin.as_deref() {
+            Some(bound) => constant_time_eq(bound, parent_origin),
+            None => state.origin_allowed(parent_origin),
+        };
+        if !origin_ok {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "forbidden_launch_origin",
+                "launch ticket is not bound to this parent origin".into(),
+            ));
+        }
+        if guard.sessions.len() >= MAX_SESSIONS {
+            let oldest = guard
+                .sessions
+                .iter()
+                .min_by_key(|(_, session)| session.expires_at)
+                .map(|(digest, _)| digest.clone());
+            if let Some(oldest) = oldest {
+                if let Some(session) = guard.sessions.remove(&oldest) {
+                    session.cancel.cancel();
+                }
+            }
+        }
+        let cookie_name = format!("xg_app_{}", &random_secret("")[..12]);
+        let value = random_secret("as_");
+        let session = AppSession {
+            key_id: entry.key_id.clone(),
+            app_key: entry.app_key.clone(),
+            path_prefix: entry.path_prefix.clone(),
+            cookie_name: cookie_name.clone(),
+            expires_at: Instant::now() + SESSION_TTL,
+            cancel: CancellationToken::new(),
+        };
+        guard.sessions.insert(token_digest(&value), session);
+        drop(guard);
+        let same_site = if state.tls { "None" } else { "Lax" };
+        let secure = if state.tls { "; Secure" } else { "" };
+        let cookie = format!(
+            "{cookie_name}={value}; Path={}; HttpOnly; SameSite={same_site}; Max-Age={}{secure}",
+            entry.path_prefix,
+            SESSION_TTL.as_secs()
+        );
+        Ok((cookie, entry.redirect_url, cookie_name))
+    }
+
+    /// Authorize one proxied request using any of its `xg_app_*` cookies.
+    pub fn authorize(
+        &self,
+        state: &HostState,
+        cookie_headers: &[&str],
+        path: &str,
+    ) -> Option<AppSessionAuth> {
+        if path.contains("..") || path.contains('\\') || !path.starts_with("/apps/") {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for header in cookie_headers {
+            for part in header.split(';') {
+                let part = part.trim();
+                let Some((name, value)) = part.split_once('=') else {
+                    continue;
+                };
+                if name.starts_with("xg_app_") && !value.is_empty() {
+                    candidates.push((name.to_string(), value.to_string()));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        Self::cleanup(&mut guard);
+        for (name, value) in candidates {
+            let digest = token_digest(&value);
+            let Some(session) = guard.sessions.get(&digest).cloned() else {
+                continue;
+            };
+            if session.cookie_name != name {
+                continue;
+            }
+            let prefix_match = path == session.path_prefix
+                || path
+                    .strip_prefix(&session.path_prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !prefix_match {
+                continue;
+            }
+            if !state.store.key_is_active(&session.key_id) {
+                if let Some(removed) = guard.sessions.remove(&digest) {
+                    removed.cancel.cancel();
+                }
+                continue;
+            }
+            return Some(AppSessionAuth {
+                key_id: session.key_id,
+                app_key: session.app_key,
+                path_prefix: session.path_prefix,
+                cancel: session.cancel,
+                cookie_name: session.cookie_name,
+                session_key: digest,
+            });
+        }
+        None
+    }
+
+    pub fn revoke_key(&self, key_id: &str) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let drop: Vec<String> = guard
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.key_id == key_id)
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        for digest in &drop {
+            if let Some(session) = guard.sessions.remove(digest) {
+                session.cancel.cancel();
+            }
+        }
+        guard.tickets.retain(|_, ticket| ticket.key_id != key_id);
+        drop.len()
+    }
+
+    pub fn revoke_key_app(&self, key_id: &str, app_key: &str) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let drop: Vec<String> = guard
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.key_id == key_id && session.app_key == app_key)
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        for digest in &drop {
+            if let Some(session) = guard.sessions.remove(digest) {
+                session.cancel.cancel();
+            }
+        }
+        drop.len()
+    }
+
+    pub fn revoke_app(&self, app_key: &str) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let drop: Vec<String> = guard
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.app_key == app_key)
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        for digest in &drop {
+            if let Some(session) = guard.sessions.remove(digest) {
+                session.cancel.cancel();
+            }
+        }
+        guard.tickets.retain(|_, ticket| ticket.app_key != app_key);
+        drop.len()
+    }
+
+    pub fn revoke_session(&self, session_key: &str) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if let Some(session) = guard.sessions.remove(session_key) {
+            session.cancel.cancel();
+        }
+    }
+
+    pub fn session_count(&self) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        Self::cleanup(&mut guard);
+        guard.sessions.len()
+    }
+}
+
+/// Listen for key revocations and cancel that key's app sessions/streams.
+pub fn spawn_revocation_listener(state: HostState) {
+    let mut receiver = state.revoked_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match receiver.recv().await {
+                Ok(key_id) => {
+                    state.apps.revoke_key(&key_id);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(mut guard) = state.apps.inner.lock() {
+                        for (_, session) in guard.sessions.drain() {
+                            session.cancel.cancel();
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+pub fn app_router() -> Router<HostState> {
+    Router::new()
+        .route("/apps/__launch", get(launch_page))
+        .route("/apps/__launch.js", get(launch_script))
+        .route("/apps/__launch/exchange", post(launch_exchange))
+        .route("/apps/{*path}", any(app_proxy))
+}
+
+const LAUNCH_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Opening app…</title>
+<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
+</head><body><div id="msg">Opening app…</div><script src="/apps/__launch.js"></script></body></html>"#;
+
+const LAUNCH_JS: &str = r#"(function () {
+  var launched = false;
+  var msg = document.getElementById("msg");
+  function fail(code, message) {
+    msg.textContent = message || code;
+    try { window.parent.postMessage({ type: "xgrass.launch.error", code: code, message: message || "" }, "*"); } catch (e) {}
+  }
+  window.addEventListener("message", function (event) {
+    if (launched) return;
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || data.type !== "xgrass.launch.ticket" || typeof data.ticket !== "string") return;
+    launched = true;
+    fetch("/apps/__launch/exchange", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "omit",
+      body: JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        if (!response.ok) {
+          fail(body.code || "launch_failed", body.message || "");
+          return;
+        }
+        if (typeof body.redirect_url !== "string" || body.redirect_url.indexOf("/apps/") !== 0) {
+          fail("invalid_launch", "Invalid app redirect");
+          return;
+        }
+        window.location.replace(body.redirect_url);
+      });
+    }).catch(function (error) {
+      fail("network_error", String(error));
+    });
+  });
+  try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
+})();"#;
+
+async fn launch_page() -> Response {
+    let mut response = Html(LAUNCH_HTML).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'",
+        ),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn launch_script() -> Response {
+    let mut response = (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        LAUNCH_JS,
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeRequest {
+    ticket: String,
+    #[serde(default)]
+    parent_origin: String,
+}
+
+async fn launch_exchange(
+    State(state): State<HostState>,
+    Json(request): Json<ExchangeRequest>,
+) -> Response {
+    match state
+        .apps
+        .exchange_ticket(&state, &request.ticket, &request.parent_origin)
+    {
+        Ok((cookie, redirect_url, _)) => {
+            let mut response = (
+                StatusCode::OK,
+                Json(json!({ "redirect_url": redirect_url })),
+            )
+                .into_response();
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().insert(header::SET_COOKIE, value);
+            }
+            let headers = response.headers_mut();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err((status, code, message)) => {
+            let mut response = crate::auth::json_error(status, code, &message);
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+    }
+}
+
+fn is_websocket(request: &Request) -> bool {
+    request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn cookie_values(headers: &axum::http::HeaderMap) -> Vec<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect()
+}
+
+fn gateway_port(state: &HostState) -> Option<u16> {
+    if let Some(port) = state.service.app_gateway_port() {
+        return Some(port);
+    }
+    let home = std::env::var("XGRASS_HOME").ok()?;
+    let text =
+        std::fs::read_to_string(std::path::Path::new(&home).join("apps/.gateway-port")).ok()?;
+    text.trim().parse().ok()
+}
+
+async fn app_proxy(State(state): State<HostState>, request: Request) -> Response {
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or("").to_string();
+    let cookies = cookie_values(request.headers());
+    let Some(session) = state.apps.authorize(&state, &cookies, &path) else {
+        let mut response = crate::auth::json_error(
+            StatusCode::UNAUTHORIZED,
+            "app_session_required",
+            "open the app from the host to obtain an app session",
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    };
+    let Some(port) = gateway_port(&state) else {
+        return crate::auth::json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_unavailable",
+            "app gateway is not running",
+        );
+    };
+
+    if is_websocket(&request) {
+        let (mut parts, _body) = request.into_parts();
+        let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(ws) => ws,
+            Err(_) => {
+                return crate::auth::json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_websocket",
+                    "invalid WebSocket upgrade request",
+                )
+            }
+        };
+        let mut upstream = format!("ws://127.0.0.1:{port}{path}");
+        if !query.is_empty() {
+            upstream.push('?');
+            upstream.push_str(&query);
+        }
+        let headers = parts.headers.clone();
+        let cancel = session.cancel.clone();
+        let session_key = session.session_key.clone();
+        return ws.on_upgrade(move |socket| {
+            bridge_websocket(socket, upstream, headers, port, cancel, session_key)
+        });
+    }
+
+    let client = match local_http_client() {
+        Ok(client) => client,
+        Err(error) => {
+            return crate::auth::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway_client",
+                &error,
+            )
+        }
+    };
+    let mut upstream = format!("http://127.0.0.1:{port}{path}");
+    if !query.is_empty() {
+        upstream.push('?');
+        upstream.push_str(&query);
+    }
+    let method = request.method().clone();
+    let upstream_headers = forward_http_headers(request.headers(), port);
+    let body = request.into_body();
+    let body_stream = body
+        .into_data_stream()
+        .map(|item| item.map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error)));
+    let mut builder = client
+        .request(method.clone(), &upstream)
+        .headers(upstream_headers);
+    if method != Method::GET && method != Method::HEAD {
+        builder = builder.body(reqwest::Body::wrap_stream(body_stream));
+    }
+    let upstream_response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return crate::auth::json_error(
+                StatusCode::BAD_GATEWAY,
+                "gateway_unreachable",
+                &format!("app gateway request failed: {error}"),
+            )
+        }
+    };
+    let status = upstream_response.status();
+    let headers = upstream_response.headers().clone();
+    let cancel = session.cancel.clone();
+    let source = upstream_response.bytes_stream();
+    let guarded = CancellableStream {
+        inner: Box::pin(source),
+        cancel,
+    };
+    let body =
+        Body::from_stream(guarded.map(|item| {
+            item.map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))
+        }));
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let out_headers = response.headers_mut();
+    for (name, value) in headers.iter() {
+        if is_hop_by_hop(name.as_str()) {
+            continue;
+        }
+        out_headers.append(name.clone(), value.clone());
+    }
+    out_headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn forward_http_headers(headers: &axum::http::HeaderMap, port: u16) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop(&lower)
+            || lower == "host"
+            || lower == "cookie"
+            || lower == "content-length"
+            || lower == "origin"
+            || lower == "referer"
+        {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out.append(name, value);
+        }
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
+        out.insert(reqwest::header::HOST, value);
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("http://127.0.0.1:{port}")) {
+        out.insert(reqwest::header::ORIGIN, value);
+    }
+    out
+}
+
+fn local_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+struct CancellableStream {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    cancel: CancellationToken,
+}
+
+impl Stream for CancellableStream {
+    type Item = Result<Bytes, reqwest::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.cancel.is_cancelled() {
+            return Poll::Ready(None);
+        }
+        let cancel = this.cancel.clone();
+        {
+            let mut cancelled = Box::pin(cancel.cancelled());
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+        }
+        this.inner.as_mut().poll_next(cx)
+    }
+}
+
+async fn bridge_websocket(
+    socket: WebSocket,
+    upstream_url: String,
+    headers: axum::http::HeaderMap,
+    port: u16,
+    cancel: CancellationToken,
+    session_key: String,
+) {
+    let mut client_request = match upstream_url.as_str().into_client_request() {
+        Ok(request) => request,
+        Err(_) => return,
+    };
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop(&lower)
+            || lower == "host"
+            || lower == "cookie"
+            || lower == "origin"
+            || lower.starts_with("sec-websocket-")
+        {
+            continue;
+        }
+        if let Ok(name) =
+            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_str().as_bytes())
+        {
+            if let Ok(value) =
+                tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(value.as_bytes())
+            {
+                client_request.headers_mut().insert(name, value);
+            }
+        }
+    }
+    if let Ok(origin) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+        "http://127.0.0.1:{port}"
+    )) {
+        client_request
+            .headers_mut()
+            .insert(tokio_tungstenite::tungstenite::http::header::ORIGIN, origin);
+    }
+    let upstream = match tokio_tungstenite::connect_async(client_request).await {
+        Ok((stream, _response)) => stream,
+        Err(error) => {
+            let mut socket = socket;
+            let _ = socket
+                .send(AxumMessage::Text(
+                    json!({ "type": "error", "code": "gateway_unreachable", "message": error.to_string() })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = socket.close().await;
+            let _ = session_key;
+            return;
+        }
+    };
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+    {
+        let client_to_upstream = async {
+            loop {
+                let Some(message) = client_rx.next().await else {
+                    break;
+                };
+                let Ok(message) = message else { break };
+                let mapped = match message {
+                    AxumMessage::Text(text) => Some(UpstreamMessage::Text(text.as_str().into())),
+                    AxumMessage::Binary(bytes) => {
+                        Some(UpstreamMessage::Binary(bytes.to_vec().into()))
+                    }
+                    AxumMessage::Ping(bytes) => Some(UpstreamMessage::Ping(bytes.to_vec().into())),
+                    AxumMessage::Pong(bytes) => Some(UpstreamMessage::Pong(bytes.to_vec().into())),
+                    AxumMessage::Close(_) => {
+                        let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                        break;
+                    }
+                };
+                if let Some(mapped) = mapped {
+                    if upstream_tx.send(mapped).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        };
+        let upstream_to_client = async {
+            loop {
+                let Some(message) = upstream_rx.next().await else {
+                    break;
+                };
+                let Ok(message) = message else { break };
+                let mapped = match message {
+                    UpstreamMessage::Text(text) => {
+                        Some(AxumMessage::Text(text.as_str().to_string().into()))
+                    }
+                    UpstreamMessage::Binary(bytes) => {
+                        Some(AxumMessage::Binary(Bytes::from(bytes.to_vec())))
+                    }
+                    UpstreamMessage::Ping(bytes) => {
+                        Some(AxumMessage::Ping(Bytes::from(bytes.to_vec())))
+                    }
+                    UpstreamMessage::Pong(bytes) => {
+                        Some(AxumMessage::Pong(Bytes::from(bytes.to_vec())))
+                    }
+                    UpstreamMessage::Close(_) => {
+                        let _ = client_tx.close().await;
+                        break;
+                    }
+                    _ => None,
+                };
+                if let Some(mapped) = mapped {
+                    if client_tx.send(mapped).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = client_to_upstream => {}
+            _ = upstream_to_client => {}
+            _ = cancel.cancelled() => {}
+        }
+    }
+    let _ = client_tx.close().await;
+    let _ = upstream_tx.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_path_prefix_enforces_app_boundary() {
+        assert_eq!(
+            app_path_prefix(
+                "release:demo",
+                "/apps/release/demo/ui/index.html?ptyAccess=abc#tasksAccess=x"
+            )
+            .unwrap(),
+            "/apps/release/demo"
+        );
+        assert_eq!(
+            app_path_prefix("dev:7:demo", "/apps/dev/7/demo/ui/index.html").unwrap(),
+            "/apps/dev/7/demo"
+        );
+        assert!(app_path_prefix("release:demo", "/apps/release/other/ui/index.html").is_err());
+        assert!(app_path_prefix("release:demo", "https://evil.example/apps/x").is_err());
+        assert!(app_path_prefix("release:demo", "/apps/release/demo/../other/ui").is_err());
+        assert!(app_path_prefix("dev:7:demo", "/apps/dev/8/demo/ui/index.html").is_err());
+    }
+
+    #[test]
+    fn absolute_gateway_urls_are_rewritten_to_relative_paths() {
+        assert_eq!(
+            relative_gateway_url(
+                "http://127.0.0.1:9123/apps/release/demo/ui/index.html?ptyAccess=t#tasksAccess=x"
+            )
+            .unwrap(),
+            "/apps/release/demo/ui/index.html?ptyAccess=t#tasksAccess=x"
+        );
+        assert!(relative_gateway_url("https://evil.example/apps/x").is_err());
+        assert!(relative_gateway_url("http://127.0.0.1:9123/other").is_err());
+    }
+}

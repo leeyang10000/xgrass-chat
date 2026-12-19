@@ -14,6 +14,10 @@ import { transport } from "../transport.ts";
 const WINDOWS_ABSOLUTE = /^[a-z]:[\\/]/i;
 const UNC_ABSOLUTE = /^\\\\[^\\]/;
 
+export function localImagePathFor(url: string): string | undefined {
+    return localImagePath(url);
+}
+
 function localImagePath(url: string): string | undefined {
   const value = url.trim();
   if (!value) return undefined;

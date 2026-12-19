@@ -6,6 +6,7 @@ import { Icon } from "../icons";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
+import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { extensionOf, hasImageExtension } from "../preview";
 import { FilePreview, formatBytes } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
@@ -42,9 +43,8 @@ function AttachmentTile({
   const { t } = useLocale();
   const [failed, setFailed] = useState(false);
   const extension = extensionOf(attachment.name);
-  const src =
-    attachment.previewUrl ||
-    (attachment.path ? transport.attachmentSrc(attachment.path) : "");
+  const resolved = useAttachmentUrl(attachment.path);
+  const src = attachment.previewUrl || resolved;
   if (hasImageExtension(attachment.name) && src && !failed) {
     return (
       <button

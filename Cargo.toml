@@ -3,7 +3,9 @@ members = [
     "crates/xgrass-app",
     "crates/xgrass-core",
     "crates/xgrass-harness",
+    "crates/xgrass-host",
     "crates/xgrass-sandbox",
+    "crates/xgrass-server",
     "crates/xgrass-web",
     "src-tauri",
 ]
@@ -19,7 +21,22 @@ license = "MIT"
 xgrass-app = { path = "crates/xgrass-app" }
 xgrass-core = { path = "crates/xgrass-core" }
 xgrass-harness = { path = "crates/xgrass-harness" }
+xgrass-host = { path = "crates/xgrass-host" }
 xgrass-sandbox = { path = "crates/xgrass-sandbox" }
+xgrass-server = { path = "crates/xgrass-server" }
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.9"
+fs4 = { version = "0.13", features = ["sync"] }
+mdns-sd = "0.17"
+rustls-pemfile = "2"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+tokio-tungstenite = "0.29"
+url = "2"
+cookie = "0.18"
+subtle = "2"
+rustls = "0.23"
+tokio-rustls = "0.26"
 yaml_serde = "=0.10.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "process", "sync", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

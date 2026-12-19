@@ -1,0 +1,476 @@
+//! End-to-end checks against the real `xgrass-harness` binary with an isolated
+//! data directory (no real user database is touched).
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use xgrass_host::ReadyInfo;
+
+struct RunningChild {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl RunningChild {
+    async fn stop(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"shutdown\n").await;
+            let _ = stdin.flush().await;
+        }
+        let status = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        assert!(status.is_ok(), "child did not shut down in time");
+        let _ = self.child.start_kill();
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn apply_env(command: &mut Command, home: &std::path::Path) {
+    let work = home.join("work");
+    command
+        .env("XGRASS_HOME", home)
+        .env("XGRASS_DATA_DIR", home.join("data"))
+        .env("XGRASS_WORKDIR", &work)
+        .env(
+            "XGRASS_BUILTIN_APPS",
+            workspace_root().join("built-in-apps"),
+        )
+        .env(
+            "XGRASS_BUILTIN_SKILLS",
+            workspace_root().join("built-in-skills"),
+        )
+        .env("XGRASS_ALLOWED_ORIGINS", "http://localhost:5173")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("XGRASS_SERVER_URL")
+        .env_remove("XGRASS_LAN_BIND")
+        .env_remove("XGRASS_BIND")
+        .env_remove("PORT")
+        .env_remove("XGRASS_PORT")
+        .env_remove("XGRASS_HARNESS_PORT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let _ = work;
+}
+
+async fn spawn_harness(home: &std::path::Path, manage_token: &str) -> (RunningChild, ReadyInfo) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xgrass-harness"));
+    command
+        .arg("--port")
+        .arg("0")
+        .arg("--ensure-key")
+        .env("XGRASS_MANAGE_TOKEN", manage_token);
+    apply_env(&mut command, home);
+    let mut child = command.spawn().expect("spawn xgrass-harness");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    // Drain stderr so a chatty startup cannot block on a full pipe.
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(_line)) = reader.next_line().await {}
+    });
+    let mut lines = BufReader::new(stdout).lines();
+    let first = tokio::time::timeout(Duration::from_secs(90), lines.next_line())
+        .await
+        .expect("ready line timed out")
+        .expect("read ready line")
+        .expect("ready line present");
+    let ready: ReadyInfo = serde_json::from_str(&first).expect("parse ready json");
+    let stdin = child.stdin.take();
+    (RunningChild { child, stdin }, ready)
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+async fn json_body(response: reqwest::Response) -> Value {
+    response.json::<Value>().await.unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_test_token_0123456789abcdef0123456789";
+    let (mut running, ready) = spawn_harness(&home, manage_token).await;
+    assert_eq!(ready.protocol_version, 1);
+    assert!(ready.harness_id.starts_with("h_"));
+    assert_eq!(ready.token_kind, "api");
+    assert!(ready.token.starts_with("xg_"));
+    assert!(ready.port > 0);
+
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    // Unauthenticated and wrong credentials are 401 JSON, never network errors.
+    let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(json_body(response).await["code"], "unauthorized");
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth("xg_wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+
+    // Valid key reaches meta with protocol additions.
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let meta = json_body(response).await;
+    assert_eq!(meta["harness_id"], ready.harness_id);
+    assert_eq!(meta["protocol_version"], 1);
+    assert!(meta["capabilities"].is_object());
+
+    // Unknown API path is JSON 404, not SPA.
+    let response = http
+        .get(format!("{base}/api/does-not-exist"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(json_body(response).await["code"], "not_found");
+
+    // Removed local-only endpoints are not exposed over HTTP.
+    for (method, path) in [
+        (reqwest::Method::POST, "/api/attachment/open"),
+        (reqwest::Method::POST, "/api/attachment/reveal"),
+        (reqwest::Method::POST, "/api/skills/open-dir"),
+    ] {
+        let response = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(&ready.token)
+            .json(&json!({"path": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+    }
+
+    // CORS: exact allow-list, preflight exempt only for allowed origins.
+    let response = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/meta"))
+        .header("Origin", "http://tauri.localhost")
+        .header("Access-Control-Request-Method", "GET")
+        .header("Access-Control-Request-Headers", "authorization")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://tauri.localhost")
+    );
+    let response = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/meta"))
+        .header("Origin", "https://evil.example")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .header("Origin", "https://evil.example")
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(json_body(response).await["code"], "forbidden_origin");
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .header("Origin", "http://localhost:5173")
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:5173")
+    );
+
+    // Business key cannot manage node keys; management token can.
+    let response = http
+        .get(format!("{base}/api/node/keys"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(json_body(response).await["code"], "forbidden");
+
+    let response = http
+        .get(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let keys_list = json_body(response).await;
+    assert_eq!(keys_list["revision"], 1);
+    assert_eq!(keys_list["keys"].as_array().unwrap().len(), 1);
+    assert!(keys_list["keys"][0].get("token").is_none());
+    let default_id = keys_list["keys"][0]["id"].as_str().unwrap().to_string();
+
+    // Create returns raw token exactly once.
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Laptop"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let created = json_body(response).await;
+    assert_eq!(created["revision"], 2);
+    assert_eq!(created["token_once"], true);
+    let laptop_token = created["token"].as_str().unwrap().to_string();
+    let laptop_id = created["key"]["id"].as_str().unwrap().to_string();
+    assert!(laptop_token.starts_with("xg_"));
+
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&laptop_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Rename and idempotent revoke.
+    let response = http
+        .patch(format!("{base}/api/node/keys/{laptop_id}"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Office desktop"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let renamed = json_body(response).await;
+    assert_eq!(renamed["key"]["name"], "Office desktop");
+    assert_eq!(renamed["revision"], 3);
+
+    let response = http
+        .delete(format!("{base}/api/node/keys/{laptop_id}"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let revoked = json_body(response).await;
+    assert!(revoked["key"]["revoked_at"].is_string());
+    assert_eq!(revoked["revision"], 4);
+    let response = http
+        .delete(format!("{base}/api/node/keys/{laptop_id}"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["revision"], 4);
+
+    // Revoked key is rejected immediately for new requests.
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&laptop_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+
+    // SSE stream closes when its key is revoked.
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Stream"}))
+        .send()
+        .await
+        .unwrap();
+    let stream_created = json_body(response).await;
+    let stream_token = stream_created["token"].as_str().unwrap().to_string();
+    let stream_id = stream_created["key"]["id"].as_str().unwrap().to_string();
+    let sse_response = http
+        .get(format!("{base}/api/events"))
+        .bearer_auth(&stream_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_response.status(), 200);
+    assert!(sse_response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream")));
+    let mut sse_stream = sse_response.bytes_stream();
+    let _ = http
+        .delete(format!("{base}/api/node/keys/{stream_id}"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(item) = sse_stream.next().await {
+            if item.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "SSE stream did not close after key revoke");
+
+    // Second instance on the same data directory is rejected with already_running.
+    let mut second = Command::new(env!("CARGO_BIN_EXE_xgrass-harness"));
+    second.arg("--port").arg("0").arg("--ensure-key");
+    second.env("XGRASS_MANAGE_TOKEN", manage_token);
+    apply_env(&mut second, &home);
+    let second = second.spawn().expect("spawn second");
+    let output = tokio::time::timeout(Duration::from_secs(20), second.wait_with_output())
+        .await
+        .expect("second instance should exit")
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("already_running"),
+        "unexpected second-instance stderr: {stderr}"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).trim().is_empty());
+
+    // Revoke every remaining active key, then restart: no key resurrects.
+    let response = http
+        .get(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    let list = json_body(response).await;
+    for key in list["keys"].as_array().unwrap() {
+        if key["revoked_at"].is_null() {
+            let id = key["id"].as_str().unwrap();
+            let response = http
+                .delete(format!("{base}/api/node/keys/{id}"))
+                .bearer_auth(manage_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+        }
+    }
+    let revision_before_restart = json_body(
+        http.get(format!("{base}/api/node/keys"))
+            .bearer_auth(manage_token)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await["revision"]
+        .as_i64()
+        .unwrap();
+    let _ = default_id;
+
+    running.stdin = None;
+    running.stop().await;
+
+    // Restart: bootstrap credential only, management-only, no resurrected key.
+    let (running2, ready2) = spawn_harness(&home, manage_token).await;
+    assert_eq!(ready2.token_kind, "bootstrap");
+    assert!(ready2.token.starts_with("xgb_"));
+    let base2 = format!("http://127.0.0.1:{}", ready2.port);
+    let response = http
+        .get(format!("{base2}/api/meta"))
+        .bearer_auth(&ready2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let response = http
+        .post(format!("{base2}/api/chat"))
+        .bearer_auth(&ready2.token)
+        .json(&json!({"text": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+
+    let response = http
+        .get(format!("{base2}/api/node/keys"))
+        .bearer_auth(&ready2.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let list2 = json_body(response).await;
+    assert_eq!(list2["revision"], revision_before_restart);
+    assert!(list2["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|key| key["revoked_at"].is_string()));
+
+    // Explicitly create a new key through bootstrap and use it.
+    let response = http
+        .post(format!("{base2}/api/node/keys"))
+        .bearer_auth(&ready2.token)
+        .json(&json!({"name": "Recovered"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let recovered = json_body(response).await;
+    let recovered_token = recovered["token"].as_str().unwrap().to_string();
+    let response = http
+        .get(format!("{base2}/api/meta"))
+        .bearer_auth(&recovered_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = http
+        .get(format!("{base2}/api/node/keys"))
+        .bearer_auth(&recovered_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+
+    // Status endpoint works for management without leaking secrets.
+    let response = http
+        .get(format!("{base2}/api/node/status"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let status_text = response.text().await.unwrap();
+    assert!(!status_text.contains(&recovered_token));
+    assert!(!status_text.contains("device_credential"));
+
+    running2.stop().await;
+}

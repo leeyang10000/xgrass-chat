@@ -164,3 +164,59 @@ test("http transport surfaces structured backend error strings", async () => {
     /task_required: dev apps need a task/,
   );
 });
+
+test("configured node transport sends node bearer only, omits cookies and rejects redirects", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; headers: Record<string, string>; credentials?: RequestCredentials; redirect?: RequestRedirect }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers: Record<string, string> = {};
+    const raw = init?.headers as Record<string, string> | undefined;
+    if (raw) for (const [key, value] of Object.entries(raw)) headers[key.toLowerCase()] = value;
+    const call = { url: String(input), headers, credentials: init?.credentials, redirect: init?.redirect };
+    seen.push(call);
+    if (call.url.endsWith("/api/meta")) {
+      return new Response(JSON.stringify({
+        harness_id: "h_apps_node",
+        protocol_version: 1,
+        capabilities: { apps: true, apps_remote: true },
+        provider: "test",
+        model: "test",
+        workdir: "/tmp/work",
+        thinking: "off",
+        permission: "workspace-write",
+        schedules: 0,
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({
+      key: "dev:7:demo",
+      id: "demo",
+      name: "Demo",
+      version: "0.1.0",
+      description: "",
+      channel: "dev",
+      taskId: 7,
+      status: "stopped",
+      uiType: "static",
+      path: "tasks/7/apps/demo",
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await transport.configureNode({
+      origin: "http://127.0.0.1:4777",
+      token: "xg_apps_node_key",
+      harnessId: "h_apps_node",
+      local: true,
+    });
+    const got = await transport.appsGet("dev:7:demo");
+    assert.equal(got.name, "Demo");
+    const appsCall = seen.find((call) => call.url === "http://127.0.0.1:4777/api/apps/get");
+    assert.ok(appsCall);
+    assert.equal(appsCall.headers.authorization, "Bearer xg_apps_node_key");
+    assert.equal(appsCall.credentials, "omit");
+    assert.equal(appsCall.redirect, "error");
+    assert.ok(!Object.keys(appsCall.headers).some((key) => key === "cookie"));
+  } finally {
+    transport.disconnectNode("test-cleanup");
+    globalThis.fetch = original;
+  }
+});

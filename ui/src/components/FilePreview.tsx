@@ -20,6 +20,7 @@ import {
 } from "../markdown/highlight";
 import { extensionOf, mimeForExtension, previewKind, type PreviewKind } from "../preview";
 import { transport } from "../transport";
+import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
 import { DocxPreview } from "./preview/DocxPreview";
 import { PdfPreview } from "./preview/PdfPreview";
@@ -203,6 +204,7 @@ function useMediaSource({
 }): { src: string; onError: () => void } {
   const [fileUrl, setFileUrl] = useState("");
   const [fallback, setFallback] = useState("");
+  const attachmentUrl = useAttachmentUrl(path);
   const attempted = useRef(false);
   const mounted = useRef(true);
 
@@ -228,9 +230,9 @@ function useMediaSource({
     return () => URL.revokeObjectURL(url);
   }, [active, file]);
 
-  // Paths resolve during render, so a path-only image never paints the file
-  // placeholder for a frame while an effect catches up.
-  const direct = file ? fileUrl : src || (path ? transport.attachmentSrc(path) : "");
+  // Path-only images resolve through the authenticated attachment loader
+  // (a cached Blob URL once fetched, or the legacy relative route).
+  const direct = file ? fileUrl : src || attachmentUrl || (path ? transport.attachmentSrc(path) : "");
 
   useEffect(() => {
     if (!fallback) return;
@@ -496,18 +498,20 @@ export function FilePreview({
           ) : null}
           {path ? (
             <>
-              <button
-                type="button"
-                className="attachment-preview-action"
-                aria-label={t("attachment.openExternal")}
-                title={t("attachment.openExternal")}
-                onClick={() => {
-                  void transport.openPath(path).catch(() => {});
-                }}
-              >
-                <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
-                <span>{t("attachment.openExternal")}</span>
-              </button>
+              {transport.capabilities().openLocalPath ? (
+                <button
+                  type="button"
+                  className="attachment-preview-action"
+                  aria-label={t("attachment.openExternal")}
+                  title={t("attachment.openExternal")}
+                  onClick={() => {
+                    void transport.openPath(path).catch(() => {});
+                  }}
+                >
+                  <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+                  <span>{t("attachment.openExternal")}</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="attachment-preview-action"

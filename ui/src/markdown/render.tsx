@@ -15,7 +15,8 @@ import type { Key, ReactNode } from "react";
 import clsx from "clsx";
 import type * as Md from "mdast";
 import { normalizeUri } from "micromark-util-sanitize-uri";
-import { imageSrc } from "./image-src";
+import { imageSrc, localImagePathFor } from "./image-src";
+import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { FenceCodeBlock, FenceMathBlock } from "./FenceBlocks";
 import { renderTexToReact } from "./katex";
 import type {} from "./math";
@@ -490,12 +491,30 @@ function inlineCodeHttpUrl(value: string): string | undefined {
   }
 }
 
-function renderImage(url: string, alt: string, key: Key): ReactNode {
+function MarkdownImage({ url, alt }: { url: string; alt: string }) {
+  const localPath = localImagePathFor(url);
   const src = imageSrc(url);
-  if (src === undefined) return <span key={key} className={css.imageAlt}>{alt}</span>;
+  const localUrl = useAttachmentUrl(localPath);
+  if (src === undefined) {
+    return <span className={css.imageAlt}>{alt}</span>;
+  }
+  if (localPath !== undefined) {
+    if (!localUrl) {
+      return <span className={css.imageAlt}>{alt}</span>;
+    }
+    return (
+      <img
+        className={css.image}
+        src={localUrl}
+        alt={alt}
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+      />
+    );
+  }
   return (
     <img
-      key={`${key}:${src}`}
       className={css.image}
       src={src}
       alt={alt}
@@ -504,6 +523,12 @@ function renderImage(url: string, alt: string, key: Key): ReactNode {
       referrerPolicy="no-referrer"
     />
   );
+}
+
+function renderImage(url: string, alt: string, key: Key): ReactNode {
+  const src = imageSrc(url);
+  if (src === undefined) return <span key={key} className={css.imageAlt}>{alt}</span>;
+  return <MarkdownImage key={key} url={url} alt={alt} />;
 }
 
 /** The bracketed source text a reference reverts to when its definition is missing. */

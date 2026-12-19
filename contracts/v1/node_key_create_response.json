@@ -1,0 +1,13 @@
+{
+  "revision": 4,
+  "key": {
+    "id": "key_01J00000000000000000000003",
+    "name": "Laptop",
+    "created_at": "2026-01-04T05:06:07Z",
+    "revoked_at": null,
+    "last_used_at": null,
+    "default": false
+  },
+  "token": "xg_example_only_not_a_real_key_111111111111",
+  "token_once": true
+}

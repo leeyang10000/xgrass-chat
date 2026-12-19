@@ -179,7 +179,7 @@ export function GeneralSection({
   // The OS login item is the source of truth, so read it on mount instead of
   // storing a copy in the app database.
   useEffect(() => {
-    if (!transport.isDesktop) return;
+    if (!transport.capabilities().autostart) return;
     let cancelled = false;
     transport
       .getAutostart()
@@ -200,7 +200,7 @@ export function GeneralSection({
 
   // The OS registration is the source of truth while the dialog is open.
   useEffect(() => {
-    if (!transport.isDesktop) return;
+    if (!transport.capabilities().screenshotHotkey) return;
     let cancelled = false;
     transport
       .getScreenshotShortcut()
@@ -738,48 +738,57 @@ export function GeneralSection({
         ) : null}
       </section>
 
-      {transport.isDesktop ? (
+      {transport.capabilities().autostart ||
+      transport.capabilities().screenshotHotkey ? (
         <section className="settings-section">
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <h3 className="settings-row-title">{t("agent.autostart")}</h3>
-              <p className="settings-hint">{t("agent.autostartHint")}</p>
-            </div>
-            <SettingsSwitch
-              checked={autostart}
-              disabled={autostartSaving}
-              label={t("agent.autostart")}
-              onChange={(next) => void saveAutostart(next)}
-            />
-          </div>
-          {autostartError ? (
-            <div className="settings-error">{autostartError}</div>
+          {transport.capabilities().autostart ? (
+            <>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">{t("agent.autostart")}</h3>
+                  <p className="settings-hint">{t("agent.autostartHint")}</p>
+                </div>
+                <SettingsSwitch
+                  checked={autostart}
+                  disabled={autostartSaving}
+                  label={t("agent.autostart")}
+                  onChange={(next) => void saveAutostart(next)}
+                />
+              </div>
+              {autostartError ? (
+                <div className="settings-error">{autostartError}</div>
+              ) : null}
+            </>
           ) : null}
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <h3 className="settings-row-title">{t("settings.screenshot")}</h3>
-              <p className="settings-hint">{t("settings.screenshotHint")}</p>
-            </div>
-            <input
-              ref={shortcutInput}
-              className="settings-shortcut-input"
-              type="text"
-              readOnly
-              aria-label={t("settings.screenshot")}
-              value={
-                recording
-                  ? t("settings.screenshotRecording")
-                  : acceleratorLabel(shortcut)
-              }
-              aria-busy={shortcutPending}
-              onFocus={startRecording}
-              onClick={startRecording}
-              onBlur={stopRecording}
-              onKeyDown={(event) => void recordShortcut(event)}
-            />
-          </div>
-          {shortcutError ? (
-            <div className="settings-error">{shortcutError}</div>
+          {transport.capabilities().screenshotHotkey ? (
+            <>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">{t("settings.screenshot")}</h3>
+                  <p className="settings-hint">{t("settings.screenshotHint")}</p>
+                </div>
+                <input
+                  ref={shortcutInput}
+                  className="settings-shortcut-input"
+                  type="text"
+                  readOnly
+                  aria-label={t("settings.screenshot")}
+                  value={
+                    recording
+                      ? t("settings.screenshotRecording")
+                      : acceleratorLabel(shortcut)
+                  }
+                  aria-busy={shortcutPending}
+                  onFocus={startRecording}
+                  onClick={startRecording}
+                  onBlur={stopRecording}
+                  onKeyDown={(event) => void recordShortcut(event)}
+                />
+              </div>
+              {shortcutError ? (
+                <div className="settings-error">{shortcutError}</div>
+              ) : null}
+            </>
           ) : null}
         </section>
       ) : null}

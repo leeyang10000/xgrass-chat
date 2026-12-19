@@ -38,6 +38,9 @@ jobs:
           cargo test -p xgrass-harness -- --test-threads=1
           cargo test -p xgrass-app
           cargo test -p xgrass-core
+          cargo test -p xgrass-host
+          cargo test -p xgrass-server
+          cargo check -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
 
   ui:
     runs-on: ubuntu-latest

@@ -16,6 +16,14 @@ import {
 } from "../apps";
 import type { AppActivityEvent } from "../types";
 import { useLocale } from "../lib/locale";
+import { transport } from "../transport";
+
+function resolveNodeUrl(url: string): string {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
+  const origin = transport.getConnection()?.origin ?? "";
+  if (!origin) return url;
+  return `${origin}${url.startsWith("/") ? url : `/${url}`}`;
+}
 
 export interface AppPaneProps {
   records: AppTabRecord[];
@@ -115,6 +123,7 @@ export function AppPane({
   // Live iframe elements keyed by instanceId. Refreshing replaces the element
   // (nonce key), so stale frames are removed/replaced and never validate.
   const frameRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
+  const sentTicketsRef = useRef<Map<string, string>>(new Map());
   const recordsRef = useRef(records);
   const selectedKeyRef = useRef(selectedKey);
   const onOpenTaskPreviewRef = useRef(onOpenTaskPreview);
@@ -155,9 +164,50 @@ export function AppPane({
   }, [records, selectedKey]);
 
   // Host-side preview bridge: only the selected, live, builtin release:tasks
-  // iframe from the expected gateway origin may request a preview.
+  // iframe from the expected gateway origin may request a preview. Also
+  // delivers the one-time app launch ticket to the isolated launch page.
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
+      const data: unknown = event.data;
+      if (data && typeof data === "object" && "type" in data) {
+        const kind = (data as { type?: unknown }).type;
+        if (kind === "xgrass.launch.ready" || kind === "xgrass.launch.error") {
+          const record = recordsRef.current.find((candidate) => {
+            const frame = frameRefs.current.get(candidate.instanceId);
+            return (
+              frame?.contentWindow === event.source &&
+              gatewayOriginFromUrl(candidate.url) === event.origin
+            );
+          });
+          if (!record) return;
+          if (kind === "xgrass.launch.error") {
+            const body = data as { code?: unknown; message?: unknown };
+            const message = [
+              typeof body.code === "string" ? body.code : "launch_failed",
+              typeof body.message === "string" ? body.message : "",
+            ]
+              .filter(Boolean)
+              .join(": ");
+            setErrors((value) => ({ ...value, [record.instanceId]: message }));
+            return;
+          }
+          const ticket = record.launch_ticket;
+          const targetOrigin = gatewayOriginFromUrl(record.url);
+          const frame = frameRefs.current.get(record.instanceId);
+          if (!ticket || !targetOrigin || !frame?.contentWindow) return;
+          if (sentTicketsRef.current.get(record.instanceId) === ticket) return;
+          sentTicketsRef.current.set(record.instanceId, ticket);
+          try {
+            frame.contentWindow.postMessage(
+              { type: "xgrass.launch.ticket", ticket },
+              targetOrigin,
+            );
+          } catch {
+            // Invalid frame: launch stays unavailable, no credentials leaked.
+          }
+          return;
+        }
+      }
       const selected = recordsRef.current.find(
         (record) => record.instanceId === selectedKeyRef.current,
       );
@@ -408,13 +458,17 @@ export function AppPane({
             >
               {error ? <div className="app-pane-error">{error}</div> : null}
               <iframe
-                key={`${record.url}-${nonces[instanceId] ?? 0}`}
+                key={`${record.url}-${record.launch_ticket ?? ""}-${nonces[instanceId] ?? 0}`}
                 ref={(node) => {
                   if (node) frameRefs.current.set(instanceId, node);
                   else frameRefs.current.delete(instanceId);
                 }}
                 className="app-pane-frame"
-                src={record.url}
+                src={
+                  record.launch_ticket && record.launch_url
+                    ? resolveNodeUrl(record.launch_url)
+                    : resolveNodeUrl(record.url)
+                }
                 title={t("apps.frameTitle", { name: record.app.name })}
                 sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
                 referrerPolicy="no-referrer"

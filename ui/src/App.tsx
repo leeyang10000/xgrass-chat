@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { TaskCard as TaskCardModel } from "./types";
+import type { AppOpenRecord, TaskCard as TaskCardModel } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -19,6 +19,9 @@ import {
   X,
 } from "lucide-react";
 import { transport } from "./transport";
+import type { NodeConnection } from "./connection";
+import { ConnectionPanel } from "./components/ConnectionPanel";
+import { initSidecarBridge } from "./sidecarConnection";
 import { resolveProviderModels } from "./components/models/providerCatalog";
 import {
   historyToEntries,
@@ -280,8 +283,42 @@ function closeLiveTurn(assistant: AssistantEntry): AssistantEntry {
   };
 }
 
+function resolveAppRecord(record: AppOpenRecord): AppOpenRecord {
+  if (
+    !record ||
+    typeof record.url !== "string" ||
+    /^[a-z][a-z0-9+.-]*:/i.test(record.url)
+  ) {
+    return record;
+  }
+  const origin = transport.getConnection()?.origin;
+  if (!origin) return record;
+  return {
+    ...record,
+    url: `${origin}${record.url.startsWith("/") ? record.url : `/${record.url}`}`,
+  };
+}
+
 export default function App() {
   const { t } = useLocale();
+  const [connection, setConnection] = useState<NodeConnection | null>(
+    transport.getConnection(),
+  );
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [sseStatus, setSseStatus] = useState<
+    "idle" | "open" | "reconnecting" | "unauthorized" | "forbidden"
+  >("idle");
+  const connectionKey = connection
+    ? `${connection.id}|${connection.origin}|${connection.tokenKind}|${connection.token ?? ""}`
+    : "none";
+  const connectionReady = Boolean(
+    connection && connection.tokenKind === "api",
+  );
+  const capabilities = useMemo(
+    () => transport.capabilities(),
+    [connection],
+  );
   const [entries, setEntries] = useState<Entry[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [sessionStats, setSessionStats] = useState<SessionStats>(EMPTY_SESSION_STATS);
@@ -412,13 +449,29 @@ export default function App() {
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
   }, []);
 
+  useEffect(() => {
+    const unsubscribe = transport.subscribeConnection((next) => {
+      setConnection(next);
+      setConnectionError(null);
+      setSseStatus("idle");
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => initSidecarBridge(), []);
+
   const loadComposerMeta = useCallback(async () => {
+    if (!transport.getConnection() || transport.getConnection()?.tokenKind !== "api") {
+      return;
+    }
+    const generation = transport.getConnectionGeneration();
     try {
       const [settings, loaded, meta] = await Promise.all([
         transport.getSettings(),
         transport.providers(),
         transport.meta(),
       ]);
+      if (transport.getConnectionGeneration() !== generation) return;
       setBusySend(normalizeBusySend(settings.busySend));
       applyTranscriptSettings(settings);
       dispatchApps({ type: "settings", ratio: settings.appSplitRatio });
@@ -446,27 +499,36 @@ export default function App() {
   }, [applyTranscriptSettings]);
 
   useEffect(() => {
+    if (!connectionReady) return;
     void loadComposerMeta();
-  }, [loadComposerMeta]);
+  }, [loadComposerMeta, connectionReady, connectionKey]);
 
   const reloadApps = useCallback(async () => {
+    const connectionNow = transport.getConnection();
+    if (!connectionNow || connectionNow.tokenKind !== "api") return;
+    const generation = transport.getConnectionGeneration();
     setAppsLoading(true);
     try {
       const payload = await transport.appsList();
+      if (transport.getConnectionGeneration() !== generation) return;
       dispatchApps({ type: "list", payload });
       setAppsError(null);
     } catch (failure) {
+      if (transport.getConnectionGeneration() !== generation) return;
       const messageText =
         failure instanceof Error ? failure.message : String(failure ?? "");
       setAppsError(t("apps.loadFailed", { message: messageText }));
     } finally {
-      setAppsLoading(false);
+      if (transport.getConnectionGeneration() === generation) {
+        setAppsLoading(false);
+      }
     }
   }, [t]);
 
   useEffect(() => {
+    if (!connectionReady) return;
     void reloadApps();
-  }, [reloadApps]);
+  }, [reloadApps, connectionReady, connectionKey]);
 
   const appTasks = useMemo(() => {
     const ids = new Set<number>(devTaskIds(appPlatform.apps));
@@ -505,7 +567,7 @@ export default function App() {
         if (current.length === 0) pending.delete(key);
       };
       try {
-        const record = await transport.appsOpen(key);
+        const record = resolveAppRecord(await transport.appsOpen(key));
         forget();
         dispatchApps({ type: "opened", record, instanceId });
       } catch (failure) {
@@ -539,7 +601,7 @@ export default function App() {
         (entry) => entry.instanceId === instanceId,
       );
       if (!record) return;
-      const next = await transport.appsOpen(record.app.key);
+      const next = resolveAppRecord(await transport.appsOpen(record.app.key));
       dispatchApps({ type: "opened", record: next, instanceId });
     },
     [appPlatform.open],
@@ -562,9 +624,9 @@ export default function App() {
     }
     if (settingsWasOpen.current) {
       settingsWasOpen.current = false;
-      void loadComposerMeta();
+      if (connectionReady) void loadComposerMeta();
     }
-  }, [settingsOpen, loadComposerMeta]);
+  }, [settingsOpen, loadComposerMeta, connectionReady]);
 
   // Transcript follow shares the delta frame: content growth only schedules a
   // scroll write for the next frame, never a layout read per token.
@@ -1320,13 +1382,14 @@ export default function App() {
 
         case "app-open": {
           const key = event.app?.app?.key;
+          const openRecord = event.app ? resolveAppRecord(event.app) : event.app;
           if (event.source === "worker") {
             // Worker opens never consume a Launchpad RPC queue entry and focus
             // an existing same-key instance (or create one) without touching
             // any other open iframe/instanceId.
             dispatchApps({
               type: "opened",
-              record: event.app,
+              record: openRecord,
               source: "worker",
             });
           } else {
@@ -1337,8 +1400,8 @@ export default function App() {
             }
             dispatchApps(
               pendingId
-                ? { type: "opened", record: event.app, instanceId: pendingId }
-                : { type: "opened", record: event.app },
+                ? { type: "opened", record: openRecord, instanceId: pendingId }
+                : { type: "opened", record: openRecord },
             );
           }
           setLaunchpadOpen(false);
@@ -1394,33 +1457,122 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const generation = transport.getConnectionGeneration();
+    unsubscribeRef.current?.();
+    unsubscribeRef.current = null;
+    if (frameRef.current !== null) {
+      window.cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    }
+    pendingDeltasRef.current = [];
+    // Switching node or disconnecting clears every node-scoped view/cache;
+    // late results from the previous generation are dropped below.
+    setEntries([]);
+    setSchedules([]);
+    setSessionStats(EMPTY_SESSION_STATS);
+    setDraft("");
+    setFiles([]);
+    setMentions([]);
+    setQuotes([]);
+    commitQueue([]);
+    setRunning(false);
+    setCompacting(false);
+    setLoaded(false);
+    setApprovalQueue([]);
+    setQuestionQueue([]);
+    setPlanReviewQueue([]);
+    setMode({ active: false, pending: false });
+    setSkills([]);
+    setLaunchpadOpen(false);
+    setAppsLoading(false);
+    setAppsError(null);
+    setTaskPreviewId(null);
+    setAppActivity({});
+    dispatchApps({ type: "reset" });
+    pendingAppOpensRef.current.clear();
+    tasksFocusSeqRef.current = emptyTasksFocusSeqState();
+    setSseStatus("idle");
+    setConnectionError(null);
+    if (!connectionReady) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const stale = () =>
+      cancelled || transport.getConnectionGeneration() !== generation;
+    const applyHistory = (
+      history: Awaited<ReturnType<typeof transport.history>>,
+    ) => {
+      const converted = historyToEntries(history);
+      setEntries(converted.entries);
+      setSchedules(converted.schedules);
+      setSessionStats(converted.stats);
+      hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
+      olderBeforeSeqRef.current = history.beforeSeq ?? null;
+      runUsageSeenRef.current = false;
+    };
+    const refreshAfterReconnect = async () => {
+      if (stale()) return;
+      try {
+        const meta = await transport.meta();
+        if (stale()) return;
+        if (meta.mode) setMode(meta.mode);
+      } catch {
+        // keep the current mode if meta temporarily fails
+      }
+      try {
+        const history = await transport.history();
+        if (stale()) return;
+        applyHistory(history);
+        setLoaded(true);
+      } catch {
+        // reconnect backoff continues; history refresh is retried later
+      }
+    };
     const boot = async () => {
       try {
         const meta = await transport.meta();
-        if (!cancelled && meta.mode) setMode(meta.mode);
+        if (stale()) return;
+        if (meta.mode) setMode(meta.mode);
       } catch {
         // A fresh install has no provider yet; keep the default Agent chip.
       }
       try {
         const history = await transport.history();
-        if (cancelled) return;
-        const converted = historyToEntries(history);
-        setEntries(converted.entries);
-        setSchedules(converted.schedules);
-        setSessionStats(converted.stats);
-        hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
-        olderBeforeSeqRef.current = history.beforeSeq ?? null;
-        runUsageSeenRef.current = false;
+        if (stale()) return;
+        applyHistory(history);
         setLoaded(true);
-        const unsubscribe = await transport.subscribe(handleEvent);
-        if (cancelled) {
+        const unsubscribe = await transport.subscribe(
+          (event) => {
+            if (stale()) return;
+            handleEvent(event);
+          },
+          (status) => {
+            if (stale()) return;
+            setSseStatus(status);
+            if (status === "unauthorized") {
+              setConnectionError("节点凭据无效或已被撤销（401），请重新连接");
+            } else if (status === "forbidden") {
+              setConnectionError("节点凭据权限不足（403）");
+            } else if (status === "open") {
+              setConnectionError(null);
+            }
+          },
+          {
+            onReconnected: () => {
+              void refreshAfterReconnect();
+            },
+          },
+        );
+        if (stale()) {
           unsubscribe();
           return;
         }
         unsubscribeRef.current = unsubscribe;
-      } catch {
-        if (cancelled) return;
+      } catch (failure) {
+        if (stale()) return;
         setLoaded(true);
+        if (failure instanceof Error) setConnectionError(failure.message);
       }
     };
     void boot();
@@ -1429,7 +1581,7 @@ export default function App() {
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
     };
-  }, [handleEvent]);
+  }, [connectionKey, connectionReady, handleEvent, commitQueue]);
 
   useEffect(() => {
     if (!running) return;
@@ -1958,6 +2110,35 @@ export default function App() {
     .reverse()
     .find((entry) => entry.kind === "assistant")?.id;
 
+  if (!connectionReady) {
+    return (
+      <TranscriptPreferencesProvider
+        value={{ transcriptView, collapseTiming, foldedReplies }}
+      >
+        <div className="app">
+          <header className="topbar">
+            <div className="brand topbar-drag" {...dragRegion}>
+              <span className="brand-mark" aria-hidden="true" {...dragRegion}>
+                <BrandMark size={21} />
+              </span>
+              <span className="brand-name" {...dragRegion}>
+                Xgrass
+              </span>
+            </div>
+            <div className="topbar-actions">
+              {transport.isTauri ? <WindowControls /> : null}
+            </div>
+          </header>
+          <ConnectionPanel
+            open
+            blocking
+            connectionError={connectionError}
+          />
+        </div>
+      </TranscriptPreferencesProvider>
+    );
+  }
+
   return (
     <TranscriptPreferencesProvider
       value={{ transcriptView, collapseTiming, foldedReplies }}
@@ -1973,6 +2154,22 @@ export default function App() {
         <div className="topbar-actions">
           <button
             type="button"
+            className="settings-trigger connection-trigger"
+            title={`${connection?.label ?? "未连接"} · ${connection?.origin ?? ""}${connection?.local ? "（本机）" : "（远程）"}`}
+            aria-label="连接节点与账号"
+            aria-haspopup="dialog"
+            aria-expanded={connectionsOpen}
+            onClick={() => setConnectionsOpen(true)}
+          >
+            <span className="connection-dot" data-status={sseStatus} aria-hidden="true" />
+            <span className="connection-trigger-label">
+              {connection?.label ?? "未连接"}
+              {connection?.local ? " · 本机" : ""}
+            </span>
+          </button>
+          {capabilities.apps && capabilities.remoteApps !== false ? (
+          <button
+            type="button"
             className="settings-trigger"
             aria-label={t("apps.launchpad")}
             title={t("apps.launchpad")}
@@ -1986,6 +2183,7 @@ export default function App() {
           >
             <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
           </button>
+          ) : null}
           <button
             type="button"
             className="settings-trigger"
@@ -2104,6 +2302,12 @@ export default function App() {
 
       <QuoteSelection
         onQuote={(text) => setQuotes((current) => [...current, text])}
+      />
+
+      <ConnectionPanel
+        open={connectionsOpen}
+        connectionError={connectionError}
+        onClose={() => setConnectionsOpen(false)}
       />
 
       <SettingsDialog

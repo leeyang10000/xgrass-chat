@@ -1,0 +1,35 @@
+{
+  "harness_id": "h_01J00000000000000000000000",
+  "protocol_version": 1,
+  "capabilities": {
+    "apps": true,
+    "apps_remote": true,
+    "attachments": true,
+    "browser": true,
+    "cua": false,
+    "events": true,
+    "mcp": true,
+    "models": true,
+    "node_keys": true,
+    "pty": true,
+    "server_sync": true,
+    "skills": true,
+    "workspace": true
+  },
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "workdir": "C:\\Users\\example\\.xgrass-chat\\workspace",
+  "thinking": "off",
+  "permission": "workspace-write",
+  "schedules": 0,
+  "skills": [],
+  "skillDiagnostics": [],
+  "mcp": {
+    "servers": [],
+    "tools": []
+  },
+  "mode": {
+    "active": false,
+    "pending": false
+  }
+}

@@ -178,32 +178,48 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     themeRef.current = theme;
   }, [theme]);
 
-  // Align with the database once, after the first paint. localStorage keeps
-  // the reveal instant on the next launch; the database is the durable copy.
+  // Align with the selected node's database once per connection; never send
+  // settings requests before a node is connected (or in bootstrap mode).
+  const hydratedGeneration = useRef<number | null>(null);
   useEffect(() => {
     let disposed = false;
-    transport
-      .getSettings()
-      .then((view) => {
-        if (disposed) return;
-        if (view.theme) setThemeState(normalizeTheme(view.theme));
-        if (view.palette) setPaletteState(normalizePalette(view.palette));
-        hydrated.current = true;
-        if (!view.theme || !view.palette) {
-          void transport
-            .saveAppearance({
-              theme: normalizeTheme(view.theme ?? themeRef.current),
-              palette: normalizePalette(view.palette ?? paletteRef.current),
-            })
-            .catch(() => {});
-        }
-      })
-      .catch(() => {
-        // Browser-only preview or a starting backend: keep local storage.
-        hydrated.current = true;
-      });
+    const hydrate = () => {
+      const connection = transport.getConnection();
+      if (!connection || connection.tokenKind !== "api") return;
+      const generation = transport.getConnectionGeneration();
+      if (hydratedGeneration.current === generation) return;
+      hydratedGeneration.current = generation;
+      transport
+        .getSettings()
+        .then((view) => {
+          if (disposed || transport.getConnectionGeneration() !== generation) {
+            return;
+          }
+          if (view.theme) setThemeState(normalizeTheme(view.theme));
+          if (view.palette) setPaletteState(normalizePalette(view.palette));
+          hydrated.current = true;
+          if (!view.theme || !view.palette) {
+            void transport
+              .saveAppearance({
+                theme: normalizeTheme(view.theme ?? themeRef.current),
+                palette: normalizePalette(view.palette ?? paletteRef.current),
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          // Node unavailable: keep local storage for this generation.
+          if (!disposed) hydrated.current = true;
+        });
+    };
+    hydrate();
+    const unsubscribe = transport.subscribeConnection(() => {
+      hydrated.current = false;
+      hydrate();
+    });
     return () => {
       disposed = true;
+      unsubscribe();
     };
   }, []);
 

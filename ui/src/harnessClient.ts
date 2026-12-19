@@ -1,0 +1,610 @@
+/**
+ * Harness node data-plane client.
+ *
+ * - Only the selected node origin receives its node Bearer token.
+ * - Redirects are rejected (no credential forwarding across origins).
+ * - Account cookies are never sent (credentials: "omit").
+ * - A generation guard drops late responses after switching nodes.
+ * - SSE is consumed with fetch + ReadableStream so the Authorization header can
+ *   be attached (native EventSource cannot send headers).
+ */
+import type { ChatEvent } from "./types";
+import {
+  addGenerationListener,
+  getConnection,
+  getConnectionGeneration,
+  isNodeConfigured,
+  type NodeConnection,
+} from "./connection.ts";
+
+export interface HarnessErrorOptions {
+  status?: number | null;
+  code?: string;
+  network?: boolean;
+  stale?: boolean;
+  aborted?: boolean;
+}
+
+export class HarnessError extends Error {
+  status: number | null;
+  code: string;
+  network: boolean;
+  stale: boolean;
+  aborted: boolean;
+
+  constructor(message: string, options: HarnessErrorOptions = {}) {
+    super(message);
+    this.name = "HarnessError";
+    this.status = options.status ?? null;
+    this.code = options.code ?? "error";
+    this.network = options.network ?? false;
+    this.stale = options.stale ?? false;
+    this.aborted = options.aborted ?? false;
+  }
+}
+
+export function isAuthError(error: unknown): boolean {
+  return (
+    error instanceof HarnessError &&
+    (error.status === 401 || error.status === 403)
+  );
+}
+
+export function isNetworkError(error: unknown): boolean {
+  return error instanceof HarnessError && error.network;
+}
+
+export function isStaleConnectionError(error: unknown): boolean {
+  return error instanceof HarnessError && error.stale;
+}
+
+const activeControllers = new Set<{
+  generation: number;
+  controller: AbortController;
+}>();
+
+addGenerationListener((change) => {
+  for (const entry of Array.from(activeControllers)) {
+    if (entry.generation !== change.generation) {
+      entry.controller.abort();
+      activeControllers.delete(entry);
+    }
+  }
+});
+
+function targetUrl(path: string, connection: NodeConnection | null): string {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith("//")) {
+    throw new HarnessError("节点请求只接受受控的相对 API 路径", {
+      code: "invalid_node_url",
+    });
+  }
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return connection ? `${connection.origin}${normalized}` : normalized;
+}
+
+function errorFromPayload(
+  status: number,
+  statusText: string,
+  text: string,
+): HarnessError {
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = null;
+    }
+  }
+  if (payload && typeof payload === "object") {
+    const record = payload as Record<string, unknown>;
+    if (typeof record.message === "string" && record.message) {
+      const code =
+        typeof record.code === "string" && record.code
+          ? record.code
+          : `http_${status}`;
+      return new HarnessError(record.message, { status, code });
+    }
+    // Migration compatibility: legacy handlers return `{error: "..."}`.
+    if (typeof record.error === "string" && record.error) {
+      const raw = record.error;
+      const colon = raw.indexOf(":");
+      const code = colon > 0 ? raw.slice(0, colon).trim() : `http_${status}`;
+      return new HarnessError(raw, { status, code: code || "error" });
+    }
+  }
+  return new HarnessError(
+    text.trim() || statusText || `HTTP ${status}`,
+    { status, code: `http_${status}` },
+  );
+}
+
+export interface NodeFetchOptions {
+  method?: string;
+  body?: string | BodyInit | null;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  /** Override the Bearer token for local management requests. */
+  tokenOverride?: string | null;
+  /** For raw streaming responses (SSE): do not auto-parse errors here. */
+  stream?: boolean;
+  accept?: string;
+}
+
+/**
+ * Low-level node fetch with auth, redirect rejection, credentials omission and
+ * generation cancellation. Returns an OK Response; non-OK throws HarnessError.
+ */
+export async function nodeFetch(
+  path: string,
+  options: NodeFetchOptions = {},
+): Promise<Response> {
+  const connection = getConnection();
+  const generation = getConnectionGeneration();
+  const url = targetUrl(path, connection);
+  const headers: Record<string, string> = {
+    Accept: options.accept ?? "application/json",
+    ...(options.headers ?? {}),
+  };
+  if (options.body !== undefined && options.body !== null) {
+    if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
+      headers["content-type"] = "application/json";
+    }
+  }
+  const token =
+    options.tokenOverride !== undefined
+      ? options.tokenOverride
+      : connection?.token ?? null;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const controller = new AbortController();
+  const entry = { generation, controller };
+  activeControllers.add(entry);
+  let detachSignal: (() => void) | null = null;
+  const abortInternal = () => {
+    controller.abort();
+    activeControllers.delete(entry);
+  };
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else {
+      options.signal.addEventListener("abort", abortInternal, { once: true });
+      detachSignal = () => options.signal!.removeEventListener("abort", abortInternal);
+    }
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body ?? undefined,
+      credentials: "omit",
+      redirect: "error",
+      signal: controller.signal,
+    });
+  } catch (failure) {
+    activeControllers.delete(entry);
+    detachSignal?.();
+    if (getConnectionGeneration() !== generation) {
+      throw new HarnessError("连接已切换，旧请求已取消", {
+        code: "stale_connection",
+        stale: true,
+        aborted: true,
+      });
+    }
+    if (options.signal?.aborted) {
+      throw new HarnessError("请求已取消", {
+        code: "aborted",
+        aborted: true,
+      });
+    }
+    const detail = failure instanceof Error ? failure.message : String(failure);
+    throw new HarnessError(`无法连接到节点：${detail}`, {
+      code: "network_error",
+      network: true,
+    });
+  }
+  if (!options.stream) {
+    detachSignal?.();
+    activeControllers.delete(entry);
+  }
+
+  if (getConnectionGeneration() !== generation) {
+    throw new HarnessError("连接已切换，旧响应已丢弃", {
+      code: "stale_connection",
+      stale: true,
+      aborted: true,
+    });
+  }
+
+  if (!response.ok) {
+    if (options.stream) {
+      return response;
+    }
+    let text = "";
+    try {
+      text = await response.text();
+    } catch {
+      // ignore body read failure
+    }
+    throw errorFromPayload(response.status, response.statusText, text);
+  }
+  return response;
+}
+
+export async function readJsonResponse<T>(response: Response): Promise<T> {
+  const text = await response.text();
+  if (!text) return null as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new HarnessError("节点返回了无法解析的 JSON", {
+      status: response.status,
+      code: "invalid_response",
+    });
+  }
+}
+
+export interface JsonRequestOptions {
+  method?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  tokenOverride?: string | null;
+}
+
+export async function requestJson<T>(
+  path: string,
+  options: JsonRequestOptions = {},
+): Promise<T> {
+  const body =
+    options.body === undefined
+      ? undefined
+      : typeof options.body === "string"
+        ? options.body
+        : JSON.stringify(options.body);
+  const response = await nodeFetch(path, {
+    method: options.method ?? (body !== undefined ? "POST" : "GET"),
+    body,
+    headers: options.headers,
+    signal: options.signal,
+    tokenOverride: options.tokenOverride,
+  });
+  return readJsonResponse<T>(response);
+}
+
+export interface AttachmentFetchResult {
+  bytes: ArrayBuffer;
+  contentType: string;
+  contentDisposition: string | null;
+}
+
+export async function fetchAttachment(
+  path: string,
+  signal?: AbortSignal,
+): Promise<AttachmentFetchResult> {
+  const response = await nodeFetch(
+    `/api/attachment?path=${encodeURIComponent(path)}`,
+    { accept: "*/*", signal },
+  );
+  const contentType = response.headers.get("content-type") ?? "application/octet-stream";
+  return {
+    bytes: await response.arrayBuffer(),
+    contentType,
+    contentDisposition: response.headers.get("content-disposition"),
+  };
+}
+
+// --------------------------------------------------------------------- SSE
+
+export interface SseFrame {
+  event: string;
+  data: string;
+  id: string;
+}
+
+/**
+ * Incremental SSE parser: handles CRLF/LF/CR split across chunks, multi-line
+ * data, comments/heartbeats and UTF-8 bytes split (bytes are decoded with a
+ * streaming TextDecoder before reaching this parser).
+ */
+export class SseParser {
+  private buffer = "";
+  private eventName = "";
+  private dataLines: string[] = [];
+  private lastId = "";
+
+  push(text: string): SseFrame[] {
+    this.buffer += text;
+    return this.drain(false);
+  }
+
+  finish(): SseFrame[] {
+    const frames = this.drain(true);
+    if (this.buffer.length > 0) {
+      const line = this.buffer;
+      this.buffer = "";
+      this.handleLine(line, frames);
+    }
+    this.dispatch(frames);
+    return frames;
+  }
+
+  private drain(final: boolean): SseFrame[] {
+    const frames: SseFrame[] = [];
+    let index = 0;
+    while (index < this.buffer.length) {
+      const ch = this.buffer[index];
+      if (ch === "\n") {
+        const line = this.buffer.slice(0, index);
+        this.buffer = this.buffer.slice(index + 1);
+        this.handleLine(line, frames);
+        index = 0;
+        continue;
+      }
+      if (ch === "\r") {
+        if (index + 1 < this.buffer.length) {
+          const skip = this.buffer[index + 1] === "\n" ? 2 : 1;
+          const line = this.buffer.slice(0, index);
+          this.buffer = this.buffer.slice(index + skip);
+          this.handleLine(line, frames);
+          index = 0;
+          continue;
+        }
+        if (final) {
+          const line = this.buffer.slice(0, index);
+          this.buffer = "";
+          this.handleLine(line, frames);
+          break;
+        }
+        // Trailing CR: wait for a possible LF in the next chunk.
+        break;
+      }
+      index += 1;
+    }
+    return frames;
+  }
+
+  private handleLine(line: string, frames: SseFrame[]): void {
+    if (line === "") {
+      this.dispatch(frames);
+      return;
+    }
+    if (line.startsWith(":")) {
+      // Comment / heartbeat.
+      return;
+    }
+    const colon = line.indexOf(":");
+    let field: string;
+    let value: string;
+    if (colon === -1) {
+      field = line;
+      value = "";
+    } else {
+      field = line.slice(0, colon);
+      value = line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+    }
+    switch (field) {
+      case "data":
+        this.dataLines.push(value);
+        break;
+      case "event":
+        this.eventName = value;
+        break;
+      case "id":
+        if (!value.includes("\u0000")) this.lastId = value;
+        break;
+      default:
+        // `retry` and unknown fields are ignored; no implicit replay assumptions.
+        break;
+    }
+  }
+
+  private dispatch(frames: SseFrame[]): void {
+    if (this.dataLines.length > 0) {
+      frames.push({
+        event: this.eventName || "message",
+        data: this.dataLines.join("\n"),
+        id: this.lastId,
+      });
+    }
+    this.eventName = "";
+    this.dataLines = [];
+  }
+}
+
+export function parseSseChatEvent(frame: SseFrame): ChatEvent | null {
+  if (frame.event !== "message" && frame.event !== "" && frame.event !== "chat-event") {
+    return null;
+  }
+  if (!frame.data) return null;
+  try {
+    return JSON.parse(frame.data) as ChatEvent;
+  } catch {
+    return null;
+  }
+}
+
+/** Feed one decoded response body into an SSE parser and emit frames. */
+export async function consumeSseBody(
+  body: ReadableStream<Uint8Array>,
+  onFrame: (frame: SseFrame) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const parser = new SseParser();
+  try {
+    while (true) {
+      if (signal?.aborted) break;
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        const text = decoder.decode(value, { stream: true });
+        for (const frame of parser.push(text)) onFrame(frame);
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      for (const frame of parser.push(tail)) onFrame(frame);
+    }
+    for (const frame of parser.finish()) onFrame(frame);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export type SseStatus = "open" | "reconnecting" | "unauthorized" | "forbidden";
+
+export interface SseHandlers {
+  onEvent: (event: ChatEvent) => void;
+  onStatus?: (status: SseStatus) => void;
+  /** Called after a reconnect succeeds (not on the first open). */
+  onReconnected?: () => void;
+}
+
+export interface SubscribeSseOptions {
+  backoffMs?: number[];
+}
+
+export const DEFAULT_SSE_BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 10000];
+
+/**
+ * Subscribe to `/api/events` with fetch + Header auth. Reconnects with capped
+ * exponential backoff; 401/403 stop retrying and surface a non-network status.
+ */
+export function subscribeHarnessEvents(
+  handlers: SseHandlers,
+  options: SubscribeSseOptions = {},
+): () => void {
+  const backoff = options.backoffMs ?? DEFAULT_SSE_BACKOFF_MS;
+  const generation = getConnectionGeneration();
+  let closed = false;
+  let everOpened = false;
+  let attempt = 0;
+  let currentController: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    currentController?.abort();
+    currentController = null;
+    unregisterGeneration();
+  };
+
+  const unregisterGeneration = addGenerationListener((change) => {
+    if (change.generation !== generation) stop();
+  });
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    const delay = backoff[Math.min(attempt, backoff.length - 1)] ?? 10000;
+    attempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, delay);
+  };
+
+  const handleFatalStatus = (status: number): boolean => {
+    if (status === 401) {
+      handlers.onStatus?.("unauthorized");
+      stop();
+      return true;
+    }
+    if (status === 403) {
+      handlers.onStatus?.("forbidden");
+      stop();
+      return true;
+    }
+    return false;
+  };
+
+  const connect = async () => {
+    if (closed) return;
+    const controller = new AbortController();
+    currentController = controller;
+    try {
+      const response = await nodeFetch("/api/events", {
+        method: "GET",
+        headers: {
+          Accept: "text/event-stream",
+          "Cache-Control": "no-cache",
+        },
+        signal: controller.signal,
+        stream: true,
+        accept: "text/event-stream",
+      });
+      if (handleFatalStatus(response.status)) return;
+      if (!response.ok) {
+        let text = "";
+        try {
+          text = await response.text();
+        } catch {
+          // ignore
+        }
+        throw errorFromPayload(response.status, response.statusText, text);
+      }
+      if (!response.body) {
+        throw new HarnessError("事件流没有响应体", { code: "empty_stream" });
+      }
+      attempt = 0;
+      if (everOpened) handlers.onReconnected?.();
+      everOpened = true;
+      handlers.onStatus?.("open");
+      await consumeSseBody(
+        response.body,
+        (frame) => {
+          if (closed) return;
+          const parsed = parseSseChatEvent(frame);
+          if (parsed) handlers.onEvent(parsed);
+        },
+        controller.signal,
+      );
+      if (closed || controller.signal.aborted) return;
+      if (getConnectionGeneration() !== generation) {
+        stop();
+        return;
+      }
+      handlers.onStatus?.("reconnecting");
+      scheduleReconnect();
+    } catch (failure) {
+      if (closed || controller.signal.aborted) return;
+      if (failure instanceof HarnessError) {
+        if (failure.stale) {
+          stop();
+          return;
+        }
+        if (failure.status !== null && handleFatalStatus(failure.status)) return;
+      }
+      if (getConnectionGeneration() !== generation) {
+        stop();
+        return;
+      }
+      handlers.onStatus?.("reconnecting");
+      scheduleReconnect();
+    } finally {
+      if (currentController === controller) currentController = null;
+    }
+  };
+
+  void connect();
+  return stop;
+}
+
+/** Exposed for tests: whether a node connection is currently configured. */
+export function harnessConfigured(): boolean {
+  return isNodeConfigured();
+}

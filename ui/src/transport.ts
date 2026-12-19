@@ -1,5 +1,3 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import type {
   AppExportBytes,
   AppExportResult,
@@ -28,30 +26,40 @@ import type {
   WorkspaceEntry,
   WorkspaceMention,
 } from "./types";
+import {
+  addConnectionListener,
+  deriveCapabilities,
+  detectShell,
+  getConnection,
+  getConnectionGeneration,
+  isNodeConfigured,
+  managementTokenForActive,
+  normalizeNodeOrigin,
+  setNodeConnection,
+  type NodeConnection,
+  type ShellCapabilities,
+} from "./connection.ts";
+import {
+  HarnessError,
+  requestJson,
+  subscribeHarnessEvents,
+  type SseStatus,
+  type SubscribeSseOptions,
+} from "./harnessClient.ts";
+import {
+  attachmentBytes as loadAttachmentBytes,
+  getAttachmentUrl,
+  legacyAttachmentUrl,
+} from "./attachments.ts";
+import * as desktop from "./desktopBridge.ts";
+import type {
+  NodeKeyCreateResponse,
+  NodeKeyListResponse,
+  NodeKeyResponse,
+  NodeStatusResponse,
+} from "./serverClient.ts";
 
-const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    headers: { "content-type": "application/json" },
-    ...options,
-  });
-  const text = await response.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
-  }
-  if (!response.ok) {
-    const message =
-      data && typeof data === "object" && "error" in data
-        ? String((data as { error: unknown }).error)
-        : response.statusText || "请求失败";
-    throw new Error(message);
-  }
-  return data as T;
-}
+const isTauri = desktop.isTauri;
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -100,10 +108,219 @@ function downloadBase64Zip(fileName: string, data: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export interface ConfigureNodeInput {
+  origin: string;
+  token: string;
+  tokenKind?: "api" | "bootstrap";
+  harnessId?: string;
+  protocolVersion?: number;
+  capabilities?: Record<string, boolean>;
+  label?: string;
+  local?: boolean;
+  source?: NodeConnection["source"];
+  manageToken?: string | null;
+  /** Skip /api/meta verification (used for a local bootstrap handshake only). */
+  skipMetaVerify?: boolean;
+}
+
+export interface NodeMetaResult {
+  harness_id: string;
+  protocol_version: number;
+  capabilities: Record<string, boolean>;
+  [key: string]: unknown;
+}
+
+/**
+ * Verify a node's identity before selecting it. The key is only sent to the
+ * supplied origin; non-2xx auth errors stay auth errors (never network).
+ */
+export async function probeNodeMeta(
+  origin: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<{ meta: NodeMetaResult; metaUrl: string }> {
+  const normalized = normalizeNodeOrigin(origin);
+  const url = `${normalized}/api/meta`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      credentials: "omit",
+      redirect: "error",
+      signal,
+    });
+  } catch (failure) {
+    if (signal?.aborted) {
+      throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+    }
+    const detail = failure instanceof Error ? failure.message : String(failure);
+    throw new HarnessError(`无法连接到节点：${detail}`, {
+      code: "network_error",
+      network: true,
+    });
+  }
+  let text = "";
+  try {
+    text = await response.text();
+  } catch {
+    text = "";
+  }
+  let payload: unknown = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    if (payload && typeof payload === "object") {
+      const record = payload as Record<string, unknown>;
+      const message =
+        typeof record.message === "string"
+          ? record.message
+          : typeof record.error === "string"
+            ? record.error
+            : `HTTP ${response.status}`;
+      throw new HarnessError(message, {
+        status: response.status,
+        code:
+          typeof record.code === "string"
+            ? record.code
+            : `http_${response.status}`,
+      });
+    }
+    throw new HarnessError(text || `HTTP ${response.status}`, {
+      status: response.status,
+      code: `http_${response.status}`,
+    });
+  }
+  if (!payload || typeof payload !== "object") {
+    throw new HarnessError("节点 meta 响应无效", { code: "invalid_meta" });
+  }
+  const meta = payload as NodeMetaResult;
+  if (meta.protocol_version !== 1) {
+    throw new HarnessError(
+      `节点协议版本不兼容：需要 1，节点返回 ${String(meta.protocol_version)}`,
+      { code: "protocol_mismatch" },
+    );
+  }
+  if (typeof meta.harness_id !== "string" || !meta.harness_id) {
+    throw new HarnessError("节点 meta 缺少 harness_id", {
+      code: "invalid_meta",
+    });
+  }
+  meta.capabilities =
+    meta.capabilities && typeof meta.capabilities === "object"
+      ? (meta.capabilities as Record<string, boolean>)
+      : {};
+  return { meta, metaUrl: url };
+}
+
+let capabilitiesListeners = new Set<() => void>();
+addConnectionListener(() => {
+  for (const listener of Array.from(capabilitiesListeners)) {
+    try {
+      listener();
+    } catch {
+      // ignore
+    }
+  }
+});
+
 export const transport = {
   kind: isTauri ? "tauri" : "http",
   isTauri,
   isDesktop: isTauri,
+  shell: detectShell(),
+
+  // ----------------------------------------------------------- connection
+
+  getConnection(): NodeConnection | null {
+    return getConnection();
+  },
+
+  getConnectionGeneration(): number {
+    return getConnectionGeneration();
+  },
+
+  isNodeConfigured(): boolean {
+    return isNodeConfigured();
+  },
+
+  capabilities(): ShellCapabilities {
+    return deriveCapabilities(detectShell(), getConnection());
+  },
+
+  subscribeCapabilities(listener: () => void): () => void {
+    capabilitiesListeners.add(listener);
+    return () => capabilitiesListeners.delete(listener);
+  },
+
+  /**
+   * Verify the node's `/api/meta` (id/protocol/capabilities) and only then make
+   * it the selected node. Switching bumps the generation and cancels old work.
+   */
+  async configureNode(input: ConfigureNodeInput): Promise<NodeConnection> {
+    const origin = normalizeNodeOrigin(input.origin);
+    const token = input.token.trim();
+    if (!token) {
+      throw new HarnessError("需要节点 key 才能连接", { code: "missing_key" });
+    }
+    const tokenKind = input.tokenKind ?? "api";
+    let meta: NodeMetaResult | null = null;
+    if (!input.skipMetaVerify && tokenKind === "api") {
+      const probed = await probeNodeMeta(origin, token);
+      meta = probed.meta;
+      if (input.harnessId && meta.harness_id !== input.harnessId) {
+        throw new HarnessError(
+          "节点身份不匹配：meta 的 harness_id 与所选节点不一致",
+          { code: "identity_mismatch" },
+        );
+      }
+    }
+    if (
+      meta &&
+      input.protocolVersion !== undefined &&
+      meta.protocol_version !== input.protocolVersion
+    ) {
+      throw new HarnessError("节点协议版本不兼容", {
+        code: "protocol_mismatch",
+      });
+    }
+    const connection: NodeConnection = {
+      id: meta?.harness_id ?? input.harnessId ?? origin,
+      label: input.label?.trim() || origin,
+      origin,
+      token,
+      tokenKind,
+      protocolVersion: meta?.protocol_version ?? input.protocolVersion ?? 1,
+      capabilities: meta?.capabilities ?? input.capabilities ?? {},
+      local: Boolean(input.local),
+      shell: detectShell(),
+      manageToken: input.manageToken ?? null,
+      source: input.source ?? (input.local ? "sidecar" : "manual"),
+    };
+    setNodeConnection(connection, "connect");
+    return connection;
+  },
+
+  disconnectNode(reason = "disconnect"): void {
+    setNodeConnection(null, reason);
+  },
+
+  subscribeConnection(
+    listener: (connection: NodeConnection | null) => void,
+  ): () => void {
+    return addConnectionListener(listener);
+  },
+
+  /** Probe a candidate's meta without changing the active connection. */
+  probeNodeMeta,
+
+  // ------------------------------------------------------------ chat flow
 
   async send(
     text: string,
@@ -113,13 +330,9 @@ export const transport = {
     plan = false,
   ): Promise<void> {
     const attachments = await toAttachmentInputs(files);
-    if (isTauri) {
-      await invoke("chat_send", { text, attachments, mentions, now, plan });
-      return;
-    }
-    const data = await request<{ ok?: boolean; error?: string }>("/api/chat", {
+    const data = await requestJson<{ ok?: boolean; error?: string }>("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, attachments, mentions, now, plan }),
+      body: { text, attachments, mentions, now, plan },
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
@@ -132,13 +345,9 @@ export const transport = {
     plan = false,
   ): Promise<void> {
     const attachments = await toAttachmentInputs(files);
-    if (isTauri) {
-      await invoke("chat_steer", { text, attachments, mentions, plan });
-      return;
-    }
-    const data = await request<{ ok?: boolean; error?: string }>("/api/steer", {
+    const data = await requestJson<{ ok?: boolean; error?: string }>("/api/steer", {
       method: "POST",
-      body: JSON.stringify({ text, attachments, mentions, plan }),
+      body: { text, attachments, mentions, plan },
     });
     if (data && data.ok === false) throw new Error(data.error || "发送失败");
   },
@@ -146,7 +355,7 @@ export const transport = {
   /** Read an OS-dropped absolute path into base64 for the webview. */
   async readLocalFile(path: string): Promise<{ name: string; data: string }> {
     if (!isTauri) throw new Error("Local file reads require the desktop app");
-    return invoke("chat_read_file", { path });
+    return desktop.readLocalFile(path);
   },
 
   /**
@@ -164,84 +373,56 @@ export const transport = {
       throw new Error("只支持 http 和 https 链接");
     }
     if (isTauri) {
-      await invoke("chat_open_url", { url: parsed.href });
+      await desktop.openExternalUrl(parsed.href);
       return;
     }
     window.open(parsed.href, "_blank", "noopener,noreferrer");
   },
 
-  /** Open a workspace or uploads file with the OS default handler. */
+  /** Open a local workspace/uploads file with the OS default handler. */
   async openPath(path: string): Promise<void> {
     if (!path) throw new Error("No file path");
-    if (isTauri) {
-      await invoke("chat_open_path", { path });
-      return;
+    const connection = getConnection();
+    if (!isTauri || !connection?.local) {
+      throw new Error("只有本机节点可以在本机打开文件");
     }
-    await request("/api/attachment/open", {
-      method: "POST",
-      body: JSON.stringify({ path }),
-    });
+    await desktop.openLocalPath(path);
   },
 
-  /** Reveal a workspace or uploads file in the platform file manager. */
+  /** Reveal a local workspace/uploads file in the platform file manager. */
   async revealPath(path: string): Promise<void> {
     if (!path) throw new Error("No file path");
-    if (isTauri) {
-      await invoke("chat_reveal_path", { path });
-      return;
+    const connection = getConnection();
+    if (!isTauri || !connection?.local) {
+      throw new Error("只有本机节点可以在文件管理器中显示文件");
     }
-    await request("/api/attachment/reveal", {
-      method: "POST",
-      body: JSON.stringify({ path }),
-    });
+    await desktop.revealLocalPath(path);
   },
 
-  /** A URL the webview can load for an attachment path from history. */
+  /** A URL the webview can load for an attachment path (cached blob or legacy). */
   attachmentSrc(path: string): string {
     if (!path) return "";
-    if (isTauri) return convertFileSrc(path);
-    return `/api/attachment?path=${encodeURIComponent(path)}`;
+    return getAttachmentUrl(path);
   },
 
-  /**
-   * Read an attachment's bytes for PDF/Office parsing. The asset protocol
-   * normally serves the file directly; a desktop install whose asset scope
-   * cannot see the workspace falls back to the path-checked IPC command.
-   */
+  legacyAttachmentSrc(path: string): string {
+    return legacyAttachmentUrl(path);
+  },
+
+  /** Read an attachment's bytes with the node Bearer (or legacy same-origin). */
   async attachmentBytes(path: string): Promise<ArrayBuffer> {
-    const src = this.attachmentSrc(path);
-    let failure: unknown = null;
-    try {
-      const response = await fetch(src);
-      if (response.ok) return response.arrayBuffer();
-      failure = new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      failure = error;
-    }
-    if (isTauri) {
-      const data = await invoke<string>("chat_preview_bytes", { path });
-      return base64ToBytes(data).buffer as ArrayBuffer;
-    }
-    throw failure instanceof Error ? failure : new Error(String(failure));
+    return loadAttachmentBytes(path);
   },
 
   async abort(): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_abort");
-      return;
-    }
-    await request("/api/abort", { method: "POST", body: "{}" });
+    await requestJson("/api/abort", { method: "POST", body: {} });
   },
 
   /** Compact the current session now, outside the pressure threshold. */
   async compact(): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_compact");
-      return;
-    }
-    const data = await request<{ ok?: boolean; error?: string }>("/api/compact", {
+    const data = await requestJson<{ ok?: boolean; error?: string }>("/api/compact", {
       method: "POST",
-      body: "{}",
+      body: {},
     });
     if (data && data.ok === false) throw new Error(data.error || "压缩失败");
   },
@@ -252,46 +433,33 @@ export const transport = {
     allowed: boolean,
     always = false,
   ): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_answer_approval", { requestId, allowed, always });
-      return;
-    }
-    await request("/api/approval", {
+    await requestJson("/api/approval", {
       method: "POST",
-      body: JSON.stringify({ requestId, allowed, always }),
+      body: { requestId, allowed, always },
     });
   },
 
   /** Resolve one pending `ask_user_question` card from the composer. */
   async answerQuestion(requestId: string, answers: QuestionAnswer[]): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_answer_question", { requestId, answers });
-      return;
-    }
-    await request("/api/question", {
+    await requestJson("/api/question", {
       method: "POST",
-      body: JSON.stringify({ requestId, answers }),
+      body: { requestId, answers },
     });
   },
 
   /** Dismiss the question card; the tool call resumes as a cancellation error. */
   async cancelQuestion(requestId: string): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_cancel_question", { requestId });
-      return;
-    }
-    await request("/api/question", {
+    await requestJson("/api/question", {
       method: "POST",
-      body: JSON.stringify({ requestId, cancelled: true }),
+      body: { requestId, cancelled: true },
     });
   },
 
   /** Switch the composer between Agent and Plan mode. */
   async setMode(active: boolean): Promise<PlanModeState> {
-    if (isTauri) return invoke<PlanModeState>("chat_set_mode", { active });
-    return request<PlanModeState>("/api/mode", {
+    return requestJson<PlanModeState>("/api/mode", {
       method: "POST",
-      body: JSON.stringify({ active }),
+      body: { active },
     });
   },
 
@@ -301,13 +469,9 @@ export const transport = {
     approved: boolean,
     feedback?: string,
   ): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_answer_plan_review", { requestId, approved, feedback });
-      return;
-    }
-    await request("/api/plan-review", {
+    await requestJson("/api/plan-review", {
       method: "POST",
-      body: JSON.stringify({ requestId, approved, feedback }),
+      body: { requestId, approved, feedback },
     });
   },
 
@@ -316,110 +480,104 @@ export const transport = {
     query = "",
     limit = 50,
   ): Promise<WorkspaceEntry[]> {
-    const payload = isTauri
-      ? await invoke<{ entries: WorkspaceEntry[] }>("chat_workspace_entries", {
-          query,
-          limit,
-        })
-      : await request<{ entries: WorkspaceEntry[] }>(
-          `/api/workspace-entries?q=${encodeURIComponent(query)}&limit=${limit}`,
-        );
+    const payload = await requestJson<{ entries: WorkspaceEntry[] }>(
+      `/api/workspace-entries?q=${encodeURIComponent(query)}&limit=${limit}`,
+    );
     return payload.entries ?? [];
   },
 
   async history(): Promise<HistoryPayload> {
-    if (isTauri) return invoke<HistoryPayload>("chat_history");
-    return request<HistoryPayload>("/api/history");
+    return requestJson<HistoryPayload>("/api/history");
   },
 
   /** One older segment before a compact checkpoint. */
   async historyOlder(beforeSeq: number): Promise<HistoryPayload> {
-    if (isTauri) {
-      return invoke<HistoryPayload>("chat_history_older", { beforeSeq });
-    }
-    return request<HistoryPayload>(`/api/history?beforeSeq=${beforeSeq}`);
+    return requestJson<HistoryPayload>(`/api/history?beforeSeq=${beforeSeq}`);
   },
 
   /** Metadata plus the child transcript for one dispatched task overlay. */
   async taskPreview(taskId: number): Promise<TaskPreviewPayload> {
-    if (isTauri) return invoke<TaskPreviewPayload>("chat_task_preview", { taskId });
-    return request<TaskPreviewPayload>(`/api/tasks/${taskId}/preview`);
+    return requestJson<TaskPreviewPayload>(`/api/tasks/${taskId}/preview`);
   },
 
   /** One knowledge-base page for the citation reader. */
   async kbPage(input: { docId: string; page: number }): Promise<KbPage> {
-    if (isTauri) return invoke<KbPage>("chat_kb_page", input);
-    return request<KbPage>(
+    return requestJson<KbPage>(
       `/api/kb/page?docId=${encodeURIComponent(input.docId)}&page=${input.page}`,
     );
   },
 
   async meta(): Promise<Meta> {
-    if (isTauri) return invoke<Meta>("chat_meta");
-    return request<Meta>("/api/meta");
+    return requestJson<Meta>("/api/meta");
   },
 
   async schedules(): Promise<{ schedules: ScheduleRecord[] }> {
-    if (isTauri) return invoke<{ schedules: ScheduleRecord[] }>("chat_schedules");
-    return request<{ schedules: ScheduleRecord[] }>("/api/schedules");
+    return requestJson<{ schedules: ScheduleRecord[] }>("/api/schedules");
   },
 
   async getSettings(): Promise<SettingsView> {
-    if (isTauri) return invoke<SettingsView>("chat_settings");
-    return request<SettingsView>("/api/settings");
+    return requestJson<SettingsView>("/api/settings");
   },
 
   async applySettings(settings: SettingsInput): Promise<SettingsView> {
-    if (isTauri) return invoke<SettingsView>("chat_apply_settings", { settings });
-    return request<SettingsView>("/api/settings", {
+    return requestJson<SettingsView>("/api/settings", {
       method: "POST",
-      body: JSON.stringify(settings),
+      body: settings,
     });
   },
 
   async checkCua(): Promise<SettingsView["cuaStatus"] | null> {
-    if (isTauri) return invoke<SettingsView["cuaStatus"]>("chat_check_cua");
-    const settings = await this.getSettings();
-    return settings.cuaStatus ?? null;
+    try {
+      const result = await requestJson<SettingsView["cuaStatus"]>("/api/cua/check", {
+        method: "POST",
+        body: {},
+      });
+      return result ?? null;
+    } catch (error) {
+      if (error instanceof HarnessError && error.status === 404) {
+        const settings = await this.getSettings();
+        return settings.cuaStatus ?? null;
+      }
+      throw error;
+    }
   },
 
   async revokeCua(): Promise<SettingsView["cuaStatus"] | null> {
-    if (isTauri) return invoke<SettingsView["cuaStatus"]>("chat_revoke_cua");
-    return null;
+    const result = await requestJson<SettingsView["cuaStatus"]>("/api/cua/revoke", {
+      method: "POST",
+      body: {},
+    });
+    return result ?? null;
   },
 
   async clearBrowserProfile(): Promise<SettingsView | null> {
-    if (isTauri) return invoke<SettingsView>("chat_clear_browser_profile");
-    return request<SettingsView>("/api/browser-profile/clear", {
+    return requestJson<SettingsView>("/api/browser-profile/clear", {
       method: "POST",
+      body: {},
     });
   },
 
   async providers(): Promise<ProvidersPayload> {
-    if (isTauri) return invoke<ProvidersPayload>("chat_providers");
-    return request<ProvidersPayload>("/api/providers");
+    return requestJson<ProvidersPayload>("/api/providers");
   },
 
   async saveProvider(provider: ProviderInput): Promise<ProvidersPayload> {
-    if (isTauri) return invoke<ProvidersPayload>("chat_save_provider", { provider });
-    return request<ProvidersPayload>("/api/providers", {
+    return requestJson<ProvidersPayload>("/api/providers", {
       method: "POST",
-      body: JSON.stringify(provider),
+      body: provider,
     });
   },
 
   async deleteProvider(id: string): Promise<ProvidersPayload> {
-    if (isTauri) return invoke<ProvidersPayload>("chat_delete_provider", { id });
-    return request<ProvidersPayload>(`/api/providers/${encodeURIComponent(id)}`, {
+    return requestJson<ProvidersPayload>(`/api/providers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
   },
 
   async selectModel(provider: string, model: string): Promise<ProvidersPayload> {
-    if (isTauri) return invoke<ProvidersPayload>("chat_select_model", { provider, model });
-    return request<ProvidersPayload>("/api/providers/select", {
+    return requestJson<ProvidersPayload>("/api/providers/select", {
       method: "POST",
-      body: JSON.stringify({ provider, model }),
+      body: { provider, model },
     });
   },
 
@@ -428,79 +586,67 @@ export const transport = {
    * route never rebuilds the runtime or interrupts a running task.
    */
   async setWorkerModels(models: WorkerModelRef[]): Promise<ProvidersPayload> {
-    if (isTauri) return invoke<ProvidersPayload>("chat_set_worker_models", { models });
-    return request<ProvidersPayload>("/api/providers/worker-models", {
+    return requestJson<ProvidersPayload>("/api/providers/worker-models", {
       method: "POST",
-      body: JSON.stringify({ models }),
+      body: { models },
     });
   },
 
   /** Stop a live task according to the General interrupt setting. */
   async interruptSubagent(subAgentId: number): Promise<void> {
-    if (isTauri) {
-      await invoke("chat_interrupt_subagent", { subAgentId });
-      return;
-    }
-    await request(`/api/sub-agents/${subAgentId}/interrupt`, {
+    await requestJson(`/api/sub-agents/${subAgentId}/interrupt`, {
       method: "POST",
-      body: "{}",
+      body: {},
     });
   },
 
   async saveMcp(server: McpServerInput): Promise<Meta> {
-    if (isTauri) return invoke<Meta>("chat_save_mcp", { server });
-    return request<Meta>("/api/mcp", {
-      method: "POST",
-      body: JSON.stringify(server),
-    });
+    return requestJson<Meta>("/api/mcp", { method: "POST", body: server });
   },
 
   async toggleMcp(name: string, enabled: boolean): Promise<Meta> {
-    if (isTauri) return invoke<Meta>("chat_toggle_mcp", { name, enabled });
-    return request<Meta>("/api/mcp/toggle", {
+    return requestJson<Meta>("/api/mcp/toggle", {
       method: "POST",
-      body: JSON.stringify({ name, enabled }),
+      body: { name, enabled },
     });
   },
 
   async deleteMcp(name: string): Promise<Meta> {
-    if (isTauri) return invoke<Meta>("chat_delete_mcp", { name });
-    return request<Meta>(`/api/mcp/${encodeURIComponent(name)}`, {
+    return requestJson<Meta>(`/api/mcp/${encodeURIComponent(name)}`, {
       method: "DELETE",
     });
   },
 
   async createSkill(name: string): Promise<Meta> {
-    if (isTauri) return invoke<Meta>("chat_create_skill", { name });
-    return request<Meta>("/api/skills", {
-      method: "POST",
-      body: JSON.stringify({ name }),
-    });
+    return requestJson<Meta>("/api/skills", { method: "POST", body: { name } });
   },
 
   async toggleSkill(name: string, disabled: boolean): Promise<Meta> {
-    if (isTauri) return invoke<Meta>("chat_toggle_skill", { name, disabled });
-    return request<Meta>("/api/skills/toggle", {
+    return requestJson<Meta>("/api/skills/toggle", {
       method: "POST",
-      body: JSON.stringify({ name, disabled }),
+      body: { name, disabled },
     });
   },
 
   async openSkillsDir(): Promise<{ path: string }> {
-    if (isTauri) return invoke<{ path: string }>("chat_open_skills_dir");
-    return request<{ path: string }>("/api/skills/open-dir", {
-      method: "POST",
-      body: "{}",
-    });
+    const connection = getConnection();
+    if (!isTauri || !connection?.local) {
+      throw new Error("只有本机桌面节点可以打开技能目录");
+    }
+    const settings = await this.getSettings();
+    const workdir = settings.workdir.replace(/[\\/]+$/, "");
+    const separator = workdir.includes("\\") ? "\\" : "/";
+    const path = `${workdir}${separator}.xgrass-chat${separator}skills`;
+    await desktop.openLocalDirectory(path);
+    return { path };
   },
 
   /** Which environment variable names hold a non-empty value in the backend. */
   async envStatus(names: string[]): Promise<EnvStatus> {
     if (names.length === 0) return {};
-    if (isTauri) return invoke<EnvStatus>("chat_env_status", { names });
-    return request<EnvStatus>("/api/env-status", {
+    return requestJson<EnvStatus>("/api/env-status", {
       method: "POST",
-      body: JSON.stringify({ names }),
+      body: { names },
     });
   },
 
@@ -510,107 +656,80 @@ export const transport = {
     apiKey?: string;
     providerId?: string;
   }): Promise<ProviderModel[]> {
-    const payload = isTauri
-      ? await invoke<{ models: ProviderModel[] }>("chat_list_remote_models", input)
-      : await request<{ models: ProviderModel[] }>("/api/models/list", {
-          method: "POST",
-          body: JSON.stringify(input),
-        });
+    const payload = await requestJson<{ models: ProviderModel[] }>("/api/models/list", {
+      method: "POST",
+      body: input,
+    });
     return payload.models ?? [];
   },
 
   async saveAppearance(appearance: AppearanceInput): Promise<SettingsView> {
-    if (isTauri) return invoke("chat_appearance", { ...appearance });
-    return request("/api/appearance", {
+    return requestJson<SettingsView>("/api/appearance", {
       method: "POST",
-      body: JSON.stringify(appearance),
+      body: appearance,
     });
   },
 
   async appsList(): Promise<AppListPayload> {
-    if (isTauri) return invoke<AppListPayload>("apps_list");
-    return request<AppListPayload>("/api/apps");
+    return requestJson<AppListPayload>("/api/apps");
   },
 
   async appsGet(key: string): Promise<AppSummary> {
-    if (isTauri) return invoke<AppSummary>("apps_get", { key });
-    return request<AppSummary>("/api/apps/get", {
+    return requestJson<AppSummary>("/api/apps/get", {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: { key },
     });
   },
 
   async appsStart(key: string): Promise<AppSummary> {
-    if (isTauri) return invoke<AppSummary>("apps_start", { key });
-    return request<AppSummary>("/api/apps/start", {
+    return requestJson<AppSummary>("/api/apps/start", {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: { key },
     });
   },
 
   async appsStop(key: string): Promise<AppSummary> {
-    if (isTauri) return invoke<AppSummary>("apps_stop", { key });
-    return request<AppSummary>("/api/apps/stop", {
+    return requestJson<AppSummary>("/api/apps/stop", {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: { key },
     });
   },
 
   async appsOpen(key: string): Promise<AppOpenRecord> {
-    if (isTauri) return invoke<AppOpenRecord>("apps_open", { key });
-    return request<AppOpenRecord>("/api/apps/open", {
+    return requestJson<AppOpenRecord>("/api/apps/open", {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: { key },
     });
   },
 
   /** Closing the right pane never stops the app runtime. */
   async appsClose(key: string): Promise<void> {
-    if (isTauri) {
-      await invoke("apps_close", { key });
-      return;
-    }
-    await request("/api/apps/close", {
+    await requestJson("/api/apps/close", {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: { key },
     });
   },
 
-  async appsInstallZip(
-    data: string,
-    taskId?: number,
-  ): Promise<AppSummary> {
-    if (isTauri) {
-      return invoke<AppSummary>("apps_install_zip", { data, taskId });
-    }
-    return request<AppSummary>("/api/apps/install-zip", {
+  async appsInstallZip(data: string, taskId?: number): Promise<AppSummary> {
+    return requestJson<AppSummary>("/api/apps/install-zip", {
       method: "POST",
-      body: JSON.stringify({ data, taskId }),
+      body: { data, taskId },
     });
   },
 
   async appsExportZip(key: string): Promise<AppExportResult> {
-    if (isTauri) {
-      return invoke<AppExportResult>("apps_export_zip", { key });
-    }
-    const payload = await request<AppExportBytes>("/api/apps/export-zip", {
+    const payload = await requestJson<AppExportBytes>("/api/apps/export-zip", {
       method: "POST",
-      body: JSON.stringify({ key }),
+      body: { key },
     });
     downloadBase64Zip(payload.fileName, payload.data);
     return { key, fileName: payload.fileName, destination: payload.fileName };
   },
 
-  async appsUninstall(
-    key: string,
-    purgeData = false,
-  ): Promise<AppSummary> {
-    if (isTauri) {
-      return invoke<AppSummary>("apps_uninstall", { key, purgeData });
-    }
-    return request<AppSummary>("/api/apps/uninstall", {
+  async appsUninstall(key: string, purgeData = false): Promise<AppSummary> {
+    return requestJson<AppSummary>("/api/apps/uninstall", {
       method: "POST",
-      body: JSON.stringify({ key, purgeData }),
+      body: { key, purgeData },
     });
   },
 
@@ -620,96 +739,147 @@ export const transport = {
     markdown?: string,
     metadata?: Record<string, unknown>,
   ): Promise<AppMessageRecord> {
-    if (isTauri) {
-      return invoke<AppMessageRecord>("apps_send_message", {
-        key,
-        text,
-        markdown,
-        metadata,
-      });
-    }
-    return request<AppMessageRecord>("/api/apps/send-message", {
+    return requestJson<AppMessageRecord>("/api/apps/send-message", {
       method: "POST",
-      body: JSON.stringify({ key, text, markdown, metadata }),
+      body: { key, text, markdown, metadata },
     });
   },
 
   /** Whether the desktop app launches at OS login. False in the web shell. */
   async getAutostart(): Promise<boolean> {
-    if (isTauri) return invoke<boolean>("chat_autostart_enabled");
-    return false;
+    return desktop.getAutostart();
   },
 
   /** Toggle the OS login item; returns the state the OS reports. */
   async setAutostart(enabled: boolean): Promise<boolean> {
-    if (isTauri) {
-      return invoke<boolean>("chat_set_autostart", { enabled });
-    }
-    throw new Error("Autostart is only available in the desktop app");
+    if (!isTauri) throw new Error("Autostart is only available in the desktop app");
+    return desktop.setAutostart(enabled);
   },
 
   /** The registered desktop screenshot accelerator; null in the web shell. */
   async getScreenshotShortcut(): Promise<string | null> {
-    if (!isTauri) return null;
-    try {
-      return await invoke<string>("get_screenshot_shortcut");
-    } catch {
-      return null;
-    }
+    return desktop.getScreenshotShortcut();
   },
 
-  /** Register and persist a new screenshot hotkey. Rejects a taken combo. */
+  /** Register and persist a new local screenshot hotkey. Rejects a taken combo. */
   async setScreenshotShortcut(shortcut: string): Promise<string> {
     if (!isTauri) throw new Error("Screenshot shortcuts require the desktop app");
-    return invoke<string>("set_screenshot_shortcut", { shortcut });
+    return desktop.setScreenshotShortcut(shortcut);
   },
 
   /** Stop listening while the settings row records a combination. */
   async suspendScreenshotShortcut(): Promise<void> {
-    if (!isTauri) return;
-    await invoke("suspend_screenshot_shortcut");
+    await desktop.suspendScreenshotShortcut();
   },
 
   /** Re-arm the stored hotkey after recording ends. */
   async resumeScreenshotShortcut(): Promise<void> {
-    if (!isTauri) return;
-    await invoke("resume_screenshot_shortcut");
+    await desktop.resumeScreenshotShortcut();
   },
+
+  // ---------------------------------------------------------- node mgmt
+
+  managementToken(): string | null {
+    const token = managementTokenForActive();
+    if (!token) {
+      throw new HarnessError("此操作需要本机受限管理凭据", {
+        status: 403,
+        code: "forbidden",
+      });
+    }
+    return token;
+  },
+
+  async nodeKeys(): Promise<NodeKeyListResponse> {
+    return requestJson<NodeKeyListResponse>("/api/node/keys", {
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeCreateKey(name: string): Promise<NodeKeyCreateResponse> {
+    return requestJson<NodeKeyCreateResponse>("/api/node/keys", {
+      method: "POST",
+      body: { name },
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeRenameKey(id: string, name: string): Promise<NodeKeyResponse> {
+    return requestJson<NodeKeyResponse>(`/api/node/keys/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: { name },
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeRevokeKey(id: string): Promise<NodeKeyResponse> {
+    return requestJson<NodeKeyResponse>(`/api/node/keys/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeRevealKey(
+    id: string,
+  ): Promise<{ id: string; token: string; token_once: boolean }> {
+    return requestJson<{ id: string; token: string; token_once: boolean }>(
+      `/api/node/keys/${encodeURIComponent(id)}/reveal`,
+      {
+        method: "POST",
+        body: {},
+        tokenOverride: this.managementToken(),
+      },
+    );
+  },
+
+  async nodeStatus(): Promise<NodeStatusResponse> {
+    return requestJson<NodeStatusResponse>("/api/node/status", {
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeEnroll(input: {
+    server_url: string;
+    code: string;
+    name?: string;
+  }): Promise<Record<string, unknown>> {
+    return requestJson<Record<string, unknown>>("/api/node/enroll", {
+      method: "POST",
+      body: input,
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeSyncNow(): Promise<void> {
+    await requestJson("/api/node/sync-now", {
+      method: "POST",
+      body: {},
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeShutdown(): Promise<void> {
+    await requestJson("/api/node/shutdown", {
+      method: "POST",
+      body: {},
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  // ------------------------------------------------------------- events
 
   async subscribe(
     onEvent: (event: ChatEvent) => void,
-    onStatus?: (status: "open" | "reconnecting") => void,
+    onStatus?: (status: SseStatus) => void,
+    options: SubscribeSseOptions & { onReconnected?: () => void } = {},
   ): Promise<() => void> {
-    if (isTauri) {
-      const unlisten = await listen<ChatEvent>("chat-event", (event) => {
-        onEvent(event.payload);
-      });
-      onStatus?.("open");
-      return unlisten;
-    }
-
-    let closed = false;
-    let source: EventSource | null = null;
-
-    const open = () => {
-      if (closed) return;
-      source = new EventSource("/api/events");
-      source.onopen = () => onStatus?.("open");
-      source.onerror = () => onStatus?.("reconnecting");
-      source.onmessage = (message) => {
-        if (!message.data) return;
-        try {
-          onEvent(JSON.parse(message.data) as ChatEvent);
-        } catch {
-          // Ignore malformed events.
-        }
-      };
-    };
-
-    open();
-    return () => {
-      closed = true;
-      source?.close();
-    };
+    return subscribeHarnessEvents(
+      {
+        onEvent,
+        onStatus,
+        onReconnected: options.onReconnected,
+      },
+      options,
+    );
   },
 };

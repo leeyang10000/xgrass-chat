@@ -1,0 +1,140 @@
+# P0 · Route / IPC mapping (baseline `84ccd5b`)
+
+Legend: **HTTP** = business HTTP on the Harness data plane (`xgrass-host`,
+Bearer node key except preflight), **MGMT** = local node-management HTTP
+(short-lived bootstrap token or local CLI), **LOCAL** = Tauri desktop bridge
+IPC (window/OS local only, never reaches the node), **REMOVED** = no longer
+exposed in the new architecture (returns 403/404 or command deleted).
+
+## 1. `crates/xgrass-web/src/main.rs` -> `crates/xgrass-host`
+
+All routes below are mounted under `/api` with unified Bearer auth (including
+`/api/meta`, `/api/events`, attachments and Apps management). Valid CORS
+preflight `OPTIONS` on an allowed origin is the only unauthenticated method.
+Unknown `/api/*` paths return JSON `404 {code:"not_found",message}`.
+
+| Legacy route | New status | Notes / handler |
+|---|---|---|
+| `POST /api/chat` | HTTP | Same request/response; `{ok:false,error}` legacy kept |
+| `POST /api/steer` | HTTP | same |
+| `POST /api/abort` | HTTP | same |
+| `POST /api/compact` | HTTP | same |
+| `POST /api/approval` | HTTP | same |
+| `POST /api/question` | HTTP | same |
+| `POST /api/mode` | HTTP | same |
+| `POST /api/plan-review` | HTTP | same |
+| `GET /api/workspace-entries` | HTTP | same |
+| `GET /api/history` (`beforeSeq`) | HTTP | same |
+| `GET /api/tasks/{id}/preview` | HTTP | same |
+| `GET /api/kb/page` (`docId`, `page`) | HTTP | same |
+| `GET /api/attachment` | HTTP | Bearer protected; path confined to uploads/workspace; Range preserved |
+| `POST /api/attachment/open` | REMOVED | Local OS action, not exposed remotely; Tauri local-only open uses desktop bridge only for own-machine paths |
+| `POST /api/attachment/reveal` | REMOVED | same |
+| `GET /api/schedules` | HTTP | same |
+| `GET /api/settings` | HTTP | same |
+| `POST /api/settings` | HTTP | same |
+| `POST /api/browser-profile/clear` | HTTP | same |
+| `GET /api/providers` | HTTP | same |
+| `POST /api/providers` | HTTP | same |
+| `POST /api/providers/select` | HTTP | same |
+| `POST /api/providers/worker-models` | HTTP | same |
+| `DELETE /api/providers/{id}` | HTTP | same |
+| `POST /api/sub-agents/{id}/interrupt` | HTTP | same |
+| `POST /api/mcp` | HTTP | same |
+| `POST /api/mcp/toggle` | HTTP | same |
+| `DELETE /api/mcp/{name}` | HTTP | same |
+| `POST /api/skills` | HTTP | same |
+| `POST /api/skills/toggle` | HTTP | same |
+| `POST /api/skills/open-dir` | REMOVED | Local OS action; not exposed remotely |
+| `POST /api/env-status` | HTTP | same |
+| `POST /api/models/list` | HTTP | same |
+| `POST /api/appearance` | HTTP | same |
+| `GET /api/apps` | HTTP | same |
+| `POST /api/apps/get|start|stop|close|install-zip|export-zip|uninstall|send-message` | HTTP | same; `install-zip` server-side path form disabled for remote callers (content base64 only) |
+| `POST /api/apps/open` | HTTP | Returns controlled relative `url` + one-time `launch_ticket` (P6) |
+| `GET /api/events` | HTTP | Bearer-protected fetch SSE; revoke closes streams for that key |
+| `GET /api/meta` | HTTP | Existing fields + `harness_id`, `protocol_version`, `capabilities` |
+| `GET/POST /api/node/keys`, `PATCH/DELETE /api/node/keys/{id}` | MGMT | List metadata / create raw-once / rename / idempotent revoke |
+| `POST /api/node/keys/{id}/reveal` | MGMT | Explicit local-management copy of an active key (bootstrap/manage credential only; never available to business keys) |
+| `POST /api/cua/check`, `POST /api/cua/revoke` | HTTP | Replaces Tauri `chat_check_cua` / `chat_revoke_cua` over HTTP |
+| `GET /api/node/status` | MGMT | Node identity, revision, sync state, server enrollment status (no secrets) |
+| `POST /api/node/enroll` | MGMT | Restricted local input for server URL + enrollment code |
+| `POST /api/node/sync-now` | MGMT | Trigger immediate sync check |
+| `/apps/...` | HTTP app proxy | Allow-listed proxy to private AppGateway; ticket/cookie session (P6) |
+| `ServeDir(ui)` fallback | REMOVED from host default | Optional compatibility SPA only when `--ui-dir` explicitly passed; `/api` errors never swallowed |
+
+New non-legacy endpoints use `{code,message}` errors; legacy handlers keep their
+existing `{error}` shapes during migration while clients accept both.
+
+## 2. `src-tauri/src/main.rs` `generate_handler!` and direct `invoke` calls
+
+| Tauri command | New status | Replacement |
+|---|---|---|
+| `chat_send`, `chat_steer`, `chat_abort`, `chat_compact` | REMOVED | Harness HTTP |
+| `chat_answer_approval`, `chat_answer_question`, `chat_cancel_question`, `chat_set_mode`, `chat_answer_plan_review` | REMOVED | Harness HTTP |
+| `chat_workspace_entries`, `chat_history`, `chat_history_older`, `chat_task_preview`, `chat_kb_page` | REMOVED | Harness HTTP |
+| `chat_meta`, `chat_schedules`, `chat_settings`, `chat_apply_settings` | REMOVED | Harness HTTP |
+| `chat_check_cua`, `chat_revoke_cua`, `chat_clear_browser_profile` | REMOVED | Harness HTTP |
+| `chat_providers`, `chat_save_provider`, `chat_delete_provider`, `chat_select_model`, `chat_set_worker_models` | REMOVED | Harness HTTP |
+| `chat_env_status`, `chat_list_remote_models` | REMOVED | Harness HTTP |
+| `chat_interrupt_subagent`, `chat_save_mcp`, `chat_toggle_mcp`, `chat_delete_mcp` | REMOVED | Harness HTTP |
+| `chat_create_skill`, `chat_toggle_skill`, `chat_open_skills_dir` | REMOVED | Harness HTTP; open-dir removed remotely |
+| `chat_read_file` | LOCAL | Renamed/kept as desktop bridge `desktop_read_local_file` (OS drop picker only, 50 MiB limit) |
+| `chat_open_url` | LOCAL | `desktop_open_url` (http/https only) |
+| `chat_open_path`, `chat_reveal_path` | LOCAL/REMOVED | Only desktop-local path actions when the selected node is own sidecar; hidden for remote nodes (P2 capability model) |
+| `chat_appearance` | REMOVED | Harness HTTP (screenshot shortcut split to local desktop prefs) |
+| `chat_preview_bytes` | REMOVED | Authenticated attachment fetch (Blob) |
+| `apps_list|get|start|stop|open|close|install_zip|export_zip|uninstall|send_message` | REMOVED | Harness HTTP |
+| `chat_autostart_enabled`, `chat_set_autostart` | LOCAL | kept (`autostart_*`) |
+| `window_chrome` | LOCAL | kept |
+| `screenshot::*` commands | LOCAL | kept; shortcut persisted in desktop prefs, seeded once from old service settings |
+| (new) `sidecar_info`, `sidecar_restart`, `desktop_preferences_*`, `desktop_secure_store_*`, `lan_discover` | LOCAL | Sidecar handshake, local prefs, OS secure storage, mDNS (P4/P5) |
+| (new) `screenshot-captured` event, `screenshot-ready`, `screenshot-save-error` | LOCAL | kept |
+
+Direct UI calls audited:
+
+- `convertFileSrc` (`transport.attachmentSrc`): removed for node data; remote
+  attachments use authenticated fetch -> Blob -> object URL with release on
+  switch/unmount.
+- Markdown images/doc/PDF preview (`UserRow`, `image-src.ts`, `FilePreview`):
+  use the same authenticated attachment loader; external image URLs never
+  receive node credentials.
+- Drag/drop (`readLocalFile` -> `desktop_read_local_file`): client picks bytes
+  and uploads content; a client path is never sent as a node path.
+- Screenshot crop: prefetched bytes are posted as normal attachment content.
+- ZIP install/export: content base64 / Blob download (no client path on node).
+- Window, theme, tray, screenshot overlay commands remain LOCAL.
+
+## 3. `src-tauri/src/screenshot.rs`
+
+| Legacy dependency | Replacement |
+|---|---|
+| Reads `ChatService::settings()["screenshotShortcut"]` in `stored_shortcut` | Local desktop preferences file; one-time seed from Harness `GET /api/settings` on first upgraded launch |
+| `persist_shortcut` calls `service.save_appearance(...)` | Writes local preferences only; never mutates the node's settings/hotkey when connected to a remote node |
+| Overlay frame protocol/provider | Unchanged (screenshot:// protocol, frozen BMP) |
+
+## 4. Setup / exit lifecycle in `src-tauri`
+
+| Legacy | Replacement |
+|---|---|
+| Setup creates `ChatService`, starts scheduler, forwards `chat-event` to webview | Spawns own `xgrass-harness --port 0 --ensure-key` sidecar, verifies ready + `/api/meta`, UI uses HTTP/SSE; activity notification consumes one authenticated SSE chain |
+| `AppState.service.data_dir` used by tray log | Local app data pref dir for tray log |
+| `allow_asset_root` extends asset scope from settings | Removed with asset protocol preview; CSP restricts remote content |
+| `RunEvent::Exit` calls `service.shutdown_capabilities()` | Writes shutdown line to child stdin, waits with timeout, then kills only own child tree |
+
+## 5. UI transport surface (`ui/src/transport.ts`)
+
+Every method keeps its existing call signature while delegating to:
+
+- `serverClient.ts`: accounts, sessions, PAT, claim, claimed keys, logout.
+- `harnessClient.ts`: configured node origin + Bearer + fetch SSE + timelines.
+- `desktopBridge.ts`: Tauri-only OS/window/secure-store/sidecar presence.
+- `connection.ts`: selected connection, generation, capability derivation,
+  candidate ordering, cached attachment blob URLs.
+
+Defaults: no connection configured -> requests are same-origin relative (used
+only by legacy tests); the app shows the connection gate before issuing
+history/settings requests. Switching node increments the generation, cancels
+all in-flight requests/subscriptions, clears history/approvals/drafts/Apps and
+revokes object URLs; stale results are dropped. Write requests are never
+auto-replayed after a disconnect.

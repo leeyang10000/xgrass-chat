@@ -1,6 +1,8 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+const serverTarget = process.env.XGRASS_SERVER_PROXY_TARGET || "http://127.0.0.1:3100";
+
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -10,6 +12,14 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: "http://127.0.0.1:3000",
+        changeOrigin: true,
+      },
+      "/v1": {
+        target: serverTarget,
+        changeOrigin: true,
+      },
+      "/internal": {
+        target: serverTarget,
         changeOrigin: true,
       },
     },

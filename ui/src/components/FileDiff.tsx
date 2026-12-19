@@ -272,17 +272,19 @@ export function FileDiff({
               </>
             )}
           </span>
-          <button
-            type="button"
-            className="attachment-preview-action file-diff-action"
-            aria-label={t("changes.reveal")}
-            title={t("changes.reveal")}
-            onClick={() => {
-              void transport.revealPath(absolutePath).catch(() => {});
-            }}
-          >
-            <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
-          </button>
+          {transport.capabilities().revealLocalPath ? (
+            <button
+              type="button"
+              className="attachment-preview-action file-diff-action"
+              aria-label={t("changes.reveal")}
+              title={t("changes.reveal")}
+              onClick={() => {
+                void transport.revealPath(absolutePath).catch(() => {});
+              }}
+            >
+              <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          ) : null}
           <button
             type="button"
             className="attachment-preview-action file-diff-action"

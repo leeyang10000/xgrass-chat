@@ -1,0 +1,24 @@
+{
+  "app": {
+    "key": "release:demo",
+    "id": "demo",
+    "name": "Demo",
+    "version": "0.1.0",
+    "description": "",
+    "channel": "release",
+    "status": "running",
+    "diagnostics": [],
+    "uiType": "static",
+    "services": [],
+    "mcpServers": [],
+    "skills": [],
+    "path": "apps/demo",
+    "builtin": false,
+    "multiInstance": true,
+    "platforms": []
+  },
+  "url": "/apps/release/demo/ui/index.html",
+  "launch_url": "/apps/__launch",
+  "launch_ticket": "lt_example_only_one_time_ticket_0000000000",
+  "ticket_expires_at": "2026-01-01T00:01:00Z"
+}

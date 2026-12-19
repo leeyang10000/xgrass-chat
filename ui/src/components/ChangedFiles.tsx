@@ -109,17 +109,19 @@ function ChangedFileRow({
             <Copy size={13} strokeWidth={1.8} aria-hidden="true" />
           )}
         </button>
-        <button
-          type="button"
-          className="changed-file-action"
-          title={t("changes.reveal")}
-          aria-label={t("changes.reveal")}
-          onClick={() => {
-            void transport.revealPath(absolutePath).catch(() => {});
-          }}
-        >
-          <FolderOpen size={13} strokeWidth={1.8} aria-hidden="true" />
-        </button>
+        {transport.capabilities().revealLocalPath ? (
+          <button
+            type="button"
+            className="changed-file-action"
+            title={t("changes.reveal")}
+            aria-label={t("changes.reveal")}
+            onClick={() => {
+              void transport.revealPath(absolutePath).catch(() => {});
+            }}
+          >
+            <FolderOpen size={13} strokeWidth={1.8} aria-hidden="true" />
+          </button>
+        ) : null}
       </span>
     </>
   );

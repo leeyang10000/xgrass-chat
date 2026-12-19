@@ -1,0 +1,21 @@
+{
+  "revision": 3,
+  "keys": [
+    {
+      "id": "key_01J00000000000000000000001",
+      "name": "Default",
+      "created_at": "2026-01-01T00:00:00Z",
+      "revoked_at": null,
+      "last_used_at": null,
+      "default": true
+    },
+    {
+      "id": "key_01J00000000000000000000002",
+      "name": "Laptop",
+      "created_at": "2026-01-02T03:04:05Z",
+      "revoked_at": "2026-01-03T00:00:00Z",
+      "last_used_at": null,
+      "default": false
+    }
+  ]
+}

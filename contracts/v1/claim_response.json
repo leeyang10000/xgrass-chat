@@ -1,0 +1,11 @@
+{
+  "key": {
+    "id": "key_01J00000000000000000000001",
+    "name": "Default",
+    "harness_id": "h_01J00000000000000000000000",
+    "token": "xg_example_only_not_a_real_key_000000000000",
+    "frp_endpoint": null,
+    "last_seen": "2026-01-04T05:06:07Z",
+    "local": false
+  }
+}

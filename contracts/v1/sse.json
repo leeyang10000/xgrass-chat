@@ -1,0 +1,26 @@
+{
+  "protocol_version": 1,
+  "content_type": "text/event-stream",
+  "encoding": "base64-bytes",
+  "chunks": [
+    "OiBoZWE=",
+    "cnRiZWF0DQoNCmRhdGE6IHsidHlwZSI6InRoaW5raW5nLWRlbHRhIiwiZGVsdGEiOiLk",
+    "vQ==",
+    "oA==",
+    "5aW9In0NCg0KZGF0YTogeyJ0eXBlIjoidGV4dC1kZWx0YSIsDQpkYXRhOiAiZGVsdGEiOiLk",
+    "uJbnlYwifQ0KDQpkYXRhOiB7InR5cGUiOiJkb25lIn0NCg0K"
+  ],
+  "expected_events": [
+    {
+      "type": "thinking-delta",
+      "delta": "你好"
+    },
+    {
+      "type": "text-delta",
+      "delta": "世界"
+    },
+    {
+      "type": "done"
+    }
+  ]
+}

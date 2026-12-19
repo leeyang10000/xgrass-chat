@@ -1,0 +1,196 @@
+/**
+ * Tauri desktop bridge: only local OS/window/sidecar/secure-storage functions.
+ * No business chat/app method goes through IPC anymore; those use HTTP to the
+ * selected Harness node.
+ */
+import { invoke } from "@tauri-apps/api/core";
+
+export const isTauri =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export interface SidecarInfo {
+  origin: string;
+  port: number;
+  token: string;
+  token_kind: "api" | "bootstrap";
+  harness_id: string;
+  protocol_version: number;
+  manage_token?: string | null;
+  status?:
+    | "ready"
+    | "starting"
+    | "failed"
+    | "already_running"
+    | "restarting"
+    | "stopped";
+  error?: string | null;
+}
+
+export interface ScreenshotShortcutState {
+  shortcut: string;
+}
+
+function requireTauri(): void {
+  if (!isTauri) {
+    throw new Error("此功能仅在桌面应用中可用");
+  }
+}
+
+export async function readLocalFile(
+  path: string,
+): Promise<{ name: string; data: string }> {
+  requireTauri();
+  return invoke("chat_read_file", { path });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  requireTauri();
+  await invoke("chat_open_url", { url });
+}
+
+export async function openLocalPath(path: string): Promise<void> {
+  requireTauri();
+  await invoke("desktop_open_path", { path });
+}
+
+export async function revealLocalPath(path: string): Promise<void> {
+  requireTauri();
+  await invoke("desktop_reveal_path", { path });
+}
+
+export async function openLocalDirectory(path: string): Promise<void> {
+  requireTauri();
+  await invoke("desktop_open_directory", { path });
+}
+
+export async function getAutostart(): Promise<boolean> {
+  if (!isTauri) return false;
+  return invoke<boolean>("chat_autostart_enabled");
+}
+
+export async function setAutostart(enabled: boolean): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>("chat_set_autostart", { enabled });
+}
+
+export async function getScreenshotShortcut(): Promise<string | null> {
+  if (!isTauri) return null;
+  try {
+    return await invoke<string>("get_screenshot_shortcut");
+  } catch {
+    return null;
+  }
+}
+
+export async function setScreenshotShortcut(shortcut: string): Promise<string> {
+  requireTauri();
+  return invoke<string>("set_screenshot_shortcut", { shortcut });
+}
+
+export async function suspendScreenshotShortcut(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("suspend_screenshot_shortcut");
+}
+
+export async function resumeScreenshotShortcut(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("resume_screenshot_shortcut");
+}
+
+export async function windowChrome(): Promise<{
+  radius: number;
+  squareWhenMaximized: boolean;
+}> {
+  requireTauri();
+  return invoke("window_chrome");
+}
+
+export async function sidecarInfo(): Promise<SidecarInfo | null> {
+  if (!isTauri) return null;
+  try {
+    return await invoke<SidecarInfo>("sidecar_info");
+  } catch {
+    return null;
+  }
+}
+
+export async function restartSidecar(): Promise<SidecarInfo | null> {
+  if (!isTauri) return null;
+  return invoke<SidecarInfo>("sidecar_restart");
+}
+
+export async function prefGet(key: string): Promise<string | null> {
+  if (!isTauri) return null;
+  try {
+    return await invoke<string | null>("desktop_pref_get", { key });
+  } catch {
+    return null;
+  }
+}
+
+export async function prefSet(key: string, value: string): Promise<void> {
+  if (!isTauri) return;
+  await invoke("desktop_pref_set", { key, value });
+}
+
+export async function secureStoreGet(key: string): Promise<string | null> {
+  if (!isTauri) return null;
+  try {
+    return await invoke<string | null>("secure_store_get", { key });
+  } catch {
+    return null;
+  }
+}
+
+export async function secureStoreSet(key: string, value: string): Promise<void> {
+  requireTauri();
+  await invoke("secure_store_set", { key, value });
+}
+
+export async function secureStoreDelete(key: string): Promise<void> {
+  if (!isTauri) return;
+  await invoke("secure_store_delete", { key });
+}
+
+export interface LanCandidate {
+  id: string;
+  name: string;
+  version: string;
+  origin: string;
+}
+
+export interface LanVerifyResult {
+  ok: boolean;
+  kind: string;
+  message: string;
+}
+
+export async function lanDiscover(): Promise<LanCandidate[]> {
+  if (!isTauri) return [];
+  try {
+    return await invoke<LanCandidate[]>("lan_discover");
+  } catch {
+    return [];
+  }
+}
+
+export async function lanVerify(origin: string): Promise<LanVerifyResult> {
+  if (!isTauri) {
+    return { ok: false, kind: "unsupported", message: "Web 不执行局域网扫描" };
+  }
+  return invoke<LanVerifyResult>("lan_verify", { origin });
+}
+
+export async function onSidecarStatus(
+  listener: (info: SidecarInfo) => void,
+): Promise<() => void> {
+  if (!isTauri) return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<SidecarInfo>("sidecar-status", (event) => {
+      if (event.payload) listener(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}

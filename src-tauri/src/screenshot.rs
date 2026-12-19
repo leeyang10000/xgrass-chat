@@ -39,7 +39,7 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-use xgrass_core::{ChatService, DEFAULT_SCREENSHOT_SHORTCUT};
+const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Alt+Shift+A";
 
 pub const WINDOW_LABEL: &str = "screenshot";
 /// Custom protocol that serves the frozen BMP to the overlay.
@@ -203,20 +203,53 @@ impl Default for ScreenshotState {
     }
 }
 
-/// Read the persisted accelerator from the chat service that was managed just
-/// before this runs, then normalize it.
+/// Read the local desktop accelerator. On the first upgraded launch where the
+/// local preference is still absent, seed it once from the Harness
+/// `GET /api/settings` value (never mutate the node's settings afterwards).
 fn stored_shortcut(app: &AppHandle) -> String {
-    app.try_state::<crate::AppState>()
-        .and_then(|state| {
-            state
-                .service
-                .settings()
-                .get("screenshotShortcut")
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        })
-        .and_then(|raw| canonical_shortcut(&raw))
-        .unwrap_or_else(|| DEFAULT_SCREENSHOT_SHORTCUT.to_string())
+    if let Some(raw) = crate::desktop_prefs::screenshot_shortcut(app) {
+        if let Some(canonical) = canonical_shortcut(&raw) {
+            return canonical;
+        }
+    }
+    if let Some(migrated) = migrate_shortcut_from_sidecar(app) {
+        if let Some(canonical) = canonical_shortcut(&migrated) {
+            let _ = crate::desktop_prefs::set_screenshot_shortcut(app, &canonical);
+            return canonical;
+        }
+        let _ = crate::desktop_prefs::set_screenshot_shortcut(app, &migrated);
+    }
+    DEFAULT_SCREENSHOT_SHORTCUT.to_string()
+}
+
+fn migrate_shortcut_from_sidecar(app: &AppHandle) -> Option<String> {
+    let state = app.try_state::<std::sync::Arc<crate::sidecar::SidecarManager>>()?;
+    let info = state.info();
+    if info.status != "ready" || info.token_kind != "api" {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    tauri::async_runtime::block_on(async move {
+        let response = client
+            .get(format!("{}/api/settings", info.origin))
+            .bearer_auth(&info.token)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: serde_json::Value = response.json().await.ok()?;
+        value
+            .get("screenshotShortcut")
+            .and_then(|item| item.as_str())
+            .map(str::to_string)
+    })
 }
 
 /// Create the hidden overlay window and register the stored hotkey.
@@ -1293,34 +1326,10 @@ pub fn set_screenshot_shortcut(
     Ok(next)
 }
 
-/// Write the accelerator through the same appearance pipeline as the rest of
-/// the desktop preferences, so SQLite is the only source of truth.
+/// Persist the accelerator as a local desktop preference only. Switching to a
+/// remote node never changes that node's settings/hotkey.
 fn persist_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
-    let service: Option<Arc<ChatService>> = app
-        .try_state::<crate::AppState>()
-        .map(|state| state.service.clone());
-    let Some(service) = service else {
-        return Err("聊天服务尚未就绪".into());
-    };
-    service
-        .save_appearance(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(shortcut.to_string()),
-            None,
-            None,
-        )
-        .map(|_| ())
+    crate::desktop_prefs::set_screenshot_shortcut(app, shortcut)
 }
 
 #[tauri::command]

@@ -118,13 +118,15 @@ export function SkillsSection() {
           >
             {skillBusy ? t("agent.skillCreating") : t("agent.skillCreate")}
           </button>
-          <button
-            type="button"
-            className="settings-cancel"
-            onClick={() => void openSkillsDir()}
-          >
-            {t("agent.skillOpenDir")}
-          </button>
+          {transport.capabilities().openLocalPath ? (
+            <button
+              type="button"
+              className="settings-cancel"
+              onClick={() => void openSkillsDir()}
+            >
+              {t("agent.skillOpenDir")}
+            </button>
+          ) : null}
         </div>
         {skillError ? <div className="settings-error">{skillError}</div> : null}
         {skillNotice ? (

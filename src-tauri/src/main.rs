@@ -2,39 +2,37 @@
 // the Windows console window.
 #![windows_subsystem = "windows"]
 
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
-use serde_json::Value;
+use futures::StreamExt;
+use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri::{Manager, State};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::broadcast;
-use xgrass_core::{
-    AttachmentInput, ChatService, Config, McpServerInput, ProviderInput, QuestionAnswer, Settings,
-    WorkerModel, WorkspaceMention,
-};
 
+mod desktop_prefs;
+mod lan;
 mod screenshot;
+mod sidecar;
+
+use sidecar::{SidecarInfo, SidecarManager};
 
 struct AppState {
-    service: Arc<ChatService>,
-    data_dir: std::path::PathBuf,
-    /// Keep the Tauri tray handle for the whole process lifetime. Tauri's
-    /// resource table holds a clone too, but an explicit slot documents the
-    /// lifetime and survives manager bookkeeping mistakes.
+    prefs_dir: PathBuf,
+    sidecar: Arc<SidecarManager>,
+    /// Keep the Tauri tray handle for the whole process lifetime.
     tray: std::sync::Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
 /// Append one tray diagnostic line. The GUI subsystem swallows stderr, so a
-/// tray failure has to leave a file behind to be diagnosable. Logging must not
-/// depend on `AppState`: startup failures happen before it is managed, so also
-/// write next to the executable (`target/debug/tray.log` in a debug build).
+/// tray failure has to leave a file behind to be diagnosable.
 fn write_tray_log(extra_dir: Option<&std::path::Path>, message: &str) {
-    use std::io::Write as _;
-
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
     let line = format!("{stamp} {message}");
 
@@ -71,32 +69,8 @@ fn write_tray_log(extra_dir: Option<&std::path::Path>, message: &str) {
 fn tray_log(app: &tauri::AppHandle, message: &str) {
     let extra = app
         .try_state::<AppState>()
-        .map(|state| state.data_dir.clone());
+        .map(|state| state.prefs_dir.clone());
     write_tray_log(extra.as_deref(), message);
-}
-
-#[tauri::command]
-async fn chat_send(
-    state: State<'_, AppState>,
-    text: String,
-    attachments: Option<Vec<AttachmentInput>>,
-    mentions: Option<Vec<WorkspaceMention>>,
-    now: Option<bool>,
-    plan: Option<bool>,
-) -> Result<(), String> {
-    let attachments = attachments.unwrap_or_default();
-    let mentions = mentions.unwrap_or_default();
-    let plan = plan.unwrap_or(false);
-    if now.unwrap_or(false) {
-        state
-            .service
-            .send_user_message_now(text, attachments, mentions, plan)
-            .await
-    } else {
-        state
-            .service
-            .send_user_message(text, attachments, mentions, plan)
-    }
 }
 
 /// Read one OS-dropped file path for the webview's HTML5 attachment flow.
@@ -119,497 +93,277 @@ fn chat_read_file(path: String) -> Result<Value, String> {
         .to_string();
     let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(serde_json::json!({ "name": name, "data": data }))
+    Ok(json!({ "name": name, "data": data }))
 }
 
-/// Read one attachment for the preview overlay when the asset protocol cannot
-/// serve it. The same `attachment_path` check as the web shell rejects paths
-/// outside uploads and the workspace.
+fn is_http_url(value: &str) -> bool {
+    (value.starts_with("http://") || value.starts_with("https://"))
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Open an http(s) URL in the system browser. Local-only desktop IPC.
 #[tauri::command]
-fn chat_preview_bytes(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    let path = state.service.attachment_path(&path)?;
-    let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("Attachment is not a file".to_string());
+fn chat_open_url(url: String) -> Result<Value, String> {
+    if !is_http_url(&url) {
+        return Err("只支持 http 和 https 链接".into());
     }
-    if metadata.len() > MAX_BYTES {
-        return Err("Attachment is larger than 64 MB".to_string());
+    open_external(&url)?;
+    Ok(json!({ "ok": true }))
+}
+
+/// Open a local file with the OS default handler (own-machine paths only; the
+/// UI hides this capability for remote nodes).
+#[tauri::command]
+fn desktop_open_path(path: String) -> Result<Value, String> {
+    if path.trim().is_empty() {
+        return Err("路径为空".into());
     }
-    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    open_external(&path)?;
+    Ok(json!({ "ok": true }))
 }
 
+/// Reveal a local file in the platform file manager.
 #[tauri::command]
-fn chat_steer(
-    state: State<'_, AppState>,
-    text: String,
-    attachments: Option<Vec<AttachmentInput>>,
-    mentions: Option<Vec<WorkspaceMention>>,
-    plan: Option<bool>,
-) -> Result<(), String> {
-    state.service.steer_user_message(
-        text,
-        attachments.unwrap_or_default(),
-        mentions.unwrap_or_default(),
-        plan.unwrap_or(false),
-    )
-}
-
-#[tauri::command]
-fn chat_abort(state: State<'_, AppState>) {
-    state.service.abort();
-}
-
-#[tauri::command]
-async fn chat_compact(state: State<'_, AppState>) -> Result<Value, String> {
-    state.service.compact_now().await
-}
-
-#[tauri::command]
-fn chat_answer_approval(
-    state: State<'_, AppState>,
-    request_id: String,
-    allowed: bool,
-    always: Option<bool>,
-) -> Result<(), String> {
-    state
-        .service
-        .answer_approval(&request_id, allowed, always.unwrap_or(false))
-}
-
-#[tauri::command]
-fn chat_answer_question(
-    state: State<'_, AppState>,
-    request_id: String,
-    answers: Vec<QuestionAnswer>,
-) -> Result<(), String> {
-    state.service.answer_question(&request_id, answers)
-}
-
-#[tauri::command]
-fn chat_cancel_question(state: State<'_, AppState>, request_id: String) -> Result<(), String> {
-    state.service.cancel_question(&request_id)
-}
-
-#[tauri::command]
-fn chat_set_mode(state: State<'_, AppState>, active: bool) -> Value {
-    state.service.set_mode(active)
-}
-
-#[tauri::command]
-fn chat_answer_plan_review(
-    state: State<'_, AppState>,
-    request_id: String,
-    approved: bool,
-    feedback: Option<String>,
-) -> Result<(), String> {
-    state
-        .service
-        .answer_plan_review(&request_id, approved, feedback)
-}
-
-#[tauri::command]
-async fn chat_workspace_entries(
-    state: State<'_, AppState>,
-    query: Option<String>,
-    limit: Option<usize>,
-) -> Result<Value, String> {
-    state
-        .service
-        .workspace_entries(query.unwrap_or_default(), limit.unwrap_or(50))
-        .await
-}
-
-#[tauri::command]
-fn chat_history(state: State<'_, AppState>) -> Value {
-    state.service.history()
-}
-
-#[tauri::command]
-fn chat_history_older(state: State<'_, AppState>, before_seq: u64) -> Value {
-    state.service.history_older(before_seq)
-}
-
-#[tauri::command]
-fn chat_task_preview(state: State<'_, AppState>, task_id: i64) -> Result<Value, String> {
-    state.service.task_preview(task_id)
-}
-
-#[tauri::command]
-fn chat_kb_page(state: State<'_, AppState>, doc_id: String, page: u32) -> Result<Value, String> {
-    state.service.kb_page(&doc_id, page)
-}
-
-#[tauri::command]
-fn chat_meta(state: State<'_, AppState>) -> Value {
-    state.service.meta()
-}
-
-#[tauri::command]
-fn chat_schedules(state: State<'_, AppState>) -> Value {
-    serde_json::json!({ "schedules": state.service.schedules() })
-}
-
-#[tauri::command]
-fn chat_settings(state: State<'_, AppState>) -> Value {
-    state.service.settings()
-}
-
-#[tauri::command]
-fn chat_check_cua(state: State<'_, AppState>) -> Value {
-    state.service.check_cua()
-}
-
-#[tauri::command]
-fn chat_revoke_cua(state: State<'_, AppState>) -> Value {
-    state.service.revoke_cua()
-}
-
-#[tauri::command]
-async fn chat_clear_browser_profile(state: State<'_, AppState>) -> Result<Value, String> {
-    state.service.clear_browser_profile().await
-}
-
-/// Let `convertFileSrc` read previews from the active workspace and its
-/// uploads. Without this the asset protocol only allows `$HOME`, so a `D:\`
-/// workspace returns 403 in the webview.
-fn allow_asset_root(app: &tauri::AppHandle, workdir: &str) {
-    let scope = app.asset_protocol_scope();
-    let root = std::path::Path::new(workdir);
-    if let Err(error) = scope.allow_directory(root, true) {
-        eprintln!("asset scope for {}: {error}", root.display());
+fn desktop_reveal_path(path: String) -> Result<Value, String> {
+    if path.trim().is_empty() {
+        return Err("路径为空".into());
     }
-    let uploads = root
-        .join(xgrass_core::config::XGRASS_DIR_NAME)
-        .join("uploads");
-    if let Err(error) = scope.allow_directory(&uploads, true) {
-        eprintln!("asset scope for {}: {error}", uploads.display());
+    let target = std::path::Path::new(&path);
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", target.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        let _ = status;
+        return Ok(json!({ "ok": true }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({ "ok": true }));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let parent = target.parent().unwrap_or(target);
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({ "ok": true }));
+    }
+}
+
+/// Open a local directory in the OS file manager.
+#[tauri::command]
+fn desktop_open_directory(path: String) -> Result<Value, String> {
+    if path.trim().is_empty() {
+        return Err("路径为空".into());
+    }
+    std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    open_external(&path)?;
+    Ok(json!({ "ok": true }))
+}
+
+fn open_external(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| error.to_string())?;
+        return Ok(());
     }
 }
 
 #[tauri::command]
-async fn chat_apply_settings(
+fn desktop_pref_get(app: tauri::AppHandle, key: String) -> Option<String> {
+    desktop_prefs::get_pref(&app, &key)
+}
+
+#[tauri::command]
+fn desktop_pref_set(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
+    desktop_prefs::set_pref(&app, &key, &value)
+}
+
+fn secure_entry(key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new("com.xgrass.chat", key).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn secure_store_get(key: String) -> Result<Option<String>, String> {
+    match secure_entry(&key)?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn secure_store_set(key: String, value: String) -> Result<(), String> {
+    secure_entry(&key)?
+        .set_password(&value)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn secure_store_delete(key: String) -> Result<(), String> {
+    match secure_entry(&key)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn sidecar_info(state: State<'_, Arc<SidecarManager>>) -> SidecarInfo {
+    state.info()
+}
+
+#[tauri::command]
+async fn sidecar_restart(state: State<'_, Arc<SidecarManager>>) -> Result<SidecarInfo, String> {
+    let manager = state.inner().clone();
+    Ok(manager.restart().await)
+}
+
+/// Consume the single sidecar SSE chain for system notifications. Only the
+/// currently selected local sidecar offers this chain; UI event streaming uses
+/// its own authenticated fetch stream and does not trigger duplicate toasts.
+fn spawn_activity_stream(
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    settings: Settings,
-) -> Result<Value, String> {
-    let view = state.service.apply_settings(settings).await?;
-    if let Some(workdir) = view.get("workdir").and_then(Value::as_str) {
-        allow_asset_root(&app, workdir);
-    }
-    Ok(view)
-}
-
-#[tauri::command]
-fn chat_providers(state: State<'_, AppState>) -> Value {
-    state.service.providers()
-}
-
-#[tauri::command]
-fn chat_env_status(state: State<'_, AppState>, names: Vec<String>) -> Value {
-    state.service.env_status(names)
-}
-
-#[tauri::command]
-async fn chat_list_remote_models(
-    state: State<'_, AppState>,
-    base_url: Option<String>,
-    api_key: Option<String>,
-    provider_id: Option<String>,
-) -> Result<Value, String> {
-    state
-        .service
-        .list_remote_models(
-            base_url.as_deref().unwrap_or_default(),
-            api_key,
-            provider_id,
-        )
-        .await
-}
-
-#[tauri::command]
-async fn chat_save_provider(
-    state: State<'_, AppState>,
-    provider: ProviderInput,
-) -> Result<Value, String> {
-    state.service.save_provider(provider).await
-}
-
-#[tauri::command]
-async fn chat_delete_provider(state: State<'_, AppState>, id: String) -> Result<Value, String> {
-    state.service.delete_provider(&id).await
-}
-
-#[tauri::command]
-async fn chat_select_model(
-    state: State<'_, AppState>,
-    provider: String,
-    model: String,
-) -> Result<Value, String> {
-    state.service.select_model(&provider, &model).await
-}
-
-#[tauri::command]
-fn chat_set_worker_models(
-    state: State<'_, AppState>,
-    models: Vec<WorkerModel>,
-) -> Result<Value, String> {
-    state.service.set_worker_models(models)
-}
-
-#[tauri::command]
-async fn chat_interrupt_subagent(
-    state: State<'_, AppState>,
-    sub_agent_id: i64,
-) -> Result<Value, String> {
-    state.service.interrupt_subagent(sub_agent_id).await
-}
-
-#[tauri::command]
-async fn chat_save_mcp(
-    state: State<'_, AppState>,
-    server: McpServerInput,
-) -> Result<Value, String> {
-    state.service.save_mcp(server).await
-}
-
-#[tauri::command]
-async fn chat_toggle_mcp(
-    state: State<'_, AppState>,
-    name: String,
-    enabled: bool,
-) -> Result<Value, String> {
-    state.service.toggle_mcp(&name, enabled).await
-}
-
-#[tauri::command]
-async fn chat_delete_mcp(state: State<'_, AppState>, name: String) -> Result<Value, String> {
-    state.service.delete_mcp(&name).await
-}
-
-#[tauri::command]
-async fn chat_create_skill(state: State<'_, AppState>, name: String) -> Result<Value, String> {
-    state.service.create_skill(&name).await
-}
-
-#[tauri::command]
-async fn chat_toggle_skill(
-    state: State<'_, AppState>,
-    name: String,
-    disabled: bool,
-) -> Result<Value, String> {
-    state.service.toggle_skill(&name, disabled).await
-}
-
-#[tauri::command]
-fn chat_open_skills_dir(state: State<'_, AppState>) -> Result<Value, String> {
-    state.service.open_skills_dir()
-}
-
-/// Open a citation or body link in the system browser.
-#[tauri::command]
-fn chat_open_url(state: State<'_, AppState>, url: String) -> Result<Value, String> {
-    state.service.open_url(&url)
-}
-
-/// Open a workspace or uploads file with the OS default handler.
-#[tauri::command]
-fn chat_open_path(state: State<'_, AppState>, path: String) -> Result<Value, String> {
-    state.service.open_path(&path)
-}
-
-/// Reveal a workspace or uploads file in the platform file manager.
-#[tauri::command]
-fn chat_reveal_path(state: State<'_, AppState>, path: String) -> Result<Value, String> {
-    state.service.reveal_path(&path)
-}
-
-#[tauri::command]
-fn chat_appearance(
-    state: State<'_, AppState>,
-    theme: Option<String>,
-    palette: Option<String>,
-    locale: Option<String>,
-    busy_send: Option<String>,
-    after_dispatch: Option<String>,
-    on_crash_tasks: Option<String>,
-    on_interrupt: Option<String>,
-    font_size: Option<u32>,
-    transcript_view: Option<String>,
-    collapse_timing: Option<String>,
-    folded_replies: Option<String>,
-    image_read: Option<String>,
-    screenshot_shortcut: Option<String>,
-    multi_task: Option<String>,
-    app_split_ratio: Option<f64>,
-) -> Result<Value, String> {
-    state.service.save_appearance(
-        theme,
-        palette,
-        locale,
-        busy_send,
-        after_dispatch,
-        on_crash_tasks,
-        on_interrupt,
-        font_size,
-        transcript_view,
-        collapse_timing,
-        folded_replies,
-        image_read,
-        screenshot_shortcut,
-        multi_task,
-        app_split_ratio,
-    )
-}
-
-fn app_value<T: serde::Serialize>(value: &T) -> Result<Value, String> {
-    serde_json::to_value(value).map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn apps_list(state: State<'_, AppState>) -> Value {
-    app_value(&state.service.apps_list()).unwrap_or_else(|_| {
-        serde_json::json!({
-            "apps": [],
-            "diagnostics": [],
-        })
-    })
-}
-
-#[tauri::command]
-fn apps_get(state: State<'_, AppState>, key: String) -> Result<Value, String> {
-    app_value(&state.service.apps_get(&key)?)
-}
-
-#[tauri::command]
-async fn apps_start(state: State<'_, AppState>, key: String) -> Result<Value, String> {
-    app_value(&state.service.apps_start(&key).await?)
-}
-
-#[tauri::command]
-async fn apps_stop(state: State<'_, AppState>, key: String) -> Result<Value, String> {
-    app_value(&state.service.apps_stop(&key).await?)
-}
-
-#[tauri::command]
-async fn apps_open(state: State<'_, AppState>, key: String) -> Result<Value, String> {
-    app_value(&state.service.apps_open(&key).await?)
-}
-
-#[tauri::command]
-fn apps_close(state: State<'_, AppState>, key: String) -> Result<(), String> {
-    state.service.apps_close(&key)
-}
-
-#[tauri::command]
-async fn apps_install_zip(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    task_id: Option<i64>,
-    zip_path: Option<String>,
-    data: Option<String>,
-) -> Result<Value, String> {
-    let summary = if let Some(data) = data.filter(|value| !value.is_empty()) {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| format!("invalid zip data: {error}"))?;
-        state.service.apps_install_zip(&bytes, task_id).await?
-    } else {
-        let path = match zip_path.filter(|path| !path.trim().is_empty()) {
-            Some(path) => std::path::PathBuf::from(path),
-            None => {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let mut dialog = app
-                    .dialog()
-                    .file()
-                    .set_title("Install App Package")
-                    .add_filter("Xgrass App Package", &["zip"]);
-                if let Some(window) = app.get_webview_window("main") {
-                    dialog = dialog.set_parent(&window);
-                }
-                dialog.pick_file(move |path| {
-                    let _ = tx.send(path);
-                });
-                let picked = rx.await.map_err(|_| "file dialog closed".to_string())?;
-                let Some(picked) = picked else {
-                    return Err("cancelled".into());
-                };
-                picked.into_path().map_err(|error| error.to_string())?
-            }
-        };
-        state
-            .service
-            .apps_install_zip_path(&path.to_string_lossy(), task_id)
-            .await?
-    };
-    app_value(&summary)
-}
-
-#[tauri::command]
-async fn apps_export_zip(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    key: String,
-    destination: Option<String>,
-) -> Result<Value, String> {
-    let path = match destination.filter(|path| !path.trim().is_empty()) {
-        Some(path) => std::path::PathBuf::from(path),
-        None => {
-            let (file_name, _) = state.service.apps_export_zip_bytes(&key)?;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let mut dialog = app
-                .dialog()
-                .file()
-                .set_title("Export App Package")
-                .add_filter("Xgrass App Package", &["zip"])
-                .set_file_name(&file_name);
-            if let Some(window) = app.get_webview_window("main") {
-                dialog = dialog.set_parent(&window);
-            }
-            dialog.save_file(move |path| {
-                let _ = tx.send(path);
-            });
-            let picked = rx.await.map_err(|_| "file dialog closed".to_string())?;
-            let Some(picked) = picked else {
-                return Err("cancelled".into());
+    sidecar: Arc<SidecarManager>,
+    activity: Arc<std::sync::Mutex<ActivityTracker>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let notify = sidecar.changed();
+        let mut current: Option<(String, String, tauri::async_runtime::JoinHandle<()>)> = None;
+        loop {
+            let info = sidecar.info();
+            let want = if info.status == "ready" && info.token_kind == "api" {
+                Some((info.origin.clone(), info.token.clone()))
+            } else {
+                None
             };
-            picked.into_path().map_err(|error| error.to_string())?
+            let same = match (&current, &want) {
+                (Some((origin, token, _)), Some((wanted_origin, wanted_token))) => {
+                    origin == wanted_origin && token == wanted_token
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                if let Some((_, _, handle)) = current.take() {
+                    handle.abort();
+                }
+                if let Some((origin, token)) = want {
+                    let handle = tauri::async_runtime::spawn(stream_activity(
+                        app.clone(),
+                        Arc::clone(&activity),
+                        origin.clone(),
+                        token.clone(),
+                    ));
+                    current = Some((origin, token, handle));
+                }
+            }
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
         }
+    });
+}
+
+async fn stream_activity(
+    app: tauri::AppHandle,
+    activity: Arc<std::sync::Mutex<ActivityTracker>>,
+    origin: String,
+    token: String,
+) {
+    let Ok(client) = reqwest::Client::builder().no_proxy().build() else {
+        return;
     };
-    let result = state
-        .service
-        .apps_export_zip(&key, &path.to_string_lossy())?;
-    app_value(&result)
-}
-
-#[tauri::command]
-async fn apps_uninstall(
-    state: State<'_, AppState>,
-    key: String,
-    purge_data: Option<bool>,
-) -> Result<Value, String> {
-    app_value(
-        &state
-            .service
-            .apps_uninstall(&key, purge_data.unwrap_or(false))
-            .await?,
-    )
-}
-
-#[tauri::command]
-fn apps_send_message(
-    state: State<'_, AppState>,
-    key: String,
-    text: String,
-    markdown: Option<String>,
-    metadata: Option<Value>,
-) -> Result<Value, String> {
-    app_value(
-        &state
-            .service
-            .apps_send_message(&key, text, markdown, metadata)?,
-    )
+    loop {
+        let response = client
+            .get(format!("{origin}/api/events"))
+            .bearer_auth(&token)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await;
+        let Ok(response) = response else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
+            // Revoked key: stop this chain until sidecar info changes.
+            return;
+        }
+        if !response.status().is_success() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let mut stream = response.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(bytes) = chunk else { break };
+            buffer.extend_from_slice(&bytes);
+            while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                let mut line_bytes: Vec<u8> = buffer.drain(..=position).collect();
+                line_bytes.pop();
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes).to_string();
+                if line.is_empty() {
+                    if !data_lines.is_empty() {
+                        let data = data_lines.join("\n");
+                        data_lines.clear();
+                        if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                            observe_activity(&app, &activity, &value);
+                        }
+                    }
+                    continue;
+                }
+                if line.starts_with(':') {
+                    continue;
+                }
+                if let Some(value) = line.strip_prefix("data:") {
+                    data_lines.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Whether the app is registered to launch when the user logs in.
@@ -1534,17 +1288,8 @@ fn window_needs_attention(app: &tauri::AppHandle) -> bool {
 }
 
 fn notify_round_done(app: &tauri::AppHandle) {
-    let english = app
-        .try_state::<AppState>()
-        .and_then(|state| {
-            state
-                .service
-                .settings()
-                .get("locale")
-                .and_then(Value::as_str)
-                .map(|locale| locale.to_ascii_lowercase().starts_with("en"))
-        })
-        .unwrap_or(false);
+    let english = crate::desktop_prefs::get_pref(app, "locale")
+        .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("en"));
     let (title, body) = if english {
         ("Xgrass Chat", "The reply is ready.")
     } else {
@@ -1671,8 +1416,6 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
-        // Windows writes the login item under HKCU\...\Run; macOS installs a
-        // LaunchAgent. The OS is the source of truth, not the app database.
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -1686,54 +1429,22 @@ fn main() {
             screenshot::protocol_response(ctx.app_handle(), &request)
         })
         .setup(|app| {
-            let config = Config::from_env()?;
-            // `setup` runs on the main thread, outside Tokio. Build and start
-            // the service inside Tauri's runtime so its event pump and
-            // scheduler can spawn.
-            let service = tauri::async_runtime::block_on(async move {
-                let service = ChatService::new(config).await?;
-                service.start();
-                Ok::<_, String>(service)
-            })?;
-
-            let data_dir = service.data_dir();
-            let handle = app.handle().clone();
-            let mut receiver = service.subscribe();
-            let activity = Arc::new(std::sync::Mutex::new(ActivityTracker::default()));
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    match receiver.recv().await {
-                        Ok(event) => {
-                            let signal = serde_json::to_value(&event).ok();
-                            let _ = handle.emit("chat-event", event);
-                            if let Some(signal) = signal {
-                                observe_activity(&handle, &activity, &signal);
-                            }
-                        }
-                        // A slow webview must not end the forwarder: keep
-                        // emitting from the oldest retained event so the run
-                        // still closes instead of freezing in "running".
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            eprintln!("chat-event forwarder lagged {skipped} events");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-
-            // Previews use convertFileSrc(path), including workspaces outside
-            // `$HOME`; allow the startup workspace and its uploads now, and
-            // extend the scope whenever settings switch workspaces.
-            if let Some(workdir) = service.settings().get("workdir").and_then(Value::as_str) {
-                allow_asset_root(app.handle(), workdir);
-            }
+            let prefs_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("xgrass-chat"));
+            let _ = std::fs::create_dir_all(&prefs_dir);
+            let sidecar = Arc::new(SidecarManager::new(app.handle().clone()));
+            let _ = tauri::async_runtime::block_on(sidecar.start_initial());
+            app.manage(sidecar.clone());
             app.manage(AppState {
-                service: Arc::new(service),
-                data_dir,
+                prefs_dir,
+                sidecar: sidecar.clone(),
                 tray: std::sync::Mutex::new(None),
             });
-            // The overlay and its hotkey need the chat service for the stored
-            // accelerator, so this runs after `AppState` is managed.
+            // The overlay and its hotkey need local preferences (seeded once
+            // from the sidecar settings on upgrade), so this runs after the
+            // sidecar manager is managed.
             app.manage(screenshot::ScreenshotState::default());
             screenshot::init(app.handle());
             #[cfg(windows)]
@@ -1741,14 +1452,14 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 style_window(&window);
             }
-            // Try during setup, when the main HWND already exists, so a tray is
-            // present even if the later `Ready` pass cannot create one.
             if let Err(error) = setup_tray(app.handle()) {
                 tray_log(
                     app.handle(),
                     &format!("setup_tray during setup failed: {error}"),
                 );
             }
+            let activity = Arc::new(std::sync::Mutex::new(ActivityTracker::default()));
+            spawn_activity_stream(app.handle().clone(), sidecar, activity);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1758,12 +1469,8 @@ fn main() {
                 if window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
-                    // Accessory must be set after hiding: AppKit rejects the
-                    // switch while the window is still visible.
                     hide_dock(window.app_handle());
                 } else if window.label() == screenshot::WINDOW_LABEL {
-                    // Alt+F4 on the overlay must hide it instead of leaving a
-                    // stale full-screen window behind.
                     api.prevent_close();
                     screenshot::cancel(window.app_handle());
                 }
@@ -1784,57 +1491,20 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            chat_send,
             chat_read_file,
-            chat_preview_bytes,
-            chat_steer,
-            chat_abort,
-            chat_compact,
-            chat_answer_approval,
-            chat_answer_question,
-            chat_cancel_question,
-            chat_set_mode,
-            chat_answer_plan_review,
-            chat_workspace_entries,
-            chat_history,
-            chat_history_older,
-            chat_task_preview,
-            chat_kb_page,
-            chat_meta,
-            chat_schedules,
-            chat_settings,
-            chat_check_cua,
-            chat_revoke_cua,
-            chat_clear_browser_profile,
-            chat_apply_settings,
-            chat_providers,
-            chat_env_status,
-            chat_list_remote_models,
-            chat_save_provider,
-            chat_delete_provider,
-            chat_select_model,
-            chat_set_worker_models,
-            chat_interrupt_subagent,
-            chat_save_mcp,
-            chat_toggle_mcp,
-            chat_delete_mcp,
-            chat_create_skill,
-            chat_toggle_skill,
-            chat_open_skills_dir,
             chat_open_url,
-            chat_open_path,
-            chat_reveal_path,
-            chat_appearance,
-            apps_list,
-            apps_get,
-            apps_start,
-            apps_stop,
-            apps_open,
-            apps_close,
-            apps_install_zip,
-            apps_export_zip,
-            apps_uninstall,
-            apps_send_message,
+            desktop_open_path,
+            desktop_reveal_path,
+            desktop_open_directory,
+            desktop_pref_get,
+            desktop_pref_set,
+            secure_store_get,
+            secure_store_set,
+            secure_store_delete,
+            sidecar_info,
+            sidecar_restart,
+            lan::lan_discover,
+            lan::lan_verify,
             chat_autostart_enabled,
             chat_set_autostart,
             window_chrome,
@@ -1852,20 +1522,16 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building Xgrass Chat")
         .run(|app, event| match event {
-            // The notification area is only reliable once Tauri reports Ready;
-            // during `setup` the message-loop owner or window handle may not
-            // exist yet, which made the tray silently fail on Windows. Calling
-            // the same idempotent function in both places covers either order.
             tauri::RunEvent::Ready => {
                 if let Err(error) = setup_tray(app) {
                     tray_log(app, &format!("failed to create tray icon: {error}"));
                 }
             }
             tauri::RunEvent::Exit => {
-                // Tear down worker browsers before the process disappears;
-                // Chromium is a separate tree and must not be orphaned.
-                let service = app.state::<AppState>().service.clone();
-                tauri::async_runtime::block_on(service.shutdown_capabilities());
+                // Gracefully stop only the sidecar child this process started;
+                // never touch a manually started instance.
+                let sidecar = app.state::<AppState>().sidecar.clone();
+                tauri::async_runtime::block_on(sidecar.shutdown());
                 #[cfg(windows)]
                 windows_tray::remove();
             }

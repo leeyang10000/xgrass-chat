@@ -36,27 +36,43 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   // The first DB read wins over localStorage; only after that may local
   // changes be written back.
   const hydrated = useRef(false);
+  const hydratedGeneration = useRef<number | null>(null);
 
   useEffect(() => {
     let disposed = false;
-    transport
-      .getSettings()
-      .then((view) => {
-        if (disposed) return;
-        if (view.locale) setLocaleState(normalizeLocale(view.locale));
-        hydrated.current = true;
-        if (!view.locale) {
-          void transport
-            .saveAppearance({ locale: localeRef.current })
-            .catch(() => {});
-        }
-      })
-      .catch(() => {
-        // Browser-only preview or a starting backend: keep local storage.
-        hydrated.current = true;
-      });
+    const hydrate = () => {
+      const connection = transport.getConnection();
+      if (!connection || connection.tokenKind !== "api") return;
+      const generation = transport.getConnectionGeneration();
+      if (hydratedGeneration.current === generation) return;
+      hydratedGeneration.current = generation;
+      transport
+        .getSettings()
+        .then((view) => {
+          if (disposed || transport.getConnectionGeneration() !== generation) {
+            return;
+          }
+          if (view.locale) setLocaleState(normalizeLocale(view.locale));
+          hydrated.current = true;
+          if (!view.locale) {
+            void transport
+              .saveAppearance({ locale: localeRef.current })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          // Node unavailable: keep local storage for this generation.
+          if (!disposed) hydrated.current = true;
+        });
+    };
+    hydrate();
+    const unsubscribe = transport.subscribeConnection(() => {
+      hydrated.current = false;
+      hydrate();
+    });
     return () => {
       disposed = true;
+      unsubscribe();
     };
   }, []);
 

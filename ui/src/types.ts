@@ -140,6 +140,10 @@ export interface AppMessageRecord {
 export interface AppOpenRecord {
   app: AppSummary;
   url: string;
+  /** Relative one-time launch page URL on the selected node. */
+  launch_url?: string;
+  launch_ticket?: string;
+  ticket_expires_at?: string;
 }
 
 export type AppActivityPhase = "started" | "succeeded" | "failed" | "cancelled";
@@ -171,6 +175,9 @@ export interface AppExportBytes {
 export type Permission = "read-only" | "workspace-write" | "danger-full-access";
 
 export interface Meta {
+  harness_id?: string;
+  protocol_version?: number;
+  capabilities?: Record<string, boolean>;
   provider: string;
   model: string;
   workdir: string;

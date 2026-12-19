@@ -9244,3 +9244,300 @@ html.tauri .attachment-preview-overlay {
     min-width: 0;
   }
 }
+
+/* ------------------------------------------------------------ connection UI */
+.connection-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg, #111) 82%, transparent);
+  backdrop-filter: blur(12px);
+}
+.connection-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.45);
+}
+.connection-panel {
+  width: min(760px, 100%);
+  max-height: min(86vh, 820px);
+  overflow: auto;
+  border-radius: 16px;
+  border: 1px solid var(--border, rgba(127,127,127,0.25));
+  background: var(--surface, #1b1c1f);
+  color: var(--text, #eee);
+  padding: 20px 22px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.connection-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.connection-panel-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+.connection-panel-current {
+  margin: 4px 0 0;
+  font-size: 12px;
+  opacity: 0.72;
+  word-break: break-all;
+}
+.connection-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 8px;
+}
+.connection-close:hover { background: rgba(127, 127, 127, 0.18); }
+.connection-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+.connection-warning {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+}
+.connection-error {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  word-break: break-word;
+}
+.connection-notice {
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.3);
+}
+.connection-muted {
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.72;
+}
+.connection-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.connection-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border, rgba(127,127,127,0.28));
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.connection-tab.active {
+  background: color-mix(in srgb, var(--text, #fff) 12%, transparent);
+  border-color: currentColor;
+}
+.connection-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.connection-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.connection-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.connection-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  border-radius: 9px;
+  border: 1px solid var(--border, rgba(127,127,127,0.3));
+  background: rgba(127, 127, 127, 0.08);
+  color: inherit;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.connection-primary,
+.connection-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 9px;
+  padding: 7px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.connection-primary {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+}
+.connection-primary:disabled,
+.connection-secondary:disabled { opacity: 0.5; cursor: default; }
+.connection-secondary {
+  background: transparent;
+  color: inherit;
+  border-color: var(--border, rgba(127,127,127,0.3));
+}
+.connection-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+.connection-keys h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.connection-created {
+  border: 1px dashed rgba(245, 158, 11, 0.5);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.connection-created-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.connection-token {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.12);
+  word-break: break-all;
+  user-select: all;
+}
+.connection-token-inline { margin-top: 2px; }
+.connection-key-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.connection-key-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(127,127,127,0.22));
+}
+.connection-key-list > li[data-revoked="true"] { opacity: 0.55; }
+.connection-key-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 180px;
+  flex: 1 1 240px;
+}
+.connection-key-name { font-size: 13px; font-weight: 500; }
+.connection-key-name em {
+  font-style: normal;
+  font-size: 11px;
+  opacity: 0.72;
+  margin-left: 4px;
+}
+.connection-key-name em.revoked { color: #ef4444; }
+.connection-key-meta {
+  font-size: 11px;
+  opacity: 0.65;
+  word-break: break-all;
+}
+.connection-key-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.connection-key-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(127,127,127,0.3));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.connection-key-actions button.connection-primary {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+  border-color: transparent;
+}
+.connection-key-actions button.danger { color: #ef4444; }
+.connection-account {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.connection-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+}
+.connection-trigger-label {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.connection-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex: none;
+}
+.connection-dot[data-status="reconnecting"],
+.connection-dot[data-status="unauthorized"],
+.connection-dot[data-status="forbidden"] { background: #ef4444; }

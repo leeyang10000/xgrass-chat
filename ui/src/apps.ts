@@ -290,7 +290,19 @@ export type AppPlatformAction =
   | { type: "select"; key: string }
   | { type: "summary"; summary: AppSummary }
   | { type: "ratio"; ratio: number }
-  | { type: "settings"; ratio: unknown };
+  | { type: "settings"; ratio: unknown }
+  | { type: "reset" };
+
+function mergeOpenRecord(existing: AppTabRecord, record: AppOpenRecord): AppTabRecord {
+  return {
+    ...existing,
+    app: { ...existing.app, ...record.app },
+    url: record.url,
+    launch_url: record.launch_url,
+    launch_ticket: record.launch_ticket,
+    ticket_expires_at: record.ticket_expires_at,
+  };
+}
 
 /** Pick the nearest surviving tab (by instanceId) after the selected one disappears. */
 function adjacentKey(
@@ -353,6 +365,8 @@ export function appPlatformReducer(
   action: AppPlatformAction,
 ): AppPlatformState {
   switch (action.type) {
+    case "reset":
+      return { ...EMPTY_APP_PLATFORM_STATE, splitRatio: state.splitRatio };
     case "list": {
       const apps = action.payload.apps ?? [];
       const reconciled = reconcileOpen(state.open, state.selectedKey, apps);
@@ -391,11 +405,7 @@ export function appPlatformReducer(
           // manifest URL change so the new run capability reaches the frame).
           const open = state.open.map((existing) =>
             existing.app.key === record.app.key
-              ? {
-                  ...existing,
-                  app: { ...existing.app, ...record.app },
-                  url: existing.url === record.url ? existing.url : record.url,
-                }
+              ? mergeOpenRecord(existing, record)
               : existing,
           );
           return {
@@ -423,11 +433,7 @@ export function appPlatformReducer(
         if (existingForKey) {
           const open = state.open.map((existing) =>
             existing.app.key === record.app.key
-              ? {
-                  ...existing,
-                  app: { ...existing.app, ...record.app },
-                  url: record.url,
-                }
+              ? mergeOpenRecord(existing, record)
               : existing,
           );
           const singleton =
@@ -454,11 +460,7 @@ export function appPlatformReducer(
       if (!isMultiInstanceApp(record.app) && existingForKey) {
         const open = state.open.map((existing) =>
           existing.instanceId === existingForKey.instanceId
-            ? {
-                ...existing,
-                app: { ...existing.app, ...record.app },
-                url: record.url,
-              }
+            ? mergeOpenRecord(existing, record)
             : existing,
         );
         return {
@@ -474,11 +476,7 @@ export function appPlatformReducer(
       if (existingInstance) {
         const open = state.open.map((existing) =>
           existing.instanceId === action.instanceId
-            ? {
-                ...existing,
-                app: { ...existing.app, ...record.app },
-                url: record.url,
-              }
+            ? mergeOpenRecord(existing, record)
             : existing,
         );
         return { ...state, apps, open, selectedKey: action.instanceId! };

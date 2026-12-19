@@ -9,8 +9,7 @@ license.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-xgrass-core.workspace = true
-tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico", "protocol-asset"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
@@ -24,6 +23,12 @@ arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 xcap = "0.9"
 tauri-plugin-notification = "2"
+uuid.workspace = true
+reqwest.workspace = true
+futures.workspace = true
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+mdns-sd.workspace = true
+url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

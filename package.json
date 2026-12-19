@@ -5,7 +5,9 @@
   "scripts": {
     "tauri": "tauri",
     "pretauri": "node scripts/fetch-cua-driver.mjs",
-    "dev": "cargo run -p xgrass-web",
+    "dev": "cargo run -p xgrass-host --bin xgrass-harness",
+    "dev:web": "cargo run -p xgrass-web",
+    "sidecar:prepare": "node scripts/prepare-sidecar.mjs",
     "ui:dev": "pnpm --dir ui dev",
     "ui:build": "pnpm --dir ui build",
     "test:builtin-apps": "node --test built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/library/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs",

@@ -1,0 +1,485 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { transport } from "./transport.ts";
+import { HarnessError, isAuthError, isNetworkError, requestJson } from "./harnessClient.ts";
+import { getConnectionGeneration, type NodeConnection } from "./connection.ts";
+import {
+  attachmentCacheSize,
+  ensureAttachmentUrl,
+  getAttachmentUrl,
+  releaseAttachmentUrls,
+} from "./attachments.ts";
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  credentials?: RequestCredentials;
+  redirect?: RequestRedirect;
+  body: unknown;
+  signal?: AbortSignal | null;
+}
+
+let restoreFetch: (() => void) | null = null;
+let restoreUrl: (() => void) | null = null;
+
+function lowerHeaders(init?: RequestInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  const headers = init?.headers;
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => (out[key.toLowerCase()] = value));
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[key.toLowerCase()] = value;
+  } else {
+    for (const [key, value] of Object.entries(headers)) {
+      out[key.toLowerCase()] = String(value);
+    }
+  }
+  return out;
+}
+
+function installFetch(
+  handler: (call: RecordedCall) => Response | Promise<Response>,
+): RecordedCall[] {
+  const calls: RecordedCall[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call: RecordedCall = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: lowerHeaders(init),
+      credentials: init?.credentials,
+      redirect: init?.redirect,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body ?? null,
+      signal: init?.signal ?? null,
+    };
+    calls.push(call);
+    return handler(call);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = original;
+  };
+  return calls;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function metaFor(harnessId: string, capabilities: Record<string, boolean> = {}) {
+  return {
+    harness_id: harnessId,
+    protocol_version: 1,
+    capabilities: { apps: true, apps_remote: true, ...capabilities },
+    provider: "test",
+    model: "test",
+    workdir: "/tmp/work",
+    thinking: "off",
+    permission: "workspace-write",
+    schedules: 0,
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) {
+      throw new Error("waitFor timed out");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test.afterEach(() => {
+  restoreFetch?.();
+  restoreFetch = null;
+  restoreUrl?.();
+  restoreUrl = null;
+  releaseAttachmentUrls();
+  transport.disconnectNode("test-cleanup");
+});
+
+test("configureNode verifies meta identity/protocol/auth before selecting the node", async () => {
+  const calls = installFetch((call) => {
+    if (call.url === "http://127.0.0.1:4555/api/meta") {
+      if (call.headers.authorization !== "Bearer xg_node_key") {
+        return jsonResponse({ code: "unauthorized", message: "bad key" }, 401);
+      }
+      return jsonResponse(metaFor("h_local", { cua: false }));
+    }
+    if (call.url === "http://127.0.0.1:4555/api/apps") {
+      return jsonResponse({ apps: [], diagnostics: [] });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+
+  // Wrong expected identity is rejected explicitly.
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "http://127.0.0.1:4555/",
+        token: "xg_node_key",
+        harnessId: "h_other",
+        local: true,
+      }),
+    (error: unknown) =>
+      error instanceof HarnessError && error.code === "identity_mismatch",
+  );
+  assert.equal(transport.isNodeConfigured(), false);
+
+  // 401 stays an auth error, never a network error.
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "http://127.0.0.1:4555",
+        token: "xg_wrong",
+      }),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.status === 401 &&
+      error.code === "unauthorized" &&
+      !error.network &&
+      isAuthError(error) &&
+      !isNetworkError(error),
+  );
+
+  const generationBefore = getConnectionGeneration();
+  const connection = await transport.configureNode({
+    origin: "http://127.0.0.1:4555/",
+    token: "xg_node_key",
+    harnessId: "h_local",
+    tokenKind: "api",
+    label: "Office PC",
+    local: true,
+    manageToken: "manage_local",
+    source: "sidecar",
+  });
+  assert.equal(connection.origin, "http://127.0.0.1:4555");
+  assert.equal(connection.id, "h_local");
+  assert.equal(connection.local, true);
+  assert.equal(connection.protocolVersion, 1);
+  assert.equal(connection.capabilities.cua, false);
+  assert.ok(getConnectionGeneration() > generationBefore);
+  assert.equal(transport.isNodeConfigured(), true);
+
+  // Node requests carry only the node Bearer, never account cookies.
+  await transport.appsList();
+  const metaCall = calls.find((call) => call.url.endsWith("/api/meta"))!;
+  assert.equal(metaCall.headers.authorization, "Bearer xg_node_key");
+  assert.equal(metaCall.credentials, "omit");
+  assert.equal(metaCall.redirect, "error");
+  const appsCall = calls.find((call) => call.url.endsWith("/api/apps"))!;
+  assert.equal(appsCall.url, "http://127.0.0.1:4555/api/apps");
+  assert.equal(appsCall.headers.authorization, "Bearer xg_node_key");
+  assert.equal(appsCall.credentials, "omit");
+  assert.equal(appsCall.redirect, "error");
+  assert.ok(!Object.keys(appsCall.headers).some((key) => key.includes("cookie")));
+
+  // Network failures are explicit network errors.
+  restoreFetch?.();
+  installFetch(() => {
+    throw new TypeError("connect refused");
+  });
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "http://127.0.0.1:4555",
+        token: "xg_node_key",
+      }),
+    (error: unknown) => isNetworkError(error) && error instanceof HarnessError && error.network,
+  );
+
+  // Protocol mismatch is explicit.
+  installFetch(() =>
+    jsonResponse({ ...metaFor("h_future"), protocol_version: 2 }),
+  );
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "http://127.0.0.1:4555",
+        token: "xg_node_key",
+      }),
+    (error: unknown) =>
+      error instanceof HarnessError && error.code === "protocol_mismatch",
+  );
+});
+
+test("structured and legacy errors, plus invalid JSON, surface clearly", async () => {
+  installFetch((call) => {
+    if (call.url === "/api/legacy-error") {
+      return jsonResponse({ error: "task_required: dev apps need a task" }, 400);
+    }
+    if (call.url === "/api/new-error") {
+      return jsonResponse({ code: "forbidden", message: "this credential cannot manage node keys" }, 403);
+    }
+    if (call.url === "/api/not-json") {
+      return new Response("not json", { status: 200 });
+    }
+    return jsonResponse({ ok: true });
+  });
+  await assert.rejects(
+    () => requestJson("/api/legacy-error", { method: "POST", body: {} }),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.message === "task_required: dev apps need a task" &&
+      error.code === "task_required" &&
+      error.status === 400,
+  );
+  await assert.rejects(
+    () => requestJson("/api/new-error", { method: "POST", body: {} }),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.message === "this credential cannot manage node keys" &&
+      error.code === "forbidden" &&
+      error.status === 403 &&
+      isAuthError(error),
+  );
+  await assert.rejects(
+    () => requestJson("/api/not-json"),
+    (error: unknown) => error instanceof HarnessError && error.code === "invalid_response",
+  );
+});
+
+test("attachment bytes are fetched with auth and Blob URLs are revoked on switch", async () => {
+  const createdUrls: string[] = [];
+  const revokedUrls: string[] = [];
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = ((_blob: Blob) => {
+    const url = `blob:test-${createdUrls.length + 1}`;
+    createdUrls.push(url);
+    return url;
+  }) as typeof URL.createObjectURL;
+  URL.revokeObjectURL = ((url: string) => {
+    revokedUrls.push(url);
+  }) as typeof URL.revokeObjectURL;
+  restoreUrl = () => {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+  };
+
+  let attachmentFetches = 0;
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) {
+      return jsonResponse(metaFor("h_one"));
+    }
+    if (call.url.includes("/api/attachment?path=")) {
+      attachmentFetches += 1;
+      assert.equal(call.headers.authorization, "Bearer xg_one");
+      assert.equal(call.credentials, "omit");
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "content-type": "image/png" },
+      });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+
+  // Legacy/unconfigured remains the relative route for old tests.
+  assert.match(transport.attachmentSrc("C:\\work\\a.png"), /^\/api\/attachment\?path=/);
+
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4556",
+    token: "xg_one",
+    local: true,
+  });
+  assert.equal(transport.attachmentSrc("C:\\work\\a.png"), "");
+  const path = "C:\\work\\a.png";
+  const url = await ensureAttachmentUrl(path);
+  assert.equal(url, "blob:test-1");
+  assert.equal(transport.attachmentSrc(path), "blob:test-1");
+  assert.equal(getAttachmentUrl(path), "blob:test-1");
+  assert.equal(attachmentFetches, 1);
+  assert.equal(await ensureAttachmentUrl(path), "blob:test-1");
+  assert.equal(attachmentFetches, 1);
+  assert.equal(attachmentCacheSize(), 1);
+
+  const bytes = await transport.attachmentBytes(path);
+  assert.equal(bytes.byteLength, 4);
+  assert.equal(new Uint8Array(bytes)[0], 1);
+  assert.equal(attachmentFetches, 2);
+
+  // Switching nodes revokes generated object URLs and clears the cache.
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4557",
+    token: "xg_two",
+    local: false,
+  });
+  assert.deepEqual(revokedUrls, ["blob:test-1"]);
+  assert.equal(attachmentCacheSize(), 0);
+  assert.equal(transport.attachmentSrc(path), "");
+});
+
+test("SSE uses fetch with auth, reconnects on cut, stops on 401 and cancels on switch", async () => {
+  let eventCalls = 0;
+  let openSecond: ((chunk: string) => void) | null = null;
+  let closeSecond: (() => void) | null = null;
+  let currentSignal: AbortSignal | undefined;
+
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) {
+      return jsonResponse(metaFor("h_sse"));
+    }
+    if (call.url.endsWith("/api/events")) {
+      eventCalls += 1;
+      assert.equal(call.method, "GET");
+      assert.equal(call.headers.authorization, "Bearer xg_sse");
+      assert.equal(call.headers.accept, "text/event-stream");
+      assert.equal(call.credentials, "omit");
+      currentSignal = call.signal ?? undefined;
+      if (eventCalls === 1) {
+        const encoder = new TextEncoder();
+        const first = encoder.encode(
+          'data: {"type":"text-delta","delta":"你好"}\r\n\r\n',
+        );
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Split inside the UTF-8 sequence to prove streaming decode.
+            controller.enqueue(first.slice(0, 42));
+            controller.enqueue(first.slice(42));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          openSecond = (chunk: string) => controller.enqueue(encoder.encode(chunk));
+          closeSecond = () => controller.close();
+          call.signal?.addEventListener("abort", () => {
+            try {
+              controller.error(new DOMException("aborted", "AbortError"));
+            } catch {
+              // already closed
+            }
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4558",
+    token: "xg_sse",
+  });
+  const events: unknown[] = [];
+  const statuses: string[] = [];
+  let reconnected = 0;
+  const unsubscribe = await transport.subscribe(
+    (event) => events.push(event),
+    (status) => statuses.push(status),
+    { backoffMs: [5, 5, 5], onReconnected: () => (reconnected += 1) },
+  );
+
+  await waitFor(() => events.length >= 1 && eventCalls >= 2);
+  assert.deepEqual(events[0], { type: "text-delta", delta: "你好" });
+  assert.ok(statuses.includes("open"));
+  assert.ok(statuses.includes("reconnecting"));
+  assert.equal(reconnected, 1);
+  await waitFor(() => openSecond !== null);
+  openSecond!('data: {"type":"done"}\n\n');
+  await waitFor(() => events.length >= 2);
+  assert.deepEqual(events[1], { type: "done" });
+
+  // Switching nodes aborts the selected node's stream and stops delivery.
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4559",
+    token: "xg_next",
+  });
+  assert.equal(currentSignal?.aborted, true);
+  const countBefore = events.length;
+  void closeSecond;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(events.length, countBefore);
+  unsubscribe();
+});
+
+test("SSE treats 401 as unauthorized and never retries as a network failure", async () => {
+  let eventCalls = 0;
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) return jsonResponse(metaFor("h_auth"));
+    if (call.url.endsWith("/api/events")) {
+      eventCalls += 1;
+      return jsonResponse({ code: "unauthorized", message: "revoked key" }, 401);
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4560",
+    token: "xg_revoked",
+  });
+  const statuses: string[] = [];
+  const unsubscribe = await transport.subscribe(
+    () => undefined,
+    (status) => statuses.push(status),
+    { backoffMs: [5, 5] },
+  );
+  await waitFor(() => statuses.includes("unauthorized"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(eventCalls, 1);
+  assert.ok(!statuses.includes("reconnecting"));
+  unsubscribe();
+});
+
+test("rapid switch aborts the old in-flight request and rejects stale responses", async () => {
+  let resolveSlow: ((response: Response) => void) | null = null;
+  const calls = installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) {
+      const id = call.url.includes("4601") ? "h_old" : "h_new";
+      return jsonResponse(metaFor(id));
+    }
+    if (call.url.endsWith("/api/apps")) {
+      if (call.url.includes("4601")) {
+        return new Promise<Response>((resolve) => {
+          resolveSlow = resolve;
+        });
+      }
+      return jsonResponse({ apps: [], diagnostics: [] });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4601",
+    token: "xg_old_token",
+  });
+  const pending = transport.appsList();
+  await waitFor(() => resolveSlow !== null);
+  const slowCall = calls.find((call) => call.url.endsWith("4601/api/apps"))!;
+  assert.equal(slowCall.signal?.aborted, false);
+  const connectionPromise = transport.configureNode({
+    origin: "http://127.0.0.1:4602",
+    token: "xg_new_token",
+  });
+  await connectionPromise;
+  // Old request's AbortSignal is cancelled immediately on generation change.
+  assert.equal(slowCall.signal?.aborted, true);
+  const late = new Response(JSON.stringify({ apps: [{ key: "release:late" }], diagnostics: [] }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+  resolveSlow!(late);
+  await assert.rejects(
+    () => pending,
+    (error: unknown) =>
+      error instanceof HarnessError && error.stale && error.code === "stale_connection",
+  );
+  // New node's response is unaffected.
+  const current = await transport.appsList();
+  assert.deepEqual(current.apps, []);
+  const connection: NodeConnection | null = transport.getConnection();
+  assert.equal(connection?.id, "h_new");
+});

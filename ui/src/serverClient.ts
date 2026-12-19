@@ -1,0 +1,363 @@
+/**
+ * Server control-plane client (`/v1/*`).
+ *
+ * Web uses host-only HttpOnly session cookies plus the X-CSRF-Token header for
+ * writes. Tauri uses a revocable Bearer session (stored in the OS secure store
+ * by the UI layer) and never sends ambient cookies. Account cookies/PATs are
+ * never attached to Harness node requests.
+ */
+
+export interface ServerUser {
+  id: string;
+  email: string;
+  created_at: string;
+}
+
+export interface ServerSessionInfo {
+  id: string;
+  kind: string;
+  scopes: string[];
+  created_at: string;
+  expires_at: string;
+}
+
+export interface ServerMeResponse {
+  user: ServerUser;
+  session: ServerSessionInfo;
+}
+
+export interface ServerAuthResponse {
+  user: ServerUser;
+  session_id?: string;
+  expires_at?: string;
+  csrf_token?: string;
+  token?: string;
+  token_kind?: string;
+}
+
+export interface ClaimedKey {
+  id: string;
+  name: string;
+  harness_id: string;
+  token: string;
+  frp_endpoint: string | null;
+  last_seen: string | null;
+  local: boolean;
+}
+
+export interface ClaimResponse {
+  key: ClaimedKey;
+}
+
+export interface KeysResponse {
+  keys: ClaimedKey[];
+}
+
+export interface TokenMeta {
+  id: string;
+  name: string | null;
+  scopes: string[];
+  created_at: string;
+  expires_at: string;
+  revoked_at?: string | null;
+  last_used_at?: string | null;
+}
+
+export interface TokenListResponse {
+  tokens: TokenMeta[];
+}
+
+export interface CreateTokenResponse {
+  token: string;
+  token_once: boolean;
+  token_meta: TokenMeta;
+}
+
+export class ServerClientError extends Error {
+  status: number | null;
+  code: string;
+  network: boolean;
+
+  constructor(
+    message: string,
+    options: { status?: number | null; code?: string; network?: boolean } = {},
+  ) {
+    super(message);
+    this.name = "ServerClientError";
+    this.status = options.status ?? null;
+    this.code = options.code ?? "error";
+    this.network = options.network ?? false;
+  }
+}
+
+function normalizeBaseUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ServerClientError("Server 地址无效", { code: "invalid_server_url" });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ServerClientError("Server 地址只支持 http 或 https", {
+      code: "invalid_server_url",
+    });
+  }
+  return parsed.origin;
+}
+
+function readCookie(name: string): string | null {
+  if (typeof document === "undefined" || !document.cookie) return null;
+  for (const part of document.cookie.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name) return decodeURIComponent(rest.join("="));
+  }
+  return null;
+}
+
+export interface ServerClientOptions {
+  baseUrl?: string;
+  bearer?: string | null;
+  csrf?: string | null;
+  useCookies?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export class ServerClient {
+  private baseUrl: string;
+  private bearer: string | null;
+  private csrf: string | null;
+  private useCookies: boolean;
+  private fetchImpl: typeof fetch;
+
+  constructor(options: ServerClientOptions = {}) {
+    this.baseUrl = normalizeBaseUrl(options.baseUrl);
+    this.bearer = options.bearer ?? null;
+    this.csrf = options.csrf ?? null;
+    this.useCookies = options.useCookies ?? true;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  setBaseUrl(raw: string | undefined): void {
+    this.baseUrl = normalizeBaseUrl(raw);
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  setBearer(token: string | null): void {
+    this.bearer = token;
+    if (token) this.useCookies = false;
+  }
+
+  getBearer(): string | null {
+    return this.bearer;
+  }
+
+  setCsrf(token: string | null): void {
+    this.csrf = token;
+  }
+
+  setUseCookies(enabled: boolean): void {
+    this.useCookies = enabled;
+  }
+
+  private async request<T>(
+    path: string,
+    options: { method?: string; body?: unknown; token?: string | null } = {},
+  ): Promise<T> {
+    const method = options.method ?? (options.body !== undefined ? "POST" : "GET");
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (options.body !== undefined) headers["content-type"] = "application/json";
+    const bearer = options.token !== undefined ? options.token : this.bearer;
+    if (bearer) {
+      headers.Authorization = `Bearer ${bearer}`;
+    } else if (this.useCookies) {
+      const csrf = this.csrf ?? readCookie("xg_csrf");
+      if (csrf && method !== "GET" && method !== "HEAD") {
+        headers["X-CSRF-Token"] = csrf;
+      }
+    }
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        credentials: bearer ? "omit" : this.useCookies ? "include" : "omit",
+        redirect: "error",
+      });
+    } catch (failure) {
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      throw new ServerClientError(`无法连接到 Server：${detail}`, {
+        code: "network_error",
+        network: true,
+      });
+    }
+    let text = "";
+    try {
+      text = await response.text();
+    } catch {
+      text = "";
+    }
+    let payload: unknown = null;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+    }
+    if (!response.ok) {
+      if (payload && typeof payload === "object") {
+        const record = payload as Record<string, unknown>;
+        if (typeof record.message === "string" && record.message) {
+          throw new ServerClientError(record.message, {
+            status: response.status,
+            code:
+              typeof record.code === "string" && record.code
+                ? record.code
+                : `http_${response.status}`,
+          });
+        }
+        if (typeof record.error === "string" && record.error) {
+          throw new ServerClientError(record.error, {
+            status: response.status,
+            code: `http_${response.status}`,
+          });
+        }
+      }
+      throw new ServerClientError(
+        text.trim() || response.statusText || `HTTP ${response.status}`,
+        { status: response.status, code: `http_${response.status}` },
+      );
+    }
+    return payload as T;
+  }
+
+  async register(
+    email: string,
+    password: string,
+    client: "web" | "desktop" = "web",
+  ): Promise<ServerAuthResponse> {
+    const result = await this.request<ServerAuthResponse>("/v1/auth/register", {
+      body: { email, password, client },
+      token: null,
+    });
+    this.acceptAuthResponse(result);
+    return result;
+  }
+
+  async login(
+    email: string,
+    password: string,
+    client: "web" | "desktop" = "web",
+  ): Promise<ServerAuthResponse> {
+    const result = await this.request<ServerAuthResponse>("/v1/auth/login", {
+      body: { email, password, client },
+      token: null,
+    });
+    this.acceptAuthResponse(result);
+    return result;
+  }
+
+  private acceptAuthResponse(result: ServerAuthResponse): void {
+    if (result.token) {
+      this.bearer = result.token;
+      this.useCookies = false;
+    }
+    if (result.csrf_token) {
+      this.csrf = result.csrf_token;
+      this.useCookies = true;
+    }
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.request<{ ok: boolean }>("/v1/auth/logout", { method: "POST", body: {} });
+    } finally {
+      this.bearer = null;
+      this.csrf = null;
+    }
+  }
+
+  async me(): Promise<ServerMeResponse> {
+    return this.request<ServerMeResponse>("/v1/auth/me");
+  }
+
+  async listTokens(): Promise<TokenListResponse> {
+    return this.request<TokenListResponse>("/v1/auth/tokens");
+  }
+
+  async createToken(input: {
+    name?: string;
+    scopes?: string[];
+    expires_in_days?: number;
+  }): Promise<CreateTokenResponse> {
+    return this.request<CreateTokenResponse>("/v1/auth/tokens", {
+      method: "POST",
+      body: input,
+    });
+  }
+
+  async deleteToken(id: string): Promise<void> {
+    await this.request(`/v1/auth/tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async claimKey(apiKey: string): Promise<ClaimResponse> {
+    return this.request<ClaimResponse>("/v1/keys/claim", {
+      method: "POST",
+      body: { api_key: apiKey },
+    });
+  }
+
+  async listKeys(): Promise<KeysResponse> {
+    return this.request<KeysResponse>("/v1/keys");
+  }
+}
+
+/** Node key management via the Harness `/api/node/*` endpoints. */
+export interface NodeKeyMeta {
+  id: string;
+  name: string;
+  created_at: string;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  default: boolean;
+}
+
+export interface NodeKeyListResponse {
+  revision: number;
+  keys: NodeKeyMeta[];
+}
+
+export interface NodeKeyCreateResponse {
+  revision: number;
+  key: NodeKeyMeta;
+  token: string;
+  token_once: boolean;
+}
+
+export interface NodeKeyResponse {
+  revision: number;
+  key: NodeKeyMeta;
+}
+
+export interface NodeStatusResponse {
+  harness_id: string;
+  revision: number;
+  server_url: string | null;
+  harness_name: string | null;
+  enrolled: boolean;
+  enrolled_at: string | null;
+  last_synced_revision: number | null;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  lan_enabled: boolean;
+  tls: boolean;
+  frp_running: boolean;
+}

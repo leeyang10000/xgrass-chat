@@ -2851,6 +2851,11 @@ impl ChatService {
             .map_err(|error| error.to_string())
     }
 
+    /// Actual loopback port of the private AppGateway, when running.
+    pub fn app_gateway_port(&self) -> Option<u16> {
+        self.inner.apps.manager.gateway_port()
+    }
+
     /// Start the app if needed and emit `AppOpen` with the gateway URL.
     pub async fn apps_open(&self, key: &str) -> Result<AppOpenRecord, String> {
         let key = AppKey::parse(key).map_err(|error| error.to_string())?;

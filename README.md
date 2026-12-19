@@ -2,12 +2,21 @@
 
 一条对话、一个 agent、两个壳：
 
-| 壳 | 启动 | 传输 |
+| 壳 / 服务 | 启动 | 传输 |
 |---|---|---|
-| Axum 浏览器 | `cargo run -p xgrass-web` → <http://127.0.0.1:3000> | `POST /api/chat` + `GET /api/events` (SSE) |
-| Tauri 2 桌面 | `npm run tauri dev` | `invoke` / `chat-event` emit |
+| Harness 数据面 `xgrass-harness` | `cargo run -p xgrass-host --bin xgrass-harness`（或 `pnpm dev`） | 鉴权 Bearer HTTP `/api/*` + fetch SSE `/api/events` |
+| 兼容入口 `xgrass-web` | `cargo run -p xgrass-web`（`pnpm dev:web`） | 同一 `xgrass-host` 实现的薄入口，不再是无鉴权第二套服务 |
+| Tauri 2 桌面 | `npm run tauri dev` | 自动拉起自有 `xgrass-harness` sidecar，经 HTTP/SSE 连接；本机窗口/托盘/截图/安全存储走 IPC |
+| Server 控制面 `xgrass-server` | `cargo run -p xgrass-server` → <http://127.0.0.1:3100> | 账号、设备登记、认领、版本化同步、FRP 授权、托管 `ui/dist` 的 `/v1/*` |
 
-两边共用 `ui/`（Vite + React 19）和 `crates/xgrass-core`。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。
+三端共用 `ui/`（Vite + React 19）。数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-frp.md`、`docs/release-acceptance.md`。
+
+### 首次连接（Harness / 桌面 / Server）
+
+- **桌面**：安装/启动自动拉起 sidecar 并首连本机（`--ensure-key` 私有管道握手，校验协议与 `/api/meta`）。所有 key 被撤销后进入本机 bootstrap 管理界面，显式创建新 key 后才能聊天；bootstrap 不能用于聊天。
+- **浏览器 / 手填直连**：`xgrass-harness` 默认只监听 `127.0.0.1` 且全部 `/api/*` 需要节点 Bearer key。启动后从本机受限管理复制 key：`xgrass-harness keys copy`（或 `xgrass-harness keys create --name NAME`），在连接页「手填直连」粘贴地址与 `xg_…` key。兼容入口 `pnpm ui:dev`（Vite 1420）已代理 `/api` 与 `/v1`。
+- **Server 账号**：`xgrass-server create-user --email ... --password ...` 或页面注册；管理员本地签发一次性登记码 `xgrass-server enroll-code --ttl-minutes 30`，Harness 配置 `XGRASS_SERVER_URL` 后通过本机受限管理登记（`xgrass-harness enroll --server-url ... --code ...` 或桌面本机管理界面）。登录后粘贴 Harness 生成的 `xg_…` key 认领；一账号可多 key，一 key 只属一个节点、最多一个账号。认领只决定谁能从 Server 取回 key；知晓有效 key 即可直连，**仅向可信人员分发，工具在节点机器执行**，不承诺不可信多租户隔离。
+- **工具执行地点**：模型、MCP、Skills、Browser/CUA、Apps/PTY 等配置与执行始终在节点机器上；远端的节点路径不会交给本机 shell，Web 壳隐藏窗口/自启/截图热键/扫描/本机打开等桌面能力。
 
 ## 环境准备
 
@@ -25,14 +34,21 @@ pnpm --dir ui build      # Axum 生产静态文件；Tauri build 也会自动执
 ## 启动
 
 ```bash
-# 浏览器壳（读取 ui/dist）
-cargo run -p xgrass-web
+# Harness 数据面（默认 127.0.0.1:3000，全部 /api 需要节点 Bearer）
+cargo run -p xgrass-host --bin xgrass-harness
+# 兼容入口，同一套鉴权实现
+# cargo run -p xgrass-web
 
-# 前端热更新（Vite 1420，/api 代理到 127.0.0.1:3000）
-cargo run -p xgrass-web       # 终端 1
-pnpm --dir ui dev             # 终端 2
+# 另一终端：本机复制默认节点 key（stdout 只有 token）
+cargo run -p xgrass-host --bin xgrass-harness -- keys copy
 
-# Tauri 2（devUrl 指向 Vite，beforeDevCommand 自动启动 Vite）
+# 前端热更新（Vite 1420；/api → 3000，/v1 → 3100）
+pnpm --dir ui dev             # 连接页手填 http://127.0.0.1:3000 与 xg_… key
+
+# Server 控制面（默认 127.0.0.1:3100，托管 ui/dist）
+cargo run -p xgrass-server
+
+# Tauri 2（自动拉起自有 sidecar、Vite；无需手填本机 key）
 npm run tauri dev
 ```
 
@@ -127,8 +143,49 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_WORKDIR` | `~/.xgrass-chat/workspace` | read/write/edit/bash 的工作区 |
 | `XGRASS_HOME` | `~/.xgrass-chat` | 数据根目录；未设置时用系统 home |
 | `XGRASS_DATA_DIR` | `$XGRASS_HOME` | `xgrass.db` 与默认 `workspace/` 所在目录 |
-| `PORT` | `3000` | 浏览器壳监听端口（仅 Axum） |
-| `XGRASS_UI_DIR` | `ui/dist` | Axum 静态文件目录覆盖 |
+| `XGRASS_HARNESS_PORT` | — | Harness 监听端口（优先级：`--port` > 本变量 > `PORT`/`XGRASS_PORT` > `3000`） |
+| `PORT` / `XGRASS_PORT` | `3000` | 旧端口变量（兼容优先级） |
+| `XGRASS_BIND` | `127.0.0.1` | Harness 绑定地址；非 loopback 或 `--lan` 需要 TLS 证书/key |
+| `XGRASS_LAN_BIND` | — | `--lan` 时的绑定接口地址 |
+| `XGRASS_TLS_CERT` / `XGRASS_TLS_KEY` | — | 节点 HTTPS 证书/key（PEM）；LAN 与每节点 FRP HTTPS 子域需要 |
+| `XGRASS_TRUSTED_CA` | — | 桌面 LAN 探测额外信任的 CA（PEM），证书/主机名校验失败不会发送 key |
+| `XGRASS_ALLOWED_ORIGINS` | Tauri + 本地 Vite 来源 | 精确 CORS 允许来源（逗号分隔），不信任整个局域网 |
+| `XGRASS_MANAGE_TOKEN` | — | 本机父进程/管理员注入的受限管理凭据（仅管理 `/api/node/*`，不能聊天）；sidecar 由桌面父进程生成 |
+| `XGRASS_HARNESS_MASTER_KEY_FILE` | `<data_dir>/harness-master.key` | 节点 key 可逆加密密钥文件（与数据库分离） |
+| `XGRASS_SERVER_URL` | — | 显式启用节点向 Server 同步的地址；未设置/未登记不外发 |
+| `XGRASS_SERVER_PORT` | `3100` | Server 监听端口（`--port` 优先） |
+| `XGRASS_SERVER_DATA_DIR` | `$XGRASS_HOME/server` | Server 独立数据目录（`server.db`、`server-master.key`） |
+| `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
+| `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` | 未启用 | Server 下发每节点 FRP 配置与插件授权；缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
+| `XGRASS_FRPC_PATH` | 安装目录/`src-tauri/binaries` | Host 管理的 frpc 路径（可选能力，缺失不影响本地聊天） |
+| `XGRASS_UI_DIR` | `ui/dist` | Server 静态文件目录覆盖（Harness 仅 `--ui-dir` 显式兼容托管） |
+
+### 启动与验证命令
+
+```bash
+# Harness（默认 127.0.0.1:3000，Bearer 鉴权）
+cargo run -p xgrass-host --bin xgrass-harness
+xgrass-harness keys list
+xgrass-harness keys copy                  # 本机受限管理显式复制默认/首个有效 key
+xgrass-harness enroll --server-url https://server.example.com --code xe_...
+# 浏览器 UI 开发：终端 1 运行 Harness，终端 2 运行 Vite（/api、/v1 代理）
+pnpm --dir ui dev
+
+# Server（独立数据库，托管 ui/dist）
+cargo run -p xgrass-server
+xgrass-server enroll-code --ttl-minutes 30
+xgrass-server create-user --email admin@example.com --password 'strong-password'
+
+# 桌面
+npm run tauri dev
+
+# 共享契约与测试
+cargo test -p xgrass-host -p xgrass-server
+pnpm --dir ui test
+```
+
+- 数据目录互斥：同一规范化数据目录只允许一个 Harness 实例；第二实例返回可识别的 `already_running`，不会接管已有独立实例（桌面可改用手填连接）。
+- `--ensure-key` sidecar 握手在锁、迁移、服务与监听都成功后向 stdout 仅输出一行 `{protocol_version,harness_id,port,token,token_kind}`；日志走 stderr 且不输出 key。
 | `XGRASS_BUILTIN_APPS` | — | 覆盖内置应用目录（默认依次查找安装目录旁 `resources/built-in-apps`、macOS `Contents/Resources/built-in-apps`、仓库 `built-in-apps/`） |
 | `XGRASS_BUILTIN_SKILLS` | — | 覆盖宿主内置技能目录（默认依次查找安装目录旁 `resources/built-in-skills`、macOS `Contents/Resources/built-in-skills`、仓库 `built-in-skills/`） |
 
@@ -358,9 +415,13 @@ UI 顶栏网格按钮打开 Launchpad：纵向横排操作列表行（左侧 44p
 
 ```bash
 cargo test -p xgrass-app -p xgrass-harness -p xgrass-core -p xgrass-sandbox
-cargo check -p xgrass-web -p xgrass-chat
-npm --prefix ui test
-npm --prefix ui run build
-npm run tauri dev
-npm run tauri:build
+cargo test -p xgrass-host -p xgrass-server
+cargo check --workspace --all-targets
+pnpm --dir ui test
+pnpm --dir ui build
+pnpm run test:builtin-apps
+node scripts/prepare-sidecar.mjs          # 桌面 dev/build 预处理带 triple 后缀的 Host
+node scripts/fetch-frp.mjs               # 可选：固定版本 frp 二进制（校验 SHA-256）
+pnpm run tauri dev
+pnpm run tauri:build:win
 ```
