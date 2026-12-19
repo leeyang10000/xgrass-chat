@@ -15,7 +15,7 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
     volumes:
-      - mysql_data:/var/lib/mysql
+      - ${XGRASS_CONTROL_DATA_DIR:-./data}/mysql:/var/lib/mysql
     healthcheck:
       test:
         - CMD-SHELL
@@ -47,7 +47,7 @@ services:
       XGRASS_FRP_NODE_DOMAIN_SUFFIX: ${XGRASS_FRP_NODE_DOMAIN_SUFFIX:-}
       XGRASS_FRP_PUBLIC_SCHEME: ${XGRASS_FRP_PUBLIC_SCHEME:-https}
     volumes:
-      - server_data:/data
+      - ${XGRASS_CONTROL_DATA_DIR:-./data}/server:/data
     # Shared Caddy uses network_mode: host and cannot resolve Docker DNS.
     # Bind loopback only so the host-network edge can reach 127.0.0.1:3100.
     ports:
@@ -74,10 +74,6 @@ services:
       - ./frps.toml:/etc/frp/frps.toml:ro
     networks:
       control:
-
-volumes:
-  server_data:
-  mysql_data:
 
 networks:
   control:

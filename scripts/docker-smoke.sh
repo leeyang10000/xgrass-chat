@@ -63,6 +63,9 @@ ENV_MISSING_TAG="$TMP_DIR/env.missing-tag"
 ENV_MISSING_ROOT_PW="$TMP_DIR/env.missing-root-password"
 ENV_MISSING_APP_PW="$TMP_DIR/env.missing-app-password"
 ENV_CTL="$TMP_DIR/env.control"
+ENV_CTL_MYSQL="$TMP_DIR/env.control.mysql-rebuild"
+DATA_CTL="$TMP_DIR/ctl-data"
+DATA_MYSQL_REBUILD="$TMP_DIR/mysql-rebuild-data"
 ENV_NODE="$TMP_DIR/env.node"
 PROD_CTL_JSON="$TMP_DIR/prod-control.json"
 PROD_CTL_ACR_JSON="$TMP_DIR/prod-control-acr.json"
@@ -97,6 +100,7 @@ compose_clean() {
       XGRASS_ALLOWED_ORIGINS XGRASS_FRP_ENABLED XGRASS_FRP_ADDR XGRASS_FRP_NODE_DOMAIN_SUFFIX \
       XGRASS_FRP_PUBLIC_SCHEME XGRASS_FRPS_AUTH_TOKEN XGRASS_SERVER_URL XGRASS_TLS_CERT XGRASS_TLS_KEY \
       MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
+      XGRASS_CONTROL_DATA_DIR \
       CI_CONTROL_HTTP_PORT CI_FRP_BIND_PORT CI_FRP_HTTPS_PORT \
       CADDY_EMAIL CADDY_IMAGE CHAT_WEB_SITE CHAT_API_SITE CHAT_UPSTREAM XGRASS_UPSTREAM
     docker compose "$@"
@@ -107,7 +111,7 @@ control() {
     -f deploy/docker/compose.control.yaml -f deploy/docker/compose.ci.yaml "$@"
 }
 mysql_rebuild() {
-  compose_clean -p "$MYSQL_REBUILD_PROJECT" --env-file "$ENV_CTL" \
+  compose_clean -p "$MYSQL_REBUILD_PROJECT" --env-file "$ENV_CTL_MYSQL" \
     -f deploy/docker/compose.control.yaml -f deploy/docker/compose.ci.yaml "$@"
 }
 node_stack() {
@@ -170,12 +174,11 @@ function assertMysqlWiring(server, expectedMysqlImage, appPassword, rootPassword
   eq(Object.keys(mysql.networks || {}).join(','), 'control', 'mysql networks must be only control');
   ok(!Object.prototype.hasOwnProperty.call(mysql.networks || {}, 'proxy'), 'mysql must not attach to proxy');
   eq(String(mysql.restart), 'unless-stopped', 'mysql restart policy');
-  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'server_data'), 'server_data volume preserved');
-  ok(config.volumes && Object.prototype.hasOwnProperty.call(config.volumes, 'mysql_data'), 'mysql_data volume missing');
-  const mysqlMounts = (mysql.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
-  ok(mysqlMounts.some(v => v.includes('mysql_data') && v.includes('/var/lib/mysql')), 'mysql_data must mount at /var/lib/mysql');
-  const serverMounts = (server.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
-  ok(serverMounts.some(v => v.includes('server_data') && v.includes('/data')), 'server_data must mount at /data');
+  ok(!config.volumes || (!Object.prototype.hasOwnProperty.call(config.volumes, 'server_data') && !Object.prototype.hasOwnProperty.call(config.volumes, 'mysql_data')), 'control data must use bind mounts, not named volumes');
+  const mysqlMounts = (mysql.volumes || []).map(v => typeof v === 'string' ? v : `${v.type || ''}:${v.source}:${v.target}`);
+  ok(mysqlMounts.some(v => v.includes('/var/lib/mysql') && (v.includes('data/mysql') || v.includes('bind:'))), 'mysql datadir must bind-mount at /var/lib/mysql');
+  const serverMounts = (server.volumes || []).map(v => typeof v === 'string' ? v : `${v.type || ''}:${v.source}:${v.target}`);
+  ok(serverMounts.some(v => /:\/data$/.test(v) && (v.includes('data/server') || v.includes('bind:'))), 'server data must bind-mount at /data');
   const mysqlEnv = mysql.environment || {};
   eq(String(mysqlEnv.MYSQL_DATABASE), 'xgrass_chat', 'mysql database name');
   eq(String(mysqlEnv.MYSQL_USER), 'xgrass', 'mysql application user');
@@ -358,7 +361,9 @@ cleanup() {
   done
   if [ -f "$ENV_CTL" ]; then
     control --profile frp down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
-    mysql_rebuild down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
+    if [ -f "$ENV_CTL_MYSQL" ]; then
+      mysql_rebuild down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
+    fi
   fi
   if [ -f "$ENV_NODE" ]; then
     node_stack down --volumes --remove-orphans --timeout 10 >/dev/null 2>&1
@@ -574,7 +579,11 @@ XGRASS_FRPS_AUTH_TOKEN=${SMOKE_TOKEN}
 CI_CONTROL_HTTP_PORT=${CI_CONTROL_HTTP_PORT}
 CI_FRP_BIND_PORT=${CI_FRP_BIND_PORT}
 CI_FRP_HTTPS_PORT=${CI_FRP_HTTPS_PORT}
+XGRASS_CONTROL_DATA_DIR=${DATA_CTL}
 EOF
+mkdir -p "$DATA_CTL/server" "$DATA_CTL/mysql" "$DATA_MYSQL_REBUILD/server" "$DATA_MYSQL_REBUILD/mysql"
+grep -v '^XGRASS_CONTROL_DATA_DIR=' "$ENV_CTL" >"$ENV_CTL_MYSQL"
+printf 'XGRASS_CONTROL_DATA_DIR=%s\n' "$DATA_MYSQL_REBUILD" >>"$ENV_CTL_MYSQL"
 cat >"$ENV_NODE" <<EOF
 IMAGE_PREFIX=${IMAGE_PREFIX}
 IMAGE_TAG=${IMAGE_TAG}
@@ -906,14 +915,14 @@ wait_healthy "$mysql_rebuild_mysql_cid" "temporary mysql"
 [ -z "$(docker port "$mysql_rebuild_mysql_cid" 2>/dev/null || true)" ] || die "temporary mysql must not publish host ports"
 mysql_rebuild exec -T server xgrass-server create-user --email persist@example.com --password 'smoke-password-123' >/dev/null \
   || die "create-user before MySQL recreate failed"
-mysql_volume_before="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}' "$mysql_rebuild_mysql_cid")"
-[ -n "$mysql_volume_before" ] || die "temporary mysql data volume name missing"
+mysql_volume_before="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Source}}{{end}}{{end}}' "$mysql_rebuild_mysql_cid")"
+[ -n "$mysql_volume_before" ] || die "temporary mysql data directory missing"
 mysql_rebuild up -d --force-recreate --no-deps --wait --wait-timeout 180 mysql >/dev/null \
   || die "force-recreate temporary mysql failed"
 mysql_rebuild_mysql_cid_after="$(mysql_rebuild ps -q mysql)"
 [ "$mysql_rebuild_mysql_cid_after" != "$mysql_rebuild_mysql_cid" ] || die "temporary mysql was not recreated"
-mysql_volume_after="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}' "$mysql_rebuild_mysql_cid_after")"
-[ "$mysql_volume_after" = "$mysql_volume_before" ] || die "temporary mysql data volume changed across recreate"
+mysql_volume_after="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Source}}{{end}}{{end}}' "$mysql_rebuild_mysql_cid_after")"
+[ "$mysql_volume_after" = "$mysql_volume_before" ] || die "temporary mysql data directory changed across recreate"
 mysql_rebuild up -d --force-recreate --no-deps --wait --wait-timeout 120 server >/dev/null \
   || die "recreate server after MySQL recreate failed"
 rebuild_net="${MYSQL_REBUILD_PROJECT}_control"
