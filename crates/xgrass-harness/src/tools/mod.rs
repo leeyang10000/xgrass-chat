@@ -26,7 +26,8 @@ use crate::workspace_changes::{TurnRecorder, WorkspaceChangesGate};
 pub struct BuiltinToolOptions {
     /// Register the PowerShell tool.
     pub pwsh: bool,
-    /// Register `read_image` (only when the routed model accepts images).
+    /// Register `read_image`. Lead and workers always expose it so attachment
+    /// paths from `imageRead=tool` can be inspected.
     pub read_image: bool,
     /// Jobs registry enabling background shells and the `job_*` tools.
     pub jobs: Option<Arc<JobRegistry>>,
@@ -40,7 +41,7 @@ impl BuiltinToolOptions {
     pub fn platform() -> Self {
         Self {
             pwsh: cfg!(windows),
-            read_image: false,
+            read_image: true,
             jobs: None,
             workspace_changes: None,
         }

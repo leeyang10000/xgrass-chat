@@ -168,11 +168,15 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     }
 
     // CORS: exact allow-list, preflight exempt only for allowed origins.
+    // SSE preflight may include Accept/Cache-Control from browser EventSource/fetch.
     let response = http
-        .request(reqwest::Method::OPTIONS, format!("{base}/api/meta"))
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/events"))
         .header("Origin", "http://tauri.localhost")
         .header("Access-Control-Request-Method", "GET")
-        .header("Access-Control-Request-Headers", "authorization")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization, accept, cache-control",
+        )
         .send()
         .await
         .unwrap();
@@ -184,6 +188,19 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
             .and_then(|v| v.to_str().ok()),
         Some("http://tauri.localhost")
     );
+    let allow_headers = response
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for header in ["authorization", "content-type", "accept", "cache-control", "last-event-id"]
+    {
+        assert!(
+            allow_headers.contains(header),
+            "missing CORS allow header {header}: {allow_headers}"
+        );
+    }
     let response = http
         .request(reqwest::Method::OPTIONS, format!("{base}/api/meta"))
         .header("Origin", "https://evil.example")

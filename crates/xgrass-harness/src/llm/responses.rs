@@ -136,7 +136,11 @@ fn resolve_url(kind: &ResponsesKind, base_url: &str) -> String {
 fn build_body(options: &GenerateOptions, profile: &ModelProfile, kind: ResponsesKind) -> Value {
     let mut instructions = Vec::new();
     let mut input: Vec<Value> = Vec::new();
+    let mut pending_images: Vec<Value> = Vec::new();
     for message in &options.messages {
+        if !matches!(message, Message::Tool { .. }) {
+            flush_tool_images(&mut input, &mut pending_images);
+        }
         match message {
             Message::System { content, .. } | Message::Developer { content, .. } => {
                 let text = crate::llm::extract_text_content(content, "\n");
@@ -182,11 +186,15 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile, kind: Responses
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": tool_call_id,
-                    "output": crate::llm::extract_text_content(content, "\n"),
+                    "output": crate::llm::tool_result_text(content),
+                }));
+                pending_images.extend(project_user_content(content).into_iter().filter(|part| {
+                    part.get("type").and_then(Value::as_str) == Some("input_image")
                 }));
             }
         }
     }
+    flush_tool_images(&mut input, &mut pending_images);
 
     let mut body = Map::new();
     body.insert("model".into(), json!(options.model));
@@ -283,6 +291,16 @@ fn project_user_content(content: &[ContentBlock]) -> Vec<Value> {
             _ => None,
         })
         .collect()
+}
+
+fn flush_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>) {
+    if images.is_empty() {
+        return;
+    }
+    input.push(json!({
+        "role": "user",
+        "content": std::mem::take(images),
+    }));
 }
 
 #[derive(Default)]

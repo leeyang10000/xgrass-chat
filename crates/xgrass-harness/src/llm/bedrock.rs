@@ -132,10 +132,29 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> Value {
                 is_error,
                 ..
             } => {
+                let mut result_content = Vec::new();
+                let text = crate::llm::tool_result_text(content);
+                if !text.is_empty() {
+                    result_content.push(json!({ "text": text }));
+                }
+                for image in crate::llm::inline_images(content) {
+                    let format = match image.media_type.as_str() {
+                        "image/jpeg" => "jpeg",
+                        "image/gif" => "gif",
+                        "image/webp" => "webp",
+                        _ => "png",
+                    };
+                    result_content.push(json!({
+                        "image": { "format": format, "source": { "bytes": image.data } }
+                    }));
+                }
+                if result_content.is_empty() {
+                    result_content.push(json!({ "text": "" }));
+                }
                 let mut entry = json!({
                     "toolResult": {
                         "toolUseId": tool_call_id,
-                        "content": [{ "text": crate::llm::extract_text_content(content, "\n") }],
+                        "content": result_content,
                     }
                 });
                 if *is_error {

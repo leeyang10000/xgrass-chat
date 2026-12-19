@@ -177,9 +177,19 @@ pub(crate) fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> V
             messages.push(json!({ "role": "system", "content": system }));
         }
     }
+    let mut pending_images = Vec::new();
     for message in &options.messages {
+        if !matches!(message, Message::Tool { .. }) {
+            flush_tool_images(&mut messages, &mut pending_images);
+        }
         messages.extend(project_message(message));
+        if let Message::Tool { content, .. } = message {
+            pending_images.extend(content.iter().filter_map(project_user_part).filter(|part| {
+                part.get("type").and_then(Value::as_str) == Some("image_url")
+            }));
+        }
     }
+    flush_tool_images(&mut messages, &mut pending_images);
     body.insert("messages".into(), Value::Array(messages));
 
     if !options.tools.is_empty() {
@@ -276,9 +286,19 @@ fn project_message(message: &Message) -> Vec<Value> {
         } => vec![json!({
             "role": "tool",
             "tool_call_id": tool_call_id,
-            "content": crate::llm::extract_text_content(content, "\n"),
+            "content": crate::llm::tool_result_text(content),
         })],
     }
+}
+
+fn flush_tool_images(messages: &mut Vec<Value>, images: &mut Vec<Value>) {
+    if images.is_empty() {
+        return;
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": std::mem::take(images),
+    }));
 }
 
 fn project_user_part(block: &crate::llm::ContentBlock) -> Option<Value> {
@@ -836,5 +856,81 @@ mod tests {
             ..Default::default()
         };
         assert!(opencode_session_header(&route, &options).is_none());
+    }
+
+    fn jpeg_image(path: &str, data: &str) -> crate::llm::ContentBlock {
+        crate::llm::ContentBlock::Image {
+            attachment: crate::llm::AttachmentRef {
+                id: "img".into(),
+                media_type: Some("image/jpeg".into()),
+                path: Some(path.into()),
+                data: Some(data.into()),
+                ..Default::default()
+            },
+            offloaded: None,
+        }
+    }
+
+    #[test]
+    fn tool_result_images_are_replayed_as_user_image_urls() {
+        let mut options = GenerateOptions::new("openai", "gpt-4o");
+        options.messages = vec![
+            Message::user("这是什么"),
+            Message::assistant(
+                vec![crate::llm::ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read_image".into(),
+                    arguments: r#"{"file_path":"C:\\tmp\\panda.jpg"}"#.into(),
+                }],
+                "openai",
+                "gpt-4o",
+            ),
+            Message::tool_result(
+                "c1",
+                vec![
+                    crate::llm::ContentBlock::text("Read image C:\\tmp\\panda.jpg (image/jpeg, 12 bytes)."),
+                    jpeg_image("C:\\tmp\\panda.jpg", "abc"),
+                ],
+                false,
+            ),
+        ];
+        let body = build_body(&options, &ModelProfile::default());
+        let messages = body["messages"].as_array().expect("messages");
+        let tool = messages
+            .iter()
+            .find(|entry| entry["role"] == "tool")
+            .expect("tool message");
+        assert!(tool["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("panda.jpg"));
+        let image = messages
+            .iter()
+            .find(|entry| {
+                entry["role"] == "user"
+                    && entry["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+            })
+            .expect("image user message");
+        assert_eq!(
+            image["content"][0]["image_url"]["url"],
+            "data:image/jpeg;base64,abc"
+        );
+        // All tool results must precede the replayed pixels.
+        let tool_index = messages
+            .iter()
+            .position(|entry| entry["role"] == "tool")
+            .unwrap();
+        let image_index = messages
+            .iter()
+            .position(|entry| {
+                entry["role"] == "user"
+                    && entry["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+            })
+            .unwrap();
+        assert!(tool_index < image_index);
     }
 }

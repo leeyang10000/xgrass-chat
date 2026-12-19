@@ -166,17 +166,22 @@ fn build_body(options: &GenerateOptions, _profile: &ModelProfile) -> Value {
                     .get(tool_call_id)
                     .cloned()
                     .unwrap_or_else(|| tool_call_id.clone());
-                let text = crate::llm::extract_text_content(content, "\n");
-                push_content(
-                    &mut contents,
-                    "user",
-                    vec![json!({
-                        "functionResponse": {
-                            "name": name,
-                            "response": { "result": text }
+                let text = crate::llm::tool_result_text(content);
+                let mut parts = vec![json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": text }
+                    }
+                })];
+                for image in crate::llm::inline_images(content) {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": image.media_type,
+                            "data": image.data,
                         }
-                    })],
-                );
+                    }));
+                }
+                push_content(&mut contents, "user", parts);
             }
         }
     }
@@ -541,6 +546,41 @@ mod tests {
             body["contents"][2]["parts"][0]["functionResponse"]["name"],
             "read"
         );
+    }
+
+    #[test]
+    fn tool_result_images_are_inlined_next_to_the_function_response() {
+        let mut options = GenerateOptions::new("google", "gemini");
+        options.messages = vec![
+            Message::assistant(
+                vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read_image".into(),
+                    arguments: r#"{"file_path":"panda.jpg"}"#.into(),
+                }],
+                "google",
+                "gemini",
+            ),
+            Message::tool_result(
+                "c1",
+                vec![ContentBlock::Image {
+                    attachment: crate::llm::AttachmentRef {
+                        id: "img".into(),
+                        media_type: Some("image/jpeg".into()),
+                        path: Some("panda.jpg".into()),
+                        data: Some("abc".into()),
+                        ..Default::default()
+                    },
+                    offloaded: None,
+                }],
+                false,
+            ),
+        ];
+        let body = build_body(&options, &ModelProfile::default());
+        let parts = body["contents"][1]["parts"].as_array().expect("parts");
+        assert_eq!(parts[0]["functionResponse"]["name"], "read_image");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/jpeg");
+        assert_eq!(parts[1]["inlineData"]["data"], "abc");
     }
 
     #[test]

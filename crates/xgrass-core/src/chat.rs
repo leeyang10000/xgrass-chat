@@ -41,7 +41,7 @@ use xgrass_harness::session::{
 use xgrass_harness::skills::{SkillCatalog, SkillTool};
 use xgrass_harness::subagent::SubagentBackend as _;
 use xgrass_harness::tool::ToolPipeline;
-use xgrass_harness::tools::fs::{ReadImageTool, ReadTool};
+use xgrass_harness::tools::fs::{sniff_image, ReadImageTool, ReadTool};
 use xgrass_harness::tools::memory::MemoryTool;
 use xgrass_harness::tools::orchestrator::{register_orchestrator_tools, OrchestratorBackend};
 use xgrass_harness::tools::product::{
@@ -1936,7 +1936,6 @@ impl ChatService {
             &mentions,
             plan,
             image_read,
-            runtime.profile.supports_images,
         )?;
         drop(runtime);
         self.reset_wake_budget();
@@ -2015,7 +2014,6 @@ impl ChatService {
             &mentions,
             plan,
             image_read,
-            runtime.profile.supports_images,
         )?;
         drop(runtime);
         self.reset_wake_budget();
@@ -3318,9 +3316,7 @@ pub(crate) fn assemble_main_pipeline(
     pipeline.register(Arc::new(xgrass_harness::tools::present::PresentTool));
     pipeline.register(Arc::new(xgrass_harness::tools::date::DateTool));
     pipeline.register(Arc::new(ReadTool));
-    if env.supports_images {
-        pipeline.register(Arc::new(ReadImageTool));
-    }
+    pipeline.register(Arc::new(ReadImageTool));
     pipeline.register(Arc::new(AskUserQuestionTool::new(Arc::new(
         MainQuestionAsker {
             events: env.events.clone(),
@@ -3347,7 +3343,8 @@ pub(crate) fn assemble_main_pipeline(
 }
 
 /// Build one worker pipeline from a class snapshot. Only `class.tools` may be
-/// registered; `ask_user_question`, `summary` and `promote` are mandatory.
+/// registered; `ask_user_question`, `summary`, `promote`, `read`, and
+/// `read_image` are always kept.
 pub(crate) fn assemble_worker_pipeline(
     env: &PipelineEnv,
     jobs: Arc<JobRegistryView>,
@@ -3363,7 +3360,7 @@ pub(crate) fn assemble_worker_pipeline(
 ) -> ToolPipeline {
     let mut pipeline = builtin_pipeline(BuiltinToolOptions {
         pwsh: cfg!(windows),
-        read_image: env.supports_images,
+        read_image: true,
         jobs: Some(jobs.clone()),
         workspace_changes,
     });
@@ -3473,7 +3470,10 @@ pub(crate) fn assemble_worker_pipeline(
     pipeline.register(Arc::new(PromoteTool::new(promote)));
 
     let mut allowed: std::collections::BTreeSet<String> = class.tools.iter().cloned().collect();
-    for mandatory in ["ask_user_question", "summary", "promote"] {
+    // Attachment inspection is always on: the lead prompt and worker prompt
+    // both tell the model to `read` / `read_image` uploaded files, even when
+    // the routed model is classified as text-only.
+    for mandatory in ["ask_user_question", "summary", "promote", "read", "read_image"] {
         allowed.insert(mandatory.to_string());
     }
     pipeline.retain_static(&allowed);
@@ -4074,9 +4074,10 @@ async fn build_runtime(
 
 /// The worker toolset: yesterday's child pipeline minus memory,
 /// Plan exits and the old delegation tools. Platform and feature gates apply.
-fn default_worker_tools(config: &Config, profile: &ModelProfile) -> Vec<String> {
+fn default_worker_tools(config: &Config, _profile: &ModelProfile) -> Vec<String> {
     let mut tools: Vec<&str> = vec![
         "read",
+        "read_image",
         "write",
         "edit",
         "apply_patch",
@@ -4111,9 +4112,6 @@ fn default_worker_tools(config: &Config, profile: &ModelProfile) -> Vec<String> 
     ];
     if cfg!(windows) {
         tools.push("pwsh");
-    }
-    if profile.supports_images {
-        tools.push("read_image");
     }
     if crate::web::enabled(config) {
         tools.push("web_search");
@@ -4281,10 +4279,6 @@ fn clear_incompatible_thinking(settings: &mut Settings) {
     }
 }
 
-/// Image-input capability. The generated catalog carries no modality flag, so
-/// treat known text-only families as text-only and keep image input enabled for
-/// the remaining chat protocols. `read_image` is only registered when this is
-/// true, matching DSH's "declare image input before exposing the tool" rule.
 /// Servers whose `load_tools` has ever succeeded, persisted so a restart can
 /// re-register their dynamic tool schemas before replaying history.
 fn persisted_loaded_mcp_servers(db: &Db) -> Vec<String> {
@@ -4320,6 +4314,10 @@ fn read_wake_budget() -> Option<usize> {
     }
 }
 
+/// Whether the routed model can ingest image bytes in a message. The catalog
+/// has no modality flag, so known text-only families are treated as text-only
+/// and image input stays on for the remaining chat protocols. Used for CUA
+/// screenshot injection; user `imageRead=direct` inlines regardless.
 fn model_supports_images(provider: &str, model: &str, api: &str) -> bool {
     let provider = provider.to_ascii_lowercase();
     let model = model.to_ascii_lowercase();
@@ -5481,7 +5479,14 @@ fn refresh_default_worker_class_tools(
 ) -> Result<(), String> {
     const DEFAULT_DESCRIPTION: &str =
         "General-purpose worker derived from the previous single-agent toolset.";
-    const OPTIONAL_TOOLS: [&str; 5] = ["web_search", "web_fetch", "browser", "cua", "app"];
+    const OPTIONAL_TOOLS: [&str; 6] = [
+        "web_search",
+        "web_fetch",
+        "browser",
+        "cua",
+        "app",
+        "read_image",
+    ];
     let wanted: Vec<&str> = OPTIONAL_TOOLS
         .iter()
         .copied()
@@ -5810,7 +5815,6 @@ fn build_user_message(
     mentions: &[WorkspaceMention],
     plan: bool,
     image_read: &str,
-    supports_images: bool,
 ) -> Result<Message, String> {
     let mut source = MessageSource::user();
     if plan {
@@ -5854,12 +5858,16 @@ fn build_user_message(
             let stored_path = path.to_string_lossy().into_owned();
             // `tool` (the default) reaches the model as a path-only File block:
             // images are fetched with `read_image`, documents with `read`.
-            // `direct` inlines PNG/JPEG/GIF/WebP bytes, matching what
-            // `read_image` can sniff; the file still lands on disk so the
-            // transcript chip keeps its path.
-            let media_type = attachment_mime(&name).unwrap_or("application/octet-stream");
+            // `direct` inlines PNG/JPEG/GIF/WebP bytes; the file still lands on
+            // disk so the transcript chip keeps its path. Honor the setting
+            // even when the catalog marks the model text-only — that flag only
+            // controls CUA / `imageRead=direct` fallbacks that would otherwise
+            // silently drop pixels.
+            let media_type = sniff_image(&bytes)
+                .map(|(mime, _)| mime)
+                .or_else(|| attachment_mime(&name))
+                .unwrap_or("application/octet-stream");
             let inline = image_read == "direct"
-                && supports_images
                 && matches!(
                     media_type,
                     "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -6426,7 +6434,6 @@ mod tests {
             ],
             false,
             "tool",
-            true,
         )
         .unwrap();
         let text = message.content()[0].as_text().unwrap();
@@ -6463,7 +6470,6 @@ mod tests {
             &[],
             false,
             "tool",
-            true,
         )
         .unwrap();
 
@@ -6521,7 +6527,6 @@ mod tests {
             &[],
             false,
             "direct",
-            true,
         )
         .unwrap();
 
@@ -6553,21 +6558,21 @@ mod tests {
         assert_eq!(files[0].media_type.as_deref(), Some("application/pdf"));
         assert!(files[0].data.is_none());
 
-        // A text-only model keeps the tool path even when direct is selected.
-        let text_only = build_user_message(
+        // Direct inlines even when the catalog would have marked the model
+        // text-only: the user setting is the source of truth.
+        let still_direct = build_user_message(
             &config,
             "看看这个",
             &attachments,
             &[],
             false,
             "direct",
-            false,
         )
         .unwrap();
-        assert!(text_only
+        assert!(still_direct
             .content()
             .iter()
-            .all(|block| !matches!(block, ContentBlock::Image { .. })));
+            .any(|block| matches!(block, ContentBlock::Image { .. })));
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -6906,6 +6911,14 @@ mod tests {
         assert!(
             tools.iter().any(|tool| tool == "app"),
             "default worker tools should include app: {tools:?}"
+        );
+        assert!(
+            tools.iter().any(|tool| tool == "read"),
+            "default worker tools should include read: {tools:?}"
+        );
+        assert!(
+            tools.iter().any(|tool| tool == "read_image"),
+            "default worker tools should include read_image: {tools:?}"
         );
         assert!(
             !tools.iter().any(|tool| tool.starts_with("terminal_")),
@@ -8459,7 +8472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn main_pipeline_hides_read_image_when_the_model_cannot_see_images() {
+    async fn main_pipeline_registers_read_and_read_image_even_without_vision() {
         let (service, root) = test_service("main-schemas-no-images").await;
         let runtime = service.inner.runtime.read().expect("runtime lock");
         let mut env = pipeline_env(&runtime, &service.inner);
@@ -8472,13 +8485,13 @@ mod tests {
             .map(|schema| schema.name)
             .collect();
         assert!(names.contains(&"read".to_string()));
-        assert!(!names.contains(&"read_image".to_string()));
+        assert!(names.contains(&"read_image".to_string()));
         drop(runtime);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn worker_pipeline_is_class_tools_plus_the_three_mandatory_tools() {
+    async fn worker_pipeline_keeps_read_and_read_image_plus_class_tools() {
         let (service, root) = test_service("worker-schemas").await;
         let class = service
             .inner
@@ -8514,7 +8527,14 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["ask_user_question", "present", "promote", "read", "summary",]
+            vec![
+                "ask_user_question",
+                "present",
+                "promote",
+                "read",
+                "read_image",
+                "summary",
+            ]
         );
         drop(runtime);
         let _ = std::fs::remove_dir_all(root);

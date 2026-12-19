@@ -97,11 +97,28 @@ fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> Value {
                 is_error,
                 ..
             } => {
-                let text = crate::llm::extract_text_content(content, "\n");
+                let mut result_content = Vec::new();
+                let text = crate::llm::tool_result_text(content);
+                if !text.is_empty() {
+                    result_content.push(json!({ "type": "text", "text": text }));
+                }
+                for image in crate::llm::inline_images(content) {
+                    result_content.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data,
+                        }
+                    }));
+                }
+                if result_content.is_empty() {
+                    result_content.push(json!({ "type": "text", "text": "" }));
+                }
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": tool_call_id,
-                    "content": [{ "type": "text", "text": text }],
+                    "content": result_content,
                 });
                 if *is_error {
                     block["is_error"] = json!(true);
@@ -561,6 +578,48 @@ mod tests {
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["tools"][0]["input_schema"], json!({}));
         assert!(body["max_tokens"].as_u64().unwrap() >= 1024);
+    }
+
+    #[test]
+    fn tool_result_images_travel_inside_tool_result() {
+        let mut options = GenerateOptions::new("anthropic", "claude");
+        options.messages = vec![
+            Message::assistant(
+                vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read_image".into(),
+                    arguments: r#"{"file_path":"panda.jpg"}"#.into(),
+                }],
+                "anthropic",
+                "claude",
+            ),
+            Message::tool_result(
+                "c1",
+                vec![ContentBlock::Image {
+                    attachment: crate::llm::AttachmentRef {
+                        id: "img".into(),
+                        media_type: Some("image/jpeg".into()),
+                        path: Some("panda.jpg".into()),
+                        data: Some("abc".into()),
+                        ..Default::default()
+                    },
+                    offloaded: None,
+                }],
+                false,
+            ),
+        ];
+        let body = build_body(&options, &ModelProfile::default());
+        let result = &body["messages"][1]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        let content = result["content"].as_array().expect("tool_result content");
+        assert!(content.iter().any(|block| {
+            block["type"] == "text" && block["text"].as_str().unwrap_or("").contains("panda.jpg")
+        }));
+        assert!(content.iter().any(|block| {
+            block["type"] == "image"
+                && block["source"]["type"] == "base64"
+                && block["source"]["data"] == "abc"
+        }));
     }
 
     #[test]
