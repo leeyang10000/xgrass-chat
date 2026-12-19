@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   rust:
@@ -14,6 +18,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -46,6 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -59,3 +67,275 @@ jobs:
       - run: pnpm --dir ui build
       - run: pnpm --dir ui test
       - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs
+
+  docker:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.publish.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node (FRP downloader tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test FRP downloader
+        run: node --test scripts/fetch-frp.test.mjs
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build xgrass-server (linux/amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.server
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: xgrass-local/xgrass-server:test
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=xgrass-server
+          cache-to: type=gha,mode=max,scope=xgrass-server
+          provenance: false
+          sbom: false
+
+      - name: Build xgrass-frps (linux/amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.frps
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: xgrass-local/xgrass-frps:test
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=xgrass-frps
+          cache-to: type=gha,mode=max,scope=xgrass-frps
+          provenance: false
+          sbom: false
+
+      - name: Build xgrass-harness (linux/amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.harness
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: xgrass-local/xgrass-harness:test
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=xgrass-harness
+          cache-to: type=gha,mode=max,scope=xgrass-harness
+          provenance: false
+          sbom: false
+
+      - name: Docker smoke (loaded images only)
+        env:
+          IMAGE_PREFIX: xgrass-local
+          IMAGE_TAG: test
+        run: bash scripts/docker-smoke.sh
+
+      - name: Decide publish eligibility
+        id: publish
+        if: github.event_name == 'push'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          publish=false
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [ "$REF_TYPE" = "branch" ] && [ "$REF_NAME" = "main" ]; then
+              publish=true
+            elif [ "$REF_TYPE" = "tag" ]; then
+              # shellcheck disable=SC2016
+              semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+              if [[ "$REF_NAME" =~ $semver_re ]]; then
+                publish=true
+              else
+                echo "Tag '$REF_NAME' does not match vMAJOR.MINOR.PATCH[-prerelease]; skipping publish."
+              fi
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Save tested images for publish job
+        if: steps.publish.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p docker-images
+          printf '### Tested Docker images (published by docker-publish)\n\n| Component | Image ID |\n|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+          : > docker-images/image-ids.txt
+          for component in server frps harness; do
+            image="xgrass-local/xgrass-${component}:test"
+            id="$(docker image inspect --format "{{.Id}}" "$image")"
+            printf '%s=%s\n' "$component" "$id" >> docker-images/image-ids.txt
+            printf '| xgrass-%s | %s |\n' "$component" "$id" >> "$GITHUB_STEP_SUMMARY"
+          done
+          docker save \
+            xgrass-local/xgrass-server:test \
+            xgrass-local/xgrass-frps:test \
+            xgrass-local/xgrass-harness:test | gzip -9 > docker-images/images.tar.gz
+          ls -lh docker-images/images.tar.gz
+
+      - name: Upload tested images artifact
+        if: steps.publish.outputs.publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xgrass-docker-images-${{ github.run_id }}
+          path: |
+            docker-images/images.tar.gz
+            docker-images/image-ids.txt
+          retention-days: 3
+
+  docker-publish:
+    needs: [rust, ui, docker]
+    if: ${{ success() && github.event_name == 'push' && needs.docker.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Verify publish context
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_MARK: ${{ needs.docker.outputs.publish }}
+        run: |
+          set -euo pipefail
+          [ "$EVENT_NAME" = "push" ] || { echo "not a push event"; exit 1; }
+          [ "$PUBLISH_MARK" = "true" ] || { echo "publish marker is not true"; exit 1; }
+          if [ "$REF_TYPE" = "branch" ]; then
+            [ "$REF_NAME" = "main" ] || { echo "unexpected branch: $REF_NAME"; exit 1; }
+          elif [ "$REF_TYPE" = "tag" ]; then
+            # shellcheck disable=SC2016
+            semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+            [[ "$REF_NAME" =~ $semver_re ]] || { echo "invalid version tag: $REF_NAME"; exit 1; }
+          else
+            echo "unexpected ref type: $REF_TYPE"
+            exit 1
+          fi
+
+      - name: Download tested images artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xgrass-docker-images-${{ github.run_id }}
+          path: docker-images
+
+      - name: Load and verify tested image IDs
+        run: |
+          set -euo pipefail
+          gzip -dc docker-images/images.tar.gz | docker load
+          while IFS='=' read -r component expected; do
+            [ -n "$component" ] || continue
+            image="xgrass-local/xgrass-${component}:test"
+            actual="$(docker image inspect --format "{{.Id}}" "$image")"
+            if [ "$actual" != "$expected" ]; then
+              echo "Image ID mismatch for ${component}: expected ${expected}, got ${actual}"
+              exit 1
+            fi
+          done < docker-images/image-ids.txt
+          echo "Verified tested image IDs from artifact."
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push images (immutable SHA tags first, then branch/version)
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          shortha="${SHA:0:12}"
+          prefix="ghcr.io/${REPO,,}"
+          if [ "$REF_TYPE" = "branch" ]; then
+            [ "$REF_NAME" = "main" ] || { echo "refusing branch $REF_NAME"; exit 1; }
+            moving_tag="main"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            # shellcheck disable=SC2016
+            semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+            [[ "$REF_NAME" =~ $semver_re ]] || { echo "refusing invalid version tag $REF_NAME"; exit 1; }
+            moving_tag="${REF_NAME#v}"
+          else
+            echo "refusing non-branch/non-tag ref"
+            exit 1
+          fi
+          [ -n "$moving_tag" ] && [ "$moving_tag" != "latest" ] || { echo "invalid moving tag"; exit 1; }
+          [ "$shortha" != "" ] || { echo "missing commit SHA"; exit 1; }
+
+          pushed_refs=()
+          declare -A digests=()
+          LAST_DIGEST=""
+
+          fail_push() {
+            echo "ERROR: publish failed. Successfully pushed refs so far:" >&2
+            if [ "${#pushed_refs[@]}" -eq 0 ]; then
+              echo "  - none" >&2
+            else
+              printf '  - %s\n' "${pushed_refs[@]}" >&2
+            fi
+            exit 1
+          }
+
+          push_ref() {
+            local local_image="$1" ref="$2" output attempt_digest
+            docker tag "$local_image" "$ref"
+            if ! output="$(docker push "$ref" 2>&1)"; then
+              printf '%s\n' "$output" >&2
+              return 1
+            fi
+            printf '%s\n' "$output"
+            attempt_digest="$(printf '%s\n' "$output" | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' | tail -n 1)"
+            if [ -z "$attempt_digest" ]; then
+              attempt_digest="$(docker image inspect --format "{{range .RepoDigests}}{{println .}}{{end}}" "$ref" 2>/dev/null | sed -n 's/.*@\(sha256:[0-9a-f]*\).*/\1/p' | head -n 1)"
+            fi
+            LAST_DIGEST="${attempt_digest:-unknown}"
+          }
+
+          # Immutable SHA tags first so an older main run cannot overwrite a
+          # newer version, and every tested image has a fixed reference even if
+          # a later moving-tag push fails.
+          for component in server frps harness; do
+            image="xgrass-local/xgrass-${component}:test"
+            sha_ref="${prefix}/xgrass-${component}:sha-${shortha}"
+            push_ref "$image" "$sha_ref" || fail_push
+            digests["$component"]="$LAST_DIGEST"
+            pushed_refs+=("$sha_ref")
+          done
+
+          for component in server frps harness; do
+            image="xgrass-local/xgrass-${component}:test"
+            moving_ref="${prefix}/xgrass-${component}:${moving_tag}"
+            push_ref "$image" "$moving_ref" || fail_push
+            pushed_refs+=("$moving_ref")
+          done
+
+          {
+            printf '\n### Published Docker images\n\n'
+            printf '| Image | Tags | Digest |\n'
+            printf '|---|---|---|\n'
+            for component in server frps harness; do
+              printf '| xgrass-%s | sha-%s, %s | %s |\n' \
+                "$component" "$shortha" "$moving_tag" "${digests[$component]}"
+            done
+            printf '\nGHCR package permissions and visibility must be verified separately.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'Published images: %s\n' "${pushed_refs[*]}"

@@ -9,7 +9,39 @@
 | Tauri 2 桌面 | `npm run tauri dev` | 自动拉起自有 `xgrass-harness` sidecar，经 HTTP/SSE 连接；本机窗口/托盘/截图/安全存储走 IPC |
 | Server 控制面 `xgrass-server` | `cargo run -p xgrass-server` → <http://127.0.0.1:3100> | 账号、设备登记、认领、版本化同步、FRP 授权、托管 `ui/dist` 的 `/v1/*` |
 
-三端共用 `ui/`（Vite + React 19）。数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-frp.md`、`docs/release-acceptance.md`。
+三端共用 `ui/`（Vite + React 19）。数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-frp.md`、`docs/docker-deploy.md`、`docs/release-acceptance.md`。
+
+## Docker 快速入口（linux/amd64）
+
+三张非 root 镜像 `xgrass-server`、`xgrass-frps`、`xgrass-harness` 与两份独立 Compose 位于 `deploy/docker/`；完整端口/DNS/证书/备份/升级/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像为 `ghcr.io/<owner>/<repo>/xgrass-<组件>:<固定版本>`（CI 先冒烟，再发布 `sha-<前12位>`、`main`、完整版本标签；无 `latest`）；私有 GHCR 需先 `docker login ghcr.io`，包可见性需单独核实。
+
+要求 Docker Compose ≥ 2.24.4、控制面与 FRP 使用两个独立可绑定 IP；`.env.control`/`.env.node` 从示例复制并填真实值（已 gitignore，权限建议 `600`）。源码构建与自动验收：
+
+```bash
+for component in server frps harness; do
+  docker buildx build --platform linux/amd64 --load \
+    -f "deploy/docker/Dockerfile.$component" \
+    -t "xgrass-local/xgrass-$component:test" . || exit 1
+done
+IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
+```
+
+两台主机最短流程（在 `deploy/docker`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写；节点登记先于常驻，重新登记先停 `harness`；一次性码仅本地交互输入）：
+
+```bash
+control() { docker compose -p xgrass-control --env-file .env.control -f compose.control.yaml "$@"; }
+node_stack() { docker compose -p xgrass-node --env-file .env.node -f compose.node.yaml "$@"; }
+control up -d --wait
+control exec -T server xgrass-server enroll-code
+# 节点主机执行：
+read -rs CODE
+node_stack run --rm --no-deps harness enroll --server-url https://control.example.com --code "$CODE"
+unset CODE
+node_stack run --rm --no-deps harness status
+node_stack up -d
+```
+
+`xgrass-server` 只发布经 Caddy 的 `CONTROL_IP:80/443`，内部 3100 不发布；`frps`（实验性 `frp` profile）使用 `FRP_IP:7000/443→8443`，默认 `XGRASS_FRP_ENABLED=0`。**FRP v0.72.1 本地互通门禁未通过（认证 token 与 NewProxy `UserInfo` 结构不兼容），当前不要启用 `frp` profile 或宣称隧道可用**，详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
 
 ### 首次连接（Harness / 桌面 / Server）
 
@@ -154,9 +186,10 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_HARNESS_MASTER_KEY_FILE` | `<data_dir>/harness-master.key` | 节点 key 可逆加密密钥文件（与数据库分离） |
 | `XGRASS_SERVER_URL` | — | 显式启用节点向 Server 同步的地址；未设置/未登记不外发 |
 | `XGRASS_SERVER_PORT` | `3100` | Server 监听端口（`--port` 优先） |
+| `XGRASS_SERVER_BIND` | `127.0.0.1` | Server 绑定地址；`--bind`/`ServerOptions.bind` 优先于环境变量，非空非法值启动失败（指明变量），Docker Compose 设为 `0.0.0.0` |
 | `XGRASS_SERVER_DATA_DIR` | `$XGRASS_HOME/server` | Server 独立数据目录（`server.db`、`server-master.key`） |
 | `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
-| `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` | 未启用 | Server 下发每节点 FRP 配置与插件授权；缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
+| `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` / `XGRASS_FRP_PUBLIC_SCHEME` | 未启用（`XGRASS_FRP_ENABLED=0`） | 实验性；固定 v0.72.1 互通门禁未通过，保持默认关闭，缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
 | `XGRASS_FRPC_PATH` | 安装目录/`src-tauri/binaries` | Host 管理的 frpc 路径（可选能力，缺失不影响本地聊天） |
 | `XGRASS_UI_DIR` | `ui/dist` | Server 静态文件目录覆盖（Harness 仅 `--ui-dir` 显式兼容托管） |
 
@@ -422,6 +455,8 @@ pnpm --dir ui build
 pnpm run test:builtin-apps
 node scripts/prepare-sidecar.mjs          # 桌面 dev/build 预处理带 triple 后缀的 Host
 node scripts/fetch-frp.mjs               # 可选：固定版本 frp 二进制（校验 SHA-256）
+node --test scripts/fetch-frp.test.mjs   # 下载器参数/缓存/校验测试
+IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh  # 已加载镜像的 Docker 冒烟
 pnpm run tauri dev
 pnpm run tauri:build:win
 ```

@@ -1,0 +1,65 @@
+# Version control and local workspace noise
+.git
+.gitignore
+.cursor
+.tmp
+.xgrass
+.xgrass-chat
+**/.DS_Store
+**/*.log
+debug.log
+*.tsbuildinfo
+
+# Rust / Node build outputs and caches
+target
+**/target
+node_modules
+**/node_modules
+ui/dist
+src-tauri/target
+src-tauri/gen
+src-tauri/binaries
+.pnpm-store
+**/.cache
+**/.turbo
+
+# Installers and packaged artifacts
+*.exe
+*.msi
+*.deb
+*.rpm
+*.dmg
+*.AppImage
+*.nsis.zip
+src-tauri/icons/android
+src-tauri/icons/ios
+
+# Local environment files (examples stay available)
+.env
+.env.*
+**/.env
+**/.env.*
+!**/*.example
+deploy/docker/.env.control
+deploy/docker/.env.node
+
+# Certificates, private keys and local CA material
+certs
+**/certs
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+
+# Databases and runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data
+**/data
+deploy/docker/data

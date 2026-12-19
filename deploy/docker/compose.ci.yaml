@@ -1,0 +1,12 @@
+# CI/smoke override for deploy/docker/compose.control.yaml.
+# Requires Docker Compose >= 2.24.4 for !override. Replaces production ports
+# instead of merging them so nothing binds 0.0.0.0:80/443 or *:7000/443.
+services:
+  caddy:
+    ports: !override
+      - "127.0.0.1:${CI_CONTROL_HTTP_PORT:-18080}:80"
+      - "127.0.0.1:${CI_CONTROL_HTTPS_PORT:-18443}:443"
+  frps:
+    ports: !override
+      - "127.0.0.1:${CI_FRP_BIND_PORT:-17000}:7000"
+      - "127.0.0.1:${CI_FRP_HTTPS_PORT:-18444}:8443"

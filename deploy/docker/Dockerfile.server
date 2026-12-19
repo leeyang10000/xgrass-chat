@@ -1,0 +1,48 @@
+# UI build: Node 22.24.0 + pinned pnpm 10.x.
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS ui-builder
+ENV PNPM_HOME=/usr/local/share/pnpm
+ENV PATH=$PNPM_HOME:$PATH
+RUN corepack enable && corepack prepare pnpm@10.34.10 --activate
+WORKDIR /src
+COPY ui/package.json ui/pnpm-lock.yaml ui/pnpm-workspace.yaml ./ui/
+RUN pnpm --dir ui install --frozen-lockfile
+COPY ui/index.html ui/screenshot.html ui/tsconfig.json ui/vite.config.ts ./ui/
+COPY ui/public ./ui/public
+COPY ui/src ./ui/src
+RUN pnpm --dir ui build
+
+# Server build: workspace Rust 1.89.0 with the locked dependency graph.
+FROM rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS rust-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libdbus-1-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src-tauri ./src-tauri
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -p xgrass-server \
+    && mkdir -p /out \
+    && cp target/release/xgrass-server /out/xgrass-server
+
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 xgrass \
+    && useradd --system --uid 10001 --gid xgrass --home-dir /data --shell /usr/sbin/nologin xgrass \
+    && install -d -o xgrass -g xgrass -m 0755 /data /app /app/ui
+ENV HOME=/data \
+    XGRASS_SERVER_DATA_DIR=/data \
+    XGRASS_UI_DIR=/app/ui
+COPY --from=rust-builder /out/xgrass-server /usr/local/bin/xgrass-server
+RUN chmod 0755 /usr/local/bin/xgrass-server
+COPY --from=ui-builder /src/ui/dist/ /app/ui/
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
+USER 10001:10001
+WORKDIR /app
+EXPOSE 3100
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/local/bin/xgrass-server"]
+CMD ["serve"]

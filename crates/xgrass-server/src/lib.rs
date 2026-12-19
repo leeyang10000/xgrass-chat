@@ -80,6 +80,29 @@ pub fn resolve_port(cli_port: Option<u16>) -> Result<u16, String> {
     Ok(3100)
 }
 
+pub fn resolve_bind_value(
+    cli_bind: Option<IpAddr>,
+    env_value: Option<&str>,
+) -> Result<IpAddr, String> {
+    if let Some(bind) = cli_bind {
+        return Ok(bind);
+    }
+    if let Some(value) = env_value {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<IpAddr>()
+                .map_err(|_| format!("invalid XGRASS_SERVER_BIND: {trimmed}"));
+        }
+    }
+    Ok(IpAddr::from([127, 0, 0, 1]))
+}
+
+pub fn resolve_bind(cli_bind: Option<IpAddr>) -> Result<IpAddr, String> {
+    let env_value = std::env::var("XGRASS_SERVER_BIND").ok();
+    resolve_bind_value(cli_bind, env_value.as_deref())
+}
+
 pub struct RunningServer {
     pub state: ServerState,
     pub port: u16,
@@ -102,7 +125,7 @@ pub async fn start_server(options: ServerOptions) -> Result<RunningServer, Strin
     };
     let store = Arc::new(ServerStore::open(&data_dir)?);
     let port = resolve_port(options.port)?;
-    let bind_ip = options.bind.unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    let bind_ip = resolve_bind(options.bind)?;
     let addr = SocketAddr::new(bind_ip, port);
     let frp = options
         .frp
@@ -145,6 +168,10 @@ pub async fn start_server(options: ServerOptions) -> Result<RunningServer, Strin
     let token_for_task = shutdown.clone();
 
     let serve_task = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
+        // Workspace features enable both rustls providers (axum-server pulls in
+        // aws-lc-rs, reqwest pulls in ring); install one explicitly so TLS
+        // listeners do not panic on the process-level provider lookup.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await
             .map_err(|error| format!("load server TLS certificate/key: {error}"))?;
@@ -181,4 +208,40 @@ pub async fn start_server(options: ServerOptions) -> Result<RunningServer, Strin
         shutdown,
         serve_task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_bind_prefers_cli_then_valid_env_then_default() {
+        assert_eq!(
+            resolve_bind_value(None, None).unwrap(),
+            IpAddr::from([127, 0, 0, 1])
+        );
+        assert_eq!(
+            resolve_bind_value(None, Some("   ")).unwrap(),
+            IpAddr::from([127, 0, 0, 1])
+        );
+        assert_eq!(
+            resolve_bind_value(None, Some(" 0.0.0.0 ")).unwrap(),
+            IpAddr::from([0, 0, 0, 0])
+        );
+        assert_eq!(
+            resolve_bind_value(None, Some("::1")).unwrap(),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        let invalid = resolve_bind_value(None, Some("not-an-ip")).unwrap_err();
+        assert!(invalid.contains("XGRASS_SERVER_BIND"), "{invalid}");
+        let explicit = IpAddr::from([192, 0, 2, 10]);
+        assert_eq!(
+            resolve_bind_value(Some(explicit), Some("not-an-ip")).unwrap(),
+            explicit
+        );
+        assert_eq!(
+            resolve_bind_value(Some(explicit), Some("0.0.0.0")).unwrap(),
+            explicit
+        );
+    }
 }

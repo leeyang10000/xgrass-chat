@@ -1,0 +1,47 @@
+# FRP v0.72.1 download stage: Node 22.24.0 + CA + tar/gzip, target platform.
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS frp-downloader
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY scripts/fetch-frp.mjs ./scripts/fetch-frp.mjs
+RUN node scripts/fetch-frp.mjs --force --dest /out --only frpc
+
+FROM rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS rust-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libdbus-1-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src-tauri ./src-tauri
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -p xgrass-host --bin xgrass-harness \
+    && mkdir -p /out \
+    && cp target/release/xgrass-harness /out/xgrass-harness
+
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 xgrass \
+    && useradd --system --uid 10001 --gid xgrass --home-dir /data --shell /usr/sbin/nologin xgrass \
+    && install -d -o xgrass -g xgrass -m 0755 /data /app \
+    && install -d -o root -g root -m 0755 /app/built-in-apps /app/built-in-skills
+ENV HOME=/data \
+    XGRASS_HOME=/data \
+    XGRASS_FRPC_PATH=/usr/local/bin/frpc \
+    XGRASS_BUILTIN_APPS=/app/built-in-apps \
+    XGRASS_BUILTIN_SKILLS=/app/built-in-skills
+COPY --from=rust-builder /out/xgrass-harness /usr/local/bin/xgrass-harness
+COPY --from=frp-downloader /out/frpc /usr/local/bin/frpc
+RUN chmod 0755 /usr/local/bin/xgrass-harness /usr/local/bin/frpc
+COPY built-in-apps/ /app/built-in-apps/
+COPY built-in-skills/ /app/built-in-skills/
+COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
+USER 10001:10001
+WORKDIR /app
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/local/bin/xgrass-harness"]
+CMD ["serve", "--bind", "127.0.0.1", "--port", "3443"]

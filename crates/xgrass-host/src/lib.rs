@@ -275,6 +275,10 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
     let shutdown_token = state.shutdown.clone();
 
     let tls_config = if let (Some(cert), Some(key)) = (&resolved.tls_cert, &resolved.tls_key) {
+        // Workspace features enable both rustls providers (axum-server pulls in
+        // aws-lc-rs, reqwest pulls in ring); install one explicitly so TLS
+        // listeners do not panic on the process-level provider lookup.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
             .await
             .map_err(|error| format!("load TLS certificate/key: {error}"))?;

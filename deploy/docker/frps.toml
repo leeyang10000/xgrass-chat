@@ -1,0 +1,21 @@
+# Fixed FRP version: v0.72.1.
+#
+# EXPERIMENTAL / NOT INTEROPERABLE in this repository until the independent FRP
+# gate (plan F) is resolved: the current Host frpc auth/plugin protocol does not
+# match frps v0.72.1. Keep XGRASS_FRP_ENABLED=0 and do not rely on this tunnel.
+#
+# Authentication: a per-deployment transport token supplied through the
+# environment (never commit a real value). It is only admission for frps; the
+# Server FRP plugin is still expected to enforce per-node credentials.
+bindAddr = "0.0.0.0"
+bindPort = 7000
+vhostHTTPSPort = 8443
+
+auth.method = "token"
+auth.token = "{{ .Envs.XGRASS_FRPS_AUTH_TOKEN }}"
+
+[[httpPlugins]]
+name = "xgrass-auth"
+addr = "server:3100"
+path = "/internal/frp-plugin"
+ops = ["Login", "NewProxy"]

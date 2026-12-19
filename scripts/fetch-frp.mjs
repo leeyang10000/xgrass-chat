@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 // Build/deploy helper: fetch pinned official FRP v0.72.1 binaries, verify the
 // published SHA-256 checksums, and copy frpc/frps into src-tauri/binaries with
-// the target-triple suffix. FRP is optional: without these binaries the Host
-// simply reports frp=null / no tunnel and local/offline features still work.
+// the target-triple suffix, or into --dest DIR without the triple for Docker
+// images. FRP is optional: without these binaries the Host simply reports
+// frp=null / no tunnel and local/offline features still work.
 //
 // FRP is licensed under Apache-2.0 (https://github.com/fatedier/frp).
-// Usage: node scripts/fetch-frp.mjs [--force]
+// Usage: node scripts/fetch-frp.mjs [--force] [--dest DIR] [--only frpc|frps]
 
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -21,6 +22,7 @@ const run = promisify(execFile);
 const VERSION = "0.72.1";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = join(ROOT, "src-tauri", "binaries");
+const RELEASE_BASE_URL = `https://github.com/fatedier/frp/releases/download/v${VERSION}`;
 
 // Platform list is pinned with both asset name and published SHA-256.
 const ASSETS = {
@@ -62,8 +64,44 @@ const ASSETS = {
   },
 };
 
-function platformKey() {
-  return `${process.platform}-${process.arch}`;
+export function parseArgs(argv) {
+  const parsed = { force: false, dest: null, only: null };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--force") {
+      parsed.force = true;
+    } else if (arg === "--dest") {
+      const value = argv[index + 1];
+      if (value === undefined || value === "" || value.startsWith("--")) {
+        throw new Error("missing value for --dest");
+      }
+      parsed.dest = value;
+      index += 1;
+    } else if (arg === "--only") {
+      const value = argv[index + 1];
+      if (value === undefined || value === "" || value.startsWith("--")) {
+        throw new Error("missing value for --only");
+      }
+      if (value !== "frpc" && value !== "frps") {
+        throw new Error(`invalid --only value: ${value} (expected frpc or frps)`);
+      }
+      parsed.only = value;
+      index += 1;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  return parsed;
+}
+
+export function selectedBinaries(only) {
+  if (only === null || only === undefined) return ["frpc", "frps"];
+  return [only];
+}
+
+export function destinationPath({ destDir, customDest, name, spec }) {
+  const filename = customDest ? `${name}${spec.ext}` : `${name}-${spec.triple}${spec.ext}`;
+  return join(destDir, filename);
 }
 
 async function sha256(path) {
@@ -84,38 +122,62 @@ async function findBinary(dir, name) {
   return null;
 }
 
-async function main() {
-  const key = platformKey();
-  const spec = ASSETS[key];
+export async function runFetch(options = {}) {
+  const argv = options.argv ?? process.argv.slice(2);
+  const parsed = parseArgs(argv);
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const key = `${platform}-${arch}`;
+  const assets = options.assets ?? ASSETS;
+  const spec = assets[key];
   if (!spec) throw new Error(`no pinned FRP asset for ${key}`);
-  const force = process.argv.includes("--force");
-  const frpcDest = join(OUT_DIR, `frpc-${spec.triple}${spec.ext}`);
-  const frpsDest = join(OUT_DIR, `frps-${spec.triple}${spec.ext}`);
-  const bothPresent =
-    (await stat(frpcDest).catch(() => null)) && (await stat(frpsDest).catch(() => null));
-  if (!force && bothPresent) {
-    console.log(`FRP ${VERSION} binaries already present under ${OUT_DIR}`);
-    return;
+  const version = options.version ?? VERSION;
+  const rootDir = options.rootDir ?? ROOT;
+  const destDir =
+    parsed.dest !== null
+      ? resolve(options.cwd ?? process.cwd(), parsed.dest)
+      : (options.outDir ?? join(rootDir, "src-tauri", "binaries"));
+  const customDest = parsed.dest !== null;
+  const selected = selectedBinaries(parsed.only);
+  const targets = selected.map((name) => ({
+    name,
+    path: destinationPath({ destDir, customDest, name, spec }),
+  }));
+  const logger = options.logger ?? console;
+  const allPresent = !parsed.force
+    ? (await Promise.all(targets.map((target) => stat(target.path).catch(() => null)))).every(
+        (found) => found !== null
+      )
+    : false;
+  if (allPresent) {
+    logger.log(`FRP ${version} binaries already present under ${destDir}`);
+    return { skipped: true, written: [] };
   }
-  const url = `https://github.com/fatedier/frp/releases/download/v${VERSION}/${spec.asset}`;
-  const temp = await mkdtemp(join(tmpdir(), "xgrass-frp-"));
+  const releaseBaseUrl = options.releaseBaseUrl ?? RELEASE_BASE_URL;
+  const url = `${releaseBaseUrl}/${spec.asset}`;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const runImpl = options.runImpl ?? run;
+  const tempRoot = options.tempRoot ?? tmpdir();
+  const temp = await mkdtemp(join(tempRoot, "xgrass-frp-"));
   try {
     const archive = join(temp, spec.asset);
     let downloaded = false;
     let lastError = null;
     for (let attempt = 1; attempt <= 3 && !downloaded; attempt += 1) {
-      console.log(`downloading ${url} (attempt ${attempt}/3)`);
+      logger.log(`downloading ${url} (attempt ${attempt}/3)`);
       try {
-        const response = await fetch(url, {
+        const response = await fetchImpl(url, {
           redirect: "follow",
           signal: AbortSignal.timeout(120000),
         });
-        if (!response.ok) throw new Error(`download failed: ${response.status}`);
+        if (!response || !response.ok) {
+          throw new Error(`download failed: ${response ? response.status : "no response"}`);
+        }
         await pipeline(response.body, createWriteStream(archive));
         downloaded = true;
       } catch (error) {
         lastError = error;
-        console.warn(`download attempt ${attempt} failed: ${error.message || error}`);
+        logger.warn(`download attempt ${attempt} failed: ${error.message || error}`);
       }
     }
     if (!downloaded) throw lastError || new Error("download failed");
@@ -126,24 +188,31 @@ async function main() {
     const extractDir = join(temp, "extract");
     await mkdir(extractDir, { recursive: true });
     const tarArgs =
-      process.platform === "win32"
-        ? ["-xf", archive, "-C", extractDir]
-        : ["-xzf", archive, "-C", extractDir];
-    await run("tar", tarArgs);
-    const frpc = await findBinary(extractDir, "frpc");
-    const frps = await findBinary(extractDir, "frps");
-    if (!frpc || !frps) throw new Error("frpc/frps missing after extraction");
-    await mkdir(OUT_DIR, { recursive: true });
-    await copyFile(frpc, frpcDest);
-    await copyFile(frps, frpsDest);
-    console.log(`wrote ${frpcDest}`);
-    console.log(`wrote ${frpsDest} (deploy with Server only; never bundle with node)`);
+      platform === "win32" ? ["-xf", archive, "-C", extractDir] : ["-xzf", archive, "-C", extractDir];
+    await runImpl("tar", tarArgs);
+    const found = [];
+    for (const target of targets) {
+      const source = await findBinary(extractDir, target.name);
+      if (!source) throw new Error(`${target.name} missing after extraction`);
+      found.push({ ...target, source });
+    }
+    await mkdir(destDir, { recursive: true });
+    for (const item of found) {
+      await copyFile(item.source, item.path);
+      if (platform !== "win32") await chmod(item.path, 0o755);
+      logger.log(`wrote ${item.path}`);
+    }
+    const written = found.map((item) => item.path);
+    return { skipped: false, written };
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
 }
 
-main().catch((error) => {
-  console.error(error.message || error);
-  process.exit(1);
-});
+const invokedPath = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";
+if (invokedPath === import.meta.url) {
+  runFetch().catch((error) => {
+    console.error(error.message || error);
+    process.exit(1);
+  });
+}

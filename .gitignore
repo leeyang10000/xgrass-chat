@@ -13,3 +13,7 @@
 /.xgrass-chat
 /debug.log
 /.cursor/plans
+/deploy/docker/.env.control
+/deploy/docker/.env.node
+/deploy/docker/certs/
+/deploy/docker/data/

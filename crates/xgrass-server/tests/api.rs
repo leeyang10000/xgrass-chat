@@ -50,6 +50,16 @@ async fn accounts_sync_claim_pat_frp_and_spa_separation() {
     let base = format!("http://127.0.0.1:{}", server.port);
     let http = client();
 
+    // Anonymous health endpoint reports only liveness.
+    let response = http.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json")));
+    assert_eq!(body(response).await, json!({"ok": true}));
+
     // SPA refresh works, unknown APIs stay JSON 404.
     let response = http
         .get(format!("{base}/some/spa/route"))
@@ -673,6 +683,14 @@ async fn disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_claimed()
     .unwrap();
     let base = format!("http://127.0.0.1:{}", server.port);
     let http = client();
+    let response = http.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(body(response).await, json!({"ok": true}));
+    let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(body(response).await["code"], "not_found");
+    let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
+    assert_eq!(response.status(), 401);
     let response = http
         .post(format!("{base}/v1/auth/register"))
         .json(&json!({"email": "frp@example.com", "password": "password-frp-123", "client": "desktop"}))
@@ -719,6 +737,55 @@ async fn disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_claimed()
     assert!(claimed["key"]["frp_endpoint"].is_null());
     let _ = claimed;
     server.stop().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use xgrass_server::api::build_router;
+    use xgrass_server::auth::ServerState;
+    use xgrass_server::frp::FrpServerConfig;
+    use xgrass_server::store::ServerStore;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_unknown_api_and_auth_work_without_ui() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(&temp.path().join("data")).unwrap());
+        let state = ServerState::new(store, FrpServerConfig::default(), None);
+        let router = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let response = http.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body, json!({"ok": true}));
+
+        let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
+        assert_eq!(response.status(), 404);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "not_found");
+
+        let response = http
+            .get(format!("{base}/some/spa/route"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "ui_not_found");
+
+        let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
+        assert_eq!(response.status(), 401);
+
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

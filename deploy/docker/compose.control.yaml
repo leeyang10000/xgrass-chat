@@ -1,0 +1,70 @@
+name: xgrass-control
+
+services:
+  server:
+    image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-server:${IMAGE_TAG:?set IMAGE_TAG (fixed version)}
+    restart: unless-stopped
+    environment:
+      XGRASS_SERVER_DATA_DIR: /data
+      XGRASS_UI_DIR: /app/ui
+      XGRASS_SERVER_BIND: 0.0.0.0
+      XGRASS_SERVER_PORT: "3100"
+      XGRASS_ALLOWED_ORIGINS: ${XGRASS_ALLOWED_ORIGINS:?set XGRASS_ALLOWED_ORIGINS}
+      XGRASS_FRP_ENABLED: ${XGRASS_FRP_ENABLED:-0}
+      XGRASS_FRP_ADDR: ${XGRASS_FRP_ADDR:-}
+      XGRASS_FRP_NODE_DOMAIN_SUFFIX: ${XGRASS_FRP_NODE_DOMAIN_SUFFIX:-}
+      XGRASS_FRP_PUBLIC_SCHEME: ${XGRASS_FRP_PUBLIC_SCHEME:-https}
+    volumes:
+      - server_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3100/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    networks:
+      - control
+
+  caddy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      XGRASS_SITE_ADDRESS: ${XGRASS_SITE_ADDRESS:?set XGRASS_SITE_ADDRESS}
+    ports:
+      - "${CONTROL_IP:?set CONTROL_IP to the control-plane host IP}:80:80"
+      - "${CONTROL_IP:?set CONTROL_IP to the control-plane host IP}:443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - control
+
+  frps:
+    image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-frps:${IMAGE_TAG:?set IMAGE_TAG (fixed version)}
+    profiles: ["frp"]
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      XGRASS_FRPS_AUTH_TOKEN: ${XGRASS_FRPS_AUTH_TOKEN:-}
+    ports:
+      - "${FRP_IP:?set FRP_IP to the FRP host IP}:7000:7000"
+      - "${FRP_IP:?set FRP_IP to the FRP host IP}:443:8443"
+    volumes:
+      - ./frps.toml:/etc/frp/frps.toml:ro
+    networks:
+      - control
+
+volumes:
+  server_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  control:
+    driver: bridge

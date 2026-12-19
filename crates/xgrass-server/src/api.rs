@@ -135,6 +135,7 @@ async fn cors_middleware(
 
 pub fn build_router(state: ServerState) -> Router {
     let api = Router::new()
+        .route("/health", get(health))
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/logout", post(logout))
@@ -170,6 +171,10 @@ pub fn build_router(state: ServerState) -> Router {
             )
         })
     }
+}
+
+async fn health() -> Response {
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
 async fn unknown_api() -> Response {
