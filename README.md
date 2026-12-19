@@ -13,35 +13,38 @@
 
 ## Docker 快速入口（linux/amd64）
 
-三张非 root 镜像 `xgrass-server`、`xgrass-frps`、`xgrass-harness` 与两份独立 Compose 位于 `deploy/docker/`；完整端口/DNS/证书/备份/升级/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像为 `ghcr.io/<owner>/<repo>/xgrass-<组件>:<固定版本>`（CI 先冒烟，再发布 `sha-<前12位>`、`main`、完整版本标签；无 `latest`）；私有 GHCR 需先 `docker login ghcr.io`，包可见性需单独核实。
+三张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）、`xgrass-frps`、`xgrass-harness` 与控制面/节点 Compose 位于 `deploy/docker/`；完整端口/DNS/证书/备份/升级/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `crpi-svs732k3iy8l4cmx.cn-shenzhen.personal.cr.aliyuncs.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment。不再使用 GHCR 或 push/PR 自动发布。
 
-要求 Docker Compose ≥ 2.24.4、控制面与 FRP 使用两个独立可绑定 IP；`.env.control`/`.env.node` 从示例复制并填真实值（已 gitignore，权限建议 `600`）。源码构建与自动验收：
+要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.xgrass.top`、API `https://chat-server.xgrass.top`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG` 等真实值（已 gitignore，权限建议 `600`）。源码构建与本地验收：
 
 ```bash
+set -euo pipefail
 for component in server frps harness; do
-  docker buildx build --platform linux/amd64 --load \
+  docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
     -f "deploy/docker/Dockerfile.$component" \
     -t "xgrass-local/xgrass-$component:test" . || exit 1
 done
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
 
-两台主机最短流程（在 `deploy/docker`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写；节点登记先于常驻，重新登记先停 `harness`；一次性码仅本地交互输入）：
+最短流程（在 `deploy/docker` 本地示例；生产使用 `/opt/xgrass-chat` 下的平铺文件、`.env.control` 与 `.env.release`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写；节点登记先于常驻，重新登记先停 `harness`；一次性码仅本地交互输入）：
 
 ```bash
-control() { docker compose -p xgrass-control --env-file .env.control -f compose.control.yaml "$@"; }
+control() { docker compose -p xgrass-control --env-file .env.control -f compose.control.yaml -f compose.acr.yaml "$@"; }
 node_stack() { docker compose -p xgrass-node --env-file .env.node -f compose.node.yaml "$@"; }
-control up -d --wait
+control config -q
+control up -d --no-deps --wait --wait-timeout 120 server
+control exec -T server curl -fsS http://127.0.0.1:3100/health
 control exec -T server xgrass-server enroll-code
 # 节点主机执行：
 read -rs CODE
-node_stack run --rm --no-deps harness enroll --server-url https://control.example.com --code "$CODE"
+node_stack run --rm --no-deps harness enroll --server-url https://chat-server.xgrass.top --code "$CODE"
 unset CODE
 node_stack run --rm --no-deps harness status
 node_stack up -d
 ```
 
-`xgrass-server` 只发布经 Caddy 的 `CONTROL_IP:80/443`，内部 3100 不发布；`frps`（实验性 `frp` profile）使用 `FRP_IP:7000/443→8443`，默认 `XGRASS_FRP_ENABLED=0`。**FRP v0.72.1 本地互通门禁未通过（认证 token 与 NewProxy `UserInfo` 结构不兼容），当前不要启用 `frp` profile 或宣称隧道可用**，详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
+Chat `server` 不发布宿主机端口，只通过共享 `proxy` 网络别名 `xgrass-chat-server:3100` 供共享边缘 Caddy 访问；`proxy` 上其他容器均视为受信服务。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.xgrass.top`，不承诺跨域共享会话。生产默认不启动 `frps`（`frp` profile 实验性；启用还必须叠加 `compose.frp.yaml` 与 `FRP_IP`，且当前版本门禁未通过），详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
 
 ### 首次连接（Harness / 桌面 / Server）
 
@@ -151,9 +154,11 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 5. 中断后确认没有按住的键/鼠标；应用退出后 `cua-driver` 进程消失。
 6. 平台专项：Windows 提权应用/锁屏；macOS 撤销权限后的恢复；Linux X11 与 Wayland 的降级文案。
 
-## GitHub Actions 手动发布
+## GitHub Actions 手动 CI 与发布
 
-工作流 `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
+- `.github/workflows/ci.yml`：仅 `workflow_dispatch`，`contents: read`；Rust 三平台矩阵、UI 与内置应用测试、FRP 下载器测试、Buildx 三镜像本地 `linux/amd64` load + `scripts/docker-smoke.sh`；不登录、不推送、不 SSH、无 GHCR/packages 写权限。
+- `.github/workflows/publish-server.yml`：仅 `workflow_dispatch`，`tag` 默认 `latest`、`deploy` 默认 `true`（首次迁移/仅发布显式取消）；登录前校验 tag，向 ACR 推送 `xgrass-chat-server`、`xgrass-frps`、`xgrass-harness` 的输入 tag 与提交 SHA7（去重），记录每张镜像完整引用/digest/结果；全成功且 `deploy=true` 才在受保护的 `production` environment 审批后 SSH 部署 Server 并原子更新共享边缘 `sites/chat.caddy`。需要 Secrets `ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`；手动 CI 需先对同一 SHA 通过，发布不复用 CI 镜像。完整首次迁移、验证和回滚见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+- `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
 
 | 平台 | 产物 | 说明 |
 |---|---|---|
@@ -184,12 +189,12 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_ALLOWED_ORIGINS` | Tauri + 本地 Vite 来源 | 精确 CORS 允许来源（逗号分隔），不信任整个局域网 |
 | `XGRASS_MANAGE_TOKEN` | — | 本机父进程/管理员注入的受限管理凭据（仅管理 `/api/node/*`，不能聊天）；sidecar 由桌面父进程生成 |
 | `XGRASS_HARNESS_MASTER_KEY_FILE` | `<data_dir>/harness-master.key` | 节点 key 可逆加密密钥文件（与数据库分离） |
-| `XGRASS_SERVER_URL` | — | 显式启用节点向 Server 同步的地址；未设置/未登记不外发 |
+| `XGRASS_SERVER_URL` | — | 显式启用节点向 Server 同步的地址（生产 `https://chat-server.xgrass.top`）；未设置/未登记不外发 |
 | `XGRASS_SERVER_PORT` | `3100` | Server 监听端口（`--port` 优先） |
 | `XGRASS_SERVER_BIND` | `127.0.0.1` | Server 绑定地址；`--bind`/`ServerOptions.bind` 优先于环境变量，非空非法值启动失败（指明变量），Docker Compose 设为 `0.0.0.0` |
 | `XGRASS_SERVER_DATA_DIR` | `$XGRASS_HOME/server` | Server 独立数据目录（`server.db`、`server-master.key`） |
 | `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
-| `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` / `XGRASS_FRP_PUBLIC_SCHEME` | 未启用（`XGRASS_FRP_ENABLED=0`） | 实验性；固定 v0.72.1 互通门禁未通过，保持默认关闭，缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
+| `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` / `XGRASS_FRP_PUBLIC_SCHEME` | 未启用（`XGRASS_FRP_ENABLED=0`） | 实验性；固定 v0.72.1 互通门禁未通过，保持默认关闭；启用还需叠加 `compose.frp.yaml`、`FRP_IP` 与 `--profile frp`，缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
 | `XGRASS_FRPC_PATH` | 安装目录/`src-tauri/binaries` | Host 管理的 frpc 路径（可选能力，缺失不影响本地聊天） |
 | `XGRASS_UI_DIR` | `ui/dist` | Server 静态文件目录覆盖（Harness 仅 `--ui-dir` 显式兼容托管） |
 
@@ -200,7 +205,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 cargo run -p xgrass-host --bin xgrass-harness
 xgrass-harness keys list
 xgrass-harness keys copy                  # 本机受限管理显式复制默认/首个有效 key
-xgrass-harness enroll --server-url https://server.example.com --code xe_...
+xgrass-harness enroll --server-url https://chat-server.xgrass.top --code xe_...
 # 浏览器 UI 开发：终端 1 运行 Harness，终端 2 运行 Vite（/api、/v1 代理）
 pnpm --dir ui dev
 

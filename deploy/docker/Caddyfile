@@ -1,24 +1,17 @@
-# Caddy control-plane edge. Only the control domain is served here.
-# The site address comes from XGRASS_SITE_ADDRESS (production: control.example.com;
-# CI smoke tests use http://:80 to avoid ACME and public DNS).
-{$XGRASS_SITE_ADDRESS:control.example.com} {
-	@internal path /internal /internal/*
-	@health path /health
+# Smoke-only Caddy entrypoint (NOT used in production; production copies only
+# Caddyfile.site to the shared edge sites directory).
+# The existing Harness smoke client uses --network container:<caddy> and
+# http://localhost, which proxies only /v1/* to CHAT_UPSTREAM.
+
+import Caddyfile.site
+
+http://localhost {
+	@bare_api path /v1 /v1/
 	@api path /v1/*
-	@static {
-		method GET HEAD
-		not path /internal /internal/* /health /v1/*
-	}
 
 	route {
-		# Never expose the FRP plugin endpoint or the process health probe.
-		respond @internal 404
-		respond @health 404
-
-		reverse_proxy @api server:3100
-		reverse_proxy @static server:3100
-
-		# Anything else (other methods/paths) is rejected.
-		respond 405
+		respond @bare_api 404
+		reverse_proxy @api {$CHAT_UPSTREAM:xgrass-chat-server:3100}
+		respond 404
 	}
 }

@@ -42,6 +42,7 @@ src-tauri/icons/ios
 !**/*.example
 deploy/docker/.env.control
 deploy/docker/.env.node
+deploy/docker/.env.release
 
 # Certificates, private keys and local CA material
 certs

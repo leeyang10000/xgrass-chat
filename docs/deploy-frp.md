@@ -118,8 +118,10 @@ The following bare-metal steps remain for development/reference only. They do
 not be presented as a working public deployment until the gate above passes.
 
 1. DNS: `*.nodes.example.com` points at the frps host (or per-node CNAMEs
-   `xgrass-<id>.nodes.example.com`). Control domain points at the control-plane
-   HTTPS edge.
+   `xgrass-<id>.nodes.example.com`). Web (`chat.xgrass.top`) and API
+   (`chat-server.xgrass.top`) point at the shared HTTPS edge. Production defaults
+   to a single public IP with FRP disabled; the shared edge Caddy owns `*:443`,
+   so a second IP on the same host does not by itself resolve the 443 conflict.
 2. Certificates: each node's Harness binds TLS with a certificate valid for its
    issued node subdomain (for example via certbot DNS-01) on loopback; prefer a
    separate certificate/key per node and restrict key permissions:
@@ -159,19 +161,29 @@ not be presented as a working public deployment until the gate above passes.
    XGRASS_FRP_PUBLIC_SCHEME=https
    ```
    `XGRASS_FRP_ADDR` must be the public/reachable address nodes dial, not an
-   internal Compose DNS name. The two-IP/firewall rules and container commands
-   are in `docs/docker-deploy.md`.
-5. Server TLS/reverse proxy for `/v1/*` and the Web SPA uses a certificate for
-   the control-plane origin; WSS for Apps goes through the node's HTTPS origin
-   (long timeouts, buffering disabled for `/api/events` and `/apps/*`).
+   internal Compose DNS name. In Docker, experimental FRP host ports live only
+   in `deploy/docker/compose.frp.yaml` and still require `--profile frp` plus
+   `FRP_IP`; the default control stack needs no `FRP_IP` and exposes no host
+   ports. The shared edge Caddy listens on `*:443`, so do not change shared
+   port bindings or claim same-host two-IP coexistence; commands and rollback
+   rules are in `docs/docker-deploy.md`.
+5. Server TLS/reverse proxy uses separate Web (`chat.xgrass.top`) and API
+   (`chat-server.xgrass.top`) origins provided by the shared edge Caddy. The
+   Web site serves the bundled SPA and same-origin `/v1/*` (cookie/CSRF); the
+   API site serves only `/v1/*` and never falls back to SPA. WSS for Apps goes
+   through the node's HTTPS origin (long timeouts, buffering disabled for
+   `/api/events` and `/apps/*`).
 
 ## Verification status
 
-- Local container smoke (`scripts/docker-smoke.sh`) passes for non-root images,
+- Historical local container smoke (2026-12-19) passed for non-root images,
   binaries/versions, `frps verify`, `caddy validate`, independent compose
   config, edge rejections, invalid plugin Login rejection, volume persistence,
-  offline Harness 401 and enroll/status/start. Container startup and invalid
-  Login rejection do **not** prove plugin authentication or tunnel interop.
+  offline Harness 401 and enroll/status/start. The updated smoke (2026-12-20)
+  additionally checks the dual-domain `Caddyfile.site` through the smoke-only
+  HTTP Caddy and its compose config matrix; see `docs/release-acceptance.md`.
+  Container startup and invalid Login rejection do **not** prove plugin
+  authentication or tunnel interop.
 - Local fixed-version v0.72.1 isolated test above: **blocked/failed** at frps
   token verification and NewProxy `UserInfo` shape; public tunnel enablement is
   therefore **not recommended**.
