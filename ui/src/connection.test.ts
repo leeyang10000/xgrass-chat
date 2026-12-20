@@ -8,8 +8,11 @@ import {
   getConnectionGeneration,
   isLoopbackOrigin,
   managementTokenForActive,
+  lanCandidateFromConnection,
   mergeLanScan,
   normalizeNodeOrigin,
+  visibleLanRows,
+  visibleServerRows,
   parseLanNodes,
   parseLanTrusted,
   planCandidates,
@@ -284,6 +287,48 @@ test("LAN scan merge refreshes origins, tolerates one miss and keeps preserved r
   assert.equal(preserved.find((row) => row.id === "h_b")?.misses, 2);
 });
 
+test("LAN group keeps the connected node and saved nodes when mDNS is empty", () => {
+  const connection: NodeConnection = {
+    id: "h_lan",
+    label: "Xgrass Node",
+    origin: "https://192.168.1.2:3443",
+    token: "xg_remembered",
+    tokenKind: "api",
+    protocolVersion: 1,
+    capabilities: {},
+    local: false,
+    shell: "tauri",
+    manageToken: null,
+    source: "lan",
+  };
+  assert.equal(lanCandidateFromConnection(connection)?.id, "h_lan");
+  assert.equal(lanCandidateFromConnection({ ...connection, source: "sidecar" }), null);
+
+  const rows = visibleLanRows({
+    candidates: [],
+    connection,
+    saved: [
+      {
+        harnessId: "h_lan",
+        name: "Xgrass Node",
+        origin: "https://192.168.1.2:3443",
+        token: "xg_remembered",
+      },
+      {
+        harnessId: "h_other",
+        name: "Other",
+        origin: "https://192.168.1.9:3443",
+        token: "xg_other",
+      },
+    ],
+  });
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ["h_lan", "h_other"],
+  );
+  assert.equal(rows[0].origin, "https://192.168.1.2:3443");
+});
+
 test("re-applying the same connection identity keeps the generation", () => {
   const first: NodeConnection = {
     id: "h_local",
@@ -319,4 +364,20 @@ test("re-applying the same connection identity keeps the generation", () => {
   assert.equal(connectionIdentityEqual(first, switched.connection), false);
 
   setNodeConnection(null, "disconnect");
+});
+
+test("Server group hides this computer even when it is the only claimed device", () => {
+  const keys = [
+    { harness_id: "h_local", name: "这台电脑" },
+    { harness_id: "h_local", name: "duplicate" },
+    { harness_id: "", name: "missing" },
+    { harness_id: "h_office", name: "办公室" },
+  ];
+  const onlyLocal = visibleServerRows(keys.slice(0, 3), ["h_local", ""]);
+  assert.deepEqual(onlyLocal, []);
+  const rows = visibleServerRows(keys, ["h_local", ""]);
+  assert.deepEqual(
+    rows.map((row) => ({ id: row.key.harness_id, name: row.key.name })),
+    [{ id: "h_office", name: "办公室" }],
+  );
 });

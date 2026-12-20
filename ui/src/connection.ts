@@ -400,6 +400,88 @@ export interface LanScanRule {
  * existing nodes refresh name/origin, and nodes absent for `maxMisses`
  * consecutive rounds are dropped unless preserved.
  */
+/** A LAN connection stays in the group even when the current mDNS round missed it. */
+export function lanCandidateFromConnection(
+  connection: NodeConnection | null | undefined,
+): LanCandidateState | null {
+  if (!connection || connection.source !== "lan") return null;
+  const id = connection.id.trim();
+  const origin = connection.origin.trim();
+  if (!id || !origin) return null;
+  return {
+    id,
+    name: connection.label.trim() || origin,
+    version: "",
+    origin,
+    misses: 0,
+  };
+}
+
+export interface ServerDeviceRow<T extends { harness_id?: string | null }> {
+  key: T;
+}
+
+/**
+ * Account devices shown under Server. This computer is listed in 「这台电脑」
+ * and is omitted here even when it is the only claimed node.
+ */
+export function visibleServerRows<T extends { harness_id?: string | null }>(
+  keys: readonly T[],
+  localIds: Iterable<string | null | undefined>,
+): ServerDeviceRow<T>[] {
+  const local = new Set<string>();
+  for (const id of localIds) {
+    const trimmed = id?.trim();
+    if (trimmed) local.add(trimmed);
+  }
+  const seen = new Set<string>();
+  const rows: ServerDeviceRow<T>[] = [];
+  for (const key of keys) {
+    const id = key.harness_id?.trim();
+    if (!id || local.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ key });
+  }
+  return rows;
+}
+
+export function lanCandidateFromSaved(node: SavedLanNode): LanCandidateState {
+  return {
+    id: node.harnessId,
+    name: node.name.trim() || node.origin,
+    version: "",
+    origin: node.origin,
+    misses: 0,
+  };
+}
+
+/**
+ * LAN group rows: the live connection first, then this scan, then remembered
+ * nodes that mDNS has not advertised yet.
+ */
+export function visibleLanRows(input: {
+  candidates: LanCandidateState[];
+  connection?: NodeConnection | null;
+  saved?: readonly SavedLanNode[];
+  sidecarId?: string | null;
+  sidecarOrigin?: string | null;
+}): LanCandidateState[] {
+  const seen = new Set<string>();
+  const rows: LanCandidateState[] = [];
+  const take = (row: LanCandidateState) => {
+    if (!row.id || !row.origin) return;
+    if (row.id === input.sidecarId || row.origin === input.sidecarOrigin) return;
+    if (seen.has(row.id)) return;
+    seen.add(row.id);
+    rows.push(row);
+  };
+  const connected = lanCandidateFromConnection(input.connection ?? null);
+  if (connected) take(connected);
+  for (const candidate of input.candidates) take(candidate);
+  for (const saved of input.saved ?? []) take(lanCandidateFromSaved(saved));
+  return rows;
+}
+
 export function mergeLanScan(
   existing: LanCandidateState[],
   discovered: Array<{ id: string; name: string; version: string; origin: string }>,

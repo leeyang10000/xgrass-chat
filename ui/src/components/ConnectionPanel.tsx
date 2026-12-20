@@ -40,10 +40,13 @@ import {
   findLanNode,
   forgetLanNode,
   isLoopbackOrigin,
+  lanCandidateFromConnection,
   mergeLanScan,
   normalizeNodeOrigin,
   planCandidates,
   upsertLanNode,
+  visibleLanRows,
+  visibleServerRows,
   withLanTrusted,
   type ConnectionCandidate,
   type LanCandidateState,
@@ -83,6 +86,9 @@ export interface ConnectionPanelProps {
 }
 
 type DialogKind = "local" | "manual" | "server" | "keys" | "lanKey" | "lanCert" | null;
+
+/** While signed in and the panel is open, refresh the account device list. */
+const SERVER_KEYS_POLL_MS = 10_000;
 
 interface ManualNode {
   id: string;
@@ -260,6 +266,8 @@ export function ConnectionPanel({
   const [serverNotice, setServerNotice] = useState<string | null>(null);
   const [claimInput, setClaimInput] = useState("");
   const [claimedKeys, setClaimedKeys] = useState<ClaimedKey[]>([]);
+  const [serverKeysRefreshing, setServerKeysRefreshing] = useState(false);
+  const [serverKeysError, setServerKeysError] = useState<string | null>(null);
   const [enrollCode, setEnrollCode] = useState("");
   const [enrollName, setEnrollName] = useState("");
   const [enrollBusy, setEnrollBusy] = useState(false);
@@ -288,8 +296,12 @@ export function ConnectionPanel({
   const lanKeyTargetRef = useRef<LanDialogTarget | null>(null);
   const lanVerifyCacheRef = useRef(new Map<string, LanVerifyResult>());
   const lanScanNowRef = useRef<(() => void) | null>(null);
+  const serverKeysRefreshNowRef = useRef<(() => void) | null>(null);
+  const serverKeysSyncGen = useRef(0);
+  const serverKeysSyncInFlight = useRef(false);
   const connectingRowRef = useRef<string | null>(null);
   const sidecarInfoRef = useRef<SidecarInfo | null>(null);
+  const connectionRef = useRef<NodeConnection | null>(connection);
 
   useEffect(() => transport.subscribeConnection(setConnection), []);
   useEffect(() => subscribeSidecarConnectionState(setSidecarState), []);
@@ -297,6 +309,7 @@ export function ConnectionPanel({
   const sidecarInfo: SidecarInfo | null = sidecarState.info;
   connectingRowRef.current = connectingRow;
   sidecarInfoRef.current = sidecarInfo;
+  connectionRef.current = connection;
   lanCandidatesRef.current = lanCandidates;
   lanNodesRef.current = lanNodes;
   lanTrustedRef.current = lanTrusted;
@@ -312,40 +325,42 @@ export function ConnectionPanel({
     sidecarInfo?.status === "already_running" ||
     Boolean(sidecarState.error?.includes("already_running"));
 
-  const serverRows = useMemo(() => {
-    const localIds = new Set<string>();
-    if (sidecarInfo?.harness_id) localIds.add(sidecarInfo.harness_id);
-    if (nodeStatus?.harness_id) localIds.add(nodeStatus.harness_id);
-    if (connection?.local && connection.id) localIds.add(connection.id);
-    const seen = new Set<string>();
-    const rows: ClaimedKey[] = [];
-    for (const key of claimedKeys) {
-      if (!key.harness_id) continue;
-      if (localIds.has(key.harness_id) || seen.has(key.harness_id)) continue;
-      seen.add(key.harness_id);
-      rows.push(key);
-    }
-    return rows;
+  const localHarnessIds = useMemo(() => {
+    const ids: Array<string | null | undefined> = [
+      sidecarInfo?.harness_id,
+      nodeStatus?.harness_id,
+    ];
+    if (connection?.local) ids.push(connection.id);
+    return ids;
   }, [
-    claimedKeys,
     connection?.id,
     connection?.local,
     nodeStatus?.harness_id,
     sidecarInfo?.harness_id,
   ]);
 
+  const serverRows = useMemo(
+    () => visibleServerRows(claimedKeys, localHarnessIds),
+    [claimedKeys, localHarnessIds],
+  );
+
   const lanVisible = useMemo(() => {
     if (!isTauri) return [];
-    const seen = new Set<string>();
-    return lanCandidates.filter((candidate) => {
-      if (!candidate.id || !candidate.origin) return false;
-      if (candidate.id === sidecarInfo?.harness_id) return false;
-      if (candidate.origin === sidecarInfo?.origin) return false;
-      if (seen.has(candidate.id)) return false;
-      seen.add(candidate.id);
-      return true;
+    return visibleLanRows({
+      candidates: lanCandidates,
+      connection,
+      saved: lanNodes,
+      sidecarId: sidecarInfo?.harness_id,
+      sidecarOrigin: sidecarInfo?.origin,
     });
-  }, [isTauri, lanCandidates, sidecarInfo?.harness_id, sidecarInfo?.origin]);
+  }, [
+    isTauri,
+    lanCandidates,
+    connection,
+    lanNodes,
+    sidecarInfo?.harness_id,
+    sidecarInfo?.origin,
+  ]);
 
   // The panel is the connection gate only when blocking; Escape dismisses a
   // nested dialog first, then (non-blocking) the panel itself.
@@ -422,8 +437,10 @@ export function ConnectionPanel({
     if (!open || !isTauri) return;
     let disposed = false;
     let inFlight = false;
-    lanCandidatesRef.current = [];
-    setLanCandidates([]);
+    const seed = lanCandidateFromConnection(connectionRef.current);
+    const seeded = seed ? [seed] : [];
+    lanCandidatesRef.current = seeded;
+    setLanCandidates(seeded);
     setLanScanning(false);
     const run = async () => {
       if (disposed || inFlight) return;
@@ -445,6 +462,10 @@ export function ConnectionPanel({
           if (active?.startsWith("lan:")) preserveIds.push(active.slice(4));
           const target = lanKeyTargetRef.current;
           if (target) preserveIds.push(target.harnessId);
+          const connected = connectionRef.current;
+          if (connected?.source === "lan" && connected.id) {
+            preserveIds.push(connected.id);
+          }
           const next = mergeLanScan(current, filtered, {
             preserveIds,
             maxMisses: 2,
@@ -565,6 +586,82 @@ export function ConnectionPanel({
       useCookies: true,
     });
   }, [isTauri, releaseServer, serverUrl, serverBearer, serverCsrf]);
+
+  const fetchClaimedKeys = useCallback(async () => {
+    const keys = await serverClient().listKeys();
+    setClaimedKeys(keys.keys ?? []);
+  }, [serverClient]);
+
+  const forgetServerSession = useCallback(async () => {
+    setServerUser(null);
+    setServerBearer(null);
+    setServerCsrf(null);
+    setClaimedKeys([]);
+    setServerKeysError(null);
+    setServerKeysRefreshing(false);
+    if (isTauri) {
+      await desktop.secureStoreDelete("server_session").catch(() => {});
+    }
+  }, [isTauri]);
+
+  const syncServerDevices = useCallback(
+    async (fromUser = false): Promise<string | null> => {
+      if (serverKeysSyncInFlight.current && !fromUser) return null;
+      const gen = ++serverKeysSyncGen.current;
+      serverKeysSyncInFlight.current = true;
+      setServerKeysRefreshing(true);
+      if (fromUser) setServerKeysError(null);
+      const started = Date.now();
+      let errorMessage: string | null = null;
+      try {
+        await fetchClaimedKeys();
+        if (gen === serverKeysSyncGen.current) setServerKeysError(null);
+      } catch (error) {
+        if (gen === serverKeysSyncGen.current) {
+          if (error instanceof ServerClientError && error.status === 401) {
+            await forgetServerSession();
+          } else if (fromUser) {
+            errorMessage = describeServerError(error);
+            setServerKeysError(errorMessage);
+          }
+        }
+      } finally {
+        if (gen === serverKeysSyncGen.current) {
+          const remain = Math.max(0, 400 - (Date.now() - started));
+          if (remain > 0) {
+            await new Promise<void>((resolve) => {
+              window.setTimeout(resolve, remain);
+            });
+          }
+          if (gen === serverKeysSyncGen.current) {
+            serverKeysSyncInFlight.current = false;
+            setServerKeysRefreshing(false);
+          }
+        }
+      }
+      return errorMessage;
+    },
+    [fetchClaimedKeys, forgetServerSession],
+  );
+
+  // Keep the Server device list current while the panel is open.
+  useEffect(() => {
+    if (!open || !serverUser) {
+      serverKeysRefreshNowRef.current = null;
+      return;
+    }
+    serverKeysRefreshNowRef.current = () => {
+      void syncServerDevices(true);
+    };
+    void syncServerDevices(false);
+    const interval = window.setInterval(() => {
+      void syncServerDevices(false);
+    }, SERVER_KEYS_POLL_MS);
+    return () => {
+      serverKeysRefreshNowRef.current = null;
+      window.clearInterval(interval);
+    };
+  }, [open, serverUser, syncServerDevices]);
 
   const loadLocalNode = useCallback(async (): Promise<NodeStatusResponse | null> => {
     if (!connection?.local) return null;
@@ -1307,19 +1404,9 @@ export function ConnectionPanel({
     setServerError(null);
     setServerNotice(null);
     try {
-      const client = serverClient();
-      const keys = await client.listKeys();
-      setClaimedKeys(keys.keys ?? []);
-      if (closeAfter) setDialog(null);
-    } catch (error) {
-      setServerError(describeServerError(error));
-      if (error instanceof ServerClientError && error.status === 401) {
-        setServerUser(null);
-        if (isTauri) {
-          setServerBearer(null);
-          await desktop.secureStoreDelete("server_session").catch(() => {});
-        }
-      }
+      const error = await syncServerDevices(true);
+      if (error) setServerError(error);
+      else if (closeAfter) setDialog(null);
     } finally {
       setServerBusy(false);
     }
@@ -2784,7 +2871,18 @@ export function ConnectionPanel({
 
         <section className="connection-group">
           <div className="connection-group-head">
-            <h3 className="connection-group-title">{L("登录 Server", "Sign in to Server")}</h3>
+            <div className="connection-group-heading">
+              <h3 className="connection-group-title">{L("登录 Server", "Sign in to Server")}</h3>
+              {serverUser && serverKeysRefreshing ? (
+                <span
+                  className="connection-scan-spinner"
+                  aria-label={L("正在同步设备", "Syncing devices")}
+                  title={L("正在同步 Server 设备", "Syncing Server devices")}
+                >
+                  <LoaderCircle size={13} className="connection-spin" />
+                </span>
+              ) : null}
+            </div>
             <div className="connection-group-actions">
               {serverUser ? (
                 <>
@@ -2803,10 +2901,30 @@ export function ConnectionPanel({
               ) : null}
               <InfoTip
                 text={L(
-                  "登录后列出该账号下的其他电脑；添加时会把这台电脑登记到 Server 并自动同步默认 key。",
-                  "Sign in to see other computers on this account; adding enrolls this computer and syncs its default key automatically.",
+                  "登录后列出该账号下的其他电脑；本机显示在「这台电脑」。添加时会把这台电脑登记到 Server 并自动同步默认 key。",
+                  "Sign in to see other computers on this account; this computer stays under This computer. Adding enrolls it and syncs its default key automatically.",
                 )}
               />
+              {serverUser ? (
+                <button
+                  type="button"
+                  className="connection-icon-btn"
+                  aria-label={L("立即刷新 Server 设备", "Refresh Server devices now")}
+                  title={L("立即刷新", "Refresh")}
+                  onClick={() => {
+                    if (serverKeysRefreshNowRef.current) {
+                      serverKeysRefreshNowRef.current();
+                      return;
+                    }
+                    void syncServerDevices(true);
+                  }}
+                >
+                  <RefreshCw
+                    size={14}
+                    className={serverKeysRefreshing ? "connection-spin" : undefined}
+                  />
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="connection-icon-btn"
@@ -2819,7 +2937,7 @@ export function ConnectionPanel({
             </div>
           </div>
           <ul className="connection-device-list">
-            {serverRows.map((key) => {
+            {serverRows.map(({ key }) => {
               const active = Boolean(
                 connection &&
                   connection.id === key.harness_id &&
@@ -2852,9 +2970,16 @@ export function ConnectionPanel({
               );
             })}
             {serverRows.length === 0 ? (
-              <li className="connection-empty">{L("暂无设备", "No devices")}</li>
+              <li className="connection-empty">
+                {serverUser
+                  ? L("暂无其他设备", "No other devices")
+                  : L("暂无设备", "No devices")}
+              </li>
             ) : null}
           </ul>
+          {serverKeysError ? (
+            <div className="connection-error">{serverKeysError}</div>
+          ) : null}
         </section>
       </div>
     </div>
