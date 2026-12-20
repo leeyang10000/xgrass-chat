@@ -306,9 +306,25 @@ impl TabOwner {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabController {
+    Agent,
+    User,
+}
+
+impl TabController {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::User => "user",
+        }
+    }
+}
+
 struct TabRecord {
     id: String,
     owner: TabOwner,
+    controller: TabController,
     instance: InstanceKind,
     context_id: Option<String>,
     target_id: String,
@@ -325,6 +341,7 @@ impl TabRecord {
         json!({
             "id": self.id,
             "owner": self.owner.as_str(),
+            "controller": self.controller.as_str(),
             "taskId": self.owner.task_id(),
             "title": self.title,
             "url": self.url,
@@ -634,6 +651,7 @@ impl AppBrowserHost for BrowserHost {
                     .map(|tab| TabRecord {
                         id: tab.id.clone(),
                         owner: tab.owner,
+                        controller: tab.controller,
                         instance: tab.instance,
                         context_id: tab.context_id.clone(),
                         target_id: tab.target_id.clone(),
@@ -1478,9 +1496,14 @@ pub(crate) async fn create_tab_inner(
         .call(Some(&session_id), "Page.enable", json!({}))
         .await;
     let tab_id = format!("tab-{}", uuid::Uuid::new_v4().simple());
+    let controller = match owner {
+        TabOwner::User => TabController::User,
+        TabOwner::Worker(_) => TabController::Agent,
+    };
     let tab = TabRecord {
         id: tab_id.clone(),
         owner,
+        controller,
         instance: kind,
         context_id,
         target_id,
@@ -1520,6 +1543,7 @@ pub(crate) async fn create_tab_inner(
     Ok(json!({
         "id": tab_id,
         "owner": owner.as_str(),
+        "controller": controller.as_str(),
         "taskId": owner.task_id(),
         "title": "",
         "url": url,
@@ -2072,6 +2096,38 @@ pub(crate) async fn ensure_origin_consent(
 // ---------------------------------------------------------------------------
 // UI stream subscription
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityPreset {
+    Smooth,
+    Balanced,
+    Sharp,
+}
+
+impl QualityPreset {
+    fn jpeg_quality(self) -> u32 {
+        match self {
+            Self::Smooth => 50,
+            Self::Balanced => 80,
+            Self::Sharp => 92,
+        }
+    }
+
+    fn every_nth_frame(self) -> u32 {
+        match self {
+            Self::Smooth => 2,
+            Self::Balanced | Self::Sharp => 1,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Balanced => "balanced",
+            Self::Sharp => "sharp",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveSub {
     tab_id: String,
@@ -2081,7 +2137,16 @@ struct ActiveSub {
     width: f64,
     height: f64,
     dpr: f64,
+    quality: QualityPreset,
     seq: u64,
+}
+
+fn parse_quality(msg: &Value) -> QualityPreset {
+    match msg.get("quality").and_then(Value::as_str) {
+        Some("smooth") => QualityPreset::Smooth,
+        Some("sharp") => QualityPreset::Sharp,
+        _ => QualityPreset::Balanced,
+    }
 }
 
 fn parse_viewport(msg: &Value) -> Result<(f64, f64, f64), String> {
@@ -2127,6 +2192,7 @@ async fn start_screencast(
     width: f64,
     height: f64,
     dpr: f64,
+    quality: QualityPreset,
 ) -> Result<(), CdpError> {
     // Restarting (resize / reselect) must stop the previous screencast first;
     // a second Page.startScreencast while active is rejected by Chromium.
@@ -2166,10 +2232,10 @@ async fn start_screencast(
             "Page.startScreencast",
             json!({
                 "format": "jpeg",
-                "quality": 70,
+                "quality": quality.jpeg_quality(),
                 "maxWidth": (width * dpr).round().max(1.0) as u32,
                 "maxHeight": (height * dpr).round().max(1.0) as u32,
-                "everyNthFrame": 1,
+                "everyNthFrame": quality.every_nth_frame(),
             }),
         )
         .await
@@ -2283,6 +2349,7 @@ async fn setup_subscription(
     width: f64,
     height: f64,
     dpr: f64,
+    quality: QualityPreset,
 ) {
     let tab_info = {
         let state = inner.state.lock().expect("host state");
@@ -2320,7 +2387,7 @@ async fn setup_subscription(
         }
     }
     if let Err(error) =
-        start_screencast(&instance, &session_id, &target_id, width, height, dpr).await
+        start_screencast(&instance, &session_id, &target_id, width, height, dpr, quality).await
     {
         send_event(
             outbound,
@@ -2337,6 +2404,7 @@ async fn setup_subscription(
         width,
         height,
         dpr,
+        quality,
         seq: next_seq,
     });
     send_event(
@@ -2348,6 +2416,7 @@ async fn setup_subscription(
             "width": width,
             "height": height,
             "dpr": dpr,
+            "quality": quality.as_str(),
         }),
     )
     .await;
@@ -2378,7 +2447,17 @@ async fn handle_client_message(
                     return;
                 }
             };
-            setup_subscription(inner, outbound, active, tab_id, width, height, dpr).await;
+            setup_subscription(
+                inner,
+                outbound,
+                active,
+                tab_id,
+                width,
+                height,
+                dpr,
+                parse_quality(&msg),
+            )
+            .await;
         }
         "resize" => {
             let Some(current) = active.clone() else {
@@ -2401,6 +2480,11 @@ async fn handle_client_message(
                 return;
             };
             let seq = current.seq + 1;
+            let quality = if msg.get("quality").is_some() {
+                parse_quality(&msg)
+            } else {
+                current.quality
+            };
             if let Err(error) = start_screencast(
                 &instance,
                 &current.session_id,
@@ -2408,6 +2492,7 @@ async fn handle_client_message(
                 width,
                 height,
                 dpr,
+                quality,
             )
             .await
             {
@@ -2418,12 +2503,52 @@ async fn handle_client_message(
                 width,
                 height,
                 dpr,
+                quality,
                 seq,
                 ..current.clone()
             });
             send_event(
                 outbound,
-                json!({ "type": "subscribed", "tabId": current.tab_id, "seq": seq, "width": width, "height": height, "dpr": dpr }),
+                json!({ "type": "subscribed", "tabId": current.tab_id, "seq": seq, "width": width, "height": height, "dpr": dpr, "quality": quality.as_str() }),
+            )
+            .await;
+        }
+        "takeControl" | "releaseControl" => {
+            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
+                send_event(
+                    outbound,
+                    json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": format!("{kind} requires tabId") }),
+                )
+                .await;
+                return;
+            };
+            let controller = if kind == "takeControl" {
+                TabController::User
+            } else {
+                TabController::Agent
+            };
+            let updated = {
+                let mut state = inner.state.lock().expect("host state");
+                match state.tabs.get_mut(tab_id) {
+                    Some(tab) if matches!(tab.owner, TabOwner::Worker(_)) => {
+                        tab.controller = controller;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !updated {
+                send_event(
+                    outbound,
+                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab not found" }),
+                )
+                .await;
+                return;
+            }
+            send_tabs(inner, outbound).await;
+            send_event(
+                outbound,
+                json!({ "type": "control", "tabId": tab_id, "controller": controller.as_str() }),
             )
             .await;
         }
@@ -2470,6 +2595,16 @@ async fn dispatch_input(
     kind: &str,
     msg: &Value,
 ) {
+    // User input is watch-only while an Agent controls its own tab; the UI
+    // overlay is defense in depth. User tabs are never gated here.
+    {
+        let state = inner.state.lock().expect("host state");
+        if let Some(tab) = state.tabs.get(&active.tab_id) {
+            if matches!(tab.owner, TabOwner::Worker(_)) && tab.controller != TabController::User {
+                return;
+            }
+        }
+    }
     let session = active.session_id.as_str();
     let error = |code: &str, message: String| {
         let outbound = outbound.clone();
@@ -2769,6 +2904,53 @@ async fn dispatch_input(
     }
 }
 
+/// Collapse bursts of stream input that arrive while one CDP call is in
+/// flight: consecutive `mouseMoved` events keep only the last position and
+/// consecutive wheel events sum their deltas. Never crosses a different
+/// message type or a press/release boundary.
+pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+        let is_move = kind == "pointer"
+            && msg.get("event").and_then(Value::as_str) == Some("mouseMoved");
+        if is_move
+            && out.last().is_some_and(|last| {
+                last.get("type").and_then(Value::as_str) == Some("pointer")
+                    && last.get("event").and_then(Value::as_str) == Some("mouseMoved")
+            })
+        {
+            *out.last_mut().expect("checked") = msg;
+            continue;
+        }
+        if kind == "wheel"
+            && out
+                .last()
+                .is_some_and(|last| last.get("type").and_then(Value::as_str) == Some("wheel"))
+        {
+            let last = out.last_mut().expect("checked");
+            let delta_x = last.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0)
+                + msg.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
+            let delta_y = last.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0)
+                + msg.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
+            let mut merged = last.clone();
+            if let Some(object) = merged.as_object_mut() {
+                object.insert("deltaX".into(), json!(delta_x));
+                object.insert("deltaY".into(), json!(delta_y));
+                for field in ["x", "y", "seq"] {
+                    if let Some(value) = msg.get(field) {
+                        object.insert(field.into(), value.clone());
+                    }
+                }
+            }
+            *last = merged;
+            continue;
+        }
+        out.push(msg);
+    }
+    out
+}
+
 async fn subscription_loop(
     inner: Arc<HostInner>,
     _app_key: String,
@@ -2782,10 +2964,15 @@ async fn subscription_loop(
     send_event(&outbound, json!({ "type": "stream_open" })).await;
     loop {
         tokio::select! {
-            biased;
             msg = inbound.recv() => {
-                let Some(msg) = msg else { break };
-                handle_client_message(&inner, &outbound, &mut active, msg).await;
+                let Some(first) = msg else { break };
+                let mut batch = vec![first];
+                while let Ok(next) = inbound.try_recv() {
+                    batch.push(next);
+                }
+                for msg in coalesce_stream_messages(batch) {
+                    handle_client_message(&inner, &outbound, &mut active, msg).await;
+                }
             }
             event = host_rx.recv() => {
                 match event {
@@ -2920,6 +3107,28 @@ pub(crate) fn worker_tab(
     Ok(snapshot_of(tab))
 }
 
+fn require_worker_input_control(
+    inner: &Arc<HostInner>,
+    task_id: i64,
+    tab_id: &str,
+) -> Result<(), AppError> {
+    let state = inner.state.lock().expect("host state");
+    let tab = state
+        .tabs
+        .get(tab_id)
+        .ok_or_else(|| AppError::new(codes::TAB_NOT_FOUND, "browser tab not found"))?;
+    if tab.owner != TabOwner::Worker(task_id) {
+        return Err(AppError::new(codes::TAB_NOT_FOUND, "browser tab not found"));
+    }
+    if tab.controller == TabController::User {
+        return Err(AppError::new(
+            "USER_CONTROLLING",
+            "The user took control of this tab; wait until they return it.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn origin_preapproved(inner: &Arc<HostInner>, task_id: i64, url: &str) -> bool {
     let Some(origin) = origin_of(url) else {
         return url == "about:blank";
@@ -3050,6 +3259,7 @@ pub(crate) async fn worker_navigate(
     tab_id: &str,
     raw_url: &str,
 ) -> Result<Value, AppError> {
+    require_worker_input_control(&host.inner, task_id, tab_id)?;
     let snap = worker_tab(&host.inner, task_id, tab_id)?;
     let instance = {
         let state = host.inner.state.lock().expect("host state");
@@ -3342,6 +3552,7 @@ pub(crate) async fn worker_click_ref(
     document: Option<&str>,
     reference: &str,
 ) -> Result<Value, AppError> {
+    require_worker_input_control(&host.inner, task_id, tab_id)?;
     let (snap, backend) = resolve_ref(host, task_id, tab_id, document, reference)?;
     let instance = {
         let state = host.inner.state.lock().expect("host state");
@@ -3382,6 +3593,7 @@ pub(crate) async fn worker_type_ref(
     text: &str,
     submit: bool,
 ) -> Result<Value, AppError> {
+    require_worker_input_control(&host.inner, task_id, tab_id)?;
     if text.len() > 16_384 {
         return Err(AppError::new(codes::VALIDATION, "text is too long"));
     }
@@ -3796,6 +4008,146 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         host.fail_pending_for(7);
         let cancelled = waiter.await.unwrap().unwrap_err();
         assert_eq!(cancelled.error.unwrap().code, "USER_DENIED");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn stream_pointer(event: &str, x: f64, y: f64) -> Value {
+        json!({ "type": "pointer", "event": event, "x": x, "y": y, "button": "left", "seq": 1 })
+    }
+
+    fn stream_wheel(delta_x: f64, delta_y: f64, x: f64, y: f64) -> Value {
+        json!({ "type": "wheel", "deltaX": delta_x, "deltaY": delta_y, "x": x, "y": y, "seq": 7 })
+    }
+
+    #[test]
+    fn coalesce_stream_messages_keeps_last_move_and_sums_wheels() {
+        let mut batch = Vec::new();
+        for i in 0..10 {
+            batch.push(stream_pointer("mouseMoved", i as f64, i as f64));
+        }
+        batch.push(stream_pointer("mousePressed", 10.0, 10.0));
+        let merged = coalesce_stream_messages(batch);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["x"], 9.0);
+        assert_eq!(merged[1]["event"], "mousePressed");
+
+        let wheels = coalesce_stream_messages(vec![
+            stream_wheel(1.0, 2.0, 1.0, 1.0),
+            stream_wheel(3.5, -0.5, 2.0, 3.0),
+            stream_wheel(-1.0, 4.0, 4.0, 5.0),
+        ]);
+        assert_eq!(wheels.len(), 1);
+        assert_eq!(wheels[0]["deltaX"], 3.5);
+        assert_eq!(wheels[0]["deltaY"], 5.5);
+        assert_eq!(wheels[0]["x"], 4.0);
+        assert_eq!(wheels[0]["y"], 5.0);
+
+        let separated = coalesce_stream_messages(vec![
+            stream_pointer("mouseMoved", 1.0, 1.0),
+            stream_wheel(0.0, 10.0, 1.0, 1.0),
+            stream_pointer("mouseMoved", 2.0, 2.0),
+        ]);
+        assert_eq!(separated.len(), 3);
+
+        let released_boundary = coalesce_stream_messages(vec![
+            stream_pointer("mouseMoved", 1.0, 1.0),
+            stream_pointer("mousePressed", 1.0, 1.0),
+            stream_pointer("mouseReleased", 1.0, 1.0),
+            stream_pointer("mouseMoved", 2.0, 2.0),
+            stream_pointer("mouseMoved", 3.0, 3.0),
+        ]);
+        assert_eq!(released_boundary.len(), 4);
+        assert_eq!(released_boundary[3]["x"], 3.0);
+
+        let quality = parse_quality(&json!({}));
+        assert_eq!(quality, QualityPreset::Balanced);
+        assert_eq!((quality.jpeg_quality(), quality.every_nth_frame()), (80, 1));
+        assert_eq!(
+            parse_quality(&json!({ "quality": "smooth" })),
+            QualityPreset::Smooth
+        );
+        assert_eq!(QualityPreset::Smooth.every_nth_frame(), 2);
+        assert_eq!(
+            parse_quality(&json!({ "quality": "sharp" })).jpeg_quality(),
+            92
+        );
+        assert_eq!(
+            parse_quality(&json!({ "quality": "bogus" })),
+            QualityPreset::Balanced
+        );
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn USER_CONTROLLING_blocks_worker_input_until_user_returns_control() {
+        let root = temp_dir("control");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let (events, _) = broadcast::channel::<ChatEvent>(16);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+        let inner = host.inner();
+        let tab = |id: &str, owner: TabOwner, controller: TabController| TabRecord {
+            id: id.to_string(),
+            owner,
+            controller,
+            instance: InstanceKind::Worker,
+            context_id: None,
+            target_id: format!("target-{id}"),
+            session_id: format!("session-{id}"),
+            url: "about:blank".into(),
+            title: String::new(),
+            doc_version: 1,
+            refs: HashMap::new(),
+            last_ref_seq: 0,
+        };
+        {
+            let mut state = inner.state.lock().expect("host state");
+            state.tabs.insert(
+                "tab-worker".into(),
+                tab("tab-worker", TabOwner::Worker(7), TabController::Agent),
+            );
+            state.tabs.insert(
+                "tab-user".into(),
+                tab("tab-user", TabOwner::User, TabController::User),
+            );
+        }
+        assert!(require_worker_input_control(&inner, 7, "tab-worker").is_ok());
+        for (task_id, tab_id) in [(7, "tab-user"), (7, "missing"), (8, "tab-worker")] {
+            let error = require_worker_input_control(&inner, task_id, tab_id).unwrap_err();
+            assert_eq!(error.code, codes::TAB_NOT_FOUND);
+        }
+        inner
+            .state
+            .lock()
+            .expect("host state")
+            .tabs
+            .get_mut("tab-worker")
+            .expect("worker tab")
+            .controller = TabController::User;
+        let error = require_worker_input_control(&inner, 7, "tab-worker").unwrap_err();
+        assert_eq!(error.code, "USER_CONTROLLING");
+        assert!(error.message.contains("took control"));
+        inner
+            .state
+            .lock()
+            .expect("host state")
+            .tabs
+            .get_mut("tab-worker")
+            .expect("worker tab")
+            .controller = TabController::Agent;
+        assert!(require_worker_input_control(&inner, 7, "tab-worker").is_ok());
+        let json = inner
+            .state
+            .lock()
+            .expect("host state")
+            .tabs
+            .get("tab-worker")
+            .expect("worker tab")
+            .json();
+        assert_eq!(json["controller"], "agent");
         let _ = std::fs::remove_dir_all(root);
     }
 }

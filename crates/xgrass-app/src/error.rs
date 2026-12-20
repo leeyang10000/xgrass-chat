@@ -40,6 +40,7 @@ pub mod codes {
     pub const STALE_REF: &str = "stale_ref";
     pub const STALE_SUBSCRIPTION: &str = "stale_subscription";
     pub const USER_DENIED: &str = "user_denied";
+    pub const USER_CONTROLLING: &str = "user_controlling";
     pub const BROWSER_NOT_INSTALLED: &str = "browser_not_installed";
     pub const BROWSER_START_TIMEOUT: &str = "browser_start_timeout";
     pub const BROWSER_BUSY: &str = "browser_busy";

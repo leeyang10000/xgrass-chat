@@ -157,7 +157,7 @@ fn capability_prompt(settings: &Settings, class: &ClassRecord) -> String {
              - Only use the Browser for a login, clicking, a multi-step form, or a page `web_fetch` cannot render. A plain article or lookup stays on `web_fetch`.\n\
              - Browser tools are the host MCP tools `mcp__app-browser-browser__create`, `list`, `navigate`, `snapshot`, `click`, `type`, `close` and `screenshot`. They are provided directly when the setting is on, your class opted in with the `browser` tool, and the Browser app is running; no `load_tools` step is needed.\n\
              - Every tool except `create` and `list` requires an explicit `tabId`. `list` shows only this task's Agent tabs; user tabs and other tasks' tabs are never visible and guessing another tab id fails with `TAB_NOT_FOUND`. At most two worker tasks can hold live browser tabs at once (`BROWSER_BUSY` beyond that).\n\
-             - Agent tabs are visible to the user, who can watch, type into or close them; anything typed in an Agent tab may be read by this task. User tabs stay private.\n",
+             - Agent tabs are visible to the user, who can watch or close them; anything typed in an Agent tab may be read by this task. The agent controls an Agent tab until the user takes control. While the user controls that tab, `click`, `type` and `navigate` fail with `USER_CONTROLLING` until the user returns control; `snapshot` and `screenshot` still work. User tabs stay private.\n",
         );
         if settings.browser_persist_login() {
             browser.push_str(
@@ -2683,6 +2683,11 @@ mod tests {
         assert!(prompt.contains("share site accounts"), "{prompt}");
         assert!(
             prompt.contains("Agent tabs are visible to the user"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("USER_CONTROLLING"), "{prompt}");
+        assert!(
+            prompt.contains("snapshot` and `screenshot` still work"),
             "{prompt}"
         );
         assert!(

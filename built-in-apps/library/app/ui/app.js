@@ -146,7 +146,8 @@
   }
 
   var access = Lib.parseAccessHash(window.location.hash, "libraryAccess");
-  var apiBase = "../library";
+  var apiBase = Lib.hostCapabilityBase(window.location.pathname, "library");
+  var focusUrl = Lib.hostFocusPath(window.location.pathname);
   var state = {
     tab: "kb",
     kbOffset: 0,
@@ -686,7 +687,7 @@
 
   function pollFocus() {
     if (!access) return;
-    var url = "../focus" + Lib.buildQuery({ after: state.focusSeq, wait: 20000 });
+    var url = focusUrl + Lib.buildQuery({ after: state.focusSeq, wait: 20000 });
     fetch(url, { method: "GET", headers: { "x-library-access": access }, cache: "no-store" })
       .then(function (response) {
         if (!response.ok) throw new Error("focus poll failed");

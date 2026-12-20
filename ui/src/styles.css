@@ -588,8 +588,10 @@ html.dialog-open .topbar {
 .dialog-card {
   display: flex;
   flex-direction: column;
-  width: min(92vw, 44rem);
-  height: min(86dvh, 32rem);
+  width: clamp(40rem, 72vw, 56rem);
+  height: clamp(28rem, 86dvh, 48rem);
+  max-width: calc(100vw - 48px);
+  max-height: calc(100dvh - 48px);
   overflow: hidden;
   border: 0.5px solid var(--border);
   border-radius: 18px;
@@ -2065,8 +2067,8 @@ html.dialog-open .topbar {
 
 .settings-row {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-wrap: nowrap;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px 16px;
 }
@@ -2074,6 +2076,7 @@ html.dialog-open .topbar {
 /* Rows with an action group put the description on its own full line and let
    the buttons wrap below it instead of squeezing CJK labels into tall pills. */
 .settings-row:has(> .settings-actions) {
+  flex-wrap: wrap;
   align-items: flex-start;
 }
 
@@ -2088,6 +2091,7 @@ html.dialog-open .topbar {
 
 .settings-row-text {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
@@ -6775,8 +6779,10 @@ button.attachment-preview-pdf-outline-item:focus-visible {
     padding: 12px;
   }
   .dialog-card {
-    width: min(96vw, 44rem);
-    height: min(88dvh, 34rem);
+    width: clamp(18rem, 96vw, 44rem);
+    height: clamp(24rem, 88dvh, 48rem);
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
     border-radius: 16px;
   }
   .dialog-body {

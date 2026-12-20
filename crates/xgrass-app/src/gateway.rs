@@ -1136,6 +1136,8 @@ fn host_error_response(error: AppError) -> Response {
         | c::STALE_REF
         | c::STALE_SUBSCRIPTION
         | c::USER_DENIED
+        | c::USER_CONTROLLING
+        | "USER_CONTROLLING"
         | c::BROWSER_BUSY
         | c::BROWSER_PROFILE_INCOMPATIBLE
         | c::BROWSER_RESTART_REQUIRED => StatusCode::CONFLICT,
@@ -1541,7 +1543,7 @@ async fn browser_tab_delete_release(
     .await
 }
 
-const BROWSER_WS_MESSAGES: [&str; 10] = [
+const BROWSER_WS_MESSAGES: [&str; 12] = [
     "subscribe",
     "resize",
     "navigate",
@@ -1552,6 +1554,8 @@ const BROWSER_WS_MESSAGES: [&str; 10] = [
     "wheel",
     "key",
     "text",
+    "takeControl",
+    "releaseControl",
 ];
 
 fn is_allowed_browser_message(value: &Value) -> bool {
@@ -1559,6 +1563,14 @@ fn is_allowed_browser_message(value: &Value) -> bool {
         return false;
     };
     BROWSER_WS_MESSAGES.contains(&kind)
+}
+
+fn is_droppable_browser_overflow(value: &Value) -> bool {
+    match value.get("type").and_then(Value::as_str) {
+        Some("wheel") => true,
+        Some("pointer") => value.get("event").and_then(Value::as_str) == Some("mouseMoved"),
+        _ => false,
+    }
 }
 
 async fn browser_stream_release(
@@ -1719,7 +1731,8 @@ async fn handle_browser_stream(
                             )).await;
                             continue;
                         }
-                        if input_tx.try_send(value).is_err() {
+                        let droppable = is_droppable_browser_overflow(&value);
+                        if input_tx.try_send(value).is_err() && !droppable {
                             let _ = socket.send(Message::Text(
                                 json!({ "type": "error", "code": "BUSY", "message": "browser stream input queue is full; slow down input" })
                                     .to_string().into(),
@@ -2085,6 +2098,26 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn is_droppable_browser_overflow_only_drops_moves_and_wheels() {
+        assert!(is_droppable_browser_overflow(&json!({ "type": "wheel" })));
+        assert!(is_droppable_browser_overflow(
+            &json!({ "type": "pointer", "event": "mouseMoved" })
+        ));
+        assert!(!is_droppable_browser_overflow(
+            &json!({ "type": "pointer", "event": "mousePressed" })
+        ));
+        assert!(!is_droppable_browser_overflow(
+            &json!({ "type": "pointer", "event": "mouseReleased" })
+        ));
+        assert!(!is_droppable_browser_overflow(&json!({ "type": "key" })));
+        assert!(!is_droppable_browser_overflow(&json!({ "type": "text" })));
+        assert!(!is_droppable_browser_overflow(&json!({ "type": "navigate" })));
+        assert!(!is_droppable_browser_overflow(&json!({ "type": "takeControl" })));
+        assert!(is_allowed_browser_message(&json!({ "type": "takeControl" })));
+        assert!(is_allowed_browser_message(&json!({ "type": "releaseControl" })));
+    }
 
     fn temp_root(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

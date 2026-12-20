@@ -720,15 +720,18 @@ impl PtyManager {
         let mut matching: Vec<(i64, String, PtySessionInfo)> = sessions
             .values()
             .filter_map(|session| {
-                let owner = match &session.owner {
-                    PtyOwner::User { app_key: owner, .. } if owner == app_key => "user",
+                let (owner, id) = match &session.owner {
+                    PtyOwner::User {
+                        app_key: owner,
+                        session_id,
+                    } if owner == app_key => ("user", session_id.clone()),
                     PtyOwner::Worker {
                         app_key: Some(owner),
-                    } if owner == app_key => "worker",
+                    } if owner == app_key => ("worker", session.id.clone()),
                     _ => return None,
                 };
                 let info = PtySessionInfo {
-                    id: session.id.clone(),
+                    id,
                     owner: owner.to_string(),
                     name: session.title.clone(),
                     alive: session.is_alive(),
@@ -1710,6 +1713,33 @@ mod tests {
         assert_eq!(empty.total_lines, 0);
         assert_eq!(empty.line_begin, 0);
         assert_eq!(empty.line_end, 0);
+    }
+
+    #[test]
+    fn listed_user_session_id_matches_find_user_session() {
+        let manager = PtyManager::new();
+        let cwd = std::env::temp_dir();
+        let session = manager
+            .get_or_create_user("release:terminal", "session-slot-1", &cwd)
+            .expect("user session");
+        let listed = manager.list_app_sessions("release:terminal");
+        let user = listed
+            .iter()
+            .find(|info| info.owner == "user")
+            .expect("user session listed");
+        // The published id is the user slot id that WebSocket attach resolves,
+        // not the internal term-* process id.
+        assert_eq!(user.id, "session-slot-1");
+        assert_ne!(user.id, session.id());
+        let found = manager
+            .find_user_session("release:terminal", &user.id)
+            .expect("listed id resolves to the user session");
+        assert_eq!(found.id(), session.id());
+        assert!(manager
+            .find_user_session("release:terminal", session.id())
+            .is_none());
+        session.close().ok();
+        manager.shutdown();
     }
 
     fn tool_context(cwd: &Path) -> ToolContext {

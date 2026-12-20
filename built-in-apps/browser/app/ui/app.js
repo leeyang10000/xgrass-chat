@@ -25,6 +25,13 @@
       userHint: "用户标签仅本机用户可见；Agent 标签对本任务可见且可被任务读取。",
       agentHint: "Agent 标签：在此输入的内容可能被该任务读取。",
       closeTab: "关闭标签",
+      takeControl: "获取控制",
+      releaseControl: "交还控制",
+      agentControllingHint: "智能体正在控制此页面。获取控制后可操作，操作内容可能被该任务读取。",
+      quality: "画质",
+      qualitySmooth: "流畅",
+      qualityBalanced: "均衡",
+      qualitySharp: "清晰",
       stale: "输入已过期，已丢弃。",
       unsupportedUrl: "只允许打开 http(s) 地址。",
       canvasAria: "网页画面",
@@ -50,6 +57,13 @@
       userHint: "User tabs are private to you; Agent tabs are visible to and readable by their task.",
       agentHint: "Agent tab: what you type here may be read by that task.",
       closeTab: "Close tab",
+      takeControl: "Take control",
+      releaseControl: "Return control",
+      agentControllingHint: "The agent is controlling this page. Take control to interact; what you do may be read by this task.",
+      quality: "Quality",
+      qualitySmooth: "Smooth",
+      qualityBalanced: "Balanced",
+      qualitySharp: "Sharp",
       stale: "Input was stale and discarded.",
       unsupportedUrl: "Only http(s) addresses can be opened.",
       canvasAria: "Page canvas",
@@ -65,8 +79,25 @@
     return text;
   }
 
+  function loadQuality() {
+    try {
+      return Lib.normalizeQuality(window.localStorage.getItem("xgrass.browser.quality"));
+    } catch (error) {
+      return "balanced";
+    }
+  }
+
+  function saveQuality(value) {
+    try {
+      window.localStorage.setItem("xgrass.browser.quality", value);
+    } catch (error) {
+      /* storage may be unavailable */
+    }
+  }
+
   var access = Lib.parseAccessHash(window.location.hash, "browserAccess");
-  var apiBase = "../browser";
+  var apiBase = Lib.hostCapabilityBase(window.location.pathname, "browser");
+  var focusUrl = Lib.hostFocusPath(window.location.pathname);
   var state = {
     tabs: [],
     activeTabId: null,
@@ -84,10 +115,17 @@
     focusSeq: 0,
     dragging: false,
     lastMoveSent: 0,
+    lastMovePoint: null,
+    lastPressAt: 0,
+    lastPressPoint: null,
+    lastPressButton: "",
+    lastClickCount: 1,
     lastPoint: { x: 0, y: 0 },
     composing: false,
     pressed: {},
     drawing: false,
+    quality: loadQuality(),
+    tabBusy: false,
   };
 
   function byId(id) {
@@ -101,6 +139,7 @@
         if (key === "text") node.textContent = attrs[key];
         else if (key === "className") node.className = attrs[key];
         else if (key === "onClick") node.addEventListener("click", attrs[key]);
+        else if (key === "disabled") node.disabled = Boolean(attrs[key]);
         else if (attrs[key] !== undefined && attrs[key] !== null) node.setAttribute(key, String(attrs[key]));
       });
     }
@@ -166,12 +205,62 @@
     byId("reload-btn").setAttribute("aria-label", t("reload"));
     byId("canvas").setAttribute("aria-label", t("canvasAria"));
     byId("ime").setAttribute("aria-label", t("addressPlaceholder"));
+    var quality = byId("quality");
+    quality.setAttribute("aria-label", t("quality"));
+    quality.querySelector('option[value="smooth"]').textContent = t("qualitySmooth");
+    quality.querySelector('option[value="balanced"]').textContent = t("qualityBalanced");
+    quality.querySelector('option[value="sharp"]').textContent = t("qualitySharp");
+    quality.value = state.quality;
   }
 
   // -------------------------------------------------------------- Tabs UI
 
   function activeTab() {
     return state.tabs.find(function (tab) { return tab.id === state.activeTabId; }) || null;
+  }
+
+  function tabHeldByAgent(tab) {
+    return Boolean(tab) && tab.owner === "worker" && tab.controller !== "user";
+  }
+
+  function isControlLocked() {
+    return tabHeldByAgent(activeTab());
+  }
+
+  function normalizeTab(tab, previous) {
+    var copy = {};
+    Object.keys(tab || {}).forEach(function (key) { copy[key] = tab[key]; });
+    if (copy.controller !== "agent" && copy.controller !== "user") {
+      copy.controller = copy.owner === "worker"
+        ? (previous && (previous.controller === "user" || previous.controller === "agent") ? previous.controller : "agent")
+        : "user";
+    }
+    return copy;
+  }
+
+  function applyTabs(list) {
+    var previous = {};
+    state.tabs.forEach(function (tab) { previous[tab.id] = tab; });
+    state.tabs = (Array.isArray(list) ? list : []).map(function (tab) {
+      return normalizeTab(tab, previous[tab.id]);
+    });
+  }
+
+  function sendControl(type, tabId) {
+    if (!tabId) return;
+    wsSend({ type: type, tabId: tabId });
+  }
+
+  function renderControlOverlay() {
+    var held = tabHeldByAgent(activeTab());
+    var overlay = byId("control-overlay");
+    overlay.hidden = !held;
+    byId("control-overlay-text").textContent = t("agentControllingHint");
+    byId("control-overlay-btn").textContent = t("takeControl");
+    byId("address").disabled = held;
+    byId("back-btn").disabled = held;
+    byId("forward-btn").disabled = held;
+    byId("reload-btn").disabled = held;
   }
 
   function renderTabs() {
@@ -187,11 +276,34 @@
         "aria-label": t("closeTab") + ": " + titleText,
         title: t("closeTab"),
         text: "×",
+        disabled: state.tabBusy,
         onClick: function (event) {
           event.stopPropagation();
           void closeTab(tab.id);
         },
       });
+      var children = [
+        el("span", {
+          className: "browser-tab-badge",
+          "data-owner": tab.owner,
+          text: isAgent ? t("agent") + (tab.taskId !== null && tab.taskId !== undefined ? " · " + String(tab.taskId) : "") : t("user"),
+        }),
+        el("span", { className: "browser-tab-title", text: titleText, title: tab.url || "" }),
+      ];
+      if (isAgent) {
+        var held = tabHeldByAgent(tab);
+        var controlType = held ? "takeControl" : "releaseControl";
+        children.push(el("button", {
+          type: "button",
+          className: "browser-tab-control",
+          text: t(controlType),
+          onClick: function (event) {
+            event.stopPropagation();
+            sendControl(controlType, tab.id);
+          },
+        }));
+      }
+      children.push(close);
       var tabButton = el("div", {
         className: "browser-tab",
         role: "tab",
@@ -204,25 +316,22 @@
             selectTab(tab.id);
           }
         },
-      }, [
-        el("span", {
-          className: "browser-tab-badge",
-          "data-owner": tab.owner,
-          text: isAgent ? t("agent") + (tab.taskId !== null && tab.taskId !== undefined ? " · " + String(tab.taskId) : "") : t("user"),
-        }),
-        el("span", { className: "browser-tab-title", text: titleText, title: tab.url || "" }),
-        close,
-      ]);
+      }, children);
       list.appendChild(tabButton);
     });
+    byId("new-tab").disabled = state.tabBusy;
+    byId("empty-new").disabled = state.tabBusy;
     var current = activeTab();
     var hint = byId("tab-hint");
     if (current) {
-      hint.textContent = current.owner === "worker" ? t("agentHint") : t("userHint");
+      hint.textContent = tabHeldByAgent(current)
+        ? t("agentControllingHint")
+        : current.owner === "worker" ? t("agentHint") : t("userHint");
       hint.hidden = false;
     } else {
       hint.hidden = true;
     }
+    renderControlOverlay();
   }
 
   function updateAddress() {
@@ -245,7 +354,7 @@
   function refreshTabs() {
     return api("GET", "/tabs")
       .then(function (data) {
-        state.tabs = (data && data.tabs) || [];
+        applyTabs(data && data.tabs);
         if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
           state.activeTabId = null;
           state.subSeq = 0;
@@ -266,20 +375,31 @@
   }
 
   function createTab(url) {
+    if (state.tabBusy) return Promise.resolve();
+    state.tabBusy = true;
+    renderTabs();
     showError("");
     return api("POST", "/tabs", url ? { url: url } : {})
       .then(function (tab) {
-        state.tabs = state.tabs.filter(function (item) { return item.id !== tab.id; }).concat([tab]);
+        var normalized = normalizeTab(tab, null);
+        state.tabs = state.tabs.filter(function (item) { return item.id !== normalized.id; }).concat([normalized]);
         renderTabs();
-        selectTab(tab.id);
-        return tab;
+        selectTab(normalized.id);
+        return normalized;
       })
       .catch(function (error) {
         showError(Lib.errorMessage(error));
+      })
+      .finally(function () {
+        state.tabBusy = false;
+        renderTabs();
       });
   }
 
   function closeTab(tabId) {
+    if (state.tabBusy) return Promise.resolve();
+    state.tabBusy = true;
+    renderTabs();
     return api("DELETE", "/tabs/" + encodeURIComponent(tabId))
       .then(function () {
         state.tabs = state.tabs.filter(function (tab) { return tab.id !== tabId; });
@@ -300,6 +420,10 @@
       })
       .catch(function (error) {
         showError(Lib.errorMessage(error));
+      })
+      .finally(function () {
+        state.tabBusy = false;
+        renderTabs();
       });
   }
 
@@ -333,7 +457,7 @@
   function connectWs() {
     if (!access || state.closedByApp) return;
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
-    var wsUrl = Lib.buildWsUrl(window.location.href, "../browser/stream");
+    var wsUrl = Lib.buildWsUrl(window.location.href, apiBase + "/stream");
     if (!wsUrl) {
       showError(t("noAccess"));
       return;
@@ -412,7 +536,7 @@
         if (state.activeTabId) sendSubscribe();
         break;
       case "tabs":
-        state.tabs = Array.isArray(msg.tabs) ? msg.tabs : [];
+        applyTabs(msg.tabs);
         if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
           state.activeTabId = null;
           state.subSeq = 0;
@@ -451,6 +575,16 @@
         state.frameSeq = Number(msg.seq);
         drawFrame(msg.data, msg.metadata || {});
         break;
+      case "control":
+        if (msg.tabId) {
+          var controlled = state.tabs.find(function (tab) { return tab.id === msg.tabId; });
+          if (controlled) {
+            controlled.controller = msg.controller === "user" ? "user" : "agent";
+            renderTabs();
+            renderControlOverlay();
+          }
+        }
+        break;
       case "closed":
         if (msg.reason === "app_stopped") {
           state.closedByApp = true;
@@ -480,6 +614,7 @@
         }
         break;
       case "error":
+        if (msg.code === "BUSY") break;
         showError(Lib.errorMessage(msg));
         if (msg.code === "TAB_NOT_FOUND") {
           state.subSeq = 0;
@@ -511,7 +646,7 @@
     var vp = computeViewport("subscribe");
     state.viewport = vp;
     state.waitingResize = false;
-    wsSend({ type: "subscribe", tabId: state.activeTabId, width: vp.width, height: vp.height, dpr: vp.dpr });
+    wsSend({ type: "subscribe", tabId: state.activeTabId, width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality });
   }
 
   var resizeTimer = null;
@@ -525,7 +660,7 @@
       }
       var vp = computeViewport("resize");
       state.waitingResize = true;
-      wsSend({ type: "resize", width: vp.width, height: vp.height, dpr: vp.dpr });
+      wsSend({ type: "resize", width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality });
     }, 120);
   }
 
@@ -538,6 +673,10 @@
     };
   }
 
+  function isCrispScale(scale) {
+    return Math.abs((Number(scale) || 0) - 1) < 0.02;
+  }
+
   function layoutCanvas() {
     var canvas = byId("canvas");
     var stage = byId("stage");
@@ -545,6 +684,7 @@
     var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
     canvas.style.width = box.width + "px";
     canvas.style.height = box.height + "px";
+    canvas.style.imageRendering = isCrispScale(box.scale) ? "crisp-edges" : "auto";
   }
 
   function drawFrame(data, metadata) {
@@ -559,6 +699,10 @@
       canvas.height = img.naturalHeight || img.height || 1;
       var ctx = canvas.getContext("2d");
       if (!ctx) return;
+      var stage = byId("stage");
+      var meta = metaViewport(state.metadata);
+      var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
+      ctx.imageSmoothingEnabled = !isCrispScale(box.scale);
       ctx.drawImage(img, 0, 0);
       state.drawing = true;
       layoutCanvas();
@@ -578,16 +722,19 @@
     return Lib.mapCanvasPoint(event.clientX, event.clientY, rect, currentMeta());
   }
 
-  function sendPointer(type, point, button) {
+  function sendPointer(type, point, button, clickCount) {
+    if (isControlLocked()) return;
     if (!state.subSeq) return;
-    wsSend({
+    var payload = {
       type: "pointer",
       event: type,
       x: point.x,
       y: point.y,
       button: button || "left",
       seq: state.subSeq,
-    });
+    };
+    if (clickCount) payload.clickCount = clickCount;
+    wsSend(payload);
   }
 
   function focusInput() {
@@ -600,41 +747,61 @@
   }
 
   function releaseInputs() {
-    Object.keys(state.pressed).forEach(function (key) {
-      var pressed = state.pressed[key];
-      wsSend({
-        type: "key",
-        phase: "up",
-        key: pressed.key,
-        code: pressed.code,
-        modifiers: 0,
-        seq: state.subSeq,
+    var locked = isControlLocked();
+    if (!locked) {
+      Object.keys(state.pressed).forEach(function (key) {
+        var pressed = state.pressed[key];
+        wsSend({
+          type: "key",
+          phase: "up",
+          key: pressed.key,
+          code: pressed.code,
+          modifiers: 0,
+          seq: state.subSeq,
+        });
       });
-    });
+    }
     state.pressed = {};
     if (state.dragging) {
       state.dragging = false;
-      sendPointer("mouseReleased", state.lastPoint, "left");
+      if (!locked) sendPointer("mouseReleased", state.lastPoint, "left", state.lastClickCount);
     }
   }
 
   function wireInputs() {
     var canvas = byId("canvas");
     canvas.addEventListener("pointerdown", function (event) {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || isControlLocked()) return;
       focusInput();
       try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
       var point = pointFromEvent(event);
+      var now = performance.now();
+      var previous = state.lastPressAt
+        ? { button: state.lastPressButton || "left", at: state.lastPressAt, point: state.lastPressPoint }
+        : null;
+      var clickCount = Lib.clickCountFor(previous, { button: "left", at: now, point: point });
+      state.lastPressAt = now;
+      state.lastPressPoint = { x: point.x, y: point.y };
+      state.lastPressButton = "left";
+      state.lastClickCount = clickCount;
       state.lastPoint = point;
+      state.lastMovePoint = { x: point.x, y: point.y };
       state.dragging = true;
-      sendPointer("mousePressed", point, "left");
+      sendPointer("mousePressed", point, "left", clickCount);
       event.preventDefault();
     });
     canvas.addEventListener("pointermove", function (event) {
+      if (isControlLocked()) return;
       var now = performance.now();
-      if (now - state.lastMoveSent < 30 && !state.dragging) return;
-      state.lastMoveSent = now;
+      if (!Lib.pointerMoveAllowed(now, state.lastMoveSent, state.dragging)) return;
       var point = pointFromEvent(event);
+      if (state.lastMovePoint) {
+        var dx = point.x - state.lastMovePoint.x;
+        var dy = point.y - state.lastMovePoint.y;
+        if (dx * dx + dy * dy < 4) return;
+      }
+      state.lastMoveSent = now;
+      state.lastMovePoint = { x: point.x, y: point.y };
       state.lastPoint = point;
       sendPointer("mouseMoved", point, "none");
     });
@@ -643,13 +810,14 @@
       state.dragging = false;
       var point = pointFromEvent(event);
       state.lastPoint = point;
-      sendPointer("mouseReleased", point, "left");
+      state.lastMovePoint = { x: point.x, y: point.y };
+      sendPointer("mouseReleased", point, "left", state.lastClickCount);
     };
     canvas.addEventListener("pointerup", endPointer);
     canvas.addEventListener("pointercancel", endPointer);
     canvas.addEventListener("contextmenu", function (event) { event.preventDefault(); });
     canvas.addEventListener("wheel", function (event) {
-      if (!state.subSeq) return;
+      if (isControlLocked() || !state.subSeq) return;
       event.preventDefault();
       var point = pointFromEvent(event);
       wsSend({
@@ -668,18 +836,18 @@
       state.composing = false;
       var text = event.data || ime.value;
       ime.value = "";
-      if (text) wsSend({ type: "text", text: text, seq: state.subSeq });
+      if (text && !isControlLocked()) wsSend({ type: "text", text: text, seq: state.subSeq });
     });
     ime.addEventListener("input", function () {
       if (state.composing) return;
       var text = ime.value;
       ime.value = "";
-      if (text) wsSend({ type: "text", text: text, seq: state.subSeq });
+      if (text && !isControlLocked()) wsSend({ type: "text", text: text, seq: state.subSeq });
     });
     ime.addEventListener("paste", function (event) {
       event.preventDefault();
       var text = event.clipboardData ? event.clipboardData.getData("text") : "";
-      if (text) wsSend({ type: "text", text: text, seq: state.subSeq });
+      if (text && !isControlLocked()) wsSend({ type: "text", text: text, seq: state.subSeq });
     });
     var isKeyCommand = function (event) {
       var mods = Lib.modifiersBitmask(event);
@@ -687,7 +855,7 @@
       return ["Enter", "Backspace", "Delete", "Tab", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "F5", "F11", "F12"].indexOf(event.key) !== -1;
     };
     ime.addEventListener("keydown", function (event) {
-      if (state.composing) return;
+      if (state.composing || isControlLocked()) return;
       if (!isKeyCommand(event)) return; // printable text arrives through input/composition
       event.preventDefault();
       if (event.repeat && event.ctrlKey && (event.key === "c" || event.key === "v")) {
@@ -708,6 +876,7 @@
       if (!state.pressed[id]) return;
       event.preventDefault();
       delete state.pressed[id];
+      if (isControlLocked()) return;
       wsSend({
         type: "key",
         phase: "up",
@@ -728,7 +897,7 @@
 
   function pollFocus() {
     if (!access) return;
-    var url = "../focus" + Lib.buildQuery({ after: state.focusSeq, wait: 20000 });
+    var url = focusUrl + Lib.buildQuery({ after: state.focusSeq, wait: 20000 });
     fetch(url, { method: "GET", headers: { "x-browser-access": access }, cache: "no-store" })
       .then(function (response) {
         if (!response.ok) throw new Error("focus poll failed");
@@ -761,7 +930,8 @@
   // ---------------------------------------------------------------- Wiring
 
   function navigateFromAddress() {
-    if (!state.activeTabId || !state.subSeq) {
+    if (isControlLocked()) return;
+    if (!access) {
       showError(t("noAccess"));
       return;
     }
@@ -774,6 +944,16 @@
       return;
     }
     showError("");
+    if (!state.activeTabId) {
+      input.blur();
+      void createTab(normalized);
+      return;
+    }
+    if (!state.subSeq) {
+      showError(t("stale"));
+      input.blur();
+      return;
+    }
     var ok = wsSend({ type: "navigate", url: normalized, seq: state.subSeq });
     if (!ok) showError(t("stale"));
     input.blur();
@@ -784,17 +964,42 @@
     byId("new-tab").addEventListener("click", function () { void createTab(null); });
     byId("empty-new").addEventListener("click", function () { void createTab(null); });
     byId("back-btn").addEventListener("click", function () {
+      if (isControlLocked()) return;
       wsSend({ type: "back", seq: state.subSeq });
     });
     byId("forward-btn").addEventListener("click", function () {
+      if (isControlLocked()) return;
       wsSend({ type: "forward", seq: state.subSeq });
     });
     byId("reload-btn").addEventListener("click", function () {
+      if (isControlLocked()) return;
       wsSend({ type: "reload", seq: state.subSeq });
     });
     byId("address-form").addEventListener("submit", function (event) {
       event.preventDefault();
       navigateFromAddress();
+    });
+    byId("control-overlay-btn").addEventListener("click", function () {
+      var current = activeTab();
+      if (current) sendControl("takeControl", current.id);
+    });
+    byId("quality").addEventListener("change", function (event) {
+      var next = Lib.normalizeQuality(event.target.value);
+      state.quality = next;
+      event.target.value = next;
+      saveQuality(next);
+      if (state.activeTabId && state.subSeq) {
+        var vp = state.viewport || computeViewport("resize");
+        if (wsSend({
+          type: "resize",
+          width: vp.width,
+          height: vp.height,
+          dpr: vp.dpr,
+          quality: state.quality,
+        })) {
+          state.waitingResize = true;
+        }
+      }
     });
     wireInputs();
     if (!access) {
