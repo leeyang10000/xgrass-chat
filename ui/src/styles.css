@@ -975,7 +975,7 @@ html.dialog-open .topbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: flex-end;
   gap: 7px;
   margin-top: 3px;
   max-width: 100%;
@@ -2073,19 +2073,8 @@ html.dialog-open .topbar {
   gap: 8px 16px;
 }
 
-/* Rows with an action group put the description on its own full line and let
-   the buttons wrap below it instead of squeezing CJK labels into tall pills. */
-.settings-row:has(> .settings-actions) {
-  flex-wrap: wrap;
-  align-items: flex-start;
-}
-
-.settings-row:has(> .settings-actions) > .settings-row-text {
-  flex: 1 1 100%;
-}
-
 .settings-row > .settings-actions {
-  flex: 1 1 100%;
+  flex: 0 0 auto;
   margin-top: 0;
 }
 

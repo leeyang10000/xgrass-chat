@@ -808,8 +808,25 @@ impl ChatService {
     }
 
     pub fn settings(&self) -> Value {
-        let runtime = self.inner.runtime.read().expect("runtime lock");
-        let stored = self.inner.settings.read().expect("settings lock");
+        // Clone/drop before status_view(): std::sync::RwLock is not reentrant.
+        let (provider, model, base_url, workdir, thinking, reasoning, permission, has_api_key) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.provider.clone(),
+                runtime.config.model.clone(),
+                runtime.config.base_url.clone(),
+                runtime.config.workdir.clone(),
+                runtime.reasoning.selected.clone().unwrap_or_default(),
+                runtime.reasoning.clone(),
+                runtime.config.permission,
+                runtime
+                    .config
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
+            )
+        };
+        let stored = self.inner.settings.read().expect("settings lock").clone();
         let browser_status = self.inner.browser.status_view();
         let browser_busy = browser_status
             .get("busy")
@@ -820,13 +837,13 @@ impl ChatService {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         json!({
-            "provider": runtime.config.provider,
-            "model": runtime.config.model,
-            "baseUrl": runtime.config.base_url,
-            "workdir": runtime.config.workdir,
-            "thinking": runtime.reasoning.selected.clone().unwrap_or_default(),
-            "reasoning": &runtime.reasoning,
-            "permission": runtime.config.permission.as_str(),
+            "provider": provider,
+            "model": model,
+            "baseUrl": base_url,
+            "workdir": workdir,
+            "thinking": thinking,
+            "reasoning": reasoning,
+            "permission": permission.as_str(),
             "theme": stored.theme,
             "palette": stored.palette,
             "locale": stored.locale,
@@ -863,7 +880,7 @@ impl ChatService {
             "cuaStatus": self.inner.cua.status().view(),
             "cuaAllowedApps": self.inner.cua.allowed_apps(),
             "httpProxy": stored.http_proxy,
-            "hasApiKey": runtime.config.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()),
+            "hasApiKey": has_api_key,
         })
     }
 
@@ -7801,6 +7818,17 @@ mod tests {
         (service, root)
     }
 
+    async fn settings_view_or_timeout(service: &ChatService) -> Value {
+        let service = service.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || service.settings()),
+        )
+        .await
+        .expect("settings() deadlocked on nested RwLock")
+        .expect("settings() worker panicked")
+    }
+
     /// Give a test service one custom provider with `chat` and `fast` models.
     fn install_test_worker_provider(service: &ChatService) {
         let mut settings = service
@@ -8303,7 +8331,7 @@ mod tests {
     #[tokio::test]
     async fn settings_view_includes_browser_persist_login_and_profile_busy() {
         let (service, root) = test_service("browser-settings-view").await;
-        let view = service.settings();
+        let view = settings_view_or_timeout(&service).await;
         assert_eq!(view["browserPersistLogin"], true);
         assert_eq!(view["browserProfileBusy"], false);
         assert_eq!(view["browserAutoApprove"], "always");
@@ -8331,7 +8359,7 @@ mod tests {
             .inner
             .cua
             .apply_settings(&service.inner.settings.read().unwrap().clone());
-        let view = service.settings();
+        let view = settings_view_or_timeout(&service).await;
         assert_eq!(view["browserAutoApprove"], "ask");
         assert_eq!(
             view["browserAlwaysAllowOrigins"],
@@ -8346,7 +8374,7 @@ mod tests {
 
         // Revoke clears session grants and the persisted allow list.
         service.revoke_cua();
-        let view = service.settings();
+        let view = settings_view_or_timeout(&service).await;
         assert_eq!(view["cuaAlwaysAllowApps"], json!([]));
         assert_eq!(view["cuaAllowedApps"], json!([]));
         assert!(service
