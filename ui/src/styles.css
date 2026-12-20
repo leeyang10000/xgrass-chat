@@ -9532,6 +9532,13 @@ html.dark .connection-gate {
   min-height: 26px;
 }
 
+.connection-group-heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .connection-group-title {
   margin: 0;
   font-size: 12px;
@@ -9699,6 +9706,25 @@ html.dark .connection-gate {
 
 .connection-device-status[data-active="true"] {
   color: var(--green);
+}
+
+.connection-scan-spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--xg-login-caption, var(--caption));
+}
+
+.connection-readonly {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 5%, transparent);
+  color: var(--xg-login-fg, var(--text));
+  font-size: 13px;
+  line-height: 1.4;
+  word-break: break-all;
 }
 
 .connection-empty {

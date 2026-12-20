@@ -25,7 +25,7 @@ import { BrandMark } from "../brand/BrandMark";
 import { transport } from "../transport";
 import { useLocale } from "../lib/locale";
 import * as desktop from "../desktopBridge";
-import type { LanCandidate, SidecarInfo } from "../desktopBridge";
+import type { LanVerifyResult, SidecarInfo } from "../desktopBridge";
 import {
   DEV_DEFAULT_SERVER_URL,
   RELEASE_SERVER_URL,
@@ -37,12 +37,26 @@ import {
   type ServerUser,
 } from "../serverClient";
 import {
+  findLanNode,
+  forgetLanNode,
   isLoopbackOrigin,
+  mergeLanScan,
   normalizeNodeOrigin,
   planCandidates,
+  upsertLanNode,
+  withLanTrusted,
   type ConnectionCandidate,
+  type LanCandidateState,
   type NodeConnection,
+  type SavedLanNode,
 } from "../connection";
+import {
+  forgetStoredLanNode,
+  loadLanNodes,
+  loadLanTrusted,
+  rememberLanNode,
+  rememberLanTrusted,
+} from "../lanNodes";
 import { HarnessError } from "../harnessClient";
 import {
   getSidecarConnectionState,
@@ -52,14 +66,23 @@ import {
 } from "../sidecarConnection";
 import { InfoTip } from "./InfoTip";
 
+export interface LanReauthRequest {
+  harnessId: string;
+  name: string;
+  origin: string;
+}
+
 export interface ConnectionPanelProps {
   open: boolean;
   blocking?: boolean;
   connectionError?: string | null;
   onClose?: () => void;
+  /** A LAN connection just got a 401 (e.g. SSE): reopen its key dialog. */
+  lanReauth?: LanReauthRequest | null;
+  onLanReauthConsumed?: () => void;
 }
 
-type DialogKind = "local" | "manual" | "server" | "keys" | null;
+type DialogKind = "local" | "manual" | "server" | "keys" | "lanKey" | "lanCert" | null;
 
 interface ManualNode {
   id: string;
@@ -67,6 +90,21 @@ interface ManualNode {
   origin: string;
   token: string;
 }
+
+interface LanDialogTarget {
+  harnessId: string;
+  name: string;
+  origin: string;
+}
+
+interface LanCertIssue extends LanDialogTarget {
+  message: string;
+  certificatePem: string | null;
+  error: string | null;
+}
+
+const LAN_KEY_WRONG = "Key 不正确，请重新输入";
+const LAN_KEY_WRONG_EN = "Incorrect key. Enter it again.";
 
 const MANUAL_NODES_KEY = "xgrass.manual_nodes";
 const MANUAL_PREF_KEY = "manual_nodes";
@@ -150,6 +188,8 @@ export function ConnectionPanel({
   blocking = false,
   connectionError = null,
   onClose,
+  lanReauth = null,
+  onLanReauthConsumed,
 }: ConnectionPanelProps) {
   const { locale } = useLocale();
   const zh = locale !== "en";
@@ -225,16 +265,42 @@ export function ConnectionPanel({
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showClaimInput, setShowClaimInput] = useState(false);
-  const [lanRows, setLanRows] = useState<LanCandidate[]>([]);
+
+  // LAN mDNS group (desktop only): live scan list, remembered keys by
+  // harness_id, and per-origin pinned certificates.
+  const [lanCandidates, setLanCandidates] = useState<LanCandidateState[]>([]);
+  const [lanScanning, setLanScanning] = useState(false);
+  const [lanNodes, setLanNodes] = useState<SavedLanNode[]>([]);
+  const [lanTrusted, setLanTrusted] = useState<Record<string, string>>({});
+  const [lanKeyTarget, setLanKeyTarget] = useState<LanDialogTarget | null>(null);
+  const [lanKeyInput, setLanKeyInput] = useState("");
+  const [lanKeyError, setLanKeyError] = useState<string | null>(null);
+  const [lanKeyBusy, setLanKeyBusy] = useState(false);
+  const [showLanKey, setShowLanKey] = useState(false);
+  const [lanCertIssue, setLanCertIssue] = useState<LanCertIssue | null>(null);
+  const [lanCertBusy, setLanCertBusy] = useState(false);
 
   const initializedServer = useRef(false);
   const initializedManual = useRef(false);
-  const initializedLan = useRef(false);
+  const lanCandidatesRef = useRef<LanCandidateState[]>([]);
+  const lanNodesRef = useRef<SavedLanNode[]>([]);
+  const lanTrustedRef = useRef<Record<string, string>>({});
+  const lanKeyTargetRef = useRef<LanDialogTarget | null>(null);
+  const lanVerifyCacheRef = useRef(new Map<string, LanVerifyResult>());
+  const lanScanNowRef = useRef<(() => void) | null>(null);
+  const connectingRowRef = useRef<string | null>(null);
+  const sidecarInfoRef = useRef<SidecarInfo | null>(null);
 
   useEffect(() => transport.subscribeConnection(setConnection), []);
   useEffect(() => subscribeSidecarConnectionState(setSidecarState), []);
 
   const sidecarInfo: SidecarInfo | null = sidecarState.info;
+  connectingRowRef.current = connectingRow;
+  sidecarInfoRef.current = sidecarInfo;
+  lanCandidatesRef.current = lanCandidates;
+  lanNodesRef.current = lanNodes;
+  lanTrustedRef.current = lanTrusted;
+  lanKeyTargetRef.current = lanKeyTarget;
   const canManageLocalKeys = Boolean(
     connection?.local &&
       (connection.manageToken || connection.tokenKind === "bootstrap"),
@@ -271,7 +337,7 @@ export function ConnectionPanel({
   const lanVisible = useMemo(() => {
     if (!isTauri) return [];
     const seen = new Set<string>();
-    return lanRows.filter((candidate) => {
+    return lanCandidates.filter((candidate) => {
       if (!candidate.id || !candidate.origin) return false;
       if (candidate.id === sidecarInfo?.harness_id) return false;
       if (candidate.origin === sidecarInfo?.origin) return false;
@@ -279,7 +345,7 @@ export function ConnectionPanel({
       seen.add(candidate.id);
       return true;
     });
-  }, [isTauri, lanRows, sidecarInfo?.harness_id, sidecarInfo?.origin]);
+  }, [isTauri, lanCandidates, sidecarInfo?.harness_id, sidecarInfo?.origin]);
 
   // The panel is the connection gate only when blocking; Escape dismisses a
   // nested dialog first, then (non-blocking) the panel itself.
@@ -329,25 +395,108 @@ export function ConnectionPanel({
     })();
   }, [open, isTauri]);
 
-  // Optional LAN rows in This computer (Tauri only), excluding the sidecar.
+  // Restore remembered LAN keys and pinned certificates whenever the panel opens.
   useEffect(() => {
-    if (!open || !isTauri || initializedLan.current) return;
-    initializedLan.current = true;
+    if (!open || !isTauri) return;
+    let cancelled = false;
     void (async () => {
       try {
-        const discovered = await desktop.lanDiscover();
-        const verified: LanCandidate[] = [];
-        for (const candidate of discovered.slice(0, 6)) {
-          if (!candidate.id || !candidate.origin) continue;
-          const verdict = await desktop.lanVerify(candidate.origin).catch(() => null);
-          if (verdict?.ok) verified.push(candidate);
-        }
-        setLanRows(verified);
+        const [nodes, trusted] = await Promise.all([loadLanNodes(), loadLanTrusted()]);
+        if (cancelled) return;
+        lanNodesRef.current = nodes;
+        lanTrustedRef.current = trusted;
+        setLanNodes(nodes);
+        setLanTrusted(trusted);
       } catch {
-        // Discovery is best-effort.
+        // Ignore malformed/legacy preference data.
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [open, isTauri]);
+
+  // Live mDNS scan while the panel is open: scan immediately, then every ~4s.
+  // In-flight rounds are skipped instead of piling up; closing stops the loop.
+  useEffect(() => {
+    if (!open || !isTauri) return;
+    let disposed = false;
+    let inFlight = false;
+    lanCandidatesRef.current = [];
+    setLanCandidates([]);
+    setLanScanning(false);
+    const run = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      setLanScanning(true);
+      try {
+        const discovered = await desktop.lanDiscover();
+        if (disposed) return;
+        const sidecar = sidecarInfoRef.current;
+        const filtered = discovered.filter((candidate) => {
+          if (!candidate.id || !candidate.origin) return false;
+          if (candidate.id === sidecar?.harness_id) return false;
+          if (candidate.origin === sidecar?.origin) return false;
+          return true;
+        });
+        setLanCandidates((current) => {
+          const active = connectingRowRef.current;
+          const preserveIds: string[] = [];
+          if (active?.startsWith("lan:")) preserveIds.push(active.slice(4));
+          const target = lanKeyTargetRef.current;
+          if (target) preserveIds.push(target.harnessId);
+          const next = mergeLanScan(current, filtered, {
+            preserveIds,
+            maxMisses: 2,
+          });
+          lanCandidatesRef.current = next;
+          return next;
+        });
+      } catch {
+        // Discovery is best-effort; the next round retries.
+      } finally {
+        inFlight = false;
+        if (!disposed) setLanScanning(false);
+      }
+    };
+    lanScanNowRef.current = () => {
+      if (!inFlight) void run();
+    };
+    void run();
+    const interval = window.setInterval(() => {
+      if (!inFlight) void run();
+    }, 4000);
+    return () => {
+      disposed = true;
+      window.clearInterval(interval);
+      lanScanNowRef.current = null;
+    };
+  }, [open, isTauri]);
+
+  // A 401 on a LAN SSE/meta stream forgot the stored key; reopen the LAN key
+  // dialog as a re-authentication prompt.
+  useEffect(() => {
+    if (!open || !isTauri || !lanReauth) return;
+    const target: LanDialogTarget = {
+      harnessId: lanReauth.harnessId,
+      name: lanReauth.name,
+      origin: lanReauth.origin,
+    };
+    setLanNodes((current) => {
+      const next = forgetLanNode(current, lanReauth.harnessId);
+      lanNodesRef.current = next;
+      return next;
+    });
+    void forgetStoredLanNode(lanReauth.harnessId).catch(() => {});
+    lanKeyTargetRef.current = target;
+    setLanKeyTarget(target);
+    setLanKeyInput("");
+    setLanKeyError(L(LAN_KEY_WRONG, LAN_KEY_WRONG_EN));
+    setShowLanKey(false);
+    setLanKeyBusy(false);
+    setDialog("lanKey");
+    onLanReauthConsumed?.();
+  }, [open, isTauri, lanReauth, onLanReauthConsumed, L]);
 
   // Restore Server session / prefs once when the panel opens.
   useEffect(() => {
@@ -469,6 +618,35 @@ export function ConnectionPanel({
     if (dialog !== "manual") setManualError(null);
     if (dialog !== "local") setLocalAddError(null);
   }, [dialog]);
+
+  useEffect(() => {
+    if (dialog !== "lanKey") {
+      setLanKeyError(null);
+      setLanKeyBusy(false);
+      lanKeyTargetRef.current = null;
+      setLanKeyTarget(null);
+    }
+    if (dialog !== "lanCert") {
+      setLanCertIssue(null);
+      setLanCertBusy(false);
+    }
+  }, [dialog]);
+
+  // Keep the open LAN key dialog pointed at the node's latest mDNS origin
+  // without touching the key being typed or closing the dialog.
+  useEffect(() => {
+    if (dialog !== "lanKey" || !lanKeyTarget) return;
+    const current = lanCandidates.find((candidate) => candidate.id === lanKeyTarget.harnessId);
+    if (!current) return;
+    if (current.origin === lanKeyTarget.origin && current.name === lanKeyTarget.name) return;
+    const next = {
+      ...lanKeyTarget,
+      name: current.name || lanKeyTarget.name,
+      origin: current.origin,
+    };
+    lanKeyTargetRef.current = next;
+    setLanKeyTarget(next);
+  }, [dialog, lanCandidates, lanKeyTarget]);
 
   const persistManualNodes = async (nodes: ManualNode[]) => {
     const raw = JSON.stringify(nodes);
@@ -701,13 +879,273 @@ export function ConnectionPanel({
     await persistManualNodes(next).catch(() => {});
   };
 
-  const handleLanRow = (candidate: LanCandidate) => {
-    const saved = manualNodes.find((node) => node.origin === candidate.origin);
-    if (saved) {
-      void selectManualNode(saved);
+  const lanTargetFromCandidate = (candidate: {
+    id: string;
+    name: string;
+    origin: string;
+  }): LanDialogTarget => ({
+    harnessId: candidate.id,
+    name: candidate.name || compactOrigin(candidate.origin),
+    origin: candidate.origin,
+  });
+
+  const updateLanNodes = (updater: (current: SavedLanNode[]) => SavedLanNode[]) => {
+    setLanNodes((current) => {
+      const next = updater(current);
+      lanNodesRef.current = next;
+      return next;
+    });
+  };
+
+  const rememberSavedLan = async (entry: SavedLanNode) => {
+    updateLanNodes((current) => upsertLanNode(current, entry));
+    await rememberLanNode(entry).catch(() => {});
+  };
+
+  const forgetSavedLan = async (harnessId: string) => {
+    if (!harnessId) return;
+    updateLanNodes((current) => forgetLanNode(current, harnessId));
+    await forgetStoredLanNode(harnessId).catch(() => {});
+  };
+
+  const verifyLanOrigin = async (origin: string): Promise<LanVerifyResult> => {
+    let normalized = origin;
+    try {
+      normalized = normalizeNodeOrigin(origin);
+    } catch (error) {
+      return { ok: false, kind: "invalid", message: errText(error) };
+    }
+    const caPem = lanTrustedRef.current[normalized] ?? null;
+    const cacheKey = `${normalized}|${caPem ?? ""}`;
+    const cached = lanVerifyCacheRef.current.get(cacheKey);
+    if (cached?.ok) return cached;
+    try {
+      const verdict = await desktop.lanVerify(normalized, caPem);
+      if (verdict.ok) lanVerifyCacheRef.current.set(cacheKey, verdict);
+      return verdict;
+    } catch (error) {
+      return { ok: false, kind: "unreachable", message: errText(error) };
+    }
+  };
+
+  const openLanKeyDialog = (
+    target: LanDialogTarget,
+    options: { error?: string | null } = {},
+  ) => {
+    const next: LanDialogTarget = {
+      harnessId: target.harnessId,
+      name: target.name || compactOrigin(target.origin),
+      origin: target.origin,
+    };
+    lanKeyTargetRef.current = next;
+    setLanKeyTarget(next);
+    setLanKeyInput("");
+    setLanKeyError(options.error ?? null);
+    setShowLanKey(false);
+    setLanKeyBusy(false);
+    setDialog("lanKey");
+  };
+
+  const selectSavedLan = async (target: LanDialogTarget, saved: SavedLanNode) => {
+    setActionError(null);
+    setConnectingRow(`lan:${target.harnessId}`);
+    try {
+      const origin = normalizeNodeOrigin(target.origin);
+      const token = saved.token;
+      const caPem = lanTrustedRef.current[origin] ?? null;
+      await transport.configureNode({
+        origin,
+        token,
+        tokenKind: "api",
+        harnessId: target.harnessId,
+        label: target.name || saved.name || origin,
+        local: false,
+        source: "lan",
+        trustedCa: caPem,
+      });
+      await rememberSavedLan({
+        harnessId: target.harnessId,
+        name: target.name || saved.name || origin,
+        origin,
+        token,
+      });
+      setDialog(null);
+      if (!blocking) onClose?.();
+    } catch (error) {
+      if (error instanceof HarnessError && error.status === 401) {
+        await forgetSavedLan(target.harnessId);
+        if (transport.getConnection()?.id === target.harnessId) {
+          transport.disconnectNode("lan_unauthorized");
+        }
+        openLanKeyDialog(target, { error: L(LAN_KEY_WRONG, LAN_KEY_WRONG_EN) });
+      } else {
+        setActionError(describeConnectError(error));
+      }
+    } finally {
+      setConnectingRow((current) =>
+        current === `lan:${target.harnessId}` ? null : current,
+      );
+    }
+  };
+
+  const proceedAfterLanVerified = async (target: LanDialogTarget) => {
+    const saved = findLanNode(lanNodesRef.current, target.harnessId);
+    if (saved?.token) {
+      await selectSavedLan(target, saved);
       return;
     }
-    openManualDialog({ name: candidate.name, origin: candidate.origin });
+    openLanKeyDialog(target);
+  };
+
+  const showLanCertificateIssue = (
+    target: LanDialogTarget,
+    verdict: LanVerifyResult,
+  ) => {
+    const issue: LanCertIssue = {
+      ...target,
+      message: verdict.message,
+      certificatePem: verdict.certificatePem ?? null,
+      error: null,
+    };
+    setLanCertIssue(issue);
+    setLanCertBusy(false);
+    setDialog("lanCert");
+  };
+
+  const handleLanRow = async (candidate: LanCandidateState) => {
+    if (connectingRow !== null) return;
+    setActionError(null);
+    const target = lanTargetFromCandidate(candidate);
+    const verdict = await verifyLanOrigin(target.origin);
+    if (!verdict.ok) {
+      if (verdict.kind === "certificate") {
+        showLanCertificateIssue(target, verdict);
+      } else {
+        setActionError(
+          L(
+            `局域网节点不可用：${verdict.message || verdict.kind}`,
+            `LAN node unavailable: ${verdict.message || verdict.kind}`,
+          ),
+        );
+      }
+      return;
+    }
+    await proceedAfterLanVerified(target);
+  };
+
+  const submitLanKey = async () => {
+    if (lanKeyBusy || !lanKeyTarget) return;
+    setLanKeyBusy(true);
+    setLanKeyError(null);
+    try {
+      const token = lanKeyInput.trim();
+      if (!token) {
+        setLanKeyError(L("请输入节点 key", "Enter a node key"));
+        return;
+      }
+      const target = lanKeyTargetRef.current ?? lanKeyTarget;
+      const verdict = await verifyLanOrigin(target.origin);
+      if (!verdict.ok) {
+        if (verdict.kind === "certificate") {
+          showLanCertificateIssue(target, verdict);
+        } else {
+          setLanKeyError(
+            L(
+              `节点不可用：${verdict.message || verdict.kind}`,
+              `Node unavailable: ${verdict.message || verdict.kind}`,
+            ),
+          );
+        }
+        return;
+      }
+      const origin = normalizeNodeOrigin(target.origin);
+      const caPem = lanTrustedRef.current[origin] ?? null;
+      await transport.configureNode({
+        origin,
+        token,
+        tokenKind: "api",
+        harnessId: target.harnessId,
+        label: target.name || compactOrigin(origin),
+        local: false,
+        source: "lan",
+        trustedCa: caPem,
+      });
+      await rememberSavedLan({
+        harnessId: target.harnessId,
+        name: target.name || compactOrigin(origin),
+        origin,
+        token,
+      });
+      setDialog(null);
+      if (!blocking) onClose?.();
+    } catch (error) {
+      if (error instanceof HarnessError && error.status === 401) {
+        const harnessId = lanKeyTargetRef.current?.harnessId ?? "";
+        await forgetSavedLan(harnessId);
+        if (harnessId && transport.getConnection()?.id === harnessId) {
+          transport.disconnectNode("lan_unauthorized");
+        }
+        setLanKeyError(L(LAN_KEY_WRONG, LAN_KEY_WRONG_EN));
+      } else {
+        setLanKeyError(describeConnectError(error));
+      }
+    } finally {
+      setLanKeyBusy(false);
+    }
+  };
+
+  const trustLanCertificate = async () => {
+    if (lanCertBusy || !lanCertIssue) return;
+    const issue = lanCertIssue;
+    const pem = issue.certificatePem?.trim();
+    if (!pem) {
+      setLanCertIssue({
+        ...issue,
+        error: L(
+          "未能读取节点证书，无法固定信任该节点。",
+          "Could not read the node certificate to pin it.",
+        ),
+      });
+      return;
+    }
+    setLanCertBusy(true);
+    try {
+      const origin = normalizeNodeOrigin(issue.origin);
+      const verdict = await desktop.lanVerify(origin, pem).catch(
+        (error): LanVerifyResult => ({
+          ok: false,
+          kind: "unreachable",
+          message: errText(error),
+        }),
+      );
+      if (!verdict.ok) {
+        setLanCertIssue({
+          ...issue,
+          error: L(
+            `仍无法信任该证书：${verdict.message}`,
+            `Still cannot trust this certificate: ${verdict.message}`,
+          ),
+        });
+        return;
+      }
+      const nextTrusted = withLanTrusted(lanTrustedRef.current, origin, pem);
+      lanTrustedRef.current = nextTrusted;
+      setLanTrusted(nextTrusted);
+      await rememberLanTrusted(origin, pem).catch(() => {});
+      lanVerifyCacheRef.current.set(`${origin}|${pem}`, verdict);
+      const target: LanDialogTarget = {
+        harnessId: issue.harnessId,
+        name: issue.name,
+        origin,
+      };
+      setLanCertIssue(null);
+      setDialog(null);
+      await proceedAfterLanVerified(target);
+    } catch (error) {
+      setLanCertIssue({ ...issue, error: errText(error) });
+    } finally {
+      setLanCertBusy(false);
+    }
   };
 
   const createLocalKey = async () => {
@@ -1111,7 +1549,7 @@ export function ConnectionPanel({
         const deadline = Date.now() + 3000;
         for (const candidate of matching) {
           if (Date.now() > deadline) break;
-          const verdict = await desktop.lanVerify(candidate.origin);
+          const verdict = await verifyLanOrigin(candidate.origin);
           if (verdict.kind === "certificate") {
             throw new Error(
               L(
@@ -1169,6 +1607,10 @@ export function ConnectionPanel({
                     : "manual",
             manageToken:
               candidate.kind === "sidecar" ? sidecarInfoForKey?.manage_token ?? null : null,
+            trustedCa:
+              candidate.kind === "lan"
+                ? lanTrustedRef.current[normalizeNodeOrigin(candidate.origin)] ?? null
+                : null,
           });
           lastError = null;
           if (!blocking) onClose?.();
@@ -1445,6 +1887,130 @@ export function ConnectionPanel({
             >
               {manualBusy ? <LoaderCircle size={14} className="connection-spin" /> : null}
               {L("保存", "Save")}
+            </button>
+          </>,
+        )
+      : null;
+
+  const lanKeyDialog =
+    dialog === "lanKey" && lanKeyTarget
+      ? renderDialog(
+          L("局域网 key", "LAN key"),
+          <>
+            <div className="connection-field">
+              <span>{L("节点", "Node")}</span>
+              <div className="connection-readonly">{lanKeyTarget.name}</div>
+            </div>
+            <div className="connection-field">
+              <span>{L("节点地址", "Node address")}</span>
+              <div className="connection-readonly">
+                {compactOrigin(lanKeyTarget.origin)}
+              </div>
+            </div>
+            <div className="connection-field">
+              <span className="connection-field-label">
+                {L("节点 key（xg_…）", "Node key (xg_…)")}
+                <InfoTip
+                  text={L(
+                    "key 只会发送给这个局域网节点，并按节点 ID 记住；节点端口变化后仍会复用。",
+                    "The key is sent only to this LAN node and remembered by node ID, surviving port changes.",
+                  )}
+                />
+              </span>
+              <div className="connection-input-wrap">
+                <KeyRound className="connection-input-icon" size={16} />
+                <input
+                  className="connection-input"
+                  aria-label={L("节点 key", "Node key")}
+                  type={showLanKey ? "text" : "password"}
+                  value={lanKeyInput}
+                  onChange={(event) => setLanKeyInput(event.target.value)}
+                  placeholder="xg_..."
+                  autoComplete="off"
+                  autoFocus
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void submitLanKey();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="connection-reveal"
+                  onClick={() => setShowLanKey((value) => !value)}
+                  aria-label={
+                    showLanKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")
+                  }
+                >
+                  {showLanKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+            {lanKeyError ? <div className="connection-error">{lanKeyError}</div> : null}
+          </>,
+          <>
+            <button
+              type="button"
+              className="connection-secondary"
+              disabled={lanKeyBusy}
+              onClick={() => setDialog(null)}
+            >
+              {L("取消", "Cancel")}
+            </button>
+            <button
+              type="button"
+              className="connection-primary"
+              disabled={lanKeyBusy}
+              onClick={() => void submitLanKey()}
+            >
+              {lanKeyBusy ? <LoaderCircle size={14} className="connection-spin" /> : null}
+              {L("连接", "Connect")}
+            </button>
+          </>,
+        )
+      : null;
+
+  const lanCertDialog =
+    dialog === "lanCert" && lanCertIssue
+      ? renderDialog(
+          L("证书不受信任", "Certificate not trusted"),
+          <>
+            <div className="connection-field">
+              <span>{L("节点", "Node")}</span>
+              <div className="connection-readonly">
+                {lanCertIssue.name} · {compactOrigin(lanCertIssue.origin)}
+              </div>
+            </div>
+            <div className="connection-error">
+              {L(
+                "该局域网节点的 TLS 证书未通过校验，尚未发送任何 key。确认是你要连接的节点后，可只对该节点固定信任此证书。",
+                "This LAN node's TLS certificate failed verification, so no key was sent. If you trust this node, pin this certificate for this node only.",
+              )}
+            </div>
+            {lanCertIssue.message ? (
+              <div className="connection-notice">{lanCertIssue.message}</div>
+            ) : null}
+            {lanCertIssue.error ? (
+              <div className="connection-error">{lanCertIssue.error}</div>
+            ) : null}
+          </>,
+          <>
+            <button
+              type="button"
+              className="connection-secondary"
+              disabled={lanCertBusy}
+              onClick={() => setDialog(null)}
+            >
+              {L("取消", "Cancel")}
+            </button>
+            <button
+              type="button"
+              className="connection-primary"
+              disabled={lanCertBusy || !lanCertIssue.certificatePem}
+              onClick={() => void trustLanCertificate()}
+            >
+              {lanCertBusy ? (
+                <LoaderCircle size={14} className="connection-spin" />
+              ) : null}
+              {L("信任此节点", "Trust this node")}
             </button>
           </>,
         )
@@ -1974,8 +2540,8 @@ export function ConnectionPanel({
               <div className="connection-group-actions">
                 <InfoTip
                   text={L(
-                    "本机 sidecar 自动启动并直连，也可列出租域网内其他可信节点；仅桌面应用可用。",
-                    "The local sidecar starts and connects directly; trusted LAN nodes may also appear. Desktop app only.",
+                    "本机 sidecar 自动启动并直连；仅桌面应用可用。",
+                    "The local sidecar starts and connects directly. Desktop app only.",
                   )}
                 />
                 <button
@@ -2042,16 +2608,74 @@ export function ConnectionPanel({
                   ) : null}
                 </div>
               </li>
+            </ul>
+            {sidecarState.phase === "failed" && sidecarState.error ? (
+              <div className="connection-error">{sidecarState.error}</div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {isTauri ? (
+          <section className="connection-group">
+            <div className="connection-group-head">
+              <div className="connection-group-heading">
+                <h3 className="connection-group-title">{L("局域网", "LAN")}</h3>
+                {lanScanning ? (
+                  <span
+                    className="connection-scan-spinner"
+                    aria-label={L("扫描中", "Scanning")}
+                    title={L("正在扫描局域网", "Scanning LAN")}
+                  >
+                    <LoaderCircle size={13} className="connection-spin" />
+                  </span>
+                ) : null}
+              </div>
+              <div className="connection-group-actions">
+                <InfoTip
+                  text={L(
+                    "自动发现同一局域网内的节点；首次连接填写该节点的 xg_ key，之后按节点记住。",
+                    "Automatically discovers nodes on this LAN; enter a node's xg_ key once and it is remembered per node.",
+                  )}
+                />
+                <button
+                  type="button"
+                  className="connection-icon-btn"
+                  aria-label={L("立即刷新局域网节点", "Refresh LAN nodes now")}
+                  title={L("立即刷新", "Refresh")}
+                  onClick={() => lanScanNowRef.current?.()}
+                >
+                  <RefreshCw size={14} />
+                </button>
+              </div>
+            </div>
+            <ul className="connection-device-list">
               {lanVisible.map((candidate) => {
-                const active = connection?.origin === candidate.origin;
+                const active = Boolean(
+                  connection &&
+                    connection.id === candidate.id &&
+                    (connection.source === "lan" ||
+                      connection.origin === candidate.origin),
+                );
+                const saved = findLanNode(lanNodes, candidate.id);
+                const busy = connectingRow === `lan:${candidate.id}`;
+                const certBlocked = Boolean(
+                  dialog === "lanCert" &&
+                    lanCertIssue?.harnessId === candidate.id &&
+                    lanCertIssue.origin === candidate.origin,
+                );
                 return (
-                  <li key={`lan:${candidate.id}:${candidate.origin}`}>
+                  <li key={`lan:${candidate.id}`}>
                     <div className="connection-device-row" data-current={active || undefined}>
                       <button
                         type="button"
                         className="connection-device-select"
-                        disabled={connectingRow !== null}
-                        onClick={() => handleLanRow(candidate)}
+                        disabled={connectingRow !== null && !busy}
+                        title={
+                          certBlocked
+                            ? L("证书不受信任", "Certificate not trusted")
+                            : undefined
+                        }
+                        onClick={() => void handleLanRow(candidate)}
                       >
                         <span className="connection-device-main">
                           <span className="connection-device-name">{candidate.name}</span>
@@ -2061,17 +2685,27 @@ export function ConnectionPanel({
                           </span>
                         </span>
                         <span className="connection-device-status" data-active={active || undefined}>
-                          {active ? L("已连接", "Connected") : null}
+                          {busy ? (
+                            <LoaderCircle size={13} className="connection-spin" />
+                          ) : active ? (
+                            L("已连接", "Connected")
+                          ) : certBlocked ? (
+                            L("证书不受信任", "Untrusted cert")
+                          ) : saved ? (
+                            L("已保存", "Saved")
+                          ) : null}
                         </span>
                       </button>
                     </div>
                   </li>
                 );
               })}
+              {lanVisible.length === 0 ? (
+                <li className="connection-empty">
+                  {L("暂未发现节点", "No nodes discovered yet")}
+                </li>
+              ) : null}
             </ul>
-            {sidecarState.phase === "failed" && sidecarState.error ? (
-              <div className="connection-error">{sidecarState.error}</div>
-            ) : null}
           </section>
         ) : null}
 
@@ -2230,6 +2864,8 @@ export function ConnectionPanel({
     <>
       {localDialog}
       {manualDialog}
+      {lanKeyDialog}
+      {lanCertDialog}
       {serverDialog}
       {keysDialog}
     </>

@@ -9,6 +9,7 @@
  *   be attached (native EventSource cannot send headers).
  */
 import type { ChatEvent } from "./types";
+import * as desktop from "./desktopBridge.ts";
 import {
   addGenerationListener,
   getConnection,
@@ -72,13 +73,28 @@ addGenerationListener((change) => {
   }
 });
 
-function targetUrl(path: string, connection: NodeConnection | null): string {
+function normalizedNodePath(path: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith("//")) {
     throw new HarnessError("节点请求只接受受控的相对 API 路径", {
       code: "invalid_node_url",
     });
   }
-  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return path.startsWith("/") ? path : `/${path}`;
+}
+
+function targetUrl(
+  path: string,
+  connection: NodeConnection | null,
+  relayOrigin?: string | null,
+): string {
+  const normalized = normalizedNodePath(path);
+  if (relayOrigin && connection) {
+    const query = new URLSearchParams({
+      origin: connection.origin,
+      path: normalized,
+    });
+    return `${relayOrigin}/lan-proxy?${query.toString()}`;
+  }
   return connection ? `${connection.origin}${normalized}` : normalized;
 }
 
@@ -140,7 +156,18 @@ export async function nodeFetch(
 ): Promise<Response> {
   const connection = getConnection();
   const generation = getConnectionGeneration();
-  const url = targetUrl(path, connection);
+  let relayOrigin: string | null = null;
+  if (desktop.isTauri && connection?.trustedCa) {
+    relayOrigin = await desktop.lanRelayOrigin();
+    if (getConnectionGeneration() !== generation) {
+      throw new HarnessError("连接已切换，旧请求已取消", {
+        code: "stale_connection",
+        stale: true,
+        aborted: true,
+      });
+    }
+  }
+  const url = targetUrl(path, connection, relayOrigin);
   const headers: Record<string, string> = {
     Accept: options.accept ?? "application/json",
     ...(options.headers ?? {}),

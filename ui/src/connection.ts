@@ -29,6 +29,8 @@ export interface NodeConnection {
   manageToken?: string | null;
   /** Where the connection came from; used for UI copy. */
   source?: "sidecar" | "manual" | "server" | "lan" | "frp";
+  /** Per-origin pinned self-signed certificate PEM (LAN desktop). */
+  trustedCa?: string | null;
 }
 
 export interface ConnectionChange {
@@ -267,6 +269,179 @@ export function planCandidates(input: PlanInput): ConnectionCandidate[] {
     }
   }
   return candidates;
+}
+
+/**
+ * A LAN node remembered by `harness_id` (Wi-Fi-password semantics): the key is
+ * reused for the same node even if its mDNS port/origin changed.
+ */
+export interface SavedLanNode {
+  harnessId: string;
+  name: string;
+  origin: string;
+  token: string;
+}
+
+export const LAN_NODES_PREFIX = "xgrass.lan_nodes";
+export const LAN_NODES_PREF_KEY = "lan_nodes";
+export const LAN_TRUSTED_PREFIX = "xgrass.lan_trusted";
+export const LAN_TRUSTED_PREF_KEY = "lan_trusted";
+
+export function parseLanNodes(raw: string | null | undefined): SavedLanNode[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: SavedLanNode[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as Record<string, unknown>;
+      const harnessId =
+        typeof record.harnessId === "string"
+          ? record.harnessId.trim()
+          : typeof record.harness_id === "string"
+            ? record.harness_id.trim()
+            : "";
+      const name = typeof record.name === "string" ? record.name.trim() : "";
+      const origin = typeof record.origin === "string" ? record.origin.trim() : "";
+      const token = typeof record.token === "string" ? record.token.trim() : "";
+      if (!harnessId || !origin || !token || seen.has(harnessId)) continue;
+      seen.add(harnessId);
+      result.push({ harnessId, name: name || origin, origin, token });
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+/** Insert or replace one LAN node, always keyed by `harnessId` (never origin). */
+export function upsertLanNode(
+  nodes: SavedLanNode[],
+  entry: SavedLanNode,
+): SavedLanNode[] {
+  const harnessId = entry.harnessId.trim();
+  const origin = entry.origin.trim();
+  const token = entry.token.trim();
+  if (!harnessId || !origin || !token) return nodes;
+  const next: SavedLanNode = {
+    harnessId,
+    name: entry.name.trim() || origin,
+    origin,
+    token,
+  };
+  const index = nodes.findIndex((node) => node.harnessId === harnessId);
+  if (index === -1) return [...nodes, next];
+  const copy = nodes.slice();
+  copy[index] = next;
+  return copy;
+}
+
+export function forgetLanNode(
+  nodes: SavedLanNode[],
+  harnessId: string,
+): SavedLanNode[] {
+  return nodes.filter((node) => node.harnessId !== harnessId);
+}
+
+export function findLanNode(
+  nodes: SavedLanNode[],
+  harnessId: string,
+): SavedLanNode | undefined {
+  return nodes.find((node) => node.harnessId === harnessId);
+}
+
+export function parseLanTrusted(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const trusted: Record<string, string> = {};
+    for (const [origin, pem] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof pem !== "string") continue;
+      const key = origin.trim();
+      const value = pem.trim();
+      if (!key || !value) continue;
+      trusted[key] = value;
+    }
+    return trusted;
+  } catch {
+    return {};
+  }
+}
+
+export function withLanTrusted(
+  trusted: Record<string, string>,
+  origin: string,
+  pem: string,
+): Record<string, string> {
+  return { ...trusted, [origin.trim()]: pem.trim() };
+}
+
+export interface LanCandidateState {
+  id: string;
+  name: string;
+  version: string;
+  origin: string;
+  /** Consecutive mDNS rounds where this node did not appear. */
+  misses: number;
+}
+
+export interface LanScanRule {
+  /** Rows that must not disappear (being connected, or key dialog open). */
+  preserveIds?: Iterable<string>;
+  /** Remove after this many consecutive missed rounds (default 2). */
+  maxMisses?: number;
+}
+
+/**
+ * Merge one mDNS discovery round by `harness_id`: new nodes are inserted,
+ * existing nodes refresh name/origin, and nodes absent for `maxMisses`
+ * consecutive rounds are dropped unless preserved.
+ */
+export function mergeLanScan(
+  existing: LanCandidateState[],
+  discovered: Array<{ id: string; name: string; version: string; origin: string }>,
+  rule: LanScanRule = {},
+): LanCandidateState[] {
+  const maxMisses = rule.maxMisses ?? 2;
+  const preserve = new Set(rule.preserveIds ?? []);
+  const incoming = new Map<string, { id: string; name: string; version: string; origin: string }>();
+  for (const candidate of discovered) {
+    const id = candidate.id.trim();
+    const origin = candidate.origin.trim();
+    if (!id || !origin || incoming.has(id)) continue;
+    incoming.set(id, {
+      id,
+      name: candidate.name.trim() || origin,
+      version: candidate.version.trim(),
+      origin,
+    });
+  }
+  const next: LanCandidateState[] = [];
+  for (const current of existing) {
+    const fresh = incoming.get(current.id);
+    if (fresh) {
+      next.push({
+        ...current,
+        name: fresh.name,
+        version: fresh.version,
+        origin: fresh.origin,
+        misses: 0,
+      });
+      incoming.delete(current.id);
+      continue;
+    }
+    const misses = current.misses + 1;
+    if (preserve.has(current.id) || misses < maxMisses) {
+      next.push({ ...current, misses });
+    }
+  }
+  for (const fresh of incoming.values()) {
+    next.push({ ...fresh, misses: 0 });
+  }
+  return next;
 }
 
 export interface ShellCapabilities {

@@ -121,6 +121,8 @@ export interface ConfigureNodeInput {
   manageToken?: string | null;
   /** Skip /api/meta verification (used for a local bootstrap handshake only). */
   skipMetaVerify?: boolean;
+  /** Pinned self-signed certificate PEM for a LAN origin (desktop only). */
+  trustedCa?: string | null;
 }
 
 export interface NodeMetaResult {
@@ -130,17 +132,110 @@ export interface NodeMetaResult {
   [key: string]: unknown;
 }
 
+function metaError(
+  status: number,
+  text: string,
+  payload: unknown,
+): HarnessError {
+  if (payload && typeof payload === "object") {
+    const record = payload as Record<string, unknown>;
+    const message =
+      typeof record.message === "string"
+        ? record.message
+        : typeof record.error === "string"
+          ? record.error
+          : `HTTP ${status}`;
+    return new HarnessError(message, {
+      status,
+      code:
+        typeof record.code === "string"
+          ? record.code
+          : `http_${status}`,
+    });
+  }
+  return new HarnessError(text || `HTTP ${status}`, {
+    status,
+    code: `http_${status}`,
+  });
+}
+
+function validateMetaPayload(payload: unknown, metaUrl: string): {
+  meta: NodeMetaResult;
+  metaUrl: string;
+} {
+  if (!payload || typeof payload !== "object") {
+    throw new HarnessError("节点 meta 响应无效", { code: "invalid_meta" });
+  }
+  const meta = payload as NodeMetaResult;
+  if (meta.protocol_version !== 1) {
+    throw new HarnessError(
+      `节点协议版本不兼容：需要 1，节点返回 ${String(meta.protocol_version)}`,
+      { code: "protocol_mismatch" },
+    );
+  }
+  if (typeof meta.harness_id !== "string" || !meta.harness_id) {
+    throw new HarnessError("节点 meta 缺少 harness_id", {
+      code: "invalid_meta",
+    });
+  }
+  meta.capabilities =
+    meta.capabilities && typeof meta.capabilities === "object"
+      ? (meta.capabilities as Record<string, boolean>)
+      : {};
+  return { meta, metaUrl };
+}
+
 /**
  * Verify a node's identity before selecting it. The key is only sent to the
  * supplied origin; non-2xx auth errors stay auth errors (never network).
+ * When a pinned LAN certificate is supplied on desktop, the probe runs in Rust
+ * so the pinned CA is honored before any key is remembered.
  */
 export async function probeNodeMeta(
   origin: string,
   token: string,
   signal?: AbortSignal,
+  trustedCa?: string | null,
 ): Promise<{ meta: NodeMetaResult; metaUrl: string }> {
   const normalized = normalizeNodeOrigin(origin);
   const url = `${normalized}/api/meta`;
+  if (desktop.isTauri && trustedCa?.trim()) {
+    if (signal?.aborted) {
+      throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+    }
+    let result;
+    try {
+      result = await desktop.lanProbe(normalized, token, trustedCa);
+    } catch (failure) {
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      throw new HarnessError(`无法连接到节点：${detail}`, {
+        code: "network_error",
+        network: true,
+      });
+    }
+    if (result.status === 0) {
+      const certificate = result.kind === "certificate";
+      throw new HarnessError(
+        certificate
+          ? `节点 TLS 证书不受信任：${result.message}`
+          : `无法连接到节点：${result.message}`,
+        {
+          code: certificate ? "tls_certificate" : "network_error",
+          network: !certificate,
+        },
+      );
+    }
+    let payload: unknown = null;
+    try {
+      payload = result.body ? JSON.parse(result.body) : null;
+    } catch {
+      payload = null;
+    }
+    if (!result.ok) {
+      throw metaError(result.status, result.body, payload);
+    }
+    return validateMetaPayload(payload, url);
+  }
   let response: Response;
   try {
     response = await fetch(url, {
@@ -176,47 +271,9 @@ export async function probeNodeMeta(
     payload = null;
   }
   if (!response.ok) {
-    if (payload && typeof payload === "object") {
-      const record = payload as Record<string, unknown>;
-      const message =
-        typeof record.message === "string"
-          ? record.message
-          : typeof record.error === "string"
-            ? record.error
-            : `HTTP ${response.status}`;
-      throw new HarnessError(message, {
-        status: response.status,
-        code:
-          typeof record.code === "string"
-            ? record.code
-            : `http_${response.status}`,
-      });
-    }
-    throw new HarnessError(text || `HTTP ${response.status}`, {
-      status: response.status,
-      code: `http_${response.status}`,
-    });
+    throw metaError(response.status, text, payload);
   }
-  if (!payload || typeof payload !== "object") {
-    throw new HarnessError("节点 meta 响应无效", { code: "invalid_meta" });
-  }
-  const meta = payload as NodeMetaResult;
-  if (meta.protocol_version !== 1) {
-    throw new HarnessError(
-      `节点协议版本不兼容：需要 1，节点返回 ${String(meta.protocol_version)}`,
-      { code: "protocol_mismatch" },
-    );
-  }
-  if (typeof meta.harness_id !== "string" || !meta.harness_id) {
-    throw new HarnessError("节点 meta 缺少 harness_id", {
-      code: "invalid_meta",
-    });
-  }
-  meta.capabilities =
-    meta.capabilities && typeof meta.capabilities === "object"
-      ? (meta.capabilities as Record<string, boolean>)
-      : {};
-  return { meta, metaUrl: url };
+  return validateMetaPayload(payload, url);
 }
 
 let capabilitiesListeners = new Set<() => void>();
@@ -272,7 +329,7 @@ export const transport = {
     const tokenKind = input.tokenKind ?? "api";
     let meta: NodeMetaResult | null = null;
     if (!input.skipMetaVerify && tokenKind === "api") {
-      const probed = await probeNodeMeta(origin, token);
+      const probed = await probeNodeMeta(origin, token, undefined, input.trustedCa);
       meta = probed.meta;
       if (input.harnessId && meta.harness_id !== input.harnessId) {
         throw new HarnessError(
@@ -302,6 +359,7 @@ export const transport = {
       shell: detectShell(),
       manageToken: input.manageToken ?? null,
       source: input.source ?? (input.local ? "sidecar" : "manual"),
+      trustedCa: input.trustedCa?.trim() || null,
     };
     setNodeConnection(connection, "connect");
     return connection;

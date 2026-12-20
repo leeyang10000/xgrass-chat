@@ -26,7 +26,9 @@ import {
   connectionIdentityEqual,
   type NodeConnection,
 } from "./connection";
-import { ConnectionPanel } from "./components/ConnectionPanel";
+import { ConnectionPanel, type LanReauthRequest } from "./components/ConnectionPanel";
+import { HarnessError } from "./harnessClient";
+import { forgetStoredLanNode } from "./lanNodes";
 import {
   getSidecarConnectionState,
   initSidecarBridge,
@@ -322,6 +324,7 @@ export default function App() {
   );
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [lanReauth, setLanReauth] = useState<LanReauthRequest | null>(null);
   const [sseStatus, setSseStatus] = useState<
     "idle" | "open" | "reconnecting" | "unauthorized" | "forbidden"
   >("idle");
@@ -471,6 +474,22 @@ export default function App() {
     setTranscriptView(normalizeTranscriptView(settings.transcriptView));
     setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
+  }, []);
+
+  // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
+  // forget the stored key, disconnect, and reopen the LAN key dialog.
+  const notifyLanUnauthorized = useCallback((active: NodeConnection | null): boolean => {
+    if (!active || active.source !== "lan") return false;
+    void forgetStoredLanNode(active.id).catch(() => {});
+    setLanReauth({
+      harnessId: active.id,
+      name: active.label,
+      origin: active.origin,
+    });
+    setConnectionsOpen(true);
+    setConnectionError("Key 不正确，请重新输入");
+    transport.disconnectNode("lan_unauthorized");
+    return true;
   }, []);
 
   useEffect(() => {
@@ -1695,7 +1714,9 @@ export default function App() {
             if (stale()) return;
             setSseStatus(status);
             if (status === "unauthorized") {
-              setConnectionError("节点凭据无效或已被撤销（401），请重新连接");
+              if (!notifyLanUnauthorized(transport.getConnection())) {
+                setConnectionError("节点凭据无效或已被撤销（401），请重新连接");
+              }
             } else if (status === "forbidden") {
               setConnectionError("节点凭据权限不足（403）");
             } else if (status === "open") {
@@ -1713,6 +1734,13 @@ export default function App() {
         unsubscribeRef.current = unsubscribe;
       } catch (failure) {
         if (recoverIfStale()) return;
+        if (
+          failure instanceof HarnessError &&
+          failure.status === 401 &&
+          notifyLanUnauthorized(transport.getConnection())
+        ) {
+          return;
+        }
         setLoaded(true);
         if (failure instanceof Error) setConnectionError(failure.message);
       }
@@ -1723,7 +1751,14 @@ export default function App() {
       unsubscribeRef.current?.();
       unsubscribeRef.current = null;
     };
-  }, [connectionKey, connectionReady, generation, handleEvent, commitQueue]);
+  }, [
+    connectionKey,
+    connectionReady,
+    generation,
+    handleEvent,
+    commitQueue,
+    notifyLanUnauthorized,
+  ]);
 
   useEffect(() => {
     if (!running) return;
@@ -2286,6 +2321,8 @@ export default function App() {
             open
             blocking
             connectionError={connectionError}
+            lanReauth={lanReauth}
+            onLanReauthConsumed={() => setLanReauth(null)}
           />
         </div>
       </TranscriptPreferencesProvider>
@@ -2479,6 +2516,8 @@ export default function App() {
         open={connectionsOpen}
         connectionError={connectionError}
         onClose={() => setConnectionsOpen(false)}
+        lanReauth={lanReauth}
+        onLanReauthConsumed={() => setLanReauth(null)}
       />
 
       <SettingsDialog

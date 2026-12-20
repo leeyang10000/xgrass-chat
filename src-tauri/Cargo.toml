@@ -29,6 +29,9 @@ futures.workspace = true
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 mdns-sd.workspace = true
 url.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+axum.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

@@ -163,6 +163,16 @@ export interface LanVerifyResult {
   ok: boolean;
   kind: string;
   message: string;
+  /** PEM chain captured from the peer on a certificate failure (for pinning). */
+  certificatePem?: string | null;
+}
+
+export interface LanProbeResult {
+  ok: boolean;
+  status: number;
+  body: string;
+  kind: string;
+  message: string;
 }
 
 export async function lanDiscover(): Promise<LanCandidate[]> {
@@ -174,11 +184,61 @@ export async function lanDiscover(): Promise<LanCandidate[]> {
   }
 }
 
-export async function lanVerify(origin: string): Promise<LanVerifyResult> {
+export async function lanVerify(
+  origin: string,
+  caPem?: string | null,
+): Promise<LanVerifyResult> {
   if (!isTauri) {
     return { ok: false, kind: "unsupported", message: "Web 不执行局域网扫描" };
   }
-  return invoke<LanVerifyResult>("lan_verify", { origin });
+  return invoke<LanVerifyResult>("lan_verify", {
+    origin,
+    caPem: caPem?.trim() || null,
+  });
+}
+
+let lanRelaySocketOrigin: Promise<string | null> | null = null;
+
+/**
+ * Loopback HTTP relay origin that applies pinned LAN certificates in Rust.
+ * Only origins present in `lan_trusted` are forwarded by the relay.
+ */
+export function lanRelayOrigin(): Promise<string | null> {
+  if (!isTauri) return Promise.resolve(null);
+  if (!lanRelaySocketOrigin) {
+    lanRelaySocketOrigin = invoke<string>("lan_relay_origin")
+      .then((origin) => origin?.trim() || null)
+      .catch(() => {
+        lanRelaySocketOrigin = null;
+        return null;
+      });
+  }
+  return lanRelaySocketOrigin;
+}
+
+/**
+ * Probe `GET /api/meta` from the Rust side so a pinned self-signed LAN
+ * certificate can be used even when the WebView does not trust it globally.
+ */
+export async function lanProbe(
+  origin: string,
+  token: string,
+  caPem?: string | null,
+): Promise<LanProbeResult> {
+  if (!isTauri) {
+    return {
+      ok: false,
+      status: 0,
+      body: "",
+      kind: "unsupported",
+      message: "Web 不执行局域网探测",
+    };
+  }
+  return invoke<LanProbeResult>("lan_probe", {
+    origin,
+    token,
+    caPem: caPem?.trim() || null,
+  });
 }
 
 export async function onSidecarStatus(

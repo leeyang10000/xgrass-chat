@@ -1460,6 +1460,9 @@ fn main() {
             }
             let activity = Arc::new(std::sync::Mutex::new(ActivityTracker::default()));
             spawn_activity_stream(app.handle().clone(), sidecar, activity);
+            if let Err(error) = lan::start_relay(app.handle().clone()) {
+                eprintln!("lan relay start failed: {error}");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1505,6 +1508,8 @@ fn main() {
             sidecar_restart,
             lan::lan_discover,
             lan::lan_verify,
+            lan::lan_probe,
+            lan::lan_relay_origin,
             chat_autostart_enabled,
             chat_set_autostart,
             window_chrome,

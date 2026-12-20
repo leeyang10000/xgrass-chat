@@ -3,13 +3,21 @@ import assert from "node:assert/strict";
 import {
   connectionIdentityEqual,
   deriveCapabilities,
+  findLanNode,
+  forgetLanNode,
   getConnectionGeneration,
   isLoopbackOrigin,
   managementTokenForActive,
+  mergeLanScan,
   normalizeNodeOrigin,
+  parseLanNodes,
+  parseLanTrusted,
   planCandidates,
   setNodeConnection,
+  upsertLanNode,
+  withLanTrusted,
   type NodeConnection,
+  type SavedLanNode,
 } from "./connection.ts";
 
 test("node origins normalize to http(s) origins and reject paths/credentials", () => {
@@ -167,6 +175,113 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   assert.equal(offline.apps, false);
   assert.equal(offline.nodeConfig, false);
   assert.equal(offline.scanLan, true);
+});
+
+test("LAN keys are remembered by harness_id, survive origin changes and are forgotten on 401", () => {
+  const initial: SavedLanNode[] = [];
+  const remembered = upsertLanNode(initial, {
+    harnessId: "h_lan",
+    name: "Living room",
+    origin: "https://xgrass-abc.local:4000",
+    token: "xg_first",
+  });
+  assert.equal(remembered.length, 1);
+  assert.deepEqual(findLanNode(remembered, "h_lan"), {
+    harnessId: "h_lan",
+    name: "Living room",
+    origin: "https://xgrass-abc.local:4000",
+    token: "xg_first",
+  });
+
+  // The node restarts on a new port: same harness_id updates origin instead of
+  // adding a second entry, keeping the remembered key.
+  const moved = upsertLanNode(remembered, {
+    harnessId: "h_lan",
+    name: "Living room",
+    origin: "https://xgrass-abc.local:4123",
+    token: "xg_first",
+  });
+  assert.equal(moved.length, 1);
+  assert.equal(moved[0].origin, "https://xgrass-abc.local:4123");
+  assert.equal(moved[0].token, "xg_first");
+
+  // A successful key change replaces the token for the same node.
+  const rotated = upsertLanNode(moved, {
+    harnessId: "h_lan",
+    name: "Living room",
+    origin: "https://xgrass-abc.local:4123",
+    token: "xg_second",
+  });
+  assert.equal(rotated.length, 1);
+  assert.equal(rotated[0].token, "xg_second");
+
+  // Another node with a different id is kept separately even on another origin.
+  const both = upsertLanNode(rotated, {
+    harnessId: "h_other",
+    name: "Studio",
+    origin: "https://xgrass-def.local:4000",
+    token: "xg_other",
+  });
+  assert.equal(both.length, 2);
+
+  // A 401 forgets only the matching harness_id (not other LAN nodes).
+  const forgotten = forgetLanNode(both, "h_lan");
+  assert.deepEqual(forgotten.map((node) => node.harnessId), ["h_other"]);
+  assert.equal(forgetLanNode(forgotten, "h_other").length, 0);
+
+  // Persisted payload shapes round-trip and reject malformed entries.
+  const parsed = parseLanNodes(
+    JSON.stringify([
+      ...both,
+      { harness_id: "h_legacy", name: "", origin: "https://x.local:1", token: "xg_legacy" },
+      { harnessId: "bad", origin: "https://x.local:1", token: "" },
+    ]),
+  );
+  assert.equal(parsed.length, 3);
+  assert.equal(findLanNode(parsed, "h_legacy")?.name, "https://x.local:1");
+  assert.deepEqual(parseLanNodes("not json"), []);
+
+  // Pinned per-origin certificates are independent from keys.
+  const trusted = withLanTrusted(
+    parseLanTrusted(JSON.stringify({ "https://xgrass-abc.local:4000": "PEM-1" })),
+    "https://xgrass-abc.local:4123",
+    "PEM-2",
+  );
+  assert.deepEqual(parseLanTrusted(JSON.stringify(trusted)), {
+    "https://xgrass-abc.local:4000": "PEM-1",
+    "https://xgrass-abc.local:4123": "PEM-2",
+  });
+  assert.deepEqual(parseLanTrusted("broken"), {});
+});
+
+test("LAN scan merge refreshes origins, tolerates one miss and keeps preserved rows", () => {
+  const round1 = mergeLanScan(
+    [],
+    [
+      { id: "h_a", name: "A", version: "1", origin: "https://a.local:4000" },
+      { id: "h_b", name: "B", version: "1", origin: "https://b.local:4000" },
+    ],
+  );
+  assert.deepEqual(round1.map((row) => row.id), ["h_a", "h_b"]);
+
+  // One missed round keeps rows; existing origin/name updates are applied.
+  const round2 = mergeLanScan(round1, [
+    { id: "h_a", name: "A2", version: "2", origin: "https://a.local:4123" },
+  ]);
+  assert.equal(round2.length, 2);
+  assert.equal(round2[0].origin, "https://a.local:4123");
+  assert.equal(round2[0].name, "A2");
+  assert.equal(round2[0].misses, 0);
+  assert.equal(round2[1].misses, 1);
+
+  // Second consecutive miss drops the row, unless it is preserved.
+  const round3 = mergeLanScan(round2, [
+    { id: "h_a", name: "A2", version: "2", origin: "https://a.local:4123" },
+  ]);
+  assert.deepEqual(round3.map((row) => row.id), ["h_a"]);
+  const preserved = mergeLanScan(round2, [], { preserveIds: ["h_b"] });
+  assert.deepEqual(preserved.map((row) => row.id).sort(), ["h_a", "h_b"]);
+  assert.equal(preserved.find((row) => row.id === "h_b")?.misses, 2);
 });
 
 test("re-applying the same connection identity keeps the generation", () => {
