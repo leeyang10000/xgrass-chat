@@ -16,6 +16,20 @@ test("library access token is read from the fragment and other fragments are ign
   assert.equal(Lib.parseAccessHash("#browserAccess=nope", "libraryAccess"), "");
 });
 
+test("host API paths resolve beside /ui/, not beside the nested entry HTML", () => {
+  const nested = "/apps/release/library/ui/ui/index.html";
+  const shallow = "/apps/release/library/ui/index.html";
+  assert.equal(Lib.appRootFromPath(nested), "/apps/release/library");
+  assert.equal(Lib.hostCapabilityBase(nested, "library"), "/apps/release/library/library");
+  assert.equal(Lib.hostFocusPath(nested), "/apps/release/library/focus");
+  assert.equal(Lib.hostCapabilityBase(shallow, "library"), "/apps/release/library/library");
+  assert.equal(Lib.hostFocusPath(shallow), "/apps/release/library/focus");
+  assert.equal(
+    Lib.hostCapabilityBase("/apps/dev/7/library/ui/ui/index.html", "library"),
+    "/apps/dev/7/library/library",
+  );
+});
+
 test("query builder omits empty values and encodes parameters", () => {
   assert.equal(Lib.buildQuery({ offset: 0, limit: 10, taskId: "" }), "?offset=0&limit=10");
   assert.equal(
@@ -41,4 +55,11 @@ test("library static UI never injects untrusted HTML", () => {
   assert.ok(app.includes("x-library-access"), "HTTP calls use the dedicated access header");
   assert.ok(app.includes("libraryAccess"), "access token comes from the URL fragment");
   assert.ok(app.includes("confirm_required"), "schema pruning requires confirmation");
+  assert.ok(
+    app.includes('hostCapabilityBase(window.location.pathname, "library")'),
+    "host API base is resolved from the nested UI path",
+  );
+  assert.ok(app.includes("hostFocusPath"), "focus poll uses the host path helper");
+  assert.ok(!app.includes("../library"), "must not use a relative host API path");
+  assert.ok(!app.includes("../focus"), "must not use a relative focus path");
 });

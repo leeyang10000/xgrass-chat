@@ -80,6 +80,42 @@
     return { x: x, y: y };
   }
 
+  // Stream quality presets shared with the host's `parse_quality`.
+  var QUALITY_PRESETS = {
+    smooth: { jpeg: 50, everyNthFrame: 2 },
+    balanced: { jpeg: 80, everyNthFrame: 1 },
+    sharp: { jpeg: 92, everyNthFrame: 1 },
+  };
+
+  function normalizeQuality(value) {
+    var name = String(value || "");
+    return Object.prototype.hasOwnProperty.call(QUALITY_PRESETS, name) ? name : "balanced";
+  }
+
+  function qualityPreset(value) {
+    var name = normalizeQuality(value);
+    var preset = QUALITY_PRESETS[name];
+    return { name: name, jpeg: preset.jpeg, everyNthFrame: preset.everyNthFrame };
+  }
+
+  function pointerMoveAllowed(now, lastSent, dragging) {
+    var interval = dragging ? 32 : 80;
+    if (!lastSent) return true;
+    return Number(now) - Number(lastSent) >= interval;
+  }
+
+  function clickCountFor(prev, next) {
+    if (!prev || !next) return 1;
+    if (prev.button !== next.button) return 1;
+    var elapsed = Number(next.at) - Number(prev.at);
+    if (!(elapsed >= 0 && elapsed <= 400)) return 1;
+    if (!prev.point || !next.point) return 1;
+    var dx = Number(next.point.x) - Number(prev.point.x);
+    var dy = Number(next.point.y) - Number(prev.point.y);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 1;
+    return dx * dx + dy * dy <= 36 ? 2 : 1;
+  }
+
   function fitCanvasBox(containerWidth, containerHeight, viewportWidth, viewportHeight) {
     var cw = Math.max(1, Number(containerWidth) || 1);
     var ch = Math.max(1, Number(containerHeight) || 1);
@@ -107,15 +143,44 @@
     return error.message || String(error);
   }
 
+  // Static UIs are served at `/apps/{channel}/{id}/ui/{entry}`. Entry is
+  // `ui/index.html`, so the page lives at `.../ui/ui/index.html`. Host routes
+  // (`/browser/...`, `/focus`) sit next to `/ui/`, not next to the HTML file.
+  function appRootFromPath(pathname) {
+    var path = String(pathname || "");
+    var marker = path.indexOf("/ui/");
+    if (marker !== -1) return path.slice(0, marker);
+    var slash = path.lastIndexOf("/");
+    return slash <= 0 ? "" : path.slice(0, slash);
+  }
+
+  function hostCapabilityBase(pathname, capability) {
+    var root = appRootFromPath(pathname);
+    var cap = String(capability || "").replace(/^\/+|\/+$/g, "");
+    if (!cap) return root;
+    return root + "/" + cap;
+  }
+
+  function hostFocusPath(pathname) {
+    return appRootFromPath(pathname) + "/focus";
+  }
+
   return {
     parseAccessHash: parseAccessHash,
     buildQuery: buildQuery,
     buildWsUrl: buildWsUrl,
+    appRootFromPath: appRootFromPath,
+    hostCapabilityBase: hostCapabilityBase,
+    hostFocusPath: hostFocusPath,
     normalizeAddress: normalizeAddress,
     modifiersBitmask: modifiersBitmask,
     mapCanvasPoint: mapCanvasPoint,
     fitCanvasBox: fitCanvasBox,
     clampViewport: clampViewport,
     errorMessage: errorMessage,
+    normalizeQuality: normalizeQuality,
+    qualityPreset: qualityPreset,
+    pointerMoveAllowed: pointerMoveAllowed,
+    clickCountFor: clickCountFor,
   };
 });

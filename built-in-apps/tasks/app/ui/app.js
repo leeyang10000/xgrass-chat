@@ -817,6 +817,7 @@
       if (isTask) {
         nodeAttrs.tabindex = "0";
         nodeAttrs.role = "button";
+        nodeAttrs["data-task-id"] = String(node.taskId);
       }
       var nodeGroup = svgEl("g", nodeAttrs);
       var fullText = node.fullText || node.text || "";
@@ -935,12 +936,6 @@
   function onMapPointerDown(event) {
     if (event.button !== undefined && event.button !== 0) return;
     state.dragJustEnded = false;
-    var svg = byId("map-svg");
-    try {
-      svg.setPointerCapture(event.pointerId);
-    } catch (error) {
-      /* ignore */
-    }
     state.mapDrag = {
       startX: event.clientX,
       startY: event.clientY,
@@ -958,6 +953,13 @@
     var dy = event.clientY - drag.startY;
     if (!drag.moved && Math.abs(dx) + Math.abs(dy) > 3) {
       drag.moved = true;
+      // Capture only once the press becomes a drag, so plain clicks keep
+      // their original target (SVG node) and can open task details.
+      try {
+        byId("map-svg").setPointerCapture(drag.pointerId);
+      } catch (error) {
+        /* ignore */
+      }
       byId("map-wrap").classList.add("tasks-dragging");
     }
     if (!drag.moved) return;
@@ -965,6 +967,22 @@
     state.panY = drag.panY + dy;
     applyMapTransform();
     event.preventDefault();
+  }
+
+  function mapTaskIdAt(event) {
+    var target = event.target;
+    if (target && typeof target.closest === "function") {
+      var node = target.closest("[data-task-id]");
+      if (node) return node.getAttribute("data-task-id");
+    }
+    if (typeof document.elementFromPoint === "function") {
+      var hit = document.elementFromPoint(event.clientX, event.clientY);
+      if (hit && typeof hit.closest === "function") {
+        var hitNode = hit.closest("[data-task-id]");
+        if (hitNode) return hitNode.getAttribute("data-task-id");
+      }
+    }
+    return null;
   }
 
   function endMapDrag(event) {
@@ -985,6 +1003,17 @@
       window.setTimeout(function () {
         state.dragJustEnded = false;
       }, 250);
+      return;
+    }
+    if (event && event.type === "pointerup") {
+      var rawId = mapTaskIdAt(event);
+      var taskId = Lib.taskIdFromString(rawId);
+      if (taskId !== null) {
+        // Opening happens here instead of on click, because pointer capture
+        // can retarget the synthetic click to the SVG root.
+        state.suppressMapClickUntil = Date.now() + 200;
+        openTask(taskId);
+      }
     }
   }
 

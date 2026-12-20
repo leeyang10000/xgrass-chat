@@ -59,9 +59,13 @@ All tools belong to this task and require an explicit `tabId` except
 
 ## Boundaries and shared data
 
-- **User and Agent tabs:** the user can see, select, operate and close Agent
-  tabs in the Browser panel. Anything typed in an Agent tab may be read by
-  that task. User tabs are private and never visible to workers.
+- **User and Agent tabs:** the agent controls an Agent tab by default. The
+  user can see, select and close Agent tabs in the Browser panel, and may take
+  control (获取控制) to interact with the page. While the user controls it,
+  `navigate`, `click` and `type` fail with `USER_CONTROLLING` until the user
+  returns control (交还控制); `snapshot` and `screenshot` still work. Anything
+  typed in an Agent tab may be read by that task. User tabs are private and
+  never visible to workers.
 - **Task end:** when the task completes, fails, is cancelled or is
   interrupted, only that task's tabs, subscriptions and authorization are
   closed and its live slot is released. The shared worker profile data is not

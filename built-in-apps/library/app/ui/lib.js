@@ -58,9 +58,34 @@
     return error.message || String(error);
   }
 
+  // Static UIs are served at `/apps/{channel}/{id}/ui/{entry}`. Entry is
+  // `ui/index.html`, so the page lives at `.../ui/ui/index.html`. Host routes
+  // (`/library/...`, `/focus`) sit next to `/ui/`, not next to the HTML file.
+  function appRootFromPath(pathname) {
+    var path = String(pathname || "");
+    var marker = path.indexOf("/ui/");
+    if (marker !== -1) return path.slice(0, marker);
+    var slash = path.lastIndexOf("/");
+    return slash <= 0 ? "" : path.slice(0, slash);
+  }
+
+  function hostCapabilityBase(pathname, capability) {
+    var root = appRootFromPath(pathname);
+    var cap = String(capability || "").replace(/^\/+|\/+$/g, "");
+    if (!cap) return root;
+    return root + "/" + cap;
+  }
+
+  function hostFocusPath(pathname) {
+    return appRootFromPath(pathname) + "/focus";
+  }
+
   return {
     parseAccessHash: parseAccessHash,
     buildQuery: buildQuery,
+    appRootFromPath: appRootFromPath,
+    hostCapabilityBase: hostCapabilityBase,
+    hostFocusPath: hostFocusPath,
     formatTime: formatTime,
     isAllowedImageMime: isAllowedImageMime,
     errorMessage: errorMessage,

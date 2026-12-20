@@ -20,6 +20,11 @@
           <input id="address" class="browser-address" type="text" spellcheck="false" autocomplete="off" />
         </form>
         <span id="connection-status" class="browser-connection" data-state="idle"></span>
+        <select id="quality" class="browser-quality" aria-label="Quality">
+          <option value="smooth">流畅</option>
+          <option value="balanced">均衡</option>
+          <option value="sharp">清晰</option>
+        </select>
       </div>
       <div id="error-bar" class="browser-error" hidden></div>
       <div id="stage" class="browser-stage">
@@ -30,6 +35,10 @@
         <div id="canvas-wrap" class="browser-canvas-wrap" hidden>
           <canvas id="canvas" class="browser-canvas" tabindex="0"></canvas>
           <textarea id="ime" class="browser-ime" aria-label="Browser text input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+          <div id="control-overlay" class="browser-control-overlay" hidden>
+            <p id="control-overlay-text"></p>
+            <button id="control-overlay-btn" type="button"></button>
+          </div>
         </div>
       </div>
       <div id="tab-hint" class="browser-hint" hidden></div>
