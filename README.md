@@ -14,9 +14,9 @@
 
 ## Docker 快速入口（linux/amd64）
 
-两张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）与 `xgrass-frps` 及控制面 Compose 位于 `deploy/docker/`；节点 Harness 镜像不再随 Server 构建/发布，仓库仍保留 `Dockerfile.harness` 供节点侧自行可选构建。控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面数据目录为 `data/server`（主密钥）与 `data/mysql`（生产在 `/root/xgrass-chat/data/`）。完整端口/DNS/证书/备份/升级/首次切换/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment。不再使用 GHCR 或 push/PR 自动发布。
+两张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）与 `xgrass-frps` 及控制面 Compose 位于 `deploy/docker/`；节点 Harness 镜像由独立手动 `.github/workflows/publish-harness.yml` 发布到 ACR（`xgrass-harness` 的输入 tag 与 SHA7）并发布 GitHub Release `harness-<tag>`（compose + env 示例 + 各平台二进制），**不随 Server 构建/部署**。控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面数据目录为 `data/server`（主密钥）与 `data/mysql`（生产在 `/root/xgrass-chat/data/`）。完整端口/DNS/证书/备份/升级/首次切换/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass/xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment；`publish-harness.yml` 只推送 `xgrass-harness` 并发布 Release，不 SSH、不部署。不再使用 GHCR 或 push/PR 自动发布。
 
-要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、管理后台 `https://chat-admin.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）。源码构建与本地验收：
+要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、管理后台 `https://chat-admin.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）；节点推荐在 `.env.node` 填 `XGRASS_SERVER_URL`、`XGRASS_LOGIN_EMAIL`、`XGRASS_LOGIN_PASSWORD`（密码只留本地 `600` env，不写进镜像/日志/Compose 默认值），首次启动自动邮箱密码入网并绑定账号。源码构建与本地验收：
 
 ```bash
 set -euo pipefail
@@ -28,7 +28,7 @@ done
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
 
-最短流程（在 `deploy/docker` 本地示例；生产使用 `/root/xgrass-chat` 下的平铺文件、`.env.control` 与 `.env.release`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写；节点登记先于常驻，重新登记先停 `harness`；一次性码仅本地交互输入）：
+最短流程（在 `deploy/docker` 本地示例；生产使用 `/root/xgrass-chat` 下的平铺文件、`.env.control` 与 `.env.release`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写、`chmod 600 .env.control .env.node`）：
 
 ```bash
 control() { docker compose -p xgrass-control --env-file .env.control -f compose.control.yaml -f compose.acr.yaml "$@"; }
@@ -38,14 +38,12 @@ control pull mysql
 control up -d --wait --wait-timeout 180 mysql
 control up -d --no-deps --wait --wait-timeout 120 server
 control exec -T server curl -fsS http://127.0.0.1:3100/health
-control exec -T server xgrass-server enroll-code
-# 节点主机执行：
-read -rs CODE
-node_stack run --rm --no-deps harness enroll --server-url https://chat-server.example.com --code "$CODE"
-unset CODE
-node_stack run --rm --no-deps harness status
+node_stack config -q
+# 在 .env.node 填好 XGRASS_SERVER_URL / XGRASS_LOGIN_EMAIL / XGRASS_LOGIN_PASSWORD 后直接启动：
 node_stack up -d
 ```
+
+节点首次 `up` 由 Harness 同进程用邮箱密码登录 Server、完成入网并立即同步默认 `xg_` key；该 key **自动归属该账号**并出现在账号 key 列表，无需手动粘贴 claim。成功后卷内保存加密的 `xgd_`，重启复用凭据、不再用密码请求登录。可选管理员 enroll-code 流程仍保留：先 `node_stack stop harness`，再由 `control exec -T server xgrass-server enroll-code` 签码并在节点本地交互输入 `node_stack run --rm --no-deps harness enroll --server-url https://chat-server.example.com --code "$CODE"`（`unset CODE` 后 `node_stack up -d`）；该节点不绑定账号，仍需登录后在 UI 粘贴 `xg_` key 认领。一次性码仅本地交互输入，不写入日志/镜像/env/历史。
 
 共享边缘 Caddy 使用 `network_mode: host`，Chat `server` 只把 `127.0.0.1:3100` 映射到容器 3100，供 Caddy 反代；不要对公网暴露 3100。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.example.com`，不承诺跨域共享会话。生产默认不启动 `frps`（`frp` profile 实验性；启用还必须叠加 `compose.frp.yaml` 与 `FRP_IP`，且当前版本门禁未通过），详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
 
@@ -53,7 +51,7 @@ node_stack up -d
 
 - **桌面**：安装/启动自动拉起 sidecar 并首连本机（`--ensure-key` 私有管道握手，校验协议与 `/api/meta`）。所有 key 被撤销后进入本机 bootstrap 管理界面，显式创建新 key 后才能聊天；bootstrap 不能用于聊天。
 - **浏览器 / 手填直连**：`xgrass-harness` 默认只监听 `127.0.0.1` 且全部 `/api/*` 需要节点 Bearer key。启动后从本机受限管理复制 key：`xgrass-harness keys copy`（或 `xgrass-harness keys create --name NAME`），在连接页「手填直连」粘贴地址与 `xg_…` key。兼容入口 `pnpm ui:dev`（Vite 1420）已代理 `/api` 与 `/v1`。
-- **Server 账号**：注册为邀请制，先由管理员登录 `https://chat-admin.example.com` 生成邀请码（本地开发 `pnpm --dir admin dev`，代理 `/v1` → `127.0.0.1:3100`），或在页面填写邀请码注册；运维可用 `xgrass-server create-user --email ... --password ... [--admin]` 创建免邀请码账号（`--admin` 授予管理后台权限）。管理员本地签发一次性登记码 `xgrass-server enroll-code --ttl-minutes 30`，Harness 配置 `XGRASS_SERVER_URL` 后通过本机受限管理登记（`xgrass-harness enroll --server-url ... --code ...` 或桌面本机管理界面；管理后台对应页面为 `https://chat-admin.example.com`，桌面正式包 Server 地址固定 `https://chat-server.example.com`，dev 默认 `http://127.0.0.1:3100`）。登录后粘贴 Harness 生成的 `xg_…` key 认领；一账号可多 key，一 key 只属一个节点、最多一个账号。认领只决定谁能从 Server 取回 key；知晓有效 key 即可直连，**仅向可信人员分发，工具在节点机器执行**，不承诺不可信多租户隔离。
+- **Server 账号**：注册为邀请制，先由管理员登录 `https://chat-admin.example.com` 生成邀请码（本地开发 `pnpm --dir admin dev`，代理 `/v1` → `127.0.0.1:3100`），或在页面填写邀请码注册；运维可用 `xgrass-server create-user --email ... --password ... [--admin]` 创建免邀请码账号（`--admin` 授予管理后台权限）。**推荐账号邮箱密码登录入网**：本机/CLI 运行 `xgrass-harness login server --url https://chat-server.example.com --email ... [--password ...]`（`--password` 可省略并读取 `XGRASS_LOGIN_PASSWORD`），或 Docker 节点在 `.env.node` 填 `XGRASS_SERVER_URL` + `XGRASS_LOGIN_EMAIL` + `XGRASS_LOGIN_PASSWORD` 后直接 `node_stack up -d`；登录后节点默认 `xg_` key **自动出现在该账号**，不必再粘贴 claim。可选管理员流程仍保留：`xgrass-server enroll-code --ttl-minutes 30` 签发一次性 `xe_` 码，再 `xgrass-harness enroll --server-url ... --code ...`（或桌面本机管理界面/管理后台），该路径节点不绑定账号，仍需登录后粘贴 `xg_` key 认领；桌面正式包 Server 地址固定 `https://chat-server.example.com`，dev 默认 `http://127.0.0.1:3100`。一账号可多 key，一 key 只属一个节点、最多一个账号。认领只决定谁能从 Server 取回 key；知晓有效 key 即可直连，**仅向可信人员分发，工具在节点机器执行**，不承诺不可信多租户隔离。
 - **工具执行地点**：模型、MCP、Skills、Browser/CUA、Apps/PTY 等配置与执行始终在节点机器上；远端的节点路径不会交给本机 shell，Web 壳隐藏窗口/自启/截图热键/扫描/本机打开等桌面能力。
 
 ## 环境准备
@@ -163,7 +161,8 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 ## GitHub Actions 手动 CI 与发布
 
 - `.github/workflows/ci.yml`：仅 `workflow_dispatch`，`contents: read`；Rust 三平台矩阵（不编译/测试 `xgrass-harness` crate）、UI 与 admin 构建及 UI 测试、内置应用测试、FRP 下载器测试、Buildx 仅本地 `linux/amd64` load Server 与 frps 两张镜像 + `scripts/docker-smoke.sh`（默认只测 server+frps，节点 Harness 检查需显式 `SMOKE_INCLUDE_HARNESS=1` 且本地已加载镜像）；不登录、不推送、不 SSH、无 GHCR/packages 写权限。
-- `.github/workflows/publish-server.yml`：仅 `workflow_dispatch`，`tag` 默认 `latest`、`deploy` 默认 `true`（首次迁移/仅发布显式取消）；登录前校验 tag，向 ACR 推送 `xgrass-chat-server`、`xgrass-frps` 两张镜像的输入 tag 与提交 SHA7（去重），记录每张镜像完整引用/digest/结果；全成功且 `deploy=true` 才在受保护的 `production` environment 审批后 SSH 部署 Server 并原子更新共享边缘 `sites/chat.caddy`（不再构建/推送 `xgrass-harness`）。需要 Secrets `ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`；手动 CI 需先对同一 SHA 通过，发布不复用 CI 镜像。完整首次迁移、验证和回滚见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+- `.github/workflows/publish-server.yml`：仅 `workflow_dispatch`，`tag` 默认 `latest`、`deploy` 默认 `true`（首次迁移/仅发布显式取消）；登录前校验 tag，向 ACR 推送 `xgrass-chat-server`、`xgrass-frps` 两张镜像的输入 tag 与提交 SHA7（去重），记录每张镜像完整引用/digest/结果；全成功且 `deploy=true` 才在受保护的 `production` environment 审批后 SSH 部署 Server 并原子更新共享边缘 `sites/chat.caddy`（本 workflow 不构建/推送 `xgrass-harness`）。需要 Secrets `ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`；手动 CI 需先对同一 SHA 通过，发布不复用 CI 镜像。完整首次迁移、验证和回滚见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+- `.github/workflows/publish-harness.yml`：仅 `workflow_dispatch`，校验 tag 后向 ACR 推送 `xgrass-harness` 的输入 tag 与提交 SHA7（去重），并行构建 Windows/Linux/macOS 二进制，并发布 GitHub Release `harness-<tag>`（含 `compose.node.yaml`、`env.node.example`、`env.release` 与三个二进制包）；**不 SSH、不部署主机、不改 Server/control 面**，只需现有 `ACR_USERNAME`/`ACR_PASSWORD` secrets 与内置 `GITHUB_TOKEN`。
 - `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
 
 | 平台 | 产物 | 说明 |
@@ -196,6 +195,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_MANAGE_TOKEN` | — | 本机父进程/管理员注入的受限管理凭据（仅管理 `/api/node/*`，不能聊天）；sidecar 由桌面父进程生成 |
 | `XGRASS_HARNESS_MASTER_KEY_FILE` | `<data_dir>/harness-master.key` | 节点 key 可逆加密密钥文件（与数据库分离） |
 | `XGRASS_SERVER_URL` | — | 显式启用节点向 Server 同步的地址（生产 `https://chat-server.example.com`）；未设置/未登记不外发 |
+| `XGRASS_LOGIN_EMAIL` / `XGRASS_LOGIN_PASSWORD` | — | 节点账号登录入网：与 `XGRASS_SERVER_URL` 三件套齐全时，首次 `serve`/容器启动自动登录、入网并同步默认 key 归属该账号；密码只走环境变量/内存不落盘；只填登录项不全会启动失败 |
 | `XGRASS_SERVER_PORT` | `3100` | Server 监听端口（`--port` 优先） |
 | `XGRASS_SERVER_BIND` | `127.0.0.1` | Server 绑定地址；`--bind`/`ServerOptions.bind` 优先于环境变量，非空非法值启动失败（指明变量），Docker Compose 设为 `0.0.0.0` |
 | `XGRASS_SERVER_DATABASE_URL` | —（必填） | 仅 Server 使用：`mysql://用户名:密码@主机:端口/库名`，要求 `mysql://`、主机和非空库名；库由运维预建，应用不创建/删除数据库。旧 `server.db` 不迁移也不读取 |
@@ -216,7 +216,8 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 cargo run -p xgrass-host --bin xgrass-harness
 xgrass-harness keys list
 xgrass-harness keys copy                  # 本机受限管理显式复制默认/首个有效 key
-xgrass-harness enroll --server-url https://chat-server.example.com --code xe_...
+XGRASS_LOGIN_PASSWORD='<login-password>' xgrass-harness login server --url https://chat-server.example.com --email you@example.com
+xgrass-harness enroll --server-url https://chat-server.example.com --code xe_...   # 可选：管理员 enroll-code 流程（仍需 UI claim）
 # 浏览器 UI 开发：终端 1 运行 Harness，终端 2 运行 Vite（/api、/v1 代理）
 pnpm --dir ui dev
 

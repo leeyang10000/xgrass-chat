@@ -37,11 +37,7 @@ fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-async fn spawn_harness(
-    home: &Path,
-    manage_token: &str,
-    server_url: &str,
-) -> (RunningChild, ReadyInfo) {
+fn harness_command(home: &Path, manage_token: &str, server_url: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xgrass-harness"));
     command
         .arg("--port")
@@ -65,6 +61,8 @@ async fn spawn_harness(
         .env_remove("PORT")
         .env_remove("XGRASS_PORT")
         .env_remove("XGRASS_HARNESS_PORT")
+        .env_remove("XGRASS_LOGIN_EMAIL")
+        .env_remove("XGRASS_LOGIN_PASSWORD")
         .env_remove("XGRASS_TEST_MYSQL_ADMIN_URL")
         .env_remove("XGRASS_SERVER_DATABASE_URL")
         .env_remove("XGRASS_SERVER_MASTER_KEY_FILE")
@@ -72,6 +70,21 @@ async fn spawn_harness(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    command
+}
+
+async fn spawn_harness_with_login(
+    home: &Path,
+    manage_token: &str,
+    server_url: &str,
+    login: Option<(&str, &str)>,
+) -> (RunningChild, ReadyInfo) {
+    let mut command = harness_command(home, manage_token, server_url);
+    if let Some((email, password)) = login {
+        command
+            .env("XGRASS_LOGIN_EMAIL", email)
+            .env("XGRASS_LOGIN_PASSWORD", password);
+    }
     let mut child = command.spawn().expect("spawn harness");
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -90,6 +103,14 @@ async fn spawn_harness(
     let ready: ReadyInfo = serde_json::from_str(&first).unwrap();
     let stdin = child.stdin.take();
     (RunningChild { child, stdin }, ready)
+}
+
+async fn spawn_harness(
+    home: &Path,
+    manage_token: &str,
+    server_url: &str,
+) -> (RunningChild, ReadyInfo) {
+    spawn_harness_with_login(home, manage_token, server_url, None).await
 }
 
 fn client() -> reqwest::Client {
@@ -148,9 +169,13 @@ async fn mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart() {
     let http = client();
 
     // Account for claiming.
+    let email = "sync@example.com";
+    let password = "password-sync-123";
+    let hash = xgrass_server::auth::hash_password(password).unwrap();
+    server.state.store.create_user(email, &hash).await.unwrap();
     let response = http
-        .post(format!("{server_base}/v1/auth/register"))
-        .json(&json!({"email": "sync@example.com", "password": "password-sync-123", "client": "desktop"}))
+        .post(format!("{server_base}/v1/auth/login"))
+        .json(&json!({"email": email, "password": password, "client": "desktop"}))
         .send()
         .await
         .unwrap();
@@ -331,6 +356,188 @@ async fn mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart() {
     assert!(home.join("data/xgrass.db").exists());
     running.stop().await;
     server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_host_login_server_auto_claims_without_enroll_code() {
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("harness-home");
+        let server_data = temp.path().join("server-data");
+        let manage_token = "manage_login_token_0123456789abcdef0123456789";
+        let email = "login-host@example.com";
+        let password = "password-login-123";
+
+        let store = Arc::new(
+            ServerStore::open_url(db.url(), &server_data)
+                .await
+                .unwrap(),
+        );
+        let server = start_server_with_store(
+            ServerOptions {
+                port: Some(0),
+                data_dir: Some(server_data.clone()),
+                ui_dir: None,
+                frp: Some(FrpServerConfig::default()),
+                ..Default::default()
+            },
+            store,
+        )
+        .await
+        .unwrap();
+        let server_base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
+
+        let hash = xgrass_server::auth::hash_password(password).unwrap();
+        server
+            .state
+            .store
+            .create_user(email, &hash)
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{server_base}/v1/auth/login"))
+            .json(&json!({"email": email, "password": password, "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let user_token = response.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Serve auto-login from env: no enroll code and no /api/node/enroll.
+        let (running, ready) = spawn_harness_with_login(
+            &home,
+            manage_token,
+            &server_base,
+            Some((email, password)),
+        )
+        .await;
+        wait_for(
+            "env login auto-claimed default key",
+            Duration::from_secs(15),
+            || async {
+                let response = http
+                    .get(format!("{server_base}/v1/keys"))
+                    .bearer_auth(&user_token)
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() != 200 {
+                    return false;
+                }
+                let listed = response.json::<Value>().await.unwrap();
+                listed["keys"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .any(|key| key["token"] == ready.token.as_str())
+                })
+            },
+        )
+        .await;
+
+        // Restart on the same volume with a wrong password in the env: the
+        // stored xgd_ credential is reused and /v1/auth/login is skipped.
+        running.stop().await;
+        let (running, restarted) = spawn_harness_with_login(
+            &home,
+            manage_token,
+            &server_base,
+            Some((email, "wrong-password-after-enroll")),
+        )
+        .await;
+        assert_eq!(restarted.harness_id, ready.harness_id);
+
+        // CLI `login server` enrolls another node and its default key appears
+        // on the account without a manual claim.
+        let cli_home = temp.path().join("harness-cli");
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_xgrass-harness"));
+        cli.arg("login")
+            .arg("server")
+            .arg("--url")
+            .arg(&server_base)
+            .arg("--email")
+            .arg(email)
+            .arg("--password")
+            .arg(password)
+            .arg("--name")
+            .arg("CLI Node")
+            .env("XGRASS_HOME", &cli_home)
+            .env("XGRASS_DATA_DIR", cli_home.join("data"))
+            .env("XGRASS_WORKDIR", cli_home.join("work"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env_remove("XGRASS_SERVER_URL")
+            .env_remove("XGRASS_LOGIN_EMAIL")
+            .env_remove("XGRASS_LOGIN_PASSWORD")
+            .env_remove("XGRASS_TEST_MYSQL_ADMIN_URL")
+            .env_remove("XGRASS_SERVER_DATABASE_URL")
+            .env_remove("XGRASS_SERVER_MASTER_KEY_FILE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(60), cli.output())
+            .await
+            .expect("cli login timed out")
+            .expect("run cli login");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(output.status.success(), "cli login failed: {stderr}");
+        let cli_value: Value = serde_json::from_str(&stdout).expect("cli login JSON");
+        assert_eq!(cli_value["enrolled"], true);
+        assert_eq!(cli_value["harness_name"], "CLI Node");
+        assert_eq!(cli_value["server_url"], server_base);
+        let cli_harness_id = cli_value["harness_id"].as_str().unwrap().to_string();
+        assert!(!stdout.contains("xgd_"));
+        assert!(!stdout.contains("xg_"));
+        assert!(!stdout.contains(password));
+        assert!(!stderr.contains(password));
+        wait_for(
+            "cli login auto-claimed default key",
+            Duration::from_secs(15),
+            || async {
+                let response = http
+                    .get(format!("{server_base}/v1/keys"))
+                    .bearer_auth(&user_token)
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() != 200 {
+                    return false;
+                }
+                let listed = response.json::<Value>().await.unwrap();
+                listed["keys"].as_array().is_some_and(|keys| {
+                    keys.iter()
+                        .any(|key| key["harness_id"] == cli_harness_id.as_str())
+                })
+            },
+        )
+        .await;
+
+        // Wrong password with the login env fails startup instead of serving
+        // unenrolled or idling silently.
+        let bad_home = temp.path().join("harness-bad-login");
+        let mut bad = harness_command(&bad_home, manage_token, &server_base);
+        bad.env("XGRASS_LOGIN_EMAIL", email)
+            .env("XGRASS_LOGIN_PASSWORD", "wrong-password-123");
+        let output = tokio::time::timeout(Duration::from_secs(60), bad.output())
+            .await
+            .expect("wrong-password harness did not exit")
+            .expect("run wrong-password harness");
+        assert!(!output.status.success(), "wrong password must fail startup");
+        let bad_stdout = String::from_utf8_lossy(&output.stdout);
+        let bad_stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(bad_stderr.contains("login rejected"), "stderr: {bad_stderr}");
+        assert!(!bad_stderr.contains("wrong-password-123"));
+        assert!(!bad_stdout.contains("protocol_version"));
+
+        running.stop().await;
+        server.stop().await;
     })
     .await;
 }

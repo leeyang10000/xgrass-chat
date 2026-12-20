@@ -20,8 +20,8 @@ use crate::auth::{
 };
 use crate::frp::{handle_frp_plugin, FrpIssued};
 use crate::store::{
-    random_token, AdminUserError, ClaimError, EnrollError, RegisterError, SyncError,
-    SyncKeyInput, User, SESSION_TTL_SECS,
+    random_token, AdminUserError, ClaimError, EnrollError, LoginHarnessError, RegisterError,
+    SyncError, SyncKeyInput, User, SESSION_TTL_SECS,
 };
 
 fn no_store(mut response: Response) -> Response {
@@ -153,6 +153,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/admin/users", get(admin_list_users))
         .route("/v1/admin/users/{id}", patch(admin_update_user))
         .route("/v1/harness/enroll", post(enroll_harness))
+        .route("/v1/harness/login", post(login_harness))
         .route("/v1/harness/sync", post(sync_harness))
         .route("/v1/keys/claim", post(claim_key))
         .route("/v1/keys", get(list_keys))
@@ -675,6 +676,56 @@ async fn enroll_harness(
             "this harness id is already bound; an administrator must rebind it locally",
         ),
         Err(EnrollError::Store(error)) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginHarnessRequest {
+    harness_id: String,
+    name: String,
+}
+
+async fn login_harness(
+    State(state): State<ServerState>,
+    user: AuthUser,
+    Json(request): Json<LoginHarnessRequest>,
+) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "a read-only PAT cannot enroll a harness",
+        );
+    }
+    let rate_key = format!("harness_login:{}", user.session.user_id);
+    if !state.rate.allow(&rate_key, 10, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many harness login attempts; wait a minute and retry",
+        );
+    }
+    match state
+        .store
+        .login_harness(&user.session.user_id, &request.harness_id, &request.name)
+        .await
+    {
+        Ok((harness, device_credential)) => json_no_store(json!({
+            "harness_id": harness.id,
+            "device_credential": device_credential,
+            "protocol_version": 1,
+        })),
+        Err(LoginHarnessError::InvalidInput(message)) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_input", &message)
+        }
+        Err(LoginHarnessError::AlreadyEnrolled) => error_response(
+            StatusCode::CONFLICT,
+            "harness_already_enrolled",
+            "this harness id is already bound to another account or enrolled locally",
+        ),
+        Err(LoginHarnessError::Store(error)) => {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     }

@@ -393,6 +393,63 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(response.status(), 409);
         assert_eq!(body(response).await["code"], "harness_already_enrolled");
 
+        // Account login enrollment: desktop session only, PATs are rejected.
+        let response = http
+            .post(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&token_a)
+            .json(&json!({"name": "Login CI", "scopes": ["keys:read"], "expires_in_days": 7}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let login_pat_token = body(response).await["token"].as_str().unwrap().to_string();
+        let harness_login_url = format!("{base}/v1/harness/login");
+        let response = http
+            .post(&harness_login_url)
+            .json(&json!({"harness_id": "h_login_http", "name": "Login HTTP"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(&harness_login_url)
+            .bearer_auth(&login_pat_token)
+            .json(&json!({"harness_id": "h_login_http", "name": "Login HTTP"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "insufficient_scope");
+        let response = http
+            .post(&harness_login_url)
+            .bearer_auth(&token_a)
+            .json(&json!({"harness_id": "h_login_http", "name": "Login HTTP"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-store")));
+        let login_enrolled = body(response).await;
+        assert_eq!(login_enrolled["harness_id"], "h_login_http");
+        assert_eq!(login_enrolled["protocol_version"], 1);
+        assert!(login_enrolled["device_credential"]
+            .as_str()
+            .unwrap()
+            .starts_with("xgd_"));
+        let response = http
+            .post(&harness_login_url)
+            .bearer_auth(&token_b)
+            .json(&json!({"harness_id": "h_login_http", "name": "Login HTTP"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "harness_already_enrolled");
+
         // Sync: credential binding, revisions, idempotency, conflict, tombstones.
         let sync_url = format!("{base}/v1/harness/sync");
         let response = http
