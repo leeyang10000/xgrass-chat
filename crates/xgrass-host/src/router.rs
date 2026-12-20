@@ -29,6 +29,15 @@ use crate::auth::{api_middleware, json_error, no_store_headers};
 use crate::keys::NodeKeyMeta;
 use crate::state::{node_capabilities, Credential, HostState, PROTOCOL_VERSION};
 
+/// Short enough that a TLS/HTTP2 write buffer cannot sit on the final `done`
+/// frame for a noticeable pause after the answer already streamed.
+const SSE_KEEP_ALIVE: Duration = Duration::from_secs(1);
+
+enum EventsPending {
+    Snapshot(String),
+    Flush,
+}
+
 pub fn build_router(state: HostState, ui_dir: Option<std::path::PathBuf>) -> Router {
     let api = api_routes();
     let api = if let Some(ui_dir) = ui_dir {
@@ -1337,14 +1346,24 @@ async fn events(
         cancel,
         guard,
         replay_headers,
-        Some(snapshot.to_json()),
+        Some(EventsPending::Snapshot(snapshot.to_json())),
     );
     let stream = futures::stream::unfold(
         stream_state,
         |(state, key_id, mut rx, cancel, guard, headers, mut pending)| async move {
             loop {
-                if let Some(data) = pending.take() {
-                    let frame = Ok::<Event, Infallible>(Event::default().data(data));
+                if let Some(next) = pending.take() {
+                    let frame = match next {
+                        EventsPending::Snapshot(data) => {
+                            pending = Some(EventsPending::Flush);
+                            Ok::<Event, Infallible>(Event::default().data(data))
+                        }
+                        EventsPending::Flush => {
+                            // A comment after each data frame forces a write so
+                            // TLS/HTTP2 cannot hold `done` until keep-alive.
+                            Ok::<Event, Infallible>(Event::default().comment("flush"))
+                        }
+                    };
                     return Some((
                         frame,
                         (state, key_id, rx, cancel, guard, headers, pending),
@@ -1358,6 +1377,7 @@ async fn events(
                                 let mut mutable_headers = headers.clone();
                                 let data = event_payload(&state, &key_id, &event, &mut mutable_headers);
                                 let frame = Ok::<Event, Infallible>(Event::default().data(data));
+                                pending = Some(EventsPending::Flush);
                                 return Some((frame, (state, key_id, rx, cancel, guard, headers, pending)));
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1374,7 +1394,7 @@ async fn events(
     );
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(15))
+            .interval(SSE_KEEP_ALIVE)
             .text("heartbeat"),
     );
     let mut response = sse.into_response();
@@ -1425,5 +1445,10 @@ mod tests {
         );
         assert!(attachment_mime(std::path::Path::new("a.docx")).is_some());
         assert!(attachment_mime(std::path::Path::new("a.exe")).is_none());
+    }
+
+    #[test]
+    fn sse_keep_alive_is_short_enough_to_flush_the_last_frame() {
+        assert!(SSE_KEEP_ALIVE <= Duration::from_secs(1));
     }
 }

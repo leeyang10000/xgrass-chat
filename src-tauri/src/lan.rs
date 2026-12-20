@@ -236,6 +236,13 @@ fn supported_verify_schemes() -> Vec<rustls::SignatureScheme> {
         .supported_schemes()
 }
 
+/// SSE over HTTP/2 holds the last DATA frame until the next write (the
+/// harness 15s heartbeat), so the UI sits on "正在思考" after the answer
+/// already arrived. Force HTTP/1.1 so each event is a flushed chunk.
+fn http1_alpn() -> Vec<Vec<u8>> {
+    vec![b"http/1.1".to_vec()]
+}
+
 fn apply_timeouts(
     mut builder: reqwest::ClientBuilder,
     timeout: Option<Duration>,
@@ -243,6 +250,8 @@ fn apply_timeouts(
 ) -> reqwest::ClientBuilder {
     builder = builder
         .no_proxy()
+        .http1_only()
+        .tcp_nodelay(true)
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = timeout {
@@ -281,10 +290,13 @@ fn build_pinned_client(
     if pins.is_empty() {
         return Err("pinned certificate is empty".into());
     }
-    let config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { pins }))
         .with_no_client_auth();
+    // `use_preconfigured_tls` keeps this rustls ALPN list; `http1_only()` on
+    // the reqwest builder is not enough by itself.
+    config.alpn_protocols = http1_alpn();
     apply_timeouts(
         reqwest::Client::builder().use_preconfigured_tls(config),
         timeout,
@@ -808,6 +820,11 @@ mod tests {
     fn preferred_origin_falls_back_to_hostname_without_ipv4() {
         let origin = preferred_lan_origin("xgrass-ffdc2a1347bb.local", 3443, []);
         assert_eq!(origin, "https://xgrass-ffdc2a1347bb.local:3443");
+    }
+
+    #[test]
+    fn lan_tls_alpn_is_http1_only() {
+        assert_eq!(http1_alpn(), vec![b"http/1.1".to_vec()]);
     }
 
     #[test]
