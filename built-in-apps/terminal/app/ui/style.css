@@ -86,6 +86,14 @@ body {
   opacity: 1;
 }
 
+.terminal-tab[data-pending] {
+  opacity: 0.85;
+}
+
+.terminal-tab[data-pending] .terminal-tab-main {
+  cursor: default;
+}
+
 .terminal-tab-main {
   display: inline-flex;
   align-items: center;
@@ -148,6 +156,16 @@ body {
   background: var(--term-tab-hover);
 }
 
+.terminal-new-tab:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.terminal-new-tab:disabled:hover {
+  border-color: transparent;
+  background: transparent;
+}
+
 .terminal-panes {
   position: relative;
   flex: 1 1 auto;
@@ -158,6 +176,10 @@ body {
   position: absolute;
   inset: 0;
   flex-direction: column;
+}
+
+.terminal-pane-pending {
+  background: var(--term-bg);
 }
 
 .terminal-shared-hint {

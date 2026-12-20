@@ -227,6 +227,12 @@
   var listEpoch = 0;
   var refreshTimer = null;
   var creatingUser = false;
+  // True once POST /pty/sessions returned a sessionId and we are waiting for
+  // the authoritative list refresh to replace the pending tab.
+  var pendingUserPostSettled = false;
+  var pendingSelectSessionId = null;
+  var pendingPaneEl = null;
+  var activeBeforePendingKey = null;
   var initialLoadDone = false;
 
   function xtermTheme(skinValue) {
@@ -454,6 +460,14 @@
     return copy.tabTitle.replace("{n}", String(userIndex || 1));
   }
 
+  function pendingUserTabTitle() {
+    var userCount = 0;
+    for (var i = 0; i < sessions.length; i += 1) {
+      if (sessions[i].owner === "user") userCount += 1;
+    }
+    return messages().tabTitle.replace("{n}", String(userCount + 1));
+  }
+
   function renderTabs() {
     tabList.textContent = "";
     var copy = messages();
@@ -499,9 +513,27 @@
         tabList.appendChild(wrapper);
       })(sessions[i], i);
     }
+    if (creatingUser) {
+      var pendingWrap = document.createElement("div");
+      pendingWrap.className = "terminal-tab terminal-tab-pending";
+      pendingWrap.dataset.pending = "true";
+      pendingWrap.dataset.selected = "true";
+      var pendingMain = document.createElement("button");
+      pendingMain.type = "button";
+      pendingMain.className = "terminal-tab-main";
+      pendingMain.setAttribute("role", "tab");
+      pendingMain.setAttribute("aria-selected", "true");
+      var pendingTitle = pendingUserTabTitle();
+      pendingMain.textContent = pendingTitle;
+      pendingMain.title = pendingTitle;
+      pendingMain.disabled = true;
+      pendingWrap.appendChild(pendingMain);
+      tabList.appendChild(pendingWrap);
+    }
     newTabButton.textContent = "+";
     newTabButton.title = copy.newTab;
     newTabButton.setAttribute("aria-label", copy.newTab);
+    newTabButton.disabled = creatingUser;
   }
 
   function sendJson(session, payload) {
@@ -876,9 +908,65 @@
     }
   }
 
+  function removePendingUserPane() {
+    if (pendingPaneEl && pendingPaneEl.parentNode) {
+      pendingPaneEl.parentNode.removeChild(pendingPaneEl);
+    }
+    pendingPaneEl = null;
+  }
+
+  function showPendingUserTab() {
+    if (!activeSessionId) {
+      activeBeforePendingKey = null;
+    } else if (sessionById(activeSessionId)) {
+      activeBeforePendingKey = activeSessionId;
+    }
+    if (!pendingPaneEl) {
+      pendingPaneEl = document.createElement("div");
+      pendingPaneEl.className = "terminal-pane terminal-pane-pending";
+      pendingPaneEl.dataset.pending = "true";
+      panesEl.appendChild(pendingPaneEl);
+    }
+    pendingPaneEl.style.display = "flex";
+    for (var i = 0; i < sessions.length; i += 1) {
+      sessions[i].paneEl.style.display = "none";
+    }
+    activeSessionId = null;
+    renderTabs();
+    renderStatus();
+  }
+
+  function failPendingUser(requestFailed) {
+    creatingUser = false;
+    pendingUserPostSettled = false;
+    pendingSelectSessionId = null;
+    removePendingUserPane();
+    var restoreKey = null;
+    if (activeBeforePendingKey && sessionById(activeBeforePendingKey)) {
+      restoreKey = activeBeforePendingKey;
+    } else if (sessions.length > 0) {
+      restoreKey = sessions[sessions.length - 1].key;
+    }
+    activeBeforePendingKey = null;
+    if (restoreKey) {
+      selectSession(restoreKey);
+    } else {
+      renderTabs();
+      renderStatus();
+    }
+    if (requestFailed) {
+      statusText.textContent = messages().connectionFailed;
+      status.hidden = false;
+      reconnectButton.hidden = true;
+    }
+  }
+
   function createUserSessionRequest() {
     if (creatingUser) return;
     creatingUser = true;
+    pendingUserPostSettled = false;
+    pendingSelectSessionId = null;
+    showPendingUserTab();
     fetch(
       appBasePath() +
         "/pty/sessions" +
@@ -893,17 +981,16 @@
       })
       .then(function (payload) {
         if (payload && typeof payload.sessionId === "string") {
+          pendingUserPostSettled = true;
+          pendingSelectSessionId = payload.sessionId;
           // Merge the optimistic slot only after the server confirms it.
           scheduleRefresh(0);
         } else {
-          creatingUser = false;
+          failPendingUser(false);
         }
       })
       .catch(function () {
-        creatingUser = false;
-        statusText.textContent = messages().connectionFailed;
-        status.hidden = false;
-        reconnectButton.hidden = true;
+        failPendingUser(true);
       });
   }
 
@@ -943,13 +1030,43 @@
         if (!payload || !Array.isArray(payload.sessions)) return;
         if (epoch !== listEpoch || seq < appliedListSeq) return;
         appliedListSeq = seq;
+        if (creatingUser && pendingUserPostSettled) {
+          var listedCreatedSession = false;
+          if (pendingSelectSessionId) {
+            for (var i = 0; i < payload.sessions.length; i += 1) {
+              var raw = payload.sessions[i];
+              if (
+                raw &&
+                raw.owner === "user" &&
+                raw.id === pendingSelectSessionId
+              ) {
+                listedCreatedSession = true;
+                break;
+              }
+            }
+          }
+          if (listedCreatedSession) {
+            creatingUser = false;
+            pendingUserPostSettled = false;
+            activeBeforePendingKey = null;
+            removePendingUserPane();
+          } else {
+            // A refresh started before the POST may race it; keep the pending
+            // tab and poll again instead of spawning a duplicate session.
+            applySessionList(payload.sessions);
+            scheduleRefresh(0);
+            initialLoadDone = true;
+            return;
+          }
+        }
         applySessionList(payload.sessions);
-        creatingUser = false;
-        if (sessions.length === 0) ensureUserTab();
+        if (sessions.length === 0 && !creatingUser) ensureUserTab();
         initialLoadDone = true;
       })
       .catch(function () {
-        creatingUser = false;
+        if (creatingUser && pendingUserPostSettled) {
+          failPendingUser(false);
+        }
       });
   }
 
@@ -1014,6 +1131,18 @@
       if (!nextSessions[s].disposed) sessions.push(nextSessions[s]);
     }
 
+    if (creatingUser) {
+      // A pending user tab owns the selection while its POST is in flight.
+      activeSessionId = null;
+      for (var p = 0; p < sessions.length; p += 1) {
+        sessions[p].paneEl.style.display = "none";
+      }
+      if (pendingPaneEl) pendingPaneEl.style.display = "flex";
+      renderTabs();
+      renderStatus();
+      return;
+    }
+
     if (sessions.length === 0) {
       activeSessionId = null;
       renderTabs();
@@ -1030,18 +1159,24 @@
     }
 
     var desiredKey = null;
-    if (pendingLiveSelectKey && sessionById(pendingLiveSelectKey)) {
+    if (pendingSelectSessionId) {
+      var createdKey = sessionKey("user", pendingSelectSessionId);
+      pendingSelectSessionId = null;
+      if (sessionById(createdKey)) desiredKey = createdKey;
+    }
+    if (!desiredKey && pendingLiveSelectKey && sessionById(pendingLiveSelectKey)) {
       desiredKey = pendingLiveSelectKey;
       pendingLiveSelectKey = null;
     } else if (
+      !desiredKey &&
       !userInteracted &&
       pendingInitialTargetKey &&
       sessionById(pendingInitialTargetKey)
     ) {
       desiredKey = pendingInitialTargetKey;
     } else if (
-      !activeSessionId ||
-      !sessionById(activeSessionId)
+      !desiredKey &&
+      (!activeSessionId || !sessionById(activeSessionId))
     ) {
       desiredKey = sessions[0].key;
     }

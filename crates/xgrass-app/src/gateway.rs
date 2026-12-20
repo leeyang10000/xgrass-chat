@@ -696,15 +696,27 @@ async fn pty_sessions_dev(
     pty_sessions_response(&state, dev_key(&task_id, &id), &query, &headers)
 }
 
+async fn pty_create(state: GatewayState, key: Result<AppKey, AppError>) -> Response {
+    // PTY creation performs blocking OS calls (openpty/ConPTY, shell spawn);
+    // keep it off Tokio worker threads so a slow spawn cannot stall the gateway.
+    match tokio::task::spawn_blocking(move || pty_create_response(&state, key)).await {
+        Ok(response) => response,
+        Err(error) => error_response(AppError::new(
+            codes::GATEWAY,
+            format!("pty creation task failed: {error}"),
+        )),
+    }
+}
+
 async fn pty_create_release(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
-    pty_create_response(&state, key_for("release", None, &id))
+    pty_create(state, key_for("release", None, &id)).await
 }
 
 async fn pty_create_dev(
     State(state): State<GatewayState>,
     Path((task_id, id)): Path<(String, String)>,
 ) -> Response {
-    pty_create_response(&state, dev_key(&task_id, &id))
+    pty_create(state, dev_key(&task_id, &id)).await
 }
 
 async fn pty_delete_release(

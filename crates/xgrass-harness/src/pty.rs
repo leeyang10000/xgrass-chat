@@ -992,12 +992,39 @@ fn shell_command() -> (String, Vec<String>) {
 
 /// User Terminal shell: unconfined and preferring PowerShell on Windows, where
 /// xterm.js answers the cursor-position queries PSReadLine emits.
+///
+/// User tabs skip interactive startup scripts so the prompt appears promptly:
+/// `zsh`/`bash`/`fish` get their fast-start flags on Unix, and PowerShell gets
+/// `-NoProfile` on Windows. Worker/Agent tabs keep their confined shell.
 fn user_shell_command() -> (String, Vec<String>) {
     if cfg!(windows) {
-        ("powershell.exe".into(), vec!["-NoLogo".into()])
+        let program = crate::tools::shell::resolve_pwsh()
+            .to_string_lossy()
+            .into_owned();
+        let args = user_shell_args(&program);
+        (program, args)
     } else {
         let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-        (program, Vec::new())
+        let args = user_shell_args(&program);
+        (program, args)
+    }
+}
+
+/// Fast-start arguments for a user Terminal shell program.
+fn user_shell_args(program: &str) -> Vec<String> {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .trim_start_matches('-');
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
+        "pwsh" | "powershell" => vec!["-NoLogo".into(), "-NoProfile".into()],
+        "zsh" => vec!["-f".into()],
+        "bash" => vec!["--norc".into(), "--noprofile".into()],
+        "fish" => vec!["--no-config".into()],
+        _ => Vec::new(),
     }
 }
 
@@ -1713,6 +1740,57 @@ mod tests {
         assert_eq!(empty.total_lines, 0);
         assert_eq!(empty.line_begin, 0);
         assert_eq!(empty.line_end, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn user_shell_args_disable_powershell_profile() {
+        let (program, args) = user_shell_command();
+        let lower = program.to_ascii_lowercase();
+        assert!(
+            lower.contains("pwsh") || lower.contains("powershell"),
+            "Windows user shell should be PowerShell: {program}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "-NoProfile"),
+            "Windows user shell args should include -NoProfile: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "-NoLogo"),
+            "Windows user shell args should include -NoLogo: {args:?}"
+        );
+        assert_eq!(
+            user_shell_args(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            vec!["-NoLogo".to_string(), "-NoProfile".to_string()]
+        );
+        assert_eq!(
+            user_shell_args("pwsh.exe"),
+            vec!["-NoLogo".to_string(), "-NoProfile".to_string()]
+        );
+    }
+
+    #[test]
+    fn user_shell_args_skip_unix_startup_files() {
+        assert_eq!(user_shell_args("/bin/zsh"), vec!["-f".to_string()]);
+        assert_eq!(
+            user_shell_args("/usr/local/bin/zsh"),
+            vec!["-f".to_string()]
+        );
+        assert_eq!(user_shell_args("-zsh"), vec!["-f".to_string()]);
+        assert_eq!(
+            user_shell_args("/bin/bash"),
+            vec!["--norc".to_string(), "--noprofile".to_string()]
+        );
+        assert_eq!(
+            user_shell_args("/opt/homebrew/bin/bash"),
+            vec!["--norc".to_string(), "--noprofile".to_string()]
+        );
+        assert_eq!(
+            user_shell_args("/usr/bin/fish"),
+            vec!["--no-config".to_string()]
+        );
+        assert!(user_shell_args("/bin/sh").is_empty());
+        assert!(user_shell_args("/bin/dash").is_empty());
     }
 
     #[test]
