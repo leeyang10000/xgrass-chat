@@ -82,6 +82,14 @@ PROD_CTL_FRP_JSON="$TMP_DIR/prod-control-frp.json"
 PROD_NODE_JSON="$TMP_DIR/prod-node.json"
 CI_CTL_JSON="$TMP_DIR/ci-control.json"
 CI_NODE_JSON="$TMP_DIR/ci-node.json"
+FRP_TLS_DIR="$TMP_DIR/frp-tls"
+mkdir -p "$FRP_TLS_DIR"
+command -v openssl >/dev/null 2>&1 || die "missing required tool: openssl (for temporary frps control TLS cert)"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+  -keyout "$FRP_TLS_DIR/server.key" -out "$FRP_TLS_DIR/server.crt" \
+  -subj "/CN=frps.example.com" -addext "subjectAltName=DNS:frps.example.com" >/dev/null 2>&1 \
+  || die "failed to generate temporary frps control TLS certificate"
+chmod 600 "$FRP_TLS_DIR/server.key"
 
 CTL_PROJECT="xgrass-smoke-ctl-$$-$RANDOM"
 MYSQL_REBUILD_PROJECT="xgrass-smoke-mysql-$$-$RANDOM"
@@ -95,7 +103,7 @@ NODE_NAME="xgrass-smoke-node-$$-$RANDOM"
 PORT_BASE="${SMOKE_PORT_BASE:-$(( 20000 + (($$ * 7) % 2000) * 5 ))}"
 CI_CONTROL_HTTP_PORT=$((PORT_BASE + 0))
 CI_FRP_BIND_PORT=$((PORT_BASE + 1))
-CI_FRP_HTTPS_PORT=$((PORT_BASE + 2))
+CI_FRP_HTTP_PORT=$((PORT_BASE + 2))
 
 REDACT_EXPR='s/(xgd_|xfrp_|xgs_|xg_|xe_|xp_|xgb_)[A-Za-z0-9_-]+/\1<redacted>/g; s/(Bearer )[A-Za-z0-9_.-]+/\1<redacted>/g; s#mysql://[^[:space:]]+#mysql://<redacted>#g; s/(MYSQL_ROOT_PASSWORD|MYSQL_PASSWORD)=[^[:space:]]+/\1=<redacted>/g'
 
@@ -107,10 +115,15 @@ compose_clean() {
       FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
       XGRASS_ALLOWED_ORIGINS XGRASS_FRP_ENABLED XGRASS_FRP_ADDR XGRASS_FRP_NODE_DOMAIN_SUFFIX \
       XGRASS_FRP_PUBLIC_SCHEME XGRASS_FRPS_AUTH_TOKEN XGRASS_SERVER_URL XGRASS_TLS_CERT XGRASS_TLS_KEY \
+      XGRASS_FRP_CONTROL_DOMAIN XGRASS_FRP_PILOT_NODES XGRASS_FRP_PROBE_ADDR XGRASS_FRP_LEASE_SECS \
+      XGRASS_FRP_PROBE_INTERVAL_SECS XGRASS_FRP_TLS_DIR XGRASS_FRPS_TLS_CERT_FILE XGRASS_FRPS_TLS_KEY_FILE \
+      FRP_VHOST_HTTP_PORT XGRASS_FRP_TRANSPORT_TOKEN_FILE XGRASS_FRP_CA_FILE XGRASS_FRP_SERVER_NAME \
+      XGRASS_FRP_WEB_ORIGIN \
       MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
       XGRASS_CONTROL_DATA_DIR \
-      CI_CONTROL_HTTP_PORT CI_FRP_BIND_PORT CI_FRP_HTTPS_PORT \
+      CI_CONTROL_HTTP_PORT CI_FRP_BIND_PORT CI_FRP_HTTP_PORT \
       CADDY_EMAIL CADDY_IMAGE CHAT_WEB_SITE CHAT_ADMIN_SITE CHAT_API_SITE CHAT_UPSTREAM XGRASS_UPSTREAM \
+      CHAT_FRP_ASK_URL CHAT_FRP_VHOST_UPSTREAM \
       XGRASS_ADMIN_HOSTS XGRASS_ADMIN_DIR
     docker compose "$@"
   )
@@ -269,12 +282,16 @@ else if (mode === 'prod-frp') {
   eq(frps.image, `${prefix}/xgrass-frps:${tag}`, 'frps image');
   ok((frps.profiles || []).includes('frp'), 'frps must use frp profile');
   const ports = collectPorts();
-  eq(ports.length, 3, 'control loopback 3100 plus two FRP_IP frps mappings');
+  eq(ports.length, 3, 'control loopback 3100, FRP_IP 7000 and loopback vhost 18080');
   ok(ports.some(p => p.service === 'server' && p.host_ip === '127.0.0.1' && p.published === '3100' && p.target === 3100), 'server loopback 3100 missing');
-  ok(ports.filter(p => p.service === 'frps').every(p => p.host_ip === frpIp), 'frps mappings must bind only FRP_IP');
-  ok(ports.some(p => p.service === 'frps' && p.target === 7000 && p.published === '7000'), 'frps missing 7000:7000 mapping');
-  ok(ports.some(p => p.service === 'frps' && p.target === 8443 && p.published === '443'), 'frps missing 443:8443 mapping');
+  ok(ports.some(p => p.service === 'frps' && p.host_ip === frpIp && p.target === 7000 && p.published === '7000'), 'frps missing FRP_IP 7000:7000 mapping');
+  ok(ports.some(p => p.service === 'frps' && p.host_ip === '127.0.0.1' && p.target === 8080 && p.published === '18080'), 'frps vhost must map only 127.0.0.1:18080:8080');
+  ok(!ports.some(p => p.target === 443 || p.published === '443' || p.target === 8443), 'frps must never publish host 443 or use https vhost');
   ok(!ports.some(p => p.service !== 'server' && p.service !== 'frps'), 'unexpected published service');
+  const frpsEnv = frps.environment || {};
+  ok(frpsEnv.XGRASS_FRPS_AUTH_TOKEN, 'frps requires a transport token');
+  eq(frpsEnv.XGRASS_FRPS_TLS_CERT_FILE, '/etc/frp/tls/server.crt', 'frps control TLS cert path');
+  eq(frpsEnv.XGRASS_FRPS_TLS_KEY_FILE, '/etc/frp/tls/server.key', 'frps control TLS key path');
 }
 
 else if (mode === 'node') {
@@ -288,11 +305,17 @@ else if (mode === 'node') {
   const env = harness.environment || {};
   eq(env.XGRASS_SERVER_URL, 'https://chat-server.example.com', 'node server URL');
   eq(env.XGRASS_ALLOWED_ORIGINS, 'https://chat.example.com', 'node allowed origins');
+  eq(String(env.XGRASS_FRP_ENABLED), '0', 'node FRP must default off');
+  eq(env.XGRASS_FRP_TRANSPORT_TOKEN_FILE, '/etc/xgrass/certs/frps-token', 'node FRP token file is optional under the certs mount');
+  eq(env.XGRASS_FRP_WEB_ORIGIN, 'https://chat.example.com', 'node FRP web origin');
+  const nodeVolumes = (harness.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}:${v.read_only ? 'ro' : 'rw'}`);
+  ok(nodeVolumes.some(v => v.includes('/etc/xgrass/certs') && v.includes(':ro')), 'node certs/token directory must be read-only');
+  ok(!nodeVolumes.some(v => v.includes('/run/secrets/frps_transport_token')), 'missing token file must not be a required bind mount');
   noBuild(config);
 }
 
 else if (mode === 'ci') {
-  const [serverImage, frpsImage, caddyImage, httpPort, frpBindPort, frpHttpsPort, appPassword, rootPassword] = args;
+  const [serverImage, frpsImage, caddyImage, httpPort, frpBindPort, frpHttpPort, appPassword, rootPassword] = args;
   ok(!('caddy_data' in (config.volumes || {})) && !('caddy_config' in (config.volumes || {})), 'CI must not define caddy volumes');
   const server = service('server');
   const caddy = service('caddy');
@@ -312,7 +335,8 @@ else if (mode === 'ci') {
     p.service === svc && p.target === target && p.published === String(published));
   ok(hasPort('caddy', 80, httpPort), 'caddy HTTP loopback port missing');
   ok(hasPort('frps', 7000, frpBindPort), 'frps control loopback port missing');
-  ok(hasPort('frps', 8443, frpHttpsPort), 'frps HTTPS loopback port missing');
+  ok(hasPort('frps', 8080, frpHttpPort), 'frps HTTP vhost loopback port missing');
+  ok(!ports.some(p => p.target === 443 || p.target === 8443), 'CI frps must not expose HTTPS vhost');
   ok(!ports.some(p => p.service === 'server'), 'CI server must not publish host ports');
   ok(!ports.some(p => p.service === 'mysql'), 'CI mysql must not publish host ports');
   eq(caddy.depends_on && caddy.depends_on.server && caddy.depends_on.server.condition, 'service_healthy', 'caddy must depend on healthy server');
@@ -322,9 +346,12 @@ else if (mode === 'ci') {
   eq(env.CHAT_ADMIN_SITE, 'http://chat-admin.example.com', 'CI caddy admin site');
   eq(env.CHAT_API_SITE, 'http://chat-server.example.com', 'CI caddy API site');
   eq(env.CHAT_UPSTREAM, 'server:3100', 'CI caddy upstream');
+  eq(env.CHAT_FRP_ASK_URL, 'http://server:3100/internal/caddy/ask', 'CI caddy FRP ask upstream');
+  eq(env.CHAT_FRP_VHOST_UPSTREAM, 'frps:8080', 'CI caddy FRP vhost upstream');
   const mounts = (caddy.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
   ok(mounts.some(v => v.includes('Caddyfile') && v.includes('/etc/caddy/Caddyfile')), 'CI caddy must mount main Caddyfile');
   ok(mounts.some(v => v.includes('Caddyfile.site') && v.includes('/etc/caddy/Caddyfile.site')), 'CI caddy must mount Caddyfile.site');
+  ok(mounts.some(v => v.includes('Caddyfile.nodes') && v.includes('/etc/caddy/Caddyfile.nodes')), 'CI caddy must mount Caddyfile.nodes');
   eq((caddy.ports || []).length, 1, 'CI caddy must have exactly one port mapping');
   ok((frps.profiles || []).includes('frp'), 'CI frps must use frp profile');
   assertMysqlWiring(server, 'mysql:8.4', appPassword, rootPassword);
@@ -481,8 +508,11 @@ MYSQL_PASSWORD=${SMOKE_DB_PASSWORD}
 XGRASS_ALLOWED_ORIGINS=https://chat.example.com
 XGRASS_FRP_ENABLED=0
 XGRASS_FRP_ADDR=frps.example.com:7000
+XGRASS_FRP_CONTROL_DOMAIN=frps.example.com
 XGRASS_FRP_NODE_DOMAIN_SUFFIX=nodes.example.com
 XGRASS_FRP_PUBLIC_SCHEME=https
+XGRASS_FRP_PILOT_NODES=
+XGRASS_FRP_TLS_DIR=${FRP_TLS_DIR}
 EOF
 cp "$ENV_CTL_PROD" "$ENV_CTL_PROD_OVERRIDE"
 printf 'SERVER_IMAGE_NAME=xgrass-server\n' >>"$ENV_CTL_PROD_OVERRIDE"
@@ -583,12 +613,15 @@ MYSQL_PASSWORD=${SMOKE_DB_PASSWORD}
 XGRASS_ALLOWED_ORIGINS=https://chat.example.com
 XGRASS_FRP_ENABLED=0
 XGRASS_FRP_ADDR=frps.example.com:7000
+XGRASS_FRP_CONTROL_DOMAIN=frps.example.com
 XGRASS_FRP_NODE_DOMAIN_SUFFIX=nodes.example.com
 XGRASS_FRP_PUBLIC_SCHEME=https
+XGRASS_FRP_PILOT_NODES=
 XGRASS_FRPS_AUTH_TOKEN=${SMOKE_TOKEN}
+XGRASS_FRP_TLS_DIR=${FRP_TLS_DIR}
 CI_CONTROL_HTTP_PORT=${CI_CONTROL_HTTP_PORT}
 CI_FRP_BIND_PORT=${CI_FRP_BIND_PORT}
-CI_FRP_HTTPS_PORT=${CI_FRP_HTTPS_PORT}
+CI_FRP_HTTP_PORT=${CI_FRP_HTTP_PORT}
 XGRASS_CONTROL_DATA_DIR=${DATA_CTL}
 EOF
 mkdir -p "$DATA_CTL/server" "$DATA_CTL/mysql" "$DATA_MYSQL_REBUILD/server" "$DATA_MYSQL_REBUILD/mysql"
@@ -609,7 +642,7 @@ control --profile frp config --format json >"$CI_CTL_JSON"
 node_stack config --format json >"$CI_NODE_JSON"
 node_config_check ci "$CI_CTL_JSON" \
   "$SERVER_IMAGE" "$FRPS_IMAGE" "$CADDY_IMAGE" \
-  "$CI_CONTROL_HTTP_PORT" "$CI_FRP_BIND_PORT" "$CI_FRP_HTTPS_PORT" \
+  "$CI_CONTROL_HTTP_PORT" "$CI_FRP_BIND_PORT" "$CI_FRP_HTTP_PORT" \
   "$SMOKE_DB_PASSWORD" "$SMOKE_DB_ROOT_PASSWORD"
 node_config_check ci-node "$CI_NODE_JSON" "$HARNESS_IMAGE"
 
@@ -657,6 +690,8 @@ if [ "$INCLUDE_HARNESS" = "1" ]; then
   [ "$frpc_v" = "0.72.1" ] || die "frpc -v expected 0.72.1, got '$frpc_v'"
 fi
 docker run --rm -e XGRASS_FRPS_AUTH_TOKEN="$SMOKE_TOKEN" \
+  -e XGRASS_FRPS_TLS_CERT_FILE=/etc/frp/tls/server.crt \
+  -e XGRASS_FRPS_TLS_KEY_FILE=/etc/frp/tls/server.key \
   -v "$ROOT/deploy/docker/frps.toml:/etc/frp/frps.toml:ro" \
   "$FRPS_IMAGE" verify -c /etc/frp/frps.toml >/dev/null
 
@@ -665,10 +700,13 @@ if ! docker run --rm \
   -e CHAT_ADMIN_SITE="http://${SMOKE_ADMIN_HOST}" \
   -e CHAT_API_SITE="http://${SMOKE_API_HOST}" \
   -e CHAT_UPSTREAM="server:3100" \
+  -e CHAT_FRP_ASK_URL="http://server:3100/internal/caddy/ask" \
+  -e CHAT_FRP_VHOST_UPSTREAM="frps:8080" \
   -v "$ROOT/deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \
   -v "$ROOT/deploy/docker/Caddyfile.site:/etc/caddy/Caddyfile.site:ro" \
+  -v "$ROOT/deploy/docker/Caddyfile.nodes:/etc/caddy/Caddyfile.nodes:ro" \
   "$CADDY_IMAGE" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; then
-  die "caddy validate failed for smoke Caddyfile + Caddyfile.site"
+  die "caddy validate failed for smoke Caddyfile + Caddyfile.site + Caddyfile.nodes"
 fi
 
 docker volume create "$VOL_CHECK" >/dev/null
@@ -841,6 +879,22 @@ raw="$(fetch_docker "$net_ctl" "http://server:3100/internal/frp-plugin" -X POST 
 split_response "$raw"
 expect_json 200 "internal invalid Login"
 contains "$RESP_BODY" '"reject":true' "invalid Login must be rejected by the plugin"
+
+raw="$(fetch_docker "$net_ctl" "http://server:3100/internal/frp-plugin" -X POST \
+  -H 'Content-Type: application/json' --data 'not-json')" \
+  || die "internal malformed plugin request failed"
+split_response "$raw"
+expect_json 200 "internal malformed plugin request"
+contains "$RESP_BODY" '"reject":true' "malformed plugin request must be rejected"
+
+raw="$(fetch_docker "$net_ctl" "http://server:3100/internal/caddy/ask?domain=unknown.nodes.example.com")" \
+  || die "internal caddy ask check failed"
+split_response "$raw"
+expect_status 404 "caddy ask unknown node domain"
+raw="$(fetch_docker "$net_ctl" "http://server:3100/internal/edge/authorize")" \
+  || die "internal edge authorize check failed"
+split_response "$raw"
+expect_json 403 "edge authorize without assigned host/SNI"
 
 say "verifying Server volume persistence across recreate"
 code_out="$(control exec -T server xgrass-server enroll-code --ttl-minutes 5)"

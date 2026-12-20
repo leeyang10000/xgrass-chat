@@ -29,6 +29,9 @@ pub struct ServerState {
     pub store: Arc<ServerStore>,
     pub rate: Arc<RateLimiter>,
     pub frp: FrpServerConfig,
+    /// Wakes the FRP readiness probe loop after a NewProxy event (which only
+    /// triggers a check; it never marks a tunnel ready by itself).
+    pub frp_probe_wake: Arc<tokio::sync::Notify>,
     pub cookie_secure: bool,
     pub ui_dir: Option<PathBuf>,
     pub admin_dir: Option<PathBuf>,
@@ -84,6 +87,7 @@ impl ServerState {
             store,
             rate: Arc::new(RateLimiter::default()),
             frp,
+            frp_probe_wake: Arc::new(tokio::sync::Notify::new()),
             cookie_secure: !insecure_http,
             ui_dir,
             admin_dir: crate::default_admin_dir(),

@@ -301,7 +301,7 @@ jobs:
           username: ${{ secrets.DEPLOY_USER }}
           password: ${{ secrets.DEPLOY_PASSWORD }}
           fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
-          source: "deploy/docker/compose.control.yaml,deploy/docker/compose.acr.yaml,deploy/docker/compose.frp.yaml,deploy/docker/env.control.example,deploy/docker/frps.toml,deploy/docker/Caddyfile.site"
+          source: "deploy/docker/compose.control.yaml,deploy/docker/compose.acr.yaml,deploy/docker/compose.frp.yaml,deploy/docker/env.control.example,deploy/docker/env.node.example,deploy/docker/frps.toml,deploy/docker/Caddyfile.site,deploy/docker/Caddyfile.nodes,deploy/docker/compose.node.yaml,deploy/docker/compose.node.lan.yaml"
           target: /root/xgrass-chat/.deploy/staging/${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: 2
           overwrite: true
@@ -337,7 +337,7 @@ jobs:
             install -d -m 0755 "$ROOT" "$ROOT/data/mysql" "$BACKUP_ROOT"
             install -d -m 0700 "$ROOT/data/server"
             chown 10001:10001 "$ROOT/data/server" || true
-            OFFICIAL_FILES=(compose.control.yaml compose.acr.yaml compose.frp.yaml env.control.example frps.toml Caddyfile.site)
+            OFFICIAL_FILES=(compose.control.yaml compose.acr.yaml compose.frp.yaml env.control.example env.node.example frps.toml Caddyfile.site Caddyfile.nodes compose.node.yaml compose.node.lan.yaml)
 
             STAGE="init"
             DEPLOY_DONE=0
@@ -365,7 +365,8 @@ jobs:
 
             unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
               MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
-              XGRASS_CONTROL_DATA_DIR || true
+              XGRASS_CONTROL_DATA_DIR XGRASS_FRP_TLS_DIR FRP_VHOST_HTTP_PORT XGRASS_FRPS_AUTH_TOKEN \
+              XGRASS_FRP_CONTROL_DOMAIN XGRASS_FRP_PILOT_NODES XGRASS_FRP_PROBE_ADDR || true
 
             STAGING_DIR="${STAGING_DIR:-}"
             case "$STAGING_DIR" in
@@ -472,7 +473,8 @@ jobs:
               (
                 unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
                   MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
-                  XGRASS_CONTROL_DATA_DIR
+                  XGRASS_CONTROL_DATA_DIR XGRASS_FRP_TLS_DIR FRP_VHOST_HTTP_PORT XGRASS_FRPS_AUTH_TOKEN \
+                  XGRASS_FRP_CONTROL_DOMAIN XGRASS_FRP_PILOT_NODES XGRASS_FRP_PROBE_ADDR
                 cd "$ROOT"
                 local -a env_args=(--env-file .env.control)
                 [ -f .env.release ] && env_args+=(--env-file .env.release)
@@ -645,7 +647,8 @@ jobs:
               (
                 unset IMAGE_PREFIX IMAGE_TAG SERVER_IMAGE_NAME COMPOSE_PROFILES FRP_IP CONTROL_IP XGRASS_SITE_ADDRESS \
                   MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
-                  XGRASS_CONTROL_DATA_DIR
+                  XGRASS_CONTROL_DATA_DIR XGRASS_FRP_TLS_DIR FRP_VHOST_HTTP_PORT XGRASS_FRPS_AUTH_TOKEN \
+                  XGRASS_FRP_CONTROL_DOMAIN XGRASS_FRP_PILOT_NODES XGRASS_FRP_PROBE_ADDR
                 cd "$ROOT"
                 docker compose --env-file .env.control --env-file "$release_file" \
                   -f compose.control.yaml -f compose.acr.yaml "$@"

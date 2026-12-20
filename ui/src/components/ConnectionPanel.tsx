@@ -32,11 +32,14 @@ import {
   ServerClient,
   ServerClientError,
   type ClaimedKey,
+  type NodeFrpStatus,
   type NodeKeyMeta,
   type NodeStatusResponse,
   type ServerUser,
 } from "../serverClient";
 import {
+  claimedKeyConnectionState,
+  deviceDisplayName,
   findLanNode,
   forgetLanNode,
   isLoopbackOrigin,
@@ -237,6 +240,14 @@ export function ConnectionPanel({
   // Local node key management dialog.
   const [nodeKeys, setNodeKeys] = useState<NodeKeyMeta[]>([]);
   const [nodeStatus, setNodeStatus] = useState<NodeStatusResponse | null>(null);
+  const [frpStatus, setFrpStatus] = useState<NodeFrpStatus | null>(null);
+  const [frpBusy, setFrpBusy] = useState(false);
+  const [frpError, setFrpError] = useState<string | null>(null);
+  const [frpConfigOpen, setFrpConfigOpen] = useState(false);
+  const [frpConfigBusy, setFrpConfigBusy] = useState(false);
+  const [frpTokenDraft, setFrpTokenDraft] = useState("");
+  const [frpCaDraft, setFrpCaDraft] = useState("");
+  const [frpServerNameDraft, setFrpServerNameDraft] = useState("");
   const [newKeyName, setNewKeyName] = useState("");
   const [createdToken, setCreatedToken] = useState<{
     id: string;
@@ -302,6 +313,8 @@ export function ConnectionPanel({
   const connectingRowRef = useRef<string | null>(null);
   const sidecarInfoRef = useRef<SidecarInfo | null>(null);
   const connectionRef = useRef<NodeConnection | null>(connection);
+  const serverUserRef = useRef<ServerUser | null>(serverUser);
+  const serverPanelOpenRef = useRef(open);
 
   useEffect(() => transport.subscribeConnection(setConnection), []);
   useEffect(() => subscribeSidecarConnectionState(setSidecarState), []);
@@ -310,6 +323,8 @@ export function ConnectionPanel({
   connectingRowRef.current = connectingRow;
   sidecarInfoRef.current = sidecarInfo;
   connectionRef.current = connection;
+  serverUserRef.current = serverUser;
+  serverPanelOpenRef.current = open;
   lanCandidatesRef.current = lanCandidates;
   lanNodesRef.current = lanNodes;
   lanTrustedRef.current = lanTrusted;
@@ -528,9 +543,10 @@ export function ConnectionPanel({
         const savedUrl = releaseServer
           ? RELEASE_SERVER_URL
           : (await desktop.prefGet("server_url"))?.trim() || DEV_DEFAULT_SERVER_URL;
+        if (!serverPanelOpenRef.current) return;
         setServerUrl(savedUrl);
         const token = await desktop.secureStoreGet("server_session");
-        if (!token) return;
+        if (!token || !serverPanelOpenRef.current) return;
         setServerBearer(token);
         try {
           const client = new ServerClient({
@@ -539,11 +555,13 @@ export function ConnectionPanel({
             useCookies: false,
           });
           const me = await client.me();
+          if (!serverPanelOpenRef.current) return;
           setServerUser(me.user);
           const keys = await client.listKeys();
+          if (!serverPanelOpenRef.current) return;
           setClaimedKeys(keys.keys ?? []);
         } catch (error) {
-          if (error instanceof ServerClientError && error.status === 401) {
+          if (serverPanelOpenRef.current && error instanceof ServerClientError && error.status === 401) {
             setServerBearer(null);
             await desktop.secureStoreDelete("server_session").catch(() => {});
           }
@@ -552,8 +570,10 @@ export function ConnectionPanel({
         try {
           const client = new ServerClient({ baseUrl: "", useCookies: true });
           const me = await client.me();
+          if (!serverPanelOpenRef.current) return;
           setServerUser(me.user);
           const keys = await client.listKeys();
+          if (!serverPanelOpenRef.current) return;
           setClaimedKeys(keys.keys ?? []);
           setServerCsrf(
             typeof document !== "undefined"
@@ -587,12 +607,19 @@ export function ConnectionPanel({
     });
   }, [isTauri, releaseServer, serverUrl, serverBearer, serverCsrf]);
 
+  const invalidateServerKeysSync = useCallback(() => {
+    serverKeysSyncGen.current += 1;
+    serverKeysSyncInFlight.current = false;
+    setServerKeysRefreshing(false);
+  }, []);
+
   const fetchClaimedKeys = useCallback(async () => {
     const keys = await serverClient().listKeys();
-    setClaimedKeys(keys.keys ?? []);
+    return keys.keys ?? [];
   }, [serverClient]);
 
   const forgetServerSession = useCallback(async () => {
+    invalidateServerKeysSync();
     setServerUser(null);
     setServerBearer(null);
     setServerCsrf(null);
@@ -602,22 +629,30 @@ export function ConnectionPanel({
     if (isTauri) {
       await desktop.secureStoreDelete("server_session").catch(() => {});
     }
-  }, [isTauri]);
+  }, [invalidateServerKeysSync, isTauri]);
 
   const syncServerDevices = useCallback(
     async (fromUser = false): Promise<string | null> => {
       if (serverKeysSyncInFlight.current && !fromUser) return null;
       const gen = ++serverKeysSyncGen.current;
+      const accountId = serverUserRef.current?.id ?? null;
+      const stillCurrent = () =>
+        gen === serverKeysSyncGen.current &&
+        serverPanelOpenRef.current &&
+        (serverUserRef.current?.id ?? null) === accountId;
       serverKeysSyncInFlight.current = true;
       setServerKeysRefreshing(true);
       if (fromUser) setServerKeysError(null);
       const started = Date.now();
       let errorMessage: string | null = null;
       try {
-        await fetchClaimedKeys();
-        if (gen === serverKeysSyncGen.current) setServerKeysError(null);
+        const keys = await fetchClaimedKeys();
+        if (stillCurrent()) {
+          setClaimedKeys(keys);
+          setServerKeysError(null);
+        }
       } catch (error) {
-        if (gen === serverKeysSyncGen.current) {
+        if (stillCurrent()) {
           if (error instanceof ServerClientError && error.status === 401) {
             await forgetServerSession();
           } else if (fromUser) {
@@ -626,14 +661,14 @@ export function ConnectionPanel({
           }
         }
       } finally {
-        if (gen === serverKeysSyncGen.current) {
+        if (stillCurrent()) {
           const remain = Math.max(0, 400 - (Date.now() - started));
           if (remain > 0) {
             await new Promise<void>((resolve) => {
               window.setTimeout(resolve, remain);
             });
           }
-          if (gen === serverKeysSyncGen.current) {
+          if (stillCurrent()) {
             serverKeysSyncInFlight.current = false;
             setServerKeysRefreshing(false);
           }
@@ -644,10 +679,12 @@ export function ConnectionPanel({
     [fetchClaimedKeys, forgetServerSession],
   );
 
-  // Keep the Server device list current while the panel is open.
+  // Keep the Server device list current while the panel is open. Closing the
+  // panel, logging out or switching accounts invalidates in-flight results.
   useEffect(() => {
     if (!open || !serverUser) {
       serverKeysRefreshNowRef.current = null;
+      invalidateServerKeysSync();
       return;
     }
     serverKeysRefreshNowRef.current = () => {
@@ -660,8 +697,15 @@ export function ConnectionPanel({
     return () => {
       serverKeysRefreshNowRef.current = null;
       window.clearInterval(interval);
+      invalidateServerKeysSync();
     };
-  }, [open, serverUser, syncServerDevices]);
+  }, [open, serverUser, syncServerDevices, invalidateServerKeysSync]);
+
+  useEffect(() => {
+    if (!open) {
+      invalidateServerKeysSync();
+    }
+  }, [open, invalidateServerKeysSync]);
 
   const loadLocalNode = useCallback(async (): Promise<NodeStatusResponse | null> => {
     if (!connection?.local) return null;
@@ -676,6 +720,13 @@ export function ConnectionPanel({
       try {
         const status = await transport.nodeStatus();
         setNodeStatus(status);
+        try {
+          const frp = await transport.nodeFrpStatus();
+          setFrpStatus(frp);
+          setFrpError(null);
+        } catch {
+          setFrpStatus(null);
+        }
         return status;
       } catch {
         setNodeStatus(null);
@@ -686,6 +737,42 @@ export function ConnectionPanel({
       return null;
     }
   }, [connection]);
+
+  const toggleLocalFrp = useCallback(async () => {
+    if (!frpStatus || frpBusy) return;
+    setFrpBusy(true);
+    setFrpError(null);
+    try {
+      const next = await transport.nodeSetFrpAuthorized(!frpStatus.authorized);
+      setFrpStatus(next);
+    } catch (error) {
+      setFrpError(describeConnectError(error));
+    } finally {
+      setFrpBusy(false);
+    }
+  }, [frpStatus, frpBusy]);
+
+  const saveLocalFrpConfig = useCallback(async () => {
+    if (frpConfigBusy) return;
+    setFrpConfigBusy(true);
+    setFrpError(null);
+    try {
+      await transport.nodeFrpConfig({
+        ...(frpTokenDraft.trim() ? { transport_token: frpTokenDraft.trim() } : {}),
+        ...(frpCaDraft.trim() ? { ca_pem: frpCaDraft.trim() } : {}),
+        ...(frpServerNameDraft.trim() ? { server_name: frpServerNameDraft.trim() } : {}),
+      });
+      setFrpTokenDraft("");
+      setFrpCaDraft("");
+      setFrpConfigOpen(false);
+      const next = await transport.nodeFrpStatus();
+      setFrpStatus(next);
+    } catch (error) {
+      setFrpError(describeConnectError(error));
+    } finally {
+      setFrpConfigBusy(false);
+    }
+  }, [frpConfigBusy, frpTokenDraft, frpCaDraft, frpServerNameDraft]);
 
   useEffect(() => {
     if (!open || !canManageLocalKeys) return;
@@ -1383,10 +1470,12 @@ export function ConnectionPanel({
     setServerBusy(true);
     setServerError(null);
     setServerNotice(null);
+    invalidateServerKeysSync();
     try {
       const client = serverClient();
       await client.logout().catch(() => {});
     } finally {
+      invalidateServerKeysSync();
       if (isTauri) {
         await desktop.secureStoreDelete("server_session").catch(() => {});
       }
@@ -1458,7 +1547,9 @@ export function ConnectionPanel({
       if (!isTauri && result.csrf_token) {
         setServerCsrf(result.csrf_token);
       }
+      invalidateServerKeysSync();
       setServerUser(result.user);
+      serverUserRef.current = result.user;
       setPassword("");
       if (authMode === "register") setInviteCode("");
 
@@ -1483,7 +1574,9 @@ export function ConnectionPanel({
         }
       }
       const keys = await client.listKeys();
-      setClaimedKeys(keys.keys ?? []);
+      if (serverPanelOpenRef.current && serverUserRef.current?.id === result.user.id) {
+        setClaimedKeys(keys.keys ?? []);
+      }
       setDialog(null);
       if (enrolledNow) {
         await syncSidecarConnection();
@@ -1587,7 +1680,9 @@ export function ConnectionPanel({
       await client.claimKey(value);
       setClaimInput("");
       const keys = await client.listKeys();
-      setClaimedKeys(keys.keys ?? []);
+      if (serverPanelOpenRef.current && serverUserRef.current) {
+        setClaimedKeys(keys.keys ?? []);
+      }
       setServerNotice(L("认领成功。", "Key claimed."));
     } catch (error) {
       if (error instanceof ServerClientError) {
@@ -1618,9 +1713,10 @@ export function ConnectionPanel({
     }
   };
 
-  const connectClaimedKey = async (key: ClaimedKey) => {
+  const connectClaimedKey = async (key: ClaimedKey, displayName?: string) => {
     setActionError(null);
     setConnectingRow(`server:${key.harness_id}`);
+    const label = displayName || deviceDisplayName(key, claimedKeys);
     try {
       const shell = isTauri ? "tauri" : ("web" as const);
       const sidecarInfoForKey: SidecarInfo | null =
@@ -1662,7 +1758,7 @@ export function ConnectionPanel({
         shell: shell as "tauri" | "web",
         selectedNode: {
           id: key.harness_id,
-          name: key.name,
+          name: label,
           frpEndpoint: key.frp_endpoint,
           localHint: key.local,
         },
@@ -1670,21 +1766,10 @@ export function ConnectionPanel({
         lanCandidates,
       });
       if (candidates.length === 0) {
-        if (!isTauri) {
-          openManualDialog({ name: key.name, token: key.token });
-          throw new Error(
-            L(
-              "浏览器不能直连该节点：还没有公网地址（FRP 未启用）。请用桌面应用连本机或局域网，或在手填直连里填写节点地址。",
-              "The browser cannot reach this node: it has no public address (FRP is off). Use the desktop app for this computer or LAN, or enter the node address under Manual direct.",
-            ),
-          );
-        }
-        throw new Error(
-          L(
-            "该节点没有可用地址：尚未公布 FRP 端点，局域网也未发现可信节点；可用手填直连。",
-            "This node has no usable address yet: no FRP endpoint and no trusted LAN candidate; use manual direct connect.",
-          ),
-        );
+        // Never fall back to a manual editable address or store the Server
+        // key for another origin. Report "no available address" without
+        // guessing whether FRP is enabled.
+        throw new Error(L("暂无可用地址", "No usable address yet"));
       }
       let lastError: unknown = null;
       for (const candidate of candidates) {
@@ -1695,7 +1780,7 @@ export function ConnectionPanel({
             tokenKind: "api",
             harnessId: key.harness_id,
             protocolVersion: 1,
-            label: key.name,
+            label,
             local: candidate.kind === "sidecar",
             source:
               candidate.kind === "frp"
@@ -2492,6 +2577,129 @@ export function ConnectionPanel({
               </div>
               {keyError ? <div className="connection-error">{keyError}</div> : null}
               {keyNotice ? <div className="connection-notice">{keyNotice}</div> : null}
+              <div className="connection-field">
+                <span className="connection-field-label">
+                  {L("远程访问隧道（FRP）", "Remote tunnel (FRP)")}
+                  <InfoTip
+                    text={L(
+                      "需节点本地授权、Server 总开关与试点名单同时允许才会公布地址；缺二进制或密钥不影响本机模式。",
+                      "An address is published only with local opt-in, Server switch and pilot allow-list; missing binaries or keys never affect local mode.",
+                    )}
+                  />
+                </span>
+                {frpStatus ? (
+                  <>
+                    <div className="connection-key-meta">
+                      {frpStatus.authorized
+                        ? L("已授权", "Authorized")
+                        : L("未授权", "Not authorized")}
+                      {" · "}
+                      {frpStatus.state === "online"
+                        ? L("已上线", "Online")
+                        : frpStatus.state === "waiting_ready"
+                          ? L("等待 Server 探测", "Waiting for Server probe")
+                          : frpStatus.state === "running"
+                            ? L("隧道进程运行中", "Tunnel process running")
+                            : frpStatus.state === "missing_config"
+                              ? L("缺少本地配置", "Missing local configuration")
+                              : frpStatus.state === "error"
+                                ? L("隧道错误", "Tunnel error")
+                                : frpStatus.state === "expired"
+                                  ? L("凭据已过期", "Credential expired")
+                                  : L("未运行", "Not running")}
+                    </div>
+                    <div className="connection-key-meta">
+                      {L("最后同步：", "Last sync: ")}
+                      {frpStatus.last_sync_at || L("无", "never")}
+                    </div>
+                    {frpStatus.error ? (
+                      <div className="connection-error">{frpStatus.error}</div>
+                    ) : null}
+                    {frpStatus.missing.length > 0 ? (
+                      <div className="connection-key-meta">
+                        {L("缺少：", "Missing: ")}
+                        {frpStatus.missing.join(", ")}
+                      </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="connection-secondary"
+                      disabled={frpBusy || frpStatus.env_authorized}
+                      onClick={() => void toggleLocalFrp()}
+                    >
+                      {frpBusy ? (
+                        <LoaderCircle size={13} className="connection-spin" />
+                      ) : null}
+                      {frpStatus.authorized
+                        ? L("关闭远程访问", "Disable remote access")
+                        : L("开启远程访问", "Enable remote access")}
+                    </button>
+                    <button
+                      type="button"
+                      className="connection-secondary"
+                      onClick={() => setFrpConfigOpen((value) => !value)}
+                    >
+                      {frpConfigOpen
+                        ? L("收起本地隧道配置", "Hide local tunnel config")
+                        : L("配置本地隧道", "Configure local tunnel")}
+                    </button>
+                    {frpConfigOpen ? (
+                      <div className="connection-field">
+                        <span className="connection-key-meta">
+                          {L(
+                            "仅保存在本机私有配置（0600），不会通过 Server 同步。",
+                            "Stored only in this node's private local config (0600), never synced through Server.",
+                          )}
+                        </span>
+                        <input
+                          className="connection-input"
+                          type="password"
+                          autoComplete="off"
+                          value={frpTokenDraft}
+                          onChange={(event) => setFrpTokenDraft(event.target.value)}
+                          placeholder={L("frps transport token", "frps transport token")}
+                        />
+                        <input
+                          className="connection-input"
+                          autoComplete="off"
+                          value={frpServerNameDraft}
+                          onChange={(event) => setFrpServerNameDraft(event.target.value)}
+                          placeholder={L("控制服务器名称（serverName）", "Control server name (serverName)")}
+                        />
+                        <textarea
+                          className="connection-input"
+                          rows={3}
+                          autoComplete="off"
+                          value={frpCaDraft}
+                          onChange={(event) => setFrpCaDraft(event.target.value)}
+                          placeholder={L("控制 CA 证书 PEM（可选）", "Control CA certificate PEM (optional)")}
+                        />
+                        <button
+                          type="button"
+                          className="connection-primary"
+                          disabled={
+                            frpConfigBusy ||
+                            (!frpTokenDraft.trim() &&
+                              !frpCaDraft.trim() &&
+                              !frpServerNameDraft.trim())
+                          }
+                          onClick={() => void saveLocalFrpConfig()}
+                        >
+                          {frpConfigBusy ? (
+                            <LoaderCircle size={13} className="connection-spin" />
+                          ) : null}
+                          {L("保存本地配置", "Save local config")}
+                        </button>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="connection-key-meta">
+                    {L("暂无法获取隧道状态", "Tunnel status unavailable")}
+                  </div>
+                )}
+                {frpError ? <div className="connection-error">{frpError}</div> : null}
+              </div>
               <ul className="connection-key-list">
                 {nodeKeys.map((key) => (
                   <li key={key.id} data-revoked={key.revoked_at ? "true" : undefined}>
@@ -2957,35 +3165,45 @@ export function ConnectionPanel({
                   connection.token === key.token,
               );
               const busy = connectingRow === `server:${key.harness_id}`;
-              const noPublicAddress = !key.frp_endpoint && !isTauri;
+              const displayName = deviceDisplayName(
+                key,
+                serverRows.map((row) => row.key),
+              );
+              const connectionState = claimedKeyConnectionState(key);
+              const statusLabel =
+                connectionState === "ready"
+                  ? L("可连接", "Available")
+                  : connectionState === "connecting"
+                    ? L("建立中", "Connecting")
+                    : connectionState === "offline"
+                      ? L("离线", "Offline")
+                      : connectionState === "disabled"
+                        ? L("未启用", "Not enabled")
+                        : L("暂无可用地址", "No usable address");
               return (
-                <li key={key.harness_id}>
+                <li key={`${key.harness_id}:${key.id}`}>
                   <div className="connection-device-row" data-current={active || undefined}>
                     <button
                       type="button"
                       className="connection-device-select"
-                      disabled={connectingRow !== null && !busy}
-                      title={
-                        noPublicAddress
-                          ? L(
-                              "无公网地址，请用手填直连或桌面应用",
-                              "No public address; use Manual direct or the desktop app",
-                            )
-                          : key.harness_id
+                      disabled={
+                        (connectingRow !== null && !busy) ||
+                        (!isTauri && connectionState !== "ready" && !active)
                       }
-                      onClick={() => void connectClaimedKey(key)}
+                      title={`${displayName} · ${key.harness_id} · ${statusLabel}`}
+                      onClick={() => void connectClaimedKey(key, displayName)}
                     >
                       <span className="connection-device-main">
-                        <span className="connection-device-name">{key.name}</span>
+                        <span className="connection-device-name">{displayName}</span>
                       </span>
                       <span className="connection-device-status" data-active={active || undefined}>
                         {busy ? (
                           <LoaderCircle size={13} className="connection-spin" />
                         ) : active ? (
                           L("已连接", "Connected")
-                        ) : noPublicAddress ? (
-                          L("无公网地址", "No public address")
-                        ) : null}
+                        ) : (
+                          statusLabel
+                        )}
                       </span>
                     </button>
                   </div>

@@ -48,15 +48,22 @@ services:
       XGRASS_FRP_ADDR: ${XGRASS_FRP_ADDR:-}
       XGRASS_FRP_NODE_DOMAIN_SUFFIX: ${XGRASS_FRP_NODE_DOMAIN_SUFFIX:-}
       XGRASS_FRP_PUBLIC_SCHEME: ${XGRASS_FRP_PUBLIC_SCHEME:-https}
+      XGRASS_FRP_PILOT_NODES: ${XGRASS_FRP_PILOT_NODES:-}
+      XGRASS_FRP_CONTROL_DOMAIN: ${XGRASS_FRP_CONTROL_DOMAIN:-}
+      XGRASS_FRP_PROBE_ADDR: ${XGRASS_FRP_PROBE_ADDR:-http://frps:8080}
+      XGRASS_FRP_LEASE_SECS: ${XGRASS_FRP_LEASE_SECS:-60}
+      XGRASS_FRP_PROBE_INTERVAL_SECS: ${XGRASS_FRP_PROBE_INTERVAL_SECS:-20}
     volumes:
       - ${XGRASS_CONTROL_DATA_DIR:-./data}/server:/data
     # Shared Caddy uses network_mode: host and cannot resolve Docker DNS.
     # Bind loopback only so the host-network edge can reach 127.0.0.1:3100.
+    # The FRP plugin at /internal/* is blocked by the edge and must never be
+    # exposed publicly.
     ports:
       - "127.0.0.1:3100:3100"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3100/health"]
-      interval: 5s
+      interval: 10s
       timeout: 3s
       retries: 12
       start_period: 20s
@@ -71,9 +78,15 @@ services:
       server:
         condition: service_healthy
     environment:
+      # Kept empty in the default (inactive) profile so base config needs no
+      # FRP secrets. compose.frp.yaml requires it and the frps entrypoint
+      # refuses to start with an empty token or missing control TLS files.
       XGRASS_FRPS_AUTH_TOKEN: ${XGRASS_FRPS_AUTH_TOKEN:-}
+      XGRASS_FRPS_TLS_CERT_FILE: /etc/frp/tls/server.crt
+      XGRASS_FRPS_TLS_KEY_FILE: /etc/frp/tls/server.key
     volumes:
       - ./frps.toml:/etc/frp/frps.toml:ro
+      - ${XGRASS_FRP_TLS_DIR:-./certs/frps}:/etc/frp/tls:ro
     networks:
       control:
 

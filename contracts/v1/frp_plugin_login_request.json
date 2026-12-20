@@ -1,0 +1,19 @@
+{
+  "version": "0.1.0",
+  "op": "Login",
+  "content": {
+    "version": "0.72.1",
+    "hostname": "office-pc",
+    "os": "windows",
+    "arch": "amd64",
+    "user": "",
+    "run_id": "",
+    "privilege_key": "",
+    "timestamp": 1767580000,
+    "metas": {
+      "xgrass_proxy": "xgrass-node1",
+      "xgrass_credential": "xfrp_example_only_not_a_real_secret_0000000000000000",
+      "xgrass_protocol": "frp_http_v1"
+    }
+  }
+}

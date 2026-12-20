@@ -1,0 +1,19 @@
+{
+  "reject": false,
+  "unchange": false,
+  "content": {
+    "version": "0.72.1",
+    "hostname": "office-pc",
+    "os": "windows",
+    "arch": "amd64",
+    "user": "xgrass-node1",
+    "run_id": "exampleRunId000001",
+    "privilege_key": "",
+    "timestamp": 1767580000,
+    "metas": {
+      "xgrass_proxy": "xgrass-node1",
+      "xgrass_credential": "xfrp_example_only_not_a_real_secret_0000000000000000",
+      "xgrass_protocol": "frp_http_v1"
+    }
+  }
+}

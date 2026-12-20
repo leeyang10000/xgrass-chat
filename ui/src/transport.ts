@@ -33,6 +33,7 @@ import {
   getConnection,
   getConnectionGeneration,
   isNodeConfigured,
+  isTrustedNodeOrigin,
   managementTokenForActive,
   normalizeNodeOrigin,
   setNodeConnection,
@@ -55,6 +56,7 @@ import * as desktop from "./desktopBridge.ts";
 import type {
   NodeKeyCreateResponse,
   NodeKeyListResponse,
+  NodeFrpStatus,
   NodeKeyResponse,
   NodeStatusResponse,
 } from "./serverClient.ts";
@@ -322,6 +324,11 @@ export const transport = {
    */
   async configureNode(input: ConfigureNodeInput): Promise<NodeConnection> {
     const origin = normalizeNodeOrigin(input.origin);
+    if (input.source === "frp" && !isTrustedNodeOrigin(origin)) {
+      throw new HarnessError("节点地址不在受信任的部署范围内", {
+        code: "untrusted_origin",
+      });
+    }
     const token = input.token.trim();
     if (!token) {
       throw new HarnessError("需要节点 key 才能连接", { code: "missing_key" });
@@ -928,6 +935,33 @@ export const transport = {
     await requestJson("/api/node/sync-now", {
       method: "POST",
       body: {},
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeFrpStatus(): Promise<NodeFrpStatus> {
+    return requestJson<NodeFrpStatus>("/api/node/frp", {
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeSetFrpAuthorized(authorized: boolean): Promise<NodeFrpStatus> {
+    return requestJson<NodeFrpStatus>("/api/node/frp", {
+      method: "POST",
+      body: { authorized },
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeFrpConfig(input: {
+    transport_token?: string;
+    ca_file?: string;
+    ca_pem?: string;
+    server_name?: string;
+  }): Promise<{ ok: boolean; missing: string[] }> {
+    return requestJson<{ ok: boolean; missing: string[] }>("/api/node/frp/config", {
+      method: "POST",
+      body: input,
       tokenOverride: this.managementToken(),
     });
   },

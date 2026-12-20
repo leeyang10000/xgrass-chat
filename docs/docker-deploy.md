@@ -1,11 +1,20 @@
 # Docker 与手动 CI / 发布运维说明
 
+> **2026-12-21 更新（Xgrass Web FRP `frp_http_v1`）**：本文以下早期段落保留为历史背景；当前 FRP 约定以 `docs/deploy-frp.md` 为准，以下要点已变更/需注意：
+> - `frps` 改为 `vhostHTTPPort = 8080`、强制 TLS（`/etc/frp/tls/server.crt|key` 只读挂载）与 `frps-entrypoint.sh`（缺失 token/证书/私钥拒绝启动）；不再使用 8443/宿主 443。
+> - `compose.frp.yaml` 仅映射 `${FRP_IP}:7000:7000` 与 `127.0.0.1:${FRP_VHOST_HTTP_PORT:-18080}:8080`，并要求 `FRP_IP`、`XGRASS_FRPS_AUTH_TOKEN`；默认 profile 仍关闭且基础配置不要求 FRPS 秘密。
+> - Server 增加 `XGRASS_FRP_PILOT_NODES`/`CONTROL_DOMAIN`/`PROBE_ADDR`/`LEASE_SECS`/`PROBE_INTERVAL_SECS`；启用前四道门禁（总开关、试点名单、节点本地授权、协议签发）缺一不可，`/v1/keys` 仅在探测成功短租约内返回 `frp_endpoint`。
+> - 共享 Caddy 新增独立可回滚 `Caddyfile.nodes` 片段（`*.nodes.example.com` 按需 HTTPS + `ask` + 每请求 `forward_auth`），需要共享全局 `on_demand_tls` 选项，按计划在 `xgrass-mp/server/docker/caddy/shared-host/` 单独评审；Chat 普通发布不覆盖根 Caddyfile 或节点片段。CI 冒烟 Caddy 同时挂载 `Caddyfile.nodes`。
+> - 节点 `compose.node.yaml` 保留数据卷/LAN TLS，新增显式 `XGRASS_FRP_ENABLED`（默认 0）、Web Origin、控制 CA/serverName；可选 `./certs/frps-token` 缺失时仍可启动。LAN overlay 为 `compose.node.lan.yaml`。transport token 不属于同步响应。
+> - 普通发布白名单/备份已纳入 `Caddyfile.nodes`、`compose.node.yaml`、`env.node.example`；FRP 边缘激活/回滚使用独立审批工作流 `deploy-frp.yml`（`production-frp`，固定摘要），不重建 MySQL、不 `down -v`。
+> - 验证状态：离线 Rust/UI 测试通过；本环境 Docker daemon 不可用，临时 MySQL ignored、Compose 实测、镜像构建、`docker-smoke.sh`、真实 v0.72.1 互通与预发布均**未执行**，生产保持关闭。详见 `docs/deploy-frp.md` 与 `docs/release-acceptance.md` 2026-12-21 节。
+
 本文件覆盖 `deploy/docker/` 下的 Server、frps、节点 Harness 发布镜像、控制面/节点 Compose、手动 CI 与手动发布工作流，以及与 `xgrass-mp` 共享边缘 Caddy 的部署约束。节点 Harness 镜像由**独立的手动** `publish-harness.yml` 构建并推送到 ACR、同时发布 GitHub Release（compose + env 示例 + 各平台二进制），**不随 Server 发布/部署**；日常 `ci.yml` 仍不构建 Harness 镜像。裸机/桌面运行方式仍然有效，见根 `README.md` 与 `docs/deploy-frp.md`。
 
 > **重要状态**
 > - 当前交付为**手动触发**的 CI（`.github/workflows/ci.yml`）、手动 Server 发布/受控部署（`.github/workflows/publish-server.yml`）与独立手动 Harness 发布（`.github/workflows/publish-harness.yml`，只推镜像/发 Release，不 SSH、不部署主机）；不再在 push/PR 自动发布，也不使用 GHCR。发布目标为阿里云个人版 ACR：`registry.example.com/xgrass`。
 > - 发布镜像仓库：`xgrass-chat-server`、`xgrass-frps`（随 Server 部署）与 `xgrass-harness`（独立发布、不部署）。**严禁向 mp 使用的 `xgrass-server` 仓库推送任何 Chat 标签。**
-> - **FRP 默认关闭，固定 v0.72.1 的 Host `frpc` 与 Server 插件/认证协议仍未互通**，详见 `docs/deploy-frp.md`；生产默认只需要单公网 IP 给共享 Caddy。不要在公开环境启用 `frp` profile 或声称隧道可用。
+> - **FRP 默认关闭**（`frp_http_v1` 代码已落地，真实双端互通与预发布未执行），详见 `docs/deploy-frp.md`；生产默认只需要单公网 IP 给共享 Caddy。不要在公开环境启用 `frp` profile 或声称隧道可用。
 > - 本次仓库变更只完成代码、配置、本地验证和运维文档；真实 ACR 推送、GitHub Actions 执行、SSH 部署、共享边缘首次切换、真实 HTTPS 证书与 FRP 互通均需运维按第 6 节另行执行和验收。
 
 ## 依赖与固定版本
@@ -44,7 +53,7 @@ IMAGE_PREFIX=registry.example.com/xgrass
 - 本地基础 Compose 的 Server 镜像名为 `${SERVER_IMAGE_NAME:-xgrass-chat-server}`；CI 临时 env 显式设置 `SERVER_IMAGE_NAME=xgrass-server` 以运行已加载的本地镜像。`compose.acr.yaml` 固定 Server 仓库为 `xgrass-chat-server`，不读取、不接受 `SERVER_IMAGE_NAME` 覆盖。
 - 两张发布镜像均以固定 UID/GID `10001:10001` 非 root 运行，预建可写 `HOME` 与 `/data`；Server 设置 `STOPSIGNAL SIGINT` 并验证限时正常停止。
 - `xgrass-chat-server`：`/usr/local/bin/xgrass-server`，聊天 UI 在 `/app/ui`，管理后台 SPA 在 `/app/admin`，`XGRASS_SERVER_DATA_DIR=/data`、`XGRASS_UI_DIR=/app/ui`、`XGRASS_ADMIN_DIR=/app/admin`，默认 `CMD ["serve"]`；按 Host（默认 `chat-admin.example.com`，`XGRASS_ADMIN_HOSTS`）提供 `admin/dist`，其余 Host 仍提供聊天 UI；`/data/server-master.key` 与 CLI 子命令共用，数据库连接只由 `XGRASS_SERVER_DATABASE_URL` 指向 MySQL 8.4（应用不创建/删除数据库，也不读取旧 `/data/server.db`）。运行镜像不包含 MySQL 客户端运行库或 `frpc`/`frps`。
-- `xgrass-frps`：仅含 `/usr/local/bin/frps`，默认 `CMD ["-c", "/etc/frp/frps.toml"]`，配置只读挂载；容器内控制口 `7000`、HTTPS 虚拟主机口 `8443`。不包含 `frpc`。
+- `xgrass-frps`：仅含 `/usr/local/bin/frps`，默认 `CMD ["-c", "/etc/frp/frps.toml"]`，配置只读挂载；容器内控制口 `7000`、HTTP 虚拟主机口 `8080`（仅回环/内网，由共享 Caddy 反代）。不包含 `frpc`。
 - 节点 Harness 由独立的 `publish-harness.yml` 发布到 ACR 并挂 GitHub Release，不随 Server 发布/部署：`Dockerfile.harness` 用于构建 `xgrass-harness`；容器 Harness 不含 `frps`、不发布 Host 端口、不挂 Docker socket。
 - 仅复制运行所需产物与 `THIRD_PARTY_NOTICES.md`；`.dockerignore` 排除 `.git`、所有 `target`、`node_modules`、`ui/dist`、`src-tauri/binaries`、安装包、本地缓存、真实 env、证书/私钥、数据库和运行目录。
 
@@ -54,9 +63,9 @@ IMAGE_PREFIX=registry.example.com/xgrass
 |---|---|---|
 | `deploy/docker/compose.control.yaml` | 控制面基础文件 | 项目名固定 `xgrass-control`；把 `./data/server`（或 `${XGRASS_CONTROL_DATA_DIR}/server`）绑定到 `/data`，把 `./data/mysql` 绑定到 `/var/lib/mysql`；新增 `mysql:8.4` 服务（`restart: unless-stopped`、InnoDB/utf8mb4、默认时区 `+08:00`（应用时间仍 UTC）、仅 `control` 网络、不发布宿主端口、应用账号 TCP `127.0.0.1` 对 `xgrass_chat` 执行 `SELECT 1` 的健康检查）。`server` 通过 `depends_on.mysql.condition: service_healthy` 等待 MySQL，只注入 `XGRASS_SERVER_DATABASE_URL=mysql://xgrass:${MYSQL_PASSWORD}@mysql:3306/xgrass_chat`，不传 root 密码；保留健康检查、`XGRASS_SERVER_BIND=0.0.0.0`、`/app/ui`、`/app/admin`（`XGRASS_ADMIN_DIR`）、`XGRASS_ADMIN_HOSTS`（默认 `chat-admin.example.com`）、`/data/server-master.key`。**已删除生产 Caddy 服务及 `caddy_data`/`caddy_config` 卷定义和 `CONTROL_IP`/`XGRASS_SITE_ADDRESS`**（不删除宿主机已有旧卷）。`server` 仅接入 `control` 网络，并把 `127.0.0.1:3100:3100` 映射给 host 网络的共享 Caddy（`CHAT_UPSTREAM=127.0.0.1:3100`）；不要对公网暴露 3100，也不再使用共享 `proxy` 网络。基础 `frps` 不带宿主端口映射。 |
 | `deploy/docker/compose.acr.yaml` | 生产 ACR 覆盖层 | **有实际作用**：固定 `server` 镜像为 `${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}`、`frps` 为 `${IMAGE_PREFIX}/xgrass-frps:${IMAGE_TAG}`、`mysql` 为 `${IMAGE_PREFIX}/mysql:8.4`（不跟随 Server 发布 tag）；两文件都要求 env 提供 `IMAGE_PREFIX` 和 `IMAGE_TAG`（Compose 逐文件插值后才合并，前缀来自 env 文件而非只在 overlay 默认值）。目标 ACR 的 `xgrass/mysql:8.4` 镜像存在性由运维切换前确认，渲染成功不代表已拉取。生产 pull/up 必须同时带 `compose.control.yaml` + `compose.acr.yaml`，**不带 `compose.ci.yaml`**；不引入 build。 |
-| `deploy/docker/compose.frp.yaml` | 实验性 FRP 端口覆盖 | 仅添加 `frps` 的 `${FRP_IP:?...}:7000:7000` 和 `${FRP_IP:?...}:443:8443`。默认部署不需要 `FRP_IP`；实验启用还必须加 `--profile frp`，缺 `FRP_IP` 在解析阶段直接失败。共享 Caddy 监听 `*:443`，同机另一个 IP 也不能直接解决 443 冲突；生产默认不开 FRP，不修改共享端口绑定，也不宣称 FRP 端到端可用。 |
-| `deploy/docker/compose.node.yaml` | 节点栈 | 项目名 `xgrass-node`，只运行 Harness；无端口、无 Docker socket；镜像 `${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}`（由 `publish-harness.yml` 独立发布，不随 Server 构建/部署）；透传 `XGRASS_LOGIN_EMAIL`/`XGRASS_LOGIN_PASSWORD`（默认空，不内置密码）。 |
-| `deploy/docker/compose.ci.yaml` | **仅 CI/本地冒烟**覆盖 | 完整临时 `caddy` 服务（固定 digest，仅接 `control`，挂载 `Caddyfile` + `Caddyfile.site`，`CHAT_UPSTREAM=server:3100`，站点变量 `http://chat.example.com`/`http://chat-server.example.com`）；仅映射 `127.0.0.1:${CI_CONTROL_HTTP_PORT}:80`；`frps` 两条 loopback 高端口；`server.ports` 用 `!override []` 取消生产 loopback 3100。不得用于生产。 |
+| `deploy/docker/compose.frp.yaml` | 实验性 FRP 端口覆盖 | 仅添加 `frps` 的 `${FRP_IP:?...}:7000:7000` 和 `127.0.0.1:${FRP_VHOST_HTTP_PORT:-18080}:8080`。默认部署不需要 `FRP_IP`；实验启用还必须加 `--profile frp`，并提供 `XGRASS_FRPS_AUTH_TOKEN`、控制 TLS 目录；缺 `FRP_IP` 或 token 在解析/启动阶段失败。**不再映射宿主 443**（由共享 Caddy 独占）。生产默认不开 FRP，也不宣称 FRP 端到端可用。 |
+| `deploy/docker/compose.node.yaml` | 节点栈 | 项目名 `xgrass-node`，只运行 Harness；无端口、无 Docker socket；镜像 `${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}`（由 `publish-harness.yml` 独立发布，不随 Server 构建/部署）；透传 `XGRASS_LOGIN_EMAIL`/`XGRASS_LOGIN_PASSWORD`（默认空，不内置密码）。LAN overlay 为 `compose.node.lan.yaml`（`--lan`，仍不发布 3443）。 |
+| `deploy/docker/compose.ci.yaml` | **仅 CI/本地冒烟**覆盖 | 完整临时 `caddy` 服务（固定 digest，仅接 `control`，挂载 `Caddyfile` + `Caddyfile.site` + `Caddyfile.nodes`，`CHAT_UPSTREAM=server:3100`，站点变量 `http://chat.example.com`/`http://chat-server.example.com`，并注入 `CHAT_FRP_ASK_URL`/`CHAT_FRP_VHOST_UPSTREAM`）；仅映射 `127.0.0.1:${CI_CONTROL_HTTP_PORT}:80`；`frps` 两条 loopback 高端口（7000 控制、8080 HTTP vhost）；`server.ports` 用 `!override []` 取消生产 loopback 3100。不得用于生产。 |
 
 ## 环境变量契约
 
@@ -114,7 +123,7 @@ IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 
 `scripts/docker-smoke.sh` 验证：
 
-1. **配置矩阵（Node 断言 `config --format json`）**：生产 ACR 示例值下 base、`control+acr`、忽略 `SERVER_IMAGE_NAME` 的 ACR override、`control+acr+frp` 与 CI 分别断言预期 MySQL/Server/frps/本地镜像：base 用 `mysql:8.4`，ACR/override/FRP 用 `${IMAGE_PREFIX}/mysql:8.4`（不跟随标签），CI 用 `mysql:8.4` 且不引用 ACR。断言控制面数据为 bind mount（`data/server`→`/data`、`data/mysql`→`/var/lib/mysql`）而非命名卷、MySQL 仅 `control` 网络且无宿主端口、Server 依赖 MySQL healthy、Server 只得到指向 `xgrass_chat` 的应用 URL 且无 root 密码变量、健康检查使用容器内应用账号从 `127.0.0.1` 执行 `SELECT 1`；同时保留项目名、无 `caddy` 服务/卷、无 `proxy` 网络、生产 Server 仅 `127.0.0.1:3100:3100`、FRP 端口仅绑定 `FRP_IP`、Node 无端口/无 Docker socket、CI 取消 Server 3100 且仅三条 loopback 端口和本地镜像等断言；缺 `FRP_IP`、`IMAGE_PREFIX`、`IMAGE_TAG`、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD` 的负例分别只缺目标变量并必须失败。
+1. **配置矩阵（Node 断言 `config --format json`）**：生产 ACR 示例值下 base、`control+acr`、忽略 `SERVER_IMAGE_NAME` 的 ACR override、`control+acr+frp` 与 CI 分别断言预期 MySQL/Server/frps/本地镜像：base 用 `mysql:8.4`，ACR/override/FRP 用 `${IMAGE_PREFIX}/mysql:8.4`（不跟随标签），CI 用 `mysql:8.4` 且不引用 ACR。断言控制面数据为 bind mount（`data/server`→`/data`、`data/mysql`→`/var/lib/mysql`）而非命名卷、MySQL 仅 `control` 网络且无宿主端口、Server 依赖 MySQL healthy、Server 只得到指向 `xgrass_chat` 的应用 URL 且无 root 密码变量、健康检查使用容器内应用账号从 `127.0.0.1` 执行 `SELECT 1`；同时保留项目名、无 `caddy` 服务/卷、无 `proxy` 网络、生产 Server 仅 `127.0.0.1:3100:3100`、FRP 仅 `FRP_IP:7000:7000` 与 `127.0.0.1:18080:8080`（从不映射 443/8443）、Node 无端口/无 Docker socket、CI 取消 Server 3100 且仅三条 loopback 端口和本地镜像等断言；缺 `FRP_IP`、`IMAGE_PREFIX`、`IMAGE_TAG`、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD` 的负例分别只缺目标变量并必须失败。
 2. 镜像非 root `10001:10001`、`STOPSIGNAL SIGINT`、二进制不混装、版本 v0.72.1、`frps verify`、挂载 `Caddyfile` + `Caddyfile.site` 并注入 HTTP 变量（含 `CHAT_ADMIN_SITE`）后的 `caddy validate`、`/app/ui/index.html` 与 `/app/admin/index.html` 存在、可写 `/data`。默认只检查 Server 与 frps 两张镜像；`SMOKE_INCLUDE_HARNESS=1` 时才额外检查本地已加载的 `xgrass-harness:test` 镜像与节点容器。
 3. 隔离控制栈（含 MySQL、`frps` 与临时 `caddy`）：等待 MySQL 健康并核对无宿主端口、全新卷无 `server.db`；内网 `/health` 200 `{"ok":true}`，Web `chat.example.com` 的 `/`、真实 JS、favicon、SPA 深链、HEAD `/`，POST 非 API 405；Admin `chat-admin.example.com` 的 `/`（`<div id="root">`）、深链、`/v1/auth/me` 匿名 401 JSON、`/health` 边缘 404；两域 `/v1/unknown-smoke-route` JSON 404 `not_found`、`/v1/auth/me` 匿名 JSON 401；裸 `/v1`、`/v1/` 与 `/internal*`、`/health*` 三域边缘 404（POST `/internal/frp-plugin` 不返回插件 JSON）；API 域 `/`、静态资源、深链、`/v10/test` 均 404 且无 SPA；内网无效 Login 仍返回 `reject:true`。
 4. Server 重建（`--force-recreate --no-deps ... server`）断言 Server CID 变化、MySQL CID 不变、主密钥内容仅比较不打印且一致、无 `server.db`，CLI 签码在重建后登记成功；MySQL 保卷重建另在独立临时项目验证重建 MySQL 容器但卷不变、重建并重连 Server 后原账号可登录取回数据。默认跳过节点 Harness enroll/status/start 容器检查（需 `SMOKE_INCLUDE_HARNESS=1` 且加载本地 harness 镜像时按旧流程验证无端口/401/SIGINT）。
@@ -414,19 +423,19 @@ dump_status=("${PIPESTATUS[@]}")
 - 内置应用（Terminal / Library / Tasks / Browser）为宿主侧静态 UI + host MCP：Terminal/Library/Tasks 随镜像提供；Browser 需要本机 Edge/Chrome，镜像内没有浏览器引擎，不能使用 Browser 应用。
 - 不包含桌面 CUA sidecar、桌面窗口/托盘/截图/安全存储等桌面能力，也不提供桌面 GUI。
 - 镜像不含 Python/Node 运行时用于任意应用的 `services`、文档抽取脚本等外部依赖；需要这些能力的自定义应用应在自定义镜像中补齐运行时。Terminal 使用 Debian 自带 shell（`bash`/`sh`）。
-- Host 默认只监听 `127.0.0.1:3443`，同容器 `frpc` 由 Host 管理；不发布 Host 端口。
-- FRP 隧道当前未通过互通门禁（见下），远程访问不可用；本地/离线功能不受影响。
+- Host 默认只监听 `127.0.0.1:3443`，同容器 `frpc` 由 Host 管理；不发布 Host 端口。LAN 验证使用 overlay `compose.node.lan.yaml`（`--lan`，仍不发布 3443）。
+- FRP 隧道代码已按 `frp_http_v1` 实现，**默认关闭**；真实双端互通与预发布见 `docs/deploy-frp.md`，未通过前不得声称生产可用。
 
-## FRP 状态（当前阻塞）
+## FRP 状态（以 `docs/deploy-frp.md` 为准）
 
-`frps.toml` 模板固定 `bindPort=7000`、`vhostHTTPSPort=8443`、`[[httpPlugins]]` 指向 `server:3100` 的 `/internal/frp-plugin`（`ops=["Login","NewProxy"]`），认证 token 通过环境变量 `XGRASS_FRPS_AUTH_TOKEN` 注入，不提交真实值。`frps` 在 `frp` profile 下，`XGRASS_FRP_ENABLED` 默认 `0`；默认控制面不发布 7000/443 宿主端口。实验启用还必须叠加 `deploy/docker/compose.frp.yaml` 并提供 `FRP_IP`（`--profile frp` 单独无法对外提供端口）。冒烟只验证配置/启动与内网无效 Login 被拒绝，**不证明插件认证或隧道互通成功**。
+当前契约（不要再按 8443 / 仅 Login+NewProxy 的旧方案操作）：
 
-固定版本 v0.72.1 实测（本地隔离网络、真实 Server 插件、真实 frps/frpc 与 Host 拉起的 frpc）失败，详见 `docs/deploy-frp.md` 与 `docs/release-acceptance.md`。在认证/插件协议另行修复前：
+- `frps.toml`：`bindPort=7000`、`vhostHTTPPort=8080`、`vhostHTTPTimeout=86400`、`transport.tls.force=true`、插件 `Login,NewProxy,NewWorkConn,CloseProxy`；控制证书与公网 Web 证书分开。`frps-entrypoint.sh` 在 token/证书缺失时拒绝启动。
+- `compose.frp.yaml` 只映射 `${FRP_IP}:7000:7000` 与 `127.0.0.1:18080:8080`，**不再映射宿主 443**。启用还需 `FRP_IP`、`XGRASS_FRPS_AUTH_TOKEN`、控制 TLS 目录；默认 profile 仍关闭。
+- Server 四道门禁：总开关、试点名单、节点本地授权、协议签发。`/v1/keys` 只在探测成功的短租约内返回 `frp_endpoint`。
+- 共享 Caddy 独立片段 `Caddyfile.nodes`；全局 `on_demand_tls ask` 需 `xgrass-mp` 单独评审。普通 Chat 发布不覆盖根 Caddyfile。
 
-- 保持 `XGRASS_FRP_ENABLED=0`，不要使用 `--profile frp`/`compose.frp.yaml` 对外提供隧道；
-- 共享边缘 Caddy 已占用 `*:443`，同机其他 IP 也不能直接并存 FRP 虚拟主机 443；不要修改共享端口绑定来绕过；
-- 不要把容器启动、`frps verify` 或 `reject:true` 负例当作隧道验收通过；
-- 公网 DNS、真实证书、跨机聊天/SSE/Apps WSS 仍未验收。
+生产保持 `XGRASS_FRP_ENABLED=0`，不要把 `frps verify`、容器启动或负例插件拒绝当作互通验收通过。公网 DNS、真实证书、跨机聊天/SSE/Apps WSS 仍待 F 阶段与单独批准。
 
 ## 故障排查
 

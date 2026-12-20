@@ -295,6 +295,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             deploy/docker/compose.node.yaml
+            deploy/docker/compose.node.lan.yaml
             deploy/docker/env.node.example
             release/env.release
             dist/xgrass-harness-*

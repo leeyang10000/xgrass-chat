@@ -106,6 +106,9 @@ pub struct NodeSyncConfig {
     pub last_synced_revision: Option<i64>,
     pub last_sync_at: Option<String>,
     pub last_sync_error: Option<String>,
+    /// Explicit local opt-in for the FRP tunnel (never inferred from being
+    /// enrolled; existing registrations stay private until the owner enables).
+    pub frp_authorized: bool,
     #[serde(skip)]
     pub device_credential: Option<String>,
 }
@@ -187,11 +190,32 @@ fn migrate_node_tables(
             enrolled_at TEXT,
             last_synced_revision INTEGER,
             last_sync_at TEXT,
-            last_sync_error TEXT
+            last_sync_error TEXT,
+            frp_authorized INTEGER NOT NULL DEFAULT 0
         );
         ",
     )
     .map_err(|error| format!("create node tables: {error}"))?;
+    let has_frp_authorized: bool = tx
+        .prepare("PRAGMA table_info(node_sync_state)")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for name in rows {
+                if name? == "frp_authorized" {
+                    found = true;
+                }
+            }
+            Ok(found)
+        })
+        .map_err(|error| format!("inspect node sync table: {error}"))?;
+    if !has_frp_authorized {
+        tx.execute(
+            "ALTER TABLE node_sync_state ADD COLUMN frp_authorized INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|error| format!("add node frp authorization column: {error}"))?;
+    }
 
     let existing: Option<(String, i64)> = tx
         .query_row(
@@ -693,9 +717,10 @@ impl HarnessStore {
             Option<i64>,
             Option<String>,
             Option<String>,
+            i64,
         )> = conn
             .query_row(
-                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error FROM node_sync_state WHERE singleton = 1",
+                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, frp_authorized FROM node_sync_state WHERE singleton = 1",
                 [],
                 |row| {
                     Ok((
@@ -706,6 +731,7 @@ impl HarnessStore {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
@@ -719,6 +745,7 @@ impl HarnessStore {
             last_synced_revision,
             last_sync_at,
             last_sync_error,
+            frp_authorized,
         )) = row
         else {
             return Ok(NodeSyncConfig::default());
@@ -738,8 +765,23 @@ impl HarnessStore {
             last_synced_revision,
             last_sync_at,
             last_sync_error,
+            frp_authorized: frp_authorized != 0,
             device_credential,
         })
+    }
+
+    /// Persist the explicit local tunnel opt-in. Does not clear enrollment.
+    pub fn set_frp_authorized(&self, authorized: bool) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        conn.execute(
+            "INSERT INTO node_sync_state (singleton, frp_authorized) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET frp_authorized = excluded.frp_authorized",
+            params![if authorized { 1 } else { 0 }],
+        )
+        .map_err(|error| format!("save frp authorization: {error}"))?;
+        Ok(())
     }
 
     pub fn save_enrollment(
@@ -797,6 +839,7 @@ impl HarnessStore {
             "last_synced_revision": cfg.last_synced_revision,
             "last_sync_at": cfg.last_sync_at,
             "last_sync_error": cfg.last_sync_error,
+            "frp_authorized": cfg.frp_authorized,
             "protocol_version": 1,
         }))
     }

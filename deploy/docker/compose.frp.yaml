@@ -1,7 +1,11 @@
-# Experimental FRP host port mapping overlay. Only needed when FRP is
-# explicitly enabled (together with --profile frp and FRP_IP set).
+# FRP host port overlay (used with --profile frp and compose.control.yaml).
+# Only the control port is public (FRP_IP:7000). The HTTP vhost is bound to
+# loopback only; the shared host-network Caddy edge reaches it at
+# 127.0.0.1:18080 and proxies assigned node Hosts to it.
 services:
   frps:
+    environment:
+      XGRASS_FRPS_AUTH_TOKEN: ${XGRASS_FRPS_AUTH_TOKEN:?set XGRASS_FRPS_AUTH_TOKEN}
     ports:
       - "${FRP_IP:?set FRP_IP to the FRP host IP}:7000:7000"
-      - "${FRP_IP:?set FRP_IP to the FRP host IP}:443:8443"
+      - "127.0.0.1:${FRP_VHOST_HTTP_PORT:-18080}:8080"

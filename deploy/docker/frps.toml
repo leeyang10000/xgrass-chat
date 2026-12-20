@@ -1,21 +1,34 @@
 # Fixed FRP version: v0.72.1.
 #
-# EXPERIMENTAL / NOT INTEROPERABLE in this repository until the independent FRP
-# gate (plan F) is resolved: the current Host frpc auth/plugin protocol does not
-# match frps v0.72.1. Keep XGRASS_FRP_ENABLED=0 and do not rely on this tunnel.
-#
-# Authentication: a per-deployment transport token supplied through the
-# environment (never commit a real value). It is only admission for frps; the
-# Server FRP plugin is still expected to enforce per-node credentials.
+# Xgrass Web FRP (frp_http_v1): Caddy owns public *:443; frps exposes only the
+# control port 7000 publicly and an HTTP vhost port 8080 on the internal
+# container network (host loopback 127.0.0.1:18080 via compose.frp.yaml).
+# Force TLS on the control port; the control certificate is separate from the
+# public Web/node certificates managed by the shared Caddy edge.
 bindAddr = "0.0.0.0"
 bindPort = 7000
-vhostHTTPSPort = 8443
+proxyBindAddr = "0.0.0.0"
+vhostHTTPPort = 8080
+# SSE/chat streams last far longer than the frps default 60s response-header
+# timeout. 0 is treated as the 60s default by v0.72.1, so use a 24h ceiling.
+vhostHTTPTimeout = 86400
 
+transport.tls.force = true
+transport.tls.certFile = "{{ .Envs.XGRASS_FRPS_TLS_CERT_FILE }}"
+transport.tls.keyFile = "{{ .Envs.XGRASS_FRPS_TLS_KEY_FILE }}"
+
+# Per-deployment transport admission token (never issued by Server sync and
+# never shared with node plugin credentials). Compose refuses to start frps
+# without it; an empty value is never a valid configuration.
 auth.method = "token"
 auth.token = "{{ .Envs.XGRASS_FRPS_AUTH_TOKEN }}"
+auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
 
+# Internal HTTP plugin only (server:3100 on the Compose control network; Caddy
+# blocks /internal/* publicly). The plugin binds the authenticated Login user
+# to NewProxy/NewWorkConn and authorises only the Server-assigned http vhost.
 [[httpPlugins]]
 name = "xgrass-auth"
 addr = "server:3100"
 path = "/internal/frp-plugin"
-ops = ["Login", "NewProxy"]
+ops = ["Login", "NewProxy", "NewWorkConn", "CloseProxy"]

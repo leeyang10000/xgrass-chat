@@ -8,6 +8,8 @@
     "browser": true,
     "cua": false,
     "events": true,
+    "frp": false,
+    "frp_http_v1": true,
     "mcp": true,
     "models": true,
     "node_keys": true,

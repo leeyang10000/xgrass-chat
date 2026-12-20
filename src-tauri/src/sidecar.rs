@@ -167,6 +167,11 @@ impl SidecarManager {
             .stderr(Stdio::piped())
             .kill_on_drop(false);
         apply_resource_env(&self.app, &mut command);
+        // Pass the trusted absolute packaged frpc path (if present). Missing
+        // frpc only disables remote FRP; local chat still starts normally.
+        if let Some(frpc) = resolve_frpc_binary(&self.app) {
+            command.env("XGRASS_FRPC_PATH", frpc);
+        }
         #[cfg(windows)]
         {
             // CREATE_NO_WINDOW: never flash a console window for the sidecar.
@@ -576,6 +581,58 @@ pub fn resolve_sidecar_binary(app: &AppHandle) -> Option<PathBuf> {
         );
     }
     candidates.into_iter().find(|path| path.is_file())
+}
+
+fn resolve_frpc_binary(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(value) = std::env::var("XGRASS_FRPC_PATH") {
+        let path = PathBuf::from(value.trim());
+        if !value.trim().is_empty() && path.is_absolute() && path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe_name = if cfg!(windows) { "frpc.exe" } else { "frpc" };
+    let triple = target_triple();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(exe_name));
+            candidates.push(dir.join("resources").join(exe_name));
+            candidates.push(dir.join("binaries").join(exe_name));
+            if let Some(triple) = &triple {
+                let ext = if cfg!(windows) { ".exe" } else { "" };
+                let name = format!("frpc-{triple}{ext}");
+                candidates.push(dir.join("binaries").join(&name));
+                candidates.push(dir.join(&name));
+                if let Some(target_dir) = dir.parent() {
+                    candidates.push(target_dir.join("binaries").join(&name));
+                }
+            }
+        }
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join(exe_name));
+        candidates.push(resource_dir.join("binaries").join(exe_name));
+        if let Some(triple) = &triple {
+            let ext = if cfg!(windows) { ".exe" } else { "" };
+            candidates.push(resource_dir.join(format!("frpc-{triple}{ext}")));
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(exe_name),
+    );
+    if let Some(triple) = &triple {
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries")
+                .join(format!("frpc-{triple}{ext}")),
+        );
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_absolute() && path.is_file())
 }
 
 fn apply_resource_env(app: &AppHandle, command: &mut Command) {

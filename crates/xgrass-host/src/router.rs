@@ -6,7 +6,7 @@ use std::io::SeekFrom;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -60,6 +60,314 @@ pub fn build_router(state: HostState, ui_dir: Option<std::path::PathBuf>) -> Rou
     Router::new()
         .merge(api)
         .merge(app_router().with_state(state))
+}
+
+/// Dedicated FRP tunnel router. It reuses the authenticated business handlers
+/// but has its own strict middleware:
+/// - no node management/bootstrap/manage credentials or IPC;
+/// - only `/api/*` (business) and protected `/apps/*` routes plus the internal
+///   probe path;
+/// - exact Web Origin for API calls and independent iframe/WSS origin checks;
+/// - never trusts loopback merely because the request came from 127.0.0.1.
+pub fn build_tunnel_router(state: HostState) -> Router {
+    let api = tunnel_api_routes();
+    let api = api
+        .fallback(unknown_api)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            tunnel_api_middleware,
+        ))
+        .with_state(state.clone());
+    let apps = app_router()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            tunnel_app_origin_middleware,
+        ))
+        .with_state(state.clone());
+    Router::new()
+        .route("/_xgrass/internal/frp-probe", get(tunnel_probe))
+        .merge(api)
+        .merge(apps)
+        .with_state(state)
+}
+
+fn tunnel_api_routes() -> Router<HostState> {
+    Router::new()
+        .route("/api/chat", post(chat))
+        .route("/api/steer", post(steer))
+        .route("/api/abort", post(abort))
+        .route("/api/compact", post(compact))
+        .route("/api/approval", post(answer_approval))
+        .route("/api/question", post(answer_question))
+        .route("/api/mode", post(set_mode))
+        .route("/api/plan-review", post(answer_plan_review))
+        .route("/api/workspace-entries", get(workspace_entries))
+        .route("/api/history", get(history))
+        .route("/api/tasks/{id}/preview", get(task_preview))
+        .route("/api/kb/page", get(kb_page))
+        .route("/api/attachment", get(attachment))
+        .route("/api/meta", get(meta))
+        .route("/api/schedules", get(schedules))
+        .route("/api/settings", get(get_settings))
+        .route("/api/providers", get(list_providers))
+        .route("/api/sub-agents/{id}/interrupt", post(interrupt_subagent))
+        .route("/api/apps", get(apps_list))
+        .route("/api/apps/get", post(apps_get))
+        .route("/api/apps/start", post(apps_start))
+        .route("/api/apps/stop", post(apps_stop))
+        .route("/api/apps/open", post(apps_open))
+        .route("/api/apps/close", post(apps_close))
+        .route("/api/apps/send-message", post(apps_send_message))
+        .route("/api/events", get(events))
+}
+
+fn tunnel_cors_headers(response: &mut Response, origin: Option<&str>) {
+    if let Some(origin) = origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            let headers = response.headers_mut();
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            headers.insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(
+                    "content-range, content-length, content-disposition, accept-ranges",
+                ),
+            );
+        }
+    }
+}
+
+fn tunnel_preflight_response(origin: &str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "authorization, content-type, accept, cache-control, last-event-id",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    response
+}
+
+async fn tunnel_api_middleware(
+    State(state): State<HostState>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    if path == "/api/node"
+        || path.starts_with("/api/node/")
+        || !path.starts_with("/api/")
+        || path.contains("..")
+        || path.contains('%')
+        || path.contains('\\')
+        || path.contains("//")
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "unknown API route");
+    }
+    let method = request.method().clone();
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let is_preflight = method == axum::http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let Some(origin_value) = origin.as_deref() else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "tunnel requests require the configured Web Origin",
+        );
+    };
+    if origin_value != state.frp_web_origin {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "request origin is not allowed through the node tunnel",
+        );
+    }
+    if is_preflight {
+        return tunnel_preflight_response(origin_value);
+    }
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| {
+            let (scheme, token) = raw.trim().split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            let token = token.trim();
+            (!token.is_empty()).then(|| token.to_string())
+        });
+    let key_id = token
+        .as_deref()
+        .and_then(|token| state.store.authenticate_api_token(token).ok().flatten())
+        .map(|(key_id, _)| key_id);
+    let Some(key_id) = key_id else {
+        let mut response = json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid node API key",
+        );
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
+        );
+        tunnel_cors_headers(&mut response, origin.as_deref());
+        return response;
+    };
+    state.store.touch_key(&key_id);
+    let mut request = request;
+    request.extensions_mut().insert(Credential::Api {
+        key_id: key_id.clone(),
+    });
+    let mut response = next.run(request).await;
+    tunnel_cors_headers(&mut response, origin.as_deref());
+    response
+}
+
+fn origin_of_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{}:{port}", parsed.scheme(), host),
+        None => format!("{}://{}", parsed.scheme(), host),
+    })
+}
+
+async fn tunnel_app_origin_middleware(
+    State(state): State<HostState>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let mut allowed = vec![state.frp_web_origin.clone()];
+    if let Some(public) = state.frp_public_origin() {
+        if !allowed.contains(&public) {
+            allowed.push(public);
+        }
+    }
+    let method = request.method().clone();
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let referer_origin = request
+        .headers()
+        .get(header::REFERER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(origin_of_url);
+    let is_websocket = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if is_websocket {
+        let ok = origin
+            .as_deref()
+            .is_some_and(|value| allowed.iter().any(|item| item == value));
+        if !ok {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app WebSocket origin is not allowed through the node tunnel",
+            );
+        }
+    } else if let Some(origin_value) = origin.as_deref() {
+        if !allowed.iter().any(|item| item == origin_value) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app iframe origin is not allowed through the node tunnel",
+            );
+        }
+    } else if matches!(
+        method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    ) {
+        let ok = referer_origin
+            .as_deref()
+            .is_some_and(|value| allowed.iter().any(|item| item == value));
+        if !ok {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app request origin cannot be verified",
+            );
+        }
+    } else if let Some(referer) = referer_origin.as_deref() {
+        if !allowed.iter().any(|item| item == referer) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app iframe referer is not allowed through the node tunnel",
+            );
+        }
+    }
+    next.run(request).await
+}
+
+async fn tunnel_probe(State(state): State<HostState>, headers: HeaderMap) -> Response {
+    let Some(challenge) = state.frp_probe_challenge() else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "probe is not active");
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let expected_host = state
+        .frp_public_origin()
+        .and_then(|origin| url::Url::parse(&origin).ok())
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()));
+    if expected_host.as_deref() != Some(host.as_str()) {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "probe host mismatch");
+    }
+    let provided = headers
+        .get("x-xgrass-frp-challenge")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !crate::frpc::probe_challenge_matches(Some(&challenge), provided) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "probe challenge mismatch",
+        );
+    }
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "harness_id": state.harness_id,
+            "probe": challenge,
+        })),
+    )
+        .into_response();
+    no_store_headers(response.headers_mut());
+    response
 }
 
 fn api_routes() -> Router<HostState> {
@@ -117,6 +425,11 @@ fn api_routes() -> Router<HostState> {
         .route("/api/node/enroll", post(node_enroll))
         .route("/api/node/login-server", post(node_login_server))
         .route("/api/node/sync-now", post(node_sync_now))
+        .route("/api/node/frp", get(node_frp_status).post(node_frp_toggle))
+        .route(
+            "/api/node/frp/config",
+            get(node_frp_config_get).post(node_frp_config_set),
+        )
         .route("/api/node/shutdown", post(node_shutdown))
 }
 
@@ -334,6 +647,134 @@ async fn node_login_server(
 async fn node_sync_now(State(state): State<HostState>) -> Response {
     state.sync_notify.notify_one();
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    no_store_headers(response.headers_mut());
+    response
+}
+
+async fn node_frp_status(State(state): State<HostState>) -> Response {
+    let mut status = state.frpc.status(&state);
+    if let Ok(stored) = state.store.sync_config() {
+        status.authorized_stored = stored.frp_authorized;
+        status.authorized = crate::frpc::env_frp_authorized() || stored.frp_authorized;
+    }
+    let mut response = (StatusCode::OK, Json(status)).into_response();
+    no_store_headers(response.headers_mut());
+    response
+}
+
+#[derive(Debug, Deserialize)]
+struct FrpToggerRequest {
+    authorized: bool,
+}
+
+async fn node_frp_toggle(
+    State(state): State<HostState>,
+    Json(request): Json<FrpToggerRequest>,
+) -> Response {
+    if let Err(error) = state.store.set_frp_authorized(request.authorized) {
+        return node_store_error(error);
+    }
+    if !request.authorized && !crate::frpc::env_frp_authorized() {
+        state.frpc.stop().await;
+    }
+    if let Err(error) = crate::sync::sync_now(&state).await {
+        tracing::warn!("sync after FRP opt-in change failed: {error}");
+    }
+    state.sync_notify.notify_one();
+    node_frp_status(State(state)).await
+}
+
+async fn node_frp_config_get(State(state): State<HostState>) -> Response {
+    let local = crate::frpc::load_local_config(&state.data_dir);
+    let default_ca = state.data_dir.join("frp-ca.pem");
+    let ca_file = std::env::var("XGRASS_FRP_CA_FILE")
+        .ok()
+        .or_else(|| std::env::var("XGRASS_FRPC_CA_FILE").ok())
+        .or_else(|| std::env::var("XGRASS_FRP_TRUSTED_CA_FILE").ok())
+        .filter(|value| !value.trim().is_empty())
+        .or(local.ca_file)
+        .unwrap_or_else(|| {
+            if default_ca.is_file() {
+                default_ca.display().to_string()
+            } else {
+                String::new()
+            }
+        });
+    let token_file = std::env::var("XGRASS_FRP_TRANSPORT_TOKEN")
+        .is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("XGRASS_FRP_TRANSPORT_TOKEN_FILE").is_ok_and(|v| !v.trim().is_empty())
+        || local
+            .transport_token
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let server_name = std::env::var("XGRASS_FRP_SERVER_NAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or(local.server_name)
+        .unwrap_or_default();
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "transport_token_configured": token_file,
+            "ca_file": if ca_file.is_empty() { Value::Null } else { json!(ca_file) },
+            "ca_configured": !ca_file.is_empty() && std::path::Path::new(&ca_file).is_file(),
+            "server_name": if server_name.is_empty() { Value::Null } else { json!(server_name) },
+            "env_authorized": crate::frpc::env_frp_authorized(),
+        })),
+    )
+        .into_response();
+    no_store_headers(response.headers_mut());
+    response
+}
+
+#[derive(Debug, Deserialize)]
+struct FrpConfigRequest {
+    #[serde(default)]
+    transport_token: Option<String>,
+    #[serde(default)]
+    ca_file: Option<String>,
+    #[serde(default)]
+    ca_pem: Option<String>,
+    #[serde(default)]
+    server_name: Option<String>,
+}
+
+async fn node_frp_config_set(
+    State(state): State<HostState>,
+    Json(request): Json<FrpConfigRequest>,
+) -> Response {
+    let mut ca_file = request.ca_file;
+    if let Some(pem) = request.ca_pem.as_deref() {
+        match crate::frpc::save_local_ca_pem(&state.data_dir, pem) {
+            Ok(path) => ca_file = Some(path.display().to_string()),
+            Err(error) => {
+                let mut response = json_error(StatusCode::BAD_REQUEST, "invalid_ca", &error);
+                no_store_headers(response.headers_mut());
+                return response;
+            }
+        }
+    }
+    let update = crate::frpc::FrpLocalConfigFile {
+        transport_token: request.transport_token,
+        ca_file,
+        server_name: request.server_name,
+    };
+    if let Err(error) = crate::frpc::save_local_config(&state.data_dir, &update) {
+        let mut response = json_error(StatusCode::BAD_REQUEST, "config_failed", &error);
+        no_store_headers(response.headers_mut());
+        return response;
+    }
+    // Restart the managed process against the new local configuration.
+    state.frpc.stop().await;
+    if let Err(error) = crate::sync::sync_now(&state).await {
+        tracing::warn!("sync after FRP local config change failed: {error}");
+    }
+    state.sync_notify.notify_one();
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "missing": state.frpc.status(&state).missing })),
+    )
+        .into_response();
     no_store_headers(response.headers_mut());
     response
 }
@@ -1364,10 +1805,7 @@ async fn events(
                             Ok::<Event, Infallible>(Event::default().comment("flush"))
                         }
                     };
-                    return Some((
-                        frame,
-                        (state, key_id, rx, cancel, guard, headers, pending),
-                    ));
+                    return Some((frame, (state, key_id, rx, cancel, guard, headers, pending)));
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => return None,
@@ -1392,11 +1830,8 @@ async fn events(
             }
         },
     );
-    let sse = Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(SSE_KEEP_ALIVE)
-            .text("heartbeat"),
-    );
+    let sse =
+        Sse::new(stream).keep_alive(KeepAlive::new().interval(SSE_KEEP_ALIVE).text("heartbeat"));
     let mut response = sse.into_response();
     let out = response.headers_mut();
     out.insert(

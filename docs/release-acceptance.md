@@ -1,5 +1,33 @@
 # Release acceptance record (stage-by-stage)
 
+## 2026-12-21 Xgrass Web FRP（`frp_http_v1`）实现与本地验证
+
+本轮完成 A/B/C/D/E 代码、配置、工作流、fixtures 与文档，并执行可离线检查；
+**隔离与预发布尚未通过，生产保持关闭**。详细契约与审批/回滚手册见 `docs/deploy-frp.md`。
+
+| 项目 | 命令/检查 | 结果与边界 |
+|---|---|---|
+| 离线 Rust | `cargo test --locked -p xgrass-server -p xgrass-host --no-run` | 通过（含 ignored 用例编译） |
+| 离线 Rust | `cargo test --locked -p xgrass-server -p xgrass-host` | 通过：host 17 unit + `frp_tunnel` 1 + `http` 1 + contract 6 + `app_proxy` 1；server 3 unit + api 2；MySQL `mysql_` 用例 16 个仍按约定 ignored（0 运行） |
+| UI | `pnpm --dir ui test` / `pnpm --dir ui build` | 275 passed / build 通过（可信节点 origin、设备名/重名短尾、连接状态、轮询竞态保护） |
+| 协议 fixtures | `contracts/v1/frp_*.json`、`sync_request.json`、`claim_response.json`、`meta.json` | 已冻结；v0.72.1 Login `unchange:false` + 完整 content、NewProxy `UserInfo` 对象、探测/刷新/边缘接口均有样例 |
+| 真实互通 | `scripts/frp-integration.sh` | **未执行**：本环境 Docker daemon 不可用；禁止用 mock/`curl -k`/`frps verify` 代替 |
+| 补充二进制 wire 检查 | Windows v0.72.1 `frpc verify` / `frps verify` + 本机真实 frps/frpc TLS 登录/NewProxy/NewWorkConn + 临时 Node 插件探针 | 通过：确认新 `frps.toml`/`frpc.toml`（含 `auth.additionalScopes`、强制 TLS + CA/serverName）配置被接受，Login `unchange:false` 完整 content、NewProxy `UserInfo` 对象、NewWorkConn 身份转发与 HTTP vhost 转发可用；**不替代**真实 Server/MySQL/Caddy/两节点 F 验收 |
+| Caddy 配置 | 本机 Caddy v2.11.9 `caddy validate --config deploy/docker/Caddyfile --adapter caddyfile`（变量指向 staging 验证值） | 通过（Valid configuration，含 `Caddyfile.site` + `Caddyfile.nodes` 与全局 on-demand ask）；实际容器启动/证书签发仍未执行 |
+| 临时 MySQL ignored | 两包 `mysql_` 测试（server 14 + host 2 = 16） | **未执行**：无可用 Docker daemon 启动临时 MySQL 8.4；`--no-run`/`--list` 已确认用例可编译 |
+| Compose 渲染 | `docker compose ... config -q`（control / ACR / ACR+frp / node / node+lan / CI，临时 env） | 通过：FRP 仅 `FRP_IP:7000` + loopback `18080:8080`，CI 三条 loopback，节点无端口；无 443/8443。实际容器启动仍未执行 |
+| Docker 镜像/冒烟 | `docker-smoke.sh`（已更新端口/证书/frps-entrypoint/Caddy nodes/边缘断言） | **未执行**：Docker daemon 不可用；不得声称通过 |
+| 预发布跨网 | 真实可信证书、桌面包、独立 Docker 节点、双设备、SSE/审批/附件/Apps WSS、本机/LAN 回归 | **未执行**，外部环境与审批阻塞 |
+| 生产 | DNS/安全组/共享 Caddy 全局选项/发布/开通 | **未批准、未执行**；默认 `XGRASS_FRP_ENABLED=0`、profile 不开 |
+
+本轮新增/关键文件：`crates/xgrass-server/src/{frp,api,store,lib}.rs`、
+`crates/xgrass-host/src/{frpc,sync,router,state,keys,lib}.rs`、
+`ui/src/{connection,transport,serverClient,components/ConnectionPanel}.tsx`、
+`deploy/docker/{frps.toml,compose.control.yaml,compose.frp.yaml,compose.ci.yaml,compose.node.yaml,Caddyfile.nodes,frps-entrypoint.sh}`、
+`scripts/{prepare-sidecar.mjs,docker-smoke.sh}`、`src-tauri/{tauri.conf.json,src/sidecar.rs}`、
+`.github/workflows/{publish-server.yml,deploy-frp.yml}`、`contracts/v1/*` 与 `docs/deploy-frp.md`。
+历史段落中“FRP 协议未实现/互通失败”的记录保留为旧事实；当前代码状态以本节与 `docs/deploy-frp.md` 为准，真实互通结论仍待 F 阶段执行。
+
 Environment: Windows x86_64 (Docker Desktop Linux containers; smoke run with WSL Debian Bash), Rust/Cargo 1.89.0 in image builder / 1.99.1 host, Node 24.14.0 host / 22.24.0 image, pnpm 11.9.0 host / 10.34.10 image, Docker 29.1.3, Docker Compose v2.40.3, Buildx v0.30.1.
 All tests used isolated `XGRASS_HOME` / `XGRASS_DATA_DIR` / `XGRASS_WORKDIR`
 or TemporaryDirectory data dirs; no real user database or credentials were used.

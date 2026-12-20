@@ -49,6 +49,9 @@ export interface ClaimedKey {
   frp_endpoint: string | null;
   last_seen: string | null;
   local: boolean;
+  /** Optional new fields; absent on older Servers. */
+  harness_name?: string | null;
+  frp_status?: "disabled" | "connecting" | "offline" | "ready" | "revoked" | string | null;
 }
 
 export interface ClaimResponse {
@@ -369,4 +372,26 @@ export interface NodeStatusResponse {
   lan_enabled: boolean;
   tls: boolean;
   frp_running: boolean;
+  frp_authorized?: boolean;
+}
+
+export interface NodeFrpStatus {
+  authorized: boolean;
+  env_authorized: boolean;
+  authorized_stored: boolean;
+  running: boolean;
+  ready: boolean;
+  state: string;
+  error: string | null;
+  missing: string[];
+  endpoint: string | null;
+  proxy_name: string | null;
+  expires_at: string | null;
+  protocol: string | null;
+  renew_after: string | null;
+  binary: string | null;
+  server_url: string | null;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  server_status: string | null;
 }

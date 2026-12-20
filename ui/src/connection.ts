@@ -75,6 +75,58 @@ export function normalizeNodeOrigin(raw: string): string {
   return parsed.origin;
 }
 
+/** Default trusted deployment suffix for public node origins (<label>.nodes.example.com). */
+export const DEFAULT_NODE_DOMAIN_SUFFIX = "nodes.example.com";
+
+function configuredNodeSuffix(explicit?: string | null): string {
+  if (explicit && explicit.trim()) return explicit.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  const configured = env?.VITE_XGRASS_NODE_DOMAIN_SUFFIX;
+  if (configured && configured.trim()) {
+    return configured.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+  }
+  return DEFAULT_NODE_DOMAIN_SUFFIX;
+}
+
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * Trusted deployment policy for public FRP node origins:
+ * - HTTPS only, default port, exact origin without path/query/fragment/userinfo;
+ * - a single valid DNS label directly under the configured node suffix
+ *   (default `nodes.example.com`), never an arbitrary host/IP/port.
+ * Returns the normalized origin or null.
+ */
+export function normalizeTrustedNodeOrigin(
+  raw: string,
+  suffix?: string | null,
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (parsed.pathname && parsed.pathname !== "/") return null;
+  if (parsed.port) return null;
+  const host = parsed.hostname.toLowerCase();
+  const domainSuffix = configuredNodeSuffix(suffix);
+  const ending = `.${domainSuffix}`;
+  if (!host.endsWith(ending)) return null;
+  const label = host.slice(0, -ending.length);
+  if (!label || label.includes(".") || !DNS_LABEL.test(label)) return null;
+  return `https://${host}`;
+}
+
+export function isTrustedNodeOrigin(raw: string, suffix?: string | null): boolean {
+  return normalizeTrustedNodeOrigin(raw, suffix) !== null;
+}
+
 export function isLoopbackOrigin(origin: string): boolean {
   try {
     const host = new URL(origin).hostname.toLowerCase();
@@ -212,6 +264,8 @@ export interface PlanInput {
   /** Trusted LAN candidates discovered with verified TLS identity. */
   lanCandidates: ConnectionCandidate[];
   manualOrigin?: string | null;
+  /** Override trusted FRP node suffix for deployment policy/tests. */
+  trustedNodeSuffix?: string | null;
 }
 
 /**
@@ -259,16 +313,64 @@ export function planCandidates(input: PlanInput): ConnectionCandidate[] {
   }
   const frp = input.selectedNode.frpEndpoint;
   if (frp) {
-    try {
-      const origin = normalizeNodeOrigin(frp);
-      if (!candidates.some((seen) => seen.origin === origin)) {
-        candidates.push({ kind: "frp", origin, verified: true });
-      }
-    } catch {
-      // Invalid/placeholder endpoints are ignored, never silently guessed.
+    const origin = normalizeTrustedNodeOrigin(frp, input.trustedNodeSuffix);
+    if (origin && !candidates.some((seen) => seen.origin === origin)) {
+      candidates.push({ kind: "frp", origin, verified: true });
     }
+    // Invalid, untrusted or placeholder endpoints are ignored, never guessed.
   }
   return candidates;
+}
+
+export type ClaimedKeyConnectionState =
+  | "ready"
+  | "connecting"
+  | "offline"
+  | "disabled"
+  | "unknown";
+
+/** Derive UI state for an account device without guessing FRP enablement. */
+export function claimedKeyConnectionState(
+  key: { frp_endpoint?: string | null; frp_status?: string | null },
+  suffix?: string | null,
+): ClaimedKeyConnectionState {
+  if (key.frp_endpoint) {
+    return isTrustedNodeOrigin(key.frp_endpoint, suffix) ? "ready" : "unknown";
+  }
+  switch (key.frp_status) {
+    case "ready":
+    case "connecting":
+      return "connecting";
+    case "offline":
+    case "revoked":
+      return "offline";
+    case "disabled":
+      return "disabled";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * Device display name: prefer the Server-reported device name over generic key
+ * names ("Default"). Duplicate names are disambiguated by the harness id tail.
+ */
+export function deviceDisplayName(
+  key: { harness_id?: string | null; harness_name?: string | null; name?: string | null },
+  allKeys: ReadonlyArray<{
+    harness_id?: string | null;
+    harness_name?: string | null;
+    name?: string | null;
+  }> = [],
+): string {
+  const baseFor = (item: { harness_name?: string | null; name?: string | null }) =>
+    (item.harness_name ?? "").trim() || (item.name ?? "").trim() || "Xgrass Node";
+  const base = baseFor(key);
+  const duplicates = allKeys.filter((item) => baseFor(item) === base);
+  if (duplicates.length <= 1) return base;
+  const id = (key.harness_id ?? "").trim();
+  const tail = id.length > 6 ? id.slice(-6) : id;
+  return tail ? `${base} · ${tail}` : base;
 }
 
 /**

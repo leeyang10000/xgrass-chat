@@ -1,0 +1,13 @@
+{
+  "accepted_revision": 5,
+  "frp": {
+    "protocol": "frp_http_v1",
+    "frps_addr": "frps.example.com:7000",
+    "endpoint": "https://xgrass-node1.nodes.example.com",
+    "proxy_name": "xgrass-node1",
+    "credential": "xfrp_example_only_not_a_real_secret_0000000000000000",
+    "expires_at": "2026-01-05T05:06:07Z",
+    "probe_challenge": "xfc_example_only_not_a_real_challenge_000000000000",
+    "renew_after": "2026-01-04T23:06:07Z"
+  }
+}

@@ -1,0 +1,8 @@
+# Overlay for an explicit --lan node. Does not publish 3443 (or any host
+# port). Use with compose.node.yaml when verifying LAN TLS inside the node
+# network; public FRP still uses the dedicated loopback tunnel listener.
+#
+#   docker compose --env-file .env.node -f compose.node.yaml -f compose.node.lan.yaml config -q
+services:
+  harness:
+    command: ["serve", "--bind", "0.0.0.0", "--port", "3443", "--lan"]

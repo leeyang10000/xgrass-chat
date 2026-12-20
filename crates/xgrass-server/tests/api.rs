@@ -76,6 +76,11 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                 frps_addr: Some("frps.example.com:7000".into()),
                 node_domain_suffix: Some("nodes.example.com".into()),
                 public_scheme: "https".into(),
+                pilot_nodes: vec!["h_node_1".into()],
+                control_domain: Some("frps.example.com".into()),
+                probe_addr: Some("http://127.0.0.1:18080".into()),
+                lease_secs: 60,
+                probe_interval_secs: 20,
             },
         )
         .await;
@@ -482,7 +487,8 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                 "keys": [
                     {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
                     {"id": "key_2", "name": "Old", "token": token_two, "revoked_at": null}
-                ]
+                ],
+                "frp": {"protocol": "frp_http_v1", "local_enabled": true}
             }))
             .send()
             .await
@@ -491,6 +497,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         let synced = body(response).await;
         assert_eq!(synced["accepted_revision"], 1);
         assert!(synced["frp"].is_object(), "FRP enabled must issue config");
+        assert_eq!(synced["frp"]["protocol"], "frp_http_v1");
         assert!(synced["frp"]["frps_addr"]
             .as_str()
             .unwrap()
@@ -499,6 +506,38 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             .as_str()
             .unwrap()
             .starts_with("xfrp_"));
+        let issued_domain = synced["frp"]["endpoint"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("https://")
+            .to_string();
+        // NewProxy triggers a probe; readiness is only granted by a matching
+        // authenticated probe challenge.
+        let targets = server
+            .state
+            .store
+            .frp_probe_targets(&server.state.frp)
+            .await
+            .unwrap();
+        let target = targets
+            .iter()
+            .find(|target| target.harness_id == "h_node_1")
+            .unwrap();
+        assert_eq!(target.domain, issued_domain);
+        server
+            .state
+            .store
+            .frp_record_probe(
+                &target.harness_id,
+                &target.proxy_name,
+                &target.domain,
+                &target.probe_challenge,
+                true,
+                None,
+                &server.state.frp,
+            )
+            .await
+            .unwrap();
         let response = http
             .post(&sync_url)
             .bearer_auth(&device_credential)
@@ -543,7 +582,8 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                     {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
                     {"id": "key_2", "name": "Old", "revoked_at": "2026-01-01T00:00:00Z"},
                     {"id": "key_3", "name": "Laptop", "token": token_three, "revoked_at": null}
-                ]
+                ],
+                "frp": {"protocol": "frp_http_v1", "local_enabled": true}
             }))
             .send()
             .await
@@ -746,7 +786,8 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                 "harness_id": "h_node_1",
                 "name": "Office PC",
                 "revision": 3,
-                "keys": []
+                "keys": [],
+                "frp": {"protocol": "frp_http_v1", "local_enabled": true}
             }))
             .send()
             .await
@@ -784,29 +825,127 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(response.status(), 409);
         assert_eq!(body(response).await["code"], "stale_revision");
 
-        // FRP plugin route authorizes node-owned proxy only.
+        // FRP plugin route uses the exact v0.72.1 Login/NewProxy wire shapes.
         let frp_credential = synced["frp"]["credential"].as_str().unwrap().to_string();
         let proxy_name = synced["frp"]["proxy_name"].as_str().unwrap().to_string();
         let response = http
             .post(format!("{base}/internal/frp-plugin"))
             .json(&json!({
+                "version": "0.1.0",
                 "op": "Login",
-                "content": {"metas": {"xgrass_proxy": proxy_name, "xgrass_credential": frp_credential}}
+                "content": {
+                    "version": "0.72.1",
+                    "hostname": "node",
+                    "metas": {
+                        "xgrass_proxy": proxy_name,
+                        "xgrass_credential": frp_credential,
+                        "xgrass_protocol": "frp_http_v1"
+                    }
+                }
             }))
             .send()
             .await
             .unwrap();
-        assert_eq!(body(response).await["reject"], false);
+        let login = body(response).await;
+        assert_eq!(login["reject"], false);
+        assert_eq!(login["unchange"], false);
+        assert_eq!(login["content"]["user"], proxy_name.as_str());
+        let run_id = login["content"]["run_id"].as_str().unwrap().to_string();
+        let own_proxy = http
+            .post(format!("{base}/internal/frp-plugin"))
+            .json(&json!({
+                "version": "0.1.0",
+                "op": "NewProxy",
+                "content": {
+                    "user": {
+                        "user": proxy_name,
+                        "metas": {
+                            "xgrass_credential": frp_credential,
+                            "xgrass_protocol": "frp_http_v1"
+                        },
+                        "run_id": run_id
+                    },
+                    "proxy_name": proxy_name,
+                    "proxy_type": "http",
+                    "custom_domains": [issued_domain]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(own_proxy).await["reject"], false);
         let response = http
             .post(format!("{base}/internal/frp-plugin"))
             .json(&json!({
+                "version": "0.1.0",
                 "op": "NewProxy",
-                "content": {"user": proxy_name, "proxy_name": "someone-else"}
+                "content": {
+                    "user": {
+                        "user": proxy_name,
+                        "metas": {"xgrass_credential": frp_credential},
+                        "run_id": run_id
+                    },
+                    "proxy_name": "someone-else",
+                    "proxy_type": "http",
+                    "custom_domains": [issued_domain]
+                }
             }))
             .send()
             .await
             .unwrap();
         assert_eq!(body(response).await["reject"], true);
+        // Edge approve endpoints: cert ask allows the assigned domain, edge
+        // authorize requires SNI=Host and an active readiness lease.
+        let ask = http
+            .get(format!("{base}/internal/caddy/ask?domain={issued_domain}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ask.status(), 200);
+        let ask_unknown = http
+            .get(format!("{base}/internal/caddy/ask?domain=evil.nodes.example.com"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ask_unknown.status(), 404);
+        let authorized = http
+            .get(format!("{base}/internal/edge/authorize"))
+            .header("x-xgrass-host", &issued_domain)
+            .header("x-xgrass-sni", &issued_domain)
+            .header("x-xgrass-original-uri", "/api/meta")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), 204);
+        let blocked = http
+            .get(format!("{base}/internal/edge/authorize"))
+            .header("x-xgrass-host", &issued_domain)
+            .header("x-xgrass-sni", &issued_domain)
+            .header("x-xgrass-original-uri", "/api/node/keys")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 403);
+        let mismatch = http
+            .get(format!("{base}/internal/edge/authorize"))
+            .header("x-xgrass-host", &issued_domain)
+            .header("x-xgrass-sni", "other.nodes.example.com")
+            .header("x-xgrass-original-uri", "/api/meta")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), 403);
+        // Revocation immediately blocks the known domain at the edge.
+        server.state.store.revoke_frp("h_node_1").await.unwrap();
+        let revoked_edge = http
+            .get(format!("{base}/internal/edge/authorize"))
+            .header("x-xgrass-host", &issued_domain)
+            .header("x-xgrass-sni", &issued_domain)
+            .header("x-xgrass-original-uri", "/api/meta")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_edge.status(), 403);
 
         // Logout revokes the session.
         let response = http
@@ -1395,6 +1534,43 @@ fn contract_fixtures_match_server_wire_shapes() {
     assert!(conflict["message"].is_string());
     let ready = load("ready.json");
     assert_eq!(ready["protocol_version"], 1);
+    let frp: xgrass_server::frp::FrpIssued =
+        serde_json::from_value(load("frp_control.json")["frp"].clone()).unwrap();
+    assert_eq!(frp.protocol, "frp_http_v1");
+    assert!(frp.credential.starts_with("xfrp_"));
+    assert!(frp.probe_challenge.is_some());
+    let login_req = load("frp_plugin_login_request.json");
+    assert_eq!(login_req["op"], "Login");
+    assert_eq!(
+        login_req["content"]["metas"]["xgrass_protocol"],
+        "frp_http_v1"
+    );
+    let login_resp = load("frp_plugin_login_response.json");
+    assert_eq!(login_resp["reject"], false);
+    assert_eq!(login_resp["unchange"], false);
+    assert!(login_resp["content"]["user"].is_string());
+    assert!(login_resp["content"]["run_id"].is_string());
+    assert!(login_resp["content"]["metas"].is_object());
+    let new_proxy = load("frp_plugin_new_proxy_request.json");
+    assert!(new_proxy["content"]["user"].is_object());
+    assert_eq!(new_proxy["content"]["proxy_type"], "http");
+    assert_eq!(
+        new_proxy["content"]["custom_domains"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let work_conn = load("frp_plugin_new_work_conn_request.json");
+    assert_eq!(work_conn["op"], "NewWorkConn");
+    assert!(work_conn["content"]["user"].is_object());
+    assert!(work_conn["content"]["run_id"].is_string());
+    let close_proxy = load("frp_plugin_close_proxy_request.json");
+    assert_eq!(close_proxy["op"], "CloseProxy");
+    assert_eq!(close_proxy["content"]["proxy_name"], "xgrass-node1");
+    let status = load("frp_status_response.json");
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["status"], "connecting");
 }
 
 async fn run_cli(label: &str, args: Vec<String>, envs: Vec<(&str, &str)>) -> std::process::Output {

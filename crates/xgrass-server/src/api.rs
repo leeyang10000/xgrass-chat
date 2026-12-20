@@ -18,10 +18,10 @@ use crate::auth::{
     append_set_cookie, clear_cookie_headers, csrf_cookie_header, error_response, hash_password,
     session_cookie_header, verify_password, AdminUser, AuthUser, ServerState,
 };
-use crate::frp::{handle_frp_plugin, FrpIssued};
+use crate::frp::{handle_frp_plugin, is_valid_dns_label, FrpIssued};
 use crate::store::{
-    random_token, AdminUserError, ClaimError, EnrollError, LoginHarnessError, RegisterError,
-    SyncError, SyncKeyInput, User, SESSION_TTL_SECS,
+    random_token, AdminUserError, ClaimError, EnrollError, FrpSyncState, LoginHarnessError,
+    RegisterError, SyncError, SyncKeyInput, User, SESSION_TTL_SECS,
 };
 
 fn no_store(mut response: Response) -> Response {
@@ -155,9 +155,15 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/harness/enroll", post(enroll_harness))
         .route("/v1/harness/login", post(login_harness))
         .route("/v1/harness/sync", post(sync_harness))
+        .route("/v1/harness/frp/refresh", post(refresh_harness_frp))
         .route("/v1/keys/claim", post(claim_key))
         .route("/v1/keys", get(list_keys))
         .route("/internal/frp-plugin", post(frp_plugin))
+        .route("/internal/caddy/ask", get(caddy_ask))
+        .route(
+            "/internal/edge/authorize",
+            axum::routing::any(edge_authorize),
+        )
         .route("/v1/{*path}", axum::routing::any(unknown_api))
         .route("/api/{*path}", axum::routing::any(unknown_api))
         .layer(middleware::from_fn_with_state(
@@ -207,9 +213,11 @@ async fn serve_spa(State(state): State<ServerState>, request: Request) -> Respon
         let service = ServeDir::new(&admin_dir).fallback(ServeFile::new(index));
         return match service.oneshot(request).await {
             Ok(response) => response.into_response(),
-            Err(error) => {
-                error_response(StatusCode::INTERNAL_SERVER_ERROR, "static_error", &error.to_string())
-            }
+            Err(error) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "static_error",
+                &error.to_string(),
+            ),
         };
     }
     let Some(ui_dir) = state.ui_dir.clone() else {
@@ -226,9 +234,11 @@ async fn serve_spa(State(state): State<ServerState>, request: Request) -> Respon
     let service = ServeDir::new(&ui_dir).fallback(ServeFile::new(index));
     match service.oneshot(request).await {
         Ok(response) => response.into_response(),
-        Err(error) => {
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "static_error", &error.to_string())
-        }
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "static_error",
+            &error.to_string(),
+        ),
     }
 }
 
@@ -732,12 +742,22 @@ async fn login_harness(
 }
 
 #[derive(Debug, Deserialize)]
+struct SyncFrpRequest {
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    local_enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct SyncRequest {
     harness_id: String,
     name: String,
     revision: i64,
     #[serde(default)]
     keys: Vec<SyncKeyInput>,
+    #[serde(default)]
+    frp: Option<SyncFrpRequest>,
 }
 
 fn harness_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -779,14 +799,22 @@ async fn sync_harness(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
+    let frp_state = match request.frp.as_ref() {
+        Some(frp) => FrpSyncState {
+            protocol: frp.protocol.clone(),
+            local_enabled: frp.local_enabled,
+        },
+        None => FrpSyncState::default(),
+    };
     let outcome = match state
         .store
-        .sync_harness(
+        .sync_harness_with_frp(
             &harness,
             &request.harness_id,
             &request.name,
             request.revision,
             &request.keys,
+            &frp_state,
         )
         .await
     {
@@ -843,6 +871,70 @@ async fn sync_harness(
     json_no_store(json!({
         "accepted_revision": outcome.accepted_revision,
         "frp": frp,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshFrpRequest {
+    #[serde(default)]
+    harness_id: Option<String>,
+}
+
+async fn refresh_harness_frp(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<RefreshFrpRequest>,
+) -> Response {
+    let Some(token) = harness_bearer(&headers) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing harness device credential",
+        );
+    };
+    let harness = match state.store.authenticate_harness(&token).await {
+        Ok(Some(harness)) => harness,
+        Ok(None) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "invalid harness device credential",
+            )
+        }
+        Err(error) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
+    };
+    if request
+        .harness_id
+        .as_deref()
+        .is_some_and(|id| id.trim() != harness.id)
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "device credential does not belong to this harness id",
+        );
+    }
+    let frp: Option<FrpIssued> = match state.store.issue_frp(&harness.id, &state.frp).await {
+        Ok(issued) => issued,
+        Err(error) => {
+            tracing::warn!("refresh FRP config for {}: {error}", harness.id);
+            None
+        }
+    };
+    let status = match state
+        .store
+        .frp_status_for_harness(&harness.id, &state.frp)
+        .await
+    {
+        Ok(status) => status.unwrap_or_else(|| "disabled".to_string()),
+        Err(_) => "offline".to_string(),
+    };
+    json_no_store(json!({
+        "frp": frp,
+        "ready": status == "ready",
+        "status": status,
     }))
 }
 
@@ -986,7 +1078,12 @@ async fn admin_create_invite(
     }
     match state
         .store
-        .create_invite(Some(&admin.0.session.user_id), max_uses, expires_at.as_deref(), note)
+        .create_invite(
+            Some(&admin.0.session.user_id),
+            max_uses,
+            expires_at.as_deref(),
+            note,
+        )
         .await
     {
         Ok(invite) => json_no_store(json!({ "invite": invite })),
@@ -1086,11 +1183,9 @@ async fn admin_update_user(
         .await
     {
         Ok(user) => json_no_store(json!({ "user": user })),
-        Err(AdminUserError::NotFound) => error_response(
-            StatusCode::NOT_FOUND,
-            "user_not_found",
-            "user not found",
-        ),
+        Err(AdminUserError::NotFound) => {
+            error_response(StatusCode::NOT_FOUND, "user_not_found", "user not found")
+        }
         Err(AdminUserError::InvalidRole) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_role",
@@ -1102,9 +1197,175 @@ async fn admin_update_user(
     }
 }
 
-async fn frp_plugin(State(state): State<ServerState>, Json(request): Json<Value>) -> Response {
-    let response = handle_frp_plugin(&state.store, &request).await;
+async fn frp_plugin(State(state): State<ServerState>, body: axum::body::Bytes) -> Response {
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return json_no_store(json!({
+                "reject": true,
+                "reject_reason": "malformed plugin request",
+                "unchange": true,
+            }))
+        }
+    };
+    let response = handle_frp_plugin(&state.store, &state.frp, &request).await;
+    if response.get("reject").and_then(Value::as_bool) == Some(false)
+        && request.get("op").and_then(Value::as_str) == Some("NewProxy")
+    {
+        // NewProxy only triggers a readiness check; it never marks ready.
+        state.frp_probe_wake.notify_one();
+    }
     json_no_store(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct CaddyAskQuery {
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+async fn caddy_ask(
+    State(state): State<ServerState>,
+    Query(query): Query<CaddyAskQuery>,
+) -> Response {
+    if !state
+        .rate
+        .allow("frp-caddy-ask:global", 300, Duration::from_secs(60))
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
+    }
+    let Some(domain) = query.domain.as_deref().map(str::trim) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
+    };
+    if domain.is_empty() || domain.len() > 253 || domain.ends_with('.') {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
+    }
+    if !state.rate.allow(
+        &format!("frp-caddy-ask:{domain}"),
+        30,
+        Duration::from_secs(60),
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response();
+    }
+    match state.store.frp_cert_allowed(domain, &state.frp).await {
+        Ok(Some(_)) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response(),
+    }
+}
+
+fn edge_original_path(headers: &axum::http::HeaderMap, request_path: &str) -> String {
+    ["x-xgrass-original-uri", "x-forwarded-uri"]
+        .into_iter()
+        .find_map(|name| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| request_path.to_string())
+}
+
+fn edge_path_allowed(raw: &str) -> bool {
+    let path = raw.split('?').next().unwrap_or(raw);
+    let path = path.split('#').next().unwrap_or(path);
+    if !path.starts_with('/') || path.contains("..") || path.contains('\\') || path.contains("//") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    if lower == "/api/node" || lower.starts_with("/api/node/") {
+        return false;
+    }
+    if lower.starts_with("/api/") || lower.starts_with("/apps/") {
+        return true;
+    }
+    false
+}
+
+async fn edge_authorize(State(state): State<ServerState>, request: Request) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get("x-xgrass-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let sni = headers
+        .get("x-xgrass-sni")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty() || sni.is_empty() || host != sni {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "edge_host_mismatch",
+            "TLS SNI and Host must match the assigned node domain",
+        );
+    }
+    if !is_valid_dns_label(host.split('.').next().unwrap_or(""))
+        || !host.split('.').next().unwrap_or("").starts_with("xgrass-")
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "edge_domain_invalid",
+            "node domain is not an assigned xgrass node domain",
+        );
+    }
+    let original = edge_original_path(headers, request.uri().path());
+    if !edge_path_allowed(&original) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "edge_path_forbidden",
+            "path is not allowed through the node tunnel",
+        );
+    }
+    match state.store.frp_route_active(&host, &state.frp).await {
+        Ok(Some(_)) => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(None) => error_response(
+            StatusCode::FORBIDDEN,
+            "edge_route_inactive",
+            "node tunnel route is not active or ready",
+        ),
+        Err(_) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "edge_unavailable",
+            "edge authorisation unavailable",
+        ),
+    }
 }
 
 // Keep axum Method import used if handlers grow method-specific behavior.

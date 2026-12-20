@@ -15,6 +15,18 @@ services:
       XGRASS_TLS_CERT: ${XGRASS_TLS_CERT:-}
       XGRASS_TLS_KEY: ${XGRASS_TLS_KEY:-}
       XGRASS_ALLOWED_ORIGINS: ${XGRASS_ALLOWED_ORIGINS:?set XGRASS_ALLOWED_ORIGINS}
+      # Explicit local tunnel opt-in (default off); Server switch, pilot
+      # allow-list and Server-side node authorization are also required.
+      XGRASS_FRP_ENABLED: ${XGRASS_FRP_ENABLED:-0}
+      # Local deployment secrets/CA (never sent by Server sync). The token is
+      # read from a read-only file mount; CA and serverName verify the frps
+      # control TLS certificate.
+      # Optional; missing file is reported as missing_config and does not
+      # prevent the container from starting or using local/LAN mode.
+      XGRASS_FRP_TRANSPORT_TOKEN_FILE: /etc/xgrass/certs/frps-token
+      XGRASS_FRP_CA_FILE: ${XGRASS_FRP_CA_FILE:-/etc/xgrass/certs/frps-ca.crt}
+      XGRASS_FRP_SERVER_NAME: ${XGRASS_FRP_SERVER_NAME:-frps.example.com}
+      XGRASS_FRP_WEB_ORIGIN: ${XGRASS_FRP_WEB_ORIGIN:-https://chat.example.com}
     volumes:
       - harness_data:/data
       - ./certs:/etc/xgrass/certs:ro

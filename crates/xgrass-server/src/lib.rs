@@ -161,6 +161,8 @@ pub async fn start_server_with_store(
         .frp
         .clone()
         .unwrap_or_else(FrpServerConfig::from_env);
+    frp.validate()
+        .map_err(|error| format!("invalid FRP configuration: {error}"))?;
     let ui_dir = options.ui_dir.clone().or_else(default_ui_dir);
     let mut state = ServerState::new(store, frp, ui_dir);
     if let Some(admin_dir) = options.admin_dir.clone() {
@@ -233,6 +235,23 @@ pub async fn start_server_with_store(
             }
         })
     };
+
+    if state.frp.enabled {
+        let probe_state = state.clone();
+        let probe_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                crate::frp::run_probe_cycle(&probe_state.store, &probe_state.frp).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(
+                        probe_state.frp.probe_interval_secs.max(1),
+                    )) => {}
+                    _ = probe_state.frp_probe_wake.notified() => {}
+                    _ = probe_shutdown.cancelled() => break,
+                }
+            }
+        });
+    }
 
     let scheme = if tls { "https" } else { "http" };
     tracing::info!("xgrass-server listening on {scheme}://{local_addr}");

@@ -16,11 +16,12 @@ RUN apt-get update \
     && install -d -o xgrass -g xgrass -m 0755 /data \
     && install -d -o root -g root -m 0755 /app /etc/frp
 COPY --from=frp-downloader /out/frps /usr/local/bin/frps
-RUN chmod 0755 /usr/local/bin/frps
+COPY deploy/docker/frps-entrypoint.sh /usr/local/bin/frps-entrypoint
+RUN chmod 0755 /usr/local/bin/frps /usr/local/bin/frps-entrypoint
 COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 ENV HOME=/data
 USER 10001:10001
 WORKDIR /app
-EXPOSE 7000 8443
-ENTRYPOINT ["/usr/local/bin/frps"]
+EXPOSE 7000 8080
+ENTRYPOINT ["/usr/local/bin/frps-entrypoint"]
 CMD ["-c", "/etc/frp/frps.toml"]

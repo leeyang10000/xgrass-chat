@@ -155,7 +155,7 @@ async fn harness_login_and_sync(
     harness_id: &str,
     harness_name: &str,
     session_token: &str,
-) -> Result<(), String> {
+) -> Result<Option<crate::frpc::FrpConfig>, String> {
     let response = client
         .post(format!("{server_url}/v1/harness/login"))
         .bearer_auth(session_token)
@@ -184,8 +184,7 @@ async fn harness_login_and_sync(
         return Err("harness login response returned an invalid device credential".into());
     }
     store.save_enrollment(server_url, credential, harness_name)?;
-    sync_with_store(store, server_url).await?;
-    Ok(())
+    sync_with_store(store, server_url).await
 }
 
 pub async fn login_with_store(
@@ -195,6 +194,18 @@ pub async fn login_with_store(
     password: &str,
     name: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    login_with_store_inner(store, server_url, email, password, name)
+        .await
+        .map(|(value, _frp)| value)
+}
+
+pub async fn login_with_store_inner(
+    store: &HarnessStore,
+    server_url: &str,
+    email: &str,
+    password: &str,
+    name: Option<String>,
+) -> Result<(serde_json::Value, Option<crate::frpc::FrpConfig>), String> {
     let server_url = normalize_server_url(server_url)?;
     let email = email.trim();
     if email.is_empty() {
@@ -214,18 +225,21 @@ pub async fn login_with_store(
                     .into(),
             );
         }
-        sync_with_store(store, &server_url).await?;
+        let frp = sync_with_store(store, &server_url).await?;
         let harness_name = config
             .harness_name
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "Xgrass Node".to_string());
         let _ = std::env::remove_var("XGRASS_LOGIN_PASSWORD");
-        return Ok(json!({
-            "harness_id": harness_id,
-            "harness_name": harness_name,
-            "server_url": server_url,
-            "enrolled": true,
-        }));
+        return Ok((
+            json!({
+                "harness_id": harness_id,
+                "harness_name": harness_name,
+                "server_url": server_url,
+                "enrolled": true,
+            }),
+            frp,
+        ));
     }
 
     let harness_name = resolve_harness_name(name);
@@ -282,14 +296,17 @@ pub async fn login_with_store(
         Err(error) => tracing::warn!("harness login logout failed: {error}"),
     }
     let _ = std::env::remove_var("XGRASS_LOGIN_PASSWORD");
-    result?;
+    let frp = result?;
 
-    Ok(json!({
-        "harness_id": harness_id,
-        "harness_name": harness_name,
-        "server_url": server_url,
-        "enrolled": true,
-    }))
+    Ok((
+        json!({
+            "harness_id": harness_id,
+            "harness_name": harness_name,
+            "server_url": server_url,
+            "enrolled": true,
+        }),
+        frp,
+    ))
 }
 
 /// Enroll this node using an already authenticated desktop session token.
@@ -301,6 +318,17 @@ pub async fn login_with_session_token(
     session_token: &str,
     name: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    login_with_session_token_inner(store, server_url, session_token, name)
+        .await
+        .map(|(value, _frp)| value)
+}
+
+pub async fn login_with_session_token_inner(
+    store: &HarnessStore,
+    server_url: &str,
+    session_token: &str,
+    name: Option<String>,
+) -> Result<(serde_json::Value, Option<crate::frpc::FrpConfig>), String> {
     let server_url = normalize_server_url(server_url)?;
     let session_token = session_token.trim();
     if session_token.is_empty() {
@@ -317,22 +345,25 @@ pub async fn login_with_session_token(
                     .into(),
             );
         }
-        sync_with_store(store, &server_url).await?;
+        let frp = sync_with_store(store, &server_url).await?;
         let harness_name = config
             .harness_name
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "Xgrass Node".to_string());
-        return Ok(json!({
-            "harness_id": harness_id,
-            "harness_name": harness_name,
-            "server_url": server_url,
-            "enrolled": true,
-        }));
+        return Ok((
+            json!({
+                "harness_id": harness_id,
+                "harness_name": harness_name,
+                "server_url": server_url,
+                "enrolled": true,
+            }),
+            frp,
+        ));
     }
 
     let harness_name = resolve_harness_name(name);
     let client = http_client(LOGIN_TIMEOUT)?;
-    harness_login_and_sync(
+    let frp = harness_login_and_sync(
         &client,
         store,
         &server_url,
@@ -341,12 +372,15 @@ pub async fn login_with_session_token(
         session_token,
     )
     .await?;
-    Ok(json!({
-        "harness_id": harness_id,
-        "harness_name": harness_name,
-        "server_url": server_url,
-        "enrolled": true,
-    }))
+    Ok((
+        json!({
+            "harness_id": harness_id,
+            "harness_name": harness_name,
+            "server_url": server_url,
+            "enrolled": true,
+        }),
+        frp,
+    ))
 }
 
 pub async fn enroll_with_store(
@@ -355,6 +389,17 @@ pub async fn enroll_with_store(
     enroll_code: &str,
     name: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    enroll_with_store_inner(store, server_url, enroll_code, name)
+        .await
+        .map(|(value, _frp)| value)
+}
+
+pub async fn enroll_with_store_inner(
+    store: &HarnessStore,
+    server_url: &str,
+    enroll_code: &str,
+    name: Option<String>,
+) -> Result<(serde_json::Value, Option<crate::frpc::FrpConfig>), String> {
     let server_url = normalize_server_url(server_url)?;
     let code = enroll_code.trim();
     if code.is_empty() {
@@ -401,12 +446,22 @@ pub async fn enroll_with_store(
         return Err("enrollment response missing device credential".into());
     }
     store.save_enrollment(&server_url, parsed.device_credential.trim(), &harness_name)?;
-    Ok(json!({
-        "harness_id": harness_id,
-        "harness_name": harness_name,
-        "server_url": server_url,
-        "enrolled": true,
-    }))
+    let frp = match sync_with_store(store, &server_url).await {
+        Ok(frp) => frp,
+        Err(error) => {
+            tracing::warn!("initial post-enrollment sync failed (will retry): {error}");
+            None
+        }
+    };
+    Ok((
+        json!({
+            "harness_id": harness_id,
+            "harness_name": harness_name,
+            "server_url": server_url,
+            "enrolled": true,
+        }),
+        frp,
+    ))
 }
 
 pub async fn enroll_node(
@@ -415,7 +470,9 @@ pub async fn enroll_node(
     enroll_code: &str,
     name: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    enroll_with_store(&state.store, server_url, enroll_code, name).await
+    let (value, frp) = enroll_with_store_inner(&state.store, server_url, enroll_code, name).await?;
+    apply_frp_result(state, frp).await;
+    Ok(value)
 }
 
 pub async fn login_node_with_session_token(
@@ -424,11 +481,63 @@ pub async fn login_node_with_session_token(
     session_token: &str,
     name: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    login_with_session_token(&state.store, server_url, session_token, name).await
+    let (value, frp) =
+        login_with_session_token_inner(&state.store, server_url, session_token, name).await?;
+    apply_frp_result(state, frp).await;
+    Ok(value)
 }
 
-/// Spawn the background sync task. It never blocks local CRUD.
+async fn apply_frp_result(state: &HostState, frp: Option<crate::frpc::FrpConfig>) {
+    if !state.frp_authorized() {
+        state.frpc.apply(None).await;
+        return;
+    }
+    state.frpc.apply(frp).await;
+}
+
+/// Run one sync and hand the returned FRP config to the live manager.
+pub async fn sync_now(state: &HostState) -> Result<(), String> {
+    match sync_once(state).await? {
+        Outcome::Synced | Outcome::Idle => Ok(()),
+    }
+}
+
+const FRP_REFRESH_INTERVAL_MIN_MS: u64 = 1000;
+
+fn frp_refresh_interval() -> Duration {
+    let ms = std::env::var("XGRASS_FRP_REFRESH_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value >= FRP_REFRESH_INTERVAL_MIN_MS)
+        .unwrap_or(20_000);
+    Duration::from_millis(ms)
+}
+
+/// Spawn the background sync task and the lightweight FRP refresh loop. The
+/// refresh loop adds no outbound traffic unless the local opt-in is enabled.
 pub fn spawn_sync_loop(state: HostState) {
+    {
+        let refresh_state = state.clone();
+        tokio::spawn(async move {
+            let interval = frp_refresh_interval();
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = refresh_state.sync_notify.notified() => {}
+                    _ = refresh_state.shutdown.cancelled() => break,
+                }
+                if refresh_state.shutdown.is_cancelled() {
+                    break;
+                }
+                if !refresh_state.frp_authorized() {
+                    continue;
+                }
+                if let Err(error) = refresh_frp_once(&refresh_state).await {
+                    tracing::warn!("FRP status refresh failed: {error}");
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         let mut attempt: u32 = 0;
         loop {
@@ -480,26 +589,98 @@ enum Outcome {
     Idle,
 }
 
+async fn effective_server_url(state: &HostState) -> Result<Option<String>, String> {
+    let config = state.store.sync_config()?;
+    let Some(stored_url) = config.server_url.as_deref() else {
+        return Ok(None);
+    };
+    let stored = normalize_server_url(stored_url)?;
+    if let Some(env_url) = configured_server_url()? {
+        if env_url != stored {
+            state.frpc.stop().await;
+            return Err(
+                "XGRASS_SERVER_URL does not match this node's enrolled server; tunnel stopped and re-enroll locally required"
+                    .into(),
+            );
+        }
+    }
+    Ok(Some(stored))
+}
+
 async fn sync_once(state: &HostState) -> Result<Outcome, String> {
-    let Some(env_url) = configured_server_url()? else {
+    let Some(stored_url) = effective_server_url(state).await? else {
         return Ok(Outcome::Idle);
     };
     let config = state.store.sync_config()?;
-    let Some(stored_url) = config.server_url.as_deref() else {
-        return Ok(Outcome::Idle);
-    };
-    if normalize_server_url(stored_url)? != env_url {
-        return Err(
-            "XGRASS_SERVER_URL does not match this node's enrolled server; re-enroll locally"
-                .into(),
-        );
-    }
     if config.device_credential.is_none() {
         return Ok(Outcome::Idle);
     }
-    let frp = sync_with_store(&state.store, &env_url).await?;
-    state.frpc.apply(frp).await;
+    let frp = sync_with_store(&state.store, &stored_url).await?;
+    if !state.frp_authorized() {
+        state.frpc.apply(None).await;
+    } else {
+        state.frpc.apply(frp).await;
+    }
     Ok(Outcome::Synced)
+}
+
+async fn refresh_frp_once(state: &HostState) -> Result<(), String> {
+    let Some(stored_url) = effective_server_url(state).await? else {
+        return Ok(());
+    };
+    let config = state.store.sync_config()?;
+    let Some(device_credential) = config.device_credential.as_deref() else {
+        return Ok(());
+    };
+    let harness_id = state.store.harness_id()?;
+    let client = http_client(SYNC_TIMEOUT)?;
+    let response = client
+        .post(format!("{stored_url}/v1/harness/frp/refresh"))
+        .bearer_auth(device_credential)
+        .json(&json!({ "harness_id": harness_id }))
+        .send()
+        .await
+        .map_err(|error| format!("FRP refresh request failed: {error}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if status.as_u16() == 404 {
+        // Older Server without the frp_http_v1 refresh endpoint: leave any
+        // existing state untouched, never publish a guessed endpoint.
+        return Ok(());
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "FRP refresh rejected ({status}): {}",
+            response_error_message(&text, status)
+        ));
+    }
+    #[derive(Debug, Deserialize)]
+    struct RefreshResponse {
+        #[serde(default)]
+        frp: Option<crate::frpc::FrpConfig>,
+        #[serde(default)]
+        ready: bool,
+        #[serde(default)]
+        status: Option<String>,
+    }
+    let parsed: RefreshResponse = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid FRP refresh response: {error}"))?;
+    let frp = parsed.frp.filter(|config| {
+        config.protocol.as_deref() == Some(crate::frpc::FRP_PROTOCOL)
+            && crate::frpc::is_supported_config(config)
+    });
+    if !state.frp_authorized() || frp.is_none() {
+        state
+            .frpc
+            .apply_with_server_status(None, Some(false), parsed.status)
+            .await;
+        return Ok(());
+    }
+    state
+        .frpc
+        .apply_with_server_status(frp, Some(parsed.ready), parsed.status)
+        .await;
+    Ok(())
 }
 
 async fn sync_with_store(
@@ -527,6 +708,7 @@ async fn sync_with_store(
         .clone()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Xgrass Node".to_string());
+    let local_enabled = crate::frpc::env_frp_authorized() || config.frp_authorized;
     let client = http_client(SYNC_TIMEOUT)?;
     let response = client
         .post(format!("{server_url}/v1/harness/sync"))
@@ -536,6 +718,10 @@ async fn sync_with_store(
             "name": name,
             "revision": revision,
             "keys": keys,
+            "frp": {
+                "protocol": crate::frpc::FRP_PROTOCOL,
+                "local_enabled": local_enabled,
+            },
         }))
         .send()
         .await
@@ -564,7 +750,11 @@ async fn sync_with_store(
         ));
     }
     store.set_sync_result(Some(parsed.accepted_revision), None)?;
-    Ok(parsed.frp)
+    let frp = parsed.frp.filter(|config| {
+        config.protocol.as_deref() == Some(crate::frpc::FRP_PROTOCOL)
+            && crate::frpc::is_supported_config(config)
+    });
+    Ok(frp)
 }
 
 #[cfg(test)]

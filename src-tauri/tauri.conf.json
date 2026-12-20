@@ -33,7 +33,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/cua-driver", "binaries/xgrass-harness"],
+    "externalBin": ["binaries/cua-driver", "binaries/xgrass-harness", "binaries/frpc"],
     "resources": {
       "../built-in-apps": "built-in-apps",
       "../built-in-skills": "built-in-skills"

@@ -179,6 +179,18 @@ test("configureNode verifies meta identity/protocol/auth before selecting the no
   assert.equal(appsCall.redirect, "error");
   assert.ok(!Object.keys(appsCall.headers).some((key) => key.includes("cookie")));
 
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "https://evil.example.com",
+        token: "xg_node_key",
+        source: "frp",
+      }),
+    (error: unknown) =>
+      error instanceof HarnessError && error.code === "untrusted_origin",
+  );
+  assert.equal(transport.isNodeConfigured(), true);
+
   // Network failures are explicit network errors.
   restoreFetch?.();
   installFetch(() => {

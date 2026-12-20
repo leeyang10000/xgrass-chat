@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  claimedKeyConnectionState,
   connectionIdentityEqual,
   deriveCapabilities,
+  deviceDisplayName,
+  isTrustedNodeOrigin,
+  normalizeTrustedNodeOrigin,
   findLanNode,
   forgetLanNode,
   getConnectionGeneration,
@@ -36,11 +40,66 @@ test("node origins normalize to http(s) origins and reject paths/credentials", (
   assert.throws(() => normalizeNodeOrigin("not a url"));
 });
 
-test("candidate planning prefers own sidecar, then verified LAN, then FRP on Tauri", () => {
+test("trusted node origin accepts only HTTPS single-label nodes under the deployment suffix", () => {
+  assert.equal(isTrustedNodeOrigin("https://xgrass-abc.nodes.example.com"), true);
+  assert.equal(normalizeTrustedNodeOrigin("https://xgrass-abc.nodes.example.com/"), "https://xgrass-abc.nodes.example.com");
+  for (const bad of [
+    "http://xgrass-abc.nodes.example.com",
+    "https://xgrass-abc.nodes.example.com:8443",
+    "https://xgrass-abc.nodes.example.com/path",
+    "https://xgrass-abc.nodes.example.com?x=1",
+    "https://user:pass@xgrass-abc.nodes.example.com",
+    "https://a.b.nodes.example.com",
+    "https://nodes.example.com",
+    "https://evil.example.com",
+    "https://xgrass-abc.nodes.example.com.evil.com",
+    "https://127.0.0.1",
+    "not-a-url",
+  ]) {
+    assert.equal(isTrustedNodeOrigin(bad), false, bad);
+  }
+  assert.equal(
+    normalizeTrustedNodeOrigin("https://node1.test.example", "test.example"),
+    "https://node1.test.example",
+  );
+  assert.equal(isTrustedNodeOrigin("https://node1.test.example"), false);
+});
+
+test("claimed key connection states stay honest without server status", () => {
+  assert.equal(
+    claimedKeyConnectionState({ frp_endpoint: "https://xgrass-a.nodes.example.com", frp_status: "ready" }),
+    "ready",
+  );
+  assert.equal(claimedKeyConnectionState({ frp_endpoint: null, frp_status: null }), "unknown");
+  assert.equal(claimedKeyConnectionState({ frp_endpoint: null, frp_status: "disabled" }), "disabled");
+  assert.equal(claimedKeyConnectionState({ frp_endpoint: null, frp_status: "connecting" }), "connecting");
+  assert.equal(claimedKeyConnectionState({ frp_endpoint: null, frp_status: "offline" }), "offline");
+  assert.equal(claimedKeyConnectionState({ frp_endpoint: null, frp_status: "revoked" }), "offline");
+  // Untrusted origins are never treated as connectable, even if status says ready.
+  assert.equal(
+    claimedKeyConnectionState({ frp_endpoint: "https://evil.example.com", frp_status: "ready" }),
+    "unknown",
+  );
+  assert.equal(
+    claimedKeyConnectionState({ frp_endpoint: "https://evil.example.com", frp_status: null }),
+    "unknown",
+  );
+  const keys = [
+    { harness_id: "h_office_abcdef", harness_name: "Office", name: "Default" },
+    { harness_id: "h_home_123456", harness_name: "Home", name: "Default" },
+    { harness_id: "h_dup_111111", harness_name: "Office", name: "Default" },
+  ];
+  assert.equal(deviceDisplayName(keys[0], keys), "Office · abcdef");
+  assert.equal(deviceDisplayName(keys[1], keys), "Home");
+  assert.equal(deviceDisplayName({ harness_id: "h_old_999999", name: "Default" }, []), "Default");
+  assert.equal(claimedKeyConnectionState({ frp_endpoint: null, frp_status: "ready" }), "connecting");
+});
+
+test("candidate planning prefers own sidecar, then verified LAN, then trusted FRP on Tauri", () => {
   const selected = {
     id: "h_local",
     name: "Desk",
-    frpEndpoint: "https://node.example.com",
+    frpEndpoint: "https://xgrass-node.nodes.example.com",
     localHint: true,
   };
   const tauri = planCandidates({
@@ -58,7 +117,7 @@ test("candidate planning prefers own sidecar, then verified LAN, then FRP on Tau
     [
       ["sidecar", "http://127.0.0.1:4000"],
       ["lan", "https://lan1.local:4000"],
-      ["frp", "https://node.example.com"],
+      ["frp", "https://xgrass-node.nodes.example.com"],
     ],
   );
 
@@ -94,7 +153,26 @@ test("candidate planning prefers own sidecar, then verified LAN, then FRP on Tau
   });
   assert.deepEqual(
     web.map((candidate) => [candidate.kind, candidate.origin]),
-    [["frp", "https://node.example.com"]],
+    [["frp", "https://xgrass-node.nodes.example.com"]],
+  );
+  // Untrusted FRP origins and wrong paths are ignored for Web too.
+  assert.deepEqual(
+    planCandidates({
+      shell: "web",
+      selectedNode: { ...selected, frpEndpoint: "https://evil.example.com" },
+      sidecar: null,
+      lanCandidates: [],
+    }),
+    [],
+  );
+  assert.deepEqual(
+    planCandidates({
+      shell: "web",
+      selectedNode: { ...selected, frpEndpoint: "http://xgrass-node.nodes.example.com" },
+      sidecar: null,
+      lanCandidates: [],
+    }),
+    [],
   );
   const manual = planCandidates({
     shell: "web",
@@ -123,7 +201,7 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   const remote: NodeConnection = {
     id: "h_remote",
     label: "Remote",
-    origin: "https://node.example.com",
+    origin: "https://xgrass-node.nodes.example.com",
     token: "xg_test",
     tokenKind: "api",
     protocolVersion: 1,

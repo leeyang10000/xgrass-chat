@@ -16,15 +16,25 @@ services:
       CHAT_ADMIN_SITE: http://chat-admin.example.com
       CHAT_API_SITE: http://chat-server.example.com
       CHAT_UPSTREAM: server:3100
+      CHAT_FRP_ASK_URL: http://server:3100/internal/caddy/ask
+      CHAT_FRP_VHOST_UPSTREAM: frps:8080
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./Caddyfile.site:/etc/caddy/Caddyfile.site:ro
+      - ./Caddyfile.nodes:/etc/caddy/Caddyfile.nodes:ro
     ports: !override
       - "127.0.0.1:${CI_CONTROL_HTTP_PORT:-18080}:80"
     networks:
       - control
 
   frps:
+    environment:
+      XGRASS_FRPS_AUTH_TOKEN: ${XGRASS_FRPS_AUTH_TOKEN:-smoke-only-not-a-real-token}
+      XGRASS_FRPS_TLS_CERT_FILE: /etc/frp/tls/server.crt
+      XGRASS_FRPS_TLS_KEY_FILE: /etc/frp/tls/server.key
+    volumes:
+      - ./frps.toml:/etc/frp/frps.toml:ro
+      - ${XGRASS_FRP_TLS_DIR:-./certs/frps}:/etc/frp/tls:ro
     ports: !override
       - "127.0.0.1:${CI_FRP_BIND_PORT:-17000}:7000"
-      - "127.0.0.1:${CI_FRP_HTTPS_PORT:-18444}:8443"
+      - "127.0.0.1:${CI_FRP_HTTP_PORT:-18081}:8080"
