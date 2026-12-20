@@ -102,9 +102,11 @@ jobs:
             fi
           }
           require_case "server store" "store::tests::mysql_master_key_lifecycle" "$server_list"
+          require_case "server login" "store::tests::mysql_user_login_enrolls_and_auto_claims_keys" "$server_list"
           require_case "server frp" "frp::tests::mysql_frp_plugin" "$server_list"
           require_case "server api" "mysql_accounts_sync_claim_pat_frp_and_spa_separation" "$server_list"
           require_case "host sync" "mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart" "$host_list"
+          require_case "host login" "mysql_host_login_server_auto_claims_without_enroll_code" "$host_list"
           grep -Ec 'mysql_.*: test$' <<<"$server_list"
           grep -Ec 'mysql_.*: test$' <<<"$host_list"
 

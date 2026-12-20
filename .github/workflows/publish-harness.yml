@@ -1,0 +1,302 @@
+name: Publish harness
+
+# Manual publish only. Actions -> Publish harness -> Run workflow.
+# Pushes the node Harness image (xgrass-harness) to Aliyun ACR under the input
+# tag and the commit SHA7, then publishes GitHub Release harness-<tag> with the
+# node compose/env files and Windows/Linux/macOS harness binaries.
+# It never SSHes, never deploys, and never touches xgrass-server/xgrass-frps.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "ACR and GitHub Release tag (SHA7 also pushed to ACR)"
+        required: true
+        default: latest
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-harness
+  cancel-in-progress: false
+
+env:
+  REGISTRY: crpi-svs732k3iy8l4cmx.cn-shenzhen.personal.cr.aliyuncs.com
+  NAMESPACE: xgrass
+  IMAGE_PREFIX: crpi-svs732k3iy8l4cmx.cn-shenzhen.personal.cr.aliyuncs.com/xgrass
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      sha7: ${{ steps.validate.outputs.sha7 }}
+      digest: ${{ steps.build.outputs.digest }}
+      tag: ${{ steps.validate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag and compute image references
+        id: validate
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          tag="$INPUT_TAG"
+          [ -n "$tag" ] || fail "tag must not be empty"
+          case "$tag" in
+            *$'\n'*|*$'\r'*|*[[:space:]]*) fail "tag must not contain whitespace or newlines" ;;
+          esac
+          tag_re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+          [[ "$tag" =~ $tag_re ]] || fail "tag must match Docker tag rule ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          [ -n "$SOURCE_SHA" ] || fail "missing github.sha"
+          sha7="${SOURCE_SHA::7}"
+          [[ "$sha7" =~ ^[0-9a-f]{7}$ ]] || fail "unexpected github.sha value"
+          if [[ "$tag" =~ ^[0-9A-Fa-f]{7}$ ]] && [ "$tag" != "$sha7" ]; then
+            fail "tag '$tag' looks like a 7-character commit SHA but does not match this commit's SHA7 '$sha7'"
+          fi
+          {
+            echo "tag=$tag"
+            echo "sha7=$sha7"
+            printf 'harness_tags<<EOF\n'
+            printf '%s\n' "${IMAGE_PREFIX}/xgrass-harness:${tag}"
+            if [ "$tag" != "$sha7" ]; then
+              printf '%s\n' "${IMAGE_PREFIX}/xgrass-harness:${sha7}"
+            fi
+            printf 'EOF\n'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Aliyun ACR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push xgrass-harness
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.harness
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.validate.outputs.harness_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=publish-xgrass-harness
+          cache-to: type=gha,mode=max,scope=publish-xgrass-harness
+          provenance: false
+          sbom: false
+
+      - name: Record publish result
+        if: always()
+        shell: bash
+        env:
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          SHA7: ${{ steps.validate.outputs.sha7 }}
+          SOURCE_SHA: ${{ github.sha }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Publish harness results"
+            echo ""
+            echo "- Source commit: \`${SOURCE_SHA}\`"
+            echo "- Requested tag: \`${TAG:-<invalid>}\`"
+            echo "- Commit SHA7 tag: \`${SHA7:-<invalid>}\`"
+            echo "- Push result: \`${BUILD_OUTCOME:-skipped}\`"
+            echo "- Digest: \`${DIGEST:-none}\`"
+            if [ "$VALIDATE_OUTCOME" = "success" ] && [ -n "$SHA7" ] && [ -n "$TAG" ]; then
+              echo "- Full references:"
+              echo "  - \`${IMAGE_PREFIX}/xgrass-harness:${TAG}\`"
+              if [ "$TAG" != "$SHA7" ]; then
+                echo "  - \`${IMAGE_PREFIX}/xgrass-harness:${SHA7}\`"
+              fi
+            else
+              echo "Tag validation failed before login/push. No image was pushed and no release is created."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require harness image pushed
+        if: always()
+        shell: bash
+        env:
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [ "$VALIDATE_OUTCOME" = "success" ] || { echo "Tag validation did not succeed." >&2; exit 1; }
+          [ "$BUILD_OUTCOME" = "success" ] || { echo "ERROR: xgrass-harness push did not succeed (outcome=${BUILD_OUTCOME:-skipped})." >&2; exit 1; }
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: xgrass-harness digest missing or invalid (${DIGEST:-<empty>})." >&2
+            exit 1
+          fi
+          echo "xgrass-harness pushed with digest ${DIGEST}"
+
+  binaries:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: ubuntu-latest
+          - os: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.89
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+
+      - name: Build xgrass-harness
+        run: cargo build --locked --release -p xgrass-host --bin xgrass-harness
+
+      - name: Package binary (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $line = (rustc -vV | Select-String '^host: ').ToString()
+          $triple = $line.Substring(6).Trim()
+          if (-not $triple) { throw 'missing host triple' }
+          $archive = "xgrass-harness-$triple.zip"
+          Compress-Archive -Path target/release/xgrass-harness.exe -DestinationPath $archive -Force
+          Get-Item $archive | Select-Object Name, Length
+
+      - name: Package binary (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          [ -n "$triple" ] || { echo "missing host triple" >&2; exit 1; }
+          archive="xgrass-harness-${triple}.tar.gz"
+          tar -czf "$archive" -C target/release xgrass-harness
+          ls -l "$archive"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-bin-${{ matrix.os }}
+          path: xgrass-harness-*
+          retention-days: 1
+
+  release:
+    needs: [publish, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: harness-bin-*
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare release files
+        shell: bash
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_PREFIX: ${{ env.IMAGE_PREFIX }}
+          TAG: ${{ needs.publish.outputs.tag }}
+          SHA7: ${{ needs.publish.outputs.sha7 }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$TAG" ] || { echo "missing publish tag" >&2; exit 1; }
+          [[ "$SHA7" =~ ^[0-9a-f]{7}$ ]] || { echo "invalid publish sha7: $SHA7" >&2; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid publish digest: $DIGEST" >&2; exit 1; }
+          ls -l dist
+          mkdir -p release
+          {
+            printf 'IMAGE_PREFIX=%s\n' "$IMAGE_PREFIX"
+            printf 'IMAGE_TAG=%s\n' "$SHA7"
+          } > release/env.release
+          cat > release/notes.md <<EOF
+          Xgrass Harness \`${TAG}\`
+
+          - Source commit: \`${SOURCE_SHA}\`
+          - Image: \`${IMAGE_PREFIX}/xgrass-harness:${SHA7}\`
+          - Tag: \`${IMAGE_PREFIX}/xgrass-harness:${TAG}\`
+          - Digest: \`${IMAGE_PREFIX}/xgrass-harness@${DIGEST}\`
+
+          ## Docker Compose node
+
+          1. Copy \`compose.node.yaml\`, \`env.node.example\` and \`env.release\` next to \`.env.node\`.
+             Copy \`env.node.example\` to \`.env.node\` (chmod 600) and fill \`XGRASS_SERVER_URL\`,
+             \`XGRASS_ALLOWED_ORIGINS\`, the node TLS paths, and the recommended
+             \`XGRASS_LOGIN_EMAIL\` / \`XGRASS_LOGIN_PASSWORD\` (kept local only). If your
+             \`.env.node\` still has placeholder \`IMAGE_PREFIX\`/\`IMAGE_TAG\`, update them to
+             the values from \`env.release\` or remove them so \`env.release\` wins.
+          2. Log in to Aliyun ACR: \`docker login ${REGISTRY}\`
+          3. Start the node:
+
+          \`\`\`bash
+          docker compose --env-file env.release --env-file .env.node -f compose.node.yaml up -d
+          \`\`\`
+
+          ## Standalone binaries
+
+          - Enroll/login this node into an account:
+            \`xgrass-harness login server --url https://chat-server.xgrass.top --email you@example.com\`
+            (password from \`--password\` or \`XGRASS_LOGIN_PASSWORD\`; the legacy
+            \`enroll --code\` flow remains available).
+          - Serve locally:
+            \`XGRASS_SERVER_URL=https://chat-server.xgrass.top xgrass-harness serve\`
+          - Linux binary requires \`libdbus-1-3\` at runtime. macOS binary is unsigned.
+
+          This workflow does not SSH and does not change the production control plane.
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: harness-${{ inputs.tag }}
+          name: Xgrass Harness ${{ inputs.tag }}
+          body_path: release/notes.md
+          draft: false
+          prerelease: false
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            deploy/docker/compose.node.yaml
+            deploy/docker/env.node.example
+            release/env.release
+            dist/xgrass-harness-*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

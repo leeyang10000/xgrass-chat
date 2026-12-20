@@ -3,7 +3,8 @@ name: Publish server images
 # Manual publish/deploy only. Actions -> Publish server images -> Run workflow.
 # Publish builds and pushes two Chat images to Aliyun ACR:
 #   xgrass-chat-server, xgrass-frps
-# The node Harness image is no longer built or published from this repository.
+# The node Harness image is published separately by publish-harness.yml.
+# This workflow still only pushes server + frps and never publishes harness.
 # It never uses or overwrites the mp repository image xgrass-server.
 # Run manual CI for the same commit SHA first; publishing does not reuse CI images.
 on:

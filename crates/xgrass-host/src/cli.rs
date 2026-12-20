@@ -69,6 +69,7 @@ fn print_help() {
         "xgrass-harness [serve] [--port N] [--bind IP[:PORT]] [--lan] [--tls-cert PEM] [--tls-key PEM] [--ui-dir DIR] [--ensure-key] [--pipe-shutdown]\n\
 xgrass-harness keys list|create --name NAME|rename ID --name NAME|revoke ID|copy [--id ID]\n\
 xgrass-harness enroll --server-url URL --code CODE [--name NAME]\n\
+xgrass-harness login server --url URL --email EMAIL [--password PASS] [--name NAME]\n\
 xgrass-harness status"
     );
 }
@@ -238,6 +239,61 @@ fn cli_enroll(args: &[String]) -> ! {
     }
 }
 
+fn cli_login(args: &[String]) -> ! {
+    const USAGE: &str =
+        "usage: xgrass-harness login server --url URL --email EMAIL [--password PASS] [--name NAME]";
+    let Some(command) = args.first().map(String::as_str) else {
+        exit_error(USAGE);
+    };
+    if command != "server" {
+        exit_error(USAGE);
+    }
+    let mut url = None;
+    let mut email = None;
+    let mut password = None;
+    let mut name = None;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--url" => url = Some(value_after(args, &mut index, "--url")),
+            "--email" => email = Some(value_after(args, &mut index, "--email")),
+            "--password" => password = Some(value_after(args, &mut index, "--password")),
+            "--name" => name = Some(value_after(args, &mut index, "--name")),
+            other => exit_error(format!("unknown argument: {other}")),
+        }
+        index += 1;
+    }
+    let non_empty_env = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let url = url
+        .or_else(|| non_empty_env("XGRASS_SERVER_URL"))
+        .unwrap_or_else(|| exit_error("login server requires --url or XGRASS_SERVER_URL"));
+    let email = email
+        .or_else(|| non_empty_env("XGRASS_LOGIN_EMAIL"))
+        .unwrap_or_else(|| exit_error("login server requires --email or XGRASS_LOGIN_EMAIL"));
+    let password = password
+        .or_else(|| non_empty_env("XGRASS_LOGIN_PASSWORD"))
+        .unwrap_or_else(|| exit_error("login server requires --password or XGRASS_LOGIN_PASSWORD"));
+    let (store, _lock) = open_cli_store();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| exit_error(error));
+    match runtime.block_on(crate::sync::login_with_store(&store, &url, &email, &password, name)) {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            );
+            std::process::exit(0);
+        }
+        Err(error) => exit_error(error),
+    }
+}
+
 fn cli_status() -> ! {
     let (store, _lock) = open_cli_store();
     match store.sync_status_view() {
@@ -285,6 +341,7 @@ pub fn run() {
     match args.first().map(String::as_str) {
         Some("keys") => cli_keys(&args[1..]),
         Some("enroll") => cli_enroll(&args[1..]),
+        Some("login") => cli_login(&args[1..]),
         Some("status") => cli_status(),
         Some("serve") => {
             let runtime = tokio::runtime::Builder::new_multi_thread()

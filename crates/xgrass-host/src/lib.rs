@@ -211,6 +211,18 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
     let store = Arc::new(HarnessStore::open(&data_dir)?);
     let harness_id = store.harness_id()?;
 
+    match sync::configured_login_env()? {
+        sync::LoginEnv::Absent => {}
+        sync::LoginEnv::Incomplete(message) => return Err(message),
+        sync::LoginEnv::Ready {
+            url,
+            email,
+            password,
+        } => {
+            sync::login_with_store(store.as_ref(), &url, &email, &password, None).await?;
+        }
+    }
+
     let (bootstrap_token, ensure_token) = if resolved.ensure_key {
         match store.token_for_ensure_key()? {
             Some(token) => (None, Some((token, "api".to_string()))),

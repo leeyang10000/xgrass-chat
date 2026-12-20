@@ -152,6 +152,13 @@ pub enum EnrollError {
 }
 
 #[derive(Debug)]
+pub enum LoginHarnessError {
+    InvalidInput(String),
+    AlreadyEnrolled,
+    Store(String),
+}
+
+#[derive(Debug)]
 pub enum SyncError {
     Forbidden,
     StaleRevision,
@@ -688,6 +695,69 @@ impl ServerStore {
                 Err(TxErr::Db(_)) => {
                     let _ = tx.rollback().await;
                     return Err(EnrollError::Store("enroll harness failed".into()));
+                }
+            }
+        }
+    }
+
+    pub async fn login_harness(
+        &self,
+        user_id: &str,
+        harness_id: &str,
+        name: &str,
+    ) -> Result<(HarnessRecord, String), LoginHarnessError> {
+        validate_harness_id(harness_id).map_err(LoginHarnessError::InvalidInput)?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 100 {
+            return Err(LoginHarnessError::InvalidInput(
+                "invalid harness name".into(),
+            ));
+        }
+        let device_credential = random_token("xgd_");
+        let credential_digest = token_digest(&device_credential);
+        let now = now_utc();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut tx = match self.pool.begin().await {
+                Ok(tx) => tx,
+                Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(_) => {
+                    return Err(LoginHarnessError::Store(
+                        "begin login enroll transaction failed".into(),
+                    ))
+                }
+            };
+            match login_harness_tx(&mut tx, user_id, harness_id, name, &credential_digest, &now)
+                .await
+            {
+                Ok(record) => match tx.commit().await {
+                    Ok(()) => return Ok((record, device_credential)),
+                    Err(_) => {
+                        return Err(LoginHarnessError::Store(
+                            "commit login enroll failed".into(),
+                        ))
+                    }
+                },
+                Err(TxErr::Domain(error)) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+                Err(TxErr::Db(error))
+                    if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS =>
+                {
+                    let _ = tx.rollback().await;
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(TxErr::Db(_)) => {
+                    let _ = tx.rollback().await;
+                    return Err(LoginHarnessError::Store(
+                        "login enroll harness failed".into(),
+                    ));
                 }
             }
         }
@@ -1598,6 +1668,71 @@ async fn enroll_harness_tx(
     })
 }
 
+async fn login_harness_tx(
+    tx: &mut Transaction<'_, MySql>,
+    user_id: &str,
+    harness_id: &str,
+    name: &str,
+    credential_digest: &str,
+    now: &str,
+) -> Result<HarnessRecord, TxErr<LoginHarnessError>> {
+    let existing: Option<(
+        String,
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT CONVERT(id USING utf8mb4), CONVERT(owner_account_id USING utf8mb4), name, last_revision, last_seen, frp_endpoint FROM harnesses WHERE id = ? FOR UPDATE",
+    )
+    .bind(harness_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((id, owner_account_id, existing_name, last_revision, last_seen, frp_endpoint)) =
+        existing
+    {
+        if owner_account_id.as_deref() != Some(user_id) {
+            return Err(TxErr::Domain(LoginHarnessError::AlreadyEnrolled));
+        }
+        sqlx::query("UPDATE harnesses SET device_credential_digest = ? WHERE id = ?")
+            .bind(credential_digest)
+            .bind(harness_id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(HarnessRecord {
+            id,
+            name: existing_name,
+            last_revision,
+            last_seen,
+            frp_endpoint,
+        });
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO harnesses (id, name, device_credential_digest, last_revision, last_seen, frp_endpoint, last_snapshot_digest, created_at, owner_account_id) VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?)",
+    )
+    .bind(harness_id)
+    .bind(name)
+    .bind(credential_digest)
+    .bind(now)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await;
+    if let Err(error) = inserted {
+        if is_duplicate_for(&error, "PRIMARY") {
+            return Err(TxErr::Domain(LoginHarnessError::AlreadyEnrolled));
+        }
+        return Err(TxErr::Db(error));
+    }
+    Ok(HarnessRecord {
+        id: harness_id.to_string(),
+        name: name.to_string(),
+        last_revision: 0,
+        last_seen: None,
+        frp_endpoint: None,
+    })
+}
+
 async fn sync_harness_tx(
     tx: &mut Transaction<'_, MySql>,
     master_key: &[u8; 32],
@@ -1608,13 +1743,13 @@ async fn sync_harness_tx(
     snapshot_digest: &str,
     now: &str,
 ) -> Result<SyncOutcome, TxErr<SyncError>> {
-    let current: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT last_revision, CONVERT(last_snapshot_digest USING utf8mb4) FROM harnesses WHERE id = ? FOR UPDATE",
+    let current: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT last_revision, CONVERT(last_snapshot_digest USING utf8mb4), CONVERT(owner_account_id USING utf8mb4) FROM harnesses WHERE id = ? FOR UPDATE",
     )
     .bind(harness_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((current_revision, current_digest)) = current else {
+    let Some((current_revision, current_digest, owner_account_id)) = current else {
         return Err(TxErr::Domain(SyncError::Forbidden));
     };
     if revision < current_revision {
@@ -1637,15 +1772,17 @@ async fn sync_harness_tx(
     }
 
     // Existing rows for this harness.
-    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT CONVERT(key_id USING utf8mb4), name, revoked_at, CONVERT(token_digest USING utf8mb4) FROM api_keys WHERE harness_id = ?",
-    )
-    .bind(harness_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut existing: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
-    for (id, key_name, revoked_at, token_digest) in rows {
-        existing.insert(id, (key_name, revoked_at, token_digest));
+    let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT CONVERT(key_id USING utf8mb4), name, revoked_at, CONVERT(token_digest USING utf8mb4), CONVERT(account_id USING utf8mb4) FROM api_keys WHERE harness_id = ?",
+        )
+        .bind(harness_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut existing: HashMap<String, (String, Option<String>, Option<String>, Option<String>)> =
+        HashMap::new();
+    for (id, key_name, revoked_at, token_digest, account_id) in rows {
+        existing.insert(id, (key_name, revoked_at, token_digest, account_id));
     }
     let present: HashSet<String> = normalized.iter().map(|key| key.id.clone()).collect();
 
@@ -1653,14 +1790,14 @@ async fn sync_harness_tx(
         let previous = existing.get(&key.id).cloned();
         match (previous, key.revoked_at.clone()) {
             // Tombstones can never be revived.
-            (Some((_, Some(_), _)), None) => {
+            (Some((_, Some(_), _, _)), None) => {
                 return Err(TxErr::Domain(SyncError::TombstoneRevive));
             }
-            (Some((_, Some(_), _)), Some(_)) => {
+            (Some((_, Some(_), _, _)), Some(_)) => {
                 // Already revoked: keep the original tombstone, never
                 // accept a new token for it.
             }
-            (Some((_, None, _)), Some(revoked_at)) => {
+            (Some((_, None, _, _)), Some(revoked_at)) => {
                 sqlx::query(
                     "UPDATE api_keys SET name = ?, revoked_at = ?, token_ciphertext = NULL, updated_at = ? WHERE harness_id = ? AND key_id = ?",
                 )
@@ -1672,7 +1809,7 @@ async fn sync_harness_tx(
                 .execute(&mut **tx)
                 .await?;
             }
-            (Some((_, None, _)), None) => {
+            (Some((_, None, _, _)), None) => {
                 let token = key.token.as_deref().ok_or_else(|| {
                     TxErr::Domain(SyncError::InvalidInput("missing token".into()))
                 })?;
@@ -1684,12 +1821,13 @@ async fn sync_harness_tx(
                             TxErr::Domain(SyncError::Store("encrypt key failed".into()))
                         })?;
                 let result = sqlx::query(
-                    "UPDATE api_keys SET name = ?, token_digest = ?, token_ciphertext = ?, updated_at = ? WHERE harness_id = ? AND key_id = ?",
+                    "UPDATE api_keys SET name = ?, token_digest = ?, token_ciphertext = ?, updated_at = ?, account_id = COALESCE(account_id, ?) WHERE harness_id = ? AND key_id = ?",
                 )
                 .bind(&key.name)
                 .bind(&digest)
                 .bind(&ciphertext)
                 .bind(now)
+                .bind(owner_account_id.as_deref())
                 .bind(harness_id)
                 .bind(&key.id)
                 .execute(&mut **tx)
@@ -1725,13 +1863,14 @@ async fn sync_harness_tx(
                             TxErr::Domain(SyncError::Store("encrypt key failed".into()))
                         })?;
                 let result = sqlx::query(
-                    "INSERT INTO api_keys (harness_id, key_id, token_digest, token_ciphertext, name, account_id, revoked_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",
+                    "INSERT INTO api_keys (harness_id, key_id, token_digest, token_ciphertext, name, account_id, revoked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
                 )
                 .bind(harness_id)
                 .bind(&key.id)
                 .bind(&digest)
                 .bind(&ciphertext)
                 .bind(&key.name)
+                .bind(owner_account_id.as_deref())
                 .bind(now)
                 .execute(&mut **tx)
                 .await;
@@ -1745,7 +1884,7 @@ async fn sync_harness_tx(
     // key-id order.
     let mut missing_ids: Vec<String> = existing
         .iter()
-        .filter(|(id, (_, revoked_at, _))| revoked_at.is_none() && !present.contains(*id))
+        .filter(|(id, (_, revoked_at, _, _))| revoked_at.is_none() && !present.contains(*id))
         .map(|(id, _)| id.clone())
         .collect();
     missing_ids.sort();
@@ -2363,6 +2502,13 @@ async fn migrate(pool: &MySqlPool) -> Result<(), String> {
         "ALTER TABLE users ADD COLUMN invite_code_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
     )
     .await?;
+    ensure_column(
+        pool,
+        "harnesses",
+        "owner_account_id",
+        "ALTER TABLE harnesses ADD COLUMN owner_account_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
+    )
+    .await?;
     Ok(())
 }
 
@@ -2417,6 +2563,121 @@ mod tests {
     ) -> Result<(HarnessRecord, String), EnrollError> {
         let (code, _) = store.issue_enroll_code(120).await.unwrap();
         store.enroll_harness(id, name, &code).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires isolated MySQL 8.4"]
+    async fn mysql_user_login_enrolls_and_auto_claims_keys() {
+        with_mysql_database(|db| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let store = open_test_store(&db, &temp.path().join("data")).await;
+            let user_a = store
+                .create_user("login-a@example.com", "hash")
+                .await
+                .unwrap();
+            let user_b = store
+                .create_user("login-b@example.com", "hash")
+                .await
+                .unwrap();
+
+            let (harness, credential_a) = store
+                .login_harness(&user_a.id, "h_login_node", "Login Node")
+                .await
+                .unwrap();
+            assert_eq!(harness.id, "h_login_node");
+            assert!(credential_a.starts_with("xgd_"));
+            let synced = store
+                .sync_harness(
+                    &harness,
+                    "h_login_node",
+                    "Login Node",
+                    1,
+                    &[SyncKeyInput {
+                        id: "key_login_default".into(),
+                        name: "Default".into(),
+                        token: Some("xg_login_node_default_token".into()),
+                        revoked_at: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(synced.accepted_revision, 1);
+            let keys_a = store.list_user_keys(&user_a.id).await.unwrap();
+            assert_eq!(keys_a.len(), 1);
+            assert_eq!(keys_a[0].token, "xg_login_node_default_token");
+            assert_eq!(keys_a[0].harness_id, "h_login_node");
+
+            // Another account cannot claim the same harness id.
+            assert!(matches!(
+                store
+                    .login_harness(&user_b.id, "h_login_node", "Hijack")
+                    .await,
+                Err(LoginHarnessError::AlreadyEnrolled)
+            ));
+
+            // enroll-code nodes keep no owner: synced keys need manual claim,
+            // and account login cannot take the harness id over.
+            let (code_harness, _) = enroll(&store, "h_enroll_code_node", "Code Node")
+                .await
+                .unwrap();
+            store
+                .sync_harness(
+                    &code_harness,
+                    "h_enroll_code_node",
+                    "Code Node",
+                    1,
+                    &[SyncKeyInput {
+                        id: "key_code_default".into(),
+                        name: "Code Default".into(),
+                        token: Some("xg_enroll_code_default_token".into()),
+                        revoked_at: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            let keys_a = store.list_user_keys(&user_a.id).await.unwrap();
+            assert!(!keys_a
+                .iter()
+                .any(|key| key.token == "xg_enroll_code_default_token"));
+            assert!(matches!(
+                store
+                    .login_harness(&user_a.id, "h_enroll_code_node", "Takeover")
+                    .await,
+                Err(LoginHarnessError::AlreadyEnrolled)
+            ));
+            let claimed = store
+                .claim_key(&user_a.id, "xg_enroll_code_default_token")
+                .await
+                .unwrap();
+            assert_eq!(claimed.token, "xg_enroll_code_default_token");
+            let keys_a = store.list_user_keys(&user_a.id).await.unwrap();
+            assert_eq!(keys_a.len(), 2);
+            assert!(keys_a
+                .iter()
+                .any(|key| key.token == "xg_enroll_code_default_token"));
+
+            // Same-account login rotates the device credential and invalidates
+            // the previous one immediately.
+            let (relogin, credential_b) = store
+                .login_harness(&user_a.id, "h_login_node", "Login Node")
+                .await
+                .unwrap();
+            assert_eq!(relogin.id, "h_login_node");
+            assert!(credential_b.starts_with("xgd_"));
+            assert_ne!(credential_a, credential_b);
+            assert!(store
+                .authenticate_harness(&credential_a)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(store
+                .authenticate_harness(&credential_b)
+                .await
+                .unwrap()
+                .is_some());
+            assert_eq!(store.list_user_keys(&user_a.id).await.unwrap().len(), 2);
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

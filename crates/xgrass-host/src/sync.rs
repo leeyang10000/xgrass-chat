@@ -1,8 +1,9 @@
 //! Optional outbound sync from a node to a self-hosted Server.
 //!
 //! Nothing leaves the machine unless `XGRASS_SERVER_URL` is explicitly set AND
-//! this node was enrolled with a one-time code (stored device credential).
-//! Server offline never blocks local startup or CRUD.
+//! this node has a stored device credential (`xgd_`), from either an account
+//! `login server` or a one-time enroll code. Server offline never blocks local
+//! startup or CRUD.
 
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use crate::state::HostState;
 
 const FULL_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn normalize_server_url(raw: &str) -> Result<String, String> {
@@ -69,6 +71,203 @@ struct SyncResponse {
     accepted_revision: i64,
     #[serde(default)]
     frp: Option<crate::frpc::FrpConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginEnv {
+    Absent,
+    Ready {
+        url: String,
+        email: String,
+        password: String,
+    },
+    Incomplete(String),
+}
+
+pub fn configured_login_env() -> Result<LoginEnv, String> {
+    let url_raw = std::env::var("XGRASS_SERVER_URL").unwrap_or_default();
+    let email_raw = std::env::var("XGRASS_LOGIN_EMAIL").unwrap_or_default();
+    let password_raw = std::env::var("XGRASS_LOGIN_PASSWORD").unwrap_or_default();
+
+    let url_trimmed = url_raw.trim();
+    let email_trimmed = email_raw.trim();
+    let url_present = !url_trimmed.is_empty();
+    let email_present = !email_trimmed.is_empty();
+    let password_present = !password_raw.trim().is_empty();
+
+    if !email_present && !password_present {
+        // `XGRASS_SERVER_URL` alone is the legacy sync/enroll-code setup;
+        // account login is only requested by the login variables.
+        return Ok(LoginEnv::Absent);
+    }
+    if !url_present {
+        return Ok(LoginEnv::Incomplete(
+            "XGRASS_LOGIN_EMAIL and XGRASS_LOGIN_PASSWORD require XGRASS_SERVER_URL".into(),
+        ));
+    }
+    if !email_present {
+        return Ok(LoginEnv::Incomplete(
+            "XGRASS_SERVER_URL requires XGRASS_LOGIN_EMAIL and XGRASS_LOGIN_PASSWORD".into(),
+        ));
+    }
+    if !password_present {
+        return Ok(LoginEnv::Incomplete(
+            "XGRASS_SERVER_URL requires XGRASS_LOGIN_PASSWORD".into(),
+        ));
+    }
+    let url = normalize_server_url(url_trimmed)?;
+    Ok(LoginEnv::Ready {
+        url,
+        email: email_trimmed.to_string(),
+        password: password_raw,
+    })
+}
+
+fn response_error_message(text: &str, status: reqwest::StatusCode) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            ["message", "error", "code"].into_iter().find_map(|key| {
+                value
+                    .get(key)
+                    .and_then(|item| item.as_str())
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
+}
+
+pub async fn login_with_store(
+    store: &HarnessStore,
+    server_url: &str,
+    email: &str,
+    password: &str,
+    name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let server_url = normalize_server_url(server_url)?;
+    let email = email.trim();
+    if email.is_empty() {
+        return Err("login email is required".into());
+    }
+    if password.trim().is_empty() {
+        return Err("login password is required".into());
+    }
+    let harness_id = store.harness_id()?;
+    let config = store.sync_config()?;
+    if config.device_credential.is_some() {
+        let stored_url = config.server_url.as_deref().unwrap_or("");
+        let stored_normalized = normalize_server_url(stored_url)?;
+        if stored_normalized != server_url {
+            return Err(
+                "XGRASS_SERVER_URL does not match this node's enrolled server; re-enroll locally"
+                    .into(),
+            );
+        }
+        sync_with_store(store, &server_url).await?;
+        let harness_name = config
+            .harness_name
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "Xgrass Node".to_string());
+        let _ = std::env::remove_var("XGRASS_LOGIN_PASSWORD");
+        return Ok(json!({
+            "harness_id": harness_id,
+            "harness_name": harness_name,
+            "server_url": server_url,
+            "enrolled": true,
+        }));
+    }
+
+    let harness_name = name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Xgrass Node".to_string());
+    let client = http_client(LOGIN_TIMEOUT)?;
+    let response = client
+        .post(format!("{server_url}/v1/auth/login"))
+        .json(&json!({
+            "email": email,
+            "password": password,
+            "client": "desktop",
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach server: {error}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "login rejected: {}",
+            response_error_message(&text, status)
+        ));
+    }
+    let login: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("invalid login response: {error}"))?;
+    let token = login
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "login response missing session token".to_string())?
+        .to_string();
+
+    let result: Result<(), String> = async {
+        let response = client
+            .post(format!("{server_url}/v1/harness/login"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "harness_id": harness_id,
+                "name": harness_name,
+            }))
+            .send()
+            .await
+            .map_err(|error| format!("cannot reach server: {error}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "harness login rejected: {}",
+                response_error_message(&text, status)
+            ));
+        }
+        let parsed: EnrollResponse = serde_json::from_str(&text)
+            .map_err(|error| format!("invalid harness login response: {error}"))?;
+        if parsed.harness_id != harness_id {
+            return Err("harness login response harness_id does not match this node".into());
+        }
+        let credential = parsed.device_credential.trim();
+        if credential.is_empty() || !credential.starts_with("xgd_") {
+            return Err("harness login response returned an invalid device credential".into());
+        }
+        store.save_enrollment(&server_url, credential, &harness_name)?;
+        sync_with_store(store, &server_url).await?;
+        Ok(())
+    }
+    .await;
+
+    match client
+        .post(format!("{server_url}/v1/auth/logout"))
+        .bearer_auth(&token)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => tracing::warn!(
+            "harness login logout returned HTTP {}",
+            response.status().as_u16()
+        ),
+        Err(error) => tracing::warn!("harness login logout failed: {error}"),
+    }
+    let _ = std::env::remove_var("XGRASS_LOGIN_PASSWORD");
+    result?;
+
+    Ok(json!({
+        "harness_id": harness_id,
+        "harness_name": harness_name,
+        "server_url": server_url,
+        "enrolled": true,
+    }))
 }
 
 pub async fn enroll_with_store(
@@ -207,11 +406,34 @@ async fn sync_once(state: &HostState) -> Result<Outcome, String> {
                 .into(),
         );
     }
-    let Some(device_credential) = config.device_credential.as_deref() else {
+    if config.device_credential.is_none() {
         return Ok(Outcome::Idle);
+    }
+    let frp = sync_with_store(&state.store, &env_url).await?;
+    state.frpc.apply(frp).await;
+    Ok(Outcome::Synced)
+}
+
+async fn sync_with_store(
+    store: &HarnessStore,
+    server_url: &str,
+) -> Result<Option<crate::frpc::FrpConfig>, String> {
+    let server_url = normalize_server_url(server_url)?;
+    let config = store.sync_config()?;
+    let Some(stored_url) = config.server_url.as_deref() else {
+        return Err("node is not enrolled; run enroll or login first".into());
     };
-    let (revision, keys) = state.store.sync_snapshot()?;
-    let harness_id = state.store.harness_id()?;
+    if normalize_server_url(stored_url)? != server_url {
+        return Err(
+            "XGRASS_SERVER_URL does not match this node's enrolled server; re-enroll locally"
+                .into(),
+        );
+    }
+    let Some(device_credential) = config.device_credential.as_deref() else {
+        return Err("node is not enrolled; run enroll or login first".into());
+    };
+    let (revision, keys) = store.sync_snapshot()?;
+    let harness_id = store.harness_id()?;
     let name = config
         .harness_name
         .clone()
@@ -219,7 +441,7 @@ async fn sync_once(state: &HostState) -> Result<Outcome, String> {
         .unwrap_or_else(|| "Xgrass Node".to_string());
     let client = http_client(SYNC_TIMEOUT)?;
     let response = client
-        .post(format!("{env_url}/v1/harness/sync"))
+        .post(format!("{server_url}/v1/harness/sync"))
         .bearer_auth(device_credential)
         .json(&json!({
             "harness_id": harness_id,
@@ -253,9 +475,80 @@ async fn sync_once(state: &HostState) -> Result<Outcome, String> {
             parsed.accepted_revision, revision
         ));
     }
-    state
-        .store
-        .set_sync_result(Some(parsed.accepted_revision), None)?;
-    state.frpc.apply(parsed.frp).await;
-    Ok(Outcome::Synced)
+    store.set_sync_result(Some(parsed.accepted_revision), None)?;
+    Ok(parsed.frp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static LOGIN_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn login_env_keys() -> [&'static str; 3] {
+        [
+            "XGRASS_SERVER_URL",
+            "XGRASS_LOGIN_EMAIL",
+            "XGRASS_LOGIN_PASSWORD",
+        ]
+    }
+
+    #[test]
+    fn configured_login_env_reports_absent_incomplete_and_ready() {
+        let _guard = LOGIN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved: Vec<(&str, Option<String>)> = login_env_keys()
+            .iter()
+            .map(|key| (*key, std::env::var(key).ok()))
+            .collect();
+        for key in login_env_keys() {
+            std::env::remove_var(key);
+        }
+
+        assert_eq!(configured_login_env().unwrap(), LoginEnv::Absent);
+
+        // Legacy sync / enroll-code configuration (URL only) is not a login request.
+        std::env::set_var("XGRASS_SERVER_URL", "http://127.0.0.1:3100");
+        assert_eq!(configured_login_env().unwrap(), LoginEnv::Absent);
+        std::env::remove_var("XGRASS_SERVER_URL");
+
+        std::env::set_var("XGRASS_LOGIN_EMAIL", " user@example.com ");
+        match configured_login_env().unwrap() {
+            LoginEnv::Incomplete(message) => {
+                assert!(message.contains("XGRASS_SERVER_URL"), "{message}");
+            }
+            other => panic!("expected incomplete login env, got {other:?}"),
+        }
+        std::env::remove_var("XGRASS_LOGIN_EMAIL");
+
+        std::env::set_var("XGRASS_LOGIN_PASSWORD", "   ");
+        assert_eq!(configured_login_env().unwrap(), LoginEnv::Absent);
+        std::env::set_var("XGRASS_LOGIN_PASSWORD", "secret-pass");
+        match configured_login_env().unwrap() {
+            LoginEnv::Incomplete(message) => {
+                assert!(message.contains("XGRASS_SERVER_URL"), "{message}");
+            }
+            other => panic!("expected incomplete login env, got {other:?}"),
+        }
+
+        std::env::set_var("XGRASS_SERVER_URL", "http://127.0.0.1:3100/");
+        std::env::set_var("XGRASS_LOGIN_EMAIL", " user@example.com ");
+        assert_eq!(
+            configured_login_env().unwrap(),
+            LoginEnv::Ready {
+                url: "http://127.0.0.1:3100".into(),
+                email: "user@example.com".into(),
+                password: "secret-pass".into(),
+            }
+        );
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }
