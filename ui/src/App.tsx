@@ -15,6 +15,8 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  PanelRight,
+  PanelRightClose,
   Settings,
   X,
 } from "lucide-react";
@@ -371,6 +373,9 @@ export default function App() {
     Record<string, AppActivityCache>
   >({});
   const [launchpadOpen, setLaunchpadOpen] = useState(false);
+  // Right app workspace visibility (session-only). Hidden keeps every iframe
+  // and runtime alive; opening an app again expands the pane.
+  const [appPaneVisible, setAppPaneVisible] = useState(true);
   const [appsLoading, setAppsLoading] = useState(false);
   const [appsError, setAppsError] = useState<string | null>(null);
   // Host-level TaskPreview opened from the built-in Tasks app (board/mind map
@@ -418,6 +423,11 @@ export default function App() {
   const messagesRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const followFrameRef = useRef<number | null>(null);
+  // Programmatic scrollTop writes set this pin flag so the resulting onScroll
+  // event never cancels follow; only a real upward user scroll leaves bottom.
+  const pinningRef = useRef(false);
+  const pinClearFrameRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
   // Lazy history cursor: the next page seq plus its in-flight guard.
   const olderBeforeSeqRef = useRef<number | null>(null);
   const hasOlderRef = useRef(false);
@@ -591,6 +601,7 @@ export default function App() {
     async (key: string) => {
       setLaunchpadOpen(false);
       setAppsError(null);
+      setAppPaneVisible(true);
       const existingForKey = appPlatform.open.find(
         (record) => record.app.key === key,
       );
@@ -675,6 +686,23 @@ export default function App() {
     }
   }, [settingsOpen, loadComposerMeta, connectionReady]);
 
+  // Programmatic writes (follow pinning, history prepends, jump to bottom)
+  // always mark the scroll event they cause as non-user so onScroll keeps the
+  // current follow state even when a task card grows the list by >140px.
+  const scrollTranscriptTo = useCallback((top?: number) => {
+    const node = transcriptRef.current;
+    if (!node) return;
+    pinningRef.current = true;
+    node.scrollTop = top ?? node.scrollHeight;
+    lastScrollTopRef.current = node.scrollTop;
+    if (pinClearFrameRef.current === null) {
+      pinClearFrameRef.current = window.requestAnimationFrame(() => {
+        pinClearFrameRef.current = null;
+        pinningRef.current = false;
+      });
+    }
+  }, []);
+
   // Transcript follow shares the delta frame: content growth only schedules a
   // scroll write for the next frame, never a layout read per token.
   const scheduleTranscriptFollow = useCallback(() => {
@@ -682,10 +710,9 @@ export default function App() {
     followFrameRef.current = window.requestAnimationFrame(() => {
       followFrameRef.current = null;
       if (!followRef.current) return;
-      const node = transcriptRef.current;
-      if (node) node.scrollTop = node.scrollHeight;
+      scrollTranscriptTo();
     });
-  }, []);
+  }, [scrollTranscriptTo]);
 
   const flushDeltas = useCallback(() => {
     if (frameRef.current !== null) {
@@ -1509,6 +1536,7 @@ export default function App() {
           }
           setLaunchpadOpen(false);
           setAppsError(null);
+          setAppPaneVisible(true);
           break;
         }
 
@@ -1553,6 +1581,10 @@ export default function App() {
       if (frameRef.current !== null) {
         window.cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
+      }
+      if (pinClearFrameRef.current !== null) {
+        window.cancelAnimationFrame(pinClearFrameRef.current);
+        pinClearFrameRef.current = null;
       }
     },
     [],
@@ -1752,7 +1784,9 @@ export default function App() {
   useEffect(() => {
     const node = messagesRef.current;
     if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(scheduleTranscriptFollow);
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) scrollTranscriptTo();
+    });
     observer.observe(node);
     return () => {
       observer.disconnect();
@@ -1761,7 +1795,7 @@ export default function App() {
         followFrameRef.current = null;
       }
     };
-  }, [scheduleTranscriptFollow]);
+  }, [scrollTranscriptTo]);
 
   const enqueue = (
     text: string,
@@ -2160,8 +2194,11 @@ export default function App() {
     const pending = scrollAdjustRef.current;
     if (pending && node) {
       scrollAdjustRef.current = null;
-      node.scrollTop = pending.top + (node.scrollHeight - pending.height);
+      scrollTranscriptTo(pending.top + (node.scrollHeight - pending.height));
     }
+    // Any list growth (streaming text, task cards, reports, app messages)
+    // pins the transcript when the user is already following the bottom.
+    if (followRef.current) scrollTranscriptTo();
     // Warm one extra page after boot (user is still at the latest turn), then
     // keep two viewports of slack so scrolling up never waits on the fetch.
     if (!node || !hasOlderRef.current || olderLoadingRef.current) return;
@@ -2169,7 +2206,7 @@ export default function App() {
       olderWarmedRef.current = true;
       void loadOlder();
     }
-  }, [entries, loadOlder]);
+  }, [entries, loadOlder, scrollTranscriptTo]);
 
   // First paint of the restored history must land on the latest message.
   // Late layout (images, highlighted code) keeps growing the list, so repeat
@@ -2177,8 +2214,7 @@ export default function App() {
   useLayoutEffect(() => {
     if (!loaded) return;
     const jump = () => {
-      const node = transcriptRef.current;
-      if (node && followRef.current) node.scrollTop = node.scrollHeight;
+      if (followRef.current) scrollTranscriptTo();
     };
     jump();
     const frame = window.requestAnimationFrame(() => {
@@ -2190,22 +2226,36 @@ export default function App() {
       window.cancelAnimationFrame(frame);
       window.clearTimeout(timer);
     };
-  }, [loaded]);
+  }, [loaded, scrollTranscriptTo]);
 
   const handleScroll = () => {
     const node = transcriptRef.current;
     if (!node) return;
+    if (pinningRef.current) {
+      pinningRef.current = false;
+      return;
+    }
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    followRef.current = distance < 140;
-    setShowBack(!followRef.current);
+    const previousTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = node.scrollTop;
+    if (distance <= 4) {
+      followRef.current = true;
+      setShowBack(false);
+    } else if (node.scrollTop < previousTop) {
+      // Only a user-initiated upward scroll leaves the bottom; content growth
+      // never cancels follow even when it exceeds the 140px button threshold.
+      followRef.current = false;
+      setShowBack(distance >= 140);
+    } else if (!followRef.current) {
+      setShowBack(distance >= 140);
+    }
     if (needsOlderBuffer(node) && hasOlderRef.current) void loadOlder();
   };
 
   const backToBottom = () => {
-    const node = transcriptRef.current;
-    if (node) node.scrollTop = node.scrollHeight;
     followRef.current = true;
     setShowBack(false);
+    scrollTranscriptTo();
   };
 
   const pickSuggestion = (text: string) => {
@@ -2287,6 +2337,23 @@ export default function App() {
             <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
           </button>
           ) : null}
+          {capabilities.apps && capabilities.remoteApps !== false ? (
+          <button
+            type="button"
+            className="settings-trigger"
+            aria-label={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
+            title={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
+            aria-pressed={appPlatform.open.length > 0 ? appPaneVisible : undefined}
+            disabled={appPlatform.open.length === 0}
+            onClick={() => setAppPaneVisible((value) => !value)}
+          >
+            {appPaneVisible ? (
+              <PanelRightClose size={15} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <PanelRight size={15} strokeWidth={1.5} aria-hidden="true" />
+            )}
+          </button>
+          ) : null}
           <button
             type="button"
             className="settings-trigger"
@@ -2303,7 +2370,7 @@ export default function App() {
       </header>
 
       <div
-        className={`app-body${appPlatform.open.length > 0 ? " has-app-pane" : ""}`}
+        className={`app-body${appPlatform.open.length > 0 && appPaneVisible ? " has-app-pane" : ""}`}
       >
         <div className="chat-pane">
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
@@ -2391,6 +2458,7 @@ export default function App() {
           <AppPane
             records={appPlatform.open}
             selectedKey={appPlatform.selectedKey}
+            visible={appPaneVisible}
             activity={appActivity}
             ratio={appPlatform.splitRatio}
             onRatioChange={changeAppSplitRatio}

@@ -7,6 +7,7 @@ import {
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useLocale } from "../lib/locale";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 4;
@@ -60,6 +61,7 @@ export function ImageLightbox({
   onClose: () => void;
 }) {
   const { t } = useLocale();
+  useDialogChrome(true);
   const [view, setView] = useState<View>({ zoom: 1, x: 0, y: 0 });
   const [panning, setPanning] = useState(false);
   const viewRef = useRef(view);
@@ -269,6 +271,6 @@ export function ImageLightbox({
         <X size={16} strokeWidth={1.9} aria-hidden="true" />
       </button>
     </div>,
-    document.body,
+    dialogPortalTarget(),
   );
 }

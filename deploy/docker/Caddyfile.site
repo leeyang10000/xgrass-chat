@@ -23,6 +23,22 @@
 	}
 }
 
+{$CHAT_ADMIN_SITE:chat-admin.example.com} {
+	@blocked path /internal /internal/* /health /health/*
+	@bare_api path /v1 /v1/
+	@api path /v1/*
+	@read method GET HEAD
+
+	route {
+		# Admin SPA + same-origin /v1: never expose internal/health routes.
+		respond @blocked 404
+		respond @bare_api 404
+		reverse_proxy @api {$CHAT_UPSTREAM:127.0.0.1:3100}
+		reverse_proxy @read {$CHAT_UPSTREAM:127.0.0.1:3100}
+		respond 405
+	}
+}
+
 {$CHAT_API_SITE:chat-server.example.com} {
 	@blocked path /internal /internal/* /health /health/*
 	@bare_api path /v1 /v1/

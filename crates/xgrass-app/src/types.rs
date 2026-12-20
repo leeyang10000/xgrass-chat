@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{codes, AppError};
-use crate::manifest::{AppPlatform, HardwareSpec};
+use crate::manifest::{AppI18nText, AppPlatform, HardwareSpec};
 
 /// Which install root an app belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -194,6 +194,9 @@ pub struct AppSummary {
     pub name: String,
     pub version: String,
     pub description: String,
+    /// Optional localized name/description overrides from `app.json`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub i18n: BTreeMap<String, AppI18nText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

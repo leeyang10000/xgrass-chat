@@ -2,24 +2,26 @@
 
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tower::ServiceExt as _;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{
     append_set_cookie, clear_cookie_headers, csrf_cookie_header, error_response, hash_password,
-    session_cookie_header, verify_password, AuthUser, ServerState,
+    session_cookie_header, verify_password, AdminUser, AuthUser, ServerState,
 };
 use crate::frp::{handle_frp_plugin, FrpIssued};
 use crate::store::{
-    random_token, ClaimError, EnrollError, SyncError, SyncKeyInput, User, SESSION_TTL_SECS,
+    random_token, AdminUserError, ClaimError, EnrollError, RegisterError, SyncError,
+    SyncKeyInput, User, SESSION_TTL_SECS,
 };
 
 fn no_store(mut response: Response) -> Response {
@@ -142,6 +144,14 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/auth/me", get(me))
         .route("/v1/auth/tokens", get(list_pats).post(create_pat))
         .route("/v1/auth/tokens/{id}", delete(delete_pat))
+        .route("/v1/admin/stats", get(admin_stats))
+        .route(
+            "/v1/admin/invites",
+            get(admin_list_invites).post(admin_create_invite),
+        )
+        .route("/v1/admin/invites/{id}", delete(admin_revoke_invite))
+        .route("/v1/admin/users", get(admin_list_users))
+        .route("/v1/admin/users/{id}", patch(admin_update_user))
         .route("/v1/harness/enroll", post(enroll_harness))
         .route("/v1/harness/sync", post(sync_harness))
         .route("/v1/keys/claim", post(claim_key))
@@ -153,23 +163,71 @@ pub fn build_router(state: ServerState) -> Router {
             state.clone(),
             cors_middleware,
         ))
-        .with_state(state.clone());
+        .fallback(serve_spa)
+        .with_state(state);
 
-    let api = api.layer(DefaultBodyLimit::max(4 * 1024 * 1024));
-    if let Some(ui_dir) = state.ui_dir.clone() {
-        let index = ui_dir.join("index.html");
-        let static_service = ServeDir::new(&ui_dir).fallback(ServeFile::new(index));
-        api.fallback_service(static_service)
-    } else {
-        api.fallback(|| async {
-            (
+    api.layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+}
+
+fn host_matches_admin(hosts: &[String], host_header: Option<&str>) -> bool {
+    let Some(raw) = host_header else {
+        return false;
+    };
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let bare = host.split(':').next().unwrap_or(&host).to_string();
+    hosts.iter().any(|entry| {
+        let entry = entry.trim().to_ascii_lowercase();
+        !entry.is_empty() && (entry == host || entry == bare)
+    })
+}
+
+async fn serve_spa(State(state): State<ServerState>, request: Request) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let admin = host_matches_admin(&state.admin_hosts, host.as_deref());
+    if admin {
+        let Some(admin_dir) = state.admin_dir.clone() else {
+            return (
                 StatusCode::NOT_FOUND,
                 Json(json!({
-                    "code": "ui_not_found",
-                    "message": "ui/dist is not built; run pnpm --dir ui build"
+                    "code": "admin_ui_not_found",
+                    "message": "admin/dist is not built; run pnpm --dir admin build"
                 })),
             )
-        })
+                .into_response();
+        };
+        let index = admin_dir.join("index.html");
+        let service = ServeDir::new(&admin_dir).fallback(ServeFile::new(index));
+        return match service.oneshot(request).await {
+            Ok(response) => response.into_response(),
+            Err(error) => {
+                error_response(StatusCode::INTERNAL_SERVER_ERROR, "static_error", &error.to_string())
+            }
+        };
+    }
+    let Some(ui_dir) = state.ui_dir.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "code": "ui_not_found",
+                "message": "ui/dist is not built; run pnpm --dir ui build"
+            })),
+        )
+            .into_response();
+    };
+    let index = ui_dir.join("index.html");
+    let service = ServeDir::new(&ui_dir).fallback(ServeFile::new(index));
+    match service.oneshot(request).await {
+        Ok(response) => response.into_response(),
+        Err(error) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "static_error", &error.to_string())
+        }
     }
 }
 
@@ -202,6 +260,7 @@ fn user_json(user: &User) -> Value {
         "id": user.id,
         "email": user.email,
         "created_at": user.created_at,
+        "role": user.role,
     })
 }
 
@@ -209,6 +268,16 @@ fn user_json(user: &User) -> Value {
 struct CredentialsRequest {
     email: String,
     password: String,
+    #[serde(default)]
+    client: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterRequest {
+    email: String,
+    password: String,
+    #[serde(default)]
+    invite_code: Option<String>,
     #[serde(default)]
     client: Option<String>,
 }
@@ -267,7 +336,7 @@ async fn issue_web_or_desktop_session(state: &ServerState, user: &User, desktop:
 async fn register(
     State(state): State<ServerState>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<CredentialsRequest>,
+    Json(request): Json<RegisterRequest>,
 ) -> Response {
     let email_key = request.email.trim().to_ascii_lowercase();
     let rate_key = format!("register:{email_key}");
@@ -285,18 +354,69 @@ async fn register(
     if let Err(error) = crate::auth::validate_password(&request.password) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_password", &error);
     }
+    let invite_code = request.invite_code.unwrap_or_default();
+    if invite_code.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invite_required",
+            "an invite code is required to register",
+        );
+    }
     let hash = match hash_password(&request.password) {
         Ok(hash) => hash,
         Err(error) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "hash_error", &error)
         }
     };
-    let user = match state.store.create_user(&email, &hash).await {
+    let user = match state
+        .store
+        .register_with_invite(&email, &hash, &invite_code)
+        .await
+    {
         Ok(user) => user,
-        Err(error) if error.starts_with("email_taken") => {
-            return error_response(StatusCode::CONFLICT, "email_taken", &error)
+        Err(RegisterError::EmailTaken) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "email_taken",
+                "an account with this email already exists",
+            )
         }
-        Err(error) => {
+        Err(RegisterError::InviteRequired) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invite_required",
+                "an invite code is required to register",
+            )
+        }
+        Err(RegisterError::InviteInvalid) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invite_invalid",
+                "invite code is invalid",
+            )
+        }
+        Err(RegisterError::InviteExpired) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invite_expired",
+                "invite code has expired",
+            )
+        }
+        Err(RegisterError::InviteExhausted) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invite_exhausted",
+                "invite code has no remaining uses",
+            )
+        }
+        Err(RegisterError::InviteRevoked) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invite_revoked",
+                "invite code has been revoked",
+            )
+        }
+        Err(RegisterError::Store(error)) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
@@ -341,6 +461,13 @@ async fn login(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
             "invalid email or password",
+        );
+    }
+    if user.disabled_at.is_some() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "account_disabled",
+            "account is disabled",
         );
     }
     state.rate.reset(&rate_key);
@@ -732,6 +859,195 @@ async fn list_keys(State(state): State<ServerState>, user: AuthUser) -> Response
     match state.store.list_user_keys(&user.session.user_id).await {
         Ok(keys) => json_no_store(json!({ "keys": keys })),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+// ------------------------------------------------------------------ admin
+
+async fn admin_stats(State(state): State<ServerState>, _admin: AdminUser) -> Response {
+    match state.store.admin_stats().await {
+        Ok(stats) => json_no_store(json!(stats)),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+async fn admin_list_invites(State(state): State<ServerState>, _admin: AdminUser) -> Response {
+    match state.store.list_invites().await {
+        Ok(invites) => json_no_store(json!({ "invites": invites })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInviteRequest {
+    #[serde(default)]
+    max_uses: Option<i64>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn admin_create_invite(
+    State(state): State<ServerState>,
+    admin: AdminUser,
+    Json(request): Json<CreateInviteRequest>,
+) -> Response {
+    let max_uses = request.max_uses.unwrap_or(1);
+    if !(1..=1000).contains(&max_uses) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_max_uses",
+            "max_uses must be between 1 and 1000",
+        );
+    }
+    let expires_at = match request.expires_at.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match chrono::DateTime::parse_from_rfc3339(raw) {
+            Ok(parsed) => Some(
+                parsed
+                    .with_timezone(&chrono::Utc)
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+            ),
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_expiry",
+                    "expires_at must be an RFC 3339 timestamp",
+                )
+            }
+        },
+    };
+    let note = request
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(note) = note {
+        if note.chars().count() > 200 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_note",
+                "note must be at most 200 characters",
+            );
+        }
+    }
+    match state
+        .store
+        .create_invite(Some(&admin.0.session.user_id), max_uses, expires_at.as_deref(), note)
+        .await
+    {
+        Ok(invite) => json_no_store(json!({ "invite": invite })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+async fn admin_revoke_invite(
+    State(state): State<ServerState>,
+    _admin: AdminUser,
+    Path(id): Path<String>,
+) -> Response {
+    match state.store.revoke_invite(&id).await {
+        Ok(true) => json_no_store(json!({ "ok": true })),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            "invite_not_found",
+            "invite code not found",
+        ),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminUsersQuery {
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    page: Option<i64>,
+    #[serde(default)]
+    page_size: Option<i64>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+async fn admin_list_users(
+    State(state): State<ServerState>,
+    _admin: AdminUser,
+    Query(query): Query<AdminUsersQuery>,
+) -> Response {
+    let search = query.search.unwrap_or_default();
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+    let status = query.status.as_deref();
+    match state
+        .store
+        .list_admin_users(&search, page, page_size, status)
+        .await
+    {
+        Ok((users, total)) => json_no_store(json!({ "users": users, "total": total })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateAdminUserRequest {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+}
+
+async fn admin_update_user(
+    State(state): State<ServerState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+    Json(request): Json<UpdateAdminUserRequest>,
+) -> Response {
+    if request.role.is_none() && request.disabled.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "provide role and/or disabled",
+        );
+    }
+    if let Some(role) = request.role.as_deref() {
+        if role != "user" && role != "admin" {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_role",
+                "role must be user or admin",
+            );
+        }
+    }
+    if admin.0.session.user_id == id
+        && (request.disabled == Some(true) || request.role.as_deref() == Some("user"))
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "cannot_modify_self",
+            "you cannot disable or demote your own admin account",
+        );
+    }
+    match state
+        .store
+        .update_admin_user(&id, request.role.as_deref(), request.disabled)
+        .await
+    {
+        Ok(user) => json_no_store(json!({ "user": user })),
+        Err(AdminUserError::NotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            "user_not_found",
+            "user not found",
+        ),
+        Err(AdminUserError::InvalidRole) => error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_role",
+            "role must be user or admin",
+        ),
+        Err(AdminUserError::Store(error)) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
     }
 }
 

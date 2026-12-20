@@ -32,7 +32,7 @@ fn print_help() {
     println!(
         "xgrass-server [serve] [--port N] [--bind IP] [--data-dir DIR] [--ui-dir DIR] [--tls-cert PEM] [--tls-key PEM]\n\
 xgrass-server enroll-code [--ttl-minutes N] [--data-dir DIR]\n\
-xgrass-server create-user --email EMAIL --password PASSWORD [--data-dir DIR]"
+xgrass-server create-user --email EMAIL --password PASSWORD [--admin] [--data-dir DIR]"
     );
 }
 
@@ -135,11 +135,13 @@ async fn cli_enroll_code(args: &[String]) -> ! {
 async fn cli_create_user(args: &[String]) -> ! {
     let mut email = None;
     let mut password = None;
+    let mut admin = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--email" => email = Some(value_after(args, &mut index, "--email")),
             "--password" => password = Some(value_after(args, &mut index, "--password")),
+            "--admin" => admin = true,
             "--data-dir" => {
                 let _ = value_after(args, &mut index, "--data-dir");
             }
@@ -154,7 +156,8 @@ async fn cli_create_user(args: &[String]) -> ! {
         .await
         .unwrap_or_else(|error| exit_error(error));
     let hash = hash_password(&password).unwrap_or_else(|error| exit_error(error));
-    match store.create_user(&email, &hash).await {
+    let role = if admin { "admin" } else { "user" };
+    match store.create_user_with_role(&email, &hash, role).await {
         Ok(user) => {
             println!(
                 "{}",

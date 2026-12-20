@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileText, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { snippetRange } from "../citations";
 import { transport } from "../transport";
 import type { KbPage } from "../types";
@@ -20,6 +21,7 @@ export function KbPageModal({
   onClose: () => void;
 }) {
   const { t } = useLocale();
+  useDialogChrome(true);
   const [data, setData] = useState<KbPage | null>(null);
   const [error, setError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -146,6 +148,6 @@ export function KbPageModal({
         </div>
       </div>
     </div>,
-    document.body,
+    dialogPortalTarget(),
   );
 }

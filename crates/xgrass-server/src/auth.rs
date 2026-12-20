@@ -31,10 +31,29 @@ pub struct ServerState {
     pub frp: FrpServerConfig,
     pub cookie_secure: bool,
     pub ui_dir: Option<PathBuf>,
+    pub admin_dir: Option<PathBuf>,
+    /// Host header values that serve the admin SPA instead of the chat UI.
+    pub admin_hosts: Arc<Vec<String>>,
     /// Exact origins allowed to call `/v1/*` cross-origin (Tauri WebView and
     /// configured dev/browser origins). Same-origin browser requests are also
     /// accepted by matching the Host header.
     pub allowed_origins: Arc<Vec<String>>,
+}
+
+pub fn admin_hosts_from_env() -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Ok(value) = std::env::var("XGRASS_ADMIN_HOSTS") {
+        for item in value.split(',') {
+            let trimmed = item.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !trimmed.is_empty() && !hosts.contains(&trimmed) {
+                hosts.push(trimmed);
+            }
+        }
+    }
+    if hosts.is_empty() {
+        hosts.push("chat-admin.example.com".to_string());
+    }
+    hosts
 }
 
 pub fn allowed_origins_from_env() -> Vec<String> {
@@ -67,6 +86,8 @@ impl ServerState {
             frp,
             cookie_secure: !insecure_http,
             ui_dir,
+            admin_dir: crate::default_admin_dir(),
+            admin_hosts: Arc::new(admin_hosts_from_env()),
             allowed_origins: Arc::new(allowed_origins_from_env()),
         }
     }
@@ -76,6 +97,44 @@ impl ServerState {
 pub struct AuthUser {
     pub session: AuthSession,
     pub via_cookie: bool,
+}
+
+/// Admin API guard: a live web cookie session (with CSRF on writes) whose
+/// account role is `admin`. Non-web credentials (PATs/Bearer) are rejected.
+#[derive(Clone, Debug)]
+pub struct AdminUser(pub AuthUser);
+
+impl FromRequestParts<ServerState> for AdminUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ServerState,
+    ) -> Result<Self, Self::Rejection> {
+        let user = match AuthUser::from_request_parts(parts, state).await {
+            Ok(user) => user,
+            Err(response) => {
+                // Keep CSRF-specific 403 codes from the cookie guard; map
+                // missing/invalid credentials to the admin guard's 403.
+                if response.status() == StatusCode::FORBIDDEN {
+                    return Err(response);
+                }
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    "admin_required",
+                    "administrator web session required",
+                ));
+            }
+        };
+        if !user.via_cookie || !user.is_web_session() || user.session.role != "admin" {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "admin_required",
+                "administrator web session required",
+            ));
+        }
+        Ok(AdminUser(user))
+    }
 }
 
 impl AuthUser {

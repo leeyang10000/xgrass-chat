@@ -543,6 +543,16 @@ html.dialog-open .topbar {
   box-shadow: var(--focus-ring);
 }
 
+.settings-trigger:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.settings-trigger:disabled:hover {
+  background: transparent;
+  color: var(--secondary);
+}
+
 /* ---------------------------------------------------------- settings dialog */
 
 .dialog-overlay {
@@ -567,6 +577,12 @@ html.dialog-open .topbar {
   bottom: 0;
   left: 0;
   padding-top: 25px;
+}
+
+/* Full-screen preview layers share the same topbar-covering portal contract. */
+.app > .attachment-preview-overlay,
+.app > .image-lightbox {
+  top: -1px;
 }
 
 .dialog-card {
@@ -901,6 +917,47 @@ html.dialog-open .topbar {
   box-shadow: none;
 }
 
+.settings-candidates {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+
+.settings-candidate {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--tertiary);
+}
+
+.settings-candidate-source {
+  flex: none;
+  color: var(--secondary);
+}
+
+.settings-candidate-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-candidate-state {
+  flex: none;
+  color: var(--tertiary);
+}
+
+.settings-candidate-state[data-ok="true"] {
+  color: var(--green);
+}
+
 .settings-error {
   padding: 6px 9px;
   border-radius: 8px;
@@ -914,19 +971,35 @@ html.dialog-open .topbar {
 
 .settings-actions {
   display: flex;
-  justify-content: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
   gap: 7px;
   margin-top: 3px;
+  max-width: 100%;
+  white-space: nowrap;
 }
 
 .settings-cancel,
 .settings-save {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
   height: 29px;
-  padding: 0 13px;
-  border-radius: 999px;
+  padding: 0 11px;
+  border-radius: 8px;
   font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease, opacity 110ms ease;
+}
+
+.settings-cancel:disabled,
+.settings-save:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .settings-cancel {
@@ -1992,9 +2065,25 @@ html.dialog-open .topbar {
 
 .settings-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
+}
+
+/* Rows with an action group put the description on its own full line and let
+   the buttons wrap below it instead of squeezing CJK labels into tall pills. */
+.settings-row:has(> .settings-actions) {
+  align-items: flex-start;
+}
+
+.settings-row:has(> .settings-actions) > .settings-row-text {
+  flex: 1 1 100%;
+}
+
+.settings-row > .settings-actions {
+  flex: 1 1 100%;
+  margin-top: 0;
 }
 
 .settings-row-text {
@@ -6863,12 +6952,13 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .settings-inline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
 .settings-inline input {
-  flex: 1 1 auto;
+  flex: 1 1 160px;
   min-width: 0;
   height: 31px;
   padding: 0 9px;
@@ -9606,6 +9696,19 @@ html.dark .connection-gate {
 
 .connection-input:focus-visible {
   outline: none;
+}
+
+/* Compact inline rename field inside the vertical .connection-key-main column;
+   the shared .connection-input basis (160px) would become a tall box there. */
+.connection-rename-input,
+.connection-input-wrap .connection-rename-input {
+  flex: 0 0 auto;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 20px;
 }
 
 .connection-reveal {

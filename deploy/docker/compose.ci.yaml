@@ -13,6 +13,7 @@ services:
         condition: service_healthy
     environment:
       CHAT_WEB_SITE: http://chat.example.com
+      CHAT_ADMIN_SITE: http://chat-admin.example.com
       CHAT_API_SITE: http://chat-server.example.com
       CHAT_UPSTREAM: server:3100
     volumes:

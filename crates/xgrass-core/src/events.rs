@@ -775,6 +775,7 @@ mod tests {
             name: "Demo".into(),
             version: "0.1.0".into(),
             description: "fixture".into(),
+            i18n: Default::default(),
             icon: Some("🧪".into()),
             category: Some("tools".into()),
             channel: AppChannel::Dev,

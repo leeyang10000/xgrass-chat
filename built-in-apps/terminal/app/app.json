@@ -1,8 +1,14 @@
 {
   "id": "terminal",
   "name": "Terminal",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Built-in terminal. The user terminal tab is private; workers use the app-terminal-pty MCP tools for their own sessions.",
+  "i18n": {
+    "zh": {
+      "name": "终端",
+      "description": "内置终端。用户终端标签私有；worker 使用 app-terminal-pty MCP 工具管理自己的会话。"
+    }
+  },
   "channel": "release",
   "icon": "💻",
   "category": "system",

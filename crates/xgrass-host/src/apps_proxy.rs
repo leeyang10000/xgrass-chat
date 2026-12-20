@@ -318,9 +318,13 @@ impl AppSessions {
         guard.sessions.insert(token_digest(&value), session);
         drop(guard);
         let same_site = if state.tls { "None" } else { "Lax" };
+        // Partitioned keeps the session cookie usable inside third-party remote
+        // node iframes while the Secure/None pair satisfies the partitioned
+        // cookie requirements on TLS deployments.
+        let partitioned = if state.tls { "; Partitioned" } else { "" };
         let secure = if state.tls { "; Secure" } else { "" };
         let cookie = format!(
-            "{cookie_name}={value}; Path={}; HttpOnly; SameSite={same_site}; Max-Age={}{secure}",
+            "{cookie_name}={value}; Path={}; HttpOnly; SameSite={same_site}{partitioned}; Max-Age={}{secure}",
             entry.path_prefix,
             SESSION_TTL.as_secs()
         );
@@ -513,7 +517,9 @@ const LAUNCH_JS: &str = r#"(function () {
     fetch("/apps/__launch/exchange", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      credentials: "omit",
+      // Same-origin iframe: "omit" neither sends nor stores cookies, so the
+      // HttpOnly app session Set-Cookie from this exchange would be dropped.
+      credentials: "same-origin",
       body: JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })
     }).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (body) {
@@ -969,6 +975,13 @@ mod tests {
         assert!(app_path_prefix("release:demo", "https://evil.example/apps/x").is_err());
         assert!(app_path_prefix("release:demo", "/apps/release/demo/../other/ui").is_err());
         assert!(app_path_prefix("dev:7:demo", "/apps/dev/8/demo/ui/index.html").is_err());
+    }
+
+    #[test]
+    fn launch_script_keeps_cookies_when_exchanging_the_ticket() {
+        assert!(LAUNCH_JS.contains("credentials: \"same-origin\""));
+        assert!(!LAUNCH_JS.contains("credentials: \"omit\""));
+        assert!(LAUNCH_JS.contains("/apps/__launch/exchange"));
     }
 
     #[test]

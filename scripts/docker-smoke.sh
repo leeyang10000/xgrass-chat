@@ -20,6 +20,9 @@ fi
 SERVER_IMAGE="${IMAGE_PREFIX}/xgrass-server:${IMAGE_TAG}"
 FRPS_IMAGE="${IMAGE_PREFIX}/xgrass-frps:${IMAGE_TAG}"
 HARNESS_IMAGE="${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}"
+# Server + frps are the shipped images. Node Harness container checks are
+# opt-in only (set SMOKE_INCLUDE_HARNESS=1 and load xgrass-harness locally).
+INCLUDE_HARNESS="${SMOKE_INCLUDE_HARNESS:-0}"
 CADDY_IMAGE="caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 SMOKE_TOKEN="smoke-only-frps-token-not-a-secret"
 SMOKE_DB_ROOT_PASSWORD="smoke-root-only-not-secret-9f3a7c1e"
@@ -28,6 +31,7 @@ SMOKE_DB_PASSWORD="smoke-app-only-not-secret-7c2b4d8e"
 ACR_PREFIX="registry.example.com/xgrass"
 ACR_TAG="1a2b3c4"
 SMOKE_WEB_HOST="chat.example.com"
+SMOKE_ADMIN_HOST="chat-admin.example.com"
 SMOKE_API_HOST="chat-server.example.com"
 
 say() { printf '[docker-smoke] %s\n' "$*"; }
@@ -50,7 +54,11 @@ else
   die "cannot parse Docker Compose version: ${compose_version}"
 fi
 
-for image in "$SERVER_IMAGE" "$FRPS_IMAGE" "$HARNESS_IMAGE"; do
+required_images=("$SERVER_IMAGE" "$FRPS_IMAGE")
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+  required_images+=("$HARNESS_IMAGE")
+fi
+for image in "${required_images[@]}"; do
   docker image inspect "$image" >/dev/null 2>&1 || die "image is not loaded: $image"
 done
 
@@ -102,7 +110,8 @@ compose_clean() {
       MYSQL_ROOT_PASSWORD MYSQL_PASSWORD MYSQL_DATABASE MYSQL_USER XGRASS_SERVER_DATABASE_URL \
       XGRASS_CONTROL_DATA_DIR \
       CI_CONTROL_HTTP_PORT CI_FRP_BIND_PORT CI_FRP_HTTPS_PORT \
-      CADDY_EMAIL CADDY_IMAGE CHAT_WEB_SITE CHAT_API_SITE CHAT_UPSTREAM XGRASS_UPSTREAM
+      CADDY_EMAIL CADDY_IMAGE CHAT_WEB_SITE CHAT_ADMIN_SITE CHAT_API_SITE CHAT_UPSTREAM XGRASS_UPSTREAM \
+      XGRASS_ADMIN_HOSTS XGRASS_ADMIN_DIR
     docker compose "$@"
   )
 }
@@ -310,6 +319,7 @@ else if (mode === 'ci') {
   eq(Object.keys(caddy.networks || {}).join(','), 'control', 'CI caddy networks must be only control');
   const env = caddy.environment || {};
   eq(env.CHAT_WEB_SITE, 'http://chat.example.com', 'CI caddy web site');
+  eq(env.CHAT_ADMIN_SITE, 'http://chat-admin.example.com', 'CI caddy admin site');
   eq(env.CHAT_API_SITE, 'http://chat-server.example.com', 'CI caddy API site');
   eq(env.CHAT_UPSTREAM, 'server:3100', 'CI caddy upstream');
   const mounts = (caddy.volumes || []).map(v => typeof v === 'string' ? v : `${v.source}:${v.target}`);
@@ -607,7 +617,11 @@ node_config_check ci-node "$CI_NODE_JSON" "$HARNESS_IMAGE"
 # 2. Image metadata, non-root, binaries and config tools.
 # ---------------------------------------------------------------------------
 say "checking image user, binaries, versions and built-in assets"
-for pair in "server:$SERVER_IMAGE" "frps:$FRPS_IMAGE" "harness:$HARNESS_IMAGE"; do
+check_images=("server:$SERVER_IMAGE" "frps:$FRPS_IMAGE")
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+  check_images+=("harness:$HARNESS_IMAGE")
+fi
+for pair in "${check_images[@]}"; do
   label="${pair%%:*}"
   image="${pair#*:}"
   user="$(docker image inspect --format '{{.Config.User}}' "$image")"
@@ -616,7 +630,11 @@ for pair in "server:$SERVER_IMAGE" "frps:$FRPS_IMAGE" "harness:$HARNESS_IMAGE"; 
   gid="$(docker run --rm --entrypoint id "$image" -g)"
   [ "$uid" = "10001" ] && [ "$gid" = "10001" ] || die "$label image effective uid/gid is not 10001"
 done
-for label_image in "server:$SERVER_IMAGE" "harness:$HARNESS_IMAGE"; do
+stopsignal_images=("server:$SERVER_IMAGE")
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+  stopsignal_images+=("harness:$HARNESS_IMAGE")
+fi
+for label_image in "${stopsignal_images[@]}"; do
   label="${label_image%%:*}"
   image="${label_image#*:}"
   stopsignal="$(docker image inspect --format '{{.Config.StopSignal}}' "$image")"
@@ -624,22 +642,27 @@ for label_image in "server:$SERVER_IMAGE" "harness:$HARNESS_IMAGE"; do
 done
 
 docker run --rm --entrypoint sh "$SERVER_IMAGE" -c \
-  'test -x /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/xgrass-harness && test ! -e /usr/local/bin/frpc && test ! -e /usr/local/bin/frps && test -s /app/ui/index.html && test -s /app/THIRD_PARTY_NOTICES.md'
+  'test -x /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/xgrass-harness && test ! -e /usr/local/bin/frpc && test ! -e /usr/local/bin/frps && test -s /app/ui/index.html && test -s /app/admin/index.html && test -s /app/THIRD_PARTY_NOTICES.md'
 docker run --rm --entrypoint sh "$FRPS_IMAGE" -c \
   'test -x /usr/local/bin/frps && test ! -e /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/xgrass-harness && test ! -e /usr/local/bin/frpc && test -s /app/THIRD_PARTY_NOTICES.md'
-docker run --rm --entrypoint sh "$HARNESS_IMAGE" -c \
-  'test -x /usr/local/bin/xgrass-harness && test -x /usr/local/bin/frpc && test ! -e /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/frps && test -s /app/built-in-apps/tasks/app/app.json && test -s /app/built-in-skills/app-development/SKILL.md && test -s /app/THIRD_PARTY_NOTICES.md'
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+  docker run --rm --entrypoint sh "$HARNESS_IMAGE" -c \
+    'test -x /usr/local/bin/xgrass-harness && test -x /usr/local/bin/frpc && test ! -e /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/frps && test -s /app/built-in-apps/tasks/app/app.json && test -s /app/built-in-skills/app-development/SKILL.md && test -s /app/THIRD_PARTY_NOTICES.md'
+fi
 
 frps_v="$(docker run --rm "$FRPS_IMAGE" -v 2>&1 | tr -d '\r' | tail -n 1)"
 [ "$frps_v" = "0.72.1" ] || die "frps -v expected 0.72.1, got '$frps_v'"
-frpc_v="$(docker run --rm --entrypoint /usr/local/bin/frpc "$HARNESS_IMAGE" -v 2>&1 | tr -d '\r' | tail -n 1)"
-[ "$frpc_v" = "0.72.1" ] || die "frpc -v expected 0.72.1, got '$frpc_v'"
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+  frpc_v="$(docker run --rm --entrypoint /usr/local/bin/frpc "$HARNESS_IMAGE" -v 2>&1 | tr -d '\r' | tail -n 1)"
+  [ "$frpc_v" = "0.72.1" ] || die "frpc -v expected 0.72.1, got '$frpc_v'"
+fi
 docker run --rm -e XGRASS_FRPS_AUTH_TOKEN="$SMOKE_TOKEN" \
   -v "$ROOT/deploy/docker/frps.toml:/etc/frp/frps.toml:ro" \
   "$FRPS_IMAGE" verify -c /etc/frp/frps.toml >/dev/null
 
 if ! docker run --rm \
   -e CHAT_WEB_SITE="http://${SMOKE_WEB_HOST}" \
+  -e CHAT_ADMIN_SITE="http://${SMOKE_ADMIN_HOST}" \
   -e CHAT_API_SITE="http://${SMOKE_API_HOST}" \
   -e CHAT_UPSTREAM="server:3100" \
   -v "$ROOT/deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \
@@ -649,7 +672,11 @@ if ! docker run --rm \
 fi
 
 docker volume create "$VOL_CHECK" >/dev/null
-for image in "$SERVER_IMAGE" "$HARNESS_IMAGE" "$FRPS_IMAGE"; do
+check_vol_images=("$SERVER_IMAGE" "$FRPS_IMAGE")
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+  check_vol_images+=("$HARNESS_IMAGE")
+fi
+for image in "${check_vol_images[@]}"; do
   docker run --rm --entrypoint sh -v "$VOL_CHECK:/data" "$image" \
     -c 'test -w /data && test -w "$HOME" && touch /data/.smoke-write && rm /data/.smoke-write'
 done
@@ -736,6 +763,23 @@ raw="$(fetch_site "$SMOKE_WEB_HOST" "/v1/auth/me")" || die "Web protected API re
 split_response "$raw"
 expect_json 401 "Web anonymous protected API"
 contains "$RESP_BODY" '"code"' "anonymous protected API must return JSON error code"
+
+say "checking Admin domain (${SMOKE_ADMIN_HOST}) routing"
+raw="$(fetch_site "$SMOKE_ADMIN_HOST" "/")" || die "Admin GET / failed"
+split_response "$raw"
+expect_status 200 "Admin /"
+[[ "$RESP_CTYPE" == *text/html* ]] || die "Admin / must be HTML (got '$RESP_CTYPE')"
+contains "$RESP_BODY" '<div id="root">' "Admin / must serve the admin SPA index"
+raw="$(fetch_site "$SMOKE_ADMIN_HOST" "/some/admin/route")" || die "Admin SPA deep link failed"
+split_response "$raw"
+expect_status 200 "Admin SPA deep link"
+contains "$RESP_BODY" '<div id="root">' "Admin deep link must fall back to admin index.html"
+raw="$(fetch_site "$SMOKE_ADMIN_HOST" "/v1/auth/me")" || die "Admin protected API request failed"
+split_response "$raw"
+expect_json 401 "Admin anonymous protected API"
+raw="$(fetch_site "$SMOKE_ADMIN_HOST" "/health")" || die "Admin blocked /health request failed"
+split_response "$raw"
+expect_status 404 "Admin blocked /health"
 
 say "checking API domain (${SMOKE_API_HOST}) routing"
 raw="$(fetch_site "$SMOKE_API_HOST" "/v1/unknown-smoke-route")" || die "API domain unknown API request failed"
@@ -840,6 +884,10 @@ split_response "$raw"
 expect_json 200 "health after server restart"
 
 # ---------------------------------------------------------------------------
+# 4. Optional Harness container checks (skipped unless SMOKE_INCLUDE_HARNESS=1).
+# ---------------------------------------------------------------------------
+if [ "$INCLUDE_HARNESS" = "1" ]; then
+# ---------------------------------------------------------------------------
 # 4. Offline Harness, no published ports, 401 JSON and SIGINT restart.
 # ---------------------------------------------------------------------------
 say "checking offline Harness 401, no host ports, SIGINT stop and restart"
@@ -902,6 +950,9 @@ sleep 2
 [ "$(docker inspect --format '{{.State.Running}}' "$NODE_NAME")" = "true" ] || die "enrolled harness exited after startup"
 docker stop -t 10 "$NODE_NAME" >/dev/null
 [ "$(docker inspect --format '{{.State.ExitCode}}' "$NODE_NAME")" = "0" ] || die "enrolled harness did not stop cleanly on SIGINT"
+else
+  say "skipping Harness container checks (set SMOKE_INCLUDE_HARNESS=1 with a loaded $HARNESS_IMAGE to enable)"
+fi
 
 # ---------------------------------------------------------------------------
 # 6. MySQL volume-preserving recreate in a separate temporary project.

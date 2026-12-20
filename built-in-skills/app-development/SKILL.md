@@ -108,7 +108,17 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   packages missing the field may infer it from the install path (recorded as a
   diagnostic). New apps must set it explicitly.
 - `description`, `icon`, `category`: optional. Prefer a short emoji/glyph for
-  `icon`.
+  `icon`. `category` is a host category key: the UI translates known keys via
+  `apps.category.{key}` (for example `system` → 系统 / System) and displays an
+  unknown key verbatim.
+- `i18n`: optional per-locale display overrides, for example
+  `{ "zh": { "name": "浏览器", "description": "内置浏览器…" } }`. Top-level
+  `name` / `description` remain the default (English) fallback. The host UI
+  reads `i18n[locale]` per field and falls back to the top-level text when the
+  locale or field is missing; Launchpad search matches both the default and
+  localized names/descriptions. Each locale entry accepts only `name` and
+  `description` (non-empty when present); unknown keys are rejected like the
+  rest of the manifest. Bundled apps should include `zh`; user apps may omit it.
 - `ui`:
   - `{ "type": "static", "entry": "ui/index.html" }`: `entry` is a path inside
     `app/`; the host serves it from the gateway.

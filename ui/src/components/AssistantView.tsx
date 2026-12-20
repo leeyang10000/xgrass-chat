@@ -101,6 +101,9 @@ function ProcessBody({
   const [edges, setEdges] = useState(EMPTY_EDGES);
   const followRef = useRef(follow);
   const frameRef = useRef<number | null>(null);
+  const pinningRef = useRef(false);
+  const pinClearRef = useRef<number | null>(null);
+  const lastTopRef = useRef(0);
 
   const measure = useCallback(() => {
     const node = ref.current;
@@ -113,6 +116,20 @@ function ProcessBody({
     setEdges((current) => (current.up === up && current.down === down ? current : { up, down }));
   }, []);
 
+  const pin = useCallback(() => {
+    const node = ref.current;
+    if (!node) return;
+    pinningRef.current = true;
+    node.scrollTop = node.scrollHeight;
+    lastTopRef.current = node.scrollTop;
+    if (pinClearRef.current === null) {
+      pinClearRef.current = window.requestAnimationFrame(() => {
+        pinClearRef.current = null;
+        pinningRef.current = false;
+      });
+    }
+  }, []);
+
   // Follow through one rAF at a time: content growth resizes the inner column
   // (ResizeObserver) and the callback writes scrollTop only when this body is
   // still following, so a stream chunk never measures the DOM per token.
@@ -120,11 +137,10 @@ function ProcessBody({
     if (frameRef.current !== null) return;
     frameRef.current = window.requestAnimationFrame(() => {
       frameRef.current = null;
-      const node = ref.current;
-      if (node && followRef.current) node.scrollTop = node.scrollHeight;
+      if (followRef.current) pin();
       measure();
     });
-  }, [measure]);
+  }, [measure, pin]);
 
   useEffect(() => {
     followRef.current = follow;
@@ -136,7 +152,10 @@ function ProcessBody({
     schedule();
     const inner = innerRef.current;
     if (!inner || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(schedule);
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) pin();
+      measure();
+    });
     observer.observe(inner);
     return () => {
       observer.disconnect();
@@ -144,8 +163,30 @@ function ProcessBody({
         window.cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
       }
+      if (pinClearRef.current !== null) {
+        window.cancelAnimationFrame(pinClearRef.current);
+        pinClearRef.current = null;
+      }
     };
-  }, [open, schedule]);
+  }, [open, schedule, pin, measure]);
+
+  const handleScroll = () => {
+    const node = ref.current;
+    if (!node) return;
+    if (pinningRef.current) {
+      pinningRef.current = false;
+      return;
+    }
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+    const previousTop = lastTopRef.current;
+    lastTopRef.current = node.scrollTop;
+    if (distance <= 4) {
+      if (follow) followRef.current = true;
+    } else if (node.scrollTop < previousTop) {
+      followRef.current = false;
+    }
+    measure();
+  };
 
   const classes = [
     "process",
@@ -157,7 +198,7 @@ function ProcessBody({
     .join(" ");
 
   return (
-    <div ref={ref} className={classes} hidden={!open} onScroll={measure}>
+    <div ref={ref} className={classes} hidden={!open} onScroll={handleScroll}>
       <div ref={innerRef} className="process-group-body-inner">
         {children}
       </div>

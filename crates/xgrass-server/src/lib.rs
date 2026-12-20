@@ -23,6 +23,8 @@ pub struct ServerOptions {
     pub bind: Option<IpAddr>,
     pub data_dir: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
+    pub admin_dir: Option<PathBuf>,
+    pub admin_hosts: Option<Vec<String>>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub frp: Option<FrpServerConfig>,
@@ -58,6 +60,27 @@ pub fn default_ui_dir() -> Option<PathBuf> {
         return Some(local);
     }
     let cwd = std::env::current_dir().ok()?.join("ui/dist");
+    if cwd.is_dir() {
+        Some(cwd)
+    } else {
+        None
+    }
+}
+
+pub fn default_admin_dir() -> Option<PathBuf> {
+    if let Ok(value) = std::env::var("XGRASS_ADMIN_DIR") {
+        if !value.trim().is_empty() {
+            let path = PathBuf::from(value.trim());
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../admin/dist");
+    if local.is_dir() {
+        return Some(local);
+    }
+    let cwd = std::env::current_dir().ok()?.join("admin/dist");
     if cwd.is_dir() {
         Some(cwd)
     } else {
@@ -139,7 +162,13 @@ pub async fn start_server_with_store(
         .clone()
         .unwrap_or_else(FrpServerConfig::from_env);
     let ui_dir = options.ui_dir.clone().or_else(default_ui_dir);
-    let state = ServerState::new(store, frp, ui_dir);
+    let mut state = ServerState::new(store, frp, ui_dir);
+    if let Some(admin_dir) = options.admin_dir.clone() {
+        state.admin_dir = Some(admin_dir);
+    }
+    if let Some(admin_hosts) = options.admin_hosts.clone() {
+        state.admin_hosts = Arc::new(admin_hosts);
+    }
 
     let tls_cert = options.tls_cert.clone().or_else(|| {
         std::env::var("XGRASS_SERVER_TLS_CERT")

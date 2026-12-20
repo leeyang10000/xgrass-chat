@@ -1,8 +1,9 @@
 name: Publish server images
 
 # Manual publish/deploy only. Actions -> Publish server images -> Run workflow.
-# Publish builds and pushes three Chat images to Aliyun ACR:
-#   xgrass-chat-server, xgrass-frps, xgrass-harness
+# Publish builds and pushes two Chat images to Aliyun ACR:
+#   xgrass-chat-server, xgrass-frps
+# The node Harness image is no longer built or published from this repository.
 # It never uses or overwrites the mp repository image xgrass-server.
 # Run manual CI for the same commit SHA first; publishing does not reuse CI images.
 on:
@@ -39,7 +40,6 @@ jobs:
       sha7: ${{ steps.validate.outputs.sha7 }}
       server_digest: ${{ steps.build_server.outputs.digest }}
       frps_digest: ${{ steps.build_frps.outputs.digest }}
-      harness_digest: ${{ steps.build_harness.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,7 +71,7 @@ jobs:
           {
             echo "tag=$tag"
             echo "sha7=$sha7"
-            for spec in "server:xgrass-chat-server" "frps:xgrass-frps" "harness:xgrass-harness"; do
+            for spec in "server:xgrass-chat-server" "frps:xgrass-frps"; do
               key="${spec%%:*}"
               repo="${spec#*:}"
               printf '%s_tags<<EOF\n' "$key"
@@ -129,24 +129,6 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Build and push xgrass-harness
-        id: build_harness
-        continue-on-error: true
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.harness
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.validate.outputs.harness_tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=publish-xgrass-harness
-          cache-to: type=gha,mode=max,scope=publish-xgrass-harness
-          provenance: false
-          sbom: false
-
       - name: Record publish results
         if: always()
         shell: bash
@@ -159,8 +141,6 @@ jobs:
           SERVER_DIGEST: ${{ steps.build_server.outputs.digest }}
           FRPS_OUTCOME: ${{ steps.build_frps.outcome }}
           FRPS_DIGEST: ${{ steps.build_frps.outputs.digest }}
-          HARNESS_OUTCOME: ${{ steps.build_harness.outcome }}
-          HARNESS_DIGEST: ${{ steps.build_harness.outputs.digest }}
           DEPLOY_REQUESTED: ${{ inputs.deploy }}
         run: |
           {
@@ -188,10 +168,9 @@ jobs:
               }
               record_image xgrass-chat-server "$SERVER_OUTCOME" "$SERVER_DIGEST"
               record_image xgrass-frps "$FRPS_OUTCOME" "$FRPS_DIGEST"
-              record_image xgrass-harness "$HARNESS_OUTCOME" "$HARNESS_DIGEST"
             fi
             if [ "$DEPLOY_REQUESTED" = "true" ]; then
-              echo "Deployment runs only when all three pushes succeed; otherwise it is skipped."
+              echo "Deployment runs only when both pushes succeed; otherwise it is skipped."
             else
               echo "Deploy was not requested (deploy=false); no deploy credentials are used and no server changes are made."
             fi
@@ -206,8 +185,6 @@ jobs:
           SERVER_DIGEST: ${{ steps.build_server.outputs.digest }}
           FRPS_OUTCOME: ${{ steps.build_frps.outcome }}
           FRPS_DIGEST: ${{ steps.build_frps.outputs.digest }}
-          HARNESS_OUTCOME: ${{ steps.build_harness.outcome }}
-          HARNESS_DIGEST: ${{ steps.build_harness.outputs.digest }}
         run: |
           set -euo pipefail
           [ "$VALIDATE_OUTCOME" = "success" ] || { echo "Tag validation did not succeed." >&2; exit 1; }
@@ -226,7 +203,6 @@ jobs:
           }
           check_push xgrass-chat-server "$SERVER_OUTCOME" "$SERVER_DIGEST" || status=1
           check_push xgrass-frps "$FRPS_OUTCOME" "$FRPS_DIGEST" || status=1
-          check_push xgrass-harness "$HARNESS_OUTCOME" "$HARNESS_DIGEST" || status=1
           exit "$status"
 
   deploy:
@@ -776,6 +752,9 @@ jobs:
               edge_expect chat.example.com / 200 '<div id="root">' || return 1
               edge_expect chat.example.com /v1/auth/me 401 '"code"' || return 1
               edge_expect chat.example.com /health 404 '' || return 1
+              edge_expect chat-admin.example.com / 200 '<div id="root">' || return 1
+              edge_expect chat-admin.example.com /v1/auth/me 401 '"code"' || return 1
+              edge_expect chat-admin.example.com /health 404 '' || return 1
               edge_expect chat-server.example.com /v1/auth/me 401 '"code"' || return 1
               edge_expect chat-server.example.com / 404 '' || return 1
               edge_expect mp.example.com /healthz 200 '' || return 1
@@ -789,7 +768,7 @@ jobs:
               if verify_edge_once; then edge_ok=1; break; fi
               sleep 2
             done
-            [ "$edge_ok" = 1 ] || fail_now "shared edge verification failed for chat web/api or mp/admin"
+            [ "$edge_ok" = 1 ] || fail_now "shared edge verification failed for chat web/admin/api or mp/admin"
 
             STAGE="finalize"
             {
@@ -826,7 +805,7 @@ jobs:
             echo "- File upload: \`${UPLOAD_OUTCOME:-skipped}\`"
             echo "- Deploy step: \`${DEPLOY_OUTCOME:-skipped}\`"
             if [ "$DEPLOY_OUTCOME" = "success" ]; then
-              echo "- Result: deployed \`${IMAGE_PREFIX}/xgrass-chat-server:${SHA7}\` and updated shared edge \`sites/chat.caddy\`."
+              echo "- Result: deployed \`${IMAGE_PREFIX}/xgrass-chat-server:${SHA7}\` and updated shared edge \`sites/chat.caddy\` (chat + chat-admin + chat-server sites)."
             else
               echo "- Result: deployment did not complete successfully. See the deploy step log for the failed stage, rollback result and backup directory under \`/root/xgrass-chat/.deploy/backups\`."
             fi
