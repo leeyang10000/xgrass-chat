@@ -1371,24 +1371,6 @@ export function ConnectionPanel({
                   />
                 </div>
               </label>
-              {authMode === "register" ? (
-                <label className="connection-field">
-                  <span>{L("邀请码（必填）", "Invite code (required)")}</span>
-                  <div className="connection-input-wrap">
-                    <Ticket className="connection-input-icon" size={16} />
-                    <input
-                      className="connection-input"
-                      value={inviteCode}
-                      onChange={(event) => setInviteCode(event.target.value)}
-                      placeholder="XG-XXXXXXXX"
-                      autoComplete="off"
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") void submitAuth();
-                      }}
-                    />
-                  </div>
-                </label>
-              ) : null}
               <label className="connection-field">
                 <span>{L("密码（至少 8 位）", "Password (8+ chars)")}</span>
                 <div className="connection-input-wrap">
@@ -1414,6 +1396,24 @@ export function ConnectionPanel({
                   </button>
                 </div>
               </label>
+              {authMode === "register" ? (
+                <label className="connection-field">
+                  <span>{L("邀请码（必填）", "Invite code (required)")}</span>
+                  <div className="connection-input-wrap">
+                    <Ticket className="connection-input-icon" size={16} />
+                    <input
+                      className="connection-input"
+                      value={inviteCode}
+                      onChange={(event) => setInviteCode(event.target.value)}
+                      placeholder="XG-XXXXXXXX"
+                      autoComplete="off"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void submitAuth();
+                      }}
+                    />
+                  </div>
+                </label>
+              ) : null}
               <div className="connection-row">
                 <button
                   type="button"
