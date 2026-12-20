@@ -25,6 +25,7 @@ import {
 } from "../lib/chatFont";
 import type { ChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { PALETTES } from "../lib/palettes";
 import type { PaletteId } from "../lib/palettes";
 import { isAppearanceTransitioning, useTheme } from "../lib/theme";
@@ -112,26 +113,9 @@ export function SettingsDialog({
     return () => document.removeEventListener("keydown", handleKey);
   }, [open, onOpenChange]);
 
-  // Flatten titlebar stacking and strip native drag regions: WebView2 keeps a
-  // compositor hole for `data-tauri-drag-region` that a sibling overlay cannot
-  // paint over. Restoring the attributes brings window dragging back.
-  useEffect(() => {
-    if (!open) return;
-    const root = document.documentElement;
-    root.classList.add("dialog-open");
-    const dragged = [...document.querySelectorAll("[data-tauri-drag-region]")];
-    for (const node of dragged) {
-      node.removeAttribute("data-tauri-drag-region");
-      (node as HTMLElement).style.setProperty("-webkit-app-region", "no-drag");
-    }
-    return () => {
-      root.classList.remove("dialog-open");
-      for (const node of dragged) {
-        node.setAttribute("data-tauri-drag-region", "");
-        (node as HTMLElement).style.removeProperty("-webkit-app-region");
-      }
-    };
-  }, [open]);
+  // Flatten titlebar stacking and strip native drag regions so the dialog and
+  // full-screen previews can paint over the Tauri titlebar.
+  useDialogChrome(open);
 
   if (!open) return null;
 
@@ -308,7 +292,7 @@ export function SettingsDialog({
         </div>
       </div>
     </div>,
-    document.querySelector(".app") ?? document.body,
+    dialogPortalTarget(),
   );
 }
 

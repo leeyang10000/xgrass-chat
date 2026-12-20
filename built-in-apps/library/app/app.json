@@ -1,8 +1,14 @@
 {
   "id": "library",
   "name": "Library",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Built-in Library: shared knowledge-base documents and cross-task delivered artifacts. Workers manage documents through the existing KB tools; the library host MCP only focuses the panel.",
+  "i18n": {
+    "zh": {
+      "name": "资料库",
+      "description": "内置资料库：共享知识库文档与跨任务交付的产物。Worker 通过现有知识库工具管理文档；library 宿主 MCP 仅用于聚焦面板。"
+    }
+  },
   "channel": "release",
   "icon": "📚",
   "category": "system",

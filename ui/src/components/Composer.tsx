@@ -867,7 +867,7 @@ export function Composer({
             />
           ) : (
             <>
-              <label className="input-wrap">
+              <label className="input-wrap" htmlFor="input">
               <span className="sr-only">{t("composer.message")}</span>
               {files.length > 0 || mentions.length > 0 || quotes.length > 0 ? (
                 <span className="input-chips">

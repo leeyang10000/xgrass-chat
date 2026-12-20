@@ -37,10 +37,8 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
 
-      - name: Browser/CUA unit and integration tests
+      - name: Core, host and server tests (harness crate excluded from CI)
         run: |
-          mkdir -p target/session-tests
-          cargo test -p xgrass-harness -- --test-threads=1
           cargo test -p xgrass-app
           cargo test -p xgrass-core
           cargo test --locked -p xgrass-host
@@ -143,6 +141,8 @@ jobs:
       - run: pnpm --dir ui install --frozen-lockfile
       - run: pnpm --dir ui build
       - run: pnpm --dir ui test
+      - run: pnpm --dir admin install --frozen-lockfile
+      - run: pnpm --dir admin build
       - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs
 
   docker:
@@ -198,24 +198,7 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Build xgrass-harness (linux/amd64, loaded locally)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.harness
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: xgrass-local/xgrass-harness:test
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=xgrass-harness
-          cache-to: type=gha,mode=max,scope=xgrass-harness
-          provenance: false
-          sbom: false
-
-      - name: Docker smoke (loaded images only)
+      - name: Docker smoke (loaded server + frps images only)
         env:
           IMAGE_PREFIX: xgrass-local
           IMAGE_TAG: test

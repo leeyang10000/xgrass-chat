@@ -23,14 +23,17 @@ import {
 import type { AppDiagnostic, AppSummary } from "../types";
 import {
   appCategories,
+  appCategoryText,
   appEmojiIcon,
   appExportable,
   appStatusKey,
   appUninstallable,
   filterApps,
   isDevApp,
+  localizedAppText,
 } from "../apps";
 import { useLocale } from "../lib/locale";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { fileToBase64, transport } from "../transport";
 
 export interface AppsLaunchpadProps {
@@ -76,7 +79,7 @@ export function AppsLaunchpad({
   onReload,
   onOpenApp,
 }: AppsLaunchpadProps) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -105,23 +108,7 @@ export function AppsLaunchpad({
     setPendingImport(null);
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const root = document.documentElement;
-    root.classList.add("dialog-open");
-    const dragged = [...document.querySelectorAll("[data-tauri-drag-region]")];
-    for (const node of dragged) {
-      node.removeAttribute("data-tauri-drag-region");
-      (node as HTMLElement).style.setProperty("-webkit-app-region", "no-drag");
-    }
-    return () => {
-      root.classList.remove("dialog-open");
-      for (const node of dragged) {
-        node.setAttribute("data-tauri-drag-region", "");
-        (node as HTMLElement).style.removeProperty("-webkit-app-region");
-      }
-    };
-  }, [open]);
+  useDialogChrome(open);
 
   useEffect(() => {
     if (!open) return;
@@ -367,7 +354,7 @@ export function AppsLaunchpad({
                 data-active={category === entry || undefined}
                 onClick={() => setCategory(entry)}
               >
-                {entry === "other" ? t("apps.categoryOther") : entry}
+                {appCategoryText(entry, t)}
               </button>
             ))}
           </div>
@@ -506,8 +493,9 @@ export function AppsLaunchpad({
                 const running = app.status === "running";
                 const glyph = glyphFor(app);
                 const busy = busyKey === app.key;
-                const description =
-                  app.description || t("apps.emptyDescription");
+                const localized = localizedAppText(app, locale);
+                const name = localized.name;
+                const description = localized.description || t("apps.emptyDescription");
                 return (
                   <article
                     key={app.key}
@@ -519,15 +507,15 @@ export function AppsLaunchpad({
                       type="button"
                       className="app-card-icon"
                       onClick={() => onOpenApp(app.key)}
-                      aria-label={t("apps.openApp", { name: app.name })}
-                      title={t("apps.openApp", { name: app.name })}
+                      aria-label={t("apps.openApp", { name })}
+                      title={t("apps.openApp", { name })}
                     >
                       {glyph ?? <Puzzle size={22} strokeWidth={1.6} aria-hidden="true" />}
                     </button>
                     <div className="app-card-main">
                       <div className="app-card-title-row">
-                        <span className="app-card-name" title={app.name}>
-                          {app.name}
+                        <span className="app-card-name" title={name}>
+                          {name}
                         </span>
                         {dev ? (
                           <span
@@ -545,9 +533,7 @@ export function AppsLaunchpad({
                         </span>
                         {app.category ? (
                           <span className="app-category-pill">
-                            {app.category === "other"
-                              ? t("apps.categoryOther")
-                              : app.category}
+                            {appCategoryText(app.category, t)}
                           </span>
                         ) : null}
                       </div>
@@ -680,6 +666,6 @@ export function AppsLaunchpad({
         ) : null}
       </div>
     </div>,
-    document.body,
+    dialogPortalTarget(),
   );
 }

@@ -14,6 +14,7 @@ import type {
 import { historyToEntries, workspaceChangesFromRecord } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import {
   TranscriptPreferencesProvider,
   usePresentationPolicy,
@@ -116,6 +117,7 @@ export function TaskPreview({
   onClose: () => void;
 }) {
   const { t } = useLocale();
+  useDialogChrome(true);
   const presentationPolicy = usePresentationPolicy();
   const [payload, setPayload] = useState<TaskPreviewPayload | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -670,6 +672,6 @@ export function TaskPreview({
         </div>
       </div>
     </div>,
-    document.body,
+    dialogPortalTarget(),
   );
 }

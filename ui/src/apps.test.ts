@@ -8,6 +8,7 @@ import {
   TASKS_ACTIVE_MESSAGE,
   acceptTasksFocusSeq,
   appCategories,
+  appCategoryText,
   appEmojiIcon,
   appExportable,
   appPlatformReducer,
@@ -27,6 +28,7 @@ import {
   isBuiltinSkill,
   isDevApp,
   isMultiInstanceApp,
+  localizedAppText,
   mergeAppMessages,
   normalizeAppMessages,
   normalizeAppSplitRatio,
@@ -45,6 +47,7 @@ import { addAppMessage, addAppMessageEntry, newAssistant } from "./turns.ts";
 import { historyToEntries } from "./history.ts";
 import { zh } from "./locale/zh.ts";
 import { en } from "./locale/en.ts";
+import { translate } from "./locale/translate.ts";
 import type {
   AppListPayload,
   AppMessageRecord,
@@ -1047,4 +1050,40 @@ test("every apps locale key exists in both dictionaries with real copy", () => {
     (zh as Record<string, string>)["apps.uninstallPurge"],
     "同时永久删除 data/ 目录（不可恢复）",
   );
+});
+
+test("app category keys use host locale while app.json i18n localizes names and search", () => {
+  const t = translate.bind(null, "zh") as (key: string) => string;
+  assert.equal(appCategoryText("system", t), "系统");
+  assert.equal(appCategoryText("other", t), "其他");
+  assert.equal(appCategoryText("", t), "其他");
+  assert.equal(appCategoryText("custom-key", t), "custom-key");
+  assert.equal(
+    (en as Record<string, string>)["apps.category.system"],
+    "System",
+  );
+
+  const browser = summary("release:browser", {
+    name: "Browser",
+    description: "Built-in Browser",
+    i18n: {
+      zh: { name: "浏览器", description: "内置浏览器" },
+    },
+  });
+  assert.deepEqual(localizedAppText(browser, "zh"), {
+    name: "浏览器",
+    description: "内置浏览器",
+  });
+  assert.deepEqual(localizedAppText(browser, "en"), {
+    name: "Browser",
+    description: "Built-in Browser",
+  });
+  assert.deepEqual(localizedAppText({ ...browser, i18n: null }, "zh"), {
+    name: "Browser",
+    description: "Built-in Browser",
+  });
+  // Search matches both the default English and localized names/descriptions.
+  assert.equal(filterApps([browser], "browser", "").length, 1);
+  assert.equal(filterApps([browser], "浏览器", "").length, 1);
+  assert.equal(filterApps([browser], "内置", "").length, 1);
 });

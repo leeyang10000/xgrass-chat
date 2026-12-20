@@ -6,6 +6,7 @@ import {
   appEmojiIcon,
   gatewayOriginFromUrl,
   isDevApp,
+  localizedAppText,
   parseTasksPreviewMessage,
   splitRatioForKey,
   splitRatioFromPointer,
@@ -29,6 +30,8 @@ export interface AppPaneProps {
   records: AppTabRecord[];
   /** Selected instanceId (not app.key): every instance keeps its own tab. */
   selectedKey: string | null;
+  /** Hidden keeps the aside and all iframes mounted for instant re-show. */
+  visible?: boolean;
   /** Host-side cache of public worker-tool activity keyed by app.key. */
   activity?: Record<string, AppActivityCache>;
   /** Split ratio 0.25–0.75; the chat column keeps the remainder. */
@@ -99,6 +102,7 @@ function activityDetailText(
 export function AppPane({
   records,
   selectedKey,
+  visible = true,
   activity,
   ratio,
   onRatioChange,
@@ -108,7 +112,7 @@ export function AppPane({
   onRefresh,
   onOpenTaskPreview,
 }: AppPaneProps) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const wrapRef = useRef<HTMLElement>(null);
   const dragRectRef = useRef<{
     left: number;
@@ -313,8 +317,12 @@ export function AppPane({
     <aside
       ref={wrapRef}
       className="app-pane-wrap"
+      data-hidden={visible ? undefined : "true"}
       data-dragging={dragging || undefined}
-      style={{ width: `${Math.round(ratio * 1000) / 10}%` }}
+      style={{
+        width: `${Math.round(ratio * 1000) / 10}%`,
+        display: visible ? undefined : "none",
+      }}
     >
       <div
         className="app-pane-resizer"
@@ -343,6 +351,7 @@ export function AppPane({
               const selected = instanceId === selectedKey;
               const dev = isDevApp(record.app);
               const glyph = appEmojiIcon(record.app.icon);
+              const appName = localizedAppText(record.app, locale).name;
               return (
                 <div
                   key={instanceId}
@@ -355,7 +364,7 @@ export function AppPane({
                     role="tab"
                     aria-selected={selected}
                     className="app-pane-tab-main"
-                    title={t("apps.switchTo", { name: record.app.name })}
+                    title={t("apps.switchTo", { name: appName })}
                     onClick={() => onSelect(instanceId)}
                   >
                     <span className="app-pane-tab-icon" aria-hidden="true">
@@ -365,9 +374,9 @@ export function AppPane({
                     </span>
                     <span
                       className="app-pane-tab-name"
-                      title={record.app.name}
+                      title={appName}
                     >
-                      {record.app.name}
+                      {appName}
                     </span>
                     {dev ? (
                       <span
@@ -392,9 +401,9 @@ export function AppPane({
                     type="button"
                     className="app-pane-tab-close"
                     aria-label={t("apps.closeTab", {
-                      name: record.app.name,
+                      name: appName,
                     })}
-                    title={t("apps.closeTab", { name: record.app.name })}
+                    title={t("apps.closeTab", { name: appName })}
                     onClick={(event) => {
                       event.stopPropagation();
                       onCloseTab(instanceId);
@@ -469,7 +478,9 @@ export function AppPane({
                     ? resolveNodeUrl(record.launch_url)
                     : resolveNodeUrl(record.url)
                 }
-                title={t("apps.frameTitle", { name: record.app.name })}
+                title={t("apps.frameTitle", {
+                  name: localizedAppText(record.app, locale).name,
+                })}
                 sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
                 referrerPolicy="no-referrer"
                 onLoad={() =>

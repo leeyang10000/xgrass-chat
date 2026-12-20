@@ -87,6 +87,11 @@ export interface AppSummary {
   name: string;
   version: string;
   description: string;
+  /** Optional per-locale display name/description from app.json. */
+  i18n?: Record<
+    string,
+    { name?: string | null; description?: string | null }
+  > | null;
   icon?: string | null;
   category?: string | null;
   channel: AppChannel;

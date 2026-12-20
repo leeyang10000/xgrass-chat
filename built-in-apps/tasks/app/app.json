@@ -1,8 +1,14 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Built-in read-only Tasks: cross-session task board and SVG mind map with todo progress. Workers can only ask the host to focus a task; task writes and CRUD stay in the existing task model.",
+  "i18n": {
+    "zh": {
+      "name": "任务",
+      "description": "内置只读任务视图：跨会话任务看板与带待办进度的 SVG 思维导图。Worker 只能请求宿主聚焦任务；任务写入与增删改仍走现有任务模型。"
+    }
+  },
   "channel": "release",
   "icon": "✅",
   "category": "system",

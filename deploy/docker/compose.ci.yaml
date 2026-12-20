@@ -13,6 +13,7 @@ services:
         condition: service_healthy
     environment:
       CHAT_WEB_SITE: http://chat.xgrass.top
+      CHAT_ADMIN_SITE: http://chat-admin.xgrass.top
       CHAT_API_SITE: http://chat-server.xgrass.top
       CHAT_UPSTREAM: server:3100
     volumes:

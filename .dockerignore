@@ -16,6 +16,7 @@ target
 node_modules
 **/node_modules
 ui/dist
+admin/dist
 src-tauri/target
 src-tauri/gen
 src-tauri/binaries

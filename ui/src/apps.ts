@@ -111,6 +111,35 @@ export function appCategoryLabel(category: string | null | undefined): string {
   return trimmed ? trimmed : "other";
 }
 
+/**
+ * Host category key translated through `apps.category.{key}`. Known categories
+ * translate; unknown keys keep their original literal text.
+ */
+export function appCategoryText(
+  category: string | null | undefined,
+  t: (key: string) => string,
+): string {
+  const trimmed = category?.trim();
+  if (!trimmed || trimmed === "other") return t("apps.categoryOther");
+  const key = `apps.category.${trimmed}`;
+  const translated = t(key);
+  return translated === key ? trimmed : translated;
+}
+
+/** Display name/description from app.json i18n[locale], falling back to top level. */
+export function localizedAppText(
+  app: Pick<AppSummary, "name" | "description" | "i18n">,
+  locale: string,
+): { name: string; description: string } {
+  const entry = app.i18n?.[locale];
+  const name = entry?.name?.trim();
+  const description = entry?.description?.trim();
+  return {
+    name: name || app.name,
+    description: description || app.description,
+  };
+}
+
 export function appStatusKey(status: AppSummary["status"]): string {
   switch (status) {
     case "running":
@@ -165,7 +194,11 @@ export function filterApps(
       if (own !== category) return false;
     }
     if (!needle) return true;
-    return [app.name, app.id, app.description, app.category ?? "", app.key]
+    const localized = Object.values(app.i18n ?? {}).flatMap((entry) => [
+      entry?.name ?? "",
+      entry?.description ?? "",
+    ]);
+    return [app.name, app.id, app.description, ...localized, app.category ?? "", app.key]
       .join("\n")
       .toLowerCase()
       .includes(needle);

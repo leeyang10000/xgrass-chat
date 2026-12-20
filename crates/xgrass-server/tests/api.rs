@@ -111,17 +111,73 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             assert_eq!(body(response).await["code"], "not_found");
         }
 
+        // Registration is invite-only: missing/invalid/exhausted codes fail.
+        let bulk_invite = server
+            .state
+            .store
+            .create_invite(None, 10, None, Some("bulk"))
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "nopin@example.com", "password": "password-one-123", "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "invite_required");
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "nopin2@example.com", "password": "password-one-123", "invite_code": "XG-NOPE0000", "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "invite_invalid");
+        let one_shot = server
+            .state
+            .store
+            .create_invite(None, 1, None, Some("one-shot"))
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "oneshot@example.com", "password": "password-one-123", "invite_code": one_shot.code, "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "oneshot2@example.com", "password": "password-one-123", "invite_code": one_shot.code, "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "invite_exhausted");
+        let invites = server.state.store.list_invites().await.unwrap();
+        let listed = invites
+            .iter()
+            .find(|invite| invite.code == one_shot.code)
+            .expect("one-shot invite listed");
+        assert_eq!(listed.used_count, 1);
+        let listed_bulk = invites
+            .iter()
+            .find(|invite| invite.code == bulk_invite.code)
+            .expect("bulk invite listed");
+        assert_eq!(listed_bulk.used_count, 0);
+
         // Registration validation, desktop bearer session.
         let response = http
             .post(format!("{base}/v1/auth/register"))
-            .json(&json!({"email": "not-an-email", "password": "password-one", "client": "desktop"}))
+            .json(&json!({"email": "not-an-email", "password": "password-one", "invite_code": bulk_invite.code, "client": "desktop"}))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 400);
         let response = http
             .post(format!("{base}/v1/auth/register"))
-            .json(&json!({"email": "a@example.com", "password": "short", "client": "desktop"}))
+            .json(&json!({"email": "a@example.com", "password": "short", "invite_code": bulk_invite.code, "client": "desktop"}))
             .send()
             .await
             .unwrap();
@@ -129,7 +185,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         let response = http
             .post(format!("{base}/v1/auth/register"))
             .json(
-                &json!({"email": "a@example.com", "password": "password-one-123", "client": "desktop"}),
+                &json!({"email": "a@example.com", "password": "password-one-123", "invite_code": bulk_invite.code, "client": "desktop"}),
             )
             .send()
             .await
@@ -139,11 +195,12 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         let token_a = reg_a["token"].as_str().unwrap().to_string();
         assert!(token_a.starts_with("xs_"));
         let user_a = reg_a["user"]["id"].as_str().unwrap().to_string();
+        assert_eq!(reg_a["user"]["role"], "user");
         // Duplicate registration conflicts.
         let response = http
             .post(format!("{base}/v1/auth/register"))
             .json(
-                &json!({"email": "A@example.com", "password": "password-one-123", "client": "desktop"}),
+                &json!({"email": "A@example.com", "password": "password-one-123", "invite_code": bulk_invite.code, "client": "desktop"}),
             )
             .send()
             .await
@@ -154,7 +211,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         let response = http
             .post(format!("{base}/v1/auth/register"))
             .json(
-                &json!({"email": "b@example.com", "password": "password-two-123", "client": "desktop"}),
+                &json!({"email": "b@example.com", "password": "password-two-123", "invite_code": bulk_invite.code, "client": "desktop"}),
             )
             .send()
             .await
@@ -170,12 +227,13 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(response.status(), 200);
         let me = body(response).await;
         assert_eq!(me["user"]["email"], "a@example.com");
+        assert_eq!(me["user"]["role"], "user");
         assert_eq!(me["session"]["kind"], "session");
 
         // Login rate limit on a separate account.
         let response = http
             .post(format!("{base}/v1/auth/register"))
-            .json(&json!({"email": "limit@example.com", "password": "password-three-123", "client": "desktop"}))
+            .json(&json!({"email": "limit@example.com", "password": "password-three-123", "invite_code": bulk_invite.code, "client": "desktop"}))
             .send()
             .await
             .unwrap();
@@ -737,12 +795,19 @@ async fn mysql_disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_cla
         assert_eq!(body(response).await["code"], "not_found");
         let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
         assert_eq!(response.status(), 401);
+        let invite = server
+            .state
+            .store
+            .create_invite(None, 1, None, None)
+            .await
+            .unwrap();
         let response = http
             .post(format!("{base}/v1/auth/register"))
-            .json(&json!({"email": "frp@example.com", "password": "password-frp-123", "client": "desktop"}))
+            .json(&json!({"email": "frp@example.com", "password": "password-frp-123", "invite_code": invite.code, "client": "desktop"}))
             .send()
             .await
             .unwrap();
+        assert_eq!(response.status(), 200);
         let user_token = body(response).await["token"].as_str().unwrap().to_string();
         let (code, _) = server
             .state
@@ -787,6 +852,336 @@ async fn mysql_disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_cla
         let claimed = body(response).await;
         assert!(claimed["key"]["frp_endpoint"].is_null());
         let _ = claimed;
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_admin_api_invites_stats_users_and_disable() {
+    use xgrass_server::auth::hash_password;
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let server = start_test_server(
+            &db,
+            &temp.path().join("server-data"),
+            None,
+            FrpServerConfig::default(),
+        )
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
+
+        let admin_hash = hash_password("admin-password-123").unwrap();
+        let admin = server
+            .state
+            .store
+            .create_user_with_role("admin@example.com", &admin_hash, "admin")
+            .await
+            .unwrap();
+        assert_eq!(admin.role, "admin");
+
+        // Admin web login issues the cookie session + CSRF token.
+        let response = http
+            .post(format!("{base}/v1/auth/login"))
+            .json(&json!({"email": "admin@example.com", "password": "admin-password-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        let session_cookie = cookies
+            .iter()
+            .find(|c| c.starts_with("xg_session="))
+            .expect("admin session cookie");
+        let session_pair = session_cookie.split(';').next().unwrap().to_string();
+        let csrf_cookie = cookies
+            .iter()
+            .find(|c| c.starts_with("xg_csrf="))
+            .expect("admin csrf cookie");
+        let csrf = csrf_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .trim_start_matches("xg_csrf=")
+            .to_string();
+        let login_body = body(response).await;
+        assert_eq!(login_body["user"]["role"], "admin");
+        assert_eq!(login_body["csrf_token"], csrf);
+
+        // Unauthenticated and non-admin callers are refused.
+        let response = http
+            .get(format!("{base}/v1/admin/stats"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "admin_required");
+        let response = http
+            .get(format!("{base}/v1/admin/stats"))
+            .header("Cookie", &session_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let stats_before = body(response).await;
+        assert_eq!(stats_before["users_total"], 1);
+        assert_eq!(stats_before["users_disabled"], 0);
+        assert_eq!(stats_before["invites_issued"], 0);
+
+        // Create a 2-use invite; CSRF is required for admin writes.
+        let response = http
+            .post(format!("{base}/v1/admin/invites"))
+            .header("Cookie", &session_pair)
+            .json(&json!({"max_uses": 2, "note": "friends"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "csrf_required");
+        let response = http
+            .post(format!("{base}/v1/admin/invites"))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"max_uses": 2, "note": "friends", "expires_at": "2099-01-01T00:00:00Z"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let created = body(response).await;
+        let invite = created["invite"].clone();
+        let invite_id = invite["id"].as_str().unwrap().to_string();
+        let invite_code = invite["code"].as_str().unwrap().to_string();
+        assert!(invite_code.starts_with("XG-"));
+        assert_eq!(invite["max_uses"], 2);
+        assert_eq!(invite["used_count"], 0);
+        assert_eq!(invite["expires_at"], "2099-01-01T00:00:00Z");
+
+        let response = http
+            .get(format!("{base}/v1/admin/invites"))
+            .header("Cookie", &session_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let list = body(response).await;
+        assert_eq!(list["invites"].as_array().unwrap().len(), 1);
+        assert_eq!(list["invites"][0]["code"], invite_code);
+
+        // Register normal users with the invite; uses increment.
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "member@example.com", "password": "member-pass-123", "invite_code": invite_code, "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let member = body(response).await;
+        let member_token = member["token"].as_str().unwrap().to_string();
+        let member_id = member["user"]["id"].as_str().unwrap().to_string();
+        let response = http
+            .get(format!("{base}/v1/admin/invites"))
+            .header("Cookie", &session_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["invites"][0]["used_count"], 1);
+
+        // Normal users and PATs cannot reach admin APIs.
+        let response = http
+            .get(format!("{base}/v1/admin/stats"))
+            .bearer_auth(&member_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "admin_required");
+        let response = http
+            .post(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&member_token)
+            .json(&json!({"name": "admin attempt", "scopes": ["keys:read"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let pat_token = body(response).await["token"].as_str().unwrap().to_string();
+        let response = http
+            .get(format!("{base}/v1/admin/stats"))
+            .bearer_auth(&pat_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+
+        // Stats reflect the new user and invite.
+        let response = http
+            .get(format!("{base}/v1/admin/stats"))
+            .header("Cookie", &session_pair)
+            .send()
+            .await
+            .unwrap();
+        let stats = body(response).await;
+        assert_eq!(stats["users_total"], 2);
+        assert_eq!(stats["users_7d"], 2);
+        assert_eq!(stats["invites_issued"], 1);
+        assert_eq!(stats["invites_used"], 1);
+        assert_eq!(stats["invites_remaining"], 1);
+        assert_eq!(stats["sessions_active"], 2);
+
+        // Users listing + search shows the invite used.
+        let response = http
+            .get(format!("{base}/v1/admin/users?search=member&page=1&page_size=20"))
+            .header("Cookie", &session_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let users = body(response).await;
+        assert_eq!(users["total"], 1);
+        assert_eq!(users["users"][0]["email"], "member@example.com");
+        assert_eq!(users["users"][0]["role"], "user");
+        assert_eq!(users["users"][0]["invite_code"], invite_code);
+        assert!(users["users"][0]["disabled_at"].is_null());
+
+        // Disable revokes sessions and blocks login.
+        let response = http
+            .patch(format!("{base}/v1/admin/users/{member_id}"))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"disabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(body(response).await["user"]["disabled_at"].is_string());
+        let response = http
+            .get(format!("{base}/v1/auth/me"))
+            .bearer_auth(&member_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(format!("{base}/v1/auth/login"))
+            .json(&json!({"email": "member@example.com", "password": "member-pass-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "account_disabled");
+
+        // Enable + promote to admin.
+        let response = http
+            .patch(format!("{base}/v1/admin/users/{member_id}"))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"disabled": false, "role": "admin"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let updated = body(response).await;
+        assert_eq!(updated["user"]["role"], "admin");
+        assert!(updated["user"]["disabled_at"].is_null());
+        let response = http
+            .post(format!("{base}/v1/auth/login"))
+            .json(&json!({"email": "member@example.com", "password": "member-pass-123"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        // Self-disable/demote is rejected.
+        let response = http
+            .patch(format!("{base}/v1/admin/users/{}", admin.id))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({"disabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "cannot_modify_self");
+
+        // Revoking an invite blocks future registrations.
+        let response = http
+            .delete(format!("{base}/v1/admin/invites/{invite_id}"))
+            .header("Cookie", &session_pair)
+            .header("X-CSRF-Token", &csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({"email": "later@example.com", "password": "later-pass-123", "invite_code": invite_code, "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "invite_revoked");
+
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_admin_host_serves_admin_spa_and_chat_host_keeps_ui() {
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui-dist");
+        let admin_dir = temp.path().join("admin-dist");
+        write_ui(&ui_dir);
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::write(
+            admin_dir.join("index.html"),
+            "<!doctype html><div id=\"admin-marker\">admin spa</div>",
+        )
+        .unwrap();
+        let store = Arc::new(
+            ServerStore::open_url(db.url(), &temp.path().join("server-data"))
+                .await
+                .expect("open isolated MySQL store"),
+        );
+        let server = start_server_with_store(
+            ServerOptions {
+                port: Some(0),
+                ui_dir: Some(ui_dir),
+                admin_dir: Some(admin_dir),
+                admin_hosts: Some(vec!["chat-admin.xgrass.top".into()]),
+                frp: Some(FrpServerConfig::default()),
+                ..Default::default()
+            },
+            store,
+        )
+        .await
+        .expect("start server");
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
+        let response = http
+            .get(format!("{base}/some/route"))
+            .header("Host", "chat-admin.xgrass.top")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains("admin-marker"));
+        let response = http
+            .get(format!("{base}/some/route"))
+            .header("Host", "chat.xgrass.top")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains("spa-marker"));
         server.stop().await;
     })
     .await;

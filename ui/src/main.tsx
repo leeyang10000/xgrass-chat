@@ -14,6 +14,18 @@ applyChatFontSize(detectChatFontSize());
 // keep its square viewport.
 if (transport.isTauri) document.documentElement.classList.add("tauri");
 
+// Packaged Tauri releases never expose the WebView default right-click menu
+// (Reload / Inspect). Keep it in `tauri dev` and the web build for debugging.
+if (transport.isTauri && import.meta.env.PROD) {
+  window.addEventListener(
+    "contextmenu",
+    (event) => {
+      event.preventDefault();
+    },
+    true,
+  );
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider>

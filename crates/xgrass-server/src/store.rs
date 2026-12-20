@@ -63,11 +63,30 @@ pub fn random_id(prefix: &str) -> String {
     format!("{prefix}{}", hex_encode(&random_bytes(12)))
 }
 
+/// Human-friendly invite code, for example `XG-7KQ2M9P4` (no 0/O/1/I/L).
+pub fn random_invite_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let bytes = random_bytes(8);
+    let mut suffix = String::with_capacity(8);
+    for byte in bytes {
+        suffix.push(ALPHABET[(byte as usize) % ALPHABET.len()] as char);
+    }
+    format!("XG-{suffix}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
     pub id: String,
     pub email: String,
     pub created_at: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default)]
+    pub disabled_at: Option<String>,
+}
+
+fn default_role() -> String {
+    "user".to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +94,7 @@ pub struct AuthSession {
     pub session_id: String,
     pub user_id: String,
     pub email: String,
+    pub role: String,
     pub kind: String,
     pub scopes: Vec<String>,
     pub csrf_digest: Option<String>,
@@ -149,6 +169,62 @@ pub enum ClaimError {
     Store(String),
 }
 
+#[derive(Debug)]
+pub enum RegisterError {
+    InviteRequired,
+    InviteInvalid,
+    InviteExpired,
+    InviteExhausted,
+    InviteRevoked,
+    EmailTaken,
+    Store(String),
+}
+
+#[derive(Debug)]
+pub enum AdminUserError {
+    NotFound,
+    InvalidRole,
+    Store(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteCode {
+    pub id: String,
+    pub code: String,
+    pub max_uses: i64,
+    pub used_count: i64,
+    pub expires_at: Option<String>,
+    pub note: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: String,
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminUser {
+    pub id: String,
+    pub email: String,
+    pub role: String,
+    pub created_at: String,
+    pub disabled_at: Option<String>,
+    pub invite_code_id: Option<String>,
+    pub invite_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminStats {
+    pub users_total: i64,
+    pub users_7d: i64,
+    pub users_30d: i64,
+    pub users_disabled: i64,
+    pub sessions_active: i64,
+    pub harnesses: i64,
+    pub claimed_keys: i64,
+    pub invites_issued: i64,
+    pub invites_used: i64,
+    pub invites_remaining: i64,
+}
+
 pub struct ServerStore {
     pool: MySqlPool,
     master_key: [u8; 32],
@@ -219,16 +295,30 @@ impl ServerStore {
     // ------------------------------------------------------------- accounts
 
     pub async fn create_user(&self, email: &str, password_hash: &str) -> Result<User, String> {
+        self.create_user_with_role(email, password_hash, "user").await
+    }
+
+    pub async fn create_user_with_role(
+        &self,
+        email: &str,
+        password_hash: &str,
+        role: &str,
+    ) -> Result<User, String> {
         let email = normalize_email(email)?;
+        let role = match role {
+            "admin" => "admin",
+            _ => "user",
+        };
         let id = random_id("usr_");
         let created_at = now_utc();
         let result = sqlx::query(
-            "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO users (id, email, password_hash, created_at, role, disabled_at, invite_code_id) VALUES (?, ?, ?, ?, ?, NULL, NULL)",
         )
         .bind(&id)
         .bind(&email)
         .bind(password_hash)
         .bind(&created_at)
+        .bind(role)
         .execute(&self.pool)
         .await;
         match result {
@@ -236,6 +326,8 @@ impl ServerStore {
                 id,
                 email,
                 created_at,
+                role: role.to_string(),
+                disabled_at: None,
             }),
             Err(error) if is_duplicate_for(&error, "uq_users_email") => {
                 Err("email_taken: an account with this email already exists".into())
@@ -244,39 +336,106 @@ impl ServerStore {
         }
     }
 
+    pub async fn register_with_invite(
+        &self,
+        email: &str,
+        password_hash: &str,
+        invite_code: &str,
+    ) -> Result<User, RegisterError> {
+        let code = invite_code.trim().to_ascii_uppercase();
+        if code.is_empty() {
+            return Err(RegisterError::InviteRequired);
+        }
+        let email = normalize_email(email).map_err(RegisterError::Store)?;
+        let id = random_id("usr_");
+        let created_at = now_utc();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut tx = match self.pool.begin().await {
+                Ok(tx) => tx,
+                Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(_) => {
+                    return Err(RegisterError::Store(
+                        "begin registration transaction failed".into(),
+                    ))
+                }
+            };
+            match register_with_invite_tx(&mut tx, &id, &email, password_hash, &code, &created_at)
+                .await
+            {
+                Ok(user) => match tx.commit().await {
+                    Ok(()) => return Ok(user),
+                    Err(_) => return Err(RegisterError::Store("commit registration failed".into())),
+                },
+                Err(TxErr::Domain(error)) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+                Err(TxErr::Db(error))
+                    if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS =>
+                {
+                    let _ = tx.rollback().await;
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(TxErr::Db(_)) => {
+                    let _ = tx.rollback().await;
+                    return Err(RegisterError::Store("register user failed".into()));
+                }
+            }
+        }
+    }
+
     pub async fn find_user_by_email(&self, email: &str) -> Result<Option<(User, String)>, String> {
         let email = email.trim().to_ascii_lowercase();
-        let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT CONVERT(id USING utf8mb4), CONVERT(email USING utf8mb4), password_hash, created_at FROM users WHERE email = ?",
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT CONVERT(id USING utf8mb4), CONVERT(email USING utf8mb4), password_hash, created_at, role, disabled_at FROM users WHERE email = ?",
         )
         .bind(&email)
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| "lookup user failed".to_string())?;
-        Ok(row.map(|(id, email, password_hash, created_at)| {
-            (
-                User {
-                    id,
-                    email,
-                    created_at,
-                },
-                password_hash,
-            )
-        }))
+        Ok(row.map(
+            |(id, email, password_hash, created_at, role, disabled_at)| {
+                (
+                    User {
+                        id,
+                        email,
+                        created_at,
+                        role,
+                        disabled_at,
+                    },
+                    password_hash,
+                )
+            },
+        ))
     }
 
     pub async fn get_user(&self, id: &str) -> Result<Option<User>, String> {
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT CONVERT(id USING utf8mb4), CONVERT(email USING utf8mb4), created_at FROM users WHERE id = ?",
+        let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT CONVERT(id USING utf8mb4), CONVERT(email USING utf8mb4), created_at, role, disabled_at FROM users WHERE id = ?",
         )
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|_| "lookup user failed".to_string())?;
-        Ok(row.map(|(id, email, created_at)| User {
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| "lookup user failed".to_string())?;
+        Ok(row.map(|(id, email, created_at, role, disabled_at)| User {
             id,
             email,
             created_at,
+            role,
+            disabled_at,
         }))
     }
 
@@ -326,11 +485,12 @@ impl ServerStore {
             String,
             String,
             String,
+            String,
             Option<String>,
             String,
             String,
         )> = sqlx::query_as(
-            "SELECT CONVERT(s.id USING utf8mb4), CONVERT(s.user_id USING utf8mb4), CONVERT(u.email USING utf8mb4), s.kind, s.scopes, CONVERT(s.csrf_digest USING utf8mb4), s.expires_at, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = ? AND s.revoked_at IS NULL AND s.expires_at > ?",
+            "SELECT CONVERT(s.id USING utf8mb4), CONVERT(s.user_id USING utf8mb4), CONVERT(u.email USING utf8mb4), u.role, s.kind, s.scopes, CONVERT(s.csrf_digest USING utf8mb4), s.expires_at, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND u.disabled_at IS NULL",
         )
         .bind(&digest)
         .bind(&now)
@@ -341,6 +501,7 @@ impl ServerStore {
             session_id,
             user_id,
             email,
+            role,
             kind,
             scopes_text,
             csrf_digest,
@@ -359,6 +520,7 @@ impl ServerStore {
             session_id,
             user_id,
             email,
+            role,
             kind,
             scopes: scopes_text
                 .split(',')
@@ -877,6 +1039,461 @@ impl ServerStore {
         .map_err(|_| "lookup FRP proxy owner failed".to_string())?;
         Ok(row.map(|(harness_id,)| harness_id))
     }
+
+    // --------------------------------------------------------------- admin
+
+    pub async fn admin_stats(&self) -> Result<AdminStats, String> {
+        let now = chrono::Utc::now();
+        let now_text = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let cutoff_7d = (now - chrono::Duration::days(7))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let cutoff_30d = (now - chrono::Duration::days(30))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let row: (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM users),
+                (SELECT COUNT(*) FROM users WHERE created_at >= ?),
+                (SELECT COUNT(*) FROM users WHERE created_at >= ?),
+                (SELECT COUNT(*) FROM users WHERE disabled_at IS NOT NULL),
+                (SELECT COUNT(*) FROM sessions WHERE kind = 'session' AND revoked_at IS NULL AND expires_at > ?),
+                (SELECT COUNT(*) FROM harnesses),
+                (SELECT COUNT(*) FROM api_keys WHERE account_id IS NOT NULL AND revoked_at IS NULL),
+                (SELECT COUNT(*) FROM invite_codes),
+                (SELECT CAST(COALESCE(SUM(used_count), 0) AS SIGNED) FROM invite_codes),
+                (SELECT CAST(COALESCE(SUM(CASE WHEN revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) THEN GREATEST(max_uses - used_count, 0) ELSE 0 END), 0) AS SIGNED) FROM invite_codes)",
+        )
+        .bind(&cutoff_7d)
+        .bind(&cutoff_30d)
+        .bind(&now_text)
+        .bind(&now_text)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| "load admin stats failed".to_string())?;
+        Ok(AdminStats {
+            users_total: row.0,
+            users_7d: row.1,
+            users_30d: row.2,
+            users_disabled: row.3,
+            sessions_active: row.4,
+            harnesses: row.5,
+            claimed_keys: row.6,
+            invites_issued: row.7,
+            invites_used: row.8,
+            invites_remaining: row.9,
+        })
+    }
+
+    pub async fn list_invites(&self) -> Result<Vec<InviteCode>, String> {
+        let rows: Vec<(
+            String,
+            String,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT CONVERT(id USING utf8mb4), CONVERT(code USING utf8mb4), max_uses, used_count, expires_at, note, CONVERT(created_by USING utf8mb4), created_at, revoked_at FROM invite_codes ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| "list invite codes failed".to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    id,
+                    code,
+                    max_uses,
+                    used_count,
+                    expires_at,
+                    note,
+                    created_by,
+                    created_at,
+                    revoked_at,
+                )| InviteCode {
+                    id,
+                    code,
+                    max_uses,
+                    used_count,
+                    expires_at,
+                    note,
+                    created_by,
+                    created_at,
+                    revoked_at,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn create_invite(
+        &self,
+        created_by: Option<&str>,
+        max_uses: i64,
+        expires_at: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<InviteCode, String> {
+        let id = random_id("inv_");
+        let created_at = now_utc();
+        for _ in 0..8 {
+            let code = random_invite_code();
+            let result = sqlx::query(
+                "INSERT INTO invite_codes (id, code, max_uses, used_count, expires_at, note, created_by, created_at, revoked_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, NULL)",
+            )
+            .bind(&id)
+            .bind(&code)
+            .bind(max_uses)
+            .bind(expires_at)
+            .bind(note)
+            .bind(created_by)
+            .bind(&created_at)
+            .execute(&self.pool)
+            .await;
+            match result {
+                Ok(_) => {
+                    return Ok(InviteCode {
+                        id,
+                        code,
+                        max_uses,
+                        used_count: 0,
+                        expires_at: expires_at.map(str::to_string),
+                        note: note.map(str::to_string),
+                        created_by: created_by.map(str::to_string),
+                        created_at,
+                        revoked_at: None,
+                    })
+                }
+                Err(error) if is_duplicate_for(&error, "uq_invite_codes_code") => continue,
+                Err(_) => return Err("create invite code failed".to_string()),
+            }
+        }
+        Err("could not allocate a unique invite code".to_string())
+    }
+
+    pub async fn revoke_invite(&self, id: &str) -> Result<bool, String> {
+        let now = now_utc();
+        let changed = sqlx::query(
+            "UPDATE invite_codes SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| "revoke invite code failed".to_string())?
+        .rows_affected();
+        if changed > 0 {
+            return Ok(true);
+        }
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT CONVERT(id USING utf8mb4) FROM invite_codes WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| "revoke invite code failed".to_string())?;
+        Ok(exists.is_some())
+    }
+
+    pub async fn list_admin_users(
+        &self,
+        search: &str,
+        page: i64,
+        page_size: i64,
+        status: Option<&str>,
+    ) -> Result<(Vec<AdminUser>, i64), String> {
+        let search = search.trim();
+        let pattern = format!(
+            "%{}%",
+            search
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1) * page_size;
+        let mut where_clause = String::from(
+            "FROM users u LEFT JOIN invite_codes i ON i.id = u.invite_code_id WHERE 1 = 1",
+        );
+        match status {
+            Some("active") => where_clause.push_str(" AND u.disabled_at IS NULL"),
+            Some("disabled") => where_clause.push_str(" AND u.disabled_at IS NOT NULL"),
+            _ => {}
+        }
+        if !search.is_empty() {
+            where_clause.push_str(
+                " AND (u.email LIKE ? OR u.id LIKE ? OR COALESCE(i.code, '') LIKE ?)",
+            );
+        }
+        let count_sql = format!("SELECT COUNT(*) {where_clause}");
+        let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql);
+        if !search.is_empty() {
+            count_query = count_query
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern);
+        }
+        let total: (i64,) = count_query
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| "list admin users failed".to_string())?;
+        let rows_sql = format!(
+            "SELECT CONVERT(u.id USING utf8mb4), CONVERT(u.email USING utf8mb4), u.role, u.created_at, u.disabled_at, CONVERT(u.invite_code_id USING utf8mb4), CONVERT(i.code USING utf8mb4) {where_clause} ORDER BY u.created_at DESC, u.id DESC LIMIT ? OFFSET ?"
+        );
+        let mut rows_query = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(&rows_sql);
+        if !search.is_empty() {
+            rows_query = rows_query
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern);
+        }
+        let rows = rows_query
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| "list admin users failed".to_string())?;
+        let users = rows
+            .into_iter()
+            .map(
+                |(id, email, role, created_at, disabled_at, invite_code_id, invite_code)| {
+                    AdminUser {
+                        id,
+                        email,
+                        role,
+                        created_at,
+                        disabled_at,
+                        invite_code_id,
+                        invite_code,
+                    }
+                },
+            )
+            .collect();
+        Ok((users, total.0))
+    }
+
+    pub async fn update_admin_user(
+        &self,
+        id: &str,
+        role: Option<&str>,
+        disabled: Option<bool>,
+    ) -> Result<AdminUser, AdminUserError> {
+        if let Some(role) = role {
+            if role != "user" && role != "admin" {
+                return Err(AdminUserError::InvalidRole);
+            }
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut tx = match self.pool.begin().await {
+                Ok(tx) => tx,
+                Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(_) => return Err(AdminUserError::Store("begin update user failed".into())),
+            };
+            let exists: Option<(String,)> = match sqlx::query_as(
+                "SELECT CONVERT(id USING utf8mb4) FROM users WHERE id = ? FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            {
+                Ok(row) => row,
+                Err(error)
+                    if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS =>
+                {
+                    let _ = tx.rollback().await;
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                    return Err(AdminUserError::Store("update user failed".into()));
+                }
+            };
+            if exists.is_none() {
+                let _ = tx.rollback().await;
+                return Err(AdminUserError::NotFound);
+            }
+            let now = now_utc();
+            let mut write_result = Ok(());
+            if let Some(role) = role {
+                write_result = sqlx::query("UPDATE users SET role = ? WHERE id = ?")
+                    .bind(role)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map(|_| ());
+            }
+            if write_result.is_ok() {
+                match disabled {
+                    Some(true) => {
+                        write_result = sqlx::query(
+                            "UPDATE users SET disabled_at = COALESCE(disabled_at, ?) WHERE id = ?",
+                        )
+                        .bind(&now)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map(|_| ());
+                        if write_result.is_ok() {
+                            write_result = sqlx::query(
+                                "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ? AND revoked_at IS NULL",
+                            )
+                            .bind(&now)
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await
+                            .map(|_| ());
+                        }
+                    }
+                    Some(false) => {
+                        write_result = sqlx::query("UPDATE users SET disabled_at = NULL WHERE id = ?")
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await
+                            .map(|_| ());
+                    }
+                    None => {}
+                }
+            }
+            if let Err(error) = write_result {
+                let _ = tx.rollback().await;
+                if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS {
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                return Err(AdminUserError::Store("update user failed".into()));
+            }
+            let row: (
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = match sqlx::query_as(
+                "SELECT CONVERT(u.id USING utf8mb4), CONVERT(u.email USING utf8mb4), u.role, u.created_at, u.disabled_at, CONVERT(u.invite_code_id USING utf8mb4), CONVERT(i.code USING utf8mb4) FROM users u LEFT JOIN invite_codes i ON i.id = u.invite_code_id WHERE u.id = ?",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            {
+                Ok(row) => row,
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                    return Err(AdminUserError::Store("load updated user failed".into()));
+                }
+            };
+            if tx.commit().await.is_err() {
+                return Err(AdminUserError::Store("commit update user failed".into()));
+            }
+            let (id, email, role, created_at, disabled_at, invite_code_id, invite_code) = row;
+            return Ok(AdminUser {
+                id,
+                email,
+                role,
+                created_at,
+                disabled_at,
+                invite_code_id,
+                invite_code,
+            });
+        }
+    }
+}
+
+async fn register_with_invite_tx(
+    tx: &mut Transaction<'_, MySql>,
+    id: &str,
+    email: &str,
+    password_hash: &str,
+    invite_code: &str,
+    created_at: &str,
+) -> Result<User, TxErr<RegisterError>> {
+    let invite: Option<(String, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT CONVERT(id USING utf8mb4), max_uses, used_count, expires_at, revoked_at FROM invite_codes WHERE code = ? FOR UPDATE",
+    )
+    .bind(invite_code)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((invite_id, max_uses, used_count, expires_at, revoked_at)) = invite else {
+        return Err(TxErr::Domain(RegisterError::InviteInvalid));
+    };
+    if revoked_at.is_some() {
+        return Err(TxErr::Domain(RegisterError::InviteRevoked));
+    }
+    if let Some(expires_at) = expires_at.as_deref() {
+        let expired = chrono::DateTime::parse_from_rfc3339(expires_at)
+            .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+            .unwrap_or(true);
+        if expired {
+            return Err(TxErr::Domain(RegisterError::InviteExpired));
+        }
+    }
+    if used_count >= max_uses {
+        return Err(TxErr::Domain(RegisterError::InviteExhausted));
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO users (id, email, password_hash, created_at, role, disabled_at, invite_code_id) VALUES (?, ?, ?, ?, 'user', NULL, ?)",
+    )
+    .bind(id)
+    .bind(email)
+    .bind(password_hash)
+    .bind(created_at)
+    .bind(&invite_id)
+    .execute(&mut **tx)
+    .await;
+    if let Err(error) = inserted {
+        if is_duplicate_for(&error, "uq_users_email") {
+            return Err(TxErr::Domain(RegisterError::EmailTaken));
+        }
+        return Err(TxErr::Db(error));
+    }
+    let updated = sqlx::query(
+        "UPDATE invite_codes SET used_count = used_count + 1 WHERE id = ? AND revoked_at IS NULL AND used_count < max_uses",
+    )
+    .bind(&invite_id)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(TxErr::Domain(RegisterError::InviteExhausted));
+    }
+    Ok(User {
+        id: id.to_string(),
+        email: email.to_string(),
+        created_at: created_at.to_string(),
+        role: "user".to_string(),
+        disabled_at: None,
+    })
 }
 
 async fn revoke_session_matching(
@@ -1443,7 +2060,7 @@ fn parse_database_url(raw: &str) -> Result<MySqlConnectOptions, String> {
 
 async fn has_existing_data(pool: &MySqlPool) -> Result<bool, String> {
     let row = sqlx::query(
-        "SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM harnesses) + (SELECT COUNT(*) FROM api_keys) + (SELECT COUNT(*) FROM enroll_codes) + (SELECT COUNT(*) FROM harness_frp) AS total",
+        "SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM harnesses) + (SELECT COUNT(*) FROM api_keys) + (SELECT COUNT(*) FROM enroll_codes) + (SELECT COUNT(*) FROM harness_frp) + (SELECT COUNT(*) FROM invite_codes) AS total",
     )
     .fetch_one(pool)
     .await
@@ -1631,8 +2248,26 @@ const CREATE_TABLES: &[&str] = &[
         email VARCHAR(254) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
         password_hash TEXT NOT NULL,
         created_at VARCHAR(32) NOT NULL,
+        role VARCHAR(16) NOT NULL DEFAULT 'user',
+        disabled_at VARCHAR(32) NULL,
+        invite_code_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
         PRIMARY KEY (id),
-        UNIQUE KEY uq_users_email (email)
+        UNIQUE KEY uq_users_email (email),
+        KEY idx_users_invite_code (invite_code_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS invite_codes (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        max_uses INT NOT NULL DEFAULT 1,
+        used_count INT NOT NULL DEFAULT 0,
+        expires_at VARCHAR(32) NULL,
+        note VARCHAR(255) NULL,
+        created_by VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        created_at VARCHAR(32) NOT NULL,
+        revoked_at VARCHAR(32) NULL,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_invite_codes_code (code),
+        KEY idx_invite_codes_created (created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
     "CREATE TABLE IF NOT EXISTS sessions (
         id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
@@ -1707,7 +2342,55 @@ async fn migrate(pool: &MySqlPool) -> Result<(), String> {
             format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (schema phase)")
         })?;
     }
+    ensure_column(
+        pool,
+        "users",
+        "role",
+        "ALTER TABLE users ADD COLUMN role VARCHAR(16) NOT NULL DEFAULT 'user'",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "users",
+        "disabled_at",
+        "ALTER TABLE users ADD COLUMN disabled_at VARCHAR(32) NULL",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "users",
+        "invite_code_id",
+        "ALTER TABLE users ADD COLUMN invite_code_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
+    )
+    .await?;
     Ok(())
+}
+
+async fn ensure_column(
+    pool: &MySqlPool,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> Result<(), String> {
+    let exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| format!("inspect MySQL schema failed for {DATABASE_URL_VAR} (schema phase)"))?;
+    if exists.map(|(count,)| count > 0).unwrap_or(false) {
+        return Ok(());
+    }
+    let result = sqlx::query(alter_sql).execute(pool).await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if mysql_error_code(&error) == Some(1060) => Ok(()),
+        Err(_) => Err(format!(
+            "migrate MySQL schema failed for {DATABASE_URL_VAR} (schema phase)"
+        )),
+    }
 }
 
 #[cfg(test)]

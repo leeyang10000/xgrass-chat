@@ -6,6 +6,7 @@ import type { WorkspaceChangedFile, WorkspaceDiffHunk } from "../types";
 import { useLocale } from "../lib/locale";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { transport } from "../transport";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import {
   cappedDiffRows,
   formatChangeCount,
@@ -238,6 +239,7 @@ export function FileDiff({
       document.body.style.overflow = previous;
     };
   }, []);
+  useDialogChrome(true);
 
   return createPortal(
     <div
@@ -314,6 +316,6 @@ export function FileDiff({
         </div>
       </div>
     </div>,
-    document.body,
+    dialogPortalTarget(),
   );
 }

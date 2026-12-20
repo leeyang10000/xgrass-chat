@@ -20,6 +20,7 @@ import {
 } from "../markdown/highlight";
 import { extensionOf, mimeForExtension, previewKind, type PreviewKind } from "../preview";
 import { transport } from "../transport";
+import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
 import { DocxPreview } from "./preview/DocxPreview";
@@ -284,6 +285,7 @@ export function FilePreview({
   onClose: () => void;
 }) {
   const { t } = useLocale();
+  useDialogChrome(true);
   const { copied, onCopy } = useClipboardCopy(path ?? "");
   const kind = previewKind(name, mime ?? file?.type ?? "");
   const extension = extensionOf(name);
@@ -548,6 +550,6 @@ export function FilePreview({
         </div>
       </div>
     </div>,
-    document.body,
+    dialogPortalTarget(),
   );
 }

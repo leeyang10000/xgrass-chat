@@ -7,10 +7,16 @@
  * never attached to Harness node requests.
  */
 
+/** Fixed Server origin for packaged desktop (Tauri release) builds. */
+export const RELEASE_SERVER_URL = "https://chat-server.xgrass.top";
+/** Local debugging default for Tauri dev (matches xgrass-server's default port). */
+export const DEV_DEFAULT_SERVER_URL = "http://127.0.0.1:3100";
+
 export interface ServerUser {
   id: string;
   email: string;
   created_at: string;
+  role?: string;
 }
 
 export interface ServerSessionInfo {
@@ -242,10 +248,11 @@ export class ServerClient {
   async register(
     email: string,
     password: string,
+    inviteCode: string,
     client: "web" | "desktop" = "web",
   ): Promise<ServerAuthResponse> {
     const result = await this.request<ServerAuthResponse>("/v1/auth/register", {
-      body: { email, password, client },
+      body: { email, password, invite_code: inviteCode, client },
       token: null,
     });
     this.acceptAuthResponse(result);

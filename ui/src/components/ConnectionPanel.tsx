@@ -15,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Ticket,
   Trash2,
   Unplug,
   UserPlus,
@@ -26,6 +27,8 @@ import { useLocale } from "../lib/locale";
 import * as desktop from "../desktopBridge";
 import type { SidecarInfo } from "../desktopBridge";
 import {
+  DEV_DEFAULT_SERVER_URL,
+  RELEASE_SERVER_URL,
   ServerClient,
   ServerClientError,
   type ClaimedKey,
@@ -81,6 +84,13 @@ function describeConnectError(error: unknown): string {
 
 function describeServerError(error: unknown): string {
   if (error instanceof ServerClientError) {
+    if (error.code === "invite_required") return "请输入邀请码";
+    if (error.code === "invite_invalid") return "邀请码无效";
+    if (error.code === "invite_expired") return "邀请码已过期";
+    if (error.code === "invite_exhausted") return "邀请码使用次数已用完";
+    if (error.code === "invite_revoked") return "邀请码已被撤销";
+    if (error.code === "email_taken") return "该邮箱已注册";
+    if (error.code === "account_disabled") return "账号已被禁用";
     if (error.status === 401) return "登录会话无效或已过期，请重新登录";
     if (error.status === 429) return "请求过于频繁，请稍后再试";
     if (error.network) return `无法连接 Server：${error.message}`;
@@ -102,6 +112,8 @@ export function ConnectionPanel({
     [zh],
   );
   const isTauri = transport.isTauri;
+  // Packaged desktop builds lock the Server origin; only dev builds may edit it.
+  const releaseServer = isTauri && import.meta.env.PROD;
 
   const [connection, setConnection] = useState<NodeConnection | null>(
     transport.getConnection(),
@@ -131,17 +143,22 @@ export function ConnectionPanel({
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const [enrollUrl, setEnrollUrl] = useState("");
+  const [enrollUrl, setEnrollUrl] = useState(() =>
+    releaseServer ? RELEASE_SERVER_URL : DEV_DEFAULT_SERVER_URL,
+  );
   const [enrollCode, setEnrollCode] = useState("");
   const [enrollBusy, setEnrollBusy] = useState(false);
 
   // Server account
-  const [serverUrl, setServerUrl] = useState("");
+  const [serverUrl, setServerUrl] = useState(() =>
+    releaseServer ? RELEASE_SERVER_URL : "",
+  );
   const [serverUser, setServerUser] = useState<ServerUser | null>(null);
   const [serverBearer, setServerBearer] = useState<string | null>(null);
   const [serverCsrf, setServerCsrf] = useState<string | null>(null);
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [password, setPassword] = useState("");
   const [serverBusy, setServerBusy] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
@@ -171,9 +188,26 @@ export function ConnectionPanel({
 
   useEffect(() => {
     if (!open) return;
-    if (!isTauri) setTab((current) => (current === "local" ? "manual" : current));
+    if (!isTauri) {
+      setTab((current) => (current === "local" ? "manual" : current));
+      return;
+    }
     if (localBootstrap) setTab("local");
   }, [open, isTauri, localBootstrap]);
+
+  // Non-blocking panel: Esc and a mask click dismiss it. Blocking mode has no
+  // close affordance so an offline user cannot dismiss the connection gate.
+  useEffect(() => {
+    if (!open || blocking) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose?.();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, blocking, onClose]);
 
   // Restore Server session / prefs once when the panel opens.
   useEffect(() => {
@@ -181,8 +215,11 @@ export function ConnectionPanel({
     initializedServer.current = true;
     void (async () => {
       if (isTauri) {
-        const savedUrl = (await desktop.prefGet("server_url")) ?? "";
+        const savedUrl = releaseServer
+          ? RELEASE_SERVER_URL
+          : (await desktop.prefGet("server_url"))?.trim() || DEV_DEFAULT_SERVER_URL;
         setServerUrl(savedUrl);
+        setEnrollUrl(savedUrl);
         const token = await desktop.secureStoreGet("server_session");
         if (!token) return;
         setServerBearer(token);
@@ -223,12 +260,12 @@ export function ConnectionPanel({
         }
       }
     })();
-  }, [open, isTauri]);
+  }, [open, isTauri, releaseServer]);
 
   const serverClient = useCallback(() => {
     if (isTauri) {
       return new ServerClient({
-        baseUrl: serverUrl,
+        baseUrl: releaseServer ? RELEASE_SERVER_URL : serverUrl,
         bearer: serverBearer,
         useCookies: false,
       });
@@ -239,7 +276,7 @@ export function ConnectionPanel({
       csrf: serverCsrf,
       useCookies: true,
     });
-  }, [isTauri, serverUrl, serverBearer, serverCsrf]);
+  }, [isTauri, releaseServer, serverUrl, serverBearer, serverCsrf]);
 
   const loadLocalNode = useCallback(async () => {
     if (!connection?.local) return;
@@ -385,15 +422,19 @@ export function ConnectionPanel({
     setKeyError(null);
     setKeyNotice(null);
     try {
-      const origin = normalizeNodeOrigin(enrollUrl);
+      const origin = normalizeNodeOrigin(
+        releaseServer ? RELEASE_SERVER_URL : enrollUrl,
+      );
       const code = enrollCode.trim();
       if (!code) throw new Error(L("请输入一次性登记码", "Enter the one-time enrollment code"));
-      await desktop
-        .prefGet("server_url")
-        .then((existing) => {
-          if (!existing) void desktop.prefSet("server_url", origin).catch(() => {});
-        })
-        .catch(() => {});
+      if (!releaseServer) {
+        await desktop
+          .prefGet("server_url")
+          .then((existing) => {
+            if (!existing) void desktop.prefSet("server_url", origin).catch(() => {});
+          })
+          .catch(() => {});
+      }
       await transport.nodeEnroll({ server_url: origin, code });
       setEnrollCode("");
       setKeyNotice(
@@ -495,14 +536,29 @@ export function ConnectionPanel({
     try {
       const client = serverClient();
       if (isTauri) {
-        const origin = normalizeNodeOrigin(serverUrl);
-        client.setBaseUrl(origin);
-        setServerUrl(origin);
-        await desktop.prefSet("server_url", origin).catch(() => {});
+        if (releaseServer) {
+          client.setBaseUrl(RELEASE_SERVER_URL);
+          setServerUrl(RELEASE_SERVER_URL);
+        } else {
+          const origin = normalizeNodeOrigin(serverUrl);
+          client.setBaseUrl(origin);
+          setServerUrl(origin);
+          await desktop.prefSet("server_url", origin).catch(() => {});
+        }
+      }
+      const invite = inviteCode.trim();
+      if (authMode === "register" && !invite) {
+        setServerError(L("请输入邀请码", "Enter an invite code"));
+        return;
       }
       const result =
         authMode === "register"
-          ? await client.register(email.trim(), password, isTauri ? "desktop" : "web")
+          ? await client.register(
+              email.trim(),
+              password,
+              invite,
+              isTauri ? "desktop" : "web",
+            )
           : await client.login(email.trim(), password, isTauri ? "desktop" : "web");
       if (isTauri && result.token) {
         setServerBearer(result.token);
@@ -513,6 +569,7 @@ export function ConnectionPanel({
       }
       setServerUser(result.user);
       setPassword("");
+      if (authMode === "register") setInviteCode("");
       const keys = await client.listKeys();
       setClaimedKeys(keys.keys ?? []);
       setServerNotice(
@@ -748,14 +805,20 @@ export function ConnectionPanel({
         ) : null}
       </header>
 
-      <nav className="connection-tabs" aria-label={L("连接方式", "Connection method")}>
-        <button
-          type="button"
-          className={tab === "local" ? "connection-tab active" : "connection-tab"}
-          onClick={() => setTab("local")}
-        >
-          <Laptop size={14} /> {L("这台电脑", "This computer")}
-        </button>
+      <nav
+        className="connection-tabs"
+        aria-label={L("连接方式", "Connection method")}
+        style={{ gridTemplateColumns: `repeat(${isTauri ? 3 : 2}, 1fr)` }}
+      >
+        {isTauri ? (
+          <button
+            type="button"
+            className={tab === "local" ? "connection-tab active" : "connection-tab"}
+            onClick={() => setTab("local")}
+          >
+            <Laptop size={14} /> {L("这台电脑", "This computer")}
+          </button>
+        ) : null}
         <button
           type="button"
           className={tab === "manual" ? "connection-tab active" : "connection-tab"}
@@ -782,7 +845,7 @@ export function ConnectionPanel({
         </div>
       ) : null}
 
-      {tab === "local" ? (
+      {tab === "local" && isTauri ? (
         <section className="connection-section">
           {!isTauri && !canManageLocalKeys ? (
             <div className="connection-muted">
@@ -931,7 +994,7 @@ export function ConnectionPanel({
                         <div className="connection-key-main">
                           {renamingId === key.id ? (
                             <input
-                              className="connection-input"
+                              className="connection-input connection-rename-input"
                               value={renameValue}
                               onChange={(event) => setRenameValue(event.target.value)}
                               maxLength={80}
@@ -1011,21 +1074,28 @@ export function ConnectionPanel({
                     </div>
                   ) : (
                     <div className="connection-muted">
-                      {L(
-                        "启用 Server 同步会向 Server 上传该节点所有业务 key（包括未认领项）。需先设置 XGRASS_SERVER_URL 环境变量。",
-                        "Enabling Server sync uploads every business key on this node, including unclaimed ones. Set XGRASS_SERVER_URL first.",
-                      )}
+                      {releaseServer
+                        ? L(
+                            "启用 Server 同步会向 Server 上传该节点所有业务 key（包括未认领项）。正式版 Server 地址固定为 https://chat-server.xgrass.top。",
+                            "Enabling Server sync uploads every business key on this node, including unclaimed ones. The release Server URL is fixed to https://chat-server.xgrass.top.",
+                          )
+                        : L(
+                            "启用 Server 同步会向 Server 上传该节点所有业务 key（包括未认领项）。请先设置上方登记地址或在「登录 Server」中填写 Server 地址（本地调试默认 http://127.0.0.1:3100）。",
+                            "Enabling Server sync uploads every business key on this node, including unclaimed ones. Set the enrollment address above or the Server URL under Sign in to Server (local dev default: http://127.0.0.1:3100).",
+                          )}
                     </div>
                   )}
                   {!nodeStatus?.enrolled ? (
                     <div className="connection-row">
-                      <input
-                        className="connection-input"
-                        value={enrollUrl}
-                        onChange={(event) => setEnrollUrl(event.target.value)}
-                        placeholder="https://server.example.com"
-                        autoComplete="off"
-                      />
+                      {!releaseServer ? (
+                        <input
+                          className="connection-input"
+                          value={enrollUrl}
+                          onChange={(event) => setEnrollUrl(event.target.value)}
+                          placeholder={DEV_DEFAULT_SERVER_URL}
+                          autoComplete="off"
+                        />
+                      ) : null}
                       <input
                         className="connection-input"
                         value={enrollCode}
@@ -1135,19 +1205,26 @@ export function ConnectionPanel({
       {tab === "server" ? (
         <section className="connection-section">
           {isTauri ? (
-            <label className="connection-field">
-              <span>{L("Server 地址", "Server URL")}</span>
-              <div className="connection-input-wrap">
-                <Globe className="connection-input-icon" size={16} />
-                <input
-                  className="connection-input"
-                  value={serverUrl}
-                  onChange={(event) => setServerUrl(event.target.value)}
-                  placeholder="https://server.example.com"
-                  autoComplete="off"
-                />
+            releaseServer ? (
+              <div className="connection-muted">
+                {L("Server 地址（正式版固定）", "Server URL (fixed in release)")}：
+                {RELEASE_SERVER_URL}
               </div>
-            </label>
+            ) : (
+              <label className="connection-field">
+                <span>{L("Server 地址", "Server URL")}</span>
+                <div className="connection-input-wrap">
+                  <Globe className="connection-input-icon" size={16} />
+                  <input
+                    className="connection-input"
+                    value={serverUrl}
+                    onChange={(event) => setServerUrl(event.target.value)}
+                    placeholder={DEV_DEFAULT_SERVER_URL}
+                    autoComplete="off"
+                  />
+                </div>
+              </label>
+            )
           ) : (
             <div className="connection-muted">
               {L("当前 Web 由 Server 托管：", "This Web UI is hosted by the Server: ")}
@@ -1294,6 +1371,24 @@ export function ConnectionPanel({
                   />
                 </div>
               </label>
+              {authMode === "register" ? (
+                <label className="connection-field">
+                  <span>{L("邀请码（必填）", "Invite code (required)")}</span>
+                  <div className="connection-input-wrap">
+                    <Ticket className="connection-input-icon" size={16} />
+                    <input
+                      className="connection-input"
+                      value={inviteCode}
+                      onChange={(event) => setInviteCode(event.target.value)}
+                      placeholder="XG-XXXXXXXX"
+                      autoComplete="off"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void submitAuth();
+                      }}
+                    />
+                  </div>
+                </label>
+              ) : null}
               <label className="connection-field">
                 <span>{L("密码（至少 8 位）", "Password (8+ chars)")}</span>
                 <div className="connection-input-wrap">
@@ -1360,7 +1455,13 @@ export function ConnectionPanel({
     return <div className="connection-gate">{content}</div>;
   }
   return (
-    <div className="connection-overlay" role="presentation">
+    <div
+      className="connection-overlay"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose?.();
+      }}
+    >
       {content}
     </div>
   );

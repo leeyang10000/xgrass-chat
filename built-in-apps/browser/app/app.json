@@ -1,8 +1,14 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Built-in Browser driven by a local Microsoft Edge or Google Chrome engine over loopback CDP. User tabs are private; Agent tabs are visible and shared with their task.",
+  "i18n": {
+    "zh": {
+      "name": "浏览器",
+      "description": "内置浏览器：用本机已安装的 Edge 或 Chrome。用户标签私有；Agent 标签对你可见，并与对应任务共享。"
+    }
+  },
   "channel": "release",
   "icon": "🌐",
   "category": "system",

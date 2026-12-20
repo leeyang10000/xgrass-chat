@@ -156,6 +156,7 @@ export const zh = {
   "settings.capabilities.browser.persistLoginHintOff":
     "每个任务使用隔离的临时浏览器上下文，任务结束即销毁。关闭期间不会打开已保存的 worker 资料，也不会删除它；重新开启后继续使用原资料。",
   "settings.capabilities.browser.clearProfile": "清除 worker 浏览器资料",
+  "settings.capabilities.browser.clearProfileButton": "清除",
   "settings.capabilities.browser.clearProfileHint":
     "删除 xgrass worker 专用资料、记住的登录和旧回写残留，绝不影响用户私有标签和资料。有 worker 任务正在使用时拒绝清除，且需要二次确认。",
   "settings.capabilities.browser.clearProfileConfirm":
@@ -190,8 +191,8 @@ export const zh = {
     "msedge.exe 或 chrome.exe 的完整路径；留空按 Edge → Chrome 自动检测",
   "settings.capabilities.browser.executableHint":
     "只接受本机已安装的 Microsoft Edge 或 Google Chrome（含 Beta/Dev 渠道）。目录、门户别名、其他浏览器、旧 Playwright/Chromium 下载和 runtime/browsers 都会被拒绝；不接受额外命令行参数；非空但无效的路径不会回退自动探测。",
-  "settings.capabilities.browser.applyPath": "应用路径",
-  "settings.capabilities.browser.clearPath": "恢复自动检测",
+  "settings.capabilities.browser.applyPath": "应用",
+  "settings.capabilities.browser.clearPath": "自动检测",
   "settings.capabilities.browser.pathSaved": "浏览器引擎设置已保存。",
   "settings.capabilities.cua.title": "桌面",
   "settings.capabilities.cua.hint":
@@ -297,7 +298,7 @@ export const zh = {
   "agent.skillsHint": "工作区 .xgrass-chat/skills 下的 SKILL.md。模型按 <available_skills> 目录按需加载；这里可以打开目录、新建模板或对模型隐藏。",
   "agent.skillsEmpty": "还没有技能。新建一个模板，或把 SKILL.md 放进 .xgrass-chat/skills。",
   "agent.skillsLoadError": "读取技能与 MCP 配置失败。",
-  "agent.skillOpenDir": "打开技能目录",
+  "agent.skillOpenDir": "打开目录",
   "agent.skillNewPlaceholder": "kebab-case 名称，例如 release-notes",
   "agent.skillCreate": "新建技能",
   "agent.skillCreating": "创建中…",
@@ -398,7 +399,7 @@ export const zh = {
   "settings.webSearch.deepseekDocs": "官方文档",
   "settings.webSearch.duckHint": "DuckDuckGo 不需要密钥。它没有官方搜索接口，验证页或国内网络都可能导致搜不到。",
   "settings.webSearch.cleared": "密钥已清除",
-  "settings.webSearch.clear": "清除密钥",
+  "settings.webSearch.clear": "清除",
 
   "appearance.theme": "主题",
   "appearance.theme.light": "亮色",
@@ -842,6 +843,10 @@ export const zh = {
   "apps.categories": "应用分类",
   "apps.allCategories": "全部",
   "apps.categoryOther": "其他",
+  "apps.category.system": "系统",
+  "apps.category.productivity": "效率",
+  "apps.category.tools": "工具",
+  "apps.category.devtools": "开发",
   "apps.emptyDescription": "暂无描述",
   "apps.import": "导入 ZIP",
   "apps.refresh": "刷新",
@@ -883,6 +888,8 @@ export const zh = {
   "apps.refreshFrame": "刷新应用",
   "apps.resizer": "调整应用面板宽度",
   "apps.panel": "应用面板",
+  "apps.hidePane": "隐藏应用",
+  "apps.showPane": "显示应用",
   "apps.frameTitle": "{name} 应用界面",
   "apps.loadFailed": "加载应用失败：{message}",
   "apps.openFailed": "打开失败：{message}",

@@ -119,8 +119,8 @@ export function CapabilitiesSection({
 
   const persist = async (
     patch: Parameters<typeof transport.applySettings>[0],
-  ) => {
-    if (busyRef.current) return;
+  ): Promise<boolean> => {
+    if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
     setError("");
@@ -129,6 +129,7 @@ export function CapabilitiesSection({
       const saved = await transport.applySettings(patch);
       onSaved(saved);
       applySettings(saved);
+      return true;
     } catch (saveError) {
       setError((saveError as Error)?.message || String(saveError));
       // Restore the server state on a rejected change (for example changing
@@ -140,10 +141,20 @@ export function CapabilitiesSection({
       } catch {
         /* keep the visible error */
       }
+      return false;
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
+  };
+
+  const applyExecutablePath = (next?: string) => {
+    const value = (next ?? executablePath).trim();
+    if (value === (settings.browserExecutablePath || "").trim()) return;
+    setExecutablePath(value);
+    void persist({ browserExecutablePath: value }).then((saved) => {
+      if (saved) setNotice(t("settings.capabilities.browser.pathSaved"));
+    });
   };
 
   const recheck = async () => {
@@ -203,6 +214,8 @@ export function CapabilitiesSection({
   const activeTasks = status?.activeTasks ?? 0;
   const userTabs = status?.userTabs ?? 0;
   const workerTabs = status?.workerTabs ?? 0;
+  const savedExecutablePath = (settings.browserExecutablePath || "").trim();
+  const nextExecutablePath = executablePath.trim();
 
   return (
     <div className="settings-form">
@@ -312,14 +325,16 @@ export function CapabilitiesSection({
                     {t("settings.capabilities.browser.clearProfileHint")}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="settings-cancel"
-                  disabled={busy || profileBusy}
-                  onClick={() => void clearProfile()}
-                >
-                  {t("settings.capabilities.browser.clearProfile")}
-                </button>
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    disabled={busy || profileBusy}
+                    onClick={() => void clearProfile()}
+                  >
+                    {t("settings.capabilities.browser.clearProfileButton")}
+                  </button>
+                </div>
               </div>
 
               <div className="settings-row">
@@ -356,14 +371,16 @@ export function CapabilitiesSection({
                     })}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="settings-cancel"
-                  disabled={busy}
-                  onClick={() => void recheck()}
-                >
-                  {t("settings.capabilities.browser.recheck")}
-                </button>
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    disabled={busy}
+                    onClick={() => void recheck()}
+                  >
+                    {t("settings.capabilities.browser.recheck")}
+                  </button>
+                </div>
               </div>
 
               {restartRequired ? (
@@ -373,23 +390,40 @@ export function CapabilitiesSection({
               ) : null}
 
               {candidates.length > 0 ? (
-                <div className="settings-row">
-                  <div className="settings-row-text">
-                    <h3 className="settings-row-title">
-                      {t("settings.capabilities.browser.candidates")}
-                    </h3>
-                    <ul className="settings-hint">
-                      {candidates.map((candidate, index) => (
-                        <li key={`${candidate.source}-${candidate.path}-${index}`}>
-                          {sourceLabel(candidate.source)}: {candidate.path} —{" "}
+                <div className="settings-field">
+                  <span>{t("settings.capabilities.browser.candidates")}</span>
+                  <ul className="settings-candidates">
+                    {candidates.map((candidate, index) => (
+                      <li
+                        key={`${candidate.source}-${candidate.path}-${index}`}
+                        className="settings-candidate"
+                      >
+                        <span className="settings-candidate-source">
+                          {sourceLabel(candidate.source)}
+                        </span>
+                        <span
+                          className="settings-candidate-path"
+                          title={candidate.path}
+                        >
+                          {candidate.path}
+                        </span>
+                        <span
+                          className="settings-candidate-state"
+                          data-ok={candidate.available || undefined}
+                          title={
+                            candidate.available
+                              ? undefined
+                              : candidate.reason ||
+                                t("settings.capabilities.browser.candidate.unavailable")
+                          }
+                        >
                           {candidate.available
                             ? t("settings.capabilities.browser.candidate.ok")
-                            : candidate.reason ||
-                              t("settings.capabilities.browser.candidate.unavailable")}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+                            : t("settings.capabilities.browser.candidate.unavailable")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               ) : null}
 
@@ -402,43 +436,36 @@ export function CapabilitiesSection({
                   )}
                   spellCheck={false}
                   onChange={(event) => setExecutablePath(event.target.value)}
-                />
-              </label>
-              <div className="settings-row">
-                <div className="settings-row-text">
-                  <p className="settings-hint">
-                    {t("settings.capabilities.browser.executableHint")}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="settings-cancel"
-                  disabled={busy}
-                  onClick={() => {
-                    if (executablePath !== (settings.browserExecutablePath || "")) {
-                      void persist({
-                        browserExecutablePath: executablePath.trim(),
-                      }).then(() =>
-                        setNotice(t("settings.capabilities.browser.pathSaved")),
-                      );
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      applyExecutablePath();
                     }
                   }}
+                />
+              </label>
+              <p className="settings-hint">
+                {t("settings.capabilities.browser.executableHint")}
+              </p>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  className="settings-save"
+                  disabled={busy || nextExecutablePath === savedExecutablePath}
+                  onClick={() => applyExecutablePath()}
                 >
                   {t("settings.capabilities.browser.applyPath")}
                 </button>
-                <button
-                  type="button"
-                  className="settings-cancel"
-                  disabled={busy || !(settings.browserExecutablePath || "")}
-                  onClick={() => {
-                    setExecutablePath("");
-                    void persist({ browserExecutablePath: "" }).then(() =>
-                      setNotice(t("settings.capabilities.browser.pathSaved")),
-                    );
-                  }}
-                >
-                  {t("settings.capabilities.browser.clearPath")}
-                </button>
+                {savedExecutablePath ? (
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    disabled={busy}
+                    onClick={() => applyExecutablePath("")}
+                  >
+                    {t("settings.capabilities.browser.clearPath")}
+                  </button>
+                ) : null}
               </div>
             </>
           ) : null}
@@ -527,19 +554,21 @@ export function CapabilitiesSection({
                     {cuaStatus?.reason ? ` — ${cuaStatus.reason}` : ""}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="settings-cancel"
-                  disabled={busy}
-                  onClick={() => {
-                    void transport
-                      .checkCua()
-                      .then((next) => setCuaStatus(next))
-                      .catch(() => {});
-                  }}
-                >
-                  {t("settings.capabilities.cua.check")}
-                </button>
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    disabled={busy}
+                    onClick={() => {
+                      void transport
+                        .checkCua()
+                        .then((next) => setCuaStatus(next))
+                        .catch(() => {});
+                    }}
+                  >
+                    {t("settings.capabilities.cua.check")}
+                  </button>
+                </div>
               </div>
               {cuaStatus?.notes?.length ? (
                 <ul className="settings-hint">
@@ -560,28 +589,30 @@ export function CapabilitiesSection({
                       ))}
                     </ul>
                   </div>
-                  <button
-                    type="button"
-                    className="settings-cancel"
-                    onClick={() => {
-                      void transport
-                        .revokeCua()
-                        .then(async (next) => {
-                          setCuaStatus(next);
-                          setAllowedApps([]);
-                          try {
-                            const saved = await transport.getSettings();
-                            onSaved(saved);
-                            applySettings(saved);
-                          } catch {
-                            /* status already updated */
-                          }
-                        })
-                        .catch(() => {});
-                    }}
-                  >
-                    {t("settings.capabilities.cua.revoke")}
-                  </button>
+                  <div className="settings-actions">
+                    <button
+                      type="button"
+                      className="settings-cancel"
+                      onClick={() => {
+                        void transport
+                          .revokeCua()
+                          .then(async (next) => {
+                            setCuaStatus(next);
+                            setAllowedApps([]);
+                            try {
+                              const saved = await transport.getSettings();
+                              onSaved(saved);
+                              applySettings(saved);
+                            } catch {
+                              /* status already updated */
+                            }
+                          })
+                          .catch(() => {});
+                      }}
+                    >
+                      {t("settings.capabilities.cua.revoke")}
+                    </button>
+                  </div>
                 </div>
               ) : null}
               <p className="settings-hint">

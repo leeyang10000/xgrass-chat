@@ -189,6 +189,17 @@ impl HostSpec {
     }
 }
 
+/// Optional per-locale display text for an app (`i18n[locale]`).
+/// Top-level `name` / `description` stay the default/English fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppI18nText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppManifest {
@@ -197,6 +208,10 @@ pub struct AppManifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    /// Optional localized display name/description keyed by locale (for
+    /// example `zh`). Missing fields fall back to the top-level text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub i18n: BTreeMap<String, AppI18nText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +323,27 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
         return Err(AppError::invalid_manifest(
             "manifest version must not be empty",
         ));
+    }
+    for (locale, text) in &manifest.i18n {
+        if locale.trim().is_empty() {
+            return Err(AppError::invalid_manifest(
+                "manifest i18n locale key must not be empty",
+            ));
+        }
+        if let Some(name) = &text.name {
+            if name.trim().is_empty() {
+                return Err(AppError::invalid_manifest(format!(
+                    "manifest i18n.{locale}.name must not be empty"
+                )));
+            }
+        }
+        if let Some(description) = &text.description {
+            if description.trim().is_empty() {
+                return Err(AppError::invalid_manifest(format!(
+                    "manifest i18n.{locale}.description must not be empty"
+                )));
+            }
+        }
     }
     if let Some(requirement) = &manifest.xgrass_chat_version_requirement {
         let requirement = requirement.trim();
@@ -812,6 +848,57 @@ mod tests {
         assert_eq!(parsed.channel, AppChannel::Dev);
         assert_eq!(parsed.manifest.id, "demo_app");
         assert!(parsed.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn accepts_optional_i18n_name_and_description() {
+        use crate::types::{AppStatus, AppSummary};
+        let mut value = base();
+        value["i18n"] = json!({
+            "zh": {
+                "name": "演示",
+                "description": "中文介绍"
+            }
+        });
+        let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap();
+        let zh = parsed.manifest.i18n.get("zh").expect("zh entry");
+        assert_eq!(zh.name.as_deref(), Some("演示"));
+        assert_eq!(zh.description.as_deref(), Some("中文介绍"));
+
+        let summary = AppSummary {
+            key: "dev:1:demo_app".into(),
+            id: "demo_app".into(),
+            name: "Demo".into(),
+            version: "0.1.0".into(),
+            description: "demo".into(),
+            i18n: parsed.manifest.i18n.clone(),
+            icon: None,
+            category: None,
+            channel: AppChannel::Dev,
+            task_id: Some(1),
+            status: AppStatus::Stopped,
+            error: None,
+            diagnostics: vec![],
+            ui_type: "static".into(),
+            services: vec![],
+            mcp_servers: vec![],
+            skills: vec![],
+            path: "tasks/1/apps/demo_app".into(),
+            builtin: false,
+            multi_instance: true,
+            xgrass_chat_version_requirement: None,
+            platforms: vec![],
+            hardware: None,
+        };
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["i18n"]["zh"]["name"], "演示");
+
+        let mut bad = base();
+        bad["i18n"] = json!({ "zh": { "name": "  " } });
+        assert!(parse_manifest_str(&bad.to_string(), Some(AppChannel::Dev)).is_err());
+        let mut bad = base();
+        bad["i18n"] = json!({ "zh": { "unknown": "x" } });
+        assert!(parse_manifest_str(&bad.to_string(), Some(AppChannel::Dev)).is_err());
     }
 
     #[test]

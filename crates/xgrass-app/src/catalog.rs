@@ -139,6 +139,7 @@ impl InstalledApp {
             name: self.manifest.name.clone(),
             version: self.manifest.version.clone(),
             description: self.manifest.description.clone(),
+            i18n: self.manifest.i18n.clone(),
             icon: self.manifest.icon.clone(),
             category: self.manifest.category.clone(),
             channel: self.channel,

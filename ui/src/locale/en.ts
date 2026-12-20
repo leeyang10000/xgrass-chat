@@ -155,6 +155,7 @@ export const en: Record<LocaleKey, string> = {
   "settings.capabilities.browser.persistLoginHintOff":
     "Each task gets an isolated temporary browser context destroyed when it ends. The saved worker profile is not opened while off and is not deleted; turning it back on reuses the saved profile.",
   "settings.capabilities.browser.clearProfile": "Clear worker browser data",
+  "settings.capabilities.browser.clearProfileButton": "Clear",
   "settings.capabilities.browser.clearProfileHint":
     "Delete the xgrass worker profile, remembered logins and old write-back leftovers. Never touches your private User browser tabs/profile. Refused while a worker task is active; requires confirmation.",
   "settings.capabilities.browser.clearProfileConfirm":
@@ -189,8 +190,8 @@ export const en: Record<LocaleKey, string> = {
     "Full path to msedge.exe or chrome.exe; empty auto-detects Edge then Chrome",
   "settings.capabilities.browser.executableHint":
     "Only a system-installed Microsoft Edge or Google Chrome (including Beta/Dev channels) is accepted. Directories, portal aliases, other browsers, old Playwright/Chromium downloads and runtime/browsers are rejected. No extra command-line arguments; a non-empty invalid path never falls back.",
-  "settings.capabilities.browser.applyPath": "Apply path",
-  "settings.capabilities.browser.clearPath": "Auto-detect",
+  "settings.capabilities.browser.applyPath": "Apply",
+  "settings.capabilities.browser.clearPath": "Auto",
   "settings.capabilities.browser.pathSaved": "Browser engine setting saved.",
   "settings.capabilities.cua.title": "Desktop",
   "settings.capabilities.cua.hint":
@@ -296,7 +297,7 @@ export const en: Record<LocaleKey, string> = {
   "agent.skillsHint": "SKILL.md files under .xgrass-chat/skills. The model loads them on demand from the <available_skills> catalog; open the folder, add a template, or hide one from the model here.",
   "agent.skillsEmpty": "No skills yet. Create a template or place SKILL.md files under .xgrass-chat/skills.",
   "agent.skillsLoadError": "Failed to read skills and MCP configuration.",
-  "agent.skillOpenDir": "Open skills folder",
+  "agent.skillOpenDir": "Open folder",
   "agent.skillNewPlaceholder": "kebab-case name, e.g. release-notes",
   "agent.skillCreate": "New skill",
   "agent.skillCreating": "Creating…",
@@ -397,7 +398,7 @@ export const en: Record<LocaleKey, string> = {
   "settings.webSearch.deepseekDocs": "Official docs",
   "settings.webSearch.duckHint": "DuckDuckGo needs no key. It has no official search API, so challenge pages or mainland networks may return nothing.",
   "settings.webSearch.cleared": "Key cleared",
-  "settings.webSearch.clear": "Clear key",
+  "settings.webSearch.clear": "Clear",
 
   "appearance.theme": "Theme",
   "appearance.theme.light": "Light",
@@ -841,6 +842,10 @@ export const en: Record<LocaleKey, string> = {
   "apps.categories": "App categories",
   "apps.allCategories": "All",
   "apps.categoryOther": "Other",
+  "apps.category.system": "System",
+  "apps.category.productivity": "Productivity",
+  "apps.category.tools": "Tools",
+  "apps.category.devtools": "Developer",
   "apps.emptyDescription": "No description",
   "apps.import": "Import ZIP",
   "apps.refresh": "Refresh",
@@ -882,6 +887,8 @@ export const en: Record<LocaleKey, string> = {
   "apps.refreshFrame": "Refresh app",
   "apps.resizer": "Resize app pane",
   "apps.panel": "App pane",
+  "apps.hidePane": "Hide apps",
+  "apps.showPane": "Show apps",
   "apps.frameTitle": "{name} app",
   "apps.loadFailed": "Could not load apps: {message}",
   "apps.openFailed": "Could not open app: {message}",
