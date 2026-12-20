@@ -776,11 +776,15 @@ export function ConnectionPanel({
     setDialog("local");
   };
 
-  const openManualDialog = (prefill?: { name?: string; origin?: string }) => {
+  const openManualDialog = (prefill?: {
+    name?: string;
+    origin?: string;
+    token?: string;
+  }) => {
     setManualDraft({
       name: prefill?.name ?? "",
       origin: prefill?.origin ?? "",
-      token: "",
+      token: prefill?.token ?? "",
     });
     setShowManualKey(false);
     setManualError(null);
@@ -1666,6 +1670,15 @@ export function ConnectionPanel({
         lanCandidates,
       });
       if (candidates.length === 0) {
+        if (!isTauri) {
+          openManualDialog({ name: key.name, token: key.token });
+          throw new Error(
+            L(
+              "浏览器不能直连该节点：还没有公网地址（FRP 未启用）。请用桌面应用连本机或局域网，或在手填直连里填写节点地址。",
+              "The browser cannot reach this node: it has no public address (FRP is off). Use the desktop app for this computer or LAN, or enter the node address under Manual direct.",
+            ),
+          );
+        }
         throw new Error(
           L(
             "该节点没有可用地址：尚未公布 FRP 端点，局域网也未发现可信节点；可用手填直连。",
@@ -2944,6 +2957,7 @@ export function ConnectionPanel({
                   connection.token === key.token,
               );
               const busy = connectingRow === `server:${key.harness_id}`;
+              const noPublicAddress = !key.frp_endpoint && !isTauri;
               return (
                 <li key={key.harness_id}>
                   <div className="connection-device-row" data-current={active || undefined}>
@@ -2951,7 +2965,14 @@ export function ConnectionPanel({
                       type="button"
                       className="connection-device-select"
                       disabled={connectingRow !== null && !busy}
-                      title={key.harness_id}
+                      title={
+                        noPublicAddress
+                          ? L(
+                              "无公网地址，请用手填直连或桌面应用",
+                              "No public address; use Manual direct or the desktop app",
+                            )
+                          : key.harness_id
+                      }
                       onClick={() => void connectClaimedKey(key)}
                     >
                       <span className="connection-device-main">
@@ -2962,6 +2983,8 @@ export function ConnectionPanel({
                           <LoaderCircle size={13} className="connection-spin" />
                         ) : active ? (
                           L("已连接", "Connected")
+                        ) : noPublicAddress ? (
+                          L("无公网地址", "No public address")
                         ) : null}
                       </span>
                     </button>
