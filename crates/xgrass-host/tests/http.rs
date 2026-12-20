@@ -489,5 +489,21 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert!(!status_text.contains(&recovered_token));
     assert!(!status_text.contains("device_credential"));
 
+    // Account login enrollment rejects an empty desktop session token.
+    let response = http
+        .post(format!("{base2}/api/node/login-server"))
+        .bearer_auth(manage_token)
+        .json(&json!({
+            "server_url": "http://127.0.0.1:3100",
+            "session_token": "   ",
+            "name": "Test Node",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body = json_body(response).await;
+    assert_eq!(body["code"], "login_failed");
+
     running2.stop().await;
 }

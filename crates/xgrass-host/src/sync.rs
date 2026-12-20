@@ -139,6 +139,55 @@ fn response_error_message(text: &str, status: reqwest::StatusCode) -> String {
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
 }
 
+fn resolve_harness_name(name: Option<String>) -> String {
+    name.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Xgrass Node".to_string())
+}
+
+/// Exchange an existing desktop session bearer for a node device credential
+/// (`xgd_`), persist it and run the initial sync. The caller keeps its session
+/// alive; this never calls `/v1/auth/login` or `/v1/auth/logout`.
+async fn harness_login_and_sync(
+    client: &reqwest::Client,
+    store: &HarnessStore,
+    server_url: &str,
+    harness_id: &str,
+    harness_name: &str,
+    session_token: &str,
+) -> Result<(), String> {
+    let response = client
+        .post(format!("{server_url}/v1/harness/login"))
+        .bearer_auth(session_token)
+        .json(&json!({
+            "harness_id": harness_id,
+            "name": harness_name,
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach server: {error}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "harness login rejected: {}",
+            response_error_message(&text, status)
+        ));
+    }
+    let parsed: EnrollResponse = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid harness login response: {error}"))?;
+    if parsed.harness_id != harness_id {
+        return Err("harness login response harness_id does not match this node".into());
+    }
+    let credential = parsed.device_credential.trim();
+    if credential.is_empty() || !credential.starts_with("xgd_") {
+        return Err("harness login response returned an invalid device credential".into());
+    }
+    store.save_enrollment(server_url, credential, harness_name)?;
+    sync_with_store(store, server_url).await?;
+    Ok(())
+}
+
 pub async fn login_with_store(
     store: &HarnessStore,
     server_url: &str,
@@ -179,10 +228,7 @@ pub async fn login_with_store(
         }));
     }
 
-    let harness_name = name
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "Xgrass Node".to_string());
+    let harness_name = resolve_harness_name(name);
     let client = http_client(LOGIN_TIMEOUT)?;
     let response = client
         .post(format!("{server_url}/v1/auth/login"))
@@ -212,38 +258,14 @@ pub async fn login_with_store(
         .ok_or_else(|| "login response missing session token".to_string())?
         .to_string();
 
-    let result: Result<(), String> = async {
-        let response = client
-            .post(format!("{server_url}/v1/harness/login"))
-            .bearer_auth(&token)
-            .json(&json!({
-                "harness_id": harness_id,
-                "name": harness_name,
-            }))
-            .send()
-            .await
-            .map_err(|error| format!("cannot reach server: {error}"))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!(
-                "harness login rejected: {}",
-                response_error_message(&text, status)
-            ));
-        }
-        let parsed: EnrollResponse = serde_json::from_str(&text)
-            .map_err(|error| format!("invalid harness login response: {error}"))?;
-        if parsed.harness_id != harness_id {
-            return Err("harness login response harness_id does not match this node".into());
-        }
-        let credential = parsed.device_credential.trim();
-        if credential.is_empty() || !credential.starts_with("xgd_") {
-            return Err("harness login response returned an invalid device credential".into());
-        }
-        store.save_enrollment(&server_url, credential, &harness_name)?;
-        sync_with_store(store, &server_url).await?;
-        Ok(())
-    }
+    let result = harness_login_and_sync(
+        &client,
+        store,
+        &server_url,
+        &harness_id,
+        &harness_name,
+        &token,
+    )
     .await;
 
     match client
@@ -262,6 +284,63 @@ pub async fn login_with_store(
     let _ = std::env::remove_var("XGRASS_LOGIN_PASSWORD");
     result?;
 
+    Ok(json!({
+        "harness_id": harness_id,
+        "harness_name": harness_name,
+        "server_url": server_url,
+        "enrolled": true,
+    }))
+}
+
+/// Enroll this node using an already authenticated desktop session token.
+/// Unlike [`login_with_store`] this neither creates a session nor logs out the
+/// caller's session, so the UI stays signed in for `GET /v1/keys`.
+pub async fn login_with_session_token(
+    store: &HarnessStore,
+    server_url: &str,
+    session_token: &str,
+    name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let server_url = normalize_server_url(server_url)?;
+    let session_token = session_token.trim();
+    if session_token.is_empty() {
+        return Err("login session token is required".into());
+    }
+    let harness_id = store.harness_id()?;
+    let config = store.sync_config()?;
+    if config.device_credential.is_some() {
+        let stored_url = config.server_url.as_deref().unwrap_or("");
+        let stored_normalized = normalize_server_url(stored_url)?;
+        if stored_normalized != server_url {
+            return Err(
+                "XGRASS_SERVER_URL does not match this node's enrolled server; re-enroll locally"
+                    .into(),
+            );
+        }
+        sync_with_store(store, &server_url).await?;
+        let harness_name = config
+            .harness_name
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "Xgrass Node".to_string());
+        return Ok(json!({
+            "harness_id": harness_id,
+            "harness_name": harness_name,
+            "server_url": server_url,
+            "enrolled": true,
+        }));
+    }
+
+    let harness_name = resolve_harness_name(name);
+    let client = http_client(LOGIN_TIMEOUT)?;
+    harness_login_and_sync(
+        &client,
+        store,
+        &server_url,
+        &harness_id,
+        &harness_name,
+        session_token,
+    )
+    .await?;
     Ok(json!({
         "harness_id": harness_id,
         "harness_name": harness_name,
@@ -337,6 +416,15 @@ pub async fn enroll_node(
     name: Option<String>,
 ) -> Result<serde_json::Value, String> {
     enroll_with_store(&state.store, server_url, enroll_code, name).await
+}
+
+pub async fn login_node_with_session_token(
+    state: &HostState,
+    server_url: &str,
+    session_token: &str,
+    name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    login_with_session_token(&state.store, server_url, session_token, name).await
 }
 
 /// Spawn the background sync task. It never blocks local CRUD.
@@ -550,5 +638,18 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn login_with_session_token_rejects_empty_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::keys::HarnessStore::open(dir.path()).unwrap();
+        let error = login_with_session_token(&store, "http://127.0.0.1:3100", "   ", None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("session token"),
+            "expected empty-token error, got {error}"
+        );
     }
 }

@@ -850,6 +850,22 @@ export const transport = {
     });
   },
 
+  async nodeLoginServer(input: {
+    serverUrl: string;
+    sessionToken: string;
+    name?: string;
+  }): Promise<Record<string, unknown>> {
+    return requestJson<Record<string, unknown>>("/api/node/login-server", {
+      method: "POST",
+      body: {
+        server_url: input.serverUrl,
+        session_token: input.sessionToken,
+        ...(input.name ? { name: input.name } : {}),
+      },
+      tokenOverride: this.managementToken(),
+    });
+  },
+
   async nodeSyncNow(): Promise<void> {
     await requestJson("/api/node/sync-now", {
       method: "POST",

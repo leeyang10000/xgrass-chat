@@ -9450,10 +9450,6 @@ html.dark .connection-gate {
   gap: 14px;
 }
 
-.connection-panel:has(.connection-key-list) {
-  width: min(520px, 100%);
-}
-
 .connection-panel-head {
   position: relative;
   display: flex;
@@ -9468,7 +9464,7 @@ html.dark .connection-gate {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .connection-brand-mark {
@@ -9483,13 +9479,6 @@ html.dark .connection-gate {
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: -0.01em;
-}
-
-.connection-brand p {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.4;
-  color: var(--xg-login-muted, var(--secondary));
 }
 
 .connection-panel-current {
@@ -9522,58 +9511,288 @@ html.dark .connection-gate {
   box-shadow: none;
 }
 
-.connection-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 6%, transparent);
+.connection-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
-.connection-tab {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
+.connection-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   min-width: 0;
-  min-height: 36px;
-  padding: 6px 4px;
-  border: 1px solid transparent;
-  border-radius: 9px;
+}
+
+.connection-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+}
+
+.connection-group-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--xg-login-muted, var(--secondary));
+  letter-spacing: 0.01em;
+}
+
+.connection-group-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
+}
+
+.connection-group-email {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--xg-login-caption, var(--caption));
+}
+
+.connection-group-logout {
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--xg-login-muted, var(--secondary));
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
-  line-height: 1.2;
-  text-align: center;
   cursor: pointer;
-  transition: background-color 160ms ease, color 160ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.connection-tab svg {
-  flex: none;
-}
-
-.connection-tab:hover:not(.active) {
+.connection-group-logout:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 6%, transparent);
   color: var(--xg-login-fg, var(--text));
 }
 
-.connection-tab.active {
-  background: var(--xg-login-fg, var(--text));
-  color: var(--xg-login-inverted, var(--bg));
-  border-color: transparent;
+.connection-group-logout:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
-.connection-panel button:focus-visible {
+.connection-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--xg-login-muted, var(--secondary));
+  cursor: pointer;
+  flex: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.connection-icon-btn:hover {
+  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 7%, transparent);
+  color: var(--xg-login-fg, var(--text));
+}
+
+.connection-device-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.connection-device-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.connection-device-row:hover {
+  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 5%, transparent);
+}
+
+.connection-device-row[data-current="true"] {
+  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 7%, transparent);
+  border-color: var(--xg-login-secondary-border, var(--border));
+}
+
+.connection-device-select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 38px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.connection-device-select:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.connection-device-main {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.connection-device-name {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.connection-device-sep {
+  flex: none;
+  color: var(--xg-login-caption, var(--caption));
+}
+
+.connection-device-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--xg-login-caption, var(--caption));
+}
+
+.connection-device-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--xg-login-caption, var(--caption));
+  white-space: nowrap;
+}
+
+.connection-device-status[data-active="true"] {
+  color: var(--green);
+}
+
+.connection-empty {
+  padding: 7px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--xg-login-caption, var(--caption));
+}
+
+.connection-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.connection-field .info-tip {
+  margin-left: -4px;
+}
+
+.connection-panel button:focus-visible,
+.connection-subdialog button:focus-visible {
   outline: 2px solid currentColor;
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
-.connection-panel .connection-tab.active:focus-visible,
 .connection-panel .connection-primary:focus-visible,
-.connection-panel .connection-auth-toggle.active:focus-visible {
+.connection-panel .connection-auth-toggle.active:focus-visible,
+.connection-subdialog .connection-primary:focus-visible {
   outline-color: var(--xg-login-fg, var(--text));
+}
+
+/* Small info icon + hover/focus tooltip (never a preview card). */
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.info-tip-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--xg-login-muted, var(--secondary));
+  cursor: help;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.info-tip-button:hover,
+.info-tip-button[data-open="true"] {
+  background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 7%, transparent);
+  color: var(--xg-login-fg, var(--text));
+}
+
+.info-tip-bubble {
+  position: fixed;
+  z-index: 1400;
+  max-width: min(264px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--card-shadow);
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: info-tip-in 120ms ease;
+}
+
+.info-tip-bubble[data-above="true"] {
+  transform: translate(-50%, -100%);
+}
+
+@keyframes info-tip-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .info-tip-bubble {
+    animation: none;
+  }
 }
 
 .connection-error,
@@ -9594,12 +9813,6 @@ html.dark .connection-gate {
   border-radius: 10px;
   background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 6%, transparent);
   border: 0;
-  color: var(--xg-login-muted, var(--secondary));
-}
-
-.connection-muted {
-  font-size: 12px;
-  line-height: 1.55;
   color: var(--xg-login-muted, var(--secondary));
 }
 
@@ -9633,6 +9846,11 @@ html.dark .connection-gate {
   line-height: 1.3;
   font-weight: 500;
   color: var(--xg-login-muted, var(--secondary));
+}
+
+.connection-field > .connection-input {
+  flex: 0 0 auto;
+  width: 100%;
 }
 
 .connection-input-wrap {
@@ -10018,12 +10236,122 @@ html.dark .connection-gate {
   word-break: break-all;
 }
 
-.connection-footer {
-  margin: 2px 0 0;
+/* Nested add/manage dialogs portal above the connection panel itself. */
+.connection-subdialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--dialog-mask, rgba(0, 0, 0, 0.45));
+}
+
+.connection-subdialog {
+  --xg-login-bg: var(--surface);
+  --xg-login-fg: var(--text);
+  --xg-login-muted: var(--secondary);
+  --xg-login-caption: var(--caption);
+  --xg-login-border: var(--border-strong);
+  --xg-login-btn-hover: color-mix(in srgb, var(--text) 82%, var(--bg));
+  --xg-login-secondary-bg: var(--surface);
+  --xg-login-secondary-border: var(--border);
+  --xg-login-secondary-hover: var(--hover);
+  width: min(440px, 100%);
+  max-height: min(86vh, 760px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px solid var(--xg-login-border, var(--border));
+  background: var(--xg-login-bg, var(--surface));
+  color: var(--xg-login-fg, var(--text));
+  box-shadow: var(--xg-login-shadow, var(--card-shadow));
+}
+
+.connection-subdialog-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.connection-subdialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  flex: none;
+}
+
+.connection-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: none;
+}
+
+.connection-dialog-actions .connection-primary,
+.connection-dialog-actions .connection-secondary {
+  min-height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.connection-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.connection-advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--xg-login-muted, var(--secondary));
   font-size: 12px;
-  line-height: 1.55;
-  text-align: center;
-  color: var(--xg-login-caption, var(--caption));
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.connection-advanced-toggle:hover {
+  color: var(--xg-login-fg, var(--text));
+}
+
+.connection-advanced-chevron {
+  transition: transform 140ms ease;
+}
+
+.connection-advanced-chevron.open {
+  transform: rotate(180deg);
+}
+
+.connection-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.connection-subdialog .connection-key-list > li {
+  border-color: var(--xg-login-border, var(--border));
+}
+
+.connection-subdialog .connection-key-actions button {
+  color: var(--xg-login-muted, var(--secondary));
+}
+
+.connection-subdialog .connection-key-actions button:hover:not(:disabled) {
+  background: var(--xg-login-secondary-hover, var(--hover));
+  color: var(--xg-login-fg, var(--text));
 }
 
 .connection-trigger {
@@ -10081,7 +10409,8 @@ html.dark .connection-gate {
 
 @media (max-width: 420px) {
   .connection-gate,
-  .connection-overlay {
+  .connection-overlay,
+  .connection-subdialog-overlay {
     padding: 16px;
   }
 
@@ -10090,15 +10419,13 @@ html.dark .connection-gate {
     border-radius: 14px;
   }
 
-  .connection-tab {
-    gap: 4px;
-    font-size: 11px;
-    padding: 6px 2px;
+  .connection-subdialog {
+    padding: 16px;
+    border-radius: 14px;
   }
 
-  .connection-tab svg {
-    width: 13px;
-    height: 13px;
+  .connection-group-email {
+    max-width: 96px;
   }
 
   .connection-brand h2 {

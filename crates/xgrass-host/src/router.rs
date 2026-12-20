@@ -106,6 +106,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/node/keys/{id}/reveal", post(node_key_reveal))
         .route("/api/node/status", get(node_status))
         .route("/api/node/enroll", post(node_enroll))
+        .route("/api/node/login-server", post(node_login_server))
         .route("/api/node/sync-now", post(node_sync_now))
         .route("/api/node/shutdown", post(node_shutdown))
 }
@@ -281,6 +282,40 @@ async fn node_enroll(
         }
         Err(error) => {
             let mut response = json_error(StatusCode::BAD_REQUEST, "enroll_failed", &error);
+            no_store_headers(response.headers_mut());
+            response
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginServerRequest {
+    server_url: String,
+    session_token: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn node_login_server(
+    State(state): State<HostState>,
+    Json(request): Json<LoginServerRequest>,
+) -> Response {
+    match crate::sync::login_node_with_session_token(
+        &state,
+        &request.server_url,
+        &request.session_token,
+        request.name,
+    )
+    .await
+    {
+        Ok(value) => {
+            state.sync_notify.notify_one();
+            let mut response = (StatusCode::OK, Json(value)).into_response();
+            no_store_headers(response.headers_mut());
+            response
+        }
+        Err(error) => {
+            let mut response = json_error(StatusCode::BAD_REQUEST, "login_failed", &error);
             no_store_headers(response.headers_mut());
             response
         }

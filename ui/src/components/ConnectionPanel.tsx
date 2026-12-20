@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
+  ChevronDown,
   Copy,
+  Ellipsis,
   Eye,
   EyeOff,
   Globe,
   KeyRound,
-  Laptop,
   LoaderCircle,
   LockKeyhole,
   LogIn,
-  LogOut,
   Mail,
   Plus,
   RefreshCw,
-  Server,
   Ticket,
   Trash2,
-  Unplug,
   UserPlus,
   X,
 } from "lucide-react";
@@ -25,7 +25,7 @@ import { BrandMark } from "../brand/BrandMark";
 import { transport } from "../transport";
 import { useLocale } from "../lib/locale";
 import * as desktop from "../desktopBridge";
-import type { SidecarInfo } from "../desktopBridge";
+import type { LanCandidate, SidecarInfo } from "../desktopBridge";
 import {
   DEV_DEFAULT_SERVER_URL,
   RELEASE_SERVER_URL,
@@ -37,7 +37,6 @@ import {
   type ServerUser,
 } from "../serverClient";
 import {
-  getConnection,
   isLoopbackOrigin,
   normalizeNodeOrigin,
   planCandidates,
@@ -51,6 +50,7 @@ import {
   subscribeSidecarConnectionState,
   syncSidecarConnection,
 } from "../sidecarConnection";
+import { InfoTip } from "./InfoTip";
 
 export interface ConnectionPanelProps {
   open: boolean;
@@ -59,7 +59,17 @@ export interface ConnectionPanelProps {
   onClose?: () => void;
 }
 
-type Tab = "local" | "manual" | "server";
+type DialogKind = "local" | "manual" | "server" | "keys" | null;
+
+interface ManualNode {
+  id: string;
+  name: string;
+  origin: string;
+  token: string;
+}
+
+const MANUAL_NODES_KEY = "xgrass.manual_nodes";
+const MANUAL_PREF_KEY = "manual_nodes";
 
 function errText(error: unknown): string {
   if (error && typeof error === "object" && "message" in error) {
@@ -99,6 +109,42 @@ function describeServerError(error: unknown): string {
   return errText(error);
 }
 
+function parseManualNodes(raw: string): ManualNode[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const record = item as Record<string, unknown>;
+      const id = typeof record.id === "string" ? record.id.trim() : "";
+      const name = typeof record.name === "string" ? record.name.trim() : "";
+      const origin = typeof record.origin === "string" ? record.origin.trim() : "";
+      const token = typeof record.token === "string" ? record.token.trim() : "";
+      if (!id || !origin || !token) return [];
+      return [{ id, name: name || origin, origin, token }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function newManualId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function compactOrigin(origin: string): string {
+  return origin.replace(/^https?:\/\//, "");
+}
+
+function sidetrackError(error: unknown): string {
+  if (error instanceof HarnessError) return describeConnectError(error);
+  if (error instanceof ServerClientError) return describeServerError(error);
+  return errText(error) || "连接失败";
+}
+
 export function ConnectionPanel({
   open,
   blocking = false,
@@ -118,19 +164,32 @@ export function ConnectionPanel({
   const [connection, setConnection] = useState<NodeConnection | null>(
     transport.getConnection(),
   );
-  const [tab, setTab] = useState<Tab>(isTauri ? "local" : "manual");
   const [sidecarState, setSidecarState] = useState(getSidecarConnectionState());
-  const [sidecarRestarting, setSidecarRestarting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [connectingRow, setConnectingRow] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<DialogKind>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  // Manual direct connect
-  const [manualAddress, setManualAddress] = useState("");
-  const [manualKey, setManualKey] = useState("");
+  // Manual direct-connect devices (persisted as JSON).
+  const [manualNodes, setManualNodes] = useState<ManualNode[]>([]);
+  const [manualDraft, setManualDraft] = useState({
+    name: "",
+    origin: "",
+    token: "",
+  });
   const [manualError, setManualError] = useState<string | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
+  const [showManualKey, setShowManualKey] = useState(false);
 
-  // Local node key management
+  // Add "this computer" dialog (sidecar, or loopback fallback when already_running).
+  const [localAddName, setLocalAddName] = useState("");
+  const [localAddOrigin, setLocalAddOrigin] = useState("");
+  const [localAddKey, setLocalAddKey] = useState("");
+  const [localAddError, setLocalAddError] = useState<string | null>(null);
+  const [localAddBusy, setLocalAddBusy] = useState(false);
+
+  // Local node key management dialog.
   const [nodeKeys, setNodeKeys] = useState<NodeKeyMeta[]>([]);
-  const [nodeRevision, setNodeRevision] = useState<number | null>(null);
   const [nodeStatus, setNodeStatus] = useState<NodeStatusResponse | null>(null);
   const [newKeyName, setNewKeyName] = useState("");
   const [createdToken, setCreatedToken] = useState<{
@@ -143,15 +202,11 @@ export function ConnectionPanel({
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const [enrollUrl, setEnrollUrl] = useState(() =>
-    releaseServer ? RELEASE_SERVER_URL : DEV_DEFAULT_SERVER_URL,
-  );
-  const [enrollCode, setEnrollCode] = useState("");
-  const [enrollBusy, setEnrollBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Server account
+  // Server account.
   const [serverUrl, setServerUrl] = useState(() =>
-    releaseServer ? RELEASE_SERVER_URL : "",
+    releaseServer ? RELEASE_SERVER_URL : DEV_DEFAULT_SERVER_URL,
   );
   const [serverUser, setServerUser] = useState<ServerUser | null>(null);
   const [serverBearer, setServerBearer] = useState<string | null>(null);
@@ -165,49 +220,134 @@ export function ConnectionPanel({
   const [serverNotice, setServerNotice] = useState<string | null>(null);
   const [claimInput, setClaimInput] = useState("");
   const [claimedKeys, setClaimedKeys] = useState<ClaimedKey[]>([]);
-  const [connectingKeyId, setConnectingKeyId] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [showManualKey, setShowManualKey] = useState(false);
+  const [enrollCode, setEnrollCode] = useState("");
+  const [enrollName, setEnrollName] = useState("");
+  const [enrollBusy, setEnrollBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showClaimInput, setShowClaimInput] = useState(false);
+  const [lanRows, setLanRows] = useState<LanCandidate[]>([]);
+
   const initializedServer = useRef(false);
+  const initializedManual = useRef(false);
+  const initializedLan = useRef(false);
 
   useEffect(() => transport.subscribeConnection(setConnection), []);
   useEffect(() => subscribeSidecarConnectionState(setSidecarState), []);
 
-  const capabilities = useMemo(
-    () => (connection ? transport.capabilities() : null),
-    [connection],
-  );
-  const localBootstrap =
-    connection?.local === true && connection.tokenKind === "bootstrap";
+  const sidecarInfo: SidecarInfo | null = sidecarState.info;
   const canManageLocalKeys = Boolean(
     connection?.local &&
       (connection.manageToken || connection.tokenKind === "bootstrap"),
   );
+  const sidecarRowActive = Boolean(
+    connection?.local && connection.source === "sidecar",
+  );
+  const sidecarAlreadyRunning =
+    sidecarInfo?.status === "already_running" ||
+    Boolean(sidecarState.error?.includes("already_running"));
 
+  const serverRows = useMemo(() => {
+    const localIds = new Set<string>();
+    if (sidecarInfo?.harness_id) localIds.add(sidecarInfo.harness_id);
+    if (nodeStatus?.harness_id) localIds.add(nodeStatus.harness_id);
+    if (connection?.local && connection.id) localIds.add(connection.id);
+    const seen = new Set<string>();
+    const rows: ClaimedKey[] = [];
+    for (const key of claimedKeys) {
+      if (!key.harness_id) continue;
+      if (localIds.has(key.harness_id) || seen.has(key.harness_id)) continue;
+      seen.add(key.harness_id);
+      rows.push(key);
+    }
+    return rows;
+  }, [
+    claimedKeys,
+    connection?.id,
+    connection?.local,
+    nodeStatus?.harness_id,
+    sidecarInfo?.harness_id,
+  ]);
+
+  const lanVisible = useMemo(() => {
+    if (!isTauri) return [];
+    const seen = new Set<string>();
+    return lanRows.filter((candidate) => {
+      if (!candidate.id || !candidate.origin) return false;
+      if (candidate.id === sidecarInfo?.harness_id) return false;
+      if (candidate.origin === sidecarInfo?.origin) return false;
+      if (seen.has(candidate.id)) return false;
+      seen.add(candidate.id);
+      return true;
+    });
+  }, [isTauri, lanRows, sidecarInfo?.harness_id, sidecarInfo?.origin]);
+
+  // The panel is the connection gate only when blocking; Escape dismisses a
+  // nested dialog first, then (non-blocking) the panel itself.
   useEffect(() => {
     if (!open) return;
-    if (!isTauri) {
-      setTab((current) => (current === "local" ? "manual" : current));
-      return;
-    }
-    if (localBootstrap) setTab("local");
-  }, [open, isTauri, localBootstrap]);
-
-  // Non-blocking panel: Esc and a mask click dismiss it. Blocking mode has no
-  // close affordance so an offline user cannot dismiss the connection gate.
-  useEffect(() => {
-    if (!open || blocking) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (dialog) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDialog(null);
+        return;
+      }
+      if (blocking) return;
       event.preventDefault();
       event.stopPropagation();
       onClose?.();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, blocking, onClose]);
+  }, [open, blocking, onClose, dialog]);
+
+  useEffect(() => {
+    if (!open) {
+      setDialog(null);
+    } else {
+      setActionError(null);
+    }
+  }, [open]);
+
+  // Restore persisted manual nodes once.
+  useEffect(() => {
+    if (!open || initializedManual.current) return;
+    initializedManual.current = true;
+    void (async () => {
+      try {
+        let raw: string | null = null;
+        if (isTauri) {
+          raw = await desktop.prefGet(MANUAL_PREF_KEY);
+        } else if (typeof window !== "undefined") {
+          raw = window.localStorage.getItem(MANUAL_NODES_KEY);
+        }
+        if (raw) setManualNodes(parseManualNodes(raw));
+      } catch {
+        // Ignore malformed/legacy preference data.
+      }
+    })();
+  }, [open, isTauri]);
+
+  // Optional LAN rows in This computer (Tauri only), excluding the sidecar.
+  useEffect(() => {
+    if (!open || !isTauri || initializedLan.current) return;
+    initializedLan.current = true;
+    void (async () => {
+      try {
+        const discovered = await desktop.lanDiscover();
+        const verified: LanCandidate[] = [];
+        for (const candidate of discovered.slice(0, 6)) {
+          if (!candidate.id || !candidate.origin) continue;
+          const verdict = await desktop.lanVerify(candidate.origin).catch(() => null);
+          if (verdict?.ok) verified.push(candidate);
+        }
+        setLanRows(verified);
+      } catch {
+        // Discovery is best-effort.
+      }
+    })();
+  }, [open, isTauri]);
 
   // Restore Server session / prefs once when the panel opens.
   useEffect(() => {
@@ -219,7 +359,6 @@ export function ConnectionPanel({
           ? RELEASE_SERVER_URL
           : (await desktop.prefGet("server_url"))?.trim() || DEV_DEFAULT_SERVER_URL;
         setServerUrl(savedUrl);
-        setEnrollUrl(savedUrl);
         const token = await desktop.secureStoreGet("server_session");
         if (!token) return;
         setServerBearer(token);
@@ -278,50 +417,223 @@ export function ConnectionPanel({
     });
   }, [isTauri, releaseServer, serverUrl, serverBearer, serverCsrf]);
 
-  const loadLocalNode = useCallback(async () => {
-    if (!connection?.local) return;
-    const token = connection.manageToken || (connection.tokenKind === "bootstrap" ? connection.token : null);
-    if (!token) return;
+  const loadLocalNode = useCallback(async (): Promise<NodeStatusResponse | null> => {
+    if (!connection?.local) return null;
+    const token =
+      connection.manageToken ||
+      (connection.tokenKind === "bootstrap" ? connection.token : null);
+    if (!token) return null;
     setKeyError(null);
     try {
       const list = await transport.nodeKeys();
       setNodeKeys(list.keys ?? []);
-      setNodeRevision(list.revision);
       try {
-        setNodeStatus(await transport.nodeStatus());
+        const status = await transport.nodeStatus();
+        setNodeStatus(status);
+        return status;
       } catch {
         setNodeStatus(null);
+        return null;
       }
     } catch (error) {
       setKeyError(describeConnectError(error));
+      return null;
     }
   }, [connection]);
 
   useEffect(() => {
     if (!open || !canManageLocalKeys) return;
     void loadLocalNode();
-  }, [open, canManageLocalKeys, loadLocalNode, connection?.origin, connection?.tokenKind]);
+  }, [
+    open,
+    canManageLocalKeys,
+    loadLocalNode,
+    connection?.origin,
+    connection?.tokenKind,
+  ]);
 
   useEffect(() => {
-    if (open) setKeyError(null);
-  }, [open, tab]);
+    if (dialog === "keys") return;
+    setKeyError(null);
+    setKeyNotice(null);
+    setRenamingId(null);
+  }, [dialog]);
+
+  useEffect(() => {
+    if (dialog === "server") return;
+    setServerError(null);
+    setServerNotice(null);
+  }, [dialog]);
+
+  useEffect(() => {
+    if (dialog !== "manual") setManualError(null);
+    if (dialog !== "local") setLocalAddError(null);
+  }, [dialog]);
+
+  const persistManualNodes = async (nodes: ManualNode[]) => {
+    const raw = JSON.stringify(nodes);
+    if (isTauri) {
+      await desktop.prefSet(MANUAL_PREF_KEY, raw);
+    } else if (typeof window !== "undefined") {
+      window.localStorage.setItem(MANUAL_NODES_KEY, raw);
+    }
+  };
 
   const copyText = async (text: string, id: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      window.setTimeout(() => setCopiedId((current) => (current === id ? null : current)), 1200);
+      window.setTimeout(
+        () => setCopiedId((current) => (current === id ? null : current)),
+        1200,
+      );
     } catch {
       setKeyError(L("复制失败：请手动选择文本复制", "Copy failed: select the text manually"));
     }
   };
 
-  const connectManual = async () => {
+  const openLocalDialog = () => {
+    setLocalAddName("");
+    setLocalAddOrigin("");
+    setLocalAddKey("");
+    setLocalAddError(null);
+    setShowManualKey(false);
+    setDialog("local");
+  };
+
+  const openManualDialog = (prefill?: { name?: string; origin?: string }) => {
+    setManualDraft({
+      name: prefill?.name ?? "",
+      origin: prefill?.origin ?? "",
+      token: "",
+    });
+    setShowManualKey(false);
     setManualError(null);
-    setManualBusy(true);
+    setDialog("manual");
+  };
+
+  const openServerDialog = () => {
+    setAdvancedOpen(false);
+    setServerError(null);
+    setServerNotice(null);
+    if (isTauri && canManageLocalKeys) void loadLocalNode();
+    setDialog("server");
+  };
+
+  const openKeysDialog = () => {
+    setKeyError(null);
+    setKeyNotice(null);
+    setRenamingId(null);
+    setDialog("keys");
+    void loadLocalNode();
+  };
+
+  const connectSidecar = async (options: { label?: string; closeAfter?: boolean } = {}) => {
+    setActionError(null);
+    setConnectingRow("local:sidecar");
     try {
-      const origin = normalizeNodeOrigin(manualAddress);
-      const token = manualKey.trim();
+      await syncSidecarConnection();
+      const state = getSidecarConnectionState();
+      if (state.phase === "failed") {
+        throw new Error(state.error || L("本机 sidecar 启动失败", "Local sidecar failed to start"));
+      }
+      const label = options.label?.trim();
+      if (label && state.info?.origin && state.info.token) {
+        const info = state.info;
+        await transport.configureNode({
+          origin: info.origin,
+          token: info.token,
+          tokenKind: info.token_kind === "bootstrap" ? "bootstrap" : "api",
+          harnessId: info.harness_id,
+          protocolVersion: info.protocol_version,
+          label,
+          local: true,
+          source: "sidecar",
+          manageToken: info.manage_token ?? null,
+          skipMetaVerify: info.token_kind === "bootstrap",
+        });
+      }
+      if (options.closeAfter !== false && !blocking) onClose?.();
+    } catch (error) {
+      setActionError(describeConnectError(error));
+    } finally {
+      setConnectingRow((current) => (current === "local:sidecar" ? null : current));
+    }
+  };
+
+  const submitLocalAdd = async () => {
+    if (localAddBusy) return;
+    setLocalAddError(null);
+    setLocalAddBusy(true);
+    try {
+      if (sidecarAlreadyRunning) {
+        const origin = normalizeNodeOrigin(localAddOrigin);
+        if (!isLoopbackOrigin(origin)) {
+          throw new Error(
+            L(
+              "请输入本机回环地址（127.0.0.1 / localhost）",
+              "Enter a loopback address (127.0.0.1 / localhost)",
+            ),
+          );
+        }
+        const token = localAddKey.trim();
+        if (!token) throw new Error(L("请输入节点 key", "Enter a node key"));
+        const tokenKind = token.startsWith("xgb_") ? "bootstrap" : "api";
+        const label = localAddName.trim() || L("这台电脑", "This computer");
+        await transport.configureNode({
+          origin,
+          token,
+          tokenKind,
+          local: true,
+          label,
+          source: "sidecar",
+          manageToken: tokenKind === "bootstrap" ? token : null,
+          skipMetaVerify: tokenKind === "bootstrap",
+        });
+      } else {
+        if (sidecarState.phase === "failed") {
+          await restartSidecarAndConnect();
+        } else {
+          await syncSidecarConnection();
+        }
+        const state = getSidecarConnectionState();
+        if (state.phase === "failed") {
+          throw new Error(
+            state.error || L("本机 sidecar 启动失败", "Local sidecar failed to start"),
+          );
+        }
+        const label = localAddName.trim();
+        if (label && state.info?.origin && state.info.token) {
+          const info = state.info;
+          await transport.configureNode({
+            origin: info.origin,
+            token: info.token,
+            tokenKind: info.token_kind === "bootstrap" ? "bootstrap" : "api",
+            harnessId: info.harness_id,
+            protocolVersion: info.protocol_version,
+            label,
+            local: true,
+            source: "sidecar",
+            manageToken: info.manage_token ?? null,
+            skipMetaVerify: info.token_kind === "bootstrap",
+          });
+        }
+      }
+      setDialog(null);
+      if (!blocking) onClose?.();
+    } catch (error) {
+      setLocalAddError(describeConnectError(error));
+    } finally {
+      setLocalAddBusy(false);
+    }
+  };
+
+  const selectManualNode = async (node: ManualNode) => {
+    setActionError(null);
+    setConnectingRow(`manual:${node.id}`);
+    try {
+      const origin = normalizeNodeOrigin(node.origin);
+      const token = node.token.trim();
       if (!token) throw new Error(L("请输入节点 key", "Enter a node key"));
       const tokenKind = token.startsWith("xgb_") ? "bootstrap" : "api";
       const local = isLoopbackOrigin(origin);
@@ -330,12 +642,51 @@ export function ConnectionPanel({
         token,
         tokenKind,
         local,
-        label: origin,
+        label: node.name || origin,
         source: "manual",
         manageToken: tokenKind === "bootstrap" ? token : null,
         skipMetaVerify: tokenKind === "bootstrap" && local,
       });
-      setManualKey("");
+      if (!blocking) onClose?.();
+    } catch (error) {
+      setActionError(describeConnectError(error));
+    } finally {
+      setConnectingRow((current) => (current === `manual:${node.id}` ? null : current));
+    }
+  };
+
+  const submitManualAdd = async () => {
+    if (manualBusy) return;
+    setManualError(null);
+    setManualBusy(true);
+    try {
+      const origin = normalizeNodeOrigin(manualDraft.origin);
+      const token = manualDraft.token.trim();
+      if (!token) throw new Error(L("请输入节点 key", "Enter a node key"));
+      const name = manualDraft.name.trim() || origin;
+      const tokenKind = token.startsWith("xgb_") ? "bootstrap" : "api";
+      const local = isLoopbackOrigin(origin);
+      await transport.configureNode({
+        origin,
+        token,
+        tokenKind,
+        local,
+        label: name,
+        source: "manual",
+        manageToken: tokenKind === "bootstrap" ? token : null,
+        skipMetaVerify: tokenKind === "bootstrap" && local,
+      });
+      const existing = manualNodes.find((node) => node.origin === origin);
+      const node: ManualNode = {
+        id: existing?.id ?? newManualId(),
+        name,
+        origin,
+        token,
+      };
+      const next = [...manualNodes.filter((item) => item.id !== node.id), node];
+      setManualNodes(next);
+      await persistManualNodes(next).catch(() => {});
+      setDialog(null);
       if (!blocking) onClose?.();
     } catch (error) {
       setManualError(describeConnectError(error));
@@ -344,22 +695,19 @@ export function ConnectionPanel({
     }
   };
 
-  const connectLocalSidecar = async () => {
-    setSidecarRestarting(true);
-    try {
-      await syncSidecarConnection();
-    } finally {
-      setSidecarRestarting(false);
-    }
+  const removeManualNode = async (id: string) => {
+    const next = manualNodes.filter((node) => node.id !== id);
+    setManualNodes(next);
+    await persistManualNodes(next).catch(() => {});
   };
 
-  const restartLocalSidecar = async () => {
-    setSidecarRestarting(true);
-    try {
-      await restartSidecarAndConnect();
-    } finally {
-      setSidecarRestarting(false);
+  const handleLanRow = (candidate: LanCandidate) => {
+    const saved = manualNodes.find((node) => node.origin === candidate.origin);
+    if (saved) {
+      void selectManualNode(saved);
+      return;
     }
+    openManualDialog({ name: candidate.name, origin: candidate.origin });
   };
 
   const createLocalKey = async () => {
@@ -404,50 +752,14 @@ export function ConnectionPanel({
         local: true,
         label: L("这台电脑", "This computer"),
         source: "sidecar",
-        manageToken: connection.manageToken ?? sidecarState.info?.manage_token ?? null,
+        manageToken: connection.manageToken ?? sidecarInfo?.manage_token ?? null,
       });
       setCreatedToken(null);
+      setDialog(null);
       if (!blocking) onClose?.();
     } catch (error) {
       setKeyError(describeConnectError(error));
     } finally {
-      setKeyBusy(false);
-    }
-  };
-
-  const enrollLocalNode = async () => {
-    if (enrollBusy) return;
-    setKeyBusy(true);
-    setEnrollBusy(true);
-    setKeyError(null);
-    setKeyNotice(null);
-    try {
-      const origin = normalizeNodeOrigin(
-        releaseServer ? RELEASE_SERVER_URL : enrollUrl,
-      );
-      const code = enrollCode.trim();
-      if (!code) throw new Error(L("请输入一次性登记码", "Enter the one-time enrollment code"));
-      if (!releaseServer) {
-        await desktop
-          .prefGet("server_url")
-          .then((existing) => {
-            if (!existing) void desktop.prefSet("server_url", origin).catch(() => {});
-          })
-          .catch(() => {});
-      }
-      await transport.nodeEnroll({ server_url: origin, code });
-      setEnrollCode("");
-      setKeyNotice(
-        L(
-          "节点登记成功，将开始上传该节点所有业务 key（包括未认领项）并定期校准。",
-          "Node enrolled; it will upload every business key (including unclaimed ones) and calibrate periodically.",
-        ),
-      );
-      await loadLocalNode();
-    } catch (error) {
-      setKeyError(describeConnectError(error));
-    } finally {
-      setEnrollBusy(false);
       setKeyBusy(false);
     }
   };
@@ -528,6 +840,53 @@ export function ConnectionPanel({
     }
   };
 
+  const logoutServer = async () => {
+    setServerBusy(true);
+    setServerError(null);
+    setServerNotice(null);
+    try {
+      const client = serverClient();
+      await client.logout().catch(() => {});
+    } finally {
+      if (isTauri) {
+        await desktop.secureStoreDelete("server_session").catch(() => {});
+      }
+      setServerUser(null);
+      setServerBearer(null);
+      setServerCsrf(null);
+      setClaimedKeys([]);
+      // Logout clears account-associated connection, streams and caches.
+      if (connection?.source === "server") {
+        transport.disconnectNode("logout");
+      }
+      setServerBusy(false);
+    }
+  };
+
+  const refreshClaimedKeys = async (closeAfter = false) => {
+    if (!serverUser) return;
+    setServerBusy(true);
+    setServerError(null);
+    setServerNotice(null);
+    try {
+      const client = serverClient();
+      const keys = await client.listKeys();
+      setClaimedKeys(keys.keys ?? []);
+      if (closeAfter) setDialog(null);
+    } catch (error) {
+      setServerError(describeServerError(error));
+      if (error instanceof ServerClientError && error.status === 401) {
+        setServerUser(null);
+        if (isTauri) {
+          setServerBearer(null);
+          await desktop.secureStoreDelete("server_session").catch(() => {});
+        }
+      }
+    } finally {
+      setServerBusy(false);
+    }
+  };
+
   const submitAuth = async () => {
     if (serverBusy) return;
     setServerBusy(true);
@@ -535,14 +894,17 @@ export function ConnectionPanel({
     setServerNotice(null);
     try {
       const client = serverClient();
+      let authBaseUrl = client.getBaseUrl();
       if (isTauri) {
         if (releaseServer) {
           client.setBaseUrl(RELEASE_SERVER_URL);
           setServerUrl(RELEASE_SERVER_URL);
+          authBaseUrl = RELEASE_SERVER_URL;
         } else {
           const origin = normalizeNodeOrigin(serverUrl);
           client.setBaseUrl(origin);
           setServerUrl(origin);
+          authBaseUrl = origin;
           await desktop.prefSet("server_url", origin).catch(() => {});
         }
       }
@@ -570,42 +932,118 @@ export function ConnectionPanel({
       setServerUser(result.user);
       setPassword("");
       if (authMode === "register") setInviteCode("");
+
+      let enrolledNow = false;
+      let status = nodeStatus;
+      if (isTauri && canManageLocalKeys) {
+        if (!status) status = await loadLocalNode();
+        if (!status?.enrolled) {
+          const sessionToken = result.token || serverBearer;
+          if (!sessionToken) {
+            throw new Error(
+              L("登录会话缺失，请重新登录", "Missing login session; sign in again"),
+            );
+          }
+          await transport.nodeLoginServer({
+            serverUrl: authBaseUrl,
+            sessionToken,
+            name: L("这台电脑", "This computer"),
+          });
+          enrolledNow = true;
+          await loadLocalNode();
+        }
+      }
       const keys = await client.listKeys();
       setClaimedKeys(keys.keys ?? []);
-      setServerNotice(
-        L(
-          "已登录。粘贴一个节点 key 进行认领，或直接连接已认领的节点。",
-          "Signed in. Paste a node key to claim, or connect a claimed node.",
-        ),
-      );
+      setDialog(null);
+      if (enrolledNow) {
+        await syncSidecarConnection();
+        const state = getSidecarConnectionState();
+        if (state.phase === "failed") {
+          setActionError(
+            state.error || L("本机 sidecar 启动失败", "Local sidecar failed to start"),
+          );
+        } else if (!blocking) {
+          onClose?.();
+        }
+      }
     } catch (error) {
-      setServerError(describeServerError(error));
+      setServerError(sidetrackError(error));
     } finally {
       setServerBusy(false);
     }
   };
 
-  const logoutServer = async () => {
+  const enrollCurrentComputer = async () => {
+    if (serverBusy) return;
     setServerBusy(true);
     setServerError(null);
     setServerNotice(null);
     try {
+      if (!isTauri) throw new Error(L("仅桌面应用可用", "Desktop app only"));
+      const sessionToken = serverBearer;
+      if (!sessionToken) {
+        throw new Error(
+          L("登录会话缺失，请重新登录", "Missing login session; sign in again"),
+        );
+      }
+      const baseUrl = releaseServer
+        ? RELEASE_SERVER_URL
+        : normalizeNodeOrigin(serverUrl);
+      const name = enrollName.trim() || L("这台电脑", "This computer");
+      await transport.nodeLoginServer({
+        serverUrl: baseUrl,
+        sessionToken,
+        name,
+      });
       const client = serverClient();
-      await client.logout().catch(() => {});
+      await loadLocalNode();
+      const keys = await client.listKeys();
+      setClaimedKeys(keys.keys ?? []);
+      setDialog(null);
+      await syncSidecarConnection();
+      const state = getSidecarConnectionState();
+      if (state.phase === "failed") {
+        setActionError(
+          state.error || L("本机 sidecar 启动失败", "Local sidecar failed to start"),
+        );
+      } else if (!blocking) {
+        onClose?.();
+      }
+    } catch (error) {
+      setServerError(sidetrackError(error));
     } finally {
-      if (isTauri) {
-        await desktop.secureStoreDelete("server_session").catch(() => {});
-      }
-      setServerUser(null);
-      setServerBearer(null);
-      setServerCsrf(null);
-      setClaimedKeys([]);
-      // Logout clears account-associated connection, streams and caches.
-      if (connection?.source === "server") {
-        transport.disconnectNode("logout");
-      }
       setServerBusy(false);
-      setServerNotice(L("已注销账号并清理账号关联连接。", "Signed out and cleared account-linked connections."));
+    }
+  };
+
+  const enrollLocalNode = async () => {
+    if (enrollBusy) return;
+    setEnrollBusy(true);
+    setServerError(null);
+    setServerNotice(null);
+    try {
+      const origin = normalizeNodeOrigin(
+        releaseServer ? RELEASE_SERVER_URL : serverUrl,
+      );
+      const code = enrollCode.trim();
+      if (!code) throw new Error(L("请输入一次性登记码", "Enter the one-time enrollment code"));
+      if (!releaseServer) {
+        await desktop
+          .prefGet("server_url")
+          .then((existing) => {
+            if (!existing) void desktop.prefSet("server_url", origin).catch(() => {});
+          })
+          .catch(() => {});
+      }
+      await transport.nodeEnroll({ server_url: origin, code });
+      setEnrollCode("");
+      setServerNotice(L("已登记这台电脑。", "This computer enrolled."));
+      await loadLocalNode();
+    } catch (error) {
+      setServerError(describeConnectError(error));
+    } finally {
+      setEnrollBusy(false);
     }
   };
 
@@ -651,37 +1089,18 @@ export function ConnectionPanel({
     }
   };
 
-  const refreshClaimedKeys = async () => {
-    if (!serverUser) return;
-    setServerBusy(true);
-    setServerError(null);
-    try {
-      const client = serverClient();
-      const keys = await client.listKeys();
-      setClaimedKeys(keys.keys ?? []);
-    } catch (error) {
-      setServerError(describeServerError(error));
-      if (error instanceof ServerClientError && error.status === 401) {
-        setServerUser(null);
-      }
-    } finally {
-      setServerBusy(false);
-    }
-  };
-
   const connectClaimedKey = async (key: ClaimedKey) => {
-    setServerError(null);
-    setServerNotice(null);
-    setConnectingKeyId(key.id);
+    setActionError(null);
+    setConnectingRow(`server:${key.harness_id}`);
     try {
       const shell = isTauri ? "tauri" : ("web" as const);
-      const sidecarInfo: SidecarInfo | null =
+      const sidecarInfoForKey: SidecarInfo | null =
         isTauri && sidecarState.info?.status === "ready" && sidecarState.info.origin
           ? sidecarState.info
           : null;
       const sidecar =
-        sidecarInfo && sidecarInfo.harness_id === key.harness_id
-          ? { harnessId: sidecarInfo.harness_id, origin: sidecarInfo.origin }
+        sidecarInfoForKey && sidecarInfoForKey.harness_id === key.harness_id
+          ? { harnessId: sidecarInfoForKey.harness_id, origin: sidecarInfoForKey.origin }
           : null;
       const lanCandidates: ConnectionCandidate[] = [];
       if (isTauri) {
@@ -740,9 +1159,16 @@ export function ConnectionPanel({
             protocolVersion: 1,
             label: key.name,
             local: candidate.kind === "sidecar",
-            source: candidate.kind === "frp" ? "frp" : candidate.kind === "lan" ? "lan" : candidate.kind === "sidecar" ? "sidecar" : "manual",
+            source:
+              candidate.kind === "frp"
+                ? "frp"
+                : candidate.kind === "lan"
+                  ? "lan"
+                  : candidate.kind === "sidecar"
+                    ? "sidecar"
+                    : "manual",
             manageToken:
-              candidate.kind === "sidecar" ? sidecarInfo?.manage_token ?? null : null,
+              candidate.kind === "sidecar" ? sidecarInfoForKey?.manage_token ?? null : null,
           });
           lastError = null;
           if (!blocking) onClose?.();
@@ -768,31 +1194,755 @@ export function ConnectionPanel({
       }
       if (lastError) throw lastError;
     } catch (error) {
-      setServerError(describeConnectError(error));
+      setActionError(describeConnectError(error));
     } finally {
-      setConnectingKeyId(null);
+      setConnectingRow((current) =>
+        current === `server:${key.harness_id}` ? null : current,
+      );
     }
   };
 
   if (!open) return null;
 
   const currentLabel = connection
-    ? `${connection.label} · ${connection.origin}${connection.local ? L("（本机）", " (local)") : ""}`
+    ? `${connection.label} · ${connection.origin}`
     : L("未连接", "Not connected");
 
+  const renderDialog = (
+    title: string,
+    body: ReactNode,
+    actions: ReactNode,
+  ) =>
+    createPortal(
+      <div
+        className="connection-subdialog-overlay"
+        role="presentation"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setDialog(null);
+        }}
+      >
+        <div
+          className="connection-subdialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+        >
+          <h3 className="connection-subdialog-title">{title}</h3>
+          <div className="connection-subdialog-body">{body}</div>
+          <div className="connection-dialog-actions">{actions}</div>
+        </div>
+      </div>,
+      document.body,
+    );
+
+  const localDialog =
+    dialog === "local"
+      ? renderDialog(
+          L("添加这台电脑", "Add this computer"),
+          <>
+            {sidecarAlreadyRunning ? (
+              <>
+                <label className="connection-field">
+                  <span>{L("名称（可选）", "Name (optional)")}</span>
+                  <input
+                    className="connection-input"
+                    value={localAddName}
+                    onChange={(event) => setLocalAddName(event.target.value)}
+                    placeholder={L("这台电脑", "This computer")}
+                    maxLength={80}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void submitLocalAdd();
+                    }}
+                  />
+                </label>
+                <label className="connection-field">
+                  <span>{L("本机地址", "Local address")}</span>
+                  <div className="connection-input-wrap">
+                    <Globe className="connection-input-icon" size={16} />
+                    <input
+                      className="connection-input"
+                      value={localAddOrigin}
+                      onChange={(event) => setLocalAddOrigin(event.target.value)}
+                      placeholder="http://127.0.0.1:3000"
+                      autoComplete="off"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void submitLocalAdd();
+                      }}
+                    />
+                  </div>
+                </label>
+                <div className="connection-field">
+                  <span>{L("节点 key（xg_…）", "Node key (xg_…)")}</span>
+                  <div className="connection-input-wrap">
+                    <KeyRound className="connection-input-icon" size={16} />
+                    <input
+                      className="connection-input"
+                      aria-label={L("节点 key", "Node key")}
+                      type={showManualKey ? "text" : "password"}
+                      value={localAddKey}
+                      onChange={(event) => setLocalAddKey(event.target.value)}
+                      placeholder="xg_..."
+                      autoComplete="off"
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void submitLocalAdd();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="connection-reveal"
+                      onClick={() => setShowManualKey((value) => !value)}
+                      aria-label={
+                        showManualKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")
+                      }
+                    >
+                      {showManualKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <label className="connection-field">
+                  <span>{L("名称（可选）", "Name (optional)")}</span>
+                  <input
+                    className="connection-input"
+                    value={localAddName}
+                    onChange={(event) => setLocalAddName(event.target.value)}
+                    placeholder={L("这台电脑", "This computer")}
+                    maxLength={80}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void submitLocalAdd();
+                    }}
+                  />
+                </label>
+                {sidecarState.phase === "failed" && sidecarState.error ? (
+                  <div className="connection-error">{sidecarState.error}</div>
+                ) : null}
+              </>
+            )}
+            {localAddError ? <div className="connection-error">{localAddError}</div> : null}
+          </>,
+          <>
+            <button
+              type="button"
+              className="connection-secondary"
+              disabled={localAddBusy}
+              onClick={() => setDialog(null)}
+            >
+              {L("取消", "Cancel")}
+            </button>
+            <button
+              type="button"
+              className="connection-primary"
+              disabled={localAddBusy}
+              onClick={() => void submitLocalAdd()}
+            >
+              {localAddBusy ? (
+                <LoaderCircle size={14} className="connection-spin" />
+              ) : null}
+              {sidecarAlreadyRunning
+                ? L("保存", "Save")
+                : sidecarState.phase === "failed"
+                  ? L("重试", "Retry")
+                  : L("连接", "Connect")}
+            </button>
+          </>,
+        )
+      : null;
+
+  const manualDialog =
+    dialog === "manual"
+      ? renderDialog(
+          L("手填直连", "Manual direct"),
+          <>
+            <label className="connection-field">
+              <span>{L("名称（可选）", "Name (optional)")}</span>
+              <input
+                className="connection-input"
+                value={manualDraft.name}
+                onChange={(event) =>
+                  setManualDraft((current) => ({ ...current, name: event.target.value }))
+                }
+                placeholder="office"
+                maxLength={80}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void submitManualAdd();
+                }}
+              />
+            </label>
+            <label className="connection-field">
+              <span>{L("节点地址", "Node address")}</span>
+              <div className="connection-input-wrap">
+                <Globe className="connection-input-icon" size={16} />
+                <input
+                  className="connection-input"
+                  value={manualDraft.origin}
+                  onChange={(event) =>
+                    setManualDraft((current) => ({ ...current, origin: event.target.value }))
+                  }
+                  placeholder="https://node.example.com  /  http://127.0.0.1:3000"
+                  autoComplete="off"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void submitManualAdd();
+                  }}
+                />
+              </div>
+            </label>
+            <div className="connection-field">
+              <span className="connection-field-label">
+                {L("节点 key（xg_…）", "Node key (xg_…)")}
+                <InfoTip
+                  text={L(
+                    "key 只会发送到该节点地址；知晓有效 key 即可直连，请只发给可信人员。",
+                    "The key is sent only to this node address; anyone with a valid key can connect, so share it only with trusted people.",
+                  )}
+                />
+              </span>
+              <div className="connection-input-wrap">
+                <KeyRound className="connection-input-icon" size={16} />
+                <input
+                  className="connection-input"
+                  aria-label={L("节点 key", "Node key")}
+                  type={showManualKey ? "text" : "password"}
+                  value={manualDraft.token}
+                  onChange={(event) =>
+                    setManualDraft((current) => ({ ...current, token: event.target.value }))
+                  }
+                  placeholder="xg_..."
+                  autoComplete="off"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void submitManualAdd();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="connection-reveal"
+                  onClick={() => setShowManualKey((value) => !value)}
+                  aria-label={
+                    showManualKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")
+                  }
+                >
+                  {showManualKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+            {manualError ? <div className="connection-error">{manualError}</div> : null}
+          </>,
+          <>
+            <button
+              type="button"
+              className="connection-secondary"
+              disabled={manualBusy}
+              onClick={() => setDialog(null)}
+            >
+              {L("取消", "Cancel")}
+            </button>
+            <button
+              type="button"
+              className="connection-primary"
+              disabled={manualBusy}
+              onClick={() => void submitManualAdd()}
+            >
+              {manualBusy ? <LoaderCircle size={14} className="connection-spin" /> : null}
+              {L("保存", "Save")}
+            </button>
+          </>,
+        )
+      : null;
+
+  const serverEnrollOnly = Boolean(
+    serverUser && isTauri && canManageLocalKeys && !nodeStatus?.enrolled,
+  );
+  const serverDialog =
+    dialog === "server"
+      ? renderDialog(
+          serverUser
+            ? L("Server 登记", "Server enrollment")
+            : L("登录 Server", "Sign in to Server"),
+          <>
+            {serverUser ? (
+              serverEnrollOnly ? (
+                <div className="connection-field">
+                  <span>{L("名称（可选）", "Name (optional)")}</span>
+                  <input
+                    className="connection-input"
+                    value={enrollName}
+                    onChange={(event) => setEnrollName(event.target.value)}
+                    placeholder={L("这台电脑", "This computer")}
+                    maxLength={80}
+                  />
+                </div>
+              ) : null
+            ) : (
+              <>
+                {isTauri && !releaseServer ? (
+                  <div className="connection-field">
+                    <span className="connection-field-label">
+                      {L("Server 地址", "Server URL")}
+                      <InfoTip
+                        text={L(
+                          `本地调试默认 ${DEV_DEFAULT_SERVER_URL}；正式版固定为 ${RELEASE_SERVER_URL}。`,
+                          `Local dev default: ${DEV_DEFAULT_SERVER_URL}; release builds are fixed to ${RELEASE_SERVER_URL}.`,
+                        )}
+                      />
+                    </span>
+                    <div className="connection-input-wrap">
+                      <Globe className="connection-input-icon" size={16} />
+                      <input
+                        className="connection-input"
+                        aria-label={L("Server 地址", "Server URL")}
+                        value={serverUrl}
+                        onChange={(event) => setServerUrl(event.target.value)}
+                        placeholder={DEV_DEFAULT_SERVER_URL}
+                        autoComplete="off"
+                      />
+                    </div>
+                  </div>
+                ) : null}
+                <div className="connection-auth-toggle-row">
+                  <button
+                    type="button"
+                    className={
+                      authMode === "login"
+                        ? "connection-auth-toggle active"
+                        : "connection-auth-toggle"
+                    }
+                    onClick={() => setAuthMode("login")}
+                  >
+                    <LogIn size={14} /> {L("登录", "Sign in")}
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      authMode === "register"
+                        ? "connection-auth-toggle active"
+                        : "connection-auth-toggle"
+                    }
+                    onClick={() => setAuthMode("register")}
+                  >
+                    <UserPlus size={14} /> {L("注册", "Register")}
+                  </button>
+                </div>
+                <label className="connection-field">
+                  <span>{L("邮箱", "Email")}</span>
+                  <div className="connection-input-wrap">
+                    <Mail className="connection-input-icon" size={16} />
+                    <input
+                      className="connection-input"
+                      type="email"
+                      value={email}
+                      onChange={(event) => setEmail(event.target.value)}
+                      autoComplete="username"
+                    />
+                  </div>
+                </label>
+                <label className="connection-field">
+                  <span>{L("密码（至少 8 位）", "Password (8+ chars)")}</span>
+                  <div className="connection-input-wrap">
+                    <LockKeyhole className="connection-input-icon" size={16} />
+                    <input
+                      className="connection-input"
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      autoComplete={
+                        authMode === "register" ? "new-password" : "current-password"
+                      }
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void submitAuth();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="connection-reveal"
+                      onClick={() => setShowPassword((value) => !value)}
+                      aria-label={
+                        showPassword ? L("隐藏密码", "Hide password") : L("显示密码", "Show password")
+                      }
+                    >
+                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                </label>
+                {authMode === "register" ? (
+                  <label className="connection-field">
+                    <span>{L("邀请码（必填）", "Invite code (required)")}</span>
+                    <div className="connection-input-wrap">
+                      <Ticket className="connection-input-icon" size={16} />
+                      <input
+                        className="connection-input"
+                        value={inviteCode}
+                        onChange={(event) => setInviteCode(event.target.value)}
+                        placeholder="XG-XXXXXXXX"
+                        autoComplete="off"
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") void submitAuth();
+                        }}
+                      />
+                    </div>
+                  </label>
+                ) : null}
+              </>
+            )}
+
+            {serverUser || (isTauri && canManageLocalKeys) ? (
+              <div className="connection-advanced">
+                <button
+                  type="button"
+                  className="connection-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((value) => !value)}
+                >
+                  <ChevronDown
+                    size={13}
+                    className={advancedOpen ? "connection-advanced-chevron open" : "connection-advanced-chevron"}
+                    aria-hidden="true"
+                  />
+                  {L("高级", "Advanced")}
+                </button>
+                {advancedOpen ? (
+                  <div className="connection-advanced-body">
+                    {serverUser ? (
+                      <div className="connection-field">
+                        <span className="connection-field-label">
+                          {L("认领节点 key", "Claim node key")}
+                          <InfoTip
+                            text={L(
+                              "粘贴节点上有效的 xg_ key，将它认领到此账号。",
+                              "Paste a valid xg_ key from that node to claim it to this account.",
+                            )}
+                          />
+                        </span>
+                        <div className="connection-row">
+                          <div className="connection-input-wrap">
+                            <KeyRound className="connection-input-icon" size={16} />
+                            <input
+                              className="connection-input"
+                              aria-label={L("认领节点 key", "Claim node key")}
+                              type={showClaimInput ? "text" : "password"}
+                              value={claimInput}
+                              onChange={(event) => setClaimInput(event.target.value)}
+                              placeholder={L("粘贴节点 key（xg_…）", "Paste node key (xg_…)")}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") void claimKey();
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="connection-reveal"
+                              onClick={() => setShowClaimInput((value) => !value)}
+                              aria-label={
+                                showClaimInput ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")
+                              }
+                            >
+                              {showClaimInput ? <EyeOff size={16} /> : <Eye size={16} />}
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            className="connection-secondary"
+                            disabled={serverBusy || !claimInput.trim()}
+                            onClick={() => void claimKey()}
+                          >
+                            {L("认领", "Claim")}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                    {isTauri && canManageLocalKeys ? (
+                      <div className="connection-field">
+                        <span className="connection-field-label">
+                          {L("登记码（xe_…）", "Enrollment code (xe_…)")}
+                          <InfoTip
+                            text={L(
+                              "一次性登记码。登记后节点会上传所有业务 key（包括未认领项）并定期校准。",
+                              "One-time enrollment code. Enrolling uploads every business key on this node (including unclaimed ones) and calibrates periodically.",
+                            )}
+                          />
+                        </span>
+                        <div className="connection-row">
+                          <div className="connection-input-wrap">
+                            <KeyRound className="connection-input-icon" size={16} />
+                            <input
+                              className="connection-input"
+                              aria-label={L("一次性登记码", "One-time enrollment code")}
+                              value={enrollCode}
+                              onChange={(event) => setEnrollCode(event.target.value)}
+                              placeholder={L("一次性登记码 xe_…", "one-time code xe_…")}
+                              autoComplete="off"
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") void enrollLocalNode();
+                              }}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            className="connection-secondary"
+                            disabled={enrollBusy}
+                            onClick={() => void enrollLocalNode()}
+                          >
+                            {enrollBusy ? (
+                              <LoaderCircle size={14} className="connection-spin" />
+                            ) : null}
+                            {L("登记", "Enroll")}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {serverError ? <div className="connection-error">{serverError}</div> : null}
+            {serverNotice ? <div className="connection-notice">{serverNotice}</div> : null}
+          </>,
+          <>
+            <button
+              type="button"
+              className="connection-secondary"
+              disabled={serverBusy}
+              onClick={() => setDialog(null)}
+            >
+              {L("取消", "Cancel")}
+            </button>
+            {serverUser ? (
+              serverEnrollOnly ? (
+                <button
+                  type="button"
+                  className="connection-primary"
+                  disabled={serverBusy}
+                  onClick={() => void enrollCurrentComputer()}
+                >
+                  {serverBusy ? (
+                    <LoaderCircle size={14} className="connection-spin" />
+                  ) : (
+                    <LogIn size={14} />
+                  )}
+                  {L("登记这台电脑", "Enroll this computer")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="connection-primary"
+                  disabled={serverBusy}
+                  onClick={() => void refreshClaimedKeys(true)}
+                >
+                  {serverBusy ? (
+                    <LoaderCircle size={14} className="connection-spin" />
+                  ) : (
+                    <RefreshCw size={14} />
+                  )}
+                  {L("刷新列表", "Refresh")}
+                </button>
+              )
+            ) : (
+              <button
+                type="button"
+                className="connection-primary"
+                disabled={serverBusy}
+                onClick={() => void submitAuth()}
+              >
+                {serverBusy ? (
+                  <LoaderCircle size={14} className="connection-spin" />
+                ) : authMode === "register" ? (
+                  <UserPlus size={14} />
+                ) : (
+                  <LogIn size={14} />
+                )}
+                {serverBusy
+                  ? L("请稍候…", "Please wait…")
+                  : authMode === "register"
+                    ? L("注册并登录", "Register & sign in")
+                    : L("登录", "Sign in")}
+              </button>
+            )}
+          </>,
+        )
+      : null;
+
+  const keysDialog =
+    dialog === "keys"
+      ? renderDialog(
+          L("管理本机 key", "Manage local keys"),
+          canManageLocalKeys ? (
+            <>
+              {createdToken ? (
+                <div className="connection-created">
+                  <div className="connection-created-title">
+                    <Check size={14} /> {L("新 key 原值（仅显示一次）", "New key value (shown once)")}：
+                    {createdToken.name}
+                  </div>
+                  <code className="connection-token">{createdToken.token}</code>
+                  <div className="connection-row">
+                    <button
+                      type="button"
+                      className="connection-secondary"
+                      onClick={() => void copyText(createdToken.token, createdToken.id)}
+                    >
+                      <Copy size={13} />{" "}
+                      {copiedId === createdToken.id ? L("已复制", "Copied") : L("复制", "Copy")}
+                    </button>
+                    <button
+                      type="button"
+                      className="connection-primary"
+                      disabled={keyBusy}
+                      onClick={() => void useCreatedKeyForLocal()}
+                    >
+                      {keyBusy ? (
+                        <LoaderCircle size={13} className="connection-spin" />
+                      ) : (
+                        <LogIn size={13} />
+                      )}
+                      {L("使用此 key 连接", "Use this key to connect")}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              <div className="connection-row">
+                <input
+                  className="connection-input"
+                  value={newKeyName}
+                  onChange={(event) => setNewKeyName(event.target.value)}
+                  placeholder={L("新 key 名称", "New key name")}
+                  maxLength={80}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void createLocalKey();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="connection-primary"
+                  disabled={keyBusy}
+                  onClick={() => void createLocalKey()}
+                >
+                  {keyBusy ? (
+                    <LoaderCircle size={14} className="connection-spin" />
+                  ) : (
+                    <Plus size={14} />
+                  )}
+                  {L("创建 key", "Create key")}
+                </button>
+              </div>
+              {keyError ? <div className="connection-error">{keyError}</div> : null}
+              {keyNotice ? <div className="connection-notice">{keyNotice}</div> : null}
+              <ul className="connection-key-list">
+                {nodeKeys.map((key) => (
+                  <li key={key.id} data-revoked={key.revoked_at ? "true" : undefined}>
+                    <div className="connection-key-main">
+                      {renamingId === key.id ? (
+                        <input
+                          className="connection-input connection-rename-input"
+                          value={renameValue}
+                          onChange={(event) => setRenameValue(event.target.value)}
+                          maxLength={80}
+                          autoFocus
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") void commitRename(key);
+                            if (event.key === "Escape") setRenamingId(null);
+                          }}
+                        />
+                      ) : (
+                        <span className="connection-key-name">
+                          {key.name}
+                          {key.default ? <em> {L("默认", "default")}</em> : null}
+                          {key.revoked_at ? <em className="revoked"> {L("已撤销", "revoked")}</em> : null}
+                        </span>
+                      )}
+                      <span className="connection-key-meta">
+                        {key.created_at}
+                        {key.revoked_at
+                          ? ` · ${L("撤销于", "revoked")} ${key.revoked_at}`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="connection-key-actions">
+                      {renamingId === key.id ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={keyBusy}
+                            onClick={() => void commitRename(key)}
+                          >
+                            {L("保存", "Save")}
+                          </button>
+                          <button type="button" onClick={() => setRenamingId(null)}>
+                            {L("取消", "Cancel")}
+                          </button>
+                        </>
+                      ) : !key.revoked_at ? (
+                        <>
+                          <button
+                            type="button"
+                            title={L("复制 key 原值", "Copy key value")}
+                            onClick={() => void revealLocalKey(key.id)}
+                          >
+                            <Copy size={13} />{" "}
+                            {copiedId === key.id ? L("已复制", "Copied") : L("复制", "Copy")}
+                          </button>
+                          <button
+                            type="button"
+                            title={L("改名", "Rename")}
+                            onClick={() => startRename(key)}
+                          >
+                            {L("改名", "Rename")}
+                          </button>
+                          <button
+                            type="button"
+                            className="danger"
+                            title={L("撤销 key", "Revoke key")}
+                            disabled={keyBusy}
+                            onClick={() => void revokeLocalKey(key)}
+                          >
+                            <Trash2 size={13} /> {L("撤销", "Revoke")}
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+                  </li>
+                ))}
+                {nodeKeys.length === 0 && !keyError ? (
+                  <li className="connection-empty">{L("暂无 key", "No keys")}</li>
+                ) : null}
+              </ul>
+            </>
+          ) : (
+            <div className="connection-error">
+              {L(
+                "当前连接没有本机管理凭据，无法在此创建/撤销 key。",
+                "This connection has no local management credential; keys cannot be managed here.",
+              )}
+            </div>
+          ),
+          <>
+            <button
+              type="button"
+              className="connection-secondary"
+              onClick={() => setDialog(null)}
+            >
+              {L("关闭", "Close")}
+            </button>
+          </>,
+        )
+      : null;
+
   const content = (
-    <div className="connection-panel" role="dialog" aria-modal={blocking || undefined} aria-label={L("连接与账号", "Connections & account")}>
+    <div
+      className="connection-panel"
+      role="dialog"
+      aria-modal={blocking || undefined}
+      aria-label={L("连接与账号", "Connections & account")}
+    >
       <header className="connection-panel-head">
         <div className="connection-brand">
           <span className="connection-brand-mark" aria-hidden="true">
             <BrandMark size={56} />
           </span>
           <h2>Xgrass</h2>
-          <p>{L("连接节点与账号", "Connect node & account")}</p>
+          <p className="connection-panel-current" title={currentLabel}>
+            {currentLabel}
+          </p>
         </div>
-        <p className="connection-panel-current" title={currentLabel}>
-          {L("当前节点", "Current node")}：{currentLabel}
-        </p>
         {!blocking ? (
           <button
             type="button"
@@ -805,664 +1955,306 @@ export function ConnectionPanel({
         ) : null}
       </header>
 
-      <nav
-        className="connection-tabs"
-        aria-label={L("连接方式", "Connection method")}
-        style={{ gridTemplateColumns: `repeat(${isTauri ? 3 : 2}, 1fr)` }}
-      >
-        {isTauri ? (
-          <button
-            type="button"
-            className={tab === "local" ? "connection-tab active" : "connection-tab"}
-            onClick={() => setTab("local")}
-          >
-            <Laptop size={14} /> {L("这台电脑", "This computer")}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className={tab === "manual" ? "connection-tab active" : "connection-tab"}
-          onClick={() => setTab("manual")}
-        >
-          <KeyRound size={14} /> {L("手填直连", "Manual direct")}
-        </button>
-        <button
-          type="button"
-          className={tab === "server" ? "connection-tab active" : "connection-tab"}
-          onClick={() => setTab("server")}
-        >
-          <Server size={14} /> {L("登录 Server", "Sign in to Server")}
-        </button>
-      </nav>
-
       {connectionError ? <div className="connection-error">{connectionError}</div> : null}
+      {actionError ? <div className="connection-error">{actionError}</div> : null}
       {connection?.tokenKind === "bootstrap" ? (
         <div className="connection-warning">
           {L(
-            "本机当前使用临时管理凭据（所有业务 key 已撤销或不存在）。请创建并复制新 key 后连接；bootstrap 不能聊天。",
-            "This computer is using a temporary management credential (all business keys are revoked or absent). Create and copy a new key to connect; bootstrap cannot chat.",
+            "当前使用临时 bootstrap 管理凭据，不能聊天；请在「管理本机 key」中创建并连接新 key。",
+            "Using a temporary bootstrap credential; chat is unavailable. Create and connect a new key under Manage local keys.",
           )}
         </div>
       ) : null}
 
-      {tab === "local" && isTauri ? (
-        <section className="connection-section">
-          {!isTauri && !canManageLocalKeys ? (
-            <div className="connection-muted">
-              {L(
-                "Web 壳不启动本机 sidecar，也不扫描局域网；请使用「手填直连」或「登录 Server」。",
-                "The Web shell does not launch a local sidecar or scan LAN; use Manual direct or Server sign-in.",
-              )}
-            </div>
-          ) : (
-            <>
-              {!isTauri ? (
-                <div className="connection-muted">
-                  {L(
-                    "本机 bootstrap 临时管理凭据：只能在下方创建/复制新 key 后连接。",
-                    "Local bootstrap credential: create and copy a new key below before connecting.",
+      <div className="connection-groups">
+        {isTauri ? (
+          <section className="connection-group">
+            <div className="connection-group-head">
+              <h3 className="connection-group-title">{L("这台电脑", "This computer")}</h3>
+              <div className="connection-group-actions">
+                <InfoTip
+                  text={L(
+                    "本机 sidecar 自动启动并直连，也可列出租域网内其他可信节点；仅桌面应用可用。",
+                    "The local sidecar starts and connects directly; trusted LAN nodes may also appear. Desktop app only.",
                   )}
-                </div>
-              ) : null}
-              {isTauri && sidecarState.phase === "connecting" ? (
-                <div className="connection-muted">{L("正在启动本机服务…", "Starting local service…")}</div>
-              ) : null}
-              {isTauri && sidecarState.phase === "failed" ? (
-                <div className="connection-error">
-                  {sidecarState.error || L("本机 sidecar 启动失败", "Local sidecar failed to start")}
-                </div>
-              ) : null}
-              <div className="connection-row">
-                {isTauri ? (
-                  <button
-                    type="button"
-                    className="connection-primary connection-submit"
-                    disabled={sidecarRestarting || Boolean(connection?.local)}
-                    onClick={() => void connectLocalSidecar()}
-                  >
-                    {sidecarRestarting ? (
-                      <LoaderCircle size={16} className="connection-spin" />
-                    ) : (
-                      <RefreshCw size={16} />
-                    )}
-                    {L("连接这台电脑", "Connect this computer")}
-                  </button>
-                ) : null}
-                {isTauri && sidecarState.phase === "failed" ? (
-                  <button
-                    type="button"
-                    className="connection-secondary"
-                    disabled={sidecarRestarting}
-                    onClick={() => void restartLocalSidecar()}
-                  >
-                    {L("重试启动 sidecar", "Retry sidecar")}
-                  </button>
-                ) : null}
-                {connection?.local ? (
-                  <button
-                    type="button"
-                    className="connection-secondary"
-                    onClick={() => transport.disconnectNode("disconnect")}
-                  >
-                    <Unplug size={14} /> {L("断开节点", "Disconnect")}
-                  </button>
-                ) : null}
+                />
+                <button
+                  type="button"
+                  className="connection-icon-btn"
+                  aria-label={L("添加本机设备", "Add local device")}
+                  title={L("添加", "Add")}
+                  onClick={openLocalDialog}
+                >
+                  <Plus size={14} />
+                </button>
               </div>
-              {isTauri &&
-              sidecarState.phase === "failed" &&
-              sidecarState.error?.includes("already_running") ? (
-                <div className="connection-muted">
-                  {L(
-                    "已有独立 xgrass-harness 实例占用数据目录，不会自动接管；请在「手填直连」输入该实例的地址与 key。",
-                    "An independent xgrass-harness instance already owns the data directory; it will not be taken over. Use Manual direct with its address and key.",
-                  )}
-                </div>
-              ) : null}
-              {nodeStatus ? (
-                <div className="connection-status-line">
-                  {L("节点状态", "Node status")}：revision {nodeStatus.revision} ·{" "}
-                  {nodeStatus.enrolled
-                    ? `${L("已登记 Server", "enrolled")}${nodeStatus.last_sync_error ? `（${L("同步异常", "sync error")}：${nodeStatus.last_sync_error}）` : ""}`
-                    : L("未登记 Server（仅本机可用）", "not enrolled (local only)")} ·{" "}
-                  {nodeStatus.frp_running ? "FRP on" : "FRP off"}
-                </div>
-              ) : null}
-              {canManageLocalKeys ? (
-                <div className="connection-keys">
-                  <h3>
-                    {L("本机节点 key", "Local node keys")}
-                    {nodeRevision !== null ? ` · rev ${nodeRevision}` : ""}
-                  </h3>
-                  {createdToken ? (
-                    <div className="connection-created">
-                      <div className="connection-created-title">
-                        <Check size={14} /> {L("新 key 原值（仅显示一次）", "New key value (shown once)")}：{createdToken.name}
-                      </div>
-                      <code className="connection-token">{createdToken.token}</code>
-                      <div className="connection-row">
-                        <button
-                          type="button"
-                          className="connection-secondary"
-                          onClick={() => void copyText(createdToken.token, createdToken.id)}
-                        >
-                          <Copy size={13} />{" "}
-                          {copiedId === createdToken.id ? L("已复制", "Copied") : L("复制", "Copy")}
-                        </button>
-                        <button
-                          type="button"
-                          className="connection-primary"
-                          disabled={keyBusy}
-                          onClick={() => void useCreatedKeyForLocal()}
-                        >
-                          {keyBusy ? (
-                            <LoaderCircle size={13} className="connection-spin" />
-                          ) : (
-                            <LogIn size={13} />
-                          )}
-                          {L("使用此 key 连接", "Use this key to connect")}
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-                  <div className="connection-row">
-                    <input
-                      className="connection-input"
-                      value={newKeyName}
-                      onChange={(event) => setNewKeyName(event.target.value)}
-                      placeholder={L("新 key 名称", "New key name")}
-                      maxLength={80}
-                    />
+            </div>
+            <ul className="connection-device-list">
+              <li>
+                <div
+                  className="connection-device-row"
+                  data-current={sidecarRowActive || undefined}
+                >
+                  <button
+                    type="button"
+                    className="connection-device-select"
+                    disabled={connectingRow !== null && connectingRow !== "local:sidecar"}
+                    onClick={() => void connectSidecar()}
+                  >
+                    <span className="connection-device-main">
+                      <span className="connection-device-name">
+                        {L("这台电脑", "This computer")}
+                      </span>
+                      {sidecarInfo?.origin ? (
+                        <>
+                          <span className="connection-device-sep"> · </span>
+                          <span className="connection-device-meta">
+                            {compactOrigin(sidecarInfo.origin)}
+                          </span>
+                        </>
+                      ) : null}
+                    </span>
+                    <span
+                      className="connection-device-status"
+                      data-active={sidecarRowActive || undefined}
+                    >
+                      {connectingRow === "local:sidecar" ? (
+                        <LoaderCircle size={13} className="connection-spin" />
+                      ) : sidecarRowActive ? (
+                        L("已连接", "Connected")
+                      ) : sidecarState.phase === "connecting" ? (
+                        L("启动中…", "Starting…")
+                      ) : sidecarState.phase === "failed" ? (
+                        L("未连接", "Offline")
+                      ) : null}
+                    </span>
+                  </button>
+                  {canManageLocalKeys && sidecarRowActive ? (
                     <button
                       type="button"
-                      className="connection-primary"
-                      disabled={keyBusy}
-                      onClick={() => void createLocalKey()}
+                      className="connection-icon-btn"
+                      aria-label={L("管理本机 key", "Manage local keys")}
+                      title={L("管理本机 key", "Manage local keys")}
+                      onClick={openKeysDialog}
                     >
-                      {keyBusy ? (
-                        <LoaderCircle size={14} className="connection-spin" />
-                      ) : (
-                        <Plus size={14} />
-                      )}
-                      {L("创建 key", "Create key")}
+                      <Ellipsis size={14} />
                     </button>
-                  </div>
-                  {keyError ? <div className="connection-error">{keyError}</div> : null}
-                  {keyNotice ? <div className="connection-notice">{keyNotice}</div> : null}
-                  <ul className="connection-key-list">
-                    {nodeKeys.map((key) => (
-                      <li key={key.id} data-revoked={key.revoked_at ? "true" : undefined}>
-                        <div className="connection-key-main">
-                          {renamingId === key.id ? (
-                            <input
-                              className="connection-input connection-rename-input"
-                              value={renameValue}
-                              onChange={(event) => setRenameValue(event.target.value)}
-                              maxLength={80}
-                              autoFocus
-                              onKeyDown={(event) => {
-                                if (event.key === "Enter") void commitRename(key);
-                                if (event.key === "Escape") setRenamingId(null);
-                              }}
-                            />
-                          ) : (
-                            <span className="connection-key-name">
-                              {key.name}
-                              {key.default ? <em> {L("默认", "default")}</em> : null}
-                              {key.revoked_at ? <em className="revoked"> {L("已撤销", "revoked")}</em> : null}
-                            </span>
-                          )}
-                          <span className="connection-key-meta">
-                            {key.created_at}
-                            {key.revoked_at ? ` · ${L("撤销于", "revoked")} ${key.revoked_at}` : ""}
-                          </span>
-                        </div>
-                        <div className="connection-key-actions">
-                          {renamingId === key.id ? (
-                            <>
-                              <button type="button" disabled={keyBusy} onClick={() => void commitRename(key)}>
-                                {L("保存", "Save")}
-                              </button>
-                              <button type="button" onClick={() => setRenamingId(null)}>
-                                {L("取消", "Cancel")}
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              {!key.revoked_at ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    title={L("复制 key 原值", "Copy key value")}
-                                    onClick={() => void revealLocalKey(key.id)}
-                                  >
-                                    <Copy size={13} />{" "}
-                                    {copiedId === key.id ? L("已复制", "Copied") : L("复制", "Copy")}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    title={L("改名", "Rename")}
-                                    onClick={() => startRename(key)}
-                                  >
-                                    {L("改名", "Rename")}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="danger"
-                                    title={L("撤销 key", "Revoke key")}
-                                    disabled={keyBusy}
-                                    onClick={() => void revokeLocalKey(key)}
-                                  >
-                                    <Trash2 size={13} /> {L("撤销", "Revoke")}
-                                  </button>
-                                </>
-                              ) : null}
-                            </>
-                          )}
-                        </div>
-                      </li>
-                    ))}
-                    {nodeKeys.length === 0 && !keyError ? (
-                      <li className="connection-muted">{L("暂无 key", "No keys")}</li>
-                    ) : null}
-                  </ul>
-                  {nodeStatus?.server_url ? (
-                    <div className="connection-muted">
-                      {L("Server 登记", "Server enrollment")}：{nodeStatus.server_url} ·{" "}
-                      {nodeStatus.last_synced_revision !== null
-                        ? `synced rev ${nodeStatus.last_synced_revision}`
-                        : L("尚未同步", "not synced yet")}
-                    </div>
-                  ) : (
-                    <div className="connection-muted">
-                      {releaseServer
-                        ? L(
-                            "启用 Server 同步会向 Server 上传该节点所有业务 key（包括未认领项）。正式版 Server 地址固定为 https://chat-server.example.com。",
-                            "Enabling Server sync uploads every business key on this node, including unclaimed ones. The release Server URL is fixed to https://chat-server.example.com.",
-                          )
-                        : L(
-                            "启用 Server 同步会向 Server 上传该节点所有业务 key（包括未认领项）。请先设置上方登记地址或在「登录 Server」中填写 Server 地址（本地调试默认 http://127.0.0.1:3100）。",
-                            "Enabling Server sync uploads every business key on this node, including unclaimed ones. Set the enrollment address above or the Server URL under Sign in to Server (local dev default: http://127.0.0.1:3100).",
-                          )}
-                    </div>
-                  )}
-                  {!nodeStatus?.enrolled ? (
-                    <div className="connection-row">
-                      {!releaseServer ? (
-                        <input
-                          className="connection-input"
-                          value={enrollUrl}
-                          onChange={(event) => setEnrollUrl(event.target.value)}
-                          placeholder={DEV_DEFAULT_SERVER_URL}
-                          autoComplete="off"
-                        />
-                      ) : null}
-                      <input
-                        className="connection-input"
-                        value={enrollCode}
-                        onChange={(event) => setEnrollCode(event.target.value)}
-                        placeholder={L("一次性登记码 xe_…", "one-time code xe_…")}
-                        autoComplete="off"
-                      />
-                      <button
-                        type="button"
-                        className="connection-secondary"
-                        disabled={enrollBusy || keyBusy}
-                        onClick={() => void enrollLocalNode()}
-                      >
-                        {L("登记到 Server", "Enroll to Server")}
-                      </button>
-                    </div>
                   ) : null}
                 </div>
-              ) : connection?.local ? (
-                <div className="connection-muted">
-                  {L(
-                    "当前连接没有本机管理凭据，无法在此创建/撤销 key；可使用 xgrass-harness keys 本地命令。",
-                    "This connection has no local management credential; use the local `xgrass-harness keys` command.",
-                  )}
-                </div>
-              ) : null}
-            </>
-          )}
-        </section>
-      ) : null}
-
-      {tab === "manual" ? (
-        <section className="connection-section">
-          <label className="connection-field">
-            <span>{L("节点地址", "Node address")}</span>
-            <div className="connection-input-wrap">
-              <Globe className="connection-input-icon" size={16} />
-              <input
-                className="connection-input"
-                value={manualAddress}
-                onChange={(event) => setManualAddress(event.target.value)}
-                placeholder="https://node.example.com  /  http://127.0.0.1:3000"
-                autoComplete="off"
-              />
-            </div>
-          </label>
-          <label className="connection-field">
-            <span>{L("节点 key（xg_…）", "Node key (xg_…)")}</span>
-            <div className="connection-input-wrap">
-              <KeyRound className="connection-input-icon" size={16} />
-              <input
-                className="connection-input"
-                type={showManualKey ? "text" : "password"}
-                value={manualKey}
-                onChange={(event) => setManualKey(event.target.value)}
-                placeholder="xg_..."
-                autoComplete="off"
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void connectManual();
-                }}
-              />
-              <button
-                type="button"
-                className="connection-reveal"
-                onClick={() => setShowManualKey((value) => !value)}
-                aria-label={showManualKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
-                title={showManualKey ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
-              >
-                {showManualKey ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
-            </div>
-          </label>
-          {manualError ? <div className="connection-error">{manualError}</div> : null}
-          <div className="connection-row">
-            <button
-              type="button"
-              className="connection-primary connection-submit"
-              disabled={manualBusy}
-              onClick={() => void connectManual()}
-            >
-              {manualBusy ? (
-                <LoaderCircle size={16} className="connection-spin" />
-              ) : (
-                <LogIn size={16} />
-              )}
-              {manualBusy ? L("连接中…", "Connecting…") : L("连接", "Connect")}
-            </button>
-            {connection ? (
-              <button
-                type="button"
-                className="connection-secondary"
-                onClick={() => transport.disconnectNode("disconnect")}
-              >
-                <Unplug size={14} /> {L("断开节点", "Disconnect")}
-              </button>
+              </li>
+              {lanVisible.map((candidate) => {
+                const active = connection?.origin === candidate.origin;
+                return (
+                  <li key={`lan:${candidate.id}:${candidate.origin}`}>
+                    <div className="connection-device-row" data-current={active || undefined}>
+                      <button
+                        type="button"
+                        className="connection-device-select"
+                        disabled={connectingRow !== null}
+                        onClick={() => handleLanRow(candidate)}
+                      >
+                        <span className="connection-device-main">
+                          <span className="connection-device-name">{candidate.name}</span>
+                          <span className="connection-device-sep"> · </span>
+                          <span className="connection-device-meta">
+                            {compactOrigin(candidate.origin)}
+                          </span>
+                        </span>
+                        <span className="connection-device-status" data-active={active || undefined}>
+                          {active ? L("已连接", "Connected") : null}
+                        </span>
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            {sidecarState.phase === "failed" && sidecarState.error ? (
+              <div className="connection-error">{sidecarState.error}</div>
             ) : null}
-          </div>
-          <div className="connection-muted">
-            {L(
-              "离线模式只需要地址与 key，不会强制登录 Server；浏览器只会向该地址发送此节点的 key。远程地址需使用可信 HTTPS 证书。",
-              "Offline mode only needs the address and key and never forces a Server login. The browser sends this key only to that address; remote addresses need a trusted HTTPS certificate.",
-            )}
-          </div>
-        </section>
-      ) : null}
+          </section>
+        ) : null}
 
-      {tab === "server" ? (
-        <section className="connection-section">
-          {isTauri ? (
-            releaseServer ? (
-              <div className="connection-muted">
-                {L("Server 地址（正式版固定）", "Server URL (fixed in release)")}：
-                {RELEASE_SERVER_URL}
-              </div>
-            ) : (
-              <label className="connection-field">
-                <span>{L("Server 地址", "Server URL")}</span>
-                <div className="connection-input-wrap">
-                  <Globe className="connection-input-icon" size={16} />
-                  <input
-                    className="connection-input"
-                    value={serverUrl}
-                    onChange={(event) => setServerUrl(event.target.value)}
-                    placeholder={DEV_DEFAULT_SERVER_URL}
-                    autoComplete="off"
-                  />
-                </div>
-              </label>
-            )
-          ) : (
-            <div className="connection-muted">
-              {L("当前 Web 由 Server 托管：", "This Web UI is hosted by the Server: ")}
-              {typeof window !== "undefined" ? window.location.origin : ""}
+        <section className="connection-group">
+          <div className="connection-group-head">
+            <h3 className="connection-group-title">{L("手填直连", "Manual direct")}</h3>
+            <div className="connection-group-actions">
+              <InfoTip
+                text={L(
+                  "离线直连节点地址；只需地址与 key，不会强制登录 Server，远程地址需可信 HTTPS 证书。",
+                  "Connect directly to a node address; only address and key are needed, and remote addresses need a trusted HTTPS certificate.",
+                )}
+              />
+              <button
+                type="button"
+                className="connection-icon-btn"
+                aria-label={L("添加直连设备", "Add direct device")}
+                title={L("添加", "Add")}
+                onClick={() => openManualDialog()}
+              >
+                <Plus size={14} />
+              </button>
             </div>
-          )}
-          {serverUser ? (
-            <div className="connection-account">
-              <div className="connection-row">
-                <span>
-                  <strong>{serverUser.email}</strong>
-                </span>
-                <button
-                  type="button"
-                  className="connection-secondary"
-                  disabled={serverBusy}
-                  onClick={() => void refreshClaimedKeys()}
-                >
-                  <RefreshCw size={13} /> {L("刷新列表", "Refresh")}
-                </button>
-                <button
-                  type="button"
-                  className="connection-secondary"
-                  disabled={serverBusy}
-                  onClick={() => void logoutServer()}
-                >
-                  <LogOut size={13} /> {L("注销账号", "Sign out")}
-                </button>
-              </div>
-              <div className="connection-row">
-                <div className="connection-input-wrap">
-                  <KeyRound className="connection-input-icon" size={16} />
-                  <input
-                    className="connection-input"
-                    type={showClaimInput ? "text" : "password"}
-                    value={claimInput}
-                    onChange={(event) => setClaimInput(event.target.value)}
-                    placeholder={L("粘贴节点 key 进行认领（xg_…）", "Paste a node key to claim (xg_…)")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void claimKey();
-                    }}
-                  />
+          </div>
+          <ul className="connection-device-list">
+            {manualNodes.map((node) => {
+              const active = Boolean(
+                connection &&
+                  connection.source === "manual" &&
+                  connection.origin === node.origin &&
+                  connection.token === node.token,
+              );
+              const busy = connectingRow === `manual:${node.id}`;
+              return (
+                <li key={node.id}>
+                  <div className="connection-device-row" data-current={active || undefined}>
+                    <button
+                      type="button"
+                      className="connection-device-select"
+                      disabled={connectingRow !== null && !busy}
+                      onClick={() => void selectManualNode(node)}
+                    >
+                      <span className="connection-device-main">
+                        <span className="connection-device-name">{node.name}</span>
+                        <span className="connection-device-sep"> · </span>
+                        <span className="connection-device-meta">
+                          {compactOrigin(node.origin)}
+                        </span>
+                      </span>
+                      <span className="connection-device-status" data-active={active || undefined}>
+                        {busy ? (
+                          <LoaderCircle size={13} className="connection-spin" />
+                        ) : active ? (
+                          L("已连接", "Connected")
+                        ) : null}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="connection-icon-btn"
+                      aria-label={L("删除", "Remove")}
+                      title={L("删除", "Remove")}
+                      onClick={() => void removeManualNode(node.id)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+            {manualNodes.length === 0 ? (
+              <li className="connection-empty">{L("暂无设备", "No devices")}</li>
+            ) : null}
+          </ul>
+        </section>
+
+        <section className="connection-group">
+          <div className="connection-group-head">
+            <h3 className="connection-group-title">{L("登录 Server", "Sign in to Server")}</h3>
+            <div className="connection-group-actions">
+              {serverUser ? (
+                <>
+                  <span className="connection-group-email" title={serverUser.email}>
+                    {serverUser.email}
+                  </span>
                   <button
                     type="button"
-                    className="connection-reveal"
-                    onClick={() => setShowClaimInput((value) => !value)}
-                    aria-label={showClaimInput ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
-                    title={showClaimInput ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
+                    className="connection-group-logout"
+                    disabled={serverBusy}
+                    onClick={() => void logoutServer()}
                   >
-                    {showClaimInput ? <EyeOff size={16} /> : <Eye size={16} />}
+                    {L("注销", "Sign out")}
                   </button>
-                </div>
-                <button
-                  type="button"
-                  className="connection-primary"
-                  disabled={serverBusy || !claimInput.trim()}
-                  onClick={() => void claimKey()}
-                >
-                  {L("认领", "Claim")}
-                </button>
-              </div>
-              <div className="connection-keys">
-                <h3>{L("已认领节点", "Claimed nodes")}</h3>
-                {claimedKeys.length === 0 ? (
-                  <div className="connection-muted">
-                    {L("还没有已认领的有效 key。", "No active claimed keys yet.")}
-                  </div>
-                ) : null}
-                <ul className="connection-key-list">
-                  {claimedKeys.map((key) => (
-                    <li key={`${key.harness_id}:${key.id}`}>
-                      <div className="connection-key-main">
-                        <span className="connection-key-name">
-                          {key.name}
-                          {key.local ? <em> {L("可能在本机", "maybe local")}</em> : null}
-                        </span>
-                        <span className="connection-key-meta">
-                          {key.harness_id} · {key.frp_endpoint ?? L("未公布远程端点", "no FRP endpoint")}
-                          {key.last_seen ? ` · ${L("最近在线", "last seen")} ${key.last_seen}` : ""}
-                        </span>
-                        <code className="connection-token connection-token-inline">{key.token}</code>
-                      </div>
-                      <div className="connection-key-actions">
-                        <button
-                          type="button"
-                          onClick={() => void copyText(key.token, key.id)}
-                        >
-                          <Copy size={13} />{" "}
-                          {copiedId === key.id ? L("已复制", "Copied") : L("复制 key", "Copy key")}
-                        </button>
-                        <button
-                          type="button"
-                          className="connection-primary"
-                          disabled={connectingKeyId === key.id}
-                          onClick={() => void connectClaimedKey(key)}
-                        >
-                          {connectingKeyId === key.id ? (
-                            <LoaderCircle size={13} className="connection-spin" />
-                          ) : (
-                            <LogIn size={13} />
-                          )}
-                          {connectingKeyId === key.id ? L("连接中…", "Connecting…") : L("连接", "Connect")}
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-                <div className="connection-muted">
-                  {L(
-                    "撤销在节点本机进行；Server 列表可能滞后到下一次同步，Harness 始终作最终判定。",
-                    "Revoke on the node machine; the Server list may lag until the next sync, and the Harness always has the final say.",
-                  )}
-                </div>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="connection-auth-toggle-row">
-                <button
-                  type="button"
-                  className={authMode === "login" ? "connection-auth-toggle active" : "connection-auth-toggle"}
-                  onClick={() => setAuthMode("login")}
-                >
-                  <LogIn size={14} /> {L("登录", "Sign in")}
-                </button>
-                <button
-                  type="button"
-                  className={authMode === "register" ? "connection-auth-toggle active" : "connection-auth-toggle"}
-                  onClick={() => setAuthMode("register")}
-                >
-                  <UserPlus size={14} /> {L("注册", "Register")}
-                </button>
-              </div>
-              <label className="connection-field">
-                <span>{L("邮箱", "Email")}</span>
-                <div className="connection-input-wrap">
-                  <Mail className="connection-input-icon" size={16} />
-                  <input
-                    className="connection-input"
-                    type="email"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                    autoComplete="username"
-                  />
-                </div>
-              </label>
-              <label className="connection-field">
-                <span>{L("密码（至少 8 位）", "Password (8+ chars)")}</span>
-                <div className="connection-input-wrap">
-                  <LockKeyhole className="connection-input-icon" size={16} />
-                  <input
-                    className="connection-input"
-                    type={showPassword ? "text" : "password"}
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    autoComplete={authMode === "register" ? "new-password" : "current-password"}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void submitAuth();
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="connection-reveal"
-                    onClick={() => setShowPassword((value) => !value)}
-                    aria-label={showPassword ? L("隐藏密码", "Hide password") : L("显示密码", "Show password")}
-                    title={showPassword ? L("隐藏密码", "Hide password") : L("显示密码", "Show password")}
-                  >
-                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </label>
-              {authMode === "register" ? (
-                <label className="connection-field">
-                  <span>{L("邀请码（必填）", "Invite code (required)")}</span>
-                  <div className="connection-input-wrap">
-                    <Ticket className="connection-input-icon" size={16} />
-                    <input
-                      className="connection-input"
-                      value={inviteCode}
-                      onChange={(event) => setInviteCode(event.target.value)}
-                      placeholder="XG-XXXXXXXX"
-                      autoComplete="off"
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") void submitAuth();
-                      }}
-                    />
-                  </div>
-                </label>
+                </>
               ) : null}
-              <div className="connection-row">
-                <button
-                  type="button"
-                  className="connection-primary connection-submit"
-                  disabled={serverBusy}
-                  onClick={() => void submitAuth()}
-                >
-                  {serverBusy ? (
-                    <LoaderCircle size={16} className="connection-spin" />
-                  ) : authMode === "register" ? (
-                    <UserPlus size={16} />
-                  ) : (
-                    <LogIn size={16} />
-                  )}
-                  {serverBusy
-                    ? L("请稍候…", "Please wait…")
-                    : authMode === "register"
-                      ? L("注册并登录", "Register & sign in")
-                      : L("登录", "Sign in")}
-                </button>
-              </div>
-            </>
-          )}
-          {serverError ? <div className="connection-error">{serverError}</div> : null}
-          {serverNotice ? <div className="connection-notice">{serverNotice}</div> : null}
+              <InfoTip
+                text={L(
+                  "登录后列出该账号下的其他电脑；添加时会把这台电脑登记到 Server 并自动同步默认 key。",
+                  "Sign in to see other computers on this account; adding enrolls this computer and syncs its default key automatically.",
+                )}
+              />
+              <button
+                type="button"
+                className="connection-icon-btn"
+                aria-label={L("添加 Server 设备", "Add Server device")}
+                title={L("添加", "Add")}
+                onClick={openServerDialog}
+              >
+                <Plus size={14} />
+              </button>
+            </div>
+          </div>
+          <ul className="connection-device-list">
+            {serverRows.map((key) => {
+              const active = Boolean(
+                connection &&
+                  connection.id === key.harness_id &&
+                  connection.token === key.token,
+              );
+              const busy = connectingRow === `server:${key.harness_id}`;
+              return (
+                <li key={key.harness_id}>
+                  <div className="connection-device-row" data-current={active || undefined}>
+                    <button
+                      type="button"
+                      className="connection-device-select"
+                      disabled={connectingRow !== null && !busy}
+                      title={key.harness_id}
+                      onClick={() => void connectClaimedKey(key)}
+                    >
+                      <span className="connection-device-main">
+                        <span className="connection-device-name">{key.name}</span>
+                      </span>
+                      <span className="connection-device-status" data-active={active || undefined}>
+                        {busy ? (
+                          <LoaderCircle size={13} className="connection-spin" />
+                        ) : active ? (
+                          L("已连接", "Connected")
+                        ) : null}
+                      </span>
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+            {serverRows.length === 0 ? (
+              <li className="connection-empty">{L("暂无设备", "No devices")}</li>
+            ) : null}
+          </ul>
         </section>
-      ) : null}
-
-      <p className="connection-footer">
-        {L(
-          "仅向可信人员分发 key：知晓有效 key 即可直连，工具在节点机器执行；不承诺不可信多租户隔离。",
-          "Share keys only with trusted people: anyone with a valid key can connect directly and tools execute on the node machine. Untrusted multi-tenant isolation is not promised.",
-        )}
-      </p>
+      </div>
     </div>
   );
 
+  const dialogs = (
+    <>
+      {localDialog}
+      {manualDialog}
+      {serverDialog}
+      {keysDialog}
+    </>
+  );
+
   if (blocking) {
-    return <div className="connection-gate">{content}</div>;
+    return (
+      <div className="connection-gate">
+        {content}
+        {dialogs}
+      </div>
+    );
   }
   return (
-    <div
-      className="connection-overlay"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose?.();
-      }}
-    >
-      {content}
-    </div>
+    <>
+      <div
+        className="connection-overlay"
+        role="presentation"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) onClose?.();
+        }}
+      >
+        {content}
+      </div>
+      {dialogs}
+    </>
   );
 }
