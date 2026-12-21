@@ -340,7 +340,12 @@ button {
   --caption: #adb2b8;
   --border: #e9ecf2;
   --hover: #f1f3f5;
-  background: #ffffff;
+  --xg-login-grid: rgb(0 0 0 / 8%);
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(to right, var(--xg-login-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--xg-login-grid) 1px, transparent 1px);
+  background-size: 28px 28px;
 }
 
 html.dark .app:has(> .connection-gate) {
@@ -351,13 +356,27 @@ html.dark .app:has(> .connection-gate) {
   --caption: #81858c;
   --border: #2b2d31;
   --hover: #27292d;
-  background: #151517;
+  --xg-login-grid: rgb(255 255 255 / 10%);
+  background-color: #151517;
+  background-image:
+    linear-gradient(to right, var(--xg-login-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--xg-login-grid) 1px, transparent 1px);
+  background-size: 28px 28px;
 }
 
-/* The web login gate has no window buttons, so never let an empty topbar
-   cover the grid background. Keep the desktop drag bar for Tauri. */
-html:not(.tauri) .app:has(> .connection-gate) .topbar {
-  display: none;
+/* Let the login grid run through the titlebar on both web and desktop.
+   Tauri only adds window buttons on top of the grid. */
+.app:has(> .connection-gate) .topbar {
+  border-bottom: none;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  pointer-events: none;
+}
+
+.app:has(> .connection-gate) .topbar-actions {
+  pointer-events: auto;
 }
 
 /* The desktop shell clips its content to the native window radius so the

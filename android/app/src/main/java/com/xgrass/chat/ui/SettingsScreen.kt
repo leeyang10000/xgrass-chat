@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,7 +46,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -206,6 +211,12 @@ internal fun LoadingPane(error: String?, onRetry: () -> Unit) {
     }
 }
 
+private fun LayoutCoordinates?.windowCenter(): Offset? {
+    val coords = this ?: return null
+    if (!coords.isAttached) return null
+    return coords.localToWindow(Offset(coords.size.width / 2f, coords.size.height / 2f))
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChoiceChips(
@@ -213,16 +224,31 @@ internal fun ChoiceChips(
     selected: String,
     onSelect: (String) -> Unit,
     enabled: Boolean = true,
+    onSelectAt: ((String, Offset?) -> Unit)? = null,
 ) {
     val c = LocalXColors.current
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((value, label) in options) {
             val active = value == selected
+            val coordinates = remember { mutableStateOf<LayoutCoordinates?>(null) }
             Box(
                 Modifier
+                    .then(
+                        if (onSelectAt != null) {
+                            Modifier.onGloballyPositioned { coordinates.value = it }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(9.dp))
                     .border(1.dp, if (active) c.blue else c.border, RoundedCornerShape(9.dp))
-                    .clickable(enabled = enabled) { onSelect(value) }
+                    .clickable(enabled = enabled) {
+                        if (onSelectAt != null) {
+                            onSelectAt(value, coordinates.value.windowCenter())
+                        } else {
+                            onSelect(value)
+                        }
+                    }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Text(label, color = if (active) c.blue else c.text, fontSize = 13.sp, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal)
@@ -280,17 +306,30 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
     val c = LocalXColors.current
     val context = LocalContext.current
     val appearance by container.appearance.state.collectAsState()
-    val scope = rememberCoroutineScope()
+    val reveal = LocalThemeRevealController.current
+    val systemDark = isSystemInDarkTheme()
     var busy by remember { mutableStateOf(false) }
 
-    fun set(field: String, value: Any) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            val err = container.appearance.setAppearance(field, value)
-            busy = false
-            if (err != null) showAppToast(context, err)
-        }
+    DisposableEffect(Unit) {
+        onDispose { reveal.onAppearancePageLeft() }
+    }
+
+    fun set(field: String, value: Any, origin: Offset?) {
+        reveal.select(
+            field = field,
+            value = value,
+            originWindow = origin?.let { RevealPoint(it.x, it.y) },
+            systemDark = systemDark,
+            write = {
+                busy = true
+                try {
+                    container.appearance.setAppearance(field, value)
+                } finally {
+                    busy = false
+                }
+            },
+            reportError = { message -> showAppToast(context, message) },
+        )
     }
 
     SettingsSubScaffold("外观", session, onBack) {
@@ -305,8 +344,9 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
                 ChoiceChips(
                     listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"),
                     appearance.theme,
-                    { set("theme", it) },
+                    { set("theme", it, null) },
                     enabled = !busy,
+                    onSelectAt = { value, center -> set("theme", value, center) },
                 )
             }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -315,11 +355,15 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
                     for (palette in PaletteId.entries) {
                         val active = appearance.palette == palette
                         val swatch = paletteSwatchFor(palette, c.dark)
+                        val coordinates = remember(palette) { mutableStateOf<LayoutCoordinates?>(null) }
                         Row(
                             Modifier
+                                .onGloballyPositioned { coordinates.value = it }
                                 .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(10.dp))
                                 .border(1.dp, if (active) c.blue else c.border, RoundedCornerShape(10.dp))
-                                .clickable(enabled = !busy) { set("palette", palette.wire) }
+                                .clickable(enabled = !busy) {
+                                    set("palette", palette.wire, coordinates.value.windowCenter())
+                                }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -334,16 +378,16 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
                 FieldLabel("语言")
                 ChoiceChips(
                     listOf("zh" to "中文", "en" to "English"), appearance.locale,
-                    { set("locale", it) }, enabled = !busy,
+                    { set("locale", it, null) }, enabled = !busy,
                 )
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("字号", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.width(90.dp))
-                XButton("−", onClick = { set("fontSize", (appearance.fontSize - 1).coerceAtLeast(12)) }, primary = false, enabled = !busy && appearance.fontSize > 12)
+                XButton("−", onClick = { set("fontSize", (appearance.fontSize - 1).coerceAtLeast(12), null) }, primary = false, enabled = !busy && appearance.fontSize > 12)
                 Spacer(Modifier.width(12.dp))
                 Text("${appearance.fontSize}", style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.width(12.dp))
-                XButton("＋", onClick = { set("fontSize", (appearance.fontSize + 1).coerceAtMost(20)) }, primary = false, enabled = !busy && appearance.fontSize < 20)
+                XButton("＋", onClick = { set("fontSize", (appearance.fontSize + 1).coerceAtMost(20), null) }, primary = false, enabled = !busy && appearance.fontSize < 20)
             }
             Spacer(Modifier.height(8.dp))
             DividerLine()

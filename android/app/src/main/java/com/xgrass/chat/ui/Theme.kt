@@ -145,11 +145,9 @@ private fun Context.findActivity(): Activity? = when (this) {
 @Suppress("DEPRECATION")
 @Composable
 fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
-    val dark = when (state.theme) {
-        "dark" -> true
-        "light" -> false
-        else -> isSystemInDarkTheme()
-    }
+    val systemDark = isSystemInDarkTheme()
+    val dark = resolveDark(state.theme, systemDark)
+    val look = Look(dark, state.palette)
     val colors = buildColors(dark, state.palette)
     val view = LocalView.current
     val window = remember(view) { view.context.findActivity()?.window }
@@ -184,7 +182,9 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalXColors provides colors, LocalAppLocale provides state.locale) {
         MaterialTheme(colorScheme = scheme, typography = typography) {
             Surface(color = colors.bg, modifier = Modifier.fillMaxSize()) {
-                content()
+                ThemeRevealHost(window, state, systemDark, look) {
+                    content()
+                }
             }
         }
     }

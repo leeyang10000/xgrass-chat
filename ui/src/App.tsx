@@ -2324,14 +2324,12 @@ export default function App() {
         value={{ transcriptView, collapseTiming, foldedReplies }}
       >
         <div className="app">
-          {transport.isTauri ? (
-            <header className="topbar">
-              <div className="brand topbar-drag" {...dragRegion} />
-              <div className="topbar-actions">
-                <WindowControls />
-              </div>
-            </header>
-          ) : null}
+          <header className="topbar">
+            <div className="brand topbar-drag" {...dragRegion} />
+            <div className="topbar-actions">
+              {transport.isTauri ? <WindowControls /> : null}
+            </div>
+          </header>
           <ConnectionPanel
             open
             blocking
