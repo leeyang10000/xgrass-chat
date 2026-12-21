@@ -98,7 +98,7 @@ class NodeSessionManager(
     ): NodeSession {
         val gen = generation.incrementAndGet()
         disposeCurrent(resetSignal = null)
-        val allowHttp = origin.startsWith("http://127.0.0.1") || origin.startsWith("http://localhost")
+        val allowHttp = origin.startsWith("http://") && isLoopbackOrigin(origin)
         val api = HarnessApi(origin, token, trustedCertPem, allowLoopbackHttp = allowHttp, relayAccess = relayAccess)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val session = NodeSession(

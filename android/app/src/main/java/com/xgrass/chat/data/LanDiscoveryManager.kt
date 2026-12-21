@@ -12,6 +12,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import com.xgrass.chat.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,10 +20,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.net.Inet4Address
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /** Service type advertised by the Host (mdns-sd) and returned by Android NSD callbacks. */
 const val XGRASS_SERVICE_TYPE = "_xgrass-harness._tcp.local."
@@ -59,6 +65,7 @@ data class LanDiscoveryState(
     val networkAvailable: Boolean = true,
     val networkLabel: String = "",
     val everResolved: Boolean = false,
+    val emulatorNetwork: Boolean = false,
 )
 
 /**
@@ -93,8 +100,17 @@ class LanDiscoveryManager(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var graceJob: Job? = null
     private var retryJob: Job? = null
+    private var hostProbeJob: Job? = null
+    private var emulatorHostRow: LanRow? = null
     private var retryAttempt = 0
     private var foregroundOwner: String? = null
+    private val hostProbeClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .callTimeout(2500, TimeUnit.MILLISECONDS)
+        .build()
 
     private val _state = MutableStateFlow(LanDiscoveryState())
     val state: StateFlow<LanDiscoveryState> = _state
@@ -103,16 +119,38 @@ class LanDiscoveryManager(
     fun start(owner: String, foreground: Boolean = false) {
         owners.add(owner)
         if (foreground) foregroundOwner = owner
-        if (!hasNearbyWifiPermission()) {
+        val emulator = isDebugEmulator()
+        if (!hasNearbyWifiPermission() && !emulator) {
             if (!_state.value.started || !_state.value.permissionDenied) reportPermissionDenied()
             return
         }
-        if (_state.value.started && !_state.value.permissionDenied) return
-        _state.value = LanDiscoveryState(started = true, scanning = true, networkAvailable = true)
+        if (_state.value.started && !_state.value.permissionDenied) {
+            startHostProbeIfNeeded()
+            if (hasNearbyWifiPermission() && discoveryListener == null && !pendingStart) {
+                startNsdBrowse(clear = false)
+            }
+            return
+        }
+        _state.value = LanDiscoveryState(
+            started = true,
+            scanning = true,
+            networkAvailable = true,
+            emulatorNetwork = emulator,
+        )
         registerNetworkCallback()
         acquireMulticastLock()
-        startNsdBrowse(clear = true)
+        startHostProbeIfNeeded()
+        if (hasNearbyWifiPermission()) startNsdBrowse(clear = true)
     }
+
+    private fun isDebugEmulator(): Boolean =
+        BuildConfig.DEBUG && isEmulatorDevice(
+            fingerprint = Build.FINGERPRINT,
+            model = Build.MODEL,
+            manufacturer = Build.MANUFACTURER,
+            hardware = Build.HARDWARE,
+            product = Build.PRODUCT,
+        )
 
     private fun hasNearbyWifiPermission(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -129,8 +167,10 @@ class LanDiscoveryManager(
             scanning = false,
             error = null,
             permissionDenied = true,
-            rows = registry.snapshot(),
+            emulatorNetwork = isDebugEmulator(),
+            rows = mergedRows(),
         )
+        if (isDebugEmulator()) startHostProbeIfNeeded()
     }
 
     fun stop(owner: String) {
@@ -157,10 +197,17 @@ class LanDiscoveryManager(
     /** Manual refresh/retry: never runs a second concurrent browse. */
     fun requestRefresh() {
         if (!_state.value.started) return
-        if (!hasNearbyWifiPermission()) {
+        val emulator = isDebugEmulator()
+        if (!hasNearbyWifiPermission() && !emulator) {
             reportPermissionDenied()
             return
         }
+        if (emulator) {
+            hostProbeJob?.cancel()
+            hostProbeJob = null
+        }
+        startHostProbeIfNeeded()
+        if (!hasNearbyWifiPermission()) return
         if (!_state.value.networkAvailable) {
             // Re-check connectivity; network callback will resume discovery.
             refreshNetworkAvailability()
@@ -181,6 +228,8 @@ class LanDiscoveryManager(
     private fun stopInternal() {
         retryJob?.cancel(); retryJob = null
         graceJob?.cancel(); graceJob = null
+        hostProbeJob?.cancel(); hostProbeJob = null
+        emulatorHostRow = null
         stopNsdBrowse()
         unregisterNetworkCallback()
         releaseMulticastLock()
@@ -232,13 +281,15 @@ class LanDiscoveryManager(
         val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         val isLan = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        val emulator = isDebugEmulator()
         val label = when {
+            emulator && !isLan -> "模拟器网络"
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "以太网"
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "移动网络"
             else -> ""
         }
-        val available = hasInternet && isLan
+        val available = lanDiscoveryNetworkAvailable(hasInternet, isLan, emulator)
         val previous = _state.value.networkAvailable
         if (!available) {
             if (_state.value.networkAvailable || _state.value.rows.isNotEmpty()) {
@@ -250,10 +301,11 @@ class LanDiscoveryManager(
                 serviceToHarness.clear()
                 resolveState = ResolveState()
                 _state.value = _state.value.copy(
-                    rows = emptyList(),
+                    rows = mergedRows(),
                     scanning = false,
                     networkAvailable = false,
                     networkLabel = label,
+                    emulatorNetwork = emulator,
                     error = null,
                 )
             }
@@ -269,8 +321,14 @@ class LanDiscoveryManager(
                 serviceToHarness.clear()
                 resolveState = ResolveState()
             }
-            _state.value = _state.value.copy(rows = registry.snapshot(), networkAvailable = true, networkLabel = label)
-            startNsdBrowse(clear = previous != available)
+            _state.value = _state.value.copy(
+                rows = mergedRows(),
+                networkAvailable = true,
+                networkLabel = label,
+                emulatorNetwork = emulator,
+            )
+            startHostProbeIfNeeded()
+            if (hasNearbyWifiPermission()) startNsdBrowse(clear = previous != available)
         }
     }
 
@@ -418,7 +476,7 @@ class LanDiscoveryManager(
             scanning = false,
             error = message,
             permissionDenied = permissionDenied,
-            rows = registry.snapshot(),
+            rows = mergedRows(),
         )
         if (permissionDenied) {
             retryJob?.cancel()
@@ -532,8 +590,43 @@ class LanDiscoveryManager(
         !ip.isLoopbackAddress && !ip.isAnyLocalAddress && !ip.isLinkLocalAddress &&
             !ip.isMulticastAddress && ip.address.last().toInt() and 0xff != 255
 
+    private fun mergedRows(): List<LanRow> {
+        val nsd = registry.snapshot()
+        val extra = emulatorHostRow ?: return nsd
+        if (nsd.any { it.host.equals(extra.host, ignoreCase = true) && it.port == extra.port }) return nsd
+        return listOf(extra) + nsd
+    }
+
     private fun publishRows() {
-        _state.value = _state.value.copy(rows = registry.snapshot())
+        _state.value = _state.value.copy(rows = mergedRows(), emulatorNetwork = isDebugEmulator())
+    }
+
+    private fun startHostProbeIfNeeded() {
+        if (!isDebugEmulator()) return
+        if (hostProbeJob != null) return
+        hostProbeJob = scope.launch {
+            while (isActive && _state.value.started) {
+                val found = withContext(Dispatchers.IO) { probeEmulatorHost() }
+                if (!isActive) return@launch
+                val previous = emulatorHostRow
+                emulatorHostRow = found
+                if (found != previous) publishRows()
+                delay(3000)
+            }
+        }
+    }
+
+    private fun probeEmulatorHost(): LanRow? {
+        for (origin in emulatorHostProbeOrigins()) {
+            val found = runCatching {
+                val request = Request.Builder().url("$origin/api/meta").get().build()
+                hostProbeClient.newCall(request).execute().use { response ->
+                    looksLikeHarnessProbeStatus(response.code)
+                }
+            }.getOrDefault(false)
+            if (found) return emulatorHostLanRow(origin)
+        }
+        return null
     }
 
     private fun scheduleGraceTick(gen: Long) {

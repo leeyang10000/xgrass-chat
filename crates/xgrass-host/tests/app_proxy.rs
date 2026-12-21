@@ -96,6 +96,19 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
     let base = format!("http://127.0.0.1:{}", ready.port);
     let http = client();
 
+    let created: Value = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "App session"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["key"]["id"].as_str().unwrap();
+    let session_token = created["token"].as_str().unwrap();
+
     // Launch page and script are served without a node key.
     let response = http
         .get(format!("{base}/apps/__launch"))
@@ -187,10 +200,10 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         .unwrap();
     assert_eq!(response.status(), 401);
 
-    // Open a fresh app instance and exchange it correctly.
+    // Use a revocable device key for the session under test.
     let response = http
         .post(format!("{base}/api/apps/open"))
-        .bearer_auth(&ready.token)
+        .bearer_auth(session_token)
         .header("Origin", "http://localhost:5173")
         .json(&json!({"key": "release:terminal"}))
         .send()
@@ -349,23 +362,7 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
 
     // Revoking the key immediately invalidates existing app sessions.
     let response = http
-        .get(format!("{base}/api/node/keys"))
-        .bearer_auth(manage_token)
-        .send()
-        .await
-        .unwrap();
-    let keys: Value = response.json().await.unwrap();
-    let default_id = keys["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|key| key["default"] == true)
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let response = http
-        .delete(format!("{base}/api/node/keys/{default_id}"))
+        .delete(format!("{base}/api/node/keys/{session_id}"))
         .bearer_auth(manage_token)
         .send()
         .await

@@ -10,8 +10,10 @@ data class LanRow(
     val present: Boolean = true,
     val lostAt: Long? = null,
     val conflict: Boolean = false,
+    val scheme: String = "https",
+    val skipIdentityCheck: Boolean = false,
 ) {
-    val origin: String get() = "https://$host:$port"
+    val origin: String get() = lanOrigin(host, port, scheme)
 }
 
 class LanRegistry {

@@ -47,7 +47,7 @@ node_stack up -d
 
 ### 首次连接（Harness / 桌面 / Server）
 
-- **桌面**：安装/启动自动拉起 sidecar 并首连本机（`--ensure-key` 私有管道握手，校验协议与 `/api/meta`）。所有 key 被撤销后进入本机 bootstrap 管理界面，显式创建新 key 后才能聊天；bootstrap 不能用于聊天。
+- **桌面**：安装/启动自动拉起 sidecar 并首连本机（`--ensure-key` 私有管道握手，校验协议与 `/api/meta`）。每个 Harness 保留一个不可撤销的默认本机 API Key，桌面启动时使用它连接。旧版本已撤销默认 Key 的节点会在升级启动时生成新 Key，旧凭据仍然无效。建议给手机等设备单独创建可撤销的 Key。
 - **浏览器 / 手填直连**：`xgrass-harness` 默认只监听 `127.0.0.1` 且全部 `/api/*` 需要节点 Bearer key。启动后从本机受限管理复制 key：`xgrass-harness keys copy`（或 `xgrass-harness keys create --name NAME`），在连接页「手填直连」粘贴地址与 `xg_…` key。兼容入口 `pnpm ui:dev`（Vite 1420）已代理 `/api` 与 `/v1`。
 - **Server 账号**：注册为邀请制，先由管理员登录 `https://chat-admin.example.com` 生成邀请码（本地开发 `pnpm --dir admin dev`，代理 `/v1` → `127.0.0.1:3100`），或在页面填写邀请码注册；运维可用 `xgrass-server create-user --email ... --password ... [--admin]` 创建免邀请码账号（`--admin` 授予管理后台权限）。**推荐账号邮箱密码登录入网**：本机/CLI 运行 `xgrass-harness login server --url https://chat-server.example.com --email ... [--password ...]`（`--password` 可省略并读取 `XGRASS_LOGIN_PASSWORD`），或 Docker 节点在 `.env.node` 填 `XGRASS_SERVER_URL` + `XGRASS_LOGIN_EMAIL` + `XGRASS_LOGIN_PASSWORD` 后直接 `node_stack up -d`；登录后节点默认 `xg_` key **自动出现在该账号**，不必再粘贴 claim。可选管理员流程仍保留：`xgrass-server enroll-code --ttl-minutes 30` 签发一次性 `xe_` 码，再 `xgrass-harness enroll --server-url ... --code ...`（或桌面本机管理界面/管理后台），该路径节点不绑定账号，仍需登录后粘贴 `xg_` key 认领；桌面正式包 Server 地址固定 `https://chat-server.example.com`，dev 默认 `http://127.0.0.1:3100`。一账号可多 key，一 key 只属一个节点、最多一个账号。认领只决定谁能从 Server 取回 key；知晓有效 key 即可直连，**仅向可信人员分发，工具在节点机器执行**，不承诺不可信多租户隔离。
 - **工具执行地点**：模型、MCP、Skills、Browser/CUA、Apps/PTY 等配置与执行始终在节点机器上；远端的节点路径不会交给本机 shell，Web 壳隐藏窗口/自启/截图热键/扫描/本机打开等桌面能力。

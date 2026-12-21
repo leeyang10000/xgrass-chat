@@ -385,26 +385,14 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).trim().is_empty());
 
-    // Revoke every remaining active key, then restart: no key resurrects.
     let response = http
-        .get(format!("{base}/api/node/keys"))
+        .delete(format!("{base}/api/node/keys/{default_id}"))
         .bearer_auth(manage_token)
         .send()
         .await
         .unwrap();
-    let list = json_body(response).await;
-    for key in list["keys"].as_array().unwrap() {
-        if key["revoked_at"].is_null() {
-            let id = key["id"].as_str().unwrap();
-            let response = http
-                .delete(format!("{base}/api/node/keys/{id}"))
-                .bearer_auth(manage_token)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-        }
-    }
+    assert_eq!(response.status(), 409);
+    assert_eq!(json_body(response).await["code"], "default_key_protected");
     let revision_before_restart = json_body(
         http.get(format!("{base}/api/node/keys"))
             .bearer_auth(manage_token)
@@ -415,15 +403,12 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     .await["revision"]
         .as_i64()
         .unwrap();
-    let _ = default_id;
-
     running.stdin = None;
     running.stop().await;
 
-    // Restart: bootstrap credential only, management-only, no resurrected key.
     let (running2, ready2) = spawn_harness(&home, manage_token).await;
-    assert_eq!(ready2.token_kind, "bootstrap");
-    assert!(ready2.token.starts_with("xgb_"));
+    assert_eq!(ready2.token_kind, "api");
+    assert!(ready2.token == ready.token);
     let base2 = format!("http://127.0.0.1:{}", ready2.port);
     let response = http
         .get(format!("{base2}/api/meta"))
@@ -431,11 +416,10 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 403);
+    assert_eq!(response.status(), 200);
     let response = http
-        .post(format!("{base2}/api/chat"))
+        .get(format!("{base2}/api/node/keys"))
         .bearer_auth(&ready2.token)
-        .json(&json!({"text": "hi"}))
         .send()
         .await
         .unwrap();
@@ -443,23 +427,26 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
 
     let response = http
         .get(format!("{base2}/api/node/keys"))
-        .bearer_auth(&ready2.token)
+        .bearer_auth(manage_token)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
     let list2 = json_body(response).await;
     assert_eq!(list2["revision"], revision_before_restart);
-    assert!(list2["keys"]
+    let active: Vec<_> = list2["keys"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|key| key["revoked_at"].is_string()));
+        .filter(|key| key["revoked_at"].is_null())
+        .collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], default_id);
+    assert_eq!(active[0]["default"], true);
 
-    // Explicitly create a new key through bootstrap and use it.
     let response = http
         .post(format!("{base2}/api/node/keys"))
-        .bearer_auth(&ready2.token)
+        .bearer_auth(manage_token)
         .json(&json!({"name": "Recovered"}))
         .send()
         .await

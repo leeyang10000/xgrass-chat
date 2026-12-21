@@ -167,6 +167,13 @@ class HarnessApiTest {
         }
         // Loopback HTTP is allowed only with explicit debug flag.
         assertNotNull(HarnessApi("http://127.0.0.1:3100", "xg", null, allowLoopbackHttp = true))
+        assertNotNull(HarnessApi("http://10.0.2.2:3000", "xg", null, allowLoopbackHttp = true))
+        try {
+            HarnessApi("http://10.0.2.2:3000", "xg", null, allowLoopbackHttp = false)
+            fail("expected https requirement")
+        } catch (e: HarnessError) {
+            assertEquals("insecure_origin", e.code)
+        }
     }
 }
 

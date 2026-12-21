@@ -194,6 +194,7 @@ class ServerApiTest {
         } catch (_: IllegalArgumentException) {
         }
         assertEquals("http://127.0.0.1:3100", ServerApi.normalizeBaseUrl("http://127.0.0.1:3100/", allowHttp = true))
+        assertEquals("http://10.0.2.2:3100", ServerApi.normalizeBaseUrl("http://10.0.2.2:3100/", allowHttp = true))
         try {
             ServerApi.normalizeBaseUrl("http://192.168.1.2:3100", allowHttp = true)
             fail("cleartext only allowed for loopback")

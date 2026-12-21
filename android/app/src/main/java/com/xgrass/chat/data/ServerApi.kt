@@ -260,8 +260,7 @@ class ServerApi(
             val trimmed = raw.trim().trimEnd('/')
             val parsed = trimmed.toHttpUrlOrNull() ?: throw IllegalArgumentException("Server 地址无效")
             if (parsed.scheme != "https") {
-                val loopback = parsed.host == "127.0.0.1" || parsed.host == "localhost"
-                if (!(allowHttp && loopback)) {
+                if (!(allowHttp && isLoopbackHost(parsed.host))) {
                     throw IllegalArgumentException("Server 地址只支持 https" + if (allowHttp) "（明文例外仅限 debug 回环）" else "")
                 }
             }

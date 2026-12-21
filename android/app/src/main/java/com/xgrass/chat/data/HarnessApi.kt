@@ -453,8 +453,7 @@ class HarnessApi(
             val trimmed = raw.trim().trimEnd('/')
             val parsed = trimmed.toHttpUrlOrNull() ?: throw HarnessError("节点地址无效", code = "invalid_origin")
             if (parsed.scheme != "https") {
-                val loopback = parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "::1"
-                if (!(allowLoopbackHttp && loopback)) {
+                if (!(allowLoopbackHttp && isLoopbackHost(parsed.host))) {
                     throw HarnessError("节点地址必须使用 HTTPS", code = "insecure_origin")
                 }
             }

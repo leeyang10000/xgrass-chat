@@ -41,8 +41,10 @@ data class LanConnectTarget(
     val port: Int,
     val isChange: Boolean = false,
     val isOnce: Boolean = false,
+    val scheme: String = "https",
+    val skipIdentityCheck: Boolean = false,
 ) {
-    val origin: String get() = "https://$host:$port"
+    val origin: String get() = lanOrigin(host, port, scheme)
 }
 
 data class LanReauthRequest(
@@ -54,6 +56,7 @@ data class LanReauthRequest(
     val isChange: Boolean,
     val hasSavedBinding: Boolean,
     val certificatePem: String? = null,
+    val scheme: String = "https",
 )
 
 sealed interface ConnectOutcome {
@@ -109,8 +112,7 @@ class ConnectionController(
 
     fun serverAllowHttp(url: String): Boolean {
         if (!BuildConfig.DEBUG) return false
-        val host = runCatching { url.toHttpUrlOrNull()?.host }.getOrNull() ?: return false
-        return host == "127.0.0.1" || host == "localhost"
+        return isLoopbackOrigin(url)
     }
 
     private fun serverApi(token: String? = null, url: String = effectiveServerUrl()): ServerApi =
@@ -492,10 +494,7 @@ class ConnectionController(
         }
     }
 
-    private fun isLoopback(raw: String): Boolean {
-        val host = runCatching { raw.toHttpUrlOrNull()?.host }.getOrNull() ?: return false
-        return host == "127.0.0.1" || host == "localhost"
-    }
+    private fun isLoopback(raw: String): Boolean = isLoopbackOrigin(raw)
 
     // -------------------------------------------------------- manual direct
 
@@ -609,7 +608,10 @@ class ConnectionController(
         if (!binding.matchesTarget(row.host, row.port, binding.certPem)) {
             return@withContext ConnectOutcome.NeedKey("主机、端口或信任关系已变化，请重新确认并输入 API Key")
         }
-        val target = LanConnectTarget(row.harnessId, binding.name.ifBlank { row.name }, row.host, row.port)
+        val target = LanConnectTarget(
+            row.harnessId, binding.name.ifBlank { row.name }, row.host, row.port,
+            scheme = row.scheme, skipIdentityCheck = row.skipIdentityCheck,
+        )
         performLanConnect(target, binding.token, remember = true, saveBinding = false, existingBinding = binding)
     }
 
@@ -634,13 +636,14 @@ class ConnectionController(
         if (!lanConnectBusy.compareAndSet(false, true)) return ConnectOutcome.Error("正在验证，请稍候")
         try {
             updateConnection { it.copy(connectingKey = target.harnessId, connectingLabel = "验证中", error = null, notice = null) }
+            val allowHttp = BuildConfig.DEBUG && isLoopback(target.origin)
             val origin = try {
-                HarnessApi.normalizeOrigin(target.origin, allowLoopbackHttp = false).toString().trimEnd('/')
+                HarnessApi.normalizeOrigin(target.origin, allowLoopbackHttp = allowHttp).toString().trimEnd('/')
             } catch (e: HarnessError) {
                 return ConnectOutcome.Error(e.message ?: "节点地址无效")
             }
             val pinned = store.trustedCert(origin) ?: existingBinding?.certPem
-            val tls = HarnessApi.verifyTls(origin, pinned, allowLoopbackHttp = false)
+            val tls = HarnessApi.verifyTls(origin, pinned, allowLoopbackHttp = allowHttp)
             tls.exceptionOrNull()?.let { failure ->
                 val he = failure as? HarnessError
                 return ConnectOutcome.Error(
@@ -648,8 +651,9 @@ class ConnectionController(
                     certificatePem = he?.certificatePem,
                 )
             }
+            val expectedId = if (target.skipIdentityCheck) null else target.harnessId
             val meta = try {
-                HarnessApi.probeNodeMeta(origin, key, target.harnessId, pinned, allowLoopbackHttp = false)
+                HarnessApi.probeNodeMeta(origin, key, expectedId, pinned, allowLoopbackHttp = allowHttp)
             } catch (e: HarnessError) {
                 if (e.status != 401) {
                     return if (e.status == 403) ConnectOutcome.Error("权限不足（403）", status = 403)
@@ -673,8 +677,9 @@ class ConnectionController(
             }
             // Remembered/once semantics: only persist after full auth + meta validation.
             val certToPin = pinned ?: store.trustedCert(origin)
+            val boundId = if (target.skipIdentityCheck) meta.harnessId else target.harnessId
             nodeManager.switchTo(
-                harnessId = target.harnessId,
+                harnessId = boundId,
                 label = target.name,
                 origin = origin,
                 token = key,
@@ -686,19 +691,19 @@ class ConnectionController(
                     remember -> "remembered"
                     else -> "once"
                 },
-                bindingHarnessId = target.harnessId,
+                bindingHarnessId = boundId,
             )
             var notice: String? = null
             if (saveBinding && remember) {
                 // Never resurrect a device forgotten while the verification was in flight.
-                if (existingBinding != null && store.lanBinding(target.harnessId) == null) {
+                if (existingBinding != null && store.lanBinding(target.harnessId) == null && store.lanBinding(boundId) == null) {
                     nodeManager.disconnect()
                     return ConnectOutcome.Error("设备已被忘记")
                 }
                 val saved = runCatching {
                     store.saveLanBinding(
                         LanBinding(
-                            harnessId = target.harnessId, name = target.name, host = target.host, port = target.port,
+                            harnessId = boundId, name = target.name, host = target.host, port = target.port,
                             certPem = certToPin, token = key, needsReentry = false,
                         ),
                     )
@@ -752,15 +757,17 @@ class ConnectionController(
                     }
                     refreshBindings()
                     val stillSaved = store.lanBinding(session.harnessId) != null
+                    val parsedOrigin = session.origin.toHttpUrlOrNull()
                     _lanReauth.value = LanReauthRequest(
                         harnessId = session.harnessId,
                         name = session.label,
-                        host = session.origin.removePrefix("https://").substringBeforeLast(':'),
-                        port = session.origin.substringAfterLast(':').toIntOrNull() ?: 443,
+                        host = parsedOrigin?.host ?: session.origin.substringAfter("://").substringBefore(':'),
+                        port = parsedOrigin?.port ?: 443,
                         message = if (status == 401) "API Key 无效或已撤销，请重新输入" else "权限不足（403），可更换 API Key",
                         isChange = status == 403 || session.tier == "change",
                         hasSavedBinding = stillSaved,
                         certificatePem = session.trustedCertPem,
+                        scheme = parsedOrigin?.scheme ?: "https",
                     )
                     updateConnection {
                         ConnectionUiState(error = if (status == 401) "节点 Key 无效或已撤销（401）" else "权限不足（403）")

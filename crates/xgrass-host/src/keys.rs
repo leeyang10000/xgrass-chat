@@ -156,10 +156,8 @@ fn insert_default_key_tx(
     Ok(())
 }
 
-/// Transactional incremental migration of the node tables in the existing
-/// `xgrass.db`. Creates the default business key only on first initialization;
-/// revoking every key leaves `keys_initialized = 1` so a restart never
-/// resurrects a default key.
+/// Older databases may have revoked the default. Preserve its tombstone and
+/// issue a fresh key rather than reactivating credentials that were revoked.
 fn migrate_node_tables(
     conn: &mut Connection,
     master_key: &[u8; MASTER_KEY_BYTES],
@@ -241,17 +239,24 @@ fn migrate_node_tables(
         }
     }
 
-    let existing: Option<(String, i64)> = tx
+    let existing: Option<String> = tx
         .query_row(
-            "SELECT harness_id, keys_initialized FROM harness_identity WHERE singleton = 1",
+            "SELECT harness_id FROM harness_identity WHERE singleton = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(|error| format!("read harness identity: {error}"))?;
 
-    if let Some((harness_id, initialized)) = existing {
-        if initialized == 0 {
+    if let Some(harness_id) = existing {
+        let has_default: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM node_api_keys WHERE is_default = 1 AND revoked_at IS NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("check default node key: {error}"))?;
+        if !has_default {
             insert_default_key_tx(&tx, &random_id("key_"), master_key)?;
             tx.execute(
                 "UPDATE harness_identity SET keys_initialized = 1, revision = revision + 1 WHERE singleton = 1",
@@ -557,6 +562,9 @@ impl HarnessStore {
                 changed: false,
             });
         }
+        if is_default != 0 {
+            return Err("default_key_protected: the default node key cannot be revoked".into());
+        }
         let now = now_utc();
         tx.execute(
             "UPDATE node_api_keys SET revoked_at = ?2 WHERE id = ?1",
@@ -624,27 +632,19 @@ impl HarnessStore {
         );
     }
 
-    /// Pick the token to hand to a local parent in `--ensure-key` mode:
-    /// the active default key (or oldest active key), decrypted. When every
-    /// key is revoked this returns `None` and the caller uses bootstrap mode.
-    pub fn token_for_ensure_key(&self) -> Result<Option<String>, String> {
+    pub fn token_for_ensure_key(&self) -> Result<String, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "node database lock poisoned")?;
-        let row: Option<(String, String)> = conn
+        let (id, ciphertext): (String, String) = conn
             .query_row(
-                "SELECT id, token_ciphertext FROM node_api_keys WHERE revoked_at IS NULL ORDER BY is_default DESC, created_at ASC, id ASC LIMIT 1",
+                "SELECT id, token_ciphertext FROM node_api_keys WHERE is_default = 1 AND revoked_at IS NULL",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
-            .map_err(|error| format!("select ready node key: {error}"))?;
-        let Some((id, ciphertext)) = row else {
-            return Ok(None);
-        };
-        let token = decrypt_token(&self.master_key, &id, &ciphertext)?;
-        Ok(Some(token))
+            .map_err(|error| format!("select default node key: {error}"))?;
+        decrypt_token(&self.master_key, &id, &ciphertext)
     }
 
     pub fn decrypt_key_token(&self, id: &str) -> Result<String, String> {
@@ -1137,30 +1137,53 @@ mod tests {
     }
 
     #[test]
-    fn default_key_is_created_once_and_never_resurrects_after_revoke() {
-        let dir = tempfile::tempdir().unwrap();
-        {
+    fn default_key_is_protected_and_legacy_revocations_get_a_fresh_key_once() {
+        for with_device in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
             let store = HarnessStore::open(dir.path()).unwrap();
-            let (revision, keys) = store.list_keys().unwrap();
-            assert_eq!(revision, 1);
-            assert_eq!(keys.len(), 1);
-            assert!(keys[0].is_default);
-            let token = store.token_for_ensure_key().unwrap().unwrap();
-            assert!(token.starts_with("xg_"));
-            let change = store.revoke_key(&keys[0].id).unwrap();
-            assert!(change.changed);
-            assert_eq!(change.revision, 2);
-            // Idempotent revoke does not bump revision.
-            let again = store.revoke_key(&keys[0].id).unwrap();
-            assert!(!again.changed);
-            assert_eq!(again.revision, 2);
+            let old = store.token_for_ensure_key().unwrap();
+            let (id, default) = store.authenticate_api_token(&old).unwrap().unwrap();
+            assert!(default);
+            assert!(store
+                .revoke_key(&id)
+                .unwrap_err()
+                .starts_with("default_key_protected"));
+            assert_eq!(store.revision().unwrap(), 1);
+            if with_device {
+                store.create_key("Default").unwrap();
+            }
+            let revision = store.revision().unwrap();
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE node_api_keys SET revoked_at = ?1 WHERE id = ?2",
+                    params![now_utc(), id],
+                )
+                .unwrap();
+            drop(store);
+
+            let store = HarnessStore::open(dir.path()).unwrap();
+            let fresh = store.token_for_ensure_key().unwrap();
+            assert!(store.authenticate_api_token(&old).unwrap().is_none());
+            let (new_id, default) = store.authenticate_api_token(&fresh).unwrap().unwrap();
+            assert!(default);
+            assert_ne!(new_id, id);
+            assert!(!store.revoke_key(&id).unwrap().changed);
+            drop(store);
+
+            let store = HarnessStore::open(dir.path()).unwrap();
+            assert!(store.token_for_ensure_key().unwrap() == fresh);
+            let (current, keys) = store.list_keys().unwrap();
+            assert_eq!(current, revision + 1);
+            assert_eq!(
+                keys.iter()
+                    .filter(|k| k.is_default && k.revoked_at.is_none())
+                    .count(),
+                1
+            );
         }
-        let reopened = HarnessStore::open(dir.path()).unwrap();
-        let (revision, keys) = reopened.list_keys().unwrap();
-        assert_eq!(revision, 2);
-        assert_eq!(keys.len(), 1);
-        assert!(keys[0].revoked_at.is_some());
-        assert!(reopened.token_for_ensure_key().unwrap().is_none());
     }
 
     #[test]

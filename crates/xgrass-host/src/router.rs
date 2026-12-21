@@ -570,6 +570,8 @@ fn node_store_error(error: String) -> Response {
         (StatusCode::NOT_FOUND, "key_not_found")
     } else if error.starts_with("invalid_name") {
         (StatusCode::BAD_REQUEST, "invalid_name")
+    } else if error.starts_with("default_key_protected") {
+        (StatusCode::CONFLICT, "default_key_protected")
     } else if error.starts_with("key_revoked") {
         (StatusCode::CONFLICT, "key_revoked")
     } else {

@@ -229,16 +229,10 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
         }
     }
 
-    let (bootstrap_token, ensure_token) = if resolved.ensure_key {
-        match store.token_for_ensure_key()? {
-            Some(token) => (None, Some((token, "api".to_string()))),
-            None => {
-                let token = keys::random_token("xgb_");
-                (Some(token.clone()), Some((token, "bootstrap".to_string())))
-            }
-        }
+    let ensure_token = if resolved.ensure_key {
+        Some((store.token_for_ensure_key()?, "api".to_string()))
     } else {
-        (None, None)
+        None
     };
 
     let service = ChatService::new(resolved.config).await?;
@@ -252,7 +246,7 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
         service,
         store,
         harness_id: harness_id.clone(),
-        bootstrap_token,
+        bootstrap_token: None,
         manage_token: resolved.manage_token.clone(),
         allowed_origins: Arc::new(allowed_origins_from_env()),
         own_origins: Arc::new(Mutex::new(Vec::new())),

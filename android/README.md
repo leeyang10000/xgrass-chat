@@ -33,9 +33,24 @@ GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产
 ## Server 地址与模拟器
 
 - Release 固定 `https://chat-server.example.com`，Debug 默认 `http://127.0.0.1:3100`。
-- Debug 可在「登录 Server」页面显式覆盖 Server 地址；明文 HTTP 仅允许 Debug 回环（`127.0.0.1` / `localhost`，见 `src/debug/res/xml/network_security_config.xml`）。
-- 模拟器连接本机 Server：`adb reverse tcp:3100 tcp:3100`，然后使用默认 Debug 地址。真实设备请用 HTTPS 或局域网证书受信任的节点。
+- Debug 可在「登录 Server」页面显式覆盖 Server 地址；明文 HTTP 仅允许 Debug 回环（`127.0.0.1` / `localhost` / 模拟器宿主别名 `10.0.2.2`，见 `src/debug/res/xml/network_security_config.xml`）。
+- 模拟器连接本机 Server：`adb reverse tcp:3100 tcp:3100`，然后使用默认 Debug 地址；也可手填 `http://10.0.2.2:3100`。真实设备请用 HTTPS 或局域网证书受信任的节点。
 - 账号登录/注册以 `client: "android"` 和 `X-Xgrass-Client: android` 获取可撤销 Bearer session，不使用浏览器 Cookie；账号凭据永不发送到节点。
+
+### 模拟器连接本机 Harness
+
+Android 模拟器 NAT **不转发 mDNS**，局域网 NSD 扫描看不到电脑上的 `xgrass-harness`。模拟器里的 `127.0.0.1` 是模拟器自己，不是宿主机。
+
+Debug 模拟器会在连接页额外探测（不发送 API Key）：
+
+1. `http://127.0.0.1:3000` — 通过 `adb reverse` 转发到桌面端实际监听端口。
+2. `http://10.0.2.2:3000` — 模拟器访问宿主机回环的别名（Host 默认绑 `127.0.0.1` 即可，不必开 LAN/TLS）
+
+命中后局域网列表出现「本机 Harness（模拟器）」。点连接后输入本机 `xg_` Key（`xgrass-harness keys copy`）。手填直连同样可用上述地址。
+
+`npm run tauri dev` 使用 `--port 0`，重启后端口可能变化。Windows 在桌面节点和模拟器启动后，于仓库根目录执行 `npm run android:reverse`，再刷新列表。该命令只更新指定模拟器的 `tcp:3000` 映射；多个模拟器时使用 `npm run android:reverse -- -Serial emulator-5554`。节点或模拟器重启后重新执行。
+
+也可从桌面日志 `listening on http://127.0.0.1:<端口>` 读取端口，再执行 `adb reverse tcp:3000 tcp:<端口>`，或手填 `http://10.0.2.2:<端口>`。只有独立 Harness 监听 3000 时才使用 `adb reverse tcp:3000 tcp:3000`。账号服务如需转发另执行 `adb reverse tcp:3100 tcp:3100`。Release APK 不含此探测，也不允许明文 `10.0.2.2`。
 
 ## 连接
 
@@ -123,7 +138,7 @@ GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产
 
 ## 测试与已知限制
 
-- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`（93 个，0 失败）。
+- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`EmulatorHostProbeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`（98 个，0 失败）。
 - `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过（lint `0 errors, 49 warnings, 7 hints`）。
 - 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置环境时仅在交接报告中标注未验证，不视为通过。
 - 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

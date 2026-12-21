@@ -62,10 +62,11 @@ import com.xgrass.chat.data.ClaimedKey
 import com.xgrass.chat.data.ConnectOutcome
 import com.xgrass.chat.data.ConnectionUiState
 import com.xgrass.chat.data.LanBinding
-import com.xgrass.chat.data.LanCandidate
 import com.xgrass.chat.data.LanConnectTarget
 import com.xgrass.chat.data.LanDiscoveryState
 import com.xgrass.chat.data.LanRow
+import com.xgrass.chat.data.isEmulatorDevice
+import com.xgrass.chat.data.lanOrigin
 import com.xgrass.chat.data.ManualNode
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.ui.components.ErrorBanner
@@ -112,9 +113,14 @@ private data class LanRowView(
     val current: Boolean,
     val mismatch: Boolean,
     val version: String = "",
+    val scheme: String = "https",
+    val skipIdentityCheck: Boolean = false,
 ) {
-    val origin: String get() = "https://$host:$port"
-    fun toLanRow(): LanRow = LanRow(id, name, version, host, port, present = present, conflict = conflict)
+    val origin: String get() = lanOrigin(host, port, scheme)
+    fun toLanRow(): LanRow = LanRow(
+        id, name, version, host, port, present = present, conflict = conflict,
+        scheme = scheme, skipIdentityCheck = skipIdentityCheck,
+    )
 }
 
 @Composable
@@ -180,10 +186,18 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
         when {
             !panelActive -> Unit
             Build.VERSION.SDK_INT >= 33 && !hasNearbyWifiPermission() -> {
+                val emulator = BuildConfig.DEBUG && isEmulatorDevice(
+                    fingerprint = Build.FINGERPRINT,
+                    model = Build.MODEL,
+                    manufacturer = Build.MANUFACTURER,
+                    hardware = Build.HARDWARE,
+                    product = Build.PRODUCT,
+                )
+                if (emulator) container.connections.startLanScan("panel", foreground = true)
                 if (!nearbyPermissionRequested) {
                     nearbyPermissionRequested = true
                     nearbyPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
-                } else {
+                } else if (!emulator) {
                     container.connections.startLanScan("panel", foreground = true)
                 }
             }
@@ -191,10 +205,18 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
         }
     })
     fun refreshLanScanOrRequestPermission() {
+        val emulator = BuildConfig.DEBUG && isEmulatorDevice(
+            fingerprint = Build.FINGERPRINT,
+            model = Build.MODEL,
+            manufacturer = Build.MANUFACTURER,
+            hardware = Build.HARDWARE,
+            product = Build.PRODUCT,
+        )
+        if (emulator) container.connections.refreshLanScan()
         if (Build.VERSION.SDK_INT >= 33 && !hasNearbyWifiPermission()) {
             nearbyPermissionRequested = true
             nearbyPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
+        } else if (!emulator) {
             container.connections.refreshLanScan()
         }
     }
@@ -281,6 +303,7 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
         val target = LanConnectTarget(
             harnessId = view.id, name = view.name, host = view.host, port = view.port,
             isChange = binding != null && (binding.needsReentry || view.mismatch),
+            scheme = view.scheme, skipIdentityCheck = view.skipIdentityCheck,
         )
         when {
             binding == null || binding.token.isNullOrBlank() -> {
@@ -341,6 +364,7 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
             port = req.port,
             isChange = req.isChange,
             isOnce = existing?.token == null && !req.hasSavedBinding,
+            scheme = req.scheme,
         )
         lanDialog = LanDialogState(
             target = target,
@@ -369,11 +393,20 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
     }
 
     val rows = remember(discovery.rows, bindings, session, connection.connectingKey) {
-        val liveById = discovery.rows.associateBy { it.harnessId }
+        val remappedLive = discovery.rows.associate { live ->
+            val bound = if (live.skipIdentityCheck) {
+                bindings.firstOrNull { it.host.equals(live.host, ignoreCase = true) && it.port == live.port }
+            } else {
+                null
+            }
+            val id = bound?.harnessId ?: live.harnessId
+            id to live.copy(harnessId = id, skipIdentityCheck = live.skipIdentityCheck && bound == null)
+        }
+        val liveById = remappedLive
         val savedById = bindings.associateBy { it.harnessId }
         val ids = LinkedHashSet<String>()
         session?.takeIf { it.source == "lan" }?.let { ids.add(it.bindingHarnessId ?: it.harnessId) }
-        discovery.rows.sortedByDescending { it.present }.forEach { ids.add(it.harnessId) }
+        remappedLive.keys.forEach { ids.add(it) }
         bindings.forEach { ids.add(it.harnessId) }
         ids.map { id ->
             val live = liveById[id]
@@ -393,6 +426,8 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
                 current = current,
                 mismatch = mismatch,
                 version = live?.version.orEmpty(),
+                scheme = live?.scheme ?: "https",
+                skipIdentityCheck = live?.skipIdentityCheck == true,
             )
         }
     }
@@ -465,7 +500,12 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
             )
             if (lanInfo) {
                 Text(
-                    "节点需开启 LAN + TLS 才会出现在这里。自动持续扫描只接收广播线索，不发送 API Key，也不会自动连接或切换节点。",
+                    "节点需开启 LAN + TLS 才会出现在这里。自动持续扫描只接收广播线索，不发送 API Key，也不会自动连接或切换节点。" +
+                        if (discovery.emulatorNetwork) {
+                            " 模拟器无法用 mDNS 发现电脑上的节点；Debug 会探测 http://127.0.0.1:3000（adb reverse）和 http://10.0.2.2:3000。"
+                        } else {
+                            ""
+                        },
                     color = c.muted, style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
@@ -841,14 +881,19 @@ private fun SectionHeader(
 private fun DiscoveryNotice(state: LanDiscoveryState, onRefresh: () -> Unit) {
     val c = LocalXColors.current
     when {
-        state.started && state.permissionDenied -> ErrorBanner("缺少「附近设备」权限，无法扫描附近节点。请授予附近设备权限后点刷新。")
+        state.started && state.permissionDenied && !state.emulatorNetwork -> ErrorBanner("缺少「附近设备」权限，无法扫描附近节点。请授予附近设备权限后点刷新。")
         state.started && state.error != null -> Text(
             "${state.error}。将自动重试（退避最长 30 秒）。",
             color = c.danger, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).clickable { onRefresh() },
         )
-        state.started && !state.networkAvailable -> Text(
+        state.started && !state.networkAvailable && !state.emulatorNetwork -> Text(
             "当前没有可用的局域网（${state.networkLabel.ifEmpty { "未连接 Wi-Fi / 以太网" }}）。连接 Wi-Fi 后会自动重新发现。",
+            color = c.muted, style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+        state.started && state.emulatorNetwork && state.rows.none { it.present } -> Text(
+            "模拟器无法通过 mDNS 发现电脑。桌面端使用动态端口，Windows 请在项目根目录运行 npm run android:reverse 后刷新。也可手填 http://10.0.2.2:实际端口。",
             color = c.muted, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )

@@ -2708,7 +2708,7 @@ export function ConnectionPanel({
                       ) : (
                         <span className="connection-key-name">
                           {key.name}
-                          {key.default ? <em> {L("默认", "default")}</em> : null}
+                          {key.default && !key.revoked_at ? <em> {L("默认 · 不可撤销", "Default · protected")}</em> : null}
                           {key.revoked_at ? <em className="revoked"> {L("已撤销", "revoked")}</em> : null}
                         </span>
                       )}
@@ -2750,15 +2750,17 @@ export function ConnectionPanel({
                           >
                             {L("改名", "Rename")}
                           </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            title={L("撤销 key", "Revoke key")}
-                            disabled={keyBusy}
-                            onClick={() => void revokeLocalKey(key)}
-                          >
-                            <Trash2 size={13} /> {L("撤销", "Revoke")}
-                          </button>
+                          {!key.default && (
+                            <button
+                              type="button"
+                              className="danger"
+                              title={L("撤销 key", "Revoke key")}
+                              disabled={keyBusy}
+                              onClick={() => void revokeLocalKey(key)}
+                            >
+                              <Trash2 size={13} /> {L("撤销", "Revoke")}
+                            </button>
+                          )}
                         </>
                       ) : null}
                     </div>
