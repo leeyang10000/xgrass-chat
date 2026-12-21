@@ -1,0 +1,280 @@
+name: Pick Linux runner
+
+# Reusable runner picker for Linux jobs. This job itself must run on a
+# self-hosted Linux runner: when hosted minutes are exhausted, GitHub-hosted
+# jobs can sit queued indefinitely before timeout-minutes starts counting, so
+# a hosted probe cannot reliably discover exhaustion.
+#
+# Self-hosted runner requirements (labels: self-hosted, linux):
+# - Docker daemon (MySQL service containers, docker build/smoke, publish jobs)
+# - Passwordless sudo (jobs run apt-get install for Linux dependencies)
+# - Enough disk for Android SDK/Gradle, Rust targets and Docker build cache
+# - curl and python3 (used for the optional billing API check)
+#
+# Optional repository configuration:
+# - Secret ACTIONS_BILLING_TOKEN: PAT allowed to read Actions billing
+#   (classic PAT scope user for a personal account, admin:org for an
+#   organization, or a fine-grained PAT with billing read). GITHUB_TOKEN
+#   cannot read billing.
+# - Variable CI_LINUX_RUNNER: ubuntu-latest or self-hosted to force a side.
+# - Variable CI_HOSTED_MINUTES_MIN: minimum remaining hosted minutes,
+#   default 150 (covers the docker job's 120 minute timeout).
+#
+# Decision order:
+# 1. Public repository -> ["ubuntu-latest"] (hosted minutes are free).
+# 2. CI_LINUX_RUNNER=ubuntu-latest|self-hosted -> force that choice.
+# 3. ACTIONS_BILLING_TOKEN present -> query current month Actions usage;
+#    included_minutes - total_minutes_used > CI_HOSTED_MINUTES_MIN selects
+#    ["ubuntu-latest"], otherwise ["self-hosted","linux"].
+#    Organizations are tried on the classic billing endpoint first, then on
+#    the enhanced billing usage summary endpoint.
+# 4. No token, API/parse failure, or exhausted minutes -> fail-safe to
+#    ["self-hosted","linux"] so CI still runs when hosted quota is gone.
+
+on:
+  workflow_call:
+    secrets:
+      ACTIONS_BILLING_TOKEN:
+        description: Optional PAT that can read GitHub Actions billing usage
+        required: false
+    outputs:
+      runner:
+        description: JSON array of runs-on labels for Linux jobs
+        value: ${{ jobs.pick.outputs.runner }}
+
+jobs:
+  pick:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 10
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Select Linux runner
+        id: pick
+        shell: bash
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          FORCE_RUNNER: ${{ vars.CI_LINUX_RUNNER }}
+          MIN_REMAINING: ${{ vars.CI_HOSTED_MINUTES_MIN }}
+          BILLING_TOKEN: ${{ secrets.ACTIONS_BILLING_TOKEN }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+
+          HOSTED_RUNNER='["ubuntu-latest"]'
+          SELF_HOSTED_RUNNER='["self-hosted","linux"]'
+
+          finish() {
+            local runner="$1"
+            local reason="$2"
+            echo "Linux runner: ${runner} (${reason})"
+            printf 'runner=%s\n' "$runner" >> "$GITHUB_OUTPUT"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### Linux runner selection"
+                echo ""
+                echo "- Runner: \`${runner}\`"
+                echo "- Reason: ${reason}"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          }
+
+          # 1. Public repositories never consume included hosted minutes.
+          if [ "${REPO_VISIBILITY:-}" = "public" ] || [ "${REPO_PRIVATE:-}" = "false" ]; then
+            finish "$HOSTED_RUNNER" "public repository"
+          fi
+
+          # 2. Explicit repository variable override.
+          case "${FORCE_RUNNER:-}" in
+            ubuntu-latest)
+              finish "$HOSTED_RUNNER" "vars.CI_LINUX_RUNNER=ubuntu-latest"
+              ;;
+            self-hosted)
+              finish "$SELF_HOSTED_RUNNER" "vars.CI_LINUX_RUNNER=self-hosted"
+              ;;
+            "")
+              ;;
+            *)
+              echo "::warning::Ignoring vars.CI_LINUX_RUNNER=${FORCE_RUNNER} (expected ubuntu-latest or self-hosted)" >&2
+              ;;
+          esac
+
+          # 3. Billing check. Missing token/tools fails safe to self-hosted.
+          if [ -z "${BILLING_TOKEN:-}" ]; then
+            finish "$SELF_HOSTED_RUNNER" "no ACTIONS_BILLING_TOKEN; fail-safe to self-hosted"
+          fi
+
+          min="${MIN_REMAINING:-}"
+          if [ -z "$min" ]; then
+            min=150
+          fi
+          if ! [[ "$min" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            echo "::warning::Invalid vars.CI_HOSTED_MINUTES_MIN=${min}; using default 150" >&2
+            min=150
+          fi
+
+          for tool in curl python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              finish "$SELF_HOSTED_RUNNER" "${tool} unavailable for billing check; fail-safe to self-hosted"
+            fi
+          done
+
+          if [ -z "${REPO_OWNER:-}" ]; then
+            finish "$SELF_HOSTED_RUNNER" "missing repository owner; fail-safe to self-hosted"
+          fi
+
+          owner_type="$(printf '%s' "${OWNER_TYPE:-}" | tr '[:upper:]' '[:lower:]')"
+          case "$owner_type" in
+            organization) is_org=1 ;;
+            user) is_org=0 ;;
+            *)
+              finish "$SELF_HOSTED_RUNNER" "unknown repository owner type '${OWNER_TYPE:-unset}'; fail-safe to self-hosted"
+              ;;
+          esac
+
+          owner_enc="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$REPO_OWNER")"
+          api_base="${API_URL:-https://api.github.com}"
+          api_base="${api_base%/}"
+          body="$(mktemp "${RUNNER_TEMP:-/tmp}/pick-linux-runner.XXXXXX.json")"
+          trap 'rm -f "$body"' EXIT
+
+          fetch_api() {
+            local url="$1"
+            local label="$2"
+            local status
+            status="$(curl -sS -L --max-time 30 -o "$body" -w '%{http_code}' \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${BILLING_TOKEN}" \
+              -H "User-Agent: xgrass-pick-linux-runner" \
+              "$url")" || {
+              echo "Billing request failed: ${label}" >&2
+              return 1
+            }
+            if [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+              echo "Billing request ${label} returned HTTP ${status}" >&2
+              return 1
+            fi
+            return 0
+          }
+
+          # Prints "<included_minutes> <total_minutes_used>" or exits nonzero
+          # when the response has no usable numbers.
+          parse_billing() {
+            python3 - "$body" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          def number(value):
+              if isinstance(value, bool) or not isinstance(value, (int, float)):
+                  return None
+              value = float(value)
+              if value != value or value in (float("inf"), float("-inf")):
+                  return None
+              return value
+
+          def pick(obj, keys):
+              if not isinstance(obj, dict):
+                  return None
+              for key in keys:
+                  if key in obj:
+                      value = number(obj[key])
+                      if value is not None:
+                          return value
+              return None
+
+          included = pick(data, [
+              "included_minutes", "includedMinutes",
+              "included_quantity", "includedQuantity",
+          ])
+          used = pick(data, [
+              "total_minutes_used", "totalMinutesUsed",
+              "total_minutes", "totalMinutes",
+          ])
+
+          if (included is None or used is None) and isinstance(data, dict):
+              items = data.get("usageItems")
+              if isinstance(items, list):
+                  total = 0.0
+                  total_seen = False
+                  included_from_items = 0.0
+                  included_seen = False
+                  for item in items:
+                      if not isinstance(item, dict):
+                          continue
+                      unit = str(item.get("unitType", "")).lower()
+                      sku = str(item.get("sku", "")).lower()
+                      product = str(item.get("product", "")).lower()
+                      qty = number(item.get("grossQuantity"))
+                      if qty is None:
+                          qty = number(item.get("quantity"))
+                      if qty is not None and (
+                          "minute" in unit
+                          or (not unit and ("actions" in sku or "actions" in product))
+                      ):
+                          total += qty
+                          total_seen = True
+                      inc = pick(item, [
+                          "includedQuantity", "included_quantity",
+                          "includedMinutes", "included_minutes",
+                      ])
+                      if inc is not None:
+                          included_from_items += inc
+                          included_seen = True
+                  if used is None and total_seen:
+                      used = total
+                  if included is None and included_seen:
+                      included = included_from_items
+
+          if included is None or used is None:
+              sys.exit(1)
+          print(f"{included:.10f} {used:.10f}")
+          PY
+          }
+
+          parsed=""
+          if [ "$is_org" -eq 1 ]; then
+            classic_url="${api_base}/orgs/${owner_enc}/settings/billing/actions"
+          else
+            classic_url="${api_base}/users/${owner_enc}/settings/billing/actions"
+          fi
+
+          if fetch_api "$classic_url" "classic Actions billing"; then
+            if candidate="$(parse_billing)"; then
+              parsed="$candidate"
+            else
+              echo "Classic Actions billing response did not include usable minute totals" >&2
+            fi
+          fi
+
+          # Organizations on enhanced billing may not expose the classic API.
+          if [ -z "$parsed" ] && [ "$is_org" -eq 1 ]; then
+            enhanced_url="${api_base}/organizations/${owner_enc}/settings/billing/usage/summary?product=actions"
+            if fetch_api "$enhanced_url" "enhanced Actions billing usage summary"; then
+              if candidate="$(parse_billing)"; then
+                parsed="$candidate"
+              else
+                echo "Enhanced Actions billing response did not include usable minute totals" >&2
+              fi
+            fi
+          fi
+
+          if [ -z "$parsed" ]; then
+            finish "$SELF_HOSTED_RUNNER" "billing API unavailable or unparsable; fail-safe to self-hosted"
+          fi
+
+          read -r included used <<< "$parsed"
+          remaining="$(awk -v included="$included" -v used="$used" 'BEGIN { printf "%.2f", included - used }')"
+
+          # 4. Use hosted only when enough included minutes remain.
+          if awk -v remaining="$remaining" -v min="$min" 'BEGIN { exit !(remaining > min) }'; then
+            finish "$HOSTED_RUNNER" "remaining hosted minutes ${remaining} > minimum ${min}"
+          else
+            finish "$SELF_HOSTED_RUNNER" "remaining hosted minutes ${remaining} <= minimum ${min}"
+          fi

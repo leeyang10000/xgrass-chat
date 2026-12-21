@@ -30,8 +30,13 @@ on:
         type: boolean
 
 jobs:
+  pick-linux-runner:
+    uses: ./.github/workflows/pick-linux-runner.yml
+    secrets: inherit
+
   prepare:
-    runs-on: ubuntu-latest
+    needs: pick-linux-runner
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
@@ -60,11 +65,11 @@ jobs:
           PY
 
   release:
-    needs: prepare
+    needs: [prepare, pick-linux-runner]
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'ubuntu-latest' && fromJSON(needs.pick-linux-runner.outputs.runner) || matrix.platform }}
     timeout-minutes: 120
     permissions:
       contents: write

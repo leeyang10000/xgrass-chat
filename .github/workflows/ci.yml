@@ -9,12 +9,17 @@ permissions:
   contents: read
 
 jobs:
+  pick-linux-runner:
+    uses: ./.github/workflows/pick-linux-runner.yml
+    secrets: inherit
+
   rust:
+    needs: pick-linux-runner
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON(needs.pick-linux-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,7 +52,8 @@ jobs:
           cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
 
   mysql:
-    runs-on: ubuntu-latest
+    needs: pick-linux-runner
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
     timeout-minutes: 45
     services:
       mysql:
@@ -126,7 +132,8 @@ jobs:
           cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
 
   ui:
-    runs-on: ubuntu-latest
+    needs: pick-linux-runner
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -151,7 +158,8 @@ jobs:
       - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs
 
   android:
-    runs-on: ubuntu-latest
+    needs: pick-linux-runner
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -198,7 +206,8 @@ jobs:
           if-no-files-found: error
 
   docker:
-    runs-on: ubuntu-latest
+    needs: pick-linux-runner
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
