@@ -126,6 +126,8 @@
     drawing: false,
     quality: loadQuality(),
     tabBusy: false,
+    touchGesture: null,
+    wheelCoalescer: null,
   };
 
   function byId(id) {
@@ -762,16 +764,60 @@
       });
     }
     state.pressed = {};
+    if (state.touchGesture) state.touchGesture.reset();
+    if (state.wheelCoalescer) state.wheelCoalescer.cancel();
     if (state.dragging) {
       state.dragging = false;
       if (!locked) sendPointer("mouseReleased", state.lastPoint, "left", state.lastClickCount);
     }
   }
 
+  function isTouchPointer(event) {
+    return event.pointerType === "touch" || event.pointerType === "pen";
+  }
+
+  function sendTap(point, now) {
+    var previous = state.lastPressAt
+      ? { button: state.lastPressButton || "left", at: state.lastPressAt, point: state.lastPressPoint }
+      : null;
+    var clickCount = Lib.clickCountFor(previous, { button: "left", at: now, point: point });
+    state.lastPressAt = now;
+    state.lastPressPoint = { x: point.x, y: point.y };
+    state.lastPressButton = "left";
+    state.lastClickCount = clickCount;
+    state.lastPoint = point;
+    sendPointer("mousePressed", point, "left", clickCount);
+    sendPointer("mouseReleased", point, "left", clickCount);
+  }
+
   function wireInputs() {
     var canvas = byId("canvas");
+    state.touchGesture = Lib.createTouchGesture({ threshold: 8 });
+    state.wheelCoalescer = Lib.createWheelCoalescer({
+      intervalMs: 32,
+      flush: function (delta) {
+        if (isControlLocked() || !state.subSeq) return;
+        wsSend({
+          type: "wheel",
+          deltaX: delta.deltaX,
+          deltaY: delta.deltaY,
+          x: delta.x,
+          y: delta.y,
+          seq: state.subSeq,
+        });
+      },
+    });
     canvas.addEventListener("pointerdown", function (event) {
-      if (event.button !== 0 || isControlLocked()) return;
+      if (isControlLocked()) return;
+      if (isTouchPointer(event)) {
+        if (state.touchGesture.state()) return;
+        focusInput();
+        state.touchGesture.begin(event.pointerId, event.clientX, event.clientY);
+        try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+        event.preventDefault();
+        return;
+      }
+      if (event.button !== 0) return;
       focusInput();
       try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
       var point = pointFromEvent(event);
@@ -792,6 +838,21 @@
     });
     canvas.addEventListener("pointermove", function (event) {
       if (isControlLocked()) return;
+      if (isTouchPointer(event)) {
+        var gesture = state.touchGesture.move(event.pointerId, event.clientX, event.clientY);
+        if (!gesture) return;
+        event.preventDefault();
+        if (!gesture.scrolling) return;
+        var rect = canvas.getBoundingClientRect();
+        var meta = currentMeta();
+        var delta = Lib.mapCanvasDelta(gesture.dx, gesture.dy, rect, meta);
+        var wheelPoint = Lib.mapCanvasPoint(event.clientX, event.clientY, rect, meta);
+        // Finger drag down scrolls the page up, matching touch scrolling.
+        if (state.wheelCoalescer) {
+          state.wheelCoalescer.push(wheelPoint, -delta.dx, -delta.dy);
+        }
+        return;
+      }
       var now = performance.now();
       if (!Lib.pointerMoveAllowed(now, state.lastMoveSent, state.dragging)) return;
       var point = pointFromEvent(event);
@@ -806,6 +867,23 @@
       sendPointer("mouseMoved", point, "none");
     });
     var endPointer = function (event) {
+      if (isTouchPointer(event)) {
+        if (event.type === "pointercancel") {
+          state.touchGesture.cancel(event.pointerId);
+          if (state.wheelCoalescer) state.wheelCoalescer.cancel();
+        } else {
+          var ended = state.touchGesture.end(event.pointerId);
+          if (!ended) return;
+          event.preventDefault();
+          if (ended.tap && !isControlLocked()) {
+            sendTap(pointFromEvent(event), performance.now());
+          }
+        }
+        try {
+          if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+        } catch (error) { /* ignore */ }
+        return;
+      }
       if (!state.dragging) return;
       state.dragging = false;
       var point = pointFromEvent(event);
@@ -820,14 +898,9 @@
       if (isControlLocked() || !state.subSeq) return;
       event.preventDefault();
       var point = pointFromEvent(event);
-      wsSend({
-        type: "wheel",
-        deltaX: event.deltaX,
-        deltaY: event.deltaY,
-        x: point.x,
-        y: point.y,
-        seq: state.subSeq,
-      });
+      if (state.wheelCoalescer) {
+        state.wheelCoalescer.push(point, event.deltaX, event.deltaY);
+      }
     }, { passive: false });
 
     var ime = byId("ime");

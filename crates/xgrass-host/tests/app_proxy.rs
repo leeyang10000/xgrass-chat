@@ -399,3 +399,249 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
 
     running.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("harness");
+    let manage_token = "manage_apps_token_0123456789abcdef0123456789";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let port = ready.port;
+    let http = client();
+    let node_host = format!("192.168.77.10:{port}");
+    let node_origin = format!("http://192.168.77.10:{port}");
+
+    async fn open_with_host(
+        http: &reqwest::Client,
+        base: &str,
+        token: &str,
+        host: &str,
+    ) -> reqwest::Response {
+        http.post(format!("{base}/api/apps/open"))
+            .bearer_auth(token)
+            .header("Host", host)
+            .json(&json!({"key": "release:terminal"}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn exchange(
+        http: &reqwest::Client,
+        base: &str,
+        host: &str,
+        ticket: &str,
+        parent_origin: &str,
+    ) -> reqwest::Response {
+        http.post(format!("{base}/apps/__launch/exchange"))
+            .header("Host", host)
+            .json(&json!({"ticket": ticket, "parent_origin": parent_origin}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    // 1. Real direct no-Origin open/exchange using a Host outside the default
+    // allow-list, then close revokes the app session cookie.
+    let response = open_with_host(&http, &base, &ready.token, &node_host).await;
+    assert_eq!(response.status(), 200);
+    let opened: Value = response.json().await.unwrap();
+    let url = opened["url"].as_str().unwrap().to_string();
+    let app_path = url.split('#').next().unwrap().to_string();
+    let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let cookie_header = response
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(cookie_header.contains("HttpOnly"));
+    assert!(cookie_header.contains("Path=/apps/release/terminal"));
+    let cookie_pair = cookie_header.split(';').next().unwrap().to_string();
+    let response = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // The candidate origin must not leak into the global allow-list.
+    let response = http
+        .post(format!("{base}/api/apps/open"))
+        .bearer_auth(&ready.token)
+        .header("Origin", &node_origin)
+        .json(&json!({"key": "release:terminal"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"key": "release:terminal"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+
+    // 2. Wrong parent origin host is rejected, and the failed exchange consumes
+    // the ticket so replaying with the correct origin is rejected too.
+    let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let wrong_origin = format!("http://192.168.77.11:{port}");
+    let response = exchange(&http, &base, &node_host, &ticket, &wrong_origin).await;
+    assert_eq!(response.status(), 403);
+    let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
+    assert_eq!(response.status(), 401);
+
+    // 3. Exchange request Host must normalize to the same node origin.
+    let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let other_host = format!("192.168.77.11:{port}");
+    let response = exchange(&http, &base, &other_host, &ticket, &node_origin).await;
+    assert_eq!(response.status(), 403);
+    let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
+    assert_eq!(response.status(), 401);
+
+    // 4. Wrong port in parent_origin is rejected.
+    let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let wrong_port = format!("http://192.168.77.10:{}", port.wrapping_add(1));
+    let response = exchange(&http, &base, &node_host, &ticket, &wrong_port).await;
+    assert_eq!(response.status(), 403);
+
+    // 5. Wrong scheme in parent_origin is rejected (listener is HTTP).
+    let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let wrong_scheme = format!("https://192.168.77.10:{port}");
+    let response = exchange(&http, &base, &node_host, &ticket, &wrong_scheme).await;
+    assert_eq!(response.status(), 403);
+
+    // 6. Host port mismatch / malformed Host authority is rejected at issuance.
+    let bad_port_host = format!("192.168.77.10:{}", port.wrapping_add(1));
+    let response = open_with_host(&http, &base, &ready.token, &bad_port_host).await;
+    assert_eq!(response.status(), 400);
+    let response = open_with_host(
+        &http,
+        &base,
+        &ready.token,
+        &format!("evil.example@{node_host}"),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    // 7. Repeated Origin headers are an invalid header, not a missing one.
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.append(
+        "Origin",
+        reqwest::header::HeaderValue::from_static("http://localhost:5173"),
+    );
+    headers.append(
+        "Origin",
+        reqwest::header::HeaderValue::from_static("http://localhost:5173"),
+    );
+    let response = http
+        .post(format!("{base}/api/apps/open"))
+        .bearer_auth(&ready.token)
+        .header("Host", &node_host)
+        .headers(headers)
+        .json(&json!({"key": "release:terminal"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+
+    // 8. A ticket bound to an explicit Origin cannot switch to the node origin.
+    let response = http
+        .post(format!("{base}/api/apps/open"))
+        .bearer_auth(&ready.token)
+        .header("Origin", "http://localhost:5173")
+        .json(&json!({"key": "release:terminal"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let opened: Value = response.json().await.unwrap();
+    let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
+    assert_eq!(response.status(), 403);
+
+    // 9. SSE app-open on a direct no-Origin stream also binds the node candidate
+    // so the event ticket can be exchanged with the same parent origin.
+    let sse_response = http
+        .get(format!("{base}/api/events"))
+        .bearer_auth(&ready.token)
+        .header("Host", &node_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_response.status(), 200);
+    let mut sse_stream = sse_response.bytes_stream();
+    let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let rpc_ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+    let sse_ticket = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut buf = String::new();
+        while let Some(chunk) = sse_stream.next().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            for block in buf.split("\n\n") {
+                let Some(data) = block.lines().find_map(|line| line.strip_prefix("data: ")) else {
+                    continue;
+                };
+                let Ok(event) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if event.get("type").and_then(Value::as_str) != Some("app-open") {
+                    continue;
+                }
+                if let Some(ticket) = event.pointer("/app/launch_ticket").and_then(Value::as_str) {
+                    return ticket.to_string();
+                }
+            }
+        }
+        String::new()
+    })
+    .await
+    .expect("SSE app-open timeout");
+    assert!(
+        !sse_ticket.is_empty(),
+        "SSE app-open must carry a launch ticket"
+    );
+    assert_ne!(
+        sse_ticket, rpc_ticket,
+        "SSE rewrite issues a distinct ticket"
+    );
+    let response = exchange(&http, &base, &node_host, &sse_ticket, &node_origin).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+
+    running.stop().await;
+}

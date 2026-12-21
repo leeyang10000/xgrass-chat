@@ -910,9 +910,30 @@ private fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: ()
             SettingsRow("节点模型", value = session?.let { "${it.provider}/${it.model}" } ?: "—")
             SettingsRow("节点权限", value = session?.permission ?: "—")
             SettingsRow("节点工作目录", value = session?.workdir ?: "—")
+            SettingsRow("节点应用", value = "仅手机视图，运行在节点")
             Spacer(Modifier.height(12.dp))
             Text(
                 "Android 客户端是远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机上运行 xgrass-harness、CUA、PTY 或 Apps 运行时。",
+                color = c.muted, style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "应用中心：手机连接节点后可搜索、打开、刷新、关闭和启停节点应用，只保留一个活动应用视图。关闭应用只释放手机视图并撤销该应用会话，不会停止节点应用；停止应用会停止节点上的运行时。",
+                color = c.muted, style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "连接与中继：已认领账号节点优先局域网，不可达时回退原生中继。中继打开应用时使用与 Server/Host 的 XGRASS_RELAY_WEB_ORIGIN 一致的可信 Web Origin（默认 https://chat.example.com，详见 docs/deploy-relay.md）；直连、手填和局域网连接不附带中继凭据。",
+                color = c.muted, style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "证书限制：系统 WebView 只信任系统 CA。仅由当前会话信任的局域网私有 CA 无法安全支持 WebView 的 HTTPS/WSS，会显示明确错误并保留原生聊天；不会跳过证书校验、信任所有用户 CA 或降级到 HTTP。请为节点配置系统受信证书。",
+                color = c.muted, style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "内置 Tasks 的原生任务详情桥依赖 AndroidX WebKit 的 WebMessageListener；不可用时只禁用原生详情入口并提示。开发约束见 built-in-skills/app-development/SKILL.md。",
                 color = c.muted, style = MaterialTheme.typography.bodySmall,
             )
         }

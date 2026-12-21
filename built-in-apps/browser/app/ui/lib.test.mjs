@@ -123,6 +123,10 @@ test("browser static UI uses safe DOM APIs and dedicated auth", () => {
   assert.ok(app.includes("takeControl"), "agent tabs expose take-control");
   assert.ok(app.includes("tabBusy"), "create/close are guarded against re-entry");
   assert.ok(app.includes("xgrass.browser.quality"), "quality persists in localStorage");
+  assert.ok(app.includes("createTouchGesture"), "canvas uses touch gesture classifier");
+  assert.ok(app.includes("createWheelCoalescer"), "wheel deltas are coalesced");
+  assert.ok(app.includes("mapCanvasDelta"), "touch scroll reuses canvas coordinate conversion");
+  assert.ok(app.includes("pointerType"), "touch and mouse pointers are distinguished");
   assert.ok(!app.includes("../browser"), "must not use a relative host API path");
   assert.ok(!app.includes("../focus"), "must not use a relative focus path");
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
@@ -130,4 +134,89 @@ test("browser static UI uses safe DOM APIs and dedicated auth", () => {
   assert.ok(html.includes('id="quality"'), "toolbar has a quality selector");
   assert.ok(html.includes('id="control-overlay"'), "canvas has a control overlay");
   assert.ok(!/https?:\/\//.test(html), "static UI must not embed external URLs");
+});
+
+test("canvas delta conversion maps CSS pixels to viewport pixels and clamps invalid rects", () => {
+  const rect = { left: 100, top: 50, width: 400, height: 300 };
+  const meta = { viewportWidth: 800, viewportHeight: 600, pageScaleFactor: 1 };
+  assert.deepEqual(Lib.mapCanvasDelta(40, 30, rect, meta), { dx: 80, dy: 60 });
+  assert.deepEqual(Lib.mapCanvasDelta(40, 30, { width: 0, height: 0 }, meta), { dx: 0, dy: 0 });
+  assert.deepEqual(Lib.mapCanvasDelta(10, -10, rect, { viewportWidth: 400, viewportHeight: 300, pageScaleFactor: 2 }), { dx: 20, dy: -20 });
+});
+
+test("touch gesture distinguishes tap vs single-finger scroll and never emits mouse before tap end", () => {
+  const gesture = Lib.createTouchGesture({ threshold: 8 });
+  assert.equal(gesture.begin(1, 100, 100) !== null, true);
+  // Second finger is ignored while one gesture is active.
+  assert.equal(gesture.begin(2, 120, 120), null);
+  let move = gesture.move(1, 103, 104);
+  assert.equal(move.scrolling, false);
+  assert.equal(move.exceeded, false);
+  // Crossing the threshold turns into scrolling.
+  move = gesture.move(1, 104, 112);
+  assert.equal(move.scrolling, true);
+  assert.equal(move.exceeded, true);
+  assert.equal(gesture.move(2, 200, 200), null);
+  const scrollEnd = gesture.end(1);
+  assert.equal(scrollEnd.tap, false);
+  assert.equal(scrollEnd.scrolling, true);
+  assert.equal(gesture.state(), null);
+
+  // Small movement stays a tap and ends with tap=true.
+  gesture.begin(3, 50, 50);
+  gesture.move(3, 53, 52);
+  const tapEnd = gesture.end(3);
+  assert.equal(tapEnd.tap, true);
+  assert.equal(tapEnd.scrolling, false);
+
+  // Pointer cancel resets without producing a tap.
+  gesture.begin(4, 10, 10);
+  gesture.move(4, 10, 40);
+  const cancelled = gesture.cancel(4);
+  assert.deepEqual(cancelled, { pointerId: 4, wasScrolling: true });
+  assert.equal(gesture.end(4), null);
+});
+
+test("wheel coalescer merges high-frequency deltas within the interval and flushes latest point", () => {
+  const sent = [];
+  let now = 1000;
+  let scheduled = null;
+  let timerId = 0;
+  const coalescer = Lib.createWheelCoalescer({
+    intervalMs: 32,
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      scheduled = { fn, ms };
+      timerId += 1;
+      return timerId;
+    },
+    clearTimeout: () => {
+      scheduled = null;
+    },
+    flush: (value) => sent.push(value),
+  });
+  coalescer.push({ x: 10, y: 20 }, 5, 10);
+  assert.equal(sent.length, 1, "first event flushes immediately");
+  assert.deepEqual(sent[0], { deltaX: 5, deltaY: 10, x: 10, y: 20 });
+  now = 1010;
+  coalescer.push({ x: 12, y: 22 }, 1, 2);
+  coalescer.push({ x: 14, y: 24 }, 3, 4);
+  assert.equal(sent.length, 1, "events within interval are merged");
+  assert.equal(coalescer.hasPending(), true);
+  assert.equal(scheduled.ms, 22);
+  now = 1032;
+  scheduled.fn();
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], { deltaX: 4, deltaY: 6, x: 14, y: 24 });
+  // Zero deltas and cancellation do not emit stale scrolls.
+  coalescer.push({ x: 1, y: 1 }, 0, 0);
+  assert.equal(coalescer.hasPending(), false);
+  now = 1100;
+  coalescer.push({ x: 1, y: 1 }, 7, 7);
+  assert.equal(sent.length, 3);
+  now = 1110;
+  coalescer.push({ x: 2, y: 2 }, 1, 1);
+  coalescer.cancel();
+  assert.equal(coalescer.hasPending(), false);
+  assert.equal(sent.length, 3);
 });

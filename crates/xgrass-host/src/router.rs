@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -25,7 +25,9 @@ use xgrass_core::{
     WorkspaceMention,
 };
 
-use crate::apps_proxy::{app_router, relative_gateway_url};
+use crate::apps_proxy::{
+    app_router, relative_gateway_url, resolve_ticket_origin, ticket_origin_bindings, TicketOrigin,
+};
 use crate::auth::{api_middleware, json_error, no_store_headers};
 use crate::keys::NodeKeyMeta;
 use crate::state::{node_capabilities, Credential, HostState, PROTOCOL_VERSION};
@@ -886,7 +888,9 @@ async fn apps_stop(State(state): State<HostState>, Json(request): Json<AppKeyReq
 async fn apps_open(
     State(state): State<HostState>,
     Extension(credential): Extension<Credential>,
+    relay_ctx: Option<Extension<crate::state::RelayRequestContext>>,
     headers: HeaderMap,
+    uri: Uri,
     Json(request): Json<AppKeyRequest>,
 ) -> Response {
     let Some(key_id) = credential.key_id().map(str::to_string) else {
@@ -895,6 +899,24 @@ async fn apps_open(
             "forbidden",
             "app open requires a node API key",
         );
+    };
+    let relay = relay_ctx.is_some();
+    let listen_port = state.port.lock().ok().and_then(|port| *port);
+    let (parent_origin, candidate_origin) = match ticket_origin_bindings(&resolve_ticket_origin(
+        &headers,
+        &uri,
+        state.tls,
+        listen_port,
+        relay,
+    )) {
+        Some(pair) => pair,
+        None => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_origin",
+                "request Origin or Host authority is invalid",
+            )
+        }
     };
     let record = match state.service.apps_open(&request.key).await {
         Ok(record) => record,
@@ -905,18 +927,16 @@ async fn apps_open(
         Err(error) => return app_error(format!("invalid_app_url: {error}")),
     };
     let app_key = record.app.key.clone();
-    let parent_origin = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let (ticket, expires_at) =
-        match state
-            .apps
-            .issue_ticket(&key_id, &app_key, &relative, parent_origin)
-        {
-            Ok(value) => value,
-            Err(error) => return app_error(error),
-        };
+    let (ticket, expires_at) = match state.apps.issue_ticket(
+        &key_id,
+        &app_key,
+        &relative,
+        parent_origin,
+        candidate_origin,
+    ) {
+        Ok(value) => value,
+        Err(error) => return app_error(error),
+    };
     let mut body = match serde_json::to_value(&record) {
         Ok(Value::Object(map)) => map,
         _ => return app_error("cannot serialize app open record"),
@@ -1661,7 +1681,7 @@ fn event_payload(
     state: &HostState,
     key_id: &str,
     event: &ChatEvent,
-    record_headers: &mut HeaderMap,
+    ticket_origin: &TicketOrigin,
 ) -> String {
     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
     if value.get("type").and_then(Value::as_str) == Some("app-open") {
@@ -1673,15 +1693,17 @@ fn event_payload(
                     .and_then(|inner| inner.get("key"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let parent_origin = record_headers
-                    .get(header::ORIGIN)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_string);
-                if let Ok((ticket, expires_at)) =
-                    state
-                        .apps
-                        .issue_ticket(key_id, app_key, &relative, parent_origin)
-                {
+                let Some((parent_origin, candidate_origin)) = ticket_origin_bindings(ticket_origin)
+                else {
+                    return value.to_string();
+                };
+                if let Ok((ticket, expires_at)) = state.apps.issue_ticket(
+                    key_id,
+                    app_key,
+                    &relative,
+                    parent_origin,
+                    candidate_origin,
+                ) {
                     app.insert("url".into(), json!(relative));
                     app.insert("launch_url".into(), json!("/apps/__launch"));
                     app.insert("launch_ticket".into(), json!(ticket));
@@ -1696,7 +1718,9 @@ fn event_payload(
 async fn events(
     State(state): State<HostState>,
     Extension(credential): Extension<Credential>,
+    relay_ctx: Option<Extension<crate::state::RelayRequestContext>>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
     let Some(key_id) = credential.key_id().map(str::to_string) else {
         return json_error(
@@ -1709,19 +1733,21 @@ async fn events(
     // is the snapshot, followed by every event broadcast after subscribe.
     let (receiver, snapshot) = state.service.subscribe_with_snapshot();
     let (_, cancel, guard) = state.cancels.register(&key_id);
-    let replay_headers = headers.clone();
+    let listen_port = state.port.lock().ok().and_then(|port| *port);
+    let ticket_origin =
+        resolve_ticket_origin(&headers, &uri, state.tls, listen_port, relay_ctx.is_some());
     let stream_state = (
         state.clone(),
         key_id,
         receiver,
         cancel,
         guard,
-        replay_headers,
+        ticket_origin,
         Some(EventsPending::Snapshot(snapshot.to_json())),
     );
     let stream = futures::stream::unfold(
         stream_state,
-        |(state, key_id, mut rx, cancel, guard, headers, mut pending)| async move {
+        |(state, key_id, mut rx, cancel, guard, ticket_origin, mut pending)| async move {
             loop {
                 if let Some(next) = pending.take() {
                     let frame = match next {
@@ -1735,18 +1761,20 @@ async fn events(
                             Ok::<Event, Infallible>(Event::default().comment("flush"))
                         }
                     };
-                    return Some((frame, (state, key_id, rx, cancel, guard, headers, pending)));
+                    return Some((
+                        frame,
+                        (state, key_id, rx, cancel, guard, ticket_origin, pending),
+                    ));
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => return None,
                     result = rx.recv() => {
                         match result {
                             Ok(event) => {
-                                let mut mutable_headers = headers.clone();
-                                let data = event_payload(&state, &key_id, &event, &mut mutable_headers);
+                                let data = event_payload(&state, &key_id, &event, &ticket_origin);
                                 let frame = Ok::<Event, Infallible>(Event::default().data(data));
                                 pending = Some(EventsPending::Flush);
-                                return Some((frame, (state, key_id, rx, cancel, guard, headers, pending)));
+                                return Some((frame, (state, key_id, rx, cancel, guard, ticket_origin, pending)));
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 // Clients reload history/meta on reconnect and
@@ -1776,7 +1804,6 @@ async fn events(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    let _ = replay_headers;
     response
 }
 

@@ -461,7 +461,153 @@ test("tasks static UI avoids HTML injection and native EventSource, and uses the
   assert.ok(app.includes('fetch(apiBase + "/board"'));
   assert.ok(app.includes('fetch(apiBase + "/events"'));
   assert.ok(app.includes("window.parent.postMessage"));
-  assert.ok(app.includes("event.source !== window.parent"));
-  assert.ok(app.includes("xgrass.tasksActive"));
+  assert.ok(app.includes("event.source === window.parent"));
+  assert.ok(!app.includes('postMessage(message, "*")'));
+  assert.ok(lib.includes("xgrass.tasksActive"));
+  assert.ok(lib.includes("xgrass.tasksReady"));
   assert.ok(app.includes("xgrass.openTaskPreview"));
+  assert.ok(app.includes("xgrassTasksNative"));
+});
+
+test("tasks active payload parsing is strict for native JSON strings and objects", () => {
+  assert.deepEqual(Lib.parseTasksActivePayload('{"type":"xgrass.tasksActive","active":true}'), {
+    type: "xgrass.tasksActive",
+    active: true,
+  });
+  assert.deepEqual(Lib.parseTasksActivePayload({ type: "xgrass.tasksActive", active: false }), {
+    type: "xgrass.tasksActive",
+    active: false,
+  });
+  for (const bad of [
+    "not json",
+    "[]",
+    "null",
+    null,
+    { type: "xgrass.tasksActive" },
+    { type: "xgrass.tasksActive", active: "true" },
+    { type: "xgrass.tasksActive", active: 1 },
+    { type: "other", active: true },
+    [],
+  ]) {
+    assert.equal(Lib.parseTasksActivePayload(bad), null);
+  }
+});
+
+test("preview message validation rejects strings, floats, negatives and unsafe values", () => {
+  assert.equal(Lib.validatePreviewMessage({ type: "xgrass.openTaskPreview", taskId: 5 }), true);
+  assert.equal(
+    Lib.validatePreviewMessage({ type: "xgrass.openTaskPreview", taskId: 5, focusSeq: 3 }),
+    true,
+  );
+  for (const bad of [
+    null,
+    [],
+    { type: "other", taskId: 5 },
+    { type: "xgrass.openTaskPreview", taskId: "5" },
+    { type: "xgrass.openTaskPreview", taskId: 0 },
+    { type: "xgrass.openTaskPreview", taskId: -1 },
+    { type: "xgrass.openTaskPreview", taskId: 1.5 },
+    { type: "xgrass.openTaskPreview", taskId: Number.MAX_SAFE_INTEGER + 1 },
+    { type: "xgrass.openTaskPreview", taskId: 5, focusSeq: 0 },
+    { type: "xgrass.openTaskPreview", taskId: 5, focusSeq: "1" },
+  ]) {
+    assert.equal(Lib.validatePreviewMessage(bad), false);
+  }
+});
+
+test("desktop parent handshake locks exact origin, rejects source/origin changes and flushes one pending preview", () => {
+  const sent = [];
+  const handshake = Lib.createParentHandshake({
+    send: (message, origin) => sent.push({ message, origin }),
+  });
+  const preview = { type: "xgrass.openTaskPreview", taskId: 7 };
+  // Before handshake, last valid preview is buffered and never sent with "*".
+  assert.equal(handshake.post({ type: "xgrass.openTaskPreview", taskId: 1 }), false);
+  assert.equal(handshake.post(preview), false);
+  assert.equal(sent.length, 0);
+  // Wrong source is rejected.
+  assert.equal(
+    handshake.receive({ sourceOk: false, origin: "https://node.example", data: { type: "xgrass.tasksActive", active: true } }),
+    null,
+  );
+  // Opaque / empty origins are rejected.
+  for (const origin of ["", "null", null]) {
+    assert.equal(
+      handshake.receive({ sourceOk: true, origin, data: { type: "xgrass.tasksActive", active: true } }),
+      null,
+    );
+  }
+  const first = handshake.receive({
+    sourceOk: true,
+    origin: "https://node.example:8443",
+    data: { type: "xgrass.tasksActive", active: false },
+  });
+  assert.equal(first.origin, "https://node.example:8443");
+  assert.equal(first.active, false);
+  assert.equal(sent.length, 0, "inactive handshake must not flush");
+  // A different origin from the same parent is rejected and does not change state.
+  assert.equal(
+    handshake.receive({
+      sourceOk: true,
+      origin: "https://evil.example",
+      data: { type: "xgrass.tasksActive", active: true },
+    }),
+    null,
+  );
+  assert.equal(handshake.state().active, false);
+  const active = handshake.receive({
+    sourceOk: true,
+    origin: "https://node.example:8443",
+    data: { type: "xgrass.tasksActive", active: true },
+  });
+  assert.equal(active.flushed, true);
+  assert.deepEqual(sent, [{ message: preview, origin: "https://node.example:8443" }]);
+  // Next preview sends immediately to the locked exact origin; invalid drops.
+  assert.equal(handshake.post({ type: "xgrass.openTaskPreview", taskId: 8 }), true);
+  assert.equal(handshake.post({ type: "xgrass.openTaskPreview", taskId: "8" }), false);
+  assert.deepEqual(sent[1], {
+    message: { type: "xgrass.openTaskPreview", taskId: 8 },
+    origin: "https://node.example:8443",
+  });
+  handshake.reset();
+  assert.equal(handshake.state().parentOrigin, null);
+});
+
+test("native bridge installs onmessage before ready, replies active and buffers preview until active", () => {
+  const posted = [];
+  let onmessage = null;
+  const bridge = {
+    postMessage: (text) => posted.push(JSON.parse(text)),
+    set onmessage(handler) { onmessage = handler; },
+    get onmessage() { return onmessage; },
+  };
+  const activeChanges = [];
+  const channel = Lib.createNativeBridgeChannel({
+    bridge,
+    postMessage: (message) => bridge.postMessage(JSON.stringify(message)),
+  });
+  assert.equal(channel.install((active) => activeChanges.push(active)), true);
+  assert.equal(typeof bridge.onmessage, "function", "onmessage installed before ready");
+  assert.deepEqual(posted[0], { type: "xgrass.tasksReady" });
+  // Preview before active is buffered.
+  assert.equal(channel.send({ type: "xgrass.openTaskPreview", taskId: 9, focusSeq: 2 }), false);
+  assert.equal(posted.length, 1);
+  // Invalid native messages are ignored.
+  for (const bad of ["{", '{"type":"xgrass.tasksActive","active":"yes"}', "[]", '{"type":"other"}']) {
+    bridge.onmessage({ data: bad });
+  }
+  assert.equal(activeChanges.length, 0);
+  bridge.onmessage({ data: '{"type":"xgrass.tasksActive","active":false}' });
+  assert.deepEqual(activeChanges, [false]);
+  assert.equal(posted.length, 1);
+  bridge.onmessage({ data: '{"type":"xgrass.tasksActive","active":true}' });
+  assert.deepEqual(activeChanges, [false, true]);
+  assert.deepEqual(posted[1], { type: "xgrass.openTaskPreview", taskId: 9, focusSeq: 2 });
+  // Invalid preview is dropped even while active.
+  assert.equal(channel.send({ type: "xgrass.openTaskPreview", taskId: 0 }), false);
+  assert.equal(posted.length, 2);
+  assert.equal(channel.send({ type: "xgrass.openTaskPreview", taskId: 10 }), true);
+  assert.deepEqual(posted[2], { type: "xgrass.openTaskPreview", taskId: 10 });
+  channel.dispose();
+  assert.equal(bridge.onmessage, null);
 });

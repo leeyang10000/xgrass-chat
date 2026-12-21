@@ -80,6 +80,86 @@
     return appRootFromPath(pathname) + "/focus";
   }
 
+  // ------------------------------------------------ mobile single-column view
+
+  var MOBILE_BREAKPOINT = 640;
+
+  function isMobileViewport(width) {
+    var value = Number(width);
+    return Number.isFinite(value) && value > 0 && value <= MOBILE_BREAKPOINT;
+  }
+
+  function createLibraryViewState() {
+    return {
+      mobile: false,
+      pane: "list",
+      selectedId: null,
+      listScroll: 0,
+      detailScroll: 0,
+    };
+  }
+
+  function updateLibraryLayout(state, width) {
+    var base = state || createLibraryViewState();
+    var mobile = isMobileViewport(width);
+    var pane = mobile ? (base.selectedId ? "detail" : "list") : "split";
+    return Object.assign({}, base, { mobile: mobile, pane: pane });
+  }
+
+  function selectLibraryItem(state, id) {
+    var base = state || createLibraryViewState();
+    var nextId = id || null;
+    var pane = base.mobile ? (nextId ? "detail" : "list") : "split";
+    return Object.assign({}, base, { selectedId: nextId, pane: pane });
+  }
+
+  function libraryBack(state) {
+    var base = state || createLibraryViewState();
+    if (!base.mobile) return base;
+    return Object.assign({}, base, { pane: "list" });
+  }
+
+  function libraryAfterDelete(state, deletedId) {
+    var base = state || createLibraryViewState();
+    if (!deletedId || base.selectedId !== deletedId) return base;
+    return Object.assign({}, base, {
+      selectedId: null,
+      pane: base.mobile ? "list" : "split",
+      detailScroll: 0,
+    });
+  }
+
+  function libraryWithScroll(state, listScroll, detailScroll) {
+    var base = state || createLibraryViewState();
+    var list = Number(listScroll);
+    var detail = Number(detailScroll);
+    return Object.assign({}, base, {
+      listScroll: Number.isFinite(list) && list > 0 ? list : 0,
+      detailScroll: Number.isFinite(detail) && detail > 0 ? detail : 0,
+    });
+  }
+
+  function libraryPaneVisible(state, pane) {
+    if (!state || !state.mobile) return true;
+    return state.pane === pane;
+  }
+
+  /** Import/reindex only accepts workspace-relative node paths, never URLs or absolute paths. */
+  function isWorkspaceRelativePath(path) {
+    var raw = String(path == null ? "" : path).trim();
+    if (!raw || raw.length > 2048) return false;
+    if (raw.charAt(0) === "/" || raw.charAt(0) === "\\") return false;
+    if (/^[a-zA-Z]:/.test(raw)) return false;
+    if (/[\u0000-\u001f\u007f]/.test(raw)) return false;
+    if (raw.indexOf("\\") !== -1) return false;
+    var parts = raw.split("/");
+    for (var i = 0; i < parts.length; i += 1) {
+      var part = parts[i];
+      if (!part || part === "." || part === "..") return false;
+    }
+    return true;
+  }
+
   return {
     parseAccessHash: parseAccessHash,
     buildQuery: buildQuery,
@@ -89,5 +169,15 @@
     formatTime: formatTime,
     isAllowedImageMime: isAllowedImageMime,
     errorMessage: errorMessage,
+    MOBILE_BREAKPOINT: MOBILE_BREAKPOINT,
+    isMobileViewport: isMobileViewport,
+    createLibraryViewState: createLibraryViewState,
+    updateLibraryLayout: updateLibraryLayout,
+    selectLibraryItem: selectLibraryItem,
+    libraryBack: libraryBack,
+    libraryAfterDelete: libraryAfterDelete,
+    libraryWithScroll: libraryWithScroll,
+    libraryPaneVisible: libraryPaneVisible,
+    isWorkspaceRelativePath: isWorkspaceRelativePath,
   };
 });

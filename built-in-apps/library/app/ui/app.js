@@ -64,6 +64,7 @@
       metadataOnly: "该类型仅显示元数据。",
       noAccess: "缺少 Library 访问凭据，请从启动台重新打开 Library。",
       back: "返回",
+      invalidWorkspacePath: "请输入节点工作区内的相对路径（不能是绝对路径、URL 或包含 ..）。",
       unknownTask: "未指定任务",
       docId: "文档 ID",
       metaInvalid: "元数据必须是 JSON 对象。",
@@ -129,6 +130,7 @@
       metadataOnly: "Metadata only for this type.",
       noAccess: "Missing Library access capability. Reopen Library from the Launchpad.",
       back: "Back",
+      invalidWorkspacePath: "Enter a relative path inside the node workspace (no absolute path, URL or ..).",
       unknownTask: "No task",
       docId: "Document ID",
       metaInvalid: "Metadata must be a JSON object.",
@@ -156,7 +158,7 @@
     kbHasMore: false,
     kbQuery: "",
     kbItems: [],
-    selectedDocId: null,
+    kbView: Lib.createLibraryViewState(),
     selectedDoc: null,
     kbBusy: false,
     artOffset: 0,
@@ -165,7 +167,7 @@
     artHasMore: false,
     artTask: "",
     artItems: [],
-    selectedArtifactId: null,
+    artView: Lib.createLibraryViewState(),
     focusSeq: 0,
   };
 
@@ -247,6 +249,8 @@
     byId("kb-refresh-btn").textContent = t("refresh");
     byId("kb-prev").textContent = t("prev");
     byId("kb-next").textContent = t("next");
+    byId("kb-back").textContent = t("back");
+    byId("art-back").textContent = t("back");
     byId("kb-import-title").textContent = t("importTitle");
     byId("kb-import-path-label").textContent = t("importPath");
     byId("kb-import-name-label").textContent = t("importName");
@@ -261,12 +265,43 @@
     byId("art-next").textContent = t("next");
   }
 
+  function currentViewportWidth() {
+    return window.innerWidth || document.documentElement.clientWidth || 0;
+  }
+
+  function applyLayout() {
+    ["kb", "art"].forEach(function (kind) {
+      var view = kind === "kb" ? state.kbView : state.artView;
+      var section = byId(kind === "kb" ? "view-kb" : "view-artifacts");
+      if (section) {
+        section.dataset.mobile = view.mobile ? "true" : "false";
+        section.dataset.pane = view.pane;
+      }
+      var listCol = byId(kind + "-list-col");
+      var detailCol = byId(kind + "-detail-col");
+      if (listCol && Math.abs(listCol.scrollTop - view.listScroll) > 1) {
+        listCol.scrollTop = view.listScroll;
+      }
+      if (detailCol && Math.abs(detailCol.scrollTop - view.detailScroll) > 1) {
+        detailCol.scrollTop = view.detailScroll;
+      }
+    });
+  }
+
+  function syncLayout() {
+    var width = currentViewportWidth();
+    state.kbView = Lib.updateLibraryLayout(state.kbView, width);
+    state.artView = Lib.updateLibraryLayout(state.artView, width);
+    applyLayout();
+  }
+
   function switchTab(tab) {
     state.tab = tab;
     byId("view-kb").hidden = tab !== "kb";
     byId("view-artifacts").hidden = tab !== "artifacts";
     byId("tab-kb").setAttribute("aria-selected", tab === "kb" ? "true" : "false");
     byId("tab-artifacts").setAttribute("aria-selected", tab === "artifacts" ? "true" : "false");
+    applyLayout();
     if (tab === "artifacts" && state.artItems.length === 0) void loadArtifacts();
   }
 
@@ -316,7 +351,7 @@
       var button = el("button", {
         type: "button",
         className: "library-item",
-        "aria-selected": doc.id === state.selectedDocId ? "true" : "false",
+        "aria-selected": doc.id === state.kbView.selectedId ? "true" : "false",
         onClick: function () { void selectDocument(doc.id); },
       }, [
         el("div", { className: "library-item-name", text: doc.name || doc.id || "?" }),
@@ -333,12 +368,14 @@
     byId("kb-page").textContent = state.kbTotal === 0 ? "0 / 0" : start + "–" + end + " / " + state.kbTotal;
     byId("kb-prev").disabled = state.kbOffset <= 0;
     byId("kb-next").disabled = !state.kbHasMore;
+    applyLayout();
   }
 
   function selectDocument(id) {
     if (!id) return Promise.resolve();
-    state.selectedDocId = id;
+    state.kbView = Lib.selectLibraryItem(state.kbView, id);
     renderKbList();
+    applyLayout();
     showError("kb-error", "");
     var detail = byId("kb-detail");
     detail.textContent = "";
@@ -427,7 +464,7 @@
         void api("PATCH", "/documents/" + encodeURIComponent(doc.id) + "/metadata", { metadata: parsed })
           .then(function () {
             status(t("metadataSaved"));
-            return Promise.all([loadKb(), doc.id === state.selectedDocId ? selectDocument(doc.id) : null]);
+            return Promise.all([loadKb(), doc.id === state.kbView.selectedId ? selectDocument(doc.id) : null]);
           })
           .catch(function (error) { showError("kb-error", Lib.errorMessage(error)); });
       },
@@ -445,9 +482,14 @@
       className: "library-btn",
       text: t("reindex"),
       onClick: function () {
+        var reindexPath = reindexInput.value.trim();
+        if (reindexPath && !Lib.isWorkspaceRelativePath(reindexPath)) {
+          showError("kb-error", t("invalidWorkspacePath"));
+          return;
+        }
         showError("kb-error", "");
         var body = { metadata: JSON.parse(metaInput.value || "{}") };
-        if (reindexInput.value.trim()) body.path = reindexInput.value.trim();
+        if (reindexPath) body.path = reindexPath;
         else if (!doc.source) {
           showError("kb-error", t("noSource"));
           return;
@@ -468,10 +510,11 @@
         if (!window.confirm(t("deleteConfirm", { name: doc.name || doc.id }))) return;
         void api("DELETE", "/documents/" + encodeURIComponent(doc.id))
           .then(function () {
-            state.selectedDocId = null;
+            state.kbView = Lib.libraryAfterDelete(state.kbView, doc.id);
             state.selectedDoc = null;
             detail.textContent = "";
             status(t("deleted"));
+            applyLayout();
             return loadKb();
           })
           .catch(function (error) { showError("kb-error", Lib.errorMessage(error)); });
@@ -491,6 +534,10 @@
     var path = byId("kb-import-path").value.trim();
     if (!path) {
       showError("kb-error", t("importPath"));
+      return;
+    }
+    if (!Lib.isWorkspaceRelativePath(path)) {
+      showError("kb-error", t("invalidWorkspacePath"));
       return;
     }
     var meta;
@@ -547,7 +594,7 @@
     void api("PUT", "/schema", body)
       .then(function (data) {
         status(t("schemaSaved") + (data && data.updated_documents ? " (" + data.updated_documents + ")" : ""));
-        return Promise.all([loadSchema(), loadKb(), state.selectedDocId ? selectDocument(state.selectedDocId) : null]);
+        return Promise.all([loadSchema(), loadKb(), state.kbView.selectedId ? selectDocument(state.kbView.selectedId) : null]);
       })
       .catch(function (error) {
         if (error && error.code === "confirm_required") {
@@ -603,7 +650,7 @@
       var button = el("button", {
         type: "button",
         className: "library-item",
-        "aria-selected": item.id === state.selectedArtifactId ? "true" : "false",
+        "aria-selected": item.id === state.artView.selectedId ? "true" : "false",
         onClick: function () { void selectArtifact(item.id); },
       }, [
         el("div", { className: "library-item-name", text: item.path || "" }),
@@ -620,11 +667,13 @@
     byId("art-page").textContent = state.artTotal === 0 ? "0 / 0" : start + "–" + end + " / " + state.artTotal;
     byId("art-prev").disabled = state.artOffset <= 0;
     byId("art-next").disabled = !state.artHasMore;
+    applyLayout();
   }
 
   function selectArtifact(id) {
-    state.selectedArtifactId = id;
+    state.artView = Lib.selectLibraryItem(state.artView, id);
     renderArtifacts();
+    applyLayout();
     showError("art-error", "");
     var box = byId("art-preview");
     box.textContent = "";
@@ -713,8 +762,36 @@
 
   // ---------------------------------------------------------------- Wiring
 
+  function wireColumnScroll(kind) {
+    var viewKey = kind === "kb" ? "kbView" : "artView";
+    var listCol = byId(kind + "-list-col");
+    var detailCol = byId(kind + "-detail-col");
+    var save = function () {
+      state[viewKey] = Lib.libraryWithScroll(
+        state[viewKey],
+        listCol ? listCol.scrollTop : 0,
+        detailCol ? detailCol.scrollTop : 0,
+      );
+    };
+    if (listCol) listCol.addEventListener("scroll", save, { passive: true });
+    if (detailCol) detailCol.addEventListener("scroll", save, { passive: true });
+  }
+
   function init() {
     applyLabels();
+    syncLayout();
+    byId("kb-back").addEventListener("click", function () {
+      state.kbView = Lib.libraryBack(state.kbView);
+      applyLayout();
+    });
+    byId("art-back").addEventListener("click", function () {
+      state.artView = Lib.libraryBack(state.artView);
+      applyLayout();
+    });
+    wireColumnScroll("kb");
+    wireColumnScroll("art");
+    window.addEventListener("resize", syncLayout);
+    window.addEventListener("orientationchange", syncLayout);
     byId("tab-kb").addEventListener("click", function () { switchTab("kb"); });
     byId("tab-artifacts").addEventListener("click", function () { switchTab("artifacts"); });
     byId("kb-search-btn").addEventListener("click", function () {

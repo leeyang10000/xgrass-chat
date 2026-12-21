@@ -282,7 +282,9 @@ fn cli_login(args: &[String]) -> ! {
         .enable_all()
         .build()
         .unwrap_or_else(|error| exit_error(error));
-    match runtime.block_on(crate::sync::login_with_store(&store, &url, &email, &password, name)) {
+    match runtime.block_on(crate::sync::login_with_store(
+        &store, &url, &email, &password, name,
+    )) {
         Ok(value) => {
             println!(
                 "{}",

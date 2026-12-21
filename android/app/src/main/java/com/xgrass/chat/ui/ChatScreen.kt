@@ -114,6 +114,7 @@ fun ChatScreen(
     focused: Boolean = true,
     onOpenConnection: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenApps: () -> Unit,
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
 ) {
@@ -225,6 +226,7 @@ fun ChatScreen(
                     modifier = Modifier.widthIn(max = 150.dp),
                 )
             }
+            IconAction("▦", onOpenApps, contentDescription = "应用", size = 48)
             IconAction("⚙", onOpenSettings, contentDescription = "设置")
         }
         DividerLine()

@@ -557,10 +557,28 @@
   function fitSession(session) {
     if (!session || session.disposed) return;
     if (session.key !== activeSessionId) return;
+    var hostEl = session.hostEl;
+    if (!hostEl || !session.paneEl || session.paneEl.style.display === "none") return;
+    if (document.visibilityState === "hidden") return;
+    if (hostEl.clientWidth <= 0 || hostEl.clientHeight <= 0) return;
+    var beforeCols = session.term ? session.term.cols : 0;
+    var beforeRows = session.term ? session.term.rows : 0;
     try {
       session.fitAddon.fit();
     } catch (error) {
       // The iframe may be hidden; fit again once it becomes visible.
+      return;
+    }
+    if (
+      session.term &&
+      (session.term.cols !== beforeCols || session.term.rows !== beforeRows) &&
+      typeof session.term.scrollToBottom === "function"
+    ) {
+      try {
+        session.term.scrollToBottom();
+      } catch (error) {
+        // ignore
+      }
     }
   }
 
@@ -1483,17 +1501,45 @@
     }, 0);
   });
 
-  window.addEventListener("resize", function () {
-    var session = activeSession();
-    if (session) scheduleFit(session);
-  });
+  var visualViewport = window.visualViewport || null;
 
-  document.addEventListener("visibilitychange", function () {
-    if (document.hidden) return;
+  function scheduleActiveFit() {
     var session = activeSession();
     if (session) scheduleFit(session);
+  }
+
+  function onViewportResize() {
+    scheduleActiveFit();
+  }
+
+  function onVisualViewportChange() {
+    scheduleActiveFit();
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) return;
+    scheduleActiveFit();
     scheduleRefresh(0);
-  });
+  }
+
+  function removeViewportListeners() {
+    window.removeEventListener("resize", onViewportResize);
+    window.removeEventListener("orientationchange", onViewportResize);
+    if (visualViewport) {
+      visualViewport.removeEventListener("resize", onVisualViewportChange);
+      visualViewport.removeEventListener("scroll", onVisualViewportChange);
+    }
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  window.addEventListener("resize", onViewportResize);
+  window.addEventListener("orientationchange", onViewportResize);
+  if (visualViewport) {
+    visualViewport.addEventListener("resize", onVisualViewportChange);
+    visualViewport.addEventListener("scroll", onVisualViewportChange);
+  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("pagehide", removeViewportListeners);
 
   if (window.matchMedia) {
     var darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -1510,6 +1556,7 @@
   }
 
   window.addEventListener("beforeunload", function () {
+    removeViewportListeners();
     if (refreshTimer) {
       window.clearTimeout(refreshTimer);
       refreshTimer = null;

@@ -166,7 +166,9 @@
     authInvalid: false,
     authMessage: "",
     activated: false,
-    parentOrigin: "*",
+    parentOrigin: "",
+    nativeChannel: null,
+    parentHandshake: null,
     zoom: 1,
     panX: 0,
     panY: 0,
@@ -175,6 +177,8 @@
     layout: null,
     dragJustEnded: false,
     suppressMapClickUntil: 0,
+    mapPointers: {},
+    mapGesture: null,
     refresher: null,
     focus: null,
     sseController: null,
@@ -188,7 +192,6 @@
     controllers: [],
     unloaded: false,
     messageHandler: null,
-    mapDrag: null,
   };
 
   function trackController(controller) {
@@ -202,13 +205,13 @@
   }
 
   function postToParent(message) {
-    if (!window.parent || window.parent === window) return;
-    var origin = state.parentOrigin;
-    try {
-      window.parent.postMessage(message, origin || "*");
-    } catch (error) {
-      /* ignore */
+    if (state.nativeChannel) {
+      state.nativeChannel.send(message);
+      return;
     }
+    if (!window.parent || window.parent === window) return;
+    if (!state.parentHandshake) return;
+    state.parentHandshake.post(message);
   }
 
   function openTask(taskId) {
@@ -758,16 +761,50 @@
     var scaleX = layout.width > 0 ? (width - margin * 2) / layout.width : 1;
     var scaleY = layout.height > 0 ? (height - margin * 2) / layout.height : 1;
     var scale = Math.min(1.25, Math.max(MIN_ZOOM, Math.min(scaleX, scaleY)));
-    state.zoom = clampZoom(scale);
-    state.panX = Math.round((width - layout.width * state.zoom) / 2);
-    state.panY = Math.round((height - layout.height * state.zoom) / 2);
+    var nextZoom = clampZoom(scale);
+    var nextPan = clampPan(
+      Math.round((width - layout.width * nextZoom) / 2),
+      Math.round((height - layout.height * nextZoom) / 2),
+      nextZoom,
+    );
+    state.zoom = nextZoom;
+    state.panX = nextPan.panX;
+    state.panY = nextPan.panY;
     applyMapTransform();
   }
 
   function resetMap() {
+    var nextPan = clampPan(16, 16, 1);
     state.zoom = 1;
-    state.panX = 16;
-    state.panY = 16;
+    state.panX = nextPan.panX;
+    state.panY = nextPan.panY;
+    applyMapTransform();
+  }
+
+  function clampPan(panX, panY, zoom) {
+    var layout = state.layout;
+    var wrap = byId("map-wrap");
+    if (!layout || !wrap) return { panX: panX, panY: panY };
+    var width = wrap.clientWidth || 800;
+    var height = wrap.clientHeight || 600;
+    var scaledWidth = layout.width * zoom;
+    var scaledHeight = layout.height * zoom;
+    var minX = Math.min(0, width - scaledWidth);
+    var maxX = Math.max(0, width - scaledWidth);
+    var minY = Math.min(0, height - scaledHeight);
+    var maxY = Math.max(0, height - scaledHeight);
+    return {
+      panX: Math.max(minX, Math.min(maxX, panX)),
+      panY: Math.max(minY, Math.min(maxY, panY)),
+    };
+  }
+
+  function setMapPan(panX, panY, zoom) {
+    var nextZoom = zoom === undefined ? state.zoom : clampZoom(zoom);
+    var clamped = clampPan(panX, panY, nextZoom);
+    state.zoom = nextZoom;
+    state.panX = clamped.panX;
+    state.panY = clamped.panY;
     applyMapTransform();
   }
 
@@ -783,10 +820,7 @@
     }
     var worldX = (cx - state.panX) / state.zoom;
     var worldY = (cy - state.panY) / state.zoom;
-    state.zoom = nextZoom;
-    state.panX = cx - worldX * nextZoom;
-    state.panY = cy - worldY * nextZoom;
-    applyMapTransform();
+    setMapPan(cx - worldX * nextZoom, cy - worldY * nextZoom, nextZoom);
   }
 
   function renderMap() {
@@ -925,6 +959,52 @@
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
+  function mapPointersList() {
+    return Object.keys(state.mapPointers).map(function (id) {
+      return state.mapPointers[id];
+    });
+  }
+
+  function beginSingleMapGesture(pointer) {
+    state.mapGesture = {
+      type: "pan",
+      pointerId: pointer.id,
+      startX: pointer.x,
+      startY: pointer.y,
+      startPanX: state.panX,
+      startPanY: state.panY,
+      moved: false,
+    };
+  }
+
+  function beginPinchGesture() {
+    var list = mapPointersList();
+    if (list.length < 2) return;
+    var a = list[0];
+    var b = list[1];
+    var dx = a.x - b.x;
+    var dy = a.y - b.y;
+    state.mapGesture = {
+      type: "pinch",
+      startDist: Math.max(1, Math.sqrt(dx * dx + dy * dy)),
+      startZoom: state.zoom,
+      startPanX: state.panX,
+      startPanY: state.panY,
+      startMidX: (a.x + b.x) / 2,
+      startMidY: (a.y + b.y) / 2,
+      moved: true,
+    };
+    try {
+      var svg = byId("map-svg");
+      Object.keys(state.mapPointers).forEach(function (id) {
+        try { svg.setPointerCapture(Number(id)); } catch (error) { /* ignore */ }
+      });
+    } catch (error) {
+      /* ignore */
+    }
+    byId("map-wrap").classList.add("tasks-dragging");
+  }
+
   function onMapWheel(event) {
     if (state.view !== "map") return;
     event.preventDefault();
@@ -934,38 +1014,60 @@
   }
 
   function onMapPointerDown(event) {
-    if (event.button !== undefined && event.button !== 0) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    var id = String(event.pointerId);
+    if (state.mapPointers[id]) return;
+    if (Object.keys(state.mapPointers).length >= 2) return;
+    var point = mapPointFromEvent(event);
     state.dragJustEnded = false;
-    state.mapDrag = {
-      startX: event.clientX,
-      startY: event.clientY,
-      panX: state.panX,
-      panY: state.panY,
-      moved: false,
-      pointerId: event.pointerId,
-    };
+    state.mapPointers[id] = { id: event.pointerId, x: point.x, y: point.y };
+    var count = Object.keys(state.mapPointers).length;
+    if (count === 1) {
+      beginSingleMapGesture(state.mapPointers[id]);
+    } else if (count === 2) {
+      beginPinchGesture();
+      state.suppressMapClickUntil = Date.now() + 250;
+    }
+    if (event.pointerType === "touch") event.preventDefault();
   }
 
   function onMapPointerMove(event) {
-    var drag = state.mapDrag;
-    if (!drag) return;
-    var dx = event.clientX - drag.startX;
-    var dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.abs(dx) + Math.abs(dy) > 3) {
-      drag.moved = true;
-      // Capture only once the press becomes a drag, so plain clicks keep
-      // their original target (SVG node) and can open task details.
-      try {
-        byId("map-svg").setPointerCapture(drag.pointerId);
-      } catch (error) {
-        /* ignore */
-      }
+    var id = String(event.pointerId);
+    var pointer = state.mapPointers[id];
+    if (!pointer) return;
+    var point = mapPointFromEvent(event);
+    pointer.x = point.x;
+    pointer.y = point.y;
+    var gesture = state.mapGesture;
+    if (!gesture) return;
+    if (gesture.type === "pinch") {
+      var list = mapPointersList();
+      if (list.length < 2) return;
+      var a = list[0];
+      var b = list[1];
+      var dx = a.x - b.x;
+      var dy = a.y - b.y;
+      var distance = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+      var nextZoom = clampZoom(gesture.startZoom * (distance / gesture.startDist));
+      var midX = (a.x + b.x) / 2;
+      var midY = (a.y + b.y) / 2;
+      var worldX = (gesture.startMidX - gesture.startPanX) / gesture.startZoom;
+      var worldY = (gesture.startMidY - gesture.startPanY) / gesture.startZoom;
+      setMapPan(midX - worldX * nextZoom, midY - worldY * nextZoom, nextZoom);
+      state.suppressMapClickUntil = Date.now() + 250;
+      event.preventDefault();
+      return;
+    }
+    if (gesture.type !== "pan") return;
+    var panDx = point.x - gesture.startX;
+    var panDy = point.y - gesture.startY;
+    if (!gesture.moved && Math.abs(panDx) + Math.abs(panDy) > 4) {
+      gesture.moved = true;
+      try { byId("map-svg").setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
       byId("map-wrap").classList.add("tasks-dragging");
     }
-    if (!drag.moved) return;
-    state.panX = drag.panX + dx;
-    state.panY = drag.panY + dy;
-    applyMapTransform();
+    if (!gesture.moved) return;
+    setMapPan(gesture.startPanX + panDx, gesture.startPanY + panDy, state.zoom);
     event.preventDefault();
   }
 
@@ -985,33 +1087,48 @@
     return null;
   }
 
-  function endMapDrag(event) {
-    var drag = state.mapDrag;
-    if (!drag) return;
-    var moved = drag.moved;
-    state.mapDrag = null;
-    byId("map-wrap").classList.remove("tasks-dragging");
+  function endMapPointer(event) {
+    var id = String(event.pointerId);
+    if (!state.mapPointers[id]) return;
+    var gesture = state.mapGesture;
+    var wasPinch = Boolean(gesture && gesture.type === "pinch");
+    var moved = Boolean(gesture && gesture.moved);
+    delete state.mapPointers[id];
     try {
       var svg = byId("map-svg");
-      if (svg.hasPointerCapture(drag.pointerId)) svg.releasePointerCapture(drag.pointerId);
+      if (svg.hasPointerCapture(event.pointerId)) svg.releasePointerCapture(event.pointerId);
     } catch (error) {
       /* ignore */
     }
-    if (moved) {
+    var remaining = mapPointersList();
+    if (remaining.length === 1) {
       state.dragJustEnded = true;
-      state.suppressMapClickUntil = Date.now() + 200;
+      state.suppressMapClickUntil = Date.now() + 250;
+      beginSingleMapGesture(remaining[0]);
+      state.mapGesture.moved = true;
+      return;
+    }
+    if (remaining.length >= 2) {
+      beginPinchGesture();
+      return;
+    }
+    state.mapGesture = null;
+    byId("map-wrap").classList.remove("tasks-dragging");
+    if (wasPinch || moved) {
+      state.dragJustEnded = true;
+      state.suppressMapClickUntil = Date.now() + 250;
       window.setTimeout(function () {
         state.dragJustEnded = false;
       }, 250);
       return;
     }
-    if (event && event.type === "pointerup") {
+    if (event.type === "pointerup") {
       var rawId = mapTaskIdAt(event);
       var taskId = Lib.taskIdFromString(rawId);
       if (taskId !== null) {
         // Opening happens here instead of on click, because pointer capture
         // can retarget the synthetic click to the SVG root.
-        state.suppressMapClickUntil = Date.now() + 200;
+        state.suppressMapClickUntil = Date.now() + 250;
         openTask(taskId);
       }
     }
@@ -1020,14 +1137,16 @@
   // --------------------------------------------------------------- lifecycle
 
   function onWindowMessage(event) {
-    if (event.source !== window.parent) return;
-    var data = event.data;
-    if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    if (data.type !== "xgrass.tasksActive" || typeof data.active !== "boolean") return;
-    if (typeof event.origin === "string" && event.origin && event.origin !== "null") {
-      state.parentOrigin = event.origin;
-    }
-    handleActivation(data.active);
+    if (!state.parentHandshake) return;
+    if (!window.parent || window.parent === window) return;
+    var result = state.parentHandshake.receive({
+      sourceOk: event.source === window.parent,
+      origin: event.origin,
+      data: event.data,
+    });
+    if (!result) return;
+    state.parentOrigin = result.origin || "";
+    handleActivation(result.active);
   }
 
   function cleanup() {
@@ -1052,6 +1171,16 @@
     if (state.messageHandler) {
       window.removeEventListener("message", state.messageHandler);
     }
+    if (state.nativeChannel) {
+      state.nativeChannel.dispose();
+      state.nativeChannel = null;
+    }
+    if (state.parentHandshake) {
+      state.parentHandshake.reset();
+      state.parentHandshake = null;
+    }
+    state.mapPointers = {};
+    state.mapGesture = null;
   }
 
   function init() {
@@ -1064,6 +1193,37 @@
     });
     state.messageHandler = onWindowMessage;
     window.addEventListener("message", onWindowMessage);
+
+    // Android top-level WebView has no iframe parent: use the trusted native
+    // message listener bridge. Desktop/Web iframes use the exact-origin
+    // parent handshake; a top-level page without a bridge never messages itself.
+    var nativeBridge = window.parent === window &&
+      window.xgrassTasksNative &&
+      typeof window.xgrassTasksNative.postMessage === "function"
+      ? window.xgrassTasksNative
+      : null;
+    if (nativeBridge) {
+      state.nativeChannel = Lib.createNativeBridgeChannel({
+        bridge: nativeBridge,
+        postMessage: function (message) {
+          nativeBridge.postMessage(JSON.stringify(message));
+        },
+      });
+      state.nativeChannel.install(function (active) {
+        handleActivation(active);
+      });
+    } else if (window.parent && window.parent !== window) {
+      state.parentHandshake = Lib.createParentHandshake({
+        send: function (message, targetOrigin) {
+          if (!window.parent || window.parent === window) return;
+          try {
+            window.parent.postMessage(message, targetOrigin);
+          } catch (error) {
+            /* ignore */
+          }
+        },
+      });
+    }
 
     byId("view-board-btn").addEventListener("click", function () {
       if (state.view === "board") return;
@@ -1095,11 +1255,19 @@
     svg.addEventListener("wheel", onMapWheel, { passive: false });
     svg.addEventListener("pointerdown", onMapPointerDown);
     svg.addEventListener("pointermove", onMapPointerMove);
-    svg.addEventListener("pointerup", endMapDrag);
-    svg.addEventListener("pointercancel", endMapDrag);
+    svg.addEventListener("pointerup", endMapPointer);
+    svg.addEventListener("pointercancel", endMapPointer);
     byId("map-wrap").addEventListener("pointerdown", function (event) {
       if (event.target === svg || event.target === svg.ownerSVGElement) {
         /* handled by svg listener */
+      }
+    });
+    window.addEventListener("resize", function () {
+      if (state.view === "map" && state.layout) {
+        var clamped = clampPan(state.panX, state.panY, state.zoom);
+        state.panX = clamped.panX;
+        state.panY = clamped.panY;
+        applyMapTransform();
       }
     });
 

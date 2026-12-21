@@ -84,6 +84,17 @@ adb shell am start -n com.xgrass.chat/.MainActivity
 - 只读；不提供删除/重跑/中断。实时事件复用主聊天唯一 SSE：按 generation 与 `agent.taskId`（报告按 `task_id`）过滤 `subagent`/`subagent-settled`/`subagent-summary`/`subagent-report`，处理文本/推理/tool/retry/等待回答/工作区变更/结束；初次加载期间缓冲增量，结束/重连/回前台重新拉取校准；关闭只取消详情订阅，不影响主聊天流。
 - 加载、空记录、失败重试、404 已删除、403 权限不足、未知状态均有明确文案；同一 `taskId` 在不同节点/代次不复用状态。返回聊天保留滚动位置、草稿与附件。
 
+## 应用中心（Apps WebView）
+
+- 入口：聊天顶栏设置旁的网格按钮打开原生 Launchpad（搜索、分类、DEV/内置/运行状态、应用与全局诊断、刷新、重试、打开、启停；操作中防重复，停止当前应用先退出视图并说明会影响节点运行时）。手机只持有**一个**活动应用视图，不运行本地 Apps 运行时，不提供 ZIP 导入/导出/卸载与手机文件选择器。
+- 打开链路：`GET /api/apps` 读取摘要；`POST /api/apps/{start,stop,open,close}` 均发送 `{"key":"..."}`；`open` 返回应用入口 `url`、引导页 `launch_url`（原生**不加载**）、一次性 `launch_ticket` 与 `ticket_expires_at`。原生用专用无凭据 OkHttp 请求 `POST /apps/__launch/exchange`（JSON `{ticket,parent_origin}`，禁止 Bearer、中继访问头、CookieJar 回送、重定向/重试与请求体日志），读取 `redirect_url` 与全部原始 `Set-Cookie`，核对 `xg_app_*` 名称与当前应用路径后逐条调用 `CookieManager.setCookie`（节点应用 URL 去掉 query/fragment），全部成功才 `loadUrl`。Key、票据、Cookie 不进入页面 URL、JS、持久化状态、日志或错误提示；入口 fragment 能力值与既有 query 参数原样保留。
+- 连接与中继：已认领节点沿用 LAN 优先、原生中继回退；只有当前受信 `relay` 会话复用内存 `RelayAccess` 并在节点 `/api/` 请求附 `X-Xgrass-Relay-Access`（单飞续期；取票失败不静默降级为无票请求）。中继 `POST /api/apps/open` 显式发送与 Server/Host 的 `XGRASS_RELAY_WEB_ORIGIN` 一致的可信 Web Origin（默认 `https://chat.example.com`，构建常量 `RELAY_WEB_ORIGIN`，部署配置见 [`docs/deploy-relay.md`](../docs/deploy-relay.md)）；直连、手填与局域网连接不发送中继凭据或 HTTP Origin。交换请求仅中继发送该 HTTP Origin，直连 body 使用实际节点 origin。
+- Worker 事件：应用级只订阅一次 `ChatController.events`，仅处理 `type=app-open && source=worker`；直连在票据有效时直接交换，缺票/过期最多补一次普通 `open`；中继只取合法 key 并调用一次 `POST /api/apps/open` 后再交换，不直接交换 SSE 内嵌票据，也不因 RPC 广播循环打开。后台或其他模态占用时只保留同 generation 最近一个待处理 key，回前台可见时再处理；用户关闭或切节点清空。
+- 生命周期与清理：每次打开以 `(generation, openId)` 隔离，切应用/刷新/关闭/切节点/鉴权丢失/加载失败都使旧回调失效；先停载销毁 WebView，再用原 session 限时 `apps_close`（不跨 session 借用新 Key），等待 `removeAllCookies`/站点数据/缓存清理完成再写新 Cookie。`apps_close` 只撤销应用会话，不停止节点应用；超时只报告本地已关闭、远端未确认且不排队补发。旋转/重建只保留应用 key 与返回目标，重新申请票据。WebView 禁用 file/content、mixed content、第三方 Cookie、下载、弹窗、文件选择、权限请求与调试日志；`window.confirm` 使用受控原生对话框（可取消）。AndroidX WebKit 不可用时 Tasks 仅提示并禁用原生详情入口。
+- 内置 Tasks 原生桥：仅 `builtin=true && key=release:tasks` 的独立视图在加载前用 `WebViewCompat.addWebMessageListener` 注册 `xgrassTasksNative`，允许规则只含当前规范化节点 origin；每条消息复核 `sourceOrigin`、主框架、当前 Tasks UI 文档路径、活动状态与 generation/openId。页面先安装 `onmessage` 再发 `{type:"xgrass.tasksReady"}`；原生回复 `{type:"xgrass.tasksActive",active}`；页面只发 `{type:"xgrass.openTaskPreview",taskId,focusSeq?}`（正整数、`taskId <= Int.MAX_VALUE`、`focusSeq` 为 JS 安全正整数）。原生任务详情覆盖在应用之上不销毁底层 Tasks；打开详情时 Tasks 置为非活动，返回后恢复活动、筛选与滚动。桌面/Web iframe 保留对象消息，握手后锁定非 opaque 精确父 origin，拒绝来源变化，禁用 `targetOrigin="*"`。
+- 证书限制：OkHttp 的会话信任证书不传给 System WebView。系统受信 HTTPS 节点可正常使用；仅由当前会话 `trustedCertPem` 信任的 LAN 私有 CA 在 WebView 中会被拒绝并显示明确限制，不调用 `proceed()`、不信任所有用户 CA、不关闭主机名检查、不降级 HTTP，保留原生聊天。隔离原生中继默认关闭，仅在试点节点、节点授权与账号认领就绪时验证。
+- 测试与验收：JVM 覆盖 `AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`（URL 策略、直连/中继请求头与交换 body、无重定向/重试、票据续期/失败/取消、状态机与 Worker 去重/后台暂存/超时/切节点等）；`npm run test:builtin-apps` 覆盖 Browser/Library/Tasks 的 `lib.test.mjs`（Terminal 无独立 `lib.test.mjs`）。真机验证记录与未验证项见 [`ACCEPTANCE.md`](ACCEPTANCE.md)；完整验收要求见 [`docs/release-acceptance.md`](../docs/release-acceptance.md) 与 [`android/README.md`](README.md)。
+
 ## 文件预览
 
 统一 `PreviewSource`（本地 `content://`、当前节点受控路径、内嵌文本、外部 HTTPS 图片）与全屏 `FilePreviewScreen`，覆盖待发送附件、历史附件、助手交付文件、计划与审核卡、任务详情/报告文件。
@@ -108,7 +119,7 @@ adb shell am start -n com.xgrass.chat/.MainActivity
 
 ## 测试与已知限制
 
-- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`ConnectionStoreTest`、`OfficeParsersTest`（51 个，0 失败）。
-- `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过。
-- 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；未配置环境时仅在交接报告中标注未验证，不视为通过。
+- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`（88 个，0 失败）。
+- `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过（lint `0 errors, 49 warnings, 7 hints`）。
+- 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置环境时仅在交接报告中标注未验证，不视为通过。
 - 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

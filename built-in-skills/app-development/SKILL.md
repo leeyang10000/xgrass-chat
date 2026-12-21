@@ -573,6 +573,39 @@ window.addEventListener("beforeunload", () => source.close());
 - Destroy resources when a page/tab is torn down: close `EventSource` and WebSocket
   connections, clear timers, and dispose UI/terminal objects.
 
+#### Mobile / WebView
+
+- Every static `index.html` viewport must include `viewport-fit=cover` on the
+  existing tag (do not duplicate the tag or disable user zoom). Use `dvh` with a
+  `100%`/`vh` fallback for full-height shells, `min-height: 0` on flex/grid
+  children, `env(safe-area-inset-*)` only where the WebView reaches an edge
+  (avoid double padding with native insets), and local scrolling containers
+  instead of horizontal page overflow. Keep primary touch targets at least 44
+  CSS px and never make an action hover-only.
+- Test at 320/360/390/640 CSS px, landscape and desktop widths. Use `touch-action`
+  only on the specific region that owns the gesture (for example a pan/zoom map
+  or canvas), keep IME/visualViewport resize handling coalesced in animation
+  frames, and dispose global listeners when the page is torn down.
+- Node paths and platform boundaries: the phone never runs node runtimes,
+  workspace tools, PTY, Chrome/Edge or CUA. Import/path inputs accept only
+  workspace-relative node paths (no absolute paths, URLs, drive prefixes, `..`
+  or backslashes). Do not add a mobile-only platform or local proxy; reuse the
+  host gateway and capability headers.
+- Embedding: desktop/Web iframes must use `event.source === window.parent`,
+  lock the exact non-opaque parent origin after the `xgrass.tasksActive`
+  handshake, reject later origin changes, and never use `targetOrigin="*"`. A
+  top-level Android WebView page has no iframe parent (`window.parent ===
+  window`); do not post messages to itself. The trusted native message bridge
+  (`window.xgrassTasksNative`) exists only for the built-in `release:tasks`
+  app; ordinary apps must not assume it.
+- URL parameters: a launch URL's capability fragment (for example
+  `#tasksAccess=...` or `#libraryAccess=...`) is separate from the app's own
+  existing API/WebSocket query parameters (for example Terminal's
+  `ptyAccess`/`session` query parameters). Preserve both when building URLs,
+  never put the node API key or one-time launch ticket into any page URL, and
+  do not delete existing PTY/WebSocket request parameters while adapting for
+  mobile or WebView.
+
 ## 7. Persistence and migrations
 
 - Write user/runtime state only under `XGRASS_APP_DATA` (`data/`). Do not

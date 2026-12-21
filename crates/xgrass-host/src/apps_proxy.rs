@@ -16,7 +16,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -43,7 +43,257 @@ struct LaunchTicket {
     path_prefix: String,
     redirect_url: String,
     parent_origin: Option<String>,
+    /// For direct tickets issued without an Origin header: the normalized node
+    /// origin derived from the signing request's Host authority, listener
+    /// protocol and listener port. Never added to the global allow-list.
+    candidate_origin: Option<String>,
     expires_at: Instant,
+}
+
+/// Result of inspecting the `Origin` request header. Missing and malformed
+/// headers are kept distinct so callers can bind, derive a direct node
+/// candidate, or reject without guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginHeader {
+    Missing,
+    Valid(String),
+    Invalid,
+}
+
+/// How a launch ticket's parent origin should be established at issuance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketOrigin {
+    Bound(String),
+    NodeCandidate(String),
+    Unbound,
+    Invalid,
+}
+
+/// Exchange-side request facts used for direct node-origin candidate checks.
+#[derive(Debug, Clone, Default)]
+pub struct ExchangeRequestContext {
+    pub relay: bool,
+    pub node_origin: Option<String>,
+}
+
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: header::HeaderName,
+) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let text = first.to_str().map_err(|_| ())?;
+    Ok(Some(text))
+}
+
+/// Inspect `Origin`. Returns `Invalid` for repeated headers, non-UTF-8,
+/// control characters, `null`, or values that are not a bare http(s) origin.
+pub fn extract_origin_header(headers: &HeaderMap) -> OriginHeader {
+    let value = match single_header(headers, header::ORIGIN) {
+        Ok(None) => return OriginHeader::Missing,
+        Ok(Some(value)) => value,
+        Err(()) => return OriginHeader::Invalid,
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains(',')
+    {
+        return OriginHeader::Invalid;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return OriginHeader::Invalid;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return OriginHeader::Invalid;
+    }
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+    {
+        return OriginHeader::Invalid;
+    }
+    // Keep the exact configured Origin text; existing bound semantics compare
+    // the header value byte-for-byte.
+    OriginHeader::Valid(value.to_string())
+}
+
+fn authority_from_request(headers: &HeaderMap, uri: &Uri) -> Result<String, String> {
+    if let Ok(Some(host)) = single_header(headers, header::HOST) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if headers.contains_key(header::HOST) {
+        return Err("invalid Host header".into());
+    }
+    uri.authority()
+        .map(|authority| authority.as_str().to_string())
+        .ok_or_else(|| "missing Host authority".into())
+}
+
+/// Derive and normalize the node origin from a single legal Host authority,
+/// the actual listener protocol and the actual listening port. Userinfo,
+/// paths, queries, fragments, multiple values, malformed authorities and
+/// mismatched ports are rejected. IPv6 authorities stay bracketed; default
+/// ports are omitted.
+pub fn node_origin_from_host(raw: &str, tls: bool, listen_port: u16) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 {
+        return Err("invalid Host authority".into());
+    }
+    if raw.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b',' | b';' | b'%')
+    }) {
+        return Err("invalid Host authority".into());
+    }
+    let (host_part, port_part) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("invalid IPv6 Host authority".into());
+        };
+        let host = &raw[..=end + 1];
+        let after = &raw[end + 2..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port) = after.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err("invalid Host authority".into());
+        };
+        (host, port)
+    } else {
+        let colon_count = raw.bytes().filter(|b| *b == b':').count();
+        if colon_count > 1 {
+            return Err("IPv6 Host authority must be bracketed".into());
+        }
+        if colon_count == 1 {
+            let (host, port) = raw.split_once(':').ok_or("invalid Host authority")?;
+            (host, Some(port))
+        } else {
+            (raw, None)
+        }
+    };
+    if host_part.is_empty() {
+        return Err("missing Host name".into());
+    }
+    let scheme = if tls { "https" } else { "http" };
+    let default_port = if tls { 443 } else { 80 };
+    let effective_port = match port_part {
+        Some(port) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid Host port".into());
+            }
+            let parsed: u32 = port.parse().map_err(|_| "invalid Host port".to_string())?;
+            if !(1..=65535).contains(&parsed) {
+                return Err("invalid Host port".into());
+            }
+            parsed as u16
+        }
+        None => default_port,
+    };
+    if effective_port != listen_port {
+        return Err("Host port does not match the listening port".into());
+    }
+    let parsed_host = url::Host::parse(host_part).map_err(|_| "invalid Host name".to_string())?;
+    let normalized_host = match parsed_host {
+        url::Host::Domain(domain) => {
+            if domain.is_empty() {
+                return Err("missing Host name".into());
+            }
+            domain.to_ascii_lowercase()
+        }
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
+    };
+    if effective_port == default_port {
+        Ok(format!("{scheme}://{normalized_host}"))
+    } else {
+        Ok(format!("{scheme}://{normalized_host}:{effective_port}"))
+    }
+}
+
+pub fn node_origin_for_request(
+    headers: &HeaderMap,
+    uri: &Uri,
+    tls: bool,
+    listen_port: Option<u16>,
+) -> Result<String, String> {
+    let port = listen_port.ok_or_else(|| "listener port is not available".to_string())?;
+    let authority = authority_from_request(headers, uri)?;
+    node_origin_from_host(&authority, tls, port)
+}
+
+/// Resolve how the current request should bind a newly issued ticket. Direct
+/// requests with no Origin header record a normalized node-origin candidate;
+/// requests with a valid Origin keep exact binding; relay requests without an
+/// Origin stay on the legacy unbound path.
+pub fn resolve_ticket_origin(
+    headers: &HeaderMap,
+    uri: &Uri,
+    tls: bool,
+    listen_port: Option<u16>,
+    relay: bool,
+) -> TicketOrigin {
+    match extract_origin_header(headers) {
+        OriginHeader::Invalid => TicketOrigin::Invalid,
+        OriginHeader::Valid(origin) => TicketOrigin::Bound(origin),
+        OriginHeader::Missing => {
+            if relay {
+                TicketOrigin::Unbound
+            } else {
+                match node_origin_for_request(headers, uri, tls, listen_port) {
+                    Ok(origin) => TicketOrigin::NodeCandidate(origin),
+                    Err(_) => TicketOrigin::Invalid,
+                }
+            }
+        }
+    }
+}
+
+/// Shared by RPC `apps_open` and SSE `app-open` rewrite. `Invalid` is `None`
+/// so both paths reject instead of issuing a ticket.
+pub fn ticket_origin_bindings(origin: &TicketOrigin) -> Option<(Option<String>, Option<String>)> {
+    match origin {
+        TicketOrigin::Bound(origin) => Some((Some(origin.clone()), None)),
+        TicketOrigin::NodeCandidate(origin) => Some((None, Some(origin.clone()))),
+        TicketOrigin::Unbound => Some((None, None)),
+        TicketOrigin::Invalid => None,
+    }
+}
+
+/// Whether a consumed ticket may be exchanged against this request. Direct
+/// node-origin candidates are rejected when either side is relayed.
+pub fn ticket_exchange_origin_ok(
+    bound_parent: Option<&str>,
+    candidate_origin: Option<&str>,
+    parent_origin: &str,
+    configured_origin_allowed: bool,
+    exchange: &ExchangeRequestContext,
+) -> bool {
+    if let Some(bound) = bound_parent {
+        constant_time_eq(bound, parent_origin)
+    } else if let Some(candidate) = candidate_origin {
+        !exchange.relay
+            && exchange
+                .node_origin
+                .as_deref()
+                .is_some_and(|node| constant_time_eq(candidate, node))
+            && constant_time_eq(candidate, parent_origin)
+    } else {
+        configured_origin_allowed
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +462,7 @@ impl AppSessions {
         app_key: &str,
         relative_url: &str,
         parent_origin: Option<String>,
+        candidate_origin: Option<String>,
     ) -> Result<(String, String), String> {
         let path_prefix = app_path_prefix(app_key, relative_url)?;
         let ticket = random_secret("lt_");
@@ -236,6 +487,7 @@ impl AppSessions {
                 path_prefix,
                 redirect_url: relative_url.to_string(),
                 parent_origin,
+                candidate_origin,
                 expires_at,
             },
         );
@@ -250,7 +502,13 @@ impl AppSessions {
         ticket: &str,
         parent_origin: &str,
     ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
-        self.exchange_ticket_secure(state, ticket, parent_origin, state.tls)
+        self.exchange_ticket_secure(
+            state,
+            ticket,
+            parent_origin,
+            state.tls,
+            &ExchangeRequestContext::default(),
+        )
     }
 
     pub fn exchange_ticket_secure(
@@ -259,6 +517,7 @@ impl AppSessions {
         ticket: &str,
         parent_origin: &str,
         secure_transport: bool,
+        exchange: &ExchangeRequestContext,
     ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
         if ticket.is_empty() || ticket.len() > 256 || parent_origin.is_empty() {
             return Err((
@@ -292,10 +551,13 @@ impl AppSessions {
                 "launch ticket is invalid, expired, or already used".into(),
             ));
         }
-        let origin_ok = match entry.parent_origin.as_deref() {
-            Some(bound) => constant_time_eq(bound, parent_origin),
-            None => state.origin_allowed(parent_origin),
-        };
+        let origin_ok = ticket_exchange_origin_ok(
+            entry.parent_origin.as_deref(),
+            entry.candidate_origin.as_deref(),
+            parent_origin,
+            state.origin_allowed(parent_origin),
+            exchange,
+        );
         if !origin_ok {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -331,7 +593,11 @@ impl AppSessions {
         // Partitioned keeps the session cookie usable inside third-party remote
         // node iframes while the Secure/None pair satisfies the partitioned
         // cookie requirements on TLS deployments.
-        let partitioned = if secure_transport { "; Partitioned" } else { "" };
+        let partitioned = if secure_transport {
+            "; Partitioned"
+        } else {
+            ""
+        };
         let secure = if secure_transport { "; Secure" } else { "" };
         let cookie = format!(
             "{cookie_name}={value}; Path={}; HttpOnly; SameSite={same_site}{partitioned}; Max-Age={}{secure}",
@@ -592,13 +858,28 @@ struct ExchangeRequest {
 async fn launch_exchange(
     State(state): State<HostState>,
     relay_ctx: Option<axum::Extension<crate::state::RelayRequestContext>>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(request): Json<ExchangeRequest>,
 ) -> Response {
-    let secure = state.tls || relay_ctx.is_some();
-    match state
-        .apps
-        .exchange_ticket_secure(&state, &request.ticket, &request.parent_origin, secure)
-    {
+    let relay = relay_ctx.is_some();
+    let secure = state.tls || relay;
+    let listen_port = state.port.lock().ok().and_then(|port| *port);
+    let exchange = ExchangeRequestContext {
+        relay,
+        node_origin: if relay {
+            None
+        } else {
+            node_origin_for_request(&headers, &uri, state.tls, listen_port).ok()
+        },
+    };
+    match state.apps.exchange_ticket_secure(
+        &state,
+        &request.ticket,
+        &request.parent_origin,
+        secure,
+        &exchange,
+    ) {
         Ok((cookie, redirect_url, _)) => {
             let mut response = (
                 StatusCode::OK,
@@ -695,16 +976,17 @@ async fn app_proxy(State(state): State<HostState>, request: Request) -> Response
         let headers = parts.headers.clone();
         let cancel = session.cancel.clone();
         let session_key = session.session_key.clone();
-        let (upstream_stream, selected) = match connect_upstream_websocket(&upstream, &headers, port).await {
-            Ok(value) => value,
-            Err(_) => {
-                return crate::auth::json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "gateway_unreachable",
-                    "app gateway WebSocket is unreachable",
-                )
-            }
-        };
+        let (upstream_stream, selected) =
+            match connect_upstream_websocket(&upstream, &headers, port).await {
+                Ok(value) => value,
+                Err(_) => {
+                    return crate::auth::json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "gateway_unreachable",
+                        "app gateway WebSocket is unreachable",
+                    )
+                }
+            };
         let ws = match selected {
             Some(protocol) => ws.protocols([protocol]),
             None => ws,
@@ -858,7 +1140,15 @@ async fn connect_upstream_websocket(
     upstream_url: &str,
     headers: &axum::http::HeaderMap,
     port: u16,
-) -> Result<(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, Option<String>), String> {
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Option<String>,
+    ),
+    String,
+> {
     let mut client_request = upstream_url
         .into_client_request()
         .map_err(|_| "invalid upstream websocket URL".to_string())?;
@@ -923,7 +1213,9 @@ async fn connect_upstream_websocket(
 
 async fn bridge_websocket(
     socket: WebSocket,
-    upstream: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    upstream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
     cancel: CancellationToken,
     session_key: String,
 ) {
@@ -1039,5 +1331,198 @@ mod tests {
         );
         assert!(relative_gateway_url("https://evil.example/apps/x").is_err());
         assert!(relative_gateway_url("http://127.0.0.1:9123/other").is_err());
+    }
+
+    #[test]
+    fn node_origin_from_host_normalizes_and_rejects_bad_authorities() {
+        assert_eq!(
+            node_origin_from_host("192.168.1.50:8443", true, 8443).unwrap(),
+            "https://192.168.1.50:8443"
+        );
+        assert_eq!(
+            node_origin_from_host("Example.COM:3000", false, 3000).unwrap(),
+            "http://example.com:3000"
+        );
+        assert_eq!(
+            node_origin_from_host("Example.COM:443", true, 443).unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            node_origin_from_host("[2001:DB8::1]:8443", true, 8443).unwrap(),
+            "https://[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            node_origin_from_host("[2001:db8::1]:443", true, 443).unwrap(),
+            "https://[2001:db8::1]"
+        );
+        for bad in [
+            "",
+            "example.com",
+            "example.com:9999",
+            "example.com:",
+            "example.com:abc",
+            "example.com:70000",
+            "user@example.com:8443",
+            "example.com:8443/path",
+            "example.com:8443?q=1",
+            "example.com:8443#frag",
+            "example.com:8443,evil.com:8443",
+            "example.com:8443\\evil",
+            "2001:db8::1:8443",
+            "[2001:db8::1",
+        ] {
+            assert!(
+                node_origin_from_host(bad, true, 8443).is_err(),
+                "expected reject: {bad}"
+            );
+        }
+        // Scheme is taken from the listener, not from the Host header.
+        assert!(node_origin_from_host("example.com:443", true, 8443).is_err());
+    }
+
+    #[test]
+    fn ticket_origin_resolution_distinguishes_missing_invalid_and_relay() {
+        let uri: Uri = "https://node.invalid/api/apps/open".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("192.168.1.50:8443"));
+        assert_eq!(
+            resolve_ticket_origin(&headers, &uri, true, Some(8443), false),
+            TicketOrigin::NodeCandidate("https://192.168.1.50:8443".into())
+        );
+        assert_eq!(
+            resolve_ticket_origin(&headers, &uri, true, Some(8443), true),
+            TicketOrigin::Unbound
+        );
+
+        let mut bound = headers.clone();
+        bound.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:5173"),
+        );
+        assert_eq!(
+            resolve_ticket_origin(&bound, &uri, true, Some(8443), false),
+            TicketOrigin::Bound("http://localhost:5173".into())
+        );
+
+        let mut invalid = headers.clone();
+        invalid.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:5173"),
+        );
+        invalid.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:5173"),
+        );
+        assert_eq!(
+            resolve_ticket_origin(&invalid, &uri, true, Some(8443), false),
+            TicketOrigin::Invalid
+        );
+
+        let mut null_origin = headers.clone();
+        null_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert_eq!(extract_origin_header(&null_origin), OriginHeader::Invalid);
+
+        let mut malformed_host = headers.clone();
+        malformed_host.insert(
+            header::HOST,
+            HeaderValue::from_static("evil.example@192.168.1.50:8443"),
+        );
+        assert_eq!(
+            resolve_ticket_origin(&malformed_host, &uri, true, Some(8443), false),
+            TicketOrigin::Invalid
+        );
+
+        // HTTP/2-style authority in the URI when Host is absent.
+        let mut no_host = HeaderMap::new();
+        let h2_uri: Uri = "https://node.example:8443/api/apps/open".parse().unwrap();
+        no_host.remove(header::HOST);
+        assert_eq!(
+            resolve_ticket_origin(&no_host, &h2_uri, true, Some(8443), false),
+            TicketOrigin::NodeCandidate("https://node.example:8443".into())
+        );
+    }
+
+    #[test]
+    fn ticket_origin_bindings_are_shared_by_rpc_and_sse() {
+        assert_eq!(
+            ticket_origin_bindings(&TicketOrigin::Bound("https://chat.example.com".into())),
+            Some((Some("https://chat.example.com".into()), None))
+        );
+        assert_eq!(
+            ticket_origin_bindings(&TicketOrigin::NodeCandidate(
+                "https://192.168.1.50:8443".into()
+            )),
+            Some((None, Some("https://192.168.1.50:8443".into())))
+        );
+        assert_eq!(
+            ticket_origin_bindings(&TicketOrigin::Unbound),
+            Some((None, None))
+        );
+        assert_eq!(ticket_origin_bindings(&TicketOrigin::Invalid), None);
+    }
+
+    #[test]
+    fn ticket_exchange_rejects_direct_candidate_on_relay_and_vice_versa() {
+        let candidate = "https://192.168.1.50:8443";
+        let matching = ExchangeRequestContext {
+            relay: false,
+            node_origin: Some(candidate.into()),
+        };
+        assert!(ticket_exchange_origin_ok(
+            None,
+            Some(candidate),
+            candidate,
+            false,
+            &matching
+        ));
+
+        let relay_exchange = ExchangeRequestContext {
+            relay: true,
+            node_origin: Some(candidate.into()),
+        };
+        assert!(
+            !ticket_exchange_origin_ok(None, Some(candidate), candidate, true, &relay_exchange),
+            "direct candidate tickets must not exchange on a relayed request"
+        );
+
+        let other_host = ExchangeRequestContext {
+            relay: false,
+            node_origin: Some("https://192.168.1.51:8443".into()),
+        };
+        assert!(!ticket_exchange_origin_ok(
+            None,
+            Some(candidate),
+            candidate,
+            true,
+            &other_host
+        ));
+
+        let bound = "http://localhost:5173";
+        assert!(ticket_exchange_origin_ok(
+            Some(bound),
+            None,
+            bound,
+            false,
+            &relay_exchange
+        ));
+        assert!(!ticket_exchange_origin_ok(
+            Some(bound),
+            None,
+            candidate,
+            true,
+            &matching
+        ));
+
+        // Unbound (relay issuance without Origin) stays on the configured allow-list.
+        assert!(ticket_exchange_origin_ok(
+            None,
+            None,
+            "http://localhost:5173",
+            true,
+            &matching
+        ));
+        assert!(!ticket_exchange_origin_ok(
+            None, None, candidate, false, &matching
+        ));
     }
 }

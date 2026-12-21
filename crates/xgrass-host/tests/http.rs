@@ -194,8 +194,13 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    for header in ["authorization", "content-type", "accept", "cache-control", "last-event-id"]
-    {
+    for header in [
+        "authorization",
+        "content-type",
+        "accept",
+        "cache-control",
+        "last-event-id",
+    ] {
         assert!(
             allow_headers.contains(header),
             "missing CORS allow header {header}: {allow_headers}"

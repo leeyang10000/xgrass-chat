@@ -83,6 +83,18 @@ fun JsonObject.long(name: String, fallback: Long = 0L): Long {
     }
 }
 
+fun JsonObject.longOrNull(name: String): Long? {
+    val v = get(name) ?: return null
+    if (v.isJsonNull) return null
+    return try {
+        if (v.isJsonPrimitive && v.asJsonPrimitive.isNumber) v.asLong
+        else if (v.isJsonPrimitive) v.asString.toLongOrNull()
+        else null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 fun JsonObject.bool(name: String, fallback: Boolean = false): Boolean {
     val v = get(name) ?: return fallback
     return try {

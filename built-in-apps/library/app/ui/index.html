@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Library</title>
     <link rel="stylesheet" href="style.css" />
   </head>
@@ -24,7 +24,7 @@
           </div>
           <div id="kb-error" class="library-error" hidden></div>
           <div class="library-columns">
-            <div class="library-col library-col-list">
+            <div id="kb-list-col" class="library-col library-col-list">
               <div id="kb-list" class="library-list"></div>
               <div class="library-pager">
                 <button id="kb-prev" class="library-btn" type="button"></button>
@@ -32,7 +32,8 @@
                 <button id="kb-next" class="library-btn" type="button"></button>
               </div>
             </div>
-            <div class="library-col library-col-detail">
+            <div id="kb-detail-col" class="library-col library-col-detail">
+              <button id="kb-back" class="library-btn library-back-btn" type="button"></button>
               <div id="kb-detail" class="library-detail"></div>
               <details class="library-box">
                 <summary id="kb-import-title"></summary>
@@ -66,7 +67,7 @@
           </div>
           <div id="art-error" class="library-error" hidden></div>
           <div class="library-columns">
-            <div class="library-col library-col-list">
+            <div id="art-list-col" class="library-col library-col-list">
               <div id="art-list" class="library-list"></div>
               <div class="library-pager">
                 <button id="art-prev" class="library-btn" type="button"></button>
@@ -74,7 +75,8 @@
                 <button id="art-next" class="library-btn" type="button"></button>
               </div>
             </div>
-            <div class="library-col library-col-detail">
+            <div id="art-detail-col" class="library-col library-col-detail">
+              <button id="art-back" class="library-btn library-back-btn" type="button"></button>
               <div id="art-preview" class="library-detail"></div>
             </div>
           </div>

@@ -21,11 +21,13 @@ android {
             isMinifyEnabled = false
             buildConfigField("String", "DEFAULT_SERVER_URL", "\"http://127.0.0.1:3100\"")
             buildConfigField("boolean", "SERVER_OVERRIDE_ALLOWED", "true")
+            buildConfigField("String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\"")
         }
         release {
             isMinifyEnabled = false
             buildConfigField("String", "DEFAULT_SERVER_URL", "\"https://chat-server.example.com\"")
             buildConfigField("boolean", "SERVER_OVERRIDE_ALLOWED", "false")
+            buildConfigField("String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -96,6 +98,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.webkit:webkit:1.12.1")
 
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")

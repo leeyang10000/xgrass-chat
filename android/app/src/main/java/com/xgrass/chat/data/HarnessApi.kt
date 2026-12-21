@@ -45,6 +45,14 @@ import kotlin.coroutines.resumeWithException
 
 data class AttachmentResult(val bytes: ByteArray, val contentType: String, val contentLength: Long = -1)
 
+/** Result of the dedicated app launch exchange request (raw Set-Cookie kept). */
+data class ExchangeHttpResult(
+    val status: Int,
+    val statusText: String,
+    val body: String,
+    val setCookies: List<String>,
+)
+
 /** Node data-plane client bound to one origin, token and trust configuration. */
 class HarnessApi(
     val origin: String,
@@ -57,19 +65,49 @@ class HarnessApi(
     private val baseOrigin = httpUrl.newBuilder().encodedPath("/").build().toString().trimEnd('/')
 
     /** Read client (GET/SSE/streaming); safe to retry stale pooled connections. */
-    val okHttpClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = true) }
+    val okHttpClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = true, withAuth = true) }
     /** Write client: never automatically retries writes after connection failures. */
-    private val writeClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = false) }
+    private val writeClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = false, withAuth = true) }
+    /**
+     * Dedicated client for the one-time app launch exchange: same TLS trust,
+     * cancellation and timeouts, but no bearer/relay headers, no cookie jar,
+     * no redirects and no connection retry. Never logs request bodies.
+     */
+    private val exchangeClient: OkHttpClient by lazy {
+        buildClient(pinnedCertPem, retryConnection = false, withAuth = false).newBuilder()
+            .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+            .build()
+    }
 
     fun client(): OkHttpClient = okHttpClient
 
     private suspend fun relayTicketFor(path: String, tokenOverride: String?): String? {
         if (relayAccess == null || tokenOverride != null) return null
         if (path.startsWith("/api/node")) return null
-        return runCatching { relayAccess?.ensureToken() }.getOrNull()
+        return try {
+            relayAccess.ensureToken()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ServerError) {
+            // Never silently downgrade relayed Apps/API calls to ticket-less
+            // requests. Keep status null so a Server session failure is not
+            // mistaken for a revoked node key.
+            throw HarnessError(
+                "无法获取远程访问票据：${e.message ?: "请求失败"}",
+                status = null,
+                code = "relay_ticket_failed",
+                network = e.network,
+            )
+        } catch (e: Throwable) {
+            throw HarnessError(
+                "无法获取远程访问票据：${e.message ?: e.javaClass.simpleName}",
+                code = "relay_ticket_failed",
+                network = true,
+            )
+        }
     }
 
-    private fun buildClient(caPem: String?, retryConnection: Boolean): OkHttpClient {
+    private fun buildClient(caPem: String?, retryConnection: Boolean, withAuth: Boolean): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
@@ -85,15 +123,19 @@ class HarnessApi(
             ssl.init(kmf.keyManagers, arrayOf<TrustManager>(trust), SecureRandom())
             builder.sslSocketFactory(ssl.socketFactory as SSLSocketFactory, trust)
         }
-        // Defense in depth: never attach node credentials to a foreign origin.
-        builder.addInterceptor { chain ->
-            val request = chain.request()
-            val sameOrigin = request.url.scheme == httpUrl.scheme &&
-                request.url.host == httpUrl.host && request.url.port == httpUrl.port
-            val authed = if (token != null && sameOrigin && request.header("Authorization") == null) {
-                request.newBuilder().header("Authorization", "Bearer $token").build()
-            } else request
-            chain.proceed(authed)
+        if (withAuth) {
+            // Defense in depth: only attach node credentials to same-origin
+            // `/api/` paths (never app pages, launch exchange or other routes).
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val sameOrigin = request.url.scheme == httpUrl.scheme &&
+                    request.url.host == httpUrl.host && request.url.port == httpUrl.port
+                val isApi = request.url.encodedPath.startsWith("/api/")
+                val authed = if (token != null && sameOrigin && isApi && request.header("Authorization") == null) {
+                    request.newBuilder().header("Authorization", "Bearer $token").build()
+                } else request
+                chain.proceed(authed)
+            }
         }
         return builder.build()
     }
@@ -117,10 +159,12 @@ class HarnessApi(
         path: String,
         body: JsonObject? = null,
         tokenOverride: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): JsonObject? {
         val url = urlFor(path)
         val builder = Request.Builder().url(url).header("Accept", "application/json")
         if (tokenOverride != null) builder.header("Authorization", "Bearer $tokenOverride")
+        for ((name, value) in extraHeaders) builder.header(name, value)
         relayTicketFor(path, tokenOverride)?.let { builder.header("X-Xgrass-Relay-Access", it) }
         val requestBody = when {
             body != null -> body.toString().toRequestBody(JSON_MEDIA)
@@ -151,6 +195,44 @@ class HarnessApi(
         val payload = requestJson("GET", "/api/meta")
             ?: throw HarnessError("节点 meta 响应无效", code = "invalid_meta")
         return validateMeta(payload)
+    }
+
+    /**
+     * POST `/apps/__launch/exchange` with the dedicated credential-free client.
+     * The caller supplies the JSON ticket + parent origin; `httpOrigin` is only
+     * set for relay exchanges and is never derived from a response.
+     */
+    suspend fun postLaunchExchange(
+        ticket: String,
+        parentOrigin: String,
+        httpOrigin: String?,
+    ): ExchangeHttpResult {
+        val url = urlFor("/apps/__launch/exchange")
+        val payload = Json.obj("ticket" to ticket, "parent_origin" to parentOrigin)
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json; charset=utf-8")
+        if (httpOrigin != null) builder.header("Origin", httpOrigin)
+        val request = builder.post(payload.toString().toRequestBody(JSON_MEDIA)).build()
+        val response = try {
+            awaitCall(exchangeClient.newCall(request))
+        } catch (e: IOException) {
+            throw networkError(e)
+        }
+        response.use { resp ->
+            val text = try {
+                resp.body?.string().orEmpty()
+            } catch (e: IOException) {
+                throw networkError(e)
+            }
+            return ExchangeHttpResult(
+                status = resp.code,
+                statusText = resp.message.orEmpty(),
+                body = text,
+                setCookies = resp.headers.values("Set-Cookie"),
+            )
+        }
     }
 
     suspend fun fetchAttachment(path: String): AttachmentResult = withContext(Dispatchers.IO) {
@@ -258,14 +340,14 @@ class HarnessApi(
         var attempt = 0
         var everOpened = false
         while (isActive) {
-            val ticket = relayTicketFor("/api/events", null)
-            val requestBuilder = Request.Builder()
-                .url(urlFor("/api/events"))
-                .header("Accept", "text/event-stream")
-            if (ticket != null) requestBuilder.header("X-Xgrass-Relay-Access", ticket)
-            val call = okHttpClient.newCall(requestBuilder.build())
             var reconnect = true
             try {
+                val ticket = relayTicketFor("/api/events", null)
+                val requestBuilder = Request.Builder()
+                    .url(urlFor("/api/events"))
+                    .header("Accept", "text/event-stream")
+                if (ticket != null) requestBuilder.header("X-Xgrass-Relay-Access", ticket)
+                val call = okHttpClient.newCall(requestBuilder.build())
                 val response = awaitCall(call)
                 response.use { resp ->
                     when {

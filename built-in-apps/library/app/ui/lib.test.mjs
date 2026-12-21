@@ -63,3 +63,80 @@ test("library static UI never injects untrusted HTML", () => {
   assert.ok(!app.includes("../library"), "must not use a relative host API path");
   assert.ok(!app.includes("../focus"), "must not use a relative focus path");
 });
+
+test("library mobile single-column view state switches panes and preserves selection/scroll", () => {
+  assert.equal(Lib.isMobileViewport(320), true);
+  assert.equal(Lib.isMobileViewport(640), true);
+  assert.equal(Lib.isMobileViewport(641), false);
+  assert.equal(Lib.isMobileViewport(1280), false);
+
+  let view = Lib.createLibraryViewState();
+  view = Lib.updateLibraryLayout(view, 1280);
+  assert.equal(view.mobile, false);
+  assert.equal(view.pane, "split");
+  assert.equal(Lib.libraryPaneVisible(view, "list"), true);
+  assert.equal(Lib.libraryPaneVisible(view, "detail"), true);
+
+  view = Lib.updateLibraryLayout(view, 390);
+  assert.equal(view.mobile, true);
+  assert.equal(view.pane, "list");
+
+  view = Lib.selectLibraryItem(view, "doc-1");
+  assert.equal(view.selectedId, "doc-1");
+  assert.equal(view.pane, "detail");
+  view = Lib.libraryWithScroll(view, 120, 45);
+  assert.equal(view.listScroll, 120);
+  assert.equal(view.detailScroll, 45);
+
+  // Back shows the list but keeps the selected item and both scroll positions.
+  view = Lib.libraryBack(view);
+  assert.equal(view.pane, "list");
+  assert.equal(view.selectedId, "doc-1");
+  assert.equal(view.listScroll, 120);
+  assert.equal(view.detailScroll, 45);
+
+  // Rotate to desktop split and back to mobile: selection + scroll survive.
+  view = Lib.updateLibraryLayout(view, 1024);
+  assert.equal(view.pane, "split");
+  assert.equal(view.selectedId, "doc-1");
+  assert.equal(view.listScroll, 120);
+  view = Lib.updateLibraryLayout(view, 360);
+  assert.equal(view.pane, "detail");
+  assert.equal(view.selectedId, "doc-1");
+  assert.equal(view.detailScroll, 45);
+
+  // Deleting the current item clears selection and returns mobile to the list.
+  view = Lib.libraryAfterDelete(view, "doc-1");
+  assert.equal(view.selectedId, null);
+  assert.equal(view.pane, "list");
+  assert.equal(view.detailScroll, 0);
+  assert.equal(view.listScroll, 120);
+  // Deleting another item keeps the current selection.
+  const keep = Lib.libraryAfterDelete(Lib.selectLibraryItem(view, "doc-2"), "other");
+  assert.equal(keep.selectedId, "doc-2");
+  assert.equal(keep.pane, "detail");
+});
+
+test("library import/reindex only accepts workspace-relative paths", () => {
+  for (const good of ["docs/guide.md", "report.pdf", "a/b/c.txt"]) {
+    assert.equal(Lib.isWorkspaceRelativePath(good), true, good);
+  }
+  for (const bad of [
+    "",
+    "   ",
+    "/etc/passwd",
+    "\\server\\share",
+    "C:/Windows/win.ini",
+    "c:\\temp\\a.md",
+    "../secret.md",
+    "docs/../secret.md",
+    "./docs/a.md",
+    "docs//a.md",
+    "docs\\a.md",
+    "https://example.com/a.md",
+    "file:///tmp/a.md",
+    "docs/a\u0000.md",
+  ]) {
+    assert.equal(Lib.isWorkspaceRelativePath(bad), false, bad);
+  }
+});

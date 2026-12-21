@@ -93,14 +93,14 @@ npm run tauri dev
 
 ## Android 原生客户端
 
-`android/` 是独立的 Kotlin + Jetpack Compose 模块（`com.xgrass.chat`，minSdk 26 / targetSdk 35），支持独立局域网发现与可信设备记忆、手填直连、Server 账号与已认领节点（LAN 优先 / 原生中继回退，短周期远程访问票据仅内存保存）、单列聊天与审批/提问/计划、10 个远端设置分区、只读任务详情、应用内图片/音视频/PDF/Office/文本预览以及本地通知 / 可选前台服务 / 可选 FCM。
+`android/` 是独立的 Kotlin + Jetpack Compose 模块（`com.xgrass.chat`，minSdk 26 / targetSdk 35），支持独立局域网发现与可信设备记忆、手填直连、Server 账号与已认领节点（LAN 优先 / 原生中继回退，短周期远程访问票据仅内存保存）、单列聊天与审批/提问/计划、10 个远端设置分区、应用中心与单活动应用 WebView（查看/打开/刷新/关闭/启停节点应用，内置 Tasks 原生任务详情桥）、只读任务详情、应用内图片/音视频/PDF/Office/文本预览以及本地通知 / 可选前台服务 / 可选 FCM。手机只持有视图，应用运行时、工作区、PTY、Chrome/Edge 与 CUA 始终在节点。
 
 ```bash
 cd android
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。完整说明见 [`android/README.md`](android/README.md)。
+Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。完整说明、应用 WebView 范围/证书限制/中继 Web Origin 配置与验证环境见 [`android/README.md`](android/README.md)，测试与未验证项见 [`android/ACCEPTANCE.md`](android/ACCEPTANCE.md)，原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
 
 ## 桌面安装包
 
@@ -479,6 +479,15 @@ AppGateway 是独立的 `127.0.0.1:0` listener，实际端口写在 `$XGRASS_HOM
 UI 顶栏网格按钮打开 Launchpad：纵向横排操作列表行（左侧 44px 圆角图标按钮与右侧“打开”主按钮两个入口，中间 14px 名称 + DEV/状态/分类徽标、13px 单行省略描述与独立红色错误行，右侧启停/导出/卸载图标按钮；窄屏按钮换行不遮挡，操作进行中禁用冲突操作；内置应用隐藏导出和卸载；普通应用卸载二次确认，`data/` 删除默认不勾选），保留搜索/分类、诊断、空态、刷新、导入 ZIP（dev 包 `task_required` 时选择任务）、取消导出与卸载确认。点击应用/App 消息卡打开右侧可拖拽 `AppPane`（25%–75%，比例持久化在设置 `appSplitRatio`）：顶栏是宿主应用实例标签页（名称、emoji 图标、DEV 徽标、每 tab 的 ×），每个打开项带前端生成的 `instanceId` 作为选中/关闭/React key；`multiInstance` 缺省 true，再次点击 Launchpad 会再开一个同应用的实例 tab，`multiInstance: false` 时只聚焦已打开的那一个应用 tab；worker 的 `app-open {source:"worker"}` 不消费 Launchpad RPC 的 `pendingAppOpensRef` 队列，优先保持当前同 key 实例，否则聚焦最近打开的匹配实例，不存在才新建，并保留已有 iframe/`instanceId`；RPC 与事件乱序不重复建 tab。每个实例各保留一个 keep-alive iframe（非当前 tab 隐藏但保持状态），每个 tab 有独立刷新/错误状态。AppPane 通过 `ChatEvent::AppActivity` 总线缓存最近公开活动，在目标应用宿主栏显示操作中/完成/失败及白名单详情，后台 tab 只显示状态标记，不因活动反复夺焦；活动只是通知，应用 UI 通过 SSE 重读自身权威状态（多实例按 key 共享数据，实例局部选择互不影响）。卸载应用会按 `app.key` 摘掉该应用的全部实例 tab；关 tab 只关 UI（仍对称调用 `apps_close`），不停止应用进程，关最后一个 tab 后右侧栏消失。普通 stdio 可运行示例见 `examples/tasks-app`（共享任务列表 + URL 模式同源 UI + 固定上游 SSE 转发）。
 
 导入 ZIP 只打包 `app/`（永不包含 `data/`），压缩包内不能含 `..`、绝对路径、驱动器前缀、符号链接或 `app/` 之外的文件；zip 内路径不决定 channel，以 manifest 的 `channel` 为准。dev zip 无任务上下文时返回 `task_required`，由 UI 选择已有任务后重试。导出拒绝写进应用自己的 `app/` 或 `data/`；内置应用禁止导出（`builtin_app`）。
+
+### 手机端（Android Apps WebView）
+
+- Android 应用中心（顶栏网格入口）可搜索、分类筛选、查看应用/全局诊断、刷新、打开、启停节点应用；手机只保留一个活动应用视图，不运行本地 Apps 运行时，也不提供 ZIP 导入/导出/卸载或手机文件选择器。关闭应用只释放手机视图并撤销该应用会话（`apps_close`），不停止节点运行时；停止应用会停止节点运行时。
+- 打开链路：`POST /api/apps/open` 签发一次性票据，原生不加载 `/apps/__launch` 引导页；通过专用无凭据请求 `POST /apps/__launch/exchange` 换取 `xg_app_*` 应用 Cookie 后写入 WebView，再加载校验过的节点应用 URL。Key、票据与 Cookie 不进入页面 URL/JS/持久化状态/日志；入口 fragment 能力值（如 `tasksAccess`、`libraryAccess`）与既有 query 参数（如 Terminal 的 `ptyAccess`/`session`）原样保留。
+- 连接与凭据：已认领节点继续 LAN 优先、原生中继回退；只有当前受信 `relay` 会话复用内存 `RelayAccess` 并附 `X-Xgrass-Relay-Access`，中继 `/api/apps/open` 显式发送与 Server/Host 的 `XGRASS_RELAY_WEB_ORIGIN` 一致的可信 Web Origin（默认 `https://chat.example.com`，配置见 [`docs/deploy-relay.md`](docs/deploy-relay.md)），直连/手填/局域网连接不附加中继凭据。中继票据取票失败不会静默降级为无票请求。
+- Worker 的 `app-open {source:"worker"}` 由应用级单一消费者处理：直连在票据有效时直接交换，缺票/过期最多补一次普通 open；中继只取合法 key 并调用一次 `/api/apps/open` 后再交换，不直接交换 SSE 内嵌票据。后台或其他模态占用时只保留同 generation 最近一个待处理 key，回前台可见后再处理。
+- 证书限制：OkHttp 的会话信任证书不会传给 System WebView；仅由当前会话 `trustedCertPem` 信任的 LAN 私有 CA 无法安全支持 WebView HTTPS/WSS。WebView 遇到 SSL 错误始终取消并显示明确限制（不调用 `proceed()`、不信任所有用户 CA、不关闭主机名检查、不降级 HTTP），保留原生聊天。使用系统受信证书时可直接走系统信任路径；隔离原生中继默认关闭，仅在试点节点、节点授权与账号认领就绪时验证。
+- 内置应用已做移动适配：Library ≤640px 单列列表/详情与返回、Tasks 看板横滑/脑图单指平移与双指缩放、Terminal 视口/键盘 resize 合并与触摸标签、Browser 轻点/单指滚动/合并滚轮。Tasks 在 Android 顶层通过受信 `xgrassTasksNative` 主框架桥（AndroidX WebKit `addWebMessageListener`，仅 `builtin=true && key=release:tasks`）打开原生任务详情，桌面/Web iframe 保留精确父 origin 握手。开发规范见 [`built-in-skills/app-development/SKILL.md`](built-in-skills/app-development/SKILL.md) §6 `Mobile / WebView`。
 
 常见错误码（管理 API 与工具结果均带可读消息）：`invalid_manifest`、`invalid_id`、`invalid_channel`、`path_escape`、`already_exists`、`task_required`、`invalid_zip`、`zip_slip`、`service_failed`、`wait_timeout`、`dependency_cycle`、`duplicate_service`、`port_conflict`、`unauthorized`、`rate_limited`、`payload_too_large`、`app_stopped`、`unknown_app`、`builtin_app`。
 

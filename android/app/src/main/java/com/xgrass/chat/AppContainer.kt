@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Intent
 import com.xgrass.chat.data.AndroidSecureStore
 import com.xgrass.chat.data.AppearanceController
+import com.xgrass.chat.data.AppsController
+import com.xgrass.chat.data.AppsRepository
 import com.xgrass.chat.data.ChatController
 import com.xgrass.chat.data.ConnectionController
 import com.xgrass.chat.data.LanDiscoveryManager
@@ -14,6 +16,7 @@ import com.xgrass.chat.data.SettingsRepository
 import com.xgrass.chat.data.TaskRepository
 import com.xgrass.chat.notify.EventForegroundService
 import com.xgrass.chat.notify.LocalNotificationManager
+import com.xgrass.chat.ui.apps.AndroidAppViewHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,14 +43,18 @@ class AppContainer(private val application: Application) {
     val settingsRepository: SettingsRepository
     val taskRepository: TaskRepository
     val appearance: AppearanceController
+    val appsViewHost: AndroidAppViewHost
+    val appsRepository: AppsRepository
+    val appsController: AppsController
 
     val pendingNotification = MutableStateFlow<NotificationTarget?>(null)
 
     init {
         // This callback runs only after the constructor completes (on connect/switch/disconnect).
-        nodeManager = NodeSessionManager { _ ->
+        nodeManager = NodeSessionManager { generation ->
             previewRepository.onSessionReset()
-            chatController.handleSessionReset(nodeManager.currentGeneration())
+            chatController.handleSessionReset(generation)
+            appsController.onSessionReset(generation)
         }
         previewRepository = PreviewRepository(application, store, nodeManager)
         chatController = ChatController(nodeManager, store)
@@ -56,6 +63,16 @@ class AppContainer(private val application: Application) {
         settingsRepository = SettingsRepository(nodeManager)
         taskRepository = TaskRepository(nodeManager)
         appearance = AppearanceController(store, nodeManager, settingsRepository)
+        appsViewHost = AndroidAppViewHost(application)
+        appsRepository = AppsRepository(relayWebOrigin = BuildConfig.RELAY_WEB_ORIGIN)
+        appsController = AppsController(nodeManager, appsRepository, appsViewHost)
+
+        // Single app-level consumer for worker app-open events (same SSE stream).
+        scope.launch {
+            chatController.events.collect { (generation, event) ->
+                appsController.onChatEvent(generation, event)
+            }
+        }
 
         chatController.onNotification = { kind, harnessId, eventId ->
             val info = nodeManager.info.value

@@ -116,6 +116,159 @@
     return dx * dx + dy * dy <= 36 ? 2 : 1;
   }
 
+  function mapCanvasDelta(dx, dy, rect, metadata) {
+    var meta = metadata || {};
+    var viewportWidth = Number(meta.viewportWidth) || 800;
+    var viewportHeight = Number(meta.viewportHeight) || 600;
+    var scale = Number(meta.pageScaleFactor) || 1;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return { dx: 0, dy: 0 };
+    return {
+      dx: (Number(dx) || 0) * (viewportWidth * scale) / rect.width,
+      dy: (Number(dy) || 0) * (viewportHeight * scale) / rect.height,
+    };
+  }
+
+  /**
+   * Single-finger touch gesture classifier: stays a tap until movement crosses
+   * the threshold, then becomes a scroll. Touch never emits a mousePressed
+   * until a tap ends, so drag-select and duplicate clicks cannot happen.
+   */
+  function createTouchGesture(options) {
+    var opts = options || {};
+    var threshold = Number(opts.threshold) > 0 ? Number(opts.threshold) : 8;
+    var active = null;
+    function begin(pointerId, x, y) {
+      if (active) return null;
+      active = {
+        pointerId: pointerId,
+        startX: Number(x) || 0,
+        startY: Number(y) || 0,
+        lastX: Number(x) || 0,
+        lastY: Number(y) || 0,
+        scrolling: false,
+      };
+      return active;
+    }
+    function move(pointerId, x, y) {
+      if (!active || active.pointerId !== pointerId) return null;
+      var nx = Number(x) || 0;
+      var ny = Number(y) || 0;
+      var dx = nx - active.lastX;
+      var dy = ny - active.lastY;
+      active.lastX = nx;
+      active.lastY = ny;
+      var totalX = nx - active.startX;
+      var totalY = ny - active.startY;
+      if (!active.scrolling && Math.sqrt(totalX * totalX + totalY * totalY) > threshold) {
+        active.scrolling = true;
+      }
+      return {
+        pointerId: pointerId,
+        dx: dx,
+        dy: dy,
+        totalX: totalX,
+        totalY: totalY,
+        scrolling: active.scrolling,
+        exceeded: active.scrolling,
+      };
+    }
+    function end(pointerId) {
+      if (!active || active.pointerId !== pointerId) return null;
+      var result = {
+        pointerId: pointerId,
+        tap: !active.scrolling,
+        scrolling: active.scrolling,
+        totalX: active.lastX - active.startX,
+        totalY: active.lastY - active.startY,
+        endX: active.lastX,
+        endY: active.lastY,
+      };
+      active = null;
+      return result;
+    }
+    function cancel(pointerId) {
+      if (!active) return null;
+      if (pointerId !== undefined && active.pointerId !== pointerId) return null;
+      var result = { pointerId: active.pointerId, wasScrolling: active.scrolling };
+      active = null;
+      return result;
+    }
+    function reset() {
+      active = null;
+    }
+    function state() {
+      return active ? Object.assign({}, active) : null;
+    }
+    return {
+      begin: begin,
+      move: move,
+      end: end,
+      cancel: cancel,
+      reset: reset,
+      state: state,
+      threshold: threshold,
+    };
+  }
+
+  /**
+   * Merge high-frequency wheel deltas within `intervalMs`, keeping the latest
+   * point and summed deltas. The flush callback receives
+   * `{deltaX, deltaY, x, y}` in CDP wheel units.
+   */
+  function createWheelCoalescer(options) {
+    var opts = options || {};
+    var flush = opts.flush || function () {};
+    var now = opts.now || function () { return Date.now(); };
+    var setT = opts.setTimeout || function (fn, ms) { return setTimeout(fn, ms); };
+    var clearT = opts.clearTimeout || function (id) { clearTimeout(id); };
+    var interval = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : 32;
+    var pending = null;
+    var timer = null;
+    var lastFlush = -Infinity;
+    function flushNow() {
+      if (timer !== null) {
+        clearT(timer);
+        timer = null;
+      }
+      if (!pending) return false;
+      var value = pending;
+      pending = null;
+      lastFlush = now();
+      flush({ deltaX: value.deltaX, deltaY: value.deltaY, x: value.x, y: value.y });
+      return true;
+    }
+    function push(point, deltaX, deltaY) {
+      var dx = Number(deltaX) || 0;
+      var dy = Number(deltaY) || 0;
+      if (dx === 0 && dy === 0) return;
+      if (!pending) pending = { x: 0, y: 0, deltaX: 0, deltaY: 0 };
+      pending.x = Number(point && point.x) || 0;
+      pending.y = Number(point && point.y) || 0;
+      pending.deltaX += dx;
+      pending.deltaY += dy;
+      var elapsed = now() - lastFlush;
+      if (elapsed >= interval) {
+        flushNow();
+      } else if (timer === null) {
+        timer = setT(function () {
+          timer = null;
+          flushNow();
+        }, interval - elapsed);
+      }
+    }
+    function cancel() {
+      if (timer !== null) {
+        clearT(timer);
+        timer = null;
+      }
+      pending = null;
+    }
+    function hasPending() {
+      return pending !== null;
+    }
+    return { push: push, flush: flushNow, cancel: cancel, hasPending: hasPending };
+  }
+
   function fitCanvasBox(containerWidth, containerHeight, viewportWidth, viewportHeight) {
     var cw = Math.max(1, Number(containerWidth) || 1);
     var ch = Math.max(1, Number(containerHeight) || 1);
@@ -175,6 +328,9 @@
     normalizeAddress: normalizeAddress,
     modifiersBitmask: modifiersBitmask,
     mapCanvasPoint: mapCanvasPoint,
+    mapCanvasDelta: mapCanvasDelta,
+    createTouchGesture: createTouchGesture,
+    createWheelCoalescer: createWheelCoalescer,
     fitCanvasBox: fitCanvasBox,
     clampViewport: clampViewport,
     errorMessage: errorMessage,

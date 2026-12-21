@@ -462,6 +462,144 @@
     };
   }
 
+  // ------------------------------------------------ top-level / native bridge
+
+  function isPositiveSafeInt(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  }
+
+  function validatePreviewMessage(message) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+    if (message.type !== "xgrass.openTaskPreview") return false;
+    if (!isPositiveSafeInt(message.taskId)) return false;
+    if (message.focusSeq !== undefined && !isPositiveSafeInt(message.focusSeq)) return false;
+    return true;
+  }
+
+  /** Parse `{type:"xgrass.tasksActive", active:boolean}` from object or JSON string. */
+  function parseTasksActivePayload(data) {
+    var value = data;
+    if (typeof value === "string") {
+      try {
+        value = JSON.parse(value);
+      } catch (error) {
+        return null;
+      }
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    if (value.type !== "xgrass.tasksActive") return null;
+    if (typeof value.active !== "boolean") return null;
+    return { type: "xgrass.tasksActive", active: value.active };
+  }
+
+  /**
+   * Desktop/Web iframe handshake: locks the exact non-opaque parent origin
+   * after the first valid xgrass.tasksActive message, rejects source/origin
+   * changes, buffers at most the last valid preview until active, and always
+   * posts with the locked targetOrigin (never "*").
+   */
+  function createParentHandshake(options) {
+    var opts = options || {};
+    var send = opts.send || function () {};
+    var parentOrigin = null;
+    var active = false;
+    var pending = null;
+    function receive(event) {
+      if (!event || event.sourceOk !== true) return null;
+      var payload = parseTasksActivePayload(event.data);
+      if (!payload) return null;
+      var origin = typeof event.origin === "string" ? event.origin : "";
+      if (!origin || origin === "null") return null;
+      if (parentOrigin !== null && parentOrigin !== origin) return null;
+      parentOrigin = origin;
+      var changed = active !== payload.active;
+      active = payload.active;
+      var flushed = false;
+      if (active && pending) {
+        var message = pending;
+        pending = null;
+        send(message, parentOrigin);
+        flushed = true;
+      }
+      return { active: active, changed: changed, origin: parentOrigin, flushed: flushed };
+    }
+    function post(message) {
+      if (!validatePreviewMessage(message)) return false;
+      if (parentOrigin === null || !active) {
+        pending = message;
+        return false;
+      }
+      send(message, parentOrigin);
+      return true;
+    }
+    function state() {
+      return { parentOrigin: parentOrigin, active: active, pending: pending };
+    }
+    function reset() {
+      parentOrigin = null;
+      active = false;
+      pending = null;
+    }
+    return { receive: receive, post: post, state: state, reset: reset };
+  }
+
+  /**
+   * Android top-level bridge: installs `onmessage` before sending ready,
+   * accepts only valid JSON xgrass.tasksActive messages, and buffers the last
+   * valid preview until active.
+   */
+  function createNativeBridgeChannel(options) {
+    var opts = options || {};
+    var bridge = opts.bridge;
+    var post = opts.postMessage || function (message) {
+      bridge.postMessage(JSON.stringify(message));
+    };
+    var active = false;
+    var ready = false;
+    var installed = false;
+    var pending = null;
+    function install(onActive) {
+      if (!bridge || typeof bridge.postMessage !== "function") return false;
+      bridge.onmessage = function (event) {
+        var payload = parseTasksActivePayload(event && event.data);
+        if (!payload) return;
+        active = payload.active;
+        if (onActive) onActive(active);
+        if (active && pending) {
+          var message = pending;
+          pending = null;
+          post(message);
+        }
+      };
+      installed = true;
+      post({ type: "xgrass.tasksReady" });
+      ready = true;
+      return true;
+    }
+    function send(message) {
+      if (!validatePreviewMessage(message)) return false;
+      if (!ready || !active) {
+        pending = message;
+        return false;
+      }
+      post(message);
+      return true;
+    }
+    function dispose() {
+      if (bridge) {
+        try { bridge.onmessage = null; } catch (error) { /* ignore */ }
+      }
+      installed = false;
+      ready = false;
+      active = false;
+      pending = null;
+    }
+    function state() {
+      return { installed: installed, ready: ready, active: active, pending: pending };
+    }
+    return { install: install, send: send, dispose: dispose, state: state };
+  }
+
   // ---------------------------------------------------------------- mind map
 
   var MAP_LAYOUT = {
@@ -716,6 +854,11 @@
     createSseParser: createSseParser,
     createBoardRefresher: createBoardRefresher,
     createFocusCoordinator: createFocusCoordinator,
+    isPositiveSafeInt: isPositiveSafeInt,
+    validatePreviewMessage: validatePreviewMessage,
+    parseTasksActivePayload: parseTasksActivePayload,
+    createParentHandshake: createParentHandshake,
+    createNativeBridgeChannel: createNativeBridgeChannel,
     layoutMindMap: layoutMindMap,
     MAP_LAYOUT: MAP_LAYOUT,
   };

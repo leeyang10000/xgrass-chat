@@ -35,6 +35,35 @@
 - `ConnectionController.kt`：账号节点仅接受严格 `https://<label>.nodes.example.com` 单标签 Origin，LAN 优先、原生中继回退；切换/断开释放旧 `RelayAccess`。
 - `ConnectionScreen.kt`：界面文案/状态改为中继；本机/账号连接行为保留。
 
+## 2026-12-21 Apps WebView 与内置应用移动适配
+
+交付范围（A–F）：
+
+- **A Host**：`apps_proxy.rs` 对直连且签发时无 `Origin` 的票据记录由单一合法 Host authority + `state.tls` + 实际监听端口推导的规范化节点 origin 候选；`router.rs` 的 `apps_open` 与 SSE `event_payload` 共用同一提取逻辑；交换仅在直连签发与交换规范化节点 origin 一致且 `parent_origin` 精确匹配时接受候选，中继/已绑定/未绑定旧路径语义不变；`tests/app_proxy.rs` 新增真实无 Origin open/exchange（非默认 Host）、错误 host/端口/协议、非法/重复头、绑定票据改用节点 origin、失败后重放、关闭撤销与候选不进入全局允许列表等用例；`lib.rs` 单测覆盖 Host 规范化、IPv6、默认端口、缺失/非法/中继区分与 HTTP/2 authority。
+- **B Android 数据/传输**：新增 `AppsModels.kt`、`AppsRepository.kt`（DTO、URL 策略、Cookie 校验、直连/中继请求头与专用交换请求）；`HarnessApi.kt` 仅对同源 `/api/` 附 Bearer，`relayTicketFor` 取票失败抛错不静默降级，交换专用客户端无 Bearer/中继头/CookieJar/重定向/重试/日志；新增 `AppsModelsTest`、`AppsRepositoryTest` 覆盖虚构数据、IPv6、默认端口、路径绕出、缺票、fragment 保真、错误脱敏、中继票据创建/续期/失败/取消、无 3xx 跟随与无二次提交。
+- **C Android UI/生命周期**：新增 `AppViewHost` 抽象、`AppsController.kt`（列表/打开/展示/失败/关闭状态，`(generation, openId)` 隔离，串行化打开/关闭，原 session 限时 `apps_close`，Cookie/站点数据等待清理，Worker 事件暂存，节点切换本地清理不跨 session close）、`AndroidAppViewHost.kt`、`AppsScreens.kt`、`TasksNativeBridge.kt`；`MainActivity.kt`/`ChatScreen.kt` 接入网格入口、层级（预览 → 任务详情 → 应用 → Launchpad → 聊天）、返回、通知、生命周期、旋转重开与 Tasks 活动同步；`AppContainer.kt` 单次订阅 Worker 事件并接入 reset。新增 `AppsControllerTest` 覆盖 A→B 快切、同 key 连点、刷新、交换中返回、旧 Cookie 写入晚到、清理期间新开、旧 close 超时、断开/换 Key、迟到列表响应、Worker 直连/中继/去重/后台暂存/关闭清空。
+- **D Tasks 桥**：Android 使用 AndroidX WebKit `WebViewCompat.addWebMessageListener`（仅内置 `release:tasks`，加载前注册、严格 origin/主框架/文档路径/活动/代次校验、不可用提示）；Tasks `lib.js`/`app.js` 支持 Android 顶层 `xgrassTasksNative` ready/active/preview 与桌面/Web iframe 精确父 origin 握手、缓冲与去重；`lib.test.mjs` 新增对应协议与错误来源/字段测试。
+- **E 内置应用**：Library 单列列表/详情与可见返回、滚动/筛选/选中保留、删除当前条目与空列表、工作区相对路径校验、响应式工具栏；Tasks 看板横滑/纵滑、脑图单指平移/双指缩放/范围限制/取消/不误触详情、44px 触控区；Terminal `fitAddon.fit()` + `visualViewport` resize/scroll 合并、隐藏/零尺寸跳过、销毁移除监听、移动触控标签；Browser canvas 轻点/单指滚动阈值、不提前发送 mousePressed、`mapCanvasDelta` 与 CDP wheel 合并、pointercancel 与桌面鼠标/滚轮保留。四份 `index.html` 原标签加 `viewport-fit=cover`，CSS 增加 `dvh` 回退、安全区、局部滚动与移动触控尺寸。
+- **F 文档**：更新 `built-in-skills/app-development/SKILL.md` §6 `Mobile / WebView`、根 `README.md`、`android/README.md`、本文件与 Android 关于页（`android/.../ui/SettingsScreen.kt`）。
+
+本轮实际命令与结果：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p xgrass-host --test app_proxy` | 通过：2 passed / 0 failed（含直连无 Origin、错误 Host/端口/协议、非法头、绑定票据、失败重放、关闭撤销、SSE `app-open` 独立票据交换） |
+| `cargo test -p xgrass-host --lib` | 通过：23 passed / 0 failed（含 RPC/SSE 共用 `ticket_origin_bindings`、直连候选与中继交叉拒绝） |
+| `npm run test:builtin-apps` | 通过：33 passed / 0 failed（Browser/Library/Tasks 的 `lib.test.mjs`；不含 Terminal、DOM、WebView） |
+| `cd android && .\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` | 通过：88 个单元测试，0 failed；lint `0 errors, 49 warnings, 7 hints`；Debug APK 已生成 |
+
+未执行 / 未验证项（不得以 JVM、MockWebServer、静态断言或编译通过替代端到端结论）：
+
+- **无 Android 真机/模拟器（`adb` 不在 PATH）**：未记录 Android API、System WebView 版本；未执行 C0 的真实系统信任 HTTPS → 交换 → Cookie 写入 → 首页/静态资源 → `/host/settings` → Terminal WSS 收发链路，也未验证 `Partitioned`/`Secure`/`SameSite=None` Cookie、WSS 是否携带 Cookie、`removeAllCookies` 回调时机、IME、旋转、后台恢复与 WebView 真正销毁。
+- **LAN 私有 CA 证书限制**：未在设备上验证仅由会话 `trustedCertPem` 信任的私有 CA 被 WebView 拒绝并显示限制；实现已默认取消 SSL 错误且不调用 `proceed()`，保留为已知限制，需要系统受信证书方案后再验收。
+- **隔离原生中继**：未搭建 Server 总开关/试点/授权/认领的隔离中继环境，未验证中继下 Apps open/exchange/WSS 与跨票据续期点的持续使用、撤销/重开以及远程访问会话失效与应用 Cookie 失效的区分。
+- **内置应用端到端**：未在 320/360/390/640 CSS px、横屏和桌面宽度实机逐项验证四应用核心操作、Tasks 详情再打开文件预览并逐层返回、Library 删除确认取消、Browser 地址输入/返回/截图、Terminal 中文输入/回车/输出滚动/断线提示；现有 JS 测试只覆盖 Browser/Library/Tasks 的纯逻辑，不覆盖 Terminal、DOM 或 WebView。
+- **Worker 真事件、FCM、MySQL/Docker、媒体编码、设备端 `connectedDebugAndroidTest`**：未执行（无设备/无环境）。
+- 未收集或打印任何真实账号密码、节点 key、会话票据、Cookie 或能力 fragment；测试数据全部为虚构值。
+
 ## 未验项与阻塞
 
 - 本机未配置 Google/Firebase 私有配置，真实 FCM 送达与 GMS 设备未验证。
