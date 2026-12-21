@@ -17,6 +17,14 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.nav.browser"), "浏览器");
   assert.equal(translate("zh", "settings.nav.desktop"), "桌面");
   assert.equal(translate("en", "composer.placeholder"), "How can I help?");
+  assert.equal(
+    translate("zh", "connection.keychainReadFailed"),
+    "无法读取钥匙串中的登录信息，请重新登录",
+  );
+  assert.equal(
+    translate("en", "connection.keychainReadFailed"),
+    "Could not read sign-in information from the keychain. Please sign in again.",
+  );
   assert.equal(translate("en", "user.queued"), "Queued");
   assert.equal(translate("en", "queue.title", { count: 2 }), "2 queued messages");
   assert.equal(

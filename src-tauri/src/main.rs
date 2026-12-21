@@ -17,6 +17,7 @@ use tauri::{Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 mod desktop_prefs;
+mod diagnostics;
 mod lan;
 mod screenshot;
 mod secure_store;
@@ -216,6 +217,18 @@ fn desktop_pref_get(app: tauri::AppHandle, key: String) -> Option<String> {
 #[tauri::command]
 fn desktop_pref_set(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
     desktop_prefs::set_pref(&app, &key, &value)
+}
+
+#[tauri::command]
+fn desktop_server_url_pref_get(
+    app: tauri::AppHandle,
+) -> desktop_prefs::ServerUrlPrefRead {
+    desktop_prefs::read_server_url_pref(&app)
+}
+
+#[tauri::command]
+fn session_diag_log(app: tauri::AppHandle, event: Value) {
+    diagnostics::log_session_event(&app, &event);
 }
 
 #[tauri::command]
@@ -1402,6 +1415,21 @@ fn main() {
             screenshot::protocol_response(ctx.app_handle(), &request)
         })
         .setup(|app| {
+            let exe_name = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().to_string()))
+                .unwrap_or_else(|| "unknown".to_string());
+            diagnostics::log_session_event(
+                app.handle(),
+                &json!({
+                    "op": "app",
+                    "stage": "start",
+                    "build": if tauri::is_dev() { "dev" } else { "release" },
+                    "arch": std::env::consts::ARCH,
+                    "os": std::env::consts::OS,
+                    "exe": exe_name,
+                }),
+            );
             let prefs_dir = app
                 .path()
                 .app_config_dir()
@@ -1474,6 +1502,8 @@ fn main() {
             desktop_open_directory,
             desktop_pref_get,
             desktop_pref_set,
+            desktop_server_url_pref_get,
+            session_diag_log,
             secure_store::secure_store_get,
             secure_store::secure_store_set,
             secure_store::secure_store_delete,

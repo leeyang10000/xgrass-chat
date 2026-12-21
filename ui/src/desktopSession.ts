@@ -5,15 +5,13 @@
  * cannot lose account state or trigger duplicate `me()`/auto-connect calls.
  */
 import * as desktop from "./desktopBridge.ts";
-import type { SidecarInfo } from "./desktopBridge.ts";
+import type { ServerUrlPrefRead, SidecarInfo } from "./desktopBridge.ts";
 import {
   DEV_DEFAULT_SERVER_URL,
-  RELEASE_SERVER_URL,
   ServerClient,
   ServerClientError,
   classifyServerFailure,
   normalizeServerUrl,
-  resolveServerUrl,
   type ClaimedKey,
   type ServerUser,
 } from "./serverClient.ts";
@@ -22,15 +20,20 @@ import {
   clearBoundServerSession,
   loadBoundServerSession,
   loadLastDevice,
+  noteSessionReadRetry,
   rememberLastDevice,
+  resolveDesktopServerUrl,
   saveBoundServerSession,
+  type BoundSessionLoadResult,
 } from "./serverSession.ts";
 import { connectAccountDevice } from "./accountConnection.ts";
 import {
   describeConnectError,
   describeServerError,
+  errText,
   sidetrackError,
 } from "./connectionErrors.ts";
+import { diagEvent, startRestoreOperation } from "./sessionDiagnostics.ts";
 import { invalidateConnectionAttempts, transport } from "./transport.ts";
 import { HarnessError } from "./harnessClient.ts";
 import {
@@ -57,7 +60,10 @@ export type SessionErrorKind =
   | "no-device"
   | "choose"
   | "interrupted"
-  | "unauthorized";
+  | "unauthorized"
+  | "storage"
+  | "mismatch"
+  | "pref";
 
 export type SessionStatus = "checking" | "login" | "error" | "ready";
 
@@ -117,6 +123,93 @@ function releaseFlag(): boolean {
   return Boolean(env?.PROD);
 }
 
+function diagFailure(error: unknown): {
+  category: string;
+  status: number | null;
+} {
+  if (error instanceof ServerClientError) {
+    if (error.status !== null) {
+      return { category: classifyServerFailure(error), status: error.status };
+    }
+    if (error.network) {
+      return {
+        category: error.code === "timeout" ? "timeout" : "network",
+        status: null,
+      };
+    }
+    return { category: "client_error", status: null };
+  }
+  return { category: "other", status: null };
+}
+
+function readFailurePatch(
+  result: BoundSessionLoadResult,
+): { kind: SessionErrorKind; error: string } | null {
+  switch (result.status) {
+    case "ok":
+    case "absent":
+      return null;
+    case "mismatch":
+      return result.reason === "invalid_pref"
+        ? {
+            kind: "mismatch",
+            error: "保存的 Server 地址无效，未向 Server 发送登录信息。请在 Server 地址中修正后重试。",
+          }
+        : {
+            kind: "mismatch",
+            error: "保存的登录信息属于其他 Server，未向当前地址发送。请检查 Server 地址或重新登录。",
+          };
+    case "pref_error":
+      return result.reason === "corrupt"
+        ? {
+            kind: "pref",
+            error: "Server 地址设置文件损坏，未自动使用默认地址。请检查 Server 地址。",
+          }
+        : {
+            kind: "pref",
+            error: "无法读取 Server 地址设置，请检查 Server 地址后重试。",
+          };
+    case "invalid":
+      return {
+        kind: "storage",
+        error: "保存的登录信息无法解析，未向 Server 发送凭据。请重新登录或重试读取。",
+      };
+    case "error":
+      if (result.stage === "write_v2" || result.stage === "verify_v2") {
+        return {
+          kind: "storage",
+          error: "无法迁移旧登录信息，原记录已保留。请重试或重新登录。",
+        };
+      }
+      return {
+        kind: "storage",
+        error: "无法读取钥匙串中的登录信息，请重新登录",
+      };
+  }
+}
+
+function urlResolutionFailurePatch(reason: "read_error" | "corrupt" | "invalid"): {
+  kind: SessionErrorKind;
+  error: string;
+} {
+  if (reason === "corrupt") {
+    return {
+      kind: "pref",
+      error: "Server 地址设置文件损坏，未自动使用默认地址。请检查 Server 地址。",
+    };
+  }
+  if (reason === "invalid") {
+    return {
+      kind: "pref",
+      error: "保存的 Server 地址无效，请检查 Server 地址。",
+    };
+  }
+  return {
+    kind: "pref",
+    error: "无法读取 Server 地址设置，请检查 Server 地址后重试。",
+  };
+}
+
 export class DesktopSessionController {
   private state: DesktopSessionState = initialState();
   private listeners = new Set<() => void>();
@@ -127,6 +220,7 @@ export class DesktopSessionController {
   private localEnrollment: Promise<void> | null = null;
   private initPromise: Promise<void> | null = null;
   private disposed = false;
+  private diagOp = "session";
 
   private enrollLocalOnce(ctx: { origin: string; manageToken: string }, token: string): Promise<void> {
     if (!this.localEnrollment) {
@@ -181,6 +275,7 @@ export class DesktopSessionController {
       connectingHarnessId: null,
       ...extra,
     });
+    diagEvent(this.diagOp, "final", { page: kind });
   }
 
   private timeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -227,21 +322,80 @@ export class DesktopSessionController {
       this.startupSidecar = refreshSidecarConnection().catch(() => getSidecarConnectionState());
     }
     if (!isDesktop) {
+      const op = startRestoreOperation("web");
+      this.diagOp = op;
+      diagEvent(op, "start", { platform: "web" });
       const base = initialState();
       this.setState({ ...base, initialized: true, status: "checking", isRelease: false, devEditable: false });
       await this.checkWebSession(epoch);
+      diagEvent(op, "final", { page: this.state.status === "login" ? "login" : this.state.status });
       return;
     }
-    const storedPref = isRelease
-      ? null
-      : await desktop.prefGet(SERVER_URL_PREF_KEY).catch(() => null);
-    const serverUrl = resolveServerUrl({
-      isDesktop: true,
-      isRelease,
-      storedPref,
-      releaseUrl: RELEASE_SERVER_URL,
-      devDefaultUrl: DEV_DEFAULT_SERVER_URL,
-    });
+    const op = startRestoreOperation("tauri");
+    this.diagOp = op;
+    diagEvent(op, "start", { platform: "tauri", build: isRelease ? "release" : "dev" });
+    await this.restoreDesktopSession(epoch, op);
+  }
+
+  /** Unified source resolution + session read used by init and retryRestore. */
+  private async restoreDesktopSession(epoch: number, op: string): Promise<void> {
+    const isRelease = releaseFlag();
+    let serverUrl = "";
+    if (isRelease) {
+      const resolved = resolveDesktopServerUrl({
+        isRelease: true,
+        pref: { status: "unset", value: null, errorCode: null },
+      });
+      if (resolved.status !== "ok") return;
+      serverUrl = resolved.serverUrl;
+      diagEvent(op, "source", { result: "ok", source: "release", is_release: true });
+    } else {
+      let pref: ServerUrlPrefRead;
+      try {
+        pref = await desktop.serverUrlPrefGet();
+      } catch {
+        pref = { status: "read_error", value: null, errorCode: "ipc" };
+      }
+      if (epoch !== this.epoch) return;
+      const resolved = resolveDesktopServerUrl({ isRelease: false, pref });
+      diagEvent(op, "pref", {
+        result: pref.status,
+        error_code: pref.errorCode ?? null,
+      });
+      if (resolved.status !== "ok") {
+        const failure = urlResolutionFailurePatch(resolved.reason);
+        diagEvent(op, "source", { result: resolved.reason });
+        diagEvent(op, "final", { page: failure.kind });
+        this.token = null;
+        this.setState({
+          initialized: true,
+          isDesktop: true,
+          isRelease: false,
+          devEditable: true,
+          serverUrl: "",
+          status: "error",
+          errorKind: failure.kind,
+          error: failure.error,
+          hasSession: false,
+          user: null,
+          keys: [],
+          keysLoading: false,
+          keysError: null,
+          lastDeviceId: null,
+          target: null,
+          notice: null,
+          connectingHarnessId: null,
+          busy: false,
+        });
+        return;
+      }
+      serverUrl = resolved.serverUrl;
+      diagEvent(op, "source", {
+        result: "ok",
+        source: resolved.source,
+        is_release: false,
+      });
+    }
     if (epoch !== this.epoch) return;
     this.setState({
       initialized: true,
@@ -250,16 +404,88 @@ export class DesktopSessionController {
       devEditable: !isRelease,
       serverUrl,
     });
-    const session = await loadBoundServerSession(serverUrl).catch(() => null);
+
+    const loaded = await loadBoundServerSession(serverUrl, { isRelease });
     if (epoch !== this.epoch) return;
-    if (!session) {
+    if (loaded.status !== "ok") {
       this.token = null;
-      this.setState({ status: "login", hasSession: false, user: null, keys: [] });
+      if (loaded.status === "absent") {
+        diagEvent(op, "read", { result: "absent" });
+        diagEvent(op, "final", { page: "login" });
+        this.setState({
+          status: "login",
+          hasSession: false,
+          user: null,
+          keys: [],
+          keysLoading: false,
+          keysError: null,
+          lastDeviceId: null,
+          target: null,
+          error: null,
+          errorKind: null,
+          notice: null,
+          connectingHarnessId: null,
+          busy: false,
+        });
+        return;
+      }
+      const failure = readFailurePatch(loaded);
+      if (!failure) return;
+      const stage =
+        loaded.status === "error"
+          ? loaded.stage
+          : loaded.status === "mismatch"
+            ? loaded.reason
+            : loaded.status;
+      diagEvent(op, "read", {
+        result: loaded.status,
+        stage,
+        version: "version" in loaded ? loaded.version : "none",
+      });
+      diagEvent(op, "final", { page: failure.kind });
+      this.setState({
+        status: "error",
+        errorKind: failure.kind,
+        error: failure.error,
+        hasSession: false,
+        user: null,
+        keys: [],
+        keysLoading: false,
+        keysError: null,
+        lastDeviceId: null,
+        target: null,
+        notice: null,
+        connectingHarnessId: null,
+        busy: false,
+      });
       return;
     }
+
+    const session = loaded.session;
+    diagEvent(op, "read", {
+      result: "ok",
+      version: loaded.version,
+      migrated: loaded.migrated,
+      cleanup_failed: loaded.legacyCleanupFailed,
+    });
     this.token = session.token;
-    this.setState({ status: "checking", hasSession: true, user: null, keys: [] });
-    await this.verifyDesktopSession(epoch, serverUrl, session.token);
+    this.setState({
+      status: "checking",
+      hasSession: true,
+      user: null,
+      keys: [],
+      keysError: null,
+      error: null,
+      errorKind: null,
+      connectingHarnessId: null,
+      notice: loaded.legacyCleanupFailed
+        ? "已迁移登录信息，但旧钥匙串条目清理失败；退出登录时会再次清理。"
+        : null,
+    });
+    await this.verifyDesktopSession(epoch, serverUrl, session.token, {
+      sessionUserId: session.userId,
+      op,
+    });
   }
 
   private async checkWebSession(epoch: number): Promise<void> {
@@ -298,30 +524,66 @@ export class DesktopSessionController {
     epoch: number,
     serverUrl: string,
     token: string,
+    options: { sessionUserId?: string; op?: string } = {},
   ): Promise<void> {
+    const op = options.op ?? this.diagOp;
+    let me: Awaited<ReturnType<ServerClient["me"]>>;
     try {
       const client = new ServerClient({ baseUrl: serverUrl, bearer: token, useCookies: false });
-      const me = await this.timeout(client.me(), 15_000, "确认账号");
-      if (epoch !== this.epoch) return;
-      this.token = token;
-      this.setState({ user: me.user, hasSession: true, error: null, errorKind: null });
-      await saveBoundServerSession(serverUrl, token, me.user.id).catch(() => {});
-      await this.resolveAccount(epoch, me.user, token);
+      me = await this.timeout(client.me(), 15_000, "确认账号");
     } catch (error) {
       if (epoch !== this.epoch) return;
-      if (classifyServerFailure(error) === "unauthorized") {
-        await this.expireSession("登录已过期，请重新登录");
+      const failure = diagFailure(error);
+      diagEvent(op, "me", { result: failure.category, status: failure.status });
+      if (
+        failure.category === "unauthorized" &&
+        this.state.serverUrl === serverUrl &&
+        this.token === token
+      ) {
+        diagEvent(op, "expired", { reason: "me_401" });
+        await this.expireSessionFor(
+          epoch,
+          serverUrl,
+          token,
+          "登录已过期，请重新登录",
+          op,
+        );
         return;
       }
+      // Timeout/offline/403/5xx keep the stored record and prompt a retry.
+      const kind = failure.category === "network" ? "network" : "server";
+      diagEvent(op, "final", { page: kind });
       this.setState({
         status: "error",
-        errorKind: classifyServerFailure(error) === "network" ? "network" : "server",
+        errorKind: kind,
         error: describeServerError(error),
         user: null,
         keys: [],
+        keysLoading: false,
+        keysError: null,
+        hasSession: true,
         connectingHarnessId: null,
       });
+      return;
     }
+    if (epoch !== this.epoch) return;
+    if (this.state.serverUrl !== serverUrl || this.token !== token) return;
+    diagEvent(op, "me", { result: "ok", status: 200 });
+    this.token = token;
+    this.setState({ user: me.user, hasSession: true, error: null, errorKind: null });
+    // Normal restore never rewrites an identical v2 record. Only fill metadata
+    // that actually changed/was absent (e.g. first login or legacy migration).
+    if (options.sessionUserId !== me.user.id) {
+      try {
+        await saveBoundServerSession(serverUrl, token, me.user.id);
+        diagEvent(op, "session_write", { result: "ok", reason: "metadata_changed" });
+      } catch (error) {
+        diagEvent(op, "session_write", { result: "error", reason: "metadata_changed" });
+      }
+      if (epoch !== this.epoch) return;
+      if (this.state.serverUrl !== serverUrl || this.token !== token) return;
+    }
+    await this.resolveAccount(epoch, me.user, token, op);
   }
 
   serverClient(token: string | null = this.token): ServerClient {
@@ -357,6 +619,7 @@ export class DesktopSessionController {
     epoch: number,
     user: ServerUser,
     token: string | null,
+    op: string = this.diagOp,
   ): Promise<void> {
     this.setState({
       status: "checking",
@@ -373,11 +636,22 @@ export class DesktopSessionController {
       const listed = await this.timeout(client.listKeys(), 15_000, "加载账号设备");
       if (epoch !== this.epoch) return;
       keys = listed.keys ?? [];
+      diagEvent(op, "keys", { result: "ok", status: 200 });
     } catch (error) {
       if (epoch !== this.epoch) return;
-      if (classifyServerFailure(error) === "unauthorized") {
-        await this.expireSession("登录已过期，请重新登录");
-        return;
+      const failure = diagFailure(error);
+      diagEvent(op, "keys", { result: failure.category, status: failure.status });
+      if (failure.category === "unauthorized") {
+        const outcome = await this.handleDownstreamUnauthorized(
+          epoch,
+          this.state.serverUrl,
+          token,
+          op,
+        );
+        if (epoch !== this.epoch) return;
+        if (outcome === "expired") return;
+        // The account is still valid (recheck succeeded or was inconclusive):
+        // surface a device-level error instead of logging the account out.
       }
       this.setState({
         keysLoading: false,
@@ -385,6 +659,7 @@ export class DesktopSessionController {
         keysError: describeServerError(error),
       });
       this.setError("keys", `无法获取账号设备列表：${describeServerError(error)}`);
+      diagEvent(op, "final", { page: "keys" });
       return;
     }
     this.setState({ keys, keysLoading: false, keysError: null });
@@ -459,8 +734,14 @@ export class DesktopSessionController {
       } catch (error) {
         if (epoch !== this.epoch) return;
         if (error instanceof ServerClientError && classifyServerFailure(error) === "unauthorized") {
-          await this.expireSession("登录已过期，请重新登录");
-          return;
+          const outcome = await this.handleDownstreamUnauthorized(
+            epoch,
+            this.state.serverUrl,
+            token,
+            op,
+          );
+          if (epoch !== this.epoch) return;
+          if (outcome === "expired") return;
         }
         const message =
           error instanceof HarnessError
@@ -523,8 +804,14 @@ export class DesktopSessionController {
       } catch (error) {
         if (epoch !== this.epoch) return;
         if (error instanceof ServerClientError && classifyServerFailure(error) === "unauthorized") {
-          await this.expireSession("登录已过期，请重新登录");
-          return;
+          const outcome = await this.handleDownstreamUnauthorized(
+            epoch,
+            this.state.serverUrl,
+            token,
+            op,
+          );
+          if (epoch !== this.epoch) return;
+          if (outcome === "expired") return;
         }
         const message =
           error instanceof HarnessError
@@ -657,6 +944,7 @@ export class DesktopSessionController {
         keys,
         showOther: false,
       });
+      diagEvent(this.diagOp, "final", { page: "ready" });
       return { ok: true };
     } catch (error) {
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
@@ -671,6 +959,7 @@ export class DesktopSessionController {
         keys,
         lastDeviceId: this.state.lastDeviceId,
       });
+      diagEvent(this.diagOp, "final", { page: info.kind });
       return { ok: false, error: info.message };
     }
   }
@@ -693,9 +982,18 @@ export class DesktopSessionController {
     inviteCode: string,
   ): Promise<string | null> {
     if (this.state.busy) return "正在处理，请稍候";
-    this.setState({ busy: true });
+    if (desktop.isTauri && !this.state.serverUrl) return "请先设置 Server 地址";
+    const clearingRestoreError =
+      desktop.isTauri &&
+      (this.state.errorKind === "storage" ||
+        this.state.errorKind === "mismatch" ||
+        this.state.errorKind === "pref");
+    this.setState({
+      busy: true,
+      ...(clearingRestoreError ? { status: "login", error: null, errorKind: null } : {}),
+    });
     try {
-      const client = this.serverClient(mode === "register" ? null : null);
+      const client = this.serverClient(null);
       if (mode === "register") client.setBearer(null);
       const result =
         mode === "register"
@@ -711,10 +1009,20 @@ export class DesktopSessionController {
               desktop.isTauri ? "desktop" : "web",
             );
       const epoch = ++this.epoch;
+      const op = startRestoreOperation(desktop.isTauri ? "tauri" : "web");
+      this.diagOp = op;
       invalidateConnectionAttempts();
       if (desktop.isTauri) {
         if (!result.token) throw new ServerClientError("登录响应缺少会话凭据", { status: 500 });
-        await saveBoundServerSession(this.state.serverUrl, result.token, result.user.id);
+        try {
+          await saveBoundServerSession(this.state.serverUrl, result.token, result.user.id);
+        } catch (error) {
+          throw new Error(`无法保存登录信息：${errText(error)}`);
+        }
+        if (epoch !== this.epoch) {
+          this.setState({ busy: false });
+          return null;
+        }
         this.token = result.token;
       } else if (result.csrf_token) {
         this.csrf = result.csrf_token;
@@ -735,7 +1043,12 @@ export class DesktopSessionController {
         showOther: false,
         connectingHarnessId: null,
       });
-      await this.resolveAccount(epoch, result.user, desktop.isTauri ? (result.token ?? null) : null);
+      await this.resolveAccount(
+        epoch,
+        result.user,
+        desktop.isTauri ? (result.token ?? null) : null,
+        op,
+      );
       return null;
     } catch (error) {
       this.setState({ busy: false });
@@ -745,37 +1058,32 @@ export class DesktopSessionController {
 
   async retryRestore(): Promise<void> {
     if (desktop.isTauri) {
-      if (!this.token) {
-        const loaded = await loadBoundServerSession(this.state.serverUrl).catch(() => null);
-        if (!loaded) {
-          this.setState({ status: "login", hasSession: false, user: null });
-          return;
-        }
-        this.token = loaded.token;
-      }
       const epoch = ++this.epoch;
       invalidateConnectionAttempts();
+      noteSessionReadRetry();
+      const op = startRestoreOperation("tauri");
+      this.diagOp = op;
       this.startupSidecar = refreshSidecarConnection().catch(() => getSidecarConnectionState());
+      diagEvent(op, "start", { platform: "tauri", retry: true });
       this.setState({
         status: "checking",
-        hasSession: true,
         error: null,
         errorKind: null,
         connectingHarnessId: null,
         keysError: null,
+        busy: false,
       });
-      const token = this.token;
-      if (this.state.user) {
-        await this.resolveAccount(epoch, this.state.user, token);
-      } else {
-        await this.verifyDesktopSession(epoch, this.state.serverUrl, token);
-      }
+      await this.restoreDesktopSession(epoch, op);
       return;
     }
+    const op = startRestoreOperation("web");
+    this.diagOp = op;
+    diagEvent(op, "start", { platform: "web", retry: true });
     const epoch = ++this.epoch;
     invalidateConnectionAttempts();
-    this.setState({ status: "checking", error: null, errorKind: null });
+    this.setState({ status: "checking", error: null, errorKind: null, busy: false });
     await this.checkWebSession(epoch);
+    diagEvent(op, "final", { page: this.state.status === "login" ? "login" : this.state.status });
   }
 
   async logout(): Promise<void> {
@@ -785,7 +1093,12 @@ export class DesktopSessionController {
     try {
       await this.timeout(this.serverClient().logout(), 5000, "退出登录").catch(() => {});
     } finally {
-      await clearBoundServerSession().catch(() => {});
+      let cleanupFailed = false;
+      try {
+        await clearBoundServerSession();
+      } catch {
+        cleanupFailed = true;
+      }
       this.token = null;
       this.csrf = null;
       const current = getConnection();
@@ -801,7 +1114,7 @@ export class DesktopSessionController {
         target: null,
         error: null,
         errorKind: null,
-        notice: null,
+        notice: cleanupFailed ? "已退出登录，但清理本机登录信息失败，请重试。" : null,
         connectingHarnessId: null,
         busy: false,
         showOther: false,
@@ -829,15 +1142,70 @@ export class DesktopSessionController {
     return true;
   }
 
-  /** Clear an invalid Server session after a 401 and return to login. */
-  async expireSession(notice = "登录已过期，请重新登录"): Promise<void> {
+  /**
+   * Server downstream 401: recheck `me()` at most once. Only a confirmed
+   * `me()` 401 expires the session; otherwise the account remains logged in.
+   */
+  private async handleDownstreamUnauthorized(
+    epoch: number,
+    serverUrl: string,
+    token: string | null,
+    op: string,
+    notice = "登录已过期，请重新登录",
+  ): Promise<"expired" | "kept"> {
+    if (!desktop.isTauri) {
+      await this.expireSessionFor(epoch, serverUrl, null, notice, op);
+      return "expired";
+    }
+    try {
+      const client = new ServerClient({ baseUrl: serverUrl, bearer: token, useCookies: false });
+      await this.timeout(client.me(), 15_000, "复核账号");
+      if (epoch !== this.epoch) return "kept";
+      diagEvent(op, "me_recheck", { result: "ok", status: 200 });
+      return "kept";
+    } catch (error) {
+      if (epoch !== this.epoch) return "kept";
+      const failure = diagFailure(error);
+      diagEvent(op, "me_recheck", { result: failure.category, status: failure.status });
+      if (failure.category === "unauthorized") {
+        await this.expireSessionFor(epoch, serverUrl, token, notice, op);
+        return "expired";
+      }
+      return "kept";
+    }
+  }
+
+  /** Clear only if this is still the exact session/origin that failed. */
+  private async expireSessionFor(
+    epoch: number,
+    serverUrl: string,
+    token: string | null,
+    notice: string,
+    op: string,
+  ): Promise<void> {
+    if (epoch !== this.epoch) return;
+    if (this.state.serverUrl !== serverUrl) return;
+    if (token !== null && this.token !== token) return;
     this.epoch += 1;
+    const operationEpoch = this.epoch;
     invalidateConnectionAttempts();
-    await clearBoundServerSession().catch(() => {});
     this.token = null;
     this.csrf = null;
     const current = getConnection();
     if (current?.accountBound) transport.disconnectNode("session_expired");
+    // Enqueue cleanup immediately so a newer login's save is ordered after it.
+    const clearResult = await clearBoundServerSession().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    if (this.epoch !== operationEpoch) return;
+    let finalNotice = notice;
+    if (clearResult) {
+      diagEvent(op, "cleanup", { result: "error" });
+      finalNotice = `${notice}（本机登录信息清理失败，请重试退出）`;
+    } else {
+      diagEvent(op, "cleanup", { result: "ok" });
+    }
     this.setState({
       status: "login",
       user: null,
@@ -849,16 +1217,32 @@ export class DesktopSessionController {
       target: null,
       error: null,
       errorKind: null,
-      notice,
+      notice: finalNotice,
       connectingHarnessId: null,
       busy: false,
       showOther: false,
     });
+    diagEvent(op, "final", { page: "login" });
+  }
+
+  /** Clear an invalid Server session after a 401 and return to login. */
+  async expireSession(notice = "登录已过期，请重新登录"): Promise<void> {
+    await this.expireSessionFor(
+      this.epoch,
+      this.state.serverUrl,
+      desktop.isTauri ? this.token : null,
+      notice,
+      this.diagOp,
+    );
   }
 
   /** Owner relay revoke/re-approve for an account device row. */
   async changeRelayPolicy(key: ClaimedKey): Promise<string | null> {
     if (!this.state.user) return "请先登录账号";
+    const epoch = this.epoch;
+    const serverUrl = this.state.serverUrl;
+    const token = this.token;
+    const op = this.diagOp;
     const client = this.serverClient();
     try {
       const action = key.relay_status === "revoked" ? "approve" : "revoke";
@@ -880,7 +1264,9 @@ export class DesktopSessionController {
           throw error;
         }
       }
+      if (epoch !== this.epoch) return null;
       await this.refreshKeys();
+      if (epoch !== this.epoch) return null;
       if (
         action === "revoke" &&
         getConnection()?.accountBound &&
@@ -895,9 +1281,13 @@ export class DesktopSessionController {
       }
       return null;
     } catch (error) {
+      if (epoch !== this.epoch) return null;
       if (classifyServerFailure(error) === "unauthorized") {
-        await this.expireSession();
-        return "登录已过期，请重新登录";
+        const outcome = await this.handleDownstreamUnauthorized(epoch, serverUrl, token, op);
+        if (epoch !== this.epoch) return null;
+        return outcome === "expired"
+          ? "登录已过期，请重新登录"
+          : "请求被 Server 拒绝（401），账号仍保持登录，请稍后重试";
       }
       return describeServerError(error);
     }
@@ -906,14 +1296,29 @@ export class DesktopSessionController {
   async refreshKeys(): Promise<void> {
     if (this.state.keysLoading) return;
     if (!this.state.user) return;
+    const epoch = this.epoch;
+    const serverUrl = this.state.serverUrl;
+    const token = this.token;
+    const op = this.diagOp;
     this.setState({ keysLoading: true, keysError: null });
     try {
       const listed = await this.timeout(this.serverClient().listKeys(), 15_000, "刷新账号设备");
-      if (!this.state.user) return;
+      if (epoch !== this.epoch || !this.state.user) return;
       this.setState({ keys: listed.keys ?? [], keysLoading: false, keysError: null });
     } catch (error) {
+      if (epoch !== this.epoch) return;
       if (classifyServerFailure(error) === "unauthorized") {
-        await this.expireSession();
+        if (desktop.isTauri) {
+          const outcome = await this.handleDownstreamUnauthorized(epoch, serverUrl, token, op);
+          if (epoch !== this.epoch) return;
+          if (outcome === "expired") return;
+          this.setState({
+            keysLoading: false,
+            keysError: "请求被 Server 拒绝（401），账号仍保持登录，请稍后重试",
+          });
+          return;
+        }
+        await this.expireSessionFor(epoch, serverUrl, null, "登录已过期，请重新登录", op);
         return;
       }
       this.setState({ keysLoading: false, keysError: describeServerError(error) });
@@ -925,16 +1330,28 @@ export class DesktopSessionController {
     if (!value) return "请输入节点 Key";
     if (!this.state.user) return "请先登录账号";
     if (this.state.busy) return "正在处理，请稍候";
+    const epoch = this.epoch;
+    const serverUrl = this.state.serverUrl;
+    const token = this.token;
+    const op = this.diagOp;
     this.setState({ busy: true });
     try {
       await this.timeout(this.serverClient().claimKey(value), 15_000, "认领 Key");
+      if (epoch !== this.epoch) return null;
       this.setState({ busy: false });
       await this.refreshKeys();
       return null;
     } catch (error) {
+      if (epoch !== this.epoch) return null;
       this.setState({ busy: false });
       if (classifyServerFailure(error) === "unauthorized") {
-        await this.expireSession();
+        if (desktop.isTauri) {
+          const outcome = await this.handleDownstreamUnauthorized(epoch, serverUrl, token, op);
+          if (epoch !== this.epoch) return null;
+          if (outcome === "expired") return "登录已过期，请重新登录";
+          return "请求被 Server 拒绝（401），账号仍保持登录，请稍后重试";
+        }
+        await this.expireSessionFor(epoch, serverUrl, null, "登录已过期，请重新登录", op);
         return "登录已过期，请重新登录";
       }
       if (error instanceof ServerClientError) {
@@ -1059,14 +1476,24 @@ export class DesktopSessionController {
       return error instanceof ServerClientError ? error.message : "Server 地址无效";
     }
     if (normalized === this.state.serverUrl) return null;
+    // Persist first: a failed write must not clear or switch the current login.
+    try {
+      await desktop.prefSet(SERVER_URL_PREF_KEY, normalized);
+    } catch (error) {
+      return `保存 Server 地址失败：${errText(error)}`;
+    }
     this.epoch += 1;
     invalidateConnectionAttempts();
     const current = getConnection();
     if (current?.accountBound) transport.disconnectNode("server_url_changed");
-    await clearBoundServerSession().catch(() => {});
     this.token = null;
     this.csrf = null;
-    await desktop.prefSet(SERVER_URL_PREF_KEY, normalized).catch(() => {});
+    let cleanupFailed = false;
+    try {
+      await clearBoundServerSession();
+    } catch {
+      cleanupFailed = true;
+    }
     this.setState({
       serverUrl: normalized,
       status: "login",
@@ -1079,7 +1506,9 @@ export class DesktopSessionController {
       target: null,
       error: null,
       errorKind: null,
-      notice: "已切换 Server 地址，请重新登录。",
+      notice: cleanupFailed
+        ? "已切换 Server 地址，但清理原登录信息失败，请退出后重试。"
+        : "已切换 Server 地址，请重新登录。",
       connectingHarnessId: null,
       busy: false,
       showOther: false,

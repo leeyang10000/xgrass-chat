@@ -5,6 +5,7 @@
 export const zh = {
   "common.copy": "复制",
   "common.copied": "已复制",
+  "connection.keychainReadFailed": "无法读取钥匙串中的登录信息，请重新登录",
 
   "process.done.thinking": "已完成分析",
   "process.done.read": "已读取文件",

@@ -133,13 +133,23 @@ export async function prefSet(key: string, value: string): Promise<void> {
   await invoke("desktop_pref_set", { key, value });
 }
 
+export interface ServerUrlPrefRead {
+  status: "found" | "unset" | "missing" | "read_error" | "corrupt";
+  value: string | null;
+  errorCode?: string | null;
+}
+
+/** Strict read for the login-related `server_url` preference. */
+export async function serverUrlPrefGet(): Promise<ServerUrlPrefRead> {
+  if (!isTauri) return { status: "unset", value: null, errorCode: null };
+  return invoke<ServerUrlPrefRead>("desktop_server_url_pref_get");
+}
+
 export async function secureStoreGet(key: string): Promise<string | null> {
   if (!isTauri) return null;
-  try {
-    return await invoke<string | null>("secure_store_get", { key });
-  } catch {
-    return null;
-  }
+  // Errors propagate so callers can distinguish "not found" from cancellation,
+  // denial, a locked keychain or backend failure.
+  return invoke<string | null>("secure_store_get", { key });
 }
 
 export async function secureStoreSet(key: string, value: string): Promise<void> {
@@ -150,6 +160,13 @@ export async function secureStoreSet(key: string, value: string): Promise<void> 
 export async function secureStoreDelete(key: string): Promise<void> {
   if (!isTauri) return;
   await invoke("secure_store_delete", { key });
+}
+
+export async function sessionDiagLog(
+  event: Record<string, string | number | boolean | null>,
+): Promise<void> {
+  if (!isTauri) return;
+  await invoke("session_diag_log", { event });
 }
 
 export interface LanCandidate {

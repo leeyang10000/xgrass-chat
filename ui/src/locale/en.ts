@@ -4,6 +4,8 @@ import type { LocaleKey } from "./zh.ts";
 export const en: Record<LocaleKey, string> = {
   "common.copy": "Copy",
   "common.copied": "Copied",
+  "connection.keychainReadFailed":
+    "Could not read sign-in information from the keychain. Please sign in again.",
 
   "process.done.thinking": "Analyzed request",
   "process.done.read": "Read file",

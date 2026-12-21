@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "tauri": "tauri",
+    "tauri": "node scripts/tauri.mjs",
     "pretauri": "node scripts/fetch-cua-driver.mjs",
     "dev": "cargo run -p xgrass-host --bin xgrass-harness",
     "android:reverse": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/android-reverse.ps1",

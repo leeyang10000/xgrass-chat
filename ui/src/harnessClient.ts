@@ -22,7 +22,10 @@ import {
   RELEASE_SERVER_URL,
   resolveServerUrl,
 } from "./serverClient.ts";
-import { loadBoundServerSession } from "./serverSession.ts";
+import {
+  getSessionStateVersion,
+  loadBoundServerSession,
+} from "./serverSession.ts";
 
 export interface RelayAccessBinding {
   origin: string;
@@ -75,14 +78,45 @@ function relayBindingKey(binding: RelayAccessBinding, base: string): string {
   return `${base}|${binding.origin}|${binding.harnessId}|${binding.keyId}`;
 }
 
+let relayTokenCache: { base: string; version: number; token: string | null } | null = null;
+
+function isReleaseBuild(): boolean {
+  const env = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
+  return Boolean(env?.PROD);
+}
+
+/**
+ * Background relay helpers must not repeatedly prompt for keychain access when
+ * a read was denied: cache the result for the current session-state version
+ * (saves/clears/manual retry bump it) and coalesce concurrent reads through
+ * `loadBoundServerSession`.
+ */
+async function relayServerToken(base: string): Promise<string | null> {
+  const version = getSessionStateVersion();
+  if (relayTokenCache && relayTokenCache.base === base && relayTokenCache.version === version) {
+    return relayTokenCache.token;
+  }
+  let token: string | null = null;
+  try {
+    const result = await loadBoundServerSession(base, { isRelease: isReleaseBuild() });
+    token = result.status === "ok" ? result.session.token : null;
+  } catch {
+    token = null;
+  }
+  if (getSessionStateVersion() === version) {
+    relayTokenCache = { base, version, token };
+  }
+  return token;
+}
+
 async function relayAuth(
   method: string,
   base: string,
 ): Promise<{ headers: Record<string, string>; credentials: RequestCredentials }> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (desktop.isTauri) {
-    const session = await loadBoundServerSession(base).catch(() => null);
-    if (session?.token) headers.Authorization = `Bearer ${session.token}`;
+    const token = await relayServerToken(base);
+    if (token) headers.Authorization = `Bearer ${token}`;
     return { headers, credentials: "omit" };
   }
   const csrf = relayCookie("xg_csrf");

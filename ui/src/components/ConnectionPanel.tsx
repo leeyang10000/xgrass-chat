@@ -177,7 +177,7 @@ export function ConnectionPanel({
   session,
   onOpenAuth,
 }: ConnectionPanelProps) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const zh = locale !== "en";
   const L = useCallback((zhText: string, enText: string) => (zh ? zhText : enText), [zh]);
   const isTauri = transport.isTauri;
@@ -954,7 +954,7 @@ export function ConnectionPanel({
   };
 
   const retryRestore = async () => {
-    if (accountBusy || sessionState.connectingHarnessId) return;
+    if (accountBusy || sessionState.connectingHarnessId || sessionState.busy) return;
     setAccountError(null);
     setAccountBusy("retry");
     try {
@@ -1583,6 +1583,18 @@ export function ConnectionPanel({
     </div>
   );
 
+  const restoreReadError =
+    sessionState.status === "error" &&
+    !sessionState.user &&
+    !sessionState.hasSession &&
+    (sessionState.errorKind === "storage" ||
+      sessionState.errorKind === "mismatch" ||
+      sessionState.errorKind === "pref");
+  const restoreErrorMessage =
+    sessionState.error === "无法读取钥匙串中的登录信息，请重新登录"
+      ? t("connection.keychainReadFailed")
+      : sessionState.error;
+
   const renderLogin = () => (
     <div className="connection-panel connection-panel-login" role="dialog" aria-modal={blocking || undefined} aria-label={L("登录 Server", "Sign in to Server")}>
       {!blocking ? (
@@ -1597,6 +1609,9 @@ export function ConnectionPanel({
       ) : null}
       {brandHead("Xgrass")}
       {sessionState.notice ? <div className="connection-notice">{sessionState.notice}</div> : null}
+      {restoreReadError && restoreErrorMessage ? (
+        <div className="connection-error">{restoreErrorMessage}</div>
+      ) : null}
       <form
         className="connection-login-form"
         onSubmit={(event) => {
@@ -1864,9 +1879,11 @@ export function ConnectionPanel({
 
         {isError && (kind === "network" || kind === "server" || kind === "keys" || kind === "interrupted") && !sessionState.error?.includes("选择设备") ? (
           <div className="connection-row connection-error-actions">
-            <button type="button" className="connection-primary" disabled={accountBusy !== null} onClick={() => void retryRestore()}>
+            <button type="button" className="connection-primary" disabled={accountBusy !== null || sessionState.busy} onClick={() => void retryRestore()}>
               {accountBusy === "retry" ? <LoaderCircle size={14} className="connection-spin" /> : <RefreshCw size={14} />}
-              {L("重试", "Retry")}
+              {kind === "network" || kind === "server"
+                ? L("重试连接", "Retry connection")
+                : L("重试", "Retry")}
             </button>
             <button type="button" className="connection-secondary" onClick={onOpenAuth}>
               <KeyRound size={14} /> {L("前往鉴权", "Open Auth")}

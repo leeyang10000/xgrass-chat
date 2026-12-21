@@ -10,10 +10,13 @@ import {
   resolveServerUrl,
 } from "./serverClient.ts";
 import {
+  classifyBoundServerSession,
+  confirmLegacyServerSession,
   lastDeviceKey,
   migrateLegacyServerSession,
   parseBoundServerSession,
   parseLastDeviceMap,
+  resolveDesktopServerUrl,
   withLastDevice,
 } from "./serverSession.ts";
 
@@ -181,6 +184,117 @@ test("legacy raw token migrates only when its Server origin is confirmed", () =>
     }).session,
     null,
   );
+});
+
+test("bound v2 session classification separates invalid and cross-origin records", () => {
+  const bound = JSON.stringify({ serverUrl: "http://127.0.0.1:3100/", token: "tok", userId: "u1" });
+  assert.equal(classifyBoundServerSession(bound, "http://127.0.0.1:3100").status, "ok");
+  const mismatch = classifyBoundServerSession(bound, "https://chat-server.example.com");
+  assert.equal(mismatch.status, "mismatch");
+  assert.equal(classifyBoundServerSession("raw-token", "http://127.0.0.1:3100").status, "invalid");
+  assert.equal(classifyBoundServerSession("{broken", "http://127.0.0.1:3100").status, "invalid");
+  assert.equal(
+    classifyBoundServerSession(JSON.stringify({ serverUrl: "http://127.0.0.1:3100", token: " " }), "http://127.0.0.1:3100").status,
+    "invalid",
+  );
+});
+
+test("strict legacy confirmation distinguishes unset defaults from corrupt/read-error prefs", () => {
+  const base = {
+    legacyToken: "old",
+    expectedUrl: DEV_DEFAULT_SERVER_URL,
+    isDesktop: true,
+    isRelease: false,
+  };
+  assert.equal(
+    confirmLegacyServerSession({ ...base, pref: { status: "missing", value: null } }).status,
+    "ok",
+  );
+  assert.equal(
+    confirmLegacyServerSession({ ...base, pref: { status: "unset", value: null } }).status,
+    "ok",
+  );
+  const corrupt = confirmLegacyServerSession({ ...base, pref: { status: "corrupt", value: null } });
+  assert.deepEqual(corrupt, { status: "pref_error", reason: "corrupt" });
+  const readError = confirmLegacyServerSession({
+    ...base,
+    pref: { status: "read_error", value: null, errorCode: "13" },
+  });
+  assert.deepEqual(readError, { status: "pref_error", reason: "read_error" });
+  const invalidPref = confirmLegacyServerSession({
+    ...base,
+    pref: { status: "found", value: "not a url" },
+  });
+  assert.deepEqual(invalidPref, { status: "mismatch", reason: "invalid_pref" });
+  const wrongOrigin = confirmLegacyServerSession({
+    ...base,
+    pref: { status: "found", value: "http://127.0.0.1:4000" },
+  });
+  assert.deepEqual(wrongOrigin, { status: "mismatch", reason: "origin_mismatch" });
+  // Release ignores dev prefs and only confirms the release origin.
+  assert.equal(
+    confirmLegacyServerSession({
+      ...base,
+      expectedUrl: RELEASE_SERVER_URL,
+      isRelease: true,
+      pref: { status: "corrupt", value: null },
+    }).status,
+    "ok",
+  );
+  assert.equal(
+    confirmLegacyServerSession({
+      ...base,
+      expectedUrl: RELEASE_SERVER_URL,
+      isRelease: true,
+      pref: { status: "found", value: DEV_DEFAULT_SERVER_URL },
+    }).status,
+    "ok",
+  );
+});
+
+test("strict desktop Server URL resolution only defaults when truly unset/missing", () => {
+  assert.deepEqual(
+    resolveDesktopServerUrl({
+      isRelease: false,
+      pref: { status: "missing", value: null },
+    }),
+    {
+      status: "ok",
+      serverUrl: DEV_DEFAULT_SERVER_URL,
+      source: "pref_missing",
+      prefStatus: "missing",
+      errorCode: null,
+    },
+  );
+  assert.equal(
+    resolveDesktopServerUrl({
+      isRelease: false,
+      pref: { status: "unset", value: null },
+    }).status,
+    "ok",
+  );
+  const found = resolveDesktopServerUrl({
+    isRelease: false,
+    pref: { status: "found", value: " https://dev.example.com/ " },
+  });
+  assert.equal(found.status, "ok");
+  assert.equal(found.status === "ok" ? found.serverUrl : "", "https://dev.example.com");
+
+  for (const pref of [
+    { status: "read_error" as const, value: null, errorCode: "13" },
+    { status: "corrupt" as const, value: null },
+    { status: "found" as const, value: "not a url" },
+    { status: "found" as const, value: "https://example.com/path" },
+  ]) {
+    const result = resolveDesktopServerUrl({ isRelease: false, pref });
+    assert.equal(result.status, "error", JSON.stringify(pref));
+  }
+  const release = resolveDesktopServerUrl({
+    isRelease: true,
+    pref: { status: "corrupt", value: null },
+  });
+  assert.equal(release.status, "ok");
+  assert.equal(release.status === "ok" ? release.serverUrl : "", RELEASE_SERVER_URL);
 });
 
 test("last device records store only harness_id and isolate Server/account", () => {
