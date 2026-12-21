@@ -1,6 +1,11 @@
 package com.xgrass.chat.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,10 +39,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -45,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.AppContainer
@@ -147,19 +155,62 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
     var actionError by remember { mutableStateOf<String?>(null) }
     var actionNotice by remember { mutableStateOf<String?>(null) }
 
-    // Shared foreground discovery session: starts on panel visible, stops on background/close.
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    // Android 13+ requires NEARBY_WIFI_DEVICES before starting NSD discovery.
+    var nearbyPermissionRequested by remember { mutableStateOf(false) }
+    var panelActive by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        onDispose { panelActive = false }
+    }
+    fun hasNearbyWifiPermission(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) ==
+            PackageManager.PERMISSION_GRANTED
+
+    val nearbyPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        // Granted starts NSD; denied records permissionDenied without NSD or retries.
+        if (panelActive && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            container.connections.startLanScan("panel", foreground = true)
+        }
+    }
+    val startLanScanOrRequestPermission: () -> Unit by rememberUpdatedState(newValue = {
+        when {
+            !panelActive -> Unit
+            Build.VERSION.SDK_INT >= 33 && !hasNearbyWifiPermission() -> {
+                if (!nearbyPermissionRequested) {
+                    nearbyPermissionRequested = true
+                    nearbyPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
+                } else {
+                    container.connections.startLanScan("panel", foreground = true)
+                }
+            }
+            else -> container.connections.startLanScan("panel", foreground = true)
+        }
+    })
+    fun refreshLanScanOrRequestPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && !hasNearbyWifiPermission()) {
+            nearbyPermissionRequested = true
+            nearbyPermissionLauncher.launch(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            container.connections.refreshLanScan()
+        }
+    }
+
+    // Shared foreground discovery session: starts on panel visible, stops on background/close.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> container.connections.startLanScan("panel", foreground = true)
+                Lifecycle.Event.ON_START -> startLanScanOrRequestPermission()
                 Lifecycle.Event.ON_STOP -> container.connections.stopLanScan("panel", foreground = true)
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            container.connections.startLanScan("panel", foreground = true)
+            startLanScanOrRequestPermission()
         }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
@@ -406,7 +457,7 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
                             color = c.blue,
                             fontSize = 13.sp,
                             modifier = Modifier
-                                .clickable { container.connections.refreshLanScan() }
+                                .clickable { refreshLanScanOrRequestPermission() }
                                 .padding(horizontal = 10.dp, vertical = 12.dp),
                         )
                     }
@@ -419,7 +470,7 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
-            DiscoveryNotice(discovery, onRefresh = { container.connections.refreshLanScan() })
+            DiscoveryNotice(discovery, onRefresh = { refreshLanScanOrRequestPermission() })
             if (rows.isEmpty()) {
                 if (discovery.started && discovery.scanning && discovery.rows.isEmpty()) {
                     Text("正在扫描局域网设备…", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
@@ -790,7 +841,7 @@ private fun SectionHeader(
 private fun DiscoveryNotice(state: LanDiscoveryState, onRefresh: () -> Unit) {
     val c = LocalXColors.current
     when {
-        state.started && state.permissionDenied -> ErrorBanner("缺少局域网发现权限，无法扫描附近节点。请检查系统网络/附近设备权限后点刷新。")
+        state.started && state.permissionDenied -> ErrorBanner("缺少「附近设备」权限，无法扫描附近节点。请授予附近设备权限后点刷新。")
         state.started && state.error != null -> Text(
             "${state.error}。将自动重试（退避最长 30 秒）。",
             color = c.danger, style = MaterialTheme.typography.bodySmall,

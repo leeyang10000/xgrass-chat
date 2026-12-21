@@ -41,7 +41,9 @@ GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产
 
 ### 独立「局域网」分组（仅 Android）
 
-- 进入连接面板即启动 Android NSD / mDNS 持续发现 `_xgrass-harness._tcp.local.`；监听发现/解析/丢失，按设备增量更新，不清空整表。
+- 进入连接面板即启动 Android NSD / mDNS 持续发现 Host 广播的 `_xgrass-harness._tcp.local.`；Android NSD 只能浏览 `_xgrass-harness._tcp.`（不能带 `.local.`，系统会补 `.local`），回调里的 `_xgrass-harness._tcp.local.` 等大小写/末尾点/可选 `.local` 变体由类型归一化匹配；监听发现/解析/丢失，按设备增量更新，不清空整表。
+- Android 13+ 需要「附近设备」权限（`NEARBY_WIFI_DEVICES`，声明 `usesPermissionFlags="neverForLocation"`，不用于位置）：打开连接面板先请求权限，授权后才启动 NSD；拒绝显示 `permissionDenied` 提示且不启动 NSD、不按错误 0 空转重试。点刷新时若未授权则重新请求权限，仅在已授权后重启 browse。
+- 停止旧 discovery 后等待其 `onDiscoveryStopped` / `onStartDiscoveryFailed` 再开始下一轮；`FAILURE_ALREADY_ACTIVE`（3）会停掉旧会话后短延迟重试，不当作致命错误。
 - 节点丢失后保留 5 秒宽限；期间重新发现会取消移除。已记住设备在 5 秒后显示「未发现 · 已记住」但不删除 Key；当前已连接节点以实际通信状态为准。
 - 监听默认网络变化：切换 Wi-Fi / 断网会立即作废旧网络候选与迟到回调（generation 失效），恢复网络、返回前台或授权后自动重新发现。可恢复错误按 1/2/4/8/… 退避（上限 30 秒）；关闭面板或退后台释放 NSD 回调、重试任务与 MulticastLock。
 - 扫描只接收广播线索，不发送 API Key，不自动连接或切换节点。同名设备/伪造相同 `harness_id` 的不同主机会被标记「身份异常」并禁止连接或发送密钥。
@@ -121,7 +123,7 @@ GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产
 
 ## 测试与已知限制
 
-- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`（88 个，0 失败）。
+- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`（93 个，0 失败）。
 - `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过（lint `0 errors, 49 warnings, 7 hints`）。
 - 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置环境时仅在交接报告中标注未验证，不视为通过。
 - 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

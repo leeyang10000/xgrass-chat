@@ -1,6 +1,8 @@
 package com.xgrass.chat.data
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -22,6 +24,32 @@ import java.net.Inet4Address
 import java.util.ArrayDeque
 import java.util.Locale
 
+/** Service type advertised by the Host (mdns-sd) and returned by Android NSD callbacks. */
+const val XGRASS_SERVICE_TYPE = "_xgrass-harness._tcp.local."
+
+/** Browse type passed to NsdManager.discoverServices: Android NSD rejects the `.local.` suffix. */
+const val XGRASS_NSD_BROWSE_TYPE = "_xgrass-harness._tcp."
+
+/**
+ * Normalizes NSD service types by ignoring case, trailing dots and an optional
+ * `.local` suffix, so browsing `_xgrass-harness._tcp.` matches callbacks that
+ * return `_xgrass-harness._tcp.local.`.
+ */
+fun matchesNsdServiceType(
+    serviceType: String?,
+    expected: String = XGRASS_NSD_BROWSE_TYPE,
+): Boolean {
+    fun normalize(value: String?): String {
+        var normalized = value?.trim().orEmpty().lowercase(Locale.ROOT).trimEnd('.')
+        if (normalized.endsWith(".local")) {
+            normalized = normalized.removeSuffix(".local").trimEnd('.')
+        }
+        return normalized
+    }
+    val actual = normalize(serviceType)
+    return actual.isNotEmpty() && actual == normalize(expected)
+}
+
 data class LanDiscoveryState(
     val started: Boolean = false,
     val scanning: Boolean = false,
@@ -34,7 +62,9 @@ data class LanDiscoveryState(
 )
 
 /**
- * Continuous Android NSD/mDNS discovery for _xgrass-harness._tcp.local.
+ * Continuous Android NSD/mDNS discovery for the Host's _xgrass-harness._tcp.local. service.
+ * Android NSD only accepts `_xgrass-harness._tcp.` for browsing (the system appends `.local`),
+ * while callbacks report `.local` variants that are matched by [matchesNsdServiceType].
  * Incremental by harness id, keeps lost rows for 5s, invalidates old network
  * callbacks on Wi-Fi changes, and shares one discovery session across callers.
  */
@@ -56,6 +86,8 @@ class LanDiscoveryManager(
     private val generation = java.util.concurrent.atomic.AtomicLong(0)
 
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var listenerStopping = false
+    private var pendingStart = false
     private var resolving = false
     private var multicastLock: WifiManager.MulticastLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -71,11 +103,34 @@ class LanDiscoveryManager(
     fun start(owner: String, foreground: Boolean = false) {
         owners.add(owner)
         if (foreground) foregroundOwner = owner
-        if (_state.value.started) return
+        if (!hasNearbyWifiPermission()) {
+            if (!_state.value.started || !_state.value.permissionDenied) reportPermissionDenied()
+            return
+        }
+        if (_state.value.started && !_state.value.permissionDenied) return
         _state.value = LanDiscoveryState(started = true, scanning = true, networkAvailable = true)
         registerNetworkCallback()
         acquireMulticastLock()
         startNsdBrowse(clear = true)
+    }
+
+    private fun hasNearbyWifiPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            appContext.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** Android 13+ nearby Wi-Fi permission missing: show the denied state without starting NSD or retrying. */
+    private fun reportPermissionDenied() {
+        retryJob?.cancel(); retryJob = null
+        pendingStart = false
+        if (discoveryListener != null) stopCurrentDiscoveryListener()
+        _state.value = _state.value.copy(
+            started = true,
+            scanning = false,
+            error = null,
+            permissionDenied = true,
+            rows = registry.snapshot(),
+        )
     }
 
     fun stop(owner: String) {
@@ -102,10 +157,20 @@ class LanDiscoveryManager(
     /** Manual refresh/retry: never runs a second concurrent browse. */
     fun requestRefresh() {
         if (!_state.value.started) return
+        if (!hasNearbyWifiPermission()) {
+            reportPermissionDenied()
+            return
+        }
         if (!_state.value.networkAvailable) {
             // Re-check connectivity; network callback will resume discovery.
             refreshNetworkAvailability()
             return
+        }
+        if (_state.value.permissionDenied) {
+            // Permission was granted after a denied state: re-arm session resources.
+            _state.value = _state.value.copy(permissionDenied = false, scanning = true, error = null)
+            registerNetworkCallback()
+            acquireMulticastLock()
         }
         retryJob?.cancel()
         retryJob = null
@@ -119,6 +184,8 @@ class LanDiscoveryManager(
         stopNsdBrowse()
         unregisterNetworkCallback()
         releaseMulticastLock()
+        retryAttempt = 0
+        pendingStart = false
         generation.incrementAndGet()
         registry.clear()
         resolveQueue.clear()
@@ -212,8 +279,13 @@ class LanDiscoveryManager(
     private data class ResolveState(val resolving: Boolean = false)
 
     private fun startNsdBrowse(clear: Boolean) {
+        if (!hasNearbyWifiPermission()) {
+            reportPermissionDenied()
+            return
+        }
         val gen = generation.incrementAndGet()
-        stopNsdBrowseOnly()
+        retryJob?.cancel()
+        retryJob = null
         resolveState = ResolveState()
         resolveQueue.clear()
         if (clear) {
@@ -221,10 +293,27 @@ class LanDiscoveryManager(
             serviceToHarness.clear()
             _state.value = _state.value.copy(rows = emptyList(), everResolved = false)
         }
+        pendingStart = true
+        if (discoveryListener == null) {
+            launchNsdBrowse(gen)
+        } else {
+            // NsdManager rejects a start racing the previous stop; wait for its stop callback first.
+            stopCurrentDiscoveryListener()
+        }
+    }
+
+    private fun launchNsdBrowse(gen: Long) {
+        pendingStart = false
+        listenerStopping = false
+        if (!hasNearbyWifiPermission()) {
+            reportPermissionDenied()
+            return
+        }
         try {
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(regType: String) {
-                    if (generation.get() != gen) return
+                    if (discoveryListener !== this) return
+                    if (generation.get() != gen || pendingStart || listenerStopping) return
                     retryAttempt = 0
                     _state.value = _state.value.copy(
                         scanning = true, error = null, permissionDenied = false,
@@ -233,14 +322,16 @@ class LanDiscoveryManager(
                 }
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    if (generation.get() != gen) return
-                    if (serviceInfo.serviceType?.trimEnd('.') != SERVICE_TYPE.trimEnd('.')) return
+                    if (discoveryListener !== this) return
+                    if (generation.get() != gen || pendingStart || listenerStopping) return
+                    if (!matchesNsdServiceType(serviceInfo.serviceType)) return
                     resolveQueue.add(serviceInfo to gen.toString())
                     runNextResolve()
                 }
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    if (generation.get() != gen) return
+                    if (discoveryListener !== this) return
+                    if (generation.get() != gen || pendingStart || listenerStopping) return
                     val id = serviceToHarness.remove(serviceInfo.serviceName)
                     if (id != null) {
                         registry.onLost(id, System.currentTimeMillis())
@@ -250,39 +341,90 @@ class LanDiscoveryManager(
                 }
 
                 override fun onDiscoveryStopped(serviceType: String) {
-                    if (generation.get() != gen) return
-                    _state.value = _state.value.copy(scanning = false)
+                    if (discoveryListener !== this) return
+                    discoveryListener = null
+                    listenerStopping = false
+                    if (pendingStart) {
+                        launchNsdBrowse(generation.get())
+                    } else if (generation.get() == gen) {
+                        _state.value = _state.value.copy(scanning = false)
+                    }
                 }
 
                 override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    if (discoveryListener !== this) return
+                    discoveryListener = null
+                    listenerStopping = false
+                    val wantNext = pendingStart
+                    pendingStart = false
+                    if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) {
+                        // Not fatal: stop any lingering old session and retry promptly.
+                        runCatching { nsd.stopServiceDiscovery(this) }
+                        scheduleAlreadyActiveRetry()
+                        return
+                    }
+                    if (wantNext) {
+                        launchNsdBrowse(generation.get())
+                        return
+                    }
                     if (generation.get() != gen) return
                     handleDiscoveryFailure(gen, discoveryErrorText(errorCode))
                 }
 
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                    if (generation.get() != gen) return
-                    // Ignore stop failures; a new session was already requested or stopped.
+                    if (discoveryListener !== this) return
+                    discoveryListener = null
+                    listenerStopping = false
+                    if (pendingStart) {
+                        launchNsdBrowse(generation.get())
+                    }
                 }
             }
             discoveryListener = listener
             nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-            _state.value = _state.value.copy(scanning = true, permissionDenied = false)
+            _state.value = _state.value.copy(scanning = true, permissionDenied = false, error = null)
         } catch (e: SecurityException) {
+            discoveryListener = null
+            listenerStopping = false
+            pendingStart = false
             handleDiscoveryFailure(gen, "缺少局域网发现权限", permissionDenied = true)
         } catch (e: Throwable) {
+            discoveryListener = null
+            listenerStopping = false
+            pendingStart = false
             handleDiscoveryFailure(gen, "局域网发现异常：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun scheduleAlreadyActiveRetry() {
+        if (owners.isEmpty()) return
+        if (!_state.value.started || !_state.value.networkAvailable) return
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(250)
+            retryJob = null
+            if (_state.value.started && _state.value.networkAvailable && owners.isNotEmpty()) {
+                startNsdBrowse(clear = false)
+            }
         }
     }
 
     private fun handleDiscoveryFailure(gen: Long, message: String, permissionDenied: Boolean = false) {
         if (generation.get() != gen) return
         discoveryListener = null
+        listenerStopping = false
+        pendingStart = false
         _state.value = _state.value.copy(
             scanning = false,
             error = message,
             permissionDenied = permissionDenied,
             rows = registry.snapshot(),
         )
+        if (permissionDenied) {
+            retryJob?.cancel()
+            retryJob = null
+            return
+        }
         if (owners.isEmpty()) return
         if (!_state.value.networkAvailable) return
         retryJob?.cancel()
@@ -290,7 +432,10 @@ class LanDiscoveryManager(
         retryAttempt += 1
         retryJob = scope.launch {
             delay(delayMs)
-            if (_state.value.started && _state.value.networkAvailable) startNsdBrowse(clear = false)
+            retryJob = null
+            if (_state.value.started && _state.value.networkAvailable && hasNearbyWifiPermission()) {
+                startNsdBrowse(clear = false)
+            }
         }
     }
 
@@ -302,15 +447,23 @@ class LanDiscoveryManager(
     }
 
     private fun stopNsdBrowse() {
-        stopNsdBrowseOnly()
+        pendingStart = false
+        stopCurrentDiscoveryListener()
         resolveState = ResolveState()
         resolveQueue.clear()
     }
 
-    private fun stopNsdBrowseOnly() {
+    private fun stopCurrentDiscoveryListener() {
         val listener = discoveryListener ?: return
-        discoveryListener = null
-        runCatching { nsd.stopServiceDiscovery(listener) }
+        if (listenerStopping) return
+        listenerStopping = true
+        runCatching { nsd.stopServiceDiscovery(listener) }.onFailure {
+            discoveryListener = null
+            listenerStopping = false
+            if (pendingStart) {
+                launchNsdBrowse(generation.get())
+            }
+        }
     }
 
     private fun runNextResolve() {
@@ -400,7 +553,8 @@ class LanDiscoveryManager(
     }
 
     companion object {
-        const val SERVICE_TYPE = "_xgrass-harness._tcp.local."
+        /** Android NSD browse type (no `.local.`); Host still advertises [XGRASS_SERVICE_TYPE]. */
+        const val SERVICE_TYPE = XGRASS_NSD_BROWSE_TYPE
     }
 }
 
