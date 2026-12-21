@@ -141,16 +141,21 @@ pub struct HarnessStore {
 
 fn insert_default_key_tx(
     tx: &rusqlite::Transaction<'_>,
-    key_id: &str,
     master_key: &[u8; MASTER_KEY_BYTES],
+    configured: Option<&str>,
 ) -> Result<(), String> {
-    let token = random_token("xg_");
+    // 0 = ordinary, 1 = generated (--ensure-key), 2 = configured. Both defaults are protected.
+    let (kind, name, token) = match configured {
+        None => (1, "Default", random_token("xg_")),
+        Some(token) => (2, "Configured Default", token.to_owned()),
+    };
+    let key_id = random_id("key_");
     let digest = token_digest(&token);
-    let ciphertext = encrypt_token(master_key, key_id, &token)?;
+    let ciphertext = encrypt_token(master_key, &key_id, &token)?;
     let now = now_utc();
     tx.execute(
-        "INSERT INTO node_api_keys (id, token_digest, token_ciphertext, name, created_at, revoked_at, last_used_at, is_default) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, 1)",
-        params![key_id, digest, ciphertext, "Default", now],
+        "INSERT INTO node_api_keys (id, token_digest, token_ciphertext, name, created_at, revoked_at, last_used_at, is_default) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
+        params![key_id, digest, ciphertext, name, now, kind],
     )
     .map_err(|error| format!("insert default node key: {error}"))?;
     Ok(())
@@ -161,6 +166,7 @@ fn insert_default_key_tx(
 fn migrate_node_tables(
     conn: &mut Connection,
     master_key: &[u8; MASTER_KEY_BYTES],
+    default_key: Option<&std::ffi::OsStr>,
 ) -> Result<String, String> {
     let tx = conn
         .transaction()
@@ -257,7 +263,7 @@ fn migrate_node_tables(
             )
             .map_err(|error| format!("check default node key: {error}"))?;
         if !has_default {
-            insert_default_key_tx(&tx, &random_id("key_"), master_key)?;
+            insert_default_key_tx(&tx, master_key, None)?;
             tx.execute(
                 "UPDATE harness_identity SET keys_initialized = 1, revision = revision + 1 WHERE singleton = 1",
                 [],
@@ -276,7 +282,21 @@ fn migrate_node_tables(
         params![&harness_id, &created_at],
     )
     .map_err(|error| format!("insert harness identity: {error}"))?;
-    insert_default_key_tx(&tx, &random_id("key_"), master_key)?;
+    insert_default_key_tx(&tx, master_key, None)?;
+    if let Some(key) = default_key.filter(|key| !key.is_empty()) {
+        let token = key
+            .to_str()
+            .filter(|token| {
+                token.strip_prefix("xg_").is_some_and(|suffix| {
+                    (32..=128).contains(&suffix.len())
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+            })
+            .ok_or("XGRASS_DEFAULT_API_KEY must match xg_[A-Za-z0-9_-]{32,128}")?;
+        insert_default_key_tx(&tx, master_key, Some(token))?;
+    }
     tx.commit()
         .map_err(|error| format!("commit node initialization: {error}"))?;
     Ok(harness_id)
@@ -285,6 +305,13 @@ fn migrate_node_tables(
 impl HarnessStore {
     /// Open (or initialize) the node tables in `data_dir/xgrass.db`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
+        Self::open_with_default_key(data_dir, None)
+    }
+
+    pub(crate) fn open_with_default_key(
+        data_dir: &Path,
+        default_key: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|error| format!("create data dir {}: {error}", data_dir.display()))?;
         let master_key = load_or_create_master_key(data_dir)?;
@@ -294,7 +321,7 @@ impl HarnessStore {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|error| format!("configure node database: {error}"))?;
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
-        let harness_id = migrate_node_tables(&mut conn, &master_key)?;
+        let harness_id = migrate_node_tables(&mut conn, &master_key, default_key)?;
         Ok(Self {
             conn: Mutex::new(conn),
             master_key,
@@ -1134,6 +1161,57 @@ mod tests {
         assert!(dir.path().join("harness-master.key").exists());
         let id = store.harness_id().unwrap();
         assert!(id.starts_with("h_"));
+    }
+
+    #[test]
+    fn default_key_is_seeded_only_on_first_successful_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |key: &str| HarnessStore::open_with_default_key(dir.path(), Some(key.as_ref()));
+        for invalid in [
+            "xg_short",
+            "bad_prefix_012345678901234567890123456789012345",
+            "xg_01234567890123456789012345678901 ",
+        ] {
+            let error = open(invalid).err().unwrap();
+            assert!(error.contains("XGRASS_DEFAULT_API_KEY"));
+            assert!(!error.contains(invalid));
+        }
+        let token = random_token("xg_");
+        let store = open(&token).unwrap();
+        let generated = store.token_for_ensure_key().unwrap();
+        assert_ne!(generated, token);
+        for key in [&generated, &token] {
+            let (id, default) = store.authenticate_api_token(key).unwrap().unwrap();
+            assert!(default);
+            assert_eq!(&store.decrypt_key_token(&id).unwrap(), key);
+            assert!(store
+                .revoke_key(&id)
+                .unwrap_err()
+                .starts_with("default_key_protected"));
+        }
+        drop(store);
+
+        let replacement = random_token("xg_");
+        for key in [replacement.as_str(), "invalid", ""] {
+            let store = open(key).unwrap();
+            assert_eq!(store.token_for_ensure_key().unwrap(), generated);
+            assert!(store.authenticate_api_token(&token).unwrap().is_some());
+            let (_, keys) = store.list_keys().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert!(keys.iter().all(|key| key.is_default));
+            assert!(store
+                .authenticate_api_token(&replacement)
+                .unwrap()
+                .is_none());
+            assert_eq!(store.revision().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn empty_default_key_generates_a_random_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open_with_default_key(dir.path(), Some("".as_ref())).unwrap();
+        assert!(store.token_for_ensure_key().unwrap().starts_with("xg_"));
     }
 
     #[test]

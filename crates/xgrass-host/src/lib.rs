@@ -211,10 +211,21 @@ impl RunningHost {
 /// Start the host, bind the listener, and return once the server, lock,
 /// migrations and `ChatService` are all ready.
 pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
+    start_host_with_default_key(options, None).await
+}
+
+async fn start_host_with_default_key(
+    options: HostOptions,
+    default_key: Option<std::ffi::OsString>,
+) -> Result<RunningHost, String> {
     let resolved = resolve_options(options)?;
     let data_dir = resolved.config.data_dir.clone();
     let lock = Arc::new(DataDirLock::acquire(&data_dir)?);
-    let store = Arc::new(HarnessStore::open(&data_dir)?);
+    let store = Arc::new(HarnessStore::open_with_default_key(
+        &data_dir,
+        default_key.as_deref(),
+    )?);
+    drop(default_key);
     let harness_id = store.harness_id()?;
 
     match sync::configured_login_env()? {

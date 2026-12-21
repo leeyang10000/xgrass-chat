@@ -154,35 +154,21 @@ fn cli_keys(args: &[String]) -> ! {
                 }
                 index += 1;
             }
-            let target = match id {
+            let token = match id {
                 Some(id) => {
                     let keys = match store.list_keys() {
                         Ok((_, keys)) => keys,
                         Err(error) => exit_error(error),
                     };
                     match keys.into_iter().find(|key| key.id == id) {
-                        Some(meta) if meta.revoked_at.is_none() => Some(meta.id),
+                        Some(meta) if meta.revoked_at.is_none() => store.decrypt_key_token(&id),
                         Some(_) => exit_error("key_revoked: refused to copy a revoked key"),
                         None => exit_error("key_not_found: node key does not exist"),
                     }
                 }
-                None => {
-                    let keys = match store.list_keys() {
-                        Ok((_, keys)) => keys,
-                        Err(error) => exit_error(error),
-                    };
-                    keys.into_iter()
-                        .filter(|key| key.revoked_at.is_none())
-                        .min_by_key(|key| (!key.is_default, key.created_at.clone()))
-                        .map(|key| key.id)
-                }
-            };
-            let Some(target) = target else {
-                exit_error("no active node key exists; run --ensure-key or create one");
-            };
-            let token = store
-                .decrypt_key_token(&target)
-                .unwrap_or_else(|error| exit_error(error));
+                None => store.token_for_ensure_key(),
+            }
+            .unwrap_or_else(|error| exit_error(error));
             // Explicit local copy: the raw token is the only stdout content.
             println!("{token}");
             std::process::exit(0);
@@ -310,11 +296,11 @@ fn cli_status() -> ! {
     }
 }
 
-async fn run_serve(args: &[String]) -> ! {
+async fn run_serve(args: &[String], default_key: Option<std::ffi::OsString>) -> ! {
     let options = parse_serve_options(args);
     let ensure_key = options.ensure_key;
     let pipe_shutdown = options.pipe_shutdown || ensure_key;
-    let host: RunningHost = match crate::start_host(options).await {
+    let host: RunningHost = match crate::start_host_with_default_key(options, default_key).await {
         Ok(host) => host,
         Err(error) => exit_error(error),
     };
@@ -345,19 +331,20 @@ pub fn run() {
         Some("enroll") => cli_enroll(&args[1..]),
         Some("login") => cli_login(&args[1..]),
         Some("status") => cli_status(),
-        Some("serve") => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap_or_else(|error| exit_error(error));
-            runtime.block_on(run_serve(&args[1..]));
-        }
         _ => {
+            let args = if args.first().is_some_and(|arg| arg == "serve") {
+                &args[1..]
+            } else {
+                &args[..]
+            };
+            // Remove the bootstrap secret before runtime workers or child processes start.
+            let default_key = std::env::var_os("XGRASS_DEFAULT_API_KEY");
+            std::env::remove_var("XGRASS_DEFAULT_API_KEY");
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap_or_else(|error| exit_error(error));
-            runtime.block_on(run_serve(&args));
+            runtime.block_on(run_serve(args, default_key));
         }
     }
 }

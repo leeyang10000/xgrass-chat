@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     environment:
       XGRASS_HOME: /data
+      XGRASS_DEFAULT_API_KEY: ${XGRASS_DEFAULT_API_KEY:-}
       XGRASS_BUILTIN_APPS: /app/built-in-apps
       XGRASS_BUILTIN_SKILLS: /app/built-in-skills
       XGRASS_SERVER_URL: ${XGRASS_SERVER_URL:-}
