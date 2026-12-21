@@ -62,7 +62,7 @@ class AppContainer(private val application: Application) {
         connections = ConnectionController(store, nodeManager, previewRepository, lanDiscovery)
         settingsRepository = SettingsRepository(nodeManager)
         taskRepository = TaskRepository(nodeManager)
-        appearance = AppearanceController(store, nodeManager, settingsRepository)
+        appearance = AppearanceController(store)
         appsViewHost = AndroidAppViewHost(application)
         appsRepository = AppsRepository(relayWebOrigin = BuildConfig.RELAY_WEB_ORIGIN)
         appsController = AppsController(nodeManager, appsRepository, appsViewHost)

@@ -4,11 +4,9 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react";
 import type { ReactNode } from "react";
-import { transport } from "../transport";
 import {
   detectLocale,
   LOCALE_KEY,
@@ -25,56 +23,9 @@ interface LocaleContextValue {
 
 const LocaleContext = createContext<LocaleContextValue | null>(null);
 
-/**
- * Lightweight i18n: localStorage keeps the switch instant on the next launch,
- * the database is the durable copy (same contract as the theme provider).
- */
+/** Lightweight i18n: the chosen locale lives only on this machine. */
 export function LocaleProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(detectLocale);
-  const localeRef = useRef(locale);
-  localeRef.current = locale;
-  // The first DB read wins over localStorage; only after that may local
-  // changes be written back.
-  const hydrated = useRef(false);
-  const hydratedGeneration = useRef<number | null>(null);
-
-  useEffect(() => {
-    let disposed = false;
-    const hydrate = () => {
-      const connection = transport.getConnection();
-      if (!connection || connection.tokenKind !== "api") return;
-      const generation = transport.getConnectionGeneration();
-      if (hydratedGeneration.current === generation) return;
-      hydratedGeneration.current = generation;
-      transport
-        .getSettings()
-        .then((view) => {
-          if (disposed || transport.getConnectionGeneration() !== generation) {
-            return;
-          }
-          if (view.locale) setLocaleState(normalizeLocale(view.locale));
-          hydrated.current = true;
-          if (!view.locale) {
-            void transport
-              .saveAppearance({ locale: localeRef.current })
-              .catch(() => {});
-          }
-        })
-        .catch(() => {
-          // Node unavailable: keep local storage for this generation.
-          if (!disposed) hydrated.current = true;
-        });
-    };
-    hydrate();
-    const unsubscribe = transport.subscribeConnection(() => {
-      hydrated.current = false;
-      hydrate();
-    });
-    return () => {
-      disposed = true;
-      unsubscribe();
-    };
-  }, []);
 
   useEffect(() => {
     document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
@@ -83,8 +34,6 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     } catch {
       // Storage can be unavailable in private modes.
     }
-    if (!hydrated.current) return;
-    void transport.saveAppearance({ locale }).catch(() => {});
   }, [locale]);
 
   const setLocale = useCallback(

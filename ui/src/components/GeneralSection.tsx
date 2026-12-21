@@ -107,9 +107,7 @@ export function GeneralSection({
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
-  const [shortcut, setShortcut] = useState(
-    settings.screenshotShortcut ?? DEFAULT_SCREENSHOT_SHORTCUT,
-  );
+  const [shortcut, setShortcut] = useState(DEFAULT_SCREENSHOT_SHORTCUT);
   const [recording, setRecording] = useState(false);
   const [shortcutPending, setShortcutPending] = useState(false);
   const shortcutInput = useRef<HTMLInputElement>(null);
@@ -183,10 +181,6 @@ export function GeneralSection({
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    setShortcut(settings.screenshotShortcut ?? DEFAULT_SCREENSHOT_SHORTCUT);
-  }, [settings.screenshotShortcut]);
 
   // The OS registration is the source of truth while the dialog is open.
   useEffect(() => {

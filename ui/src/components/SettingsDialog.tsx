@@ -423,7 +423,6 @@ function AppearancePane() {
     const next = normalizeChatFontSize(value);
     setFontSize(next);
     saveChatFontSize(next);
-    void transport.saveAppearance({ fontSize: next }).catch(() => {});
   };
 
   return (

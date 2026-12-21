@@ -13,9 +13,9 @@
 //! so the page decodes the BMP served through the custom protocol
 //! (`image/bmp`) after the reveal.
 //!
-//! The overlay is desktop-only; the browser shell never creates it. Unlike the
-//! notes port, the accelerator lives in the chat SQLite settings
-//! (`screenshotShortcut`) instead of a standalone JSON file.
+//! The overlay is desktop-only; the browser shell never creates it. The
+//! accelerator is a local desktop preference (`desktop_prefs`), never the
+//! connected Harness node's settings.
 
 #[cfg(windows)]
 use std::sync::OnceLock;
@@ -203,53 +203,15 @@ impl Default for ScreenshotState {
     }
 }
 
-/// Read the local desktop accelerator. On the first upgraded launch where the
-/// local preference is still absent, seed it once from the Harness
-/// `GET /api/settings` value (never mutate the node's settings afterwards).
+/// Read the local desktop accelerator. Missing or invalid prefs fall back to
+/// the default; the connected node's settings are never consulted.
 fn stored_shortcut(app: &AppHandle) -> String {
     if let Some(raw) = crate::desktop_prefs::screenshot_shortcut(app) {
         if let Some(canonical) = canonical_shortcut(&raw) {
             return canonical;
         }
     }
-    if let Some(migrated) = migrate_shortcut_from_sidecar(app) {
-        if let Some(canonical) = canonical_shortcut(&migrated) {
-            let _ = crate::desktop_prefs::set_screenshot_shortcut(app, &canonical);
-            return canonical;
-        }
-        let _ = crate::desktop_prefs::set_screenshot_shortcut(app, &migrated);
-    }
     DEFAULT_SCREENSHOT_SHORTCUT.to_string()
-}
-
-fn migrate_shortcut_from_sidecar(app: &AppHandle) -> Option<String> {
-    let state = app.try_state::<std::sync::Arc<crate::sidecar::SidecarManager>>()?;
-    let info = state.info();
-    if info.status != "ready" || info.token_kind != "api" {
-        return None;
-    }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
-    tauri::async_runtime::block_on(async move {
-        let response = client
-            .get(format!("{}/api/settings", info.origin))
-            .bearer_auth(&info.token)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let value: serde_json::Value = response.json().await.ok()?;
-        value
-            .get("screenshotShortcut")
-            .and_then(|item| item.as_str())
-            .map(str::to_string)
-    })
 }
 
 /// Create the hidden overlay window and register the stored hotkey.

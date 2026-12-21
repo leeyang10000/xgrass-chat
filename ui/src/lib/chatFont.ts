@@ -1,5 +1,4 @@
-/** Transcript font size: local storage keeps the switch instant, the database
- * is the durable copy (same contract as theme and locale). */
+/** Transcript font size lives only in local storage on this device. */
 export const CHAT_FONT_SIZES = [12, 13, 14, 15, 16, 18] as const;
 
 export type ChatFontSize = (typeof CHAT_FONT_SIZES)[number];
@@ -30,7 +29,7 @@ export function applyChatFontSize(size: ChatFontSize) {
   document.documentElement.style.setProperty("--chat-font-size", `${size}px`);
 }
 
-/** Apply and remember the choice locally, then let the caller persist it. */
+/** Apply and remember the choice on this device. */
 export function saveChatFontSize(value: unknown): ChatFontSize {
   const size = normalizeChatFontSize(value);
   applyChatFontSize(size);

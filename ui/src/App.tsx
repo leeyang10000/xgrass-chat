@@ -68,7 +68,6 @@ import { AppPane } from "./components/AppPane";
 import { AppsLaunchpad } from "./components/AppsLaunchpad";
 import { Composer } from "./components/Composer";
 import { QuoteSelection } from "./components/QuoteSelection";
-import { saveChatFontSize } from "./lib/chatFont";
 import { useLocale } from "./lib/locale";
 import { isRunningTaskStatus } from "./lib/taskStatus";
 import { takeScreenshotCrop } from "./lib/screenshot";
@@ -568,9 +567,6 @@ export default function App() {
       dispatchApps({ type: "settings", ratio: settings.appSplitRatio });
       setSkills(meta.skills ?? []);
       if (meta.mode) setMode(meta.mode);
-      if (settings.fontSize !== undefined && settings.fontSize !== null) {
-        saveChatFontSize(settings.fontSize);
-      }
       // A catalog route may store no models of its own. If nothing is
       // selected yet, pick the first inherited id so the chat model is set.
       const active = loaded.providers.find(

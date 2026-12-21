@@ -296,8 +296,7 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
     SettingsSubScaffold("外观", session, onBack) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
             Text(
-                if (appearance.fromNode) "连接后以节点为准：更改会立即预览并写入当前节点；失败会自动回滚。"
-                else "未连接：外观仅保存在本机偏好，不会自动写回新节点。",
+                "外观仅保存在本机，换节点不变。",
                 color = c.muted, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
@@ -540,7 +539,6 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 val saved = container.settingsRepository.applyAppearance(Json.obj(field to value))
                 settings = saved
                 if (field == "busySend") container.store.setPref(ChatController.KEY_BUSY_SEND, saved.str("busySend", value.toString()))
-                if (field == "locale") runCatching { container.appearance.setAppearance("locale", value) }
             } catch (e: Throwable) {
                 settings = previous
                 showAppToast(context, e.message ?: "保存失败，已回滚")
