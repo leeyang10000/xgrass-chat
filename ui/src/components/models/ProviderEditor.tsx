@@ -1138,13 +1138,11 @@ export function ProviderForm({
 export function ProviderEditor({
   provider,
   busy,
-  error,
   onCancel,
   onSave,
 }: {
   provider: ProviderView;
   busy: boolean;
-  error: string;
   onCancel: () => void;
   onSave: (input: ProviderInput) => Promise<void> | void;
 }) {
@@ -1178,9 +1176,7 @@ export function ProviderEditor({
         hasSavedKey={provider.hasApiKey}
         lockId
       />
-      {localError || error ? (
-        <div className="settings-error">{localError || error}</div>
-      ) : null}
+      {localError ? <div className="settings-error">{localError}</div> : null}
       <div className="settings-actions">
         <button type="button" className="settings-cancel" onClick={onCancel}>
           {t("common.cancel")}

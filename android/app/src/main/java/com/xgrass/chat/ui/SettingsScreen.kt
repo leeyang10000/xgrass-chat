@@ -68,8 +68,7 @@ import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.notify.LocalNotificationManager
-import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.showSettingsToast
 import kotlinx.coroutines.launch
 
 private enum class SettingsPage(val title: String) {
@@ -187,6 +186,10 @@ internal fun NodeImpactHint(session: SessionInfo?) {
 @Composable
 internal fun LoadingPane(error: String?, onRetry: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
+    LaunchedEffect(error) {
+        if (!error.isNullOrBlank()) showSettingsToast(context, error)
+    }
     Column(
         Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -195,7 +198,7 @@ internal fun LoadingPane(error: String?, onRetry: () -> Unit) {
         if (error == null) {
             Text("正在加载…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
         } else {
-            ErrorBanner(error)
+            Text("加载失败", color = c.muted, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(10.dp))
             XButton("重试", onClick = onRetry, primary = false)
         }
@@ -274,18 +277,18 @@ internal suspend fun refreshMeta(container: AppContainer) {
 @Composable
 private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val appearance by container.appearance.state.collectAsState()
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
 
     fun set(field: String, value: Any) {
         if (busy) return
-        busy = true; error = null
+        busy = true
         scope.launch {
             val err = container.appearance.setAppearance(field, value)
             busy = false
-            error = err
+            if (err != null) showSettingsToast(context, err)
         }
     }
 
@@ -297,7 +300,6 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
                 color = c.muted, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
-            ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 FieldLabel("主题")
                 ChoiceChips(
@@ -376,6 +378,7 @@ private fun paletteSwatchFor(id: PaletteId, dark: Boolean): Color = when (id) {
 @Composable
 private fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -385,8 +388,6 @@ private fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: (
     var hasKey by remember { mutableStateOf(false) }
     var apiKey by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
 
     fun applySettings(raw: JsonObject) {
@@ -411,16 +412,16 @@ private fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: (
 
     fun persist(patch: JsonObject, onDone: () -> Unit = {}) {
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         val previous = Triple(provider, mode, hasKey)
         scope.launch {
             try {
                 val saved = container.settingsRepository.applySettings(patch)
                 applySettings(saved)
-                notice = "已保存"
+                showSettingsToast(context, "已保存")
             } catch (e: Throwable) {
                 provider = previous.first; mode = previous.second; hasKey = previous.third
-                error = e.message ?: "保存失败，已回滚"
+                showSettingsToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
                 onDone()
@@ -478,8 +479,6 @@ private fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: (
                     }
                 }
             }
-            if (error != null) { Spacer(Modifier.height(8.dp)); ErrorBanner(error) }
-            if (notice != null) { Spacer(Modifier.height(8.dp)); NoticeBanner(notice) }
         }
     }
     if (confirmClear) {
@@ -500,12 +499,12 @@ private fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: (
 @Composable
 private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(JsonObject()) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
     var contextDraft by remember { mutableStateOf("") }
     var confirmDanger by remember { mutableStateOf(false) }
 
@@ -525,7 +524,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
 
     fun saveAppearance(field: String, value: Any) {
         if (busy) return
-        busy = true; error = null
+        busy = true
         val previous = settings
         val optimistic = previous.deepCopy().also { o ->
             when (value) {
@@ -543,7 +542,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 if (field == "locale") runCatching { container.appearance.setAppearance("locale", value) }
             } catch (e: Throwable) {
                 settings = previous
-                error = e.message ?: "保存失败，已回滚"
+                showSettingsToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -552,7 +551,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
 
     fun saveSettings(patch: JsonObject, rollback: JsonObject = settings) {
         if (busy) return
-        busy = true; error = null
+        busy = true
         val previous = settings
         scope.launch {
             try {
@@ -561,7 +560,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 refreshMeta(container)
             } catch (e: Throwable) {
                 settings = rollback
-                error = e.message ?: "保存失败，已回滚"
+                showSettingsToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -575,7 +574,6 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
         }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
             NodeImpactHint(session)
-            if (error != null) { ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                 FieldLabel("忙时发送")
                 ChoiceChips(
@@ -680,7 +678,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 XButton("保存", onClick = {
                     val value = contextDraft.toIntOrNull()
                     if (value == null || value !in 8..1024) {
-                        error = "上下文上限需为 8–1024 之间的整数"
+                        showSettingsToast(context, "上下文上限需为 8–1024 之间的整数")
                     } else {
                         saveSettings(Json.obj("contextSizeK" to value))
                     }
@@ -706,14 +704,13 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
 @Composable
 private fun ProxyPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var saved by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
     val dirty = draft.trim() != saved.trim()
 
@@ -733,16 +730,16 @@ private fun ProxyPage(container: AppContainer, session: SessionInfo?, onBack: ()
 
     fun persist(value: String) {
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         scope.launch {
             try {
                 val raw = container.settingsRepository.applySettings(Json.obj("httpProxy" to value.trim()))
                 saved = raw.str("httpProxy", "").trim()
                 draft = saved
-                notice = if (saved.isEmpty()) "已恢复直连" else "已保存节点代理"
+                showSettingsToast(context, if (saved.isEmpty()) "已恢复直连" else "已保存节点代理")
             } catch (e: Throwable) {
                 draft = saved
-                error = e.message ?: "保存失败，已回滚"
+                showSettingsToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -770,7 +767,7 @@ private fun ProxyPage(container: AppContainer, session: SessionInfo?, onBack: ()
             Spacer(Modifier.height(12.dp))
             FieldLabel("代理地址", "例如 http://127.0.0.1:7890；留空表示直连")
             XTextField(
-                value = draft, onValueChange = { draft = it; error = null },
+                value = draft, onValueChange = { draft = it },
                 placeholder = "http://host:port", enabled = !busy, modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Uri,
             )
@@ -782,8 +779,6 @@ private fun ProxyPage(container: AppContainer, session: SessionInfo?, onBack: ()
                     if (saved.isNotEmpty()) confirmClear = true else { draft = ""; persist("") }
                 }, primary = false, danger = true, enabled = !busy && (saved.isNotEmpty() || draft.isNotEmpty()))
             }
-            if (error != null) { Spacer(Modifier.height(8.dp)); ErrorBanner(error) }
-            if (notice != null) { Spacer(Modifier.height(8.dp)); NoticeBanner(notice) }
             if (dirty) {
                 Spacer(Modifier.height(8.dp))
                 Text("有未保存的更改，返回前会确认放弃。", color = c.warn, style = MaterialTheme.typography.bodySmall)
@@ -825,6 +820,7 @@ private fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
         refresh += 1
+        if (!granted) showSettingsToast(context, "未授予通知权限")
     }
     LaunchedEffect(refresh) { hasPermission = manager.hasPermission() }
 
@@ -837,7 +833,11 @@ private fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
             )
             if (!hasPermission) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    ErrorBanner("尚未授予系统通知权限；拒绝权限不会阻塞聊天与连接。")
+                    Text(
+                        "尚未授予系统通知权限；拒绝权限不会阻塞聊天与连接。",
+                        color = c.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     Spacer(Modifier.height(6.dp))
                     XButton("请求通知权限", onClick = {
                         if (android.os.Build.VERSION.SDK_INT >= 33) {

@@ -8,6 +8,7 @@ import type {
 } from "../../types";
 import { transport } from "../../transport";
 import { useLocale } from "../../lib/locale";
+import { toast } from "../../lib/toast";
 import { formatModelName } from "../composer/ModelPicker";
 import { resolveProviderModels } from "./providerCatalog";
 import { modelEffortOptions } from "./reasoningEfforts";
@@ -40,7 +41,6 @@ export function RoleModelsSection({
   const [busy, setBusy] = useState<string | null>(null);
   const [effortBusy, setEffortBusy] = useState(false);
   const [addKey, setAddKey] = useState("");
-  const [error, setError] = useState("");
 
   const groups = useMemo(
     () =>
@@ -96,12 +96,11 @@ export function RoleModelsSection({
     if (!key || busy) return;
     const [provider, model] = key.split("\u0000");
     setBusy(key);
-    setError("");
     try {
       const next = await transport.selectModel(provider, model);
       onProvidersChange(next);
     } catch (pickError) {
-      setError((pickError as Error)?.message || String(pickError));
+      toast.error((pickError as Error)?.message || String(pickError));
     } finally {
       setBusy(null);
     }
@@ -113,13 +112,12 @@ export function RoleModelsSection({
   ): Promise<boolean> => {
     if (busy) return false;
     setBusy(busyKey);
-    setError("");
     try {
       const saved = await transport.setWorkerModels(next);
       onProvidersChange(saved);
       return true;
     } catch (saveError) {
-      setError((saveError as Error)?.message || String(saveError));
+      toast.error((saveError as Error)?.message || String(saveError));
       return false;
     } finally {
       setBusy(null);
@@ -155,7 +153,6 @@ export function RoleModelsSection({
   const pickEffort = async (value: string) => {
     if (effortBusy) return;
     setEffortBusy(true);
-    setError("");
     try {
       const saved = await transport.applySettings(
         value ? { thinking: value } : { thinkingClear: true },
@@ -164,7 +161,7 @@ export function RoleModelsSection({
       const refreshed = await transport.providers();
       onProvidersChange(refreshed);
     } catch (effortError) {
-      setError((effortError as Error)?.message || String(effortError));
+      toast.error((effortError as Error)?.message || String(effortError));
     } finally {
       setEffortBusy(false);
     }
@@ -176,7 +173,6 @@ export function RoleModelsSection({
         <h3 className="settings-section-title">{t("roleModels.title")}</h3>
         <p className="settings-hint">{t("roleModels.intro")}</p>
       </header>
-      {error ? <div className="settings-error">{error}</div> : null}
       {groups.length === 0 ? (
         <p className="settings-hint">{t("roleModels.empty")}</p>
       ) : (

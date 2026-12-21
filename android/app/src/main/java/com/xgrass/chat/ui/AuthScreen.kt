@@ -31,6 +31,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,8 +42,7 @@ import com.xgrass.chat.data.AccountDeviceSelector
 import com.xgrass.chat.data.ClaimedKey
 import com.xgrass.chat.data.LanBinding
 import com.xgrass.chat.data.ManualNode
-import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.showSettingsToast
 import kotlinx.coroutines.launch
 
 private fun claimedKeyStatusText(key: ClaimedKey): String = when {
@@ -64,6 +64,7 @@ fun AuthContent(
     onRequireLogin: (() -> Unit)? = null,
 ) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val account by container.connections.account.collectAsState()
     val bindings by container.connections.lanBindings.collectAsState()
@@ -73,8 +74,6 @@ fun AuthContent(
     var claimInput by remember { mutableStateOf("") }
     var showClaim by remember { mutableStateOf(false) }
     var claimBusy by remember { mutableStateOf(false) }
-    var claimError by remember { mutableStateOf<String?>(null) }
-    var claimNotice by remember { mutableStateOf<String?>(null) }
     var forgetLan by remember { mutableStateOf<LanBinding?>(null) }
     var deleteManual by remember { mutableStateOf<ManualNode?>(null) }
 
@@ -83,8 +82,6 @@ fun AuthContent(
         claimInput = ""
         showClaim = false
         claimBusy = false
-        claimError = null
-        claimNotice = null
     }
 
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
@@ -108,7 +105,7 @@ fun AuthContent(
             Spacer(Modifier.height(4.dp))
             XTextField(
                 value = claimInput,
-                onValueChange = { claimInput = it; claimError = null },
+                onValueChange = { claimInput = it },
                 placeholder = "xg_…",
                 password = true,
                 showPassword = showClaim,
@@ -129,16 +126,14 @@ fun AuthContent(
                     onClick = {
                         if (claimBusy || claimInput.trim().isEmpty()) return@XButton
                         claimBusy = true
-                        claimError = null
-                        claimNotice = null
                         scope.launch {
                             val err = container.connections.claimKey(claimInput)
                             claimBusy = false
                             if (err == null) {
                                 claimInput = ""
-                                claimNotice = "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。"
+                                showSettingsToast(context, "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。")
                             } else {
-                                claimError = err
+                                showSettingsToast(context, err)
                             }
                         }
                     },
@@ -152,20 +147,15 @@ fun AuthContent(
                     enabled = !account.keysLoading,
                 )
             }
-            if (claimError != null) {
-                Spacer(Modifier.height(6.dp))
-                ErrorBanner(claimError)
-            }
-            if (claimNotice != null) {
-                Spacer(Modifier.height(6.dp))
-                NoticeBanner(claimNotice)
-            }
             if (account.keysError != null) {
+                LaunchedEffect(account.keysError) {
+                    showSettingsToast(context, "获取节点失败：${account.keysError}")
+                }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "获取节点失败：${account.keysError}",
-                        color = c.danger,
+                        "获取节点失败",
+                        color = c.muted,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f),
                     )

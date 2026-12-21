@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { transport } from "../transport";
 import type { SettingsView } from "../types";
 import { SettingsSwitch } from "./SettingsSwitch";
@@ -45,8 +46,6 @@ export function CapabilitiesSection({
   const [cuaStatus, setCuaStatus] = useState(settings.cuaStatus);
   const [allowedApps, setAllowedApps] = useState(settings.cuaAllowedApps ?? []);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [status, setStatus] = useState(settings.browserStatus);
   const [restartRequired, setRestartRequired] = useState(
     settings.browserRestartRequired ??
@@ -123,15 +122,13 @@ export function CapabilitiesSection({
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
-    setError("");
-    setNotice("");
     try {
       const saved = await transport.applySettings(patch);
       onSaved(saved);
       applySettings(saved);
       return true;
     } catch (saveError) {
-      setError((saveError as Error)?.message || String(saveError));
+      toast.error((saveError as Error)?.message || String(saveError));
       // Restore the server state on a rejected change (for example changing
       // login persistence while worker tasks are active).
       try {
@@ -153,7 +150,7 @@ export function CapabilitiesSection({
     if (value === (settings.browserExecutablePath || "").trim()) return;
     setExecutablePath(value);
     void persist({ browserExecutablePath: value }).then((saved) => {
-      if (saved) setNotice(t("settings.capabilities.browser.pathSaved"));
+      if (saved) toast.success(t("settings.capabilities.browser.pathSaved"));
     });
   };
 
@@ -161,14 +158,13 @@ export function CapabilitiesSection({
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setError("");
     try {
       const current = await transport.getSettings();
       onSaved(current);
       applySettings(current);
-      setNotice(t("settings.capabilities.browser.rechecked"));
+      toast.success(t("settings.capabilities.browser.rechecked"));
     } catch (checkError) {
-      setError((checkError as Error)?.message || String(checkError));
+      toast.error((checkError as Error)?.message || String(checkError));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -182,17 +178,15 @@ export function CapabilitiesSection({
     }
     busyRef.current = true;
     setBusy(true);
-    setError("");
-    setNotice("");
     try {
       const saved = await transport.clearBrowserProfile();
       if (saved) {
         onSaved(saved);
         applySettings(saved);
       }
-      setNotice(t("settings.capabilities.browser.clearProfileDone"));
+      toast.success(t("settings.capabilities.browser.clearProfileDone"));
     } catch (clearError) {
-      setError((clearError as Error)?.message || String(clearError));
+      toast.error((clearError as Error)?.message || String(clearError));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -384,7 +378,7 @@ export function CapabilitiesSection({
               </div>
 
               {restartRequired ? (
-                <p className="settings-error">
+                <p className="settings-hint settings-warning">
                   {t("settings.capabilities.browser.restartRequired")}
                 </p>
               ) : null}
@@ -623,8 +617,6 @@ export function CapabilitiesSection({
         </section>
       )}
 
-      {error ? <div className="settings-error">{error}</div> : null}
-      {notice ? <p className="settings-hint settings-notice">{notice}</p> : null}
     </div>
   );
 }

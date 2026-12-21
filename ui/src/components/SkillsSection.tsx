@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isAppSourcedSkill, isBuiltinSkill } from "../apps";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { transport } from "../transport";
 import type { Meta, SkillInfo } from "../types";
 
@@ -18,19 +19,22 @@ function skillFolderName(filePath: string): string {
 export function SkillsSection() {
   const { t } = useLocale();
   const [meta, setMeta] = useState<Meta | null>(null);
-  const [metaError, setMetaError] = useState("");
   const [skillName, setSkillName] = useState("");
   const [skillBusy, setSkillBusy] = useState(false);
-  const [skillError, setSkillError] = useState("");
-  const [skillNotice, setSkillNotice] = useState("");
+  const lastLoadError = useRef("");
 
   const refresh = useCallback(async () => {
     try {
       const next = await transport.meta();
       setMeta(next);
-      setMetaError("");
+      lastLoadError.current = "";
     } catch (loadError) {
-      setMetaError((loadError as Error)?.message || String(loadError));
+      const message = (loadError as Error)?.message || String(loadError);
+      setMeta(null);
+      if (lastLoadError.current !== message) {
+        lastLoadError.current = message;
+        toast.error(message);
+      }
     }
   }, []);
 
@@ -45,18 +49,16 @@ export function SkillsSection() {
     if (skillBusy) return;
     const name = skillName.trim();
     if (!name) {
-      setSkillError(t("agent.skillNameRequired"));
+      toast.error(t("agent.skillNameRequired"));
       return;
     }
     setSkillBusy(true);
-    setSkillError("");
-    setSkillNotice("");
     try {
       const next = await transport.createSkill(name);
       setMeta(next);
       setSkillName("");
     } catch (createError) {
-      setSkillError(errorText(createError));
+      toast.error(errorText(createError));
     } finally {
       setSkillBusy(false);
     }
@@ -65,25 +67,21 @@ export function SkillsSection() {
   const toggleSkill = async (skill: SkillInfo) => {
     if (isAppSourcedSkill(skill) || isBuiltinSkill(skill)) return;
     setSkillBusy(true);
-    setSkillError("");
-    setSkillNotice("");
     try {
       setMeta(await transport.toggleSkill(skill.name, !skill.disableModelInvocation));
     } catch (toggleError) {
-      setSkillError(errorText(toggleError));
+      toast.error(errorText(toggleError));
     } finally {
       setSkillBusy(false);
     }
   };
 
   const openSkillsDir = async () => {
-    setSkillError("");
-    setSkillNotice("");
     try {
       const result = await transport.openSkillsDir();
-      setSkillNotice(t("agent.skillOpened", { path: result.path }));
+      toast.success(t("agent.skillOpened", { path: result.path }));
     } catch (openError) {
-      setSkillError(errorText(openError));
+      toast.error(errorText(openError));
     }
   };
 
@@ -95,7 +93,6 @@ export function SkillsSection() {
       <section className="settings-section settings-skills-section">
         <h3 className="settings-section-title">{t("agent.skills")}</h3>
         <p className="settings-hint">{t("agent.skillsHint")}</p>
-        {metaError ? <div className="settings-error">{metaError}</div> : null}
         <div className="settings-inline settings-skills-toolbar">
           <input
             value={skillName}
@@ -128,10 +125,6 @@ export function SkillsSection() {
             </button>
           ) : null}
         </div>
-        {skillError ? <div className="settings-error">{skillError}</div> : null}
-        {skillNotice ? (
-          <div className="settings-notice">{skillNotice}</div>
-        ) : null}
 
         <div className="settings-list settings-skills-list">
           {skills.length === 0 && diagnostics.length === 0 ? (

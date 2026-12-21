@@ -27,6 +27,7 @@ import {
 } from "../lib/chatFont";
 import type { ChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { PALETTES } from "../lib/palettes";
 import type { PaletteId } from "../lib/palettes";
@@ -88,7 +89,6 @@ export function SettingsDialog({
   const [visited, setVisited] = useState<Set<SettingsSection>>(new Set());
   const [connection, setConnection] = useState<NodeConnection | null>(transport.getConnection());
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
   const [view, setView] = useState<SettingsView | null>(null);
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
   const loadGen = useRef(0);
@@ -101,7 +101,6 @@ export function SettingsDialog({
   const load = useCallback(async () => {
     const gen = ++loadGen.current;
     setLoading(true);
-    setError("");
     try {
       const [next, nextProviders] = await Promise.all([
         transport.getSettings(),
@@ -112,7 +111,7 @@ export function SettingsDialog({
       setProviders(nextProviders);
     } catch (loadError) {
       if (gen !== loadGen.current) return;
-      setError((loadError as Error).message || String(loadError));
+      toast.error((loadError as Error)?.message || String(loadError));
     } finally {
       if (gen === loadGen.current) setLoading(false);
     }
@@ -129,7 +128,6 @@ export function SettingsDialog({
       requested !== "auth" && !hasChatConnection ? "auth" : requested;
     setSection(nextSection);
     setVisited(new Set([nextSection]));
-    setError("");
     if (hasChatConnection) {
       void load();
     } else {
@@ -291,7 +289,18 @@ export function SettingsDialog({
             {needsSettings && loading ? (
               <div className="settings-loading">{t("settings.loading")}</div>
             ) : needsSettings && !(view && providers) ? (
-              <div className="settings-error">{error || t("settings.error")}</div>
+              <div className="settings-form">
+                <p className="settings-hint">{t("settings.error")}</p>
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="settings-save"
+                    onClick={() => void load()}
+                  >
+                    {t("settings.retry")}
+                  </button>
+                </div>
+              </div>
             ) : view && providers ? (
               <>
                 {visited.has("general") ? (

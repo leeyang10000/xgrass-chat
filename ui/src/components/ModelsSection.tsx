@@ -7,6 +7,7 @@ import type {
 } from "../types";
 import { transport } from "../transport";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { AddProviderCard } from "./models/AddProviderCard";
 import { ProviderEditor } from "./models/ProviderEditor";
 import { RoleModelsSection } from "./models/RoleModelsSection";
@@ -27,7 +28,6 @@ export function ModelsSection({
   const [adding, setAdding] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState("");
 
   const activeProvider = payload.activeProvider ?? "";
 
@@ -35,17 +35,15 @@ export function ModelsSection({
     setEditingId(null);
     setAdding(false);
     setDeleteId(null);
-    setError("");
   };
 
   const handleError = (value: unknown) => {
-    setError((value as Error)?.message || String(value));
+    toast.error((value as Error)?.message || String(value));
   };
 
   const saveProvider = async (input: ProviderInput) => {
     if (busy) return;
     setBusy(input.id || "new");
-    setError("");
     try {
       const saved = await transport.saveProvider(input);
       let next = saved;
@@ -76,7 +74,6 @@ export function ModelsSection({
   const removeProvider = async (id: string) => {
     if (busy) return;
     setBusy(id);
-    setError("");
     try {
       const next = await transport.deleteProvider(id);
       onProvidersChange(next);
@@ -95,10 +92,6 @@ export function ModelsSection({
         <h2 className="models-title">{t("models.title")}</h2>
         <p className="models-intro">{t("models.intro")}</p>
       </header>
-
-      {error && !editingId && !adding ? (
-        <div className="settings-error">{error}</div>
-      ) : null}
 
       <ul className="provider-list">
         {payload.providers.map((provider) => {
@@ -135,7 +128,6 @@ export function ModelsSection({
                       className="provider-action"
                       disabled={busy !== null}
                       onClick={() => {
-                        setError("");
                         setAdding(false);
                         setDeleteId(null);
                         setEditingId(provider.id);
@@ -148,7 +140,6 @@ export function ModelsSection({
                       className="provider-action provider-action-danger"
                       disabled={busy !== null}
                       onClick={() => {
-                        setError("");
                         setEditingId(null);
                         setDeleteId(
                           deleteId === provider.id ? null : provider.id,
@@ -190,10 +181,8 @@ export function ModelsSection({
                   key={provider.id}
                   provider={provider}
                   busy={busy === provider.id}
-                  error={error}
                   onCancel={() => {
                     setEditingId(null);
-                    setError("");
                   }}
                   onSave={saveProvider}
                 />
@@ -207,10 +196,8 @@ export function ModelsSection({
         <AddProviderCard
           taken={payload.providers.map((provider) => provider.id)}
           busy={busy === "new"}
-          error={error}
           onCancel={() => {
             setAdding(false);
-            setError("");
           }}
           onSave={saveProvider}
         />

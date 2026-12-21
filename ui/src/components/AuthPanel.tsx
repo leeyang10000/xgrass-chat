@@ -17,6 +17,7 @@ import {
 import { transport } from "../transport";
 import type { LocalNodeContext } from "../transport";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import * as desktop from "../desktopBridge";
 import {
   getSidecarConnectionState,
@@ -73,8 +74,6 @@ export function AuthPanel({
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [keyBusy, setKeyBusy] = useState(false);
-  const [keyError, setKeyError] = useState<string | null>(null);
-  const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [newKeyName, setNewKeyName] = useState("");
   const [createdToken, setCreatedToken] = useState<{
     id: string;
@@ -86,13 +85,10 @@ export function AuthPanel({
   const [dialog, setDialog] = useState<AuthDialog | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [relayBusy, setRelayBusy] = useState(false);
-  const [relayError, setRelayError] = useState<string | null>(null);
 
   // Machine name state.
   const [nameDraft, setNameDraft] = useState(DEFAULT_HARNESS_NAME);
   const [nameBusy, setNameBusy] = useState(false);
-  const [nameError, setNameError] = useState<string | null>(null);
-  const [nameNotice, setNameNotice] = useState<string | null>(null);
   const nameBusyRef = useRef(false);
 
   // Server claim state.
@@ -100,7 +96,6 @@ export function AuthPanel({
   const [showClaim, setShowClaim] = useState(false);
   const [claimBusy, setClaimBusy] = useState(false);
   const [claimError, setClaimError] = useState<string | null>(null);
-  const [claimNotice, setClaimNotice] = useState<string | null>(null);
 
   const loadGeneration = useRef(0);
   const identityRef = useRef(identityKey);
@@ -120,25 +115,19 @@ export function AuthPanel({
     setNodeStatus(null);
     setRelayStatus(null);
     setLocalError(null);
-    setKeyError(null);
-    setKeyNotice(null);
     setNewKeyName("");
     setCreatedToken(null);
     setRenameValue("");
     setCopiedId(null);
     setDialog(null);
     setDialogError(null);
-    setRelayError(null);
     setClaimInput("");
     setShowClaim(false);
     setClaimError(null);
-    setClaimNotice(null);
     setClaimBusy(false);
     setKeyBusy(false);
     setRelayBusy(false);
     setNameDraft(DEFAULT_HARNESS_NAME);
-    setNameError(null);
-    setNameNotice(null);
     setNameBusy(false);
     nameBusyRef.current = false;
   }, []);
@@ -169,7 +158,6 @@ export function AuthPanel({
             const relay = await transport.nodeRelayStatus(ctx);
             if (generation !== loadGeneration.current || !sameIdentity(startIdentity)) return;
             setRelayStatus(relay);
-            setRelayError(null);
           } catch {
             if (generation !== loadGeneration.current || !sameIdentity(startIdentity)) return;
             setRelayStatus(null);
@@ -200,15 +188,17 @@ export function AuthPanel({
     text: string,
     id: string,
     onError?: (message: string) => void,
-  ) => {
+  ): Promise<boolean> => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
       window.setTimeout(() => setCopiedId((current) => (current === id ? null : current)), 1200);
+      return true;
     } catch {
       const message = L("复制失败：请手动选择文本复制", "Copy failed: select the text manually");
       if (onError) onError(message);
-      else setKeyError(message);
+      else toast.error(message);
+      return false;
     }
   };
 
@@ -228,20 +218,17 @@ export function AuthPanel({
     setNewKeyName("");
     setCreatedToken(null);
     setDialogError(null);
-    setKeyNotice(null);
     setDialog({ kind: "add-key" });
   };
 
   const openRenameDialog = (key: NodeKeyMeta) => {
     setRenameValue(key.name);
     setDialogError(null);
-    setKeyNotice(null);
     setDialog({ kind: "rename-key", key });
   };
 
   const openDeleteDialog = (key: NodeKeyMeta) => {
     setDialogError(null);
-    setKeyNotice(null);
     setDialog({ kind: "delete-key", key });
   };
 
@@ -249,7 +236,6 @@ export function AuthPanel({
     setClaimInput("");
     setShowClaim(false);
     setClaimError(null);
-    setClaimNotice(null);
     setDialogError(null);
     setDialog({ kind: "claim" });
   };
@@ -265,8 +251,6 @@ export function AuthPanel({
     }
     nameBusyRef.current = true;
     setNameBusy(true);
-    setNameError(null);
-    setNameNotice(null);
     try {
       const result = await transport.nodeSetName(next, startContext);
       if (!sameIdentity(startIdentity)) return;
@@ -274,14 +258,14 @@ export function AuthPanel({
         current ? { ...current, harness_name: result.harness_name } : current,
       );
       setNameDraft(result.harness_name);
-      setNameNotice(
+      toast.success(
         L(
           "已保存，将在下次同步后更新到账号设备列表。",
           "Saved; the account device list updates after the next sync.",
         ),
       );
     } catch (error) {
-      if (sameIdentity(startIdentity)) setNameError(describeConnectError(error));
+      if (sameIdentity(startIdentity)) toast.error(describeConnectError(error));
     } finally {
       if (sameIdentity(startIdentity)) {
         nameBusyRef.current = false;
@@ -296,15 +280,13 @@ export function AuthPanel({
     const startContext = context;
     setKeyBusy(true);
     setDialogError(null);
-    setKeyError(null);
-    setKeyNotice(null);
     try {
       const name = newKeyName.trim() || L("新 key", "New key");
       const created = await transport.nodeCreateKey(name, startContext);
       if (!sameIdentity(startIdentity)) return;
       setCreatedToken({ id: created.key.id, name: created.key.name, token: created.token });
       setNewKeyName("");
-      setKeyNotice(
+      toast.success(
         L(
           "已创建 key；原值只显示这一次，请立即复制保存。",
           "Key created; its value is shown once, copy it now.",
@@ -323,7 +305,6 @@ export function AuthPanel({
     const startIdentity = identityRef.current;
     setKeyBusy(true);
     setDialogError(null);
-    setKeyError(null);
     try {
       session.cancelPendingForDirect();
       const harnessId = nodeStatus?.harness_id || sidecarState.info?.harness_id || "";
@@ -356,15 +337,16 @@ export function AuthPanel({
   const revealLocalKey = async (id: string) => {
     if (!context) return;
     const startIdentity = identityRef.current;
-    setKeyError(null);
     try {
       const revealed = await transport.nodeRevealKey(id, context);
       if (!sameIdentity(startIdentity)) return;
-      await copyText(revealed.token, id);
-      if (!sameIdentity(startIdentity)) return;
-      setKeyNotice(L("已复制 key 原值（仅本机管理）", "Copied the key value (local management only)"));
+      const copied = await copyText(revealed.token, id);
+      if (!copied || !sameIdentity(startIdentity)) return;
+      toast.success(
+        L("已复制 key 原值（仅本机管理）", "Copied the key value (local management only)"),
+      );
     } catch (error) {
-      if (sameIdentity(startIdentity)) setKeyError(describeConnectError(error));
+      if (sameIdentity(startIdentity)) toast.error(describeConnectError(error));
     }
   };
 
@@ -384,14 +366,13 @@ export function AuthPanel({
     const startContext = context;
     setKeyBusy(true);
     setDialogError(null);
-    setKeyError(null);
     try {
       await transport.nodeRenameKey(key.id, next, startContext);
       if (!sameIdentity(startIdentity)) return;
       setDialog(null);
       setDialogError(null);
       setRenameValue("");
-      setKeyNotice(L("已重命名 key。", "Key renamed."));
+      toast.success(L("已重命名 key。", "Key renamed."));
       await loadLocal(startContext);
     } catch (error) {
       if (sameIdentity(startIdentity)) setDialogError(describeConnectError(error));
@@ -406,14 +387,12 @@ export function AuthPanel({
     const startContext = context;
     setKeyBusy(true);
     setDialogError(null);
-    setKeyError(null);
-    setKeyNotice(null);
     try {
       await transport.nodeRevokeKey(key.id, startContext);
       if (!sameIdentity(startIdentity)) return;
       setDialog(null);
       setDialogError(null);
-      setKeyNotice(
+      toast.success(
         L(
           "已删除该 key；新请求和事件流会立即被拒绝。",
           "Key deleted; new requests and event streams are rejected immediately.",
@@ -450,7 +429,6 @@ export function AuthPanel({
   const toggleRelay = async (enabled: boolean) => {
     if (!context || !relayStatus || relayBusy || relayStatus.managed_by_env) return;
     setRelayBusy(true);
-    setRelayError(null);
     try {
       const next = await transport.nodeSetRelayEnabled(enabled, context);
       setRelayStatus(next);
@@ -460,7 +438,7 @@ export function AuthPanel({
         transport.disconnectNode("relay_disabled");
       }
     } catch (error) {
-      setRelayError(describeConnectError(error));
+      toast.error(describeConnectError(error));
     } finally {
       setRelayBusy(false);
     }
@@ -471,7 +449,6 @@ export function AuthPanel({
     const startIdentity = identityRef.current;
     setClaimBusy(true);
     setClaimError(null);
-    setClaimNotice(null);
     const error = await session.claimKey(claimInput);
     if (!sameIdentity(startIdentity)) return;
     setClaimBusy(false);
@@ -483,7 +460,7 @@ export function AuthPanel({
     setShowClaim(false);
     setDialog(null);
     setDialogError(null);
-    setClaimNotice(
+    toast.success(
       L(
         "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。",
         "Key claimed and the account device list refreshed; the current chat connection was not switched.",
@@ -833,8 +810,6 @@ export function AuthPanel({
                   value={nameDraft}
                   onChange={(event) => {
                     setNameDraft(event.target.value);
-                    setNameError(null);
-                    setNameNotice(null);
                   }}
                   onBlur={() => void commitName()}
                   onKeyDown={(event) => {
@@ -844,8 +819,6 @@ export function AuthPanel({
                     }
                     if (event.key === "Escape") {
                       setNameDraft(effectiveHarnessName);
-                      setNameError(null);
-                      setNameNotice(null);
                     }
                   }}
                   placeholder={DEFAULT_HARNESS_NAME}
@@ -875,8 +848,6 @@ export function AuthPanel({
                   "Used to confirm this computer when binding a device",
                 )}
               </p>
-              {nameError ? <div className="connection-error">{nameError}</div> : null}
-              {nameNotice ? <div className="connection-notice">{nameNotice}</div> : null}
             </>
           )}
         </section>
@@ -903,7 +874,6 @@ export function AuthPanel({
                   onChange={(next) => void toggleRelay(next)}
                 />
               </div>
-              {relayError ? <div className="connection-error">{relayError}</div> : null}
             </>
           )}
         </section>
@@ -935,8 +905,6 @@ export function AuthPanel({
           ) : (
             <>
               {localError ? <div className="connection-error">{localError}</div> : null}
-              {keyError ? <div className="connection-error">{keyError}</div> : null}
-              {keyNotice ? <div className="connection-notice">{keyNotice}</div> : null}
               <table className="auth-table">
                 <thead>
                   <tr>
@@ -1084,7 +1052,6 @@ export function AuthPanel({
               {sessionState.keysError ? (
                 <div className="connection-error">{sessionState.keysError}</div>
               ) : null}
-              {claimNotice ? <div className="connection-notice">{claimNotice}</div> : null}
               <table className="auth-table">
                 <thead>
                   <tr>

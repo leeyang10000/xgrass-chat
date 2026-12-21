@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "../../lib/locale";
+import { toast } from "../../lib/toast";
 import { transport } from "../../transport";
 import type { SettingsView } from "../../types";
 
@@ -21,8 +22,6 @@ export function SearchSection({
   const [apiKey, setApiKey] = useState("");
   const [hasKey, setHasKey] = useState(settings.webSearchHasKey);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const persistSeq = useRef(0);
 
   useEffect(() => {
@@ -44,8 +43,6 @@ export function SearchSection({
     const nextProvider = patch.provider ?? provider;
     const nextMode = patch.mode ?? mode;
     const key = (patch.apiKey ?? "").trim();
-    setError("");
-    setNotice("");
     setBusy(true);
     try {
       const saved = await transport.applySettings({
@@ -61,7 +58,7 @@ export function SearchSection({
       setMode(saved.webSearchMode || "balanced");
     } catch (saveError) {
       if (seq !== persistSeq.current) return;
-      setError((saveError as Error)?.message || String(saveError));
+      toast.error((saveError as Error)?.message || String(saveError));
       setProvider(settings.webSearchProvider || "off");
       setMode(settings.webSearchMode || "balanced");
     } finally {
@@ -79,18 +76,16 @@ export function SearchSection({
     if (busy) return;
     const seq = ++persistSeq.current;
     setBusy(true);
-    setError("");
-    setNotice("");
     try {
       const saved = await transport.applySettings({ webSearchClearKey: true });
       if (seq !== persistSeq.current) return;
       onSaved(saved);
       setApiKey("");
       setHasKey(saved.webSearchHasKey);
-      setNotice(t("settings.webSearch.cleared"));
+      toast.success(t("settings.webSearch.cleared"));
     } catch (saveError) {
       if (seq !== persistSeq.current) return;
-      setError((saveError as Error)?.message || String(saveError));
+      toast.error((saveError as Error)?.message || String(saveError));
     } finally {
       if (seq === persistSeq.current) setBusy(false);
     }
@@ -187,9 +182,6 @@ export function SearchSection({
             )}
           </>
         )}
-
-        {error ? <div className="settings-error">{error}</div> : null}
-        {notice ? <p className="settings-hint settings-notice">{notice}</p> : null}
 
         {hasKey ? (
           <div className="settings-actions">

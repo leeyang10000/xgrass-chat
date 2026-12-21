@@ -17,13 +17,11 @@ type AddMode = "catalog" | "custom";
 export function AddProviderCard({
   taken,
   busy,
-  error,
   onCancel,
   onSave,
 }: {
   taken: string[];
   busy: boolean;
-  error: string;
   onCancel: () => void;
   onSave: (input: ProviderInput) => Promise<void> | void;
 }) {
@@ -133,9 +131,7 @@ export function AddProviderCard({
         </>
       )}
 
-      {localError || error ? (
-        <div className="settings-error">{localError || error}</div>
-      ) : null}
+      {localError ? <div className="settings-error">{localError}</div> : null}
       <div className="settings-actions">
         <button type="button" className="settings-cancel" onClick={onCancel}>
           {t("common.cancel")}

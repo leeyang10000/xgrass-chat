@@ -29,6 +29,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,7 +50,7 @@ import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strList
 import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.showSettingsToast
 import kotlinx.coroutines.launch
 
 // ------------------------------------------------------------------ 浏览器
@@ -57,13 +58,12 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(JsonObject()) }
     var pathDraft by remember { mutableStateOf("") }
-    var busError by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
@@ -86,17 +86,17 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
 
     fun save(patch: JsonObject, onDone: (() -> Unit)? = null) {
         if (busy) return
-        busy = true; busError = null; notice = null
+        busy = true
         val previous = settings
         scope.launch {
             try {
                 settings = container.settingsRepository.applySettings(patch)
                 if (patch.has("browserExecutablePath")) pathDraft = settings.str("browserExecutablePath", "")
-                notice = "已保存"
+                showSettingsToast(context, "已保存")
                 onDone?.invoke()
             } catch (e: Throwable) {
                 settings = previous
-                busError = e.message ?: "保存失败，已回滚"
+                showSettingsToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -144,8 +144,6 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                     if (settings.bool("browserRestartRequired")) Text("已保存的路径或无头模式与正在运行的引擎不同，需要重启任务/节点后生效。", color = c.warn, style = MaterialTheme.typography.bodySmall)
                 }
             }
-            if (busError != null) ErrorBanner(busError, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             SectionSwitchRow(
                 "启用工作子智能体浏览器",
                 "浏览器运行在节点机器上，不在手机上运行",
@@ -175,7 +173,7 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     FieldLabel("浏览器引擎路径", "节点上的可执行文件路径；留空自动检测")
                     XTextField(
-                        value = pathDraft, onValueChange = { pathDraft = it; busError = null },
+                        value = pathDraft, onValueChange = { pathDraft = it },
                         placeholder = "自动检测", enabled = !busy, modifier = Modifier.fillMaxWidth(),
                         keyboardType = KeyboardType.Uri,
                     )
@@ -202,14 +200,14 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
             onConfirm = {
                 confirmClear = false
                 if (busy) return@ConfirmDialog
-                busy = true; busError = null; notice = null
+                busy = true
                 scope.launch {
                     try {
                         val saved = container.settingsRepository.clearBrowserProfile()
                         settings = saved
-                        notice = "已清理浏览器资料"
+                        showSettingsToast(context, "已清理浏览器资料")
                     } catch (e: Throwable) {
-                        busError = e.message ?: "清理失败"
+                        showSettingsToast(context, e.message ?: "清理失败")
                     } finally { busy = false }
                 }
             },
@@ -231,13 +229,12 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
 @Composable
 internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(JsonObject()) }
     var cuaStatus by remember { mutableStateOf<JsonObject?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var confirmRevoke by remember { mutableStateOf(false) }
     var confirmSystemInput by remember { mutableStateOf(false) }
@@ -256,16 +253,16 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
 
     fun save(patch: JsonObject) {
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         val previous = settings
         scope.launch {
             try {
                 settings = container.settingsRepository.applySettings(patch)
-                notice = "已保存"
+                showSettingsToast(context, "已保存")
                 refreshMeta(container)
             } catch (e: Throwable) {
                 settings = previous
-                error = e.message ?: "保存失败，已回滚"
+                showSettingsToast(context, e.message ?: "保存失败，已回滚")
             } finally { busy = false }
         }
     }
@@ -304,8 +301,6 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
                 val allowed = settings.strList("cuaAlwaysAllowApps")
                 if (allowed.isNotEmpty()) Text("已允许应用：${allowed.joinToString(", ")}", color = c.muted, style = MaterialTheme.typography.bodySmall)
             }
-            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             SectionSwitchRow("启用桌面控制", "允许任务在节点桌面操作应用", settings.bool("cuaEnabled"), enabled = !busy) { next ->
                 save(Json.obj("cuaEnabled" to next))
             }
@@ -327,21 +322,21 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
             Row(Modifier.fillMaxWidth().padding(16.dp)) {
                 XButton("检查授权", onClick = {
                     if (busy) return@XButton
-                    busy = true; error = null; notice = null
+                    busy = true
                     scope.launch {
                         try {
                             val result = container.settingsRepository.checkCua()
                             cuaStatus = result
-                            notice = "已检查节点桌面授权状态"
+                            showSettingsToast(context, "已检查节点桌面授权状态")
                         } catch (e: com.xgrass.chat.data.HarnessError) {
                             if (e.status == 404) {
                                 runCatching { container.settingsRepository.getSettings() }.onSuccess { raw ->
                                     settings = raw; cuaStatus = raw.obj("cuaStatus")
-                                    notice = "已读取节点缓存的桌面状态"
-                                }.onFailure { error = it.message ?: "检查失败" }
-                            } else error = e.message ?: "检查失败"
+                                    showSettingsToast(context, "已读取节点缓存的桌面状态")
+                                }.onFailure { showSettingsToast(context, it.message ?: "检查失败") }
+                            } else showSettingsToast(context, e.message ?: "检查失败")
                         } catch (e: Throwable) {
-                            error = e.message ?: "检查失败"
+                            showSettingsToast(context, e.message ?: "检查失败")
                         } finally { busy = false }
                     }
                 }, primary = false, enabled = !busy)
@@ -368,15 +363,15 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
             onConfirm = {
                 confirmRevoke = false
                 if (busy) return@ConfirmDialog
-                busy = true; error = null; notice = null
+                busy = true
                 scope.launch {
                     try {
                         val result = container.settingsRepository.revokeCua()
                         cuaStatus = result
-                        notice = "已撤销授权"
+                        showSettingsToast(context, "已撤销授权")
                         runCatching { container.settingsRepository.getSettings() }.onSuccess { settings = it }
                     } catch (e: Throwable) {
-                        error = e.message ?: "撤销失败"
+                        showSettingsToast(context, e.message ?: "撤销失败")
                     } finally { busy = false }
                 }
             },
@@ -398,14 +393,13 @@ private data class SkillItem(
 @Composable
 internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var meta by remember { mutableStateOf<JsonObject?>(null) }
     var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
 
     suspend fun load() {
         loading = true; loadError = null
@@ -426,32 +420,32 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
 
     fun create() {
         val name = newName.trim()
-        if (name.isEmpty()) { error = "请输入技能名称"; return }
+        if (name.isEmpty()) { showSettingsToast(context, "请输入技能名称"); return }
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         scope.launch {
             try {
                 val updated = container.settingsRepository.createSkill(name)
                 applyMeta(updated.raw)
                 newName = ""
-                notice = "已创建技能 $name"
+                showSettingsToast(context, "已创建技能 $name")
             } catch (e: Throwable) {
-                error = e.message ?: "创建失败"
+                showSettingsToast(context, e.message ?: "创建失败")
             } finally { busy = false }
         }
     }
 
     fun toggle(skill: SkillItem) {
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         val disable = !skill.disabled
         scope.launch {
             try {
                 val updated = container.settingsRepository.toggleSkill(skill.name, disable)
                 applyMeta(updated.raw)
-                notice = if (disable) "已停用技能 ${skill.name}" else "已启用技能 ${skill.name}"
+                showSettingsToast(context, if (disable) "已停用技能 ${skill.name}" else "已启用技能 ${skill.name}")
             } catch (e: Throwable) {
-                error = e.message ?: "切换失败"
+                showSettingsToast(context, e.message ?: "切换失败")
             } finally { busy = false }
         }
     }
@@ -475,11 +469,9 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
             NodeImpactHint(session)
             Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建与切换。不会打开远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 XTextField(
-                    value = newName, onValueChange = { newName = it; error = null },
+                    value = newName, onValueChange = { newName = it },
                     placeholder = "新工作区技能名称", enabled = !busy, modifier = Modifier.weight(1f),
                     onImeAction = { create() },
                 )
@@ -581,14 +573,13 @@ private fun parseKv(lines: String, delimiter: Char): JsonArray {
 @Composable
 internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var meta by remember { mutableStateOf<JsonObject?>(null) }
     var editing by remember { mutableStateOf<McpDraft?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<McpItem?>(null) }
 
     suspend fun load() {
@@ -610,14 +601,14 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
 
     fun toggle(item: McpItem) {
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         scope.launch {
             try {
                 val updated = container.settingsRepository.toggleMcp(item.name, !item.enabled)
                 applyMeta(updated.raw)
-                notice = if (item.enabled) "已停用 ${item.name}" else "已启用 ${item.name}"
+                showSettingsToast(context, if (item.enabled) "已停用 ${item.name}" else "已启用 ${item.name}")
             } catch (e: Throwable) {
-                error = e.message ?: "切换失败"
+                showSettingsToast(context, e.message ?: "切换失败")
             } finally { busy = false }
         }
     }
@@ -653,9 +644,10 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
                 val updated = container.settingsRepository.saveMcp(body)
                 applyMeta(updated.raw)
                 editing = null
-                notice = "已保存 MCP 服务器 $name"
+                showSettingsToast(context, "已保存 MCP 服务器 $name")
             } catch (e: Throwable) {
-                editing = editing?.copy(saving = false, error = e.message ?: "保存失败")
+                editing = editing?.copy(saving = false)
+                showSettingsToast(context, e.message ?: "保存失败")
             }
         }
     }
@@ -701,11 +693,10 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             mcp.strOrNull("configPath")?.takeIf { it.isNotBlank() }?.let {
                 Text("配置文件（仅显示）：$it", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
             }
-            if (mcp.strOrNull("error")?.isNotBlank() == true) {
-                ErrorBanner("MCP 配置错误：${mcp.str("error")}", Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            val mcpConfigError = mcp.strOrNull("error")?.takeIf { it.isNotBlank() }
+            LaunchedEffect(mcpConfigError) {
+                if (mcpConfigError != null) showSettingsToast(context, "MCP 配置错误：$mcpConfigError")
             }
-            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("MCP 服务器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 Text("＋ 添加服务器", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) {
@@ -779,14 +770,14 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             onConfirm = {
                 deleteTarget = null
                 if (busy) return@ConfirmDialog
-                busy = true; error = null; notice = null
+                busy = true
                 scope.launch {
                     try {
                         val updated = container.settingsRepository.deleteMcp(item.name)
                         applyMeta(updated.raw)
-                        notice = "已删除 ${item.name}"
+                        showSettingsToast(context, "已删除 ${item.name}")
                     } catch (e: Throwable) {
-                        error = e.message ?: "删除失败"
+                        showSettingsToast(context, e.message ?: "删除失败")
                     } finally { busy = false }
                 }
             },

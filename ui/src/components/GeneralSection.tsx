@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import {
   DEFAULT_SCREENSHOT_SHORTCUT,
   acceleratorFromEvent,
@@ -100,26 +101,17 @@ export function GeneralSection({
     settings.multiTask === "serial" ? "serial" : "parallel",
   );
   const [multiTaskSaving, setMultiTaskSaving] = useState(false);
-  const [multiTaskError, setMultiTaskError] = useState("");
   const [onCrashTasksSaving, setOnCrashTasksSaving] = useState(false);
   const [onInterruptSaving, setOnInterruptSaving] = useState(false);
   const [imageReadSaving, setImageReadSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
-  const [busyError, setBusyError] = useState("");
-  const [afterDispatchError, setAfterDispatchError] = useState("");
-  const [onCrashTasksError, setOnCrashTasksError] = useState("");
-  const [onInterruptError, setOnInterruptError] = useState("");
-  const [imageReadError, setImageReadError] = useState("");
-  const [transcriptError, setTranscriptError] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
-  const [autostartError, setAutostartError] = useState("");
   const [shortcut, setShortcut] = useState(
     settings.screenshotShortcut ?? DEFAULT_SCREENSHOT_SHORTCUT,
   );
   const [recording, setRecording] = useState(false);
   const [shortcutPending, setShortcutPending] = useState(false);
-  const [shortcutError, setShortcutError] = useState("");
   const shortcutInput = useRef<HTMLInputElement>(null);
   // suspend → set → resume must never interleave, or the old hotkey can be
   // re-armed while the new one is still being registered.
@@ -128,12 +120,10 @@ export function GeneralSection({
     normalizePermission(settings.permission),
   );
   const [permissionSaving, setPermissionSaving] = useState(false);
-  const [permissionError, setPermissionError] = useState("");
   const [contextDraft, setContextDraft] = useState(
     String(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K),
   );
   const [contextSaving, setContextSaving] = useState(false);
-  const [contextError, setContextError] = useState("");
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
@@ -187,7 +177,7 @@ export function GeneralSection({
         if (!cancelled) setAutostart(enabled);
       })
       .catch((error: unknown) => {
-        if (!cancelled) setAutostartError(errorText(error));
+        if (!cancelled) toast.error(errorText(error));
       });
     return () => {
       cancelled = true;
@@ -235,7 +225,6 @@ export function GeneralSection({
 
   const startRecording = () => {
     if (recording || shortcutPending) return;
-    setShortcutError("");
     setRecording(true);
     void enqueueShortcut(() => transport.suspendScreenshotShortcut());
   };
@@ -258,7 +247,6 @@ export function GeneralSection({
     if (!next) return;
 
     setShortcutPending(true);
-    setShortcutError("");
     try {
       const saved = await enqueueShortcut(() =>
         transport.setScreenshotShortcut(next),
@@ -269,7 +257,7 @@ export function GeneralSection({
       shortcutInput.current?.blur();
     } catch {
       // Rust restored the previous hotkey; keep showing the old value.
-      setShortcutError(t("settings.screenshotError"));
+      toast.error(t("settings.screenshotError"));
       setRecording(false);
       void enqueueShortcut(() => transport.resumeScreenshotShortcut());
       shortcutInput.current?.blur();
@@ -283,12 +271,11 @@ export function GeneralSection({
     const previous = autostart;
     setAutostart(next);
     setAutostartSaving(true);
-    setAutostartError("");
     try {
       setAutostart(await transport.setAutostart(next));
     } catch (saveError) {
       setAutostart(previous);
-      setAutostartError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setAutostartSaving(false);
     }
@@ -299,13 +286,12 @@ export function GeneralSection({
     const previous = busySend;
     setBusySend(next);
     setBusySaving(true);
-    setBusyError("");
     try {
       const saved = await transport.saveAppearance({ busySend: next });
       onSaved({ ...settings, busySend: saved.busySend ?? next });
     } catch (saveError) {
       setBusySend(previous);
-      setBusyError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setBusySaving(false);
     }
@@ -316,13 +302,12 @@ export function GeneralSection({
     const previous = afterDispatch;
     setAfterDispatch(next);
     setAfterDispatchSaving(true);
-    setAfterDispatchError("");
     try {
       const saved = await transport.saveAppearance({ afterDispatch: next });
       onSaved({ ...settings, afterDispatch: saved.afterDispatch ?? next });
     } catch (saveError) {
       setAfterDispatch(previous);
-      setAfterDispatchError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setAfterDispatchSaving(false);
     }
@@ -333,13 +318,12 @@ export function GeneralSection({
     const previous = multiTask;
     setMultiTask(next);
     setMultiTaskSaving(true);
-    setMultiTaskError("");
     try {
       const saved = await transport.saveAppearance({ multiTask: next });
       onSaved({ ...settings, multiTask: saved.multiTask ?? next });
     } catch (saveError) {
       setMultiTask(previous);
-      setMultiTaskError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setMultiTaskSaving(false);
     }
@@ -350,13 +334,12 @@ export function GeneralSection({
     const previous = onCrashTasks;
     setOnCrashTasks(next);
     setOnCrashTasksSaving(true);
-    setOnCrashTasksError("");
     try {
       const saved = await transport.saveAppearance({ onCrashTasks: next });
       onSaved({ ...settings, onCrashTasks: saved.onCrashTasks ?? next });
     } catch (saveError) {
       setOnCrashTasks(previous);
-      setOnCrashTasksError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setOnCrashTasksSaving(false);
     }
@@ -367,13 +350,12 @@ export function GeneralSection({
     const previous = onInterrupt;
     setOnInterrupt(next);
     setOnInterruptSaving(true);
-    setOnInterruptError("");
     try {
       const saved = await transport.saveAppearance({ onInterrupt: next });
       onSaved({ ...settings, onInterrupt: saved.onInterrupt ?? next });
     } catch (saveError) {
       setOnInterrupt(previous);
-      setOnInterruptError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setOnInterruptSaving(false);
     }
@@ -384,13 +366,12 @@ export function GeneralSection({
     const previous = imageRead;
     setImageRead(next);
     setImageReadSaving(true);
-    setImageReadError("");
     try {
       const saved = await transport.saveAppearance({ imageRead: next });
       onSaved({ ...settings, imageRead: saved.imageRead ?? next });
     } catch (saveError) {
       setImageRead(previous);
-      setImageReadError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setImageReadSaving(false);
     }
@@ -399,7 +380,6 @@ export function GeneralSection({
   const saveTranscript = async (patch: AppearanceInput) => {
     if (transcriptSaving) return;
     setTranscriptSaving(true);
-    setTranscriptError("");
     try {
       const saved = await transport.saveAppearance(patch);
       onSaved({
@@ -412,7 +392,7 @@ export function GeneralSection({
       setTranscriptView(normalizeTranscriptView(settings.transcriptView));
       setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
       setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
-      setTranscriptError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setTranscriptSaving(false);
     }
@@ -423,7 +403,6 @@ export function GeneralSection({
     const previous = permission;
     setPermission(next);
     setPermissionSaving(true);
-    setPermissionError("");
     try {
       const saved = await transport.applySettings({ permission: next });
       const value = normalizePermission(saved.permission);
@@ -431,7 +410,7 @@ export function GeneralSection({
       onSaved({ ...settings, permission: value });
     } catch (saveError) {
       setPermission(previous);
-      setPermissionError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setPermissionSaving(false);
     }
@@ -441,7 +420,6 @@ export function GeneralSection({
 
   const saveContextSize = async (next: number) => {
     setContextSaving(true);
-    setContextError("");
     try {
       const saved = await transport.applySettings({ contextSizeK: next });
       const value = saved.contextSizeK ?? next;
@@ -449,7 +427,7 @@ export function GeneralSection({
       onSaved({ ...settings, contextSizeK: value });
     } catch (saveError) {
       setContextDraft(String(savedContextK));
-      setContextError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setContextSaving(false);
     }
@@ -505,7 +483,6 @@ export function GeneralSection({
             <option value="now">{t("agent.busySend.now")}</option>
           </select>
         </div>
-        {busyError ? <div className="settings-error">{busyError}</div> : null}
       </section>
 
       <section className="settings-section">
@@ -527,9 +504,6 @@ export function GeneralSection({
             <option value="wait">{t("agent.afterDispatch.wait")}</option>
           </select>
         </div>
-        {afterDispatchError ? (
-          <div className="settings-error">{afterDispatchError}</div>
-        ) : null}
       </section>
 
       <section className="settings-section">
@@ -551,9 +525,6 @@ export function GeneralSection({
             <option value="parallel">{t("agent.multiTask.parallel")}</option>
           </select>
         </div>
-        {multiTaskError ? (
-          <div className="settings-error">{multiTaskError}</div>
-        ) : null}
       </section>
 
       <section className="settings-section">
@@ -575,9 +546,6 @@ export function GeneralSection({
             <option value="continue">{t("agent.onCrashTasks.continue")}</option>
           </select>
         </div>
-        {onCrashTasksError ? (
-          <div className="settings-error">{onCrashTasksError}</div>
-        ) : null}
       </section>
 
       <section className="settings-section">
@@ -599,9 +567,6 @@ export function GeneralSection({
             <option value="message">{t("agent.onInterrupt.message")}</option>
           </select>
         </div>
-        {onInterruptError ? (
-          <div className="settings-error">{onInterruptError}</div>
-        ) : null}
       </section>
 
       <section className="settings-section">
@@ -623,9 +588,6 @@ export function GeneralSection({
             <option value="direct">{t("agent.imageRead.direct")}</option>
           </select>
         </div>
-        {imageReadError ? (
-          <div className="settings-error">{imageReadError}</div>
-        ) : null}
       </section>
 
       <section className="settings-section">
@@ -700,9 +662,6 @@ export function GeneralSection({
             ))}
           </select>
         </div>
-        {transcriptError ? (
-          <div className="settings-error">{transcriptError}</div>
-        ) : null}
       </section>
 
       <section className="settings-section">
@@ -733,9 +692,6 @@ export function GeneralSection({
             <span className="settings-k-suffix">{t("agent.contextSizeUnit")}</span>
           </div>
         </div>
-        {contextError ? (
-          <div className="settings-error">{contextError}</div>
-        ) : null}
       </section>
 
       {transport.capabilities().autostart ||
@@ -755,9 +711,6 @@ export function GeneralSection({
                   onChange={(next) => void saveAutostart(next)}
                 />
               </div>
-              {autostartError ? (
-                <div className="settings-error">{autostartError}</div>
-              ) : null}
             </>
           ) : null}
           {transport.capabilities().screenshotHotkey ? (
@@ -785,9 +738,6 @@ export function GeneralSection({
                   onKeyDown={(event) => void recordShortcut(event)}
                 />
               </div>
-              {shortcutError ? (
-                <div className="settings-error">{shortcutError}</div>
-              ) : null}
             </>
           ) : null}
         </section>
@@ -815,9 +765,6 @@ export function GeneralSection({
             ))}
           </select>
         </div>
-        {permissionError ? (
-          <div className="settings-error">{permissionError}</div>
-        ) : null}
       </section>
     </div>
   );

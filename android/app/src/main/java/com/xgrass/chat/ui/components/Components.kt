@@ -1,8 +1,10 @@
 package com.xgrass.chat.ui.components
 
+import android.content.Context
 import android.graphics.Typeface
 import android.text.method.LinkMovementMethod
 import android.widget.TextView
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -123,6 +125,11 @@ fun MonospaceText(text: String, modifier: Modifier = Modifier, maxLines: Int = I
             maxLines = maxLines, overflow = TextOverflow.Ellipsis, softWrap = maxLines == Int.MAX_VALUE,
         )
     }
+}
+
+fun showSettingsToast(context: Context, message: String) {
+    if (message.isBlank()) return
+    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 }
 
 @Composable

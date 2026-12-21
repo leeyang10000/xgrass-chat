@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,8 +52,7 @@ import com.xgrass.chat.data.bool
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
-import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.showSettingsToast
 import kotlinx.coroutines.launch
 
 private data class ProviderEditForm(
@@ -69,20 +69,18 @@ private data class ProviderEditForm(
     val saving: Boolean = false,
     val fetching: Boolean = false,
     val error: String? = null,
-    val notice: String? = null,
     val envStatus: Map<String, Boolean> = emptyMap(),
 )
 
 @Composable
 internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var payload by remember { mutableStateOf<ProvidersPayload?>(null) }
     var settings by remember { mutableStateOf(JsonObject()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showThinkingPicker by remember { mutableStateOf(false) }
@@ -108,12 +106,12 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
 
     fun withBusy(block: suspend () -> Unit) {
         if (busy) return
-        busy = true; error = null; notice = null
+        busy = true
         scope.launch {
             try {
                 block()
             } catch (e: Throwable) {
-                error = e.message ?: "操作失败"
+                showSettingsToast(context, e.message ?: "操作失败")
             } finally {
                 busy = false
             }
@@ -124,7 +122,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         payload = container.settingsRepository.selectModel(provider, model)
         refreshMeta(container)
         showModelPicker = false
-        notice = "已切换当前模型"
+        showSettingsToast(context, "已切换当前模型")
     }
 
     fun chooseThinking(effort: String?) = withBusy {
@@ -133,14 +131,14 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         payload = container.settingsRepository.getProviders()
         refreshMeta(container)
         showThinkingPicker = false
-        notice = if (effort.isNullOrEmpty()) "推理等级已恢复自动" else "已保存推理等级"
+        showSettingsToast(context, if (effort.isNullOrEmpty()) "推理等级已恢复自动" else "已保存推理等级")
     }
 
     fun saveWorkerModels(models: JsonArray) = withBusy {
         payload = container.settingsRepository.setWorkerModels(models)
         refreshMeta(container)
         showWorkerModels = false
-        notice = "已保存子任务模型"
+        showSettingsToast(context, "已保存子任务模型")
     }
 
     fun openEditor(provider: ProviderView?) {
@@ -191,15 +189,16 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         if (form.env.isNotEmpty()) body.add("env", Json.valueOf(form.env))
         if (form.baseUrlEnv.isNotEmpty()) body.add("baseUrlEnv", Json.valueOf(form.baseUrlEnv))
         if (!form.retryMode.isNullOrBlank()) body.addProperty("retryMode", form.retryMode)
-        editing = form.copy(saving = true, error = null, notice = null)
+        editing = form.copy(saving = true, error = null)
         scope.launch {
             try {
                 payload = container.settingsRepository.saveProvider(body)
                 refreshMeta(container)
                 editing = null
-                notice = "已保存提供商"
+                showSettingsToast(context, "已保存提供商")
             } catch (e: Throwable) {
-                editing = editing?.copy(saving = false, error = e.message ?: "保存失败")
+                editing = editing?.copy(saving = false)
+                showSettingsToast(context, e.message ?: "保存失败")
             }
         }
     }
@@ -207,23 +206,26 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
     fun fetchRemoteModels(form: ProviderEditForm) {
         val base = form.baseUrl.trim()
         if (base.isEmpty()) { editing = form.copy(error = "请先填写接口地址"); return }
-        editing = form.copy(fetching = true, error = null, notice = null)
+        editing = form.copy(fetching = true, error = null)
         scope.launch {
             try {
                 val remote = container.settingsRepository.listRemoteModels(
                     base, form.apiKey.trim().ifEmpty { null }, form.id,
                 )
                 if (remote.isEmpty()) {
-                    editing = form.copy(fetching = false, error = "未获取到模型列表")
+                    editing = form.copy(fetching = false)
+                    showSettingsToast(context, "未获取到模型列表")
                 } else {
                     val merged = form.models.toMutableList()
                     for (model in remote) {
                         if (merged.none { it.id == model.id }) merged.add(model)
                     }
-                    editing = form.copy(fetching = false, models = merged, notice = "已获取 ${remote.size} 个模型")
+                    editing = form.copy(fetching = false, models = merged)
+                    showSettingsToast(context, "已获取 ${remote.size} 个模型")
                 }
             } catch (e: Throwable) {
-                editing = editing?.copy(fetching = false, error = e.message ?: "获取模型失败")
+                editing = editing?.copy(fetching = false)
+                showSettingsToast(context, e.message ?: "获取模型失败")
             }
         }
     }
@@ -253,8 +255,6 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             NodeImpactHint(session)
-            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             Spacer(Modifier.height(4.dp))
             SettingsRow(
                 "当前提供商",
@@ -278,9 +278,12 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 Text("＋ 添加提供商", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { openEditor(null) }.padding(6.dp))
             }
             if (data.providers.isEmpty()) {
-                Box(Modifier.fillMaxWidth().padding(16.dp)) {
-                    NoticeBanner("还没有配置提供商。添加一个提供商并配置模型后即可开始对话。")
-                }
+                Text(
+                    "还没有配置提供商。添加一个提供商并配置模型后即可开始对话。",
+                    color = c.muted,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
                 XButton("添加提供商", onClick = { openEditor(null) }, modifier = Modifier.padding(horizontal = 16.dp))
             }
             for (provider in data.providers) {
@@ -352,7 +355,6 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                     }
                 }
             }
-            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
         }
     }
 
@@ -384,7 +386,6 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                     Text("当前模型没有声明可选推理等级；可保持自动。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
                 }
             }
-            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
         }
     }
 
@@ -423,7 +424,6 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 }
                 if (data?.providers.isNullOrEmpty()) Text("暂无可用提供商", color = c.muted)
             }
-            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 XButton("取消", onClick = { showWorkerModels = false }, primary = false, enabled = !busy)
@@ -450,7 +450,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 withBusy {
                     payload = container.settingsRepository.deleteProvider(target.id)
                     refreshMeta(container)
-                    notice = "已删除提供商"
+                    showSettingsToast(context, "已删除提供商")
                 }
             },
             onDismiss = { deleteTarget = null },
@@ -466,18 +466,17 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 value = working, onValueChange = { working = it }, placeholder = "/workspace",
                 enabled = !busy, modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri,
             )
-            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 XButton("取消", onClick = { workdirDraft = null }, primary = false, enabled = !busy)
                 Spacer(Modifier.width(8.dp))
                 XButton("保存", onClick = {
-                    if (working.trim().isEmpty()) { error = "工作目录不能为空"; return@XButton }
+                    if (working.trim().isEmpty()) { showSettingsToast(context, "工作目录不能为空"); return@XButton }
                     withBusy {
                         settings = container.settingsRepository.applySettings(Json.obj("workdir" to working.trim()))
                         refreshMeta(container)
                         workdirDraft = null
-                        notice = "已保存工作目录"
+                        showSettingsToast(context, "已保存工作目录")
                     }
                 }, enabled = !busy)
             }
@@ -497,9 +496,9 @@ private fun ProviderEditorPage(
     val c = LocalXColors.current
     var confirmDiscard by remember { mutableStateOf(false) }
     val initial = remember(form.id) {
-        form.copy(saving = false, fetching = false, error = null, notice = null, envStatus = emptyMap(), apiKey = "")
+        form.copy(saving = false, fetching = false, error = null, envStatus = emptyMap(), apiKey = "")
     }
-    val dirty = form.copy(saving = false, fetching = false, error = null, notice = null, envStatus = emptyMap(), apiKey = "") != initial ||
+    val dirty = form.copy(saving = false, fetching = false, error = null, envStatus = emptyMap(), apiKey = "") != initial ||
         form.apiKey.isNotBlank()
     fun requestBack() {
         if (form.saving) return
@@ -598,8 +597,10 @@ private fun ProviderEditorPage(
                     onChange(form.copy(models = form.models + ProviderModel(id = "", name = ""), error = null))
                 }.padding(vertical = 10.dp),
             )
-            if (form.error != null) { Spacer(Modifier.height(4.dp)); ErrorBanner(form.error) }
-            if (form.notice != null) { Spacer(Modifier.height(4.dp)); NoticeBanner(form.notice) }
+            if (form.error != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(form.error, color = c.muted, style = MaterialTheme.typography.bodySmall)
+            }
             Spacer(Modifier.height(16.dp))
             XButton(
                 text = if (form.saving) "保存中…" else "保存",

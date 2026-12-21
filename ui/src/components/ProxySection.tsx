@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { transport } from "../transport";
 import type { SettingsView } from "../types";
 import { SettingsSwitch } from "./SettingsSwitch";
@@ -17,7 +18,6 @@ export function ProxySection({
   const [enabled, setEnabled] = useState(saved !== "");
   const [address, setAddress] = useState(saved);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
   const persistSeq = useRef(0);
 
   const errorText = (value: unknown) =>
@@ -32,18 +32,14 @@ export function ProxySection({
   const persist = async (nextEnabled: boolean, nextAddress: string) => {
     const trimmed = nextAddress.trim();
     if (nextEnabled && !trimmed) {
-      setError(t("proxy.addressRequired"));
+      toast.error(t("proxy.addressRequired"));
       return;
     }
     const value = nextEnabled ? trimmed : "";
     const current = (settings.httpProxy ?? "").trim();
-    if (value === current) {
-      setError("");
-      return;
-    }
+    if (value === current) return;
     const seq = ++persistSeq.current;
     setSaving(true);
-    setError("");
     try {
       const next = await transport.applySettings({ httpProxy: value });
       if (seq !== persistSeq.current) return;
@@ -53,7 +49,7 @@ export function ProxySection({
       setEnabled(stored !== "");
     } catch (saveError) {
       if (seq !== persistSeq.current) return;
-      setError(errorText(saveError));
+      toast.error(errorText(saveError));
       const stored = (settings.httpProxy ?? "").trim();
       setEnabled(stored !== "");
       if (stored) setAddress(stored);
@@ -83,7 +79,6 @@ export function ProxySection({
               setEnabled(next);
               if (next) {
                 if (address.trim()) void persist(true, address);
-                else setError("");
               } else {
                 void persist(false, address);
               }
@@ -113,7 +108,6 @@ export function ProxySection({
         </label>
         <p className="settings-hint">{t("proxy.addressHint")}</p>
         <p className="settings-hint">{t("proxy.hint")}</p>
-        {error ? <div className="settings-error">{error}</div> : null}
       </section>
     </div>
   );

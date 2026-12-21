@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isAppSourcedMcp } from "../apps";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { transport } from "../transport";
 import type {
   McpKeyValueInfo,
@@ -90,25 +91,42 @@ function blankDraft(): McpDraft {
 export function McpSection() {
   const { t } = useLocale();
   const [meta, setMeta] = useState<Meta | null>(null);
-  const [metaError, setMetaError] = useState("");
   const [draft, setDraft] = useState<McpDraft | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpError, setMcpError] = useState("");
   const [pendingDelete, setPendingDelete] = useState<McpServerInfo | null>(null);
+  const lastLoadError = useRef("");
+  const lastConfigError = useRef("");
 
   const refresh = useCallback(async () => {
     try {
       const next = await transport.meta();
       setMeta(next);
-      setMetaError("");
+      lastLoadError.current = "";
     } catch (loadError) {
-      setMetaError((loadError as Error)?.message || String(loadError));
+      const message = (loadError as Error)?.message || String(loadError);
+      setMeta(null);
+      if (lastLoadError.current !== message) {
+        lastLoadError.current = message;
+        toast.error(message);
+      }
     }
   }, []);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    const message = meta?.mcp?.error?.trim();
+    if (!message) {
+      lastConfigError.current = "";
+      return;
+    }
+    if (lastConfigError.current === message) return;
+    lastConfigError.current = message;
+    toast.error(message);
+  }, [meta?.mcp?.error]);
 
   // The panel's own Escape handler closes the whole settings dialog, so the
   // confirmation layer captures Escape first and only cancels itself.
@@ -130,11 +148,10 @@ export function McpSection() {
   const toggleMcp = async (server: McpServerInfo) => {
     if (isAppSourcedMcp(server)) return;
     setMcpBusy(true);
-    setMcpError("");
     try {
       setMeta(await transport.toggleMcp(server.name, !server.enabled));
     } catch (toggleError) {
-      setMcpError(errorText(toggleError));
+      toast.error(errorText(toggleError));
     } finally {
       setMcpBusy(false);
     }
@@ -143,12 +160,11 @@ export function McpSection() {
   const deleteMcp = async (server: McpServerInfo) => {
     if (isAppSourcedMcp(server)) return;
     setMcpBusy(true);
-    setMcpError("");
     try {
       setMeta(await transport.deleteMcp(server.name));
       if (draft?.original === server.name) setDraft(null);
     } catch (deleteError) {
-      setMcpError(errorText(deleteError));
+      toast.error(errorText(deleteError));
     } finally {
       setMcpBusy(false);
     }
@@ -198,7 +214,7 @@ export function McpSection() {
       setMeta(await transport.saveMcp(input));
       setDraft(null);
     } catch (saveError) {
-      setMcpError(errorText(saveError));
+      toast.error(errorText(saveError));
     } finally {
       setMcpBusy(false);
     }
@@ -213,10 +229,6 @@ export function McpSection() {
       <section className="settings-section">
         <h3 className="settings-section-title">{t("agent.mcp")}</h3>
         <p className="settings-hint">{t("agent.mcpHint")}</p>
-        {metaError ? <div className="settings-error">{metaError}</div> : null}
-        {meta?.mcp?.error ? (
-          <div className="settings-error">{meta.mcp.error}</div>
-        ) : null}
         {mcpConfigPath ? (
           <p className="settings-hint settings-config-path">
             {t("agent.mcpConfig")}: <code>{mcpConfigPath}</code>
@@ -315,7 +327,6 @@ export function McpSection() {
             })}
           </div>
         )}
-        {mcpError ? <div className="settings-error">{mcpError}</div> : null}
         <div className="settings-actions">
           <button
             type="button"

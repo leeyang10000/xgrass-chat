@@ -217,7 +217,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.capabilities.cua.platformHint":
     "Windows 10/11, macOS 14+, and Linux with X11/XWayland are supported. Native Wayland can usually read the accessibility tree but may refuse screenshots or input; the task will be told what is unavailable.",
   "settings.loading": "Loading settings…",
-  "settings.error": "Failed to load settings. Try again.",
+  "settings.error": "Unable to load settings.",
+  "settings.retry": "Retry",
 
   "agent.workspace": "Workspace",
   "agent.workdir": "Working directory",

@@ -218,7 +218,8 @@ export const zh = {
   "settings.capabilities.cua.platformHint":
     "支持 Windows 10/11、macOS 14+、以及 X11/XWayland 的 Linux。原生 Wayland 通常能读无障碍树，但截图或输入可能被拒绝；任务会被告知哪些能力不可用。",
   "settings.loading": "正在读取设置…",
-  "settings.error": "读取设置失败，请重试。",
+  "settings.error": "无法加载设置。",
+  "settings.retry": "重试",
 
   "agent.workspace": "工作区",
   "agent.workdir": "工作目录",
