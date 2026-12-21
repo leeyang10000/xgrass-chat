@@ -60,7 +60,7 @@ fn preflight_response(origin: &str) -> Response {
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -230,6 +230,24 @@ mod tests {
             assert!(
                 allow.contains(name),
                 "missing CORS allow header {name}: {allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_allows_put_for_relay_toggle() {
+        let response = preflight_response("http://tauri.localhost");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let methods = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            assert!(
+                methods.split(',').any(|item| item.trim() == method),
+                "missing CORS allow method {method}: {methods}"
             );
         }
     }

@@ -206,6 +206,40 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
             "missing CORS allow header {header}: {allow_headers}"
         );
     }
+    // The desktop WebView toggles the native relay with PUT + JSON, which
+    // triggers a CORS preflight for PUT; WebKit reports a rejected preflight
+    // as a bare "Load failed".
+    let response = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/node/relay"))
+        .header("Origin", "http://tauri.localhost")
+        .header("Access-Control-Request-Method", "PUT")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization, content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://tauri.localhost")
+    );
+    let allow_methods = response
+        .headers()
+        .get("access-control-allow-methods")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    assert!(
+        allow_methods
+            .split(',')
+            .any(|method| method.trim() == "PUT"),
+        "missing CORS allow method PUT: {allow_methods}"
+    );
     let response = http
         .request(reqwest::Method::OPTIONS, format!("{base}/api/meta"))
         .header("Origin", "https://evil.example")
