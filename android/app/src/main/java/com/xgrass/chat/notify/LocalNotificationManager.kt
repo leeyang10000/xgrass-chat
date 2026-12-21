@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.xgrass.chat.MainActivity
+import com.xgrass.chat.R
 import com.xgrass.chat.data.SecureStore
 import java.util.concurrent.ConcurrentHashMap
 
@@ -142,7 +143,7 @@ class LocalNotificationManager(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(appContext, channel)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_brand)
             .setContentTitle("芽 Xgrass Chat")
             .setContentText(body)
             .setSubText(if (kind == "approval_ask") "等待审批" else nodeLabel)
@@ -160,7 +161,7 @@ class LocalNotificationManager(
         val intent = Intent(appContext, MainActivity::class.java)
         val pending = PendingIntent.getActivity(appContext, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(appContext, CHANNEL_SERVICE)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_brand)
             .setContentTitle("芽 Xgrass Chat")
             .setContentText("正在接收 $nodeLabel 的通知")
             .setOngoing(true)
