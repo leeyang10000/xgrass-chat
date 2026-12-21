@@ -5,7 +5,14 @@
 export const zh = {
   "common.copy": "复制",
   "common.copied": "已复制",
-  "connection.keychainReadFailed": "无法读取钥匙串中的登录信息，请重新登录",
+  "connection.keychainReadFailed": "无法读取钥匙串中的登录信息。请重试读取，或重新登录。",
+  "connection.keychainCancelled": "用户取消了钥匙串访问。请重试读取，并在系统对话框中允许。",
+  "connection.keychainDenied": "钥匙串访问被拒绝。请重试读取，并在系统对话框中选择始终允许。",
+  "connection.keychainLocked": "钥匙串已锁定。请解锁后重试读取。",
+  "connection.keychainUnavailable": "钥匙串不可用。请稍后重试读取。",
+  "connection.keychainMissingEntitlement": "当前程序缺少钥匙串权限配置。请重试读取；若仍失败，请检查开发签名后重试。",
+  "connection.keychainMigrateFailed": "无法迁移旧登录信息，原记录已保留。请重试读取。",
+  "connection.retryRead": "重试读取",
 
   "process.done.thinking": "已完成分析",
   "process.done.read": "已读取文件",

@@ -1590,10 +1590,25 @@ export function ConnectionPanel({
     (sessionState.errorKind === "storage" ||
       sessionState.errorKind === "mismatch" ||
       sessionState.errorKind === "pref");
-  const restoreErrorMessage =
-    sessionState.error === "无法读取钥匙串中的登录信息，请重新登录"
-      ? t("connection.keychainReadFailed")
-      : sessionState.error;
+  const restoreErrorKey =
+    sessionState.errorKind === "storage"
+      ? sessionState.errorCode === "cancelled"
+        ? "connection.keychainCancelled"
+        : sessionState.errorCode === "denied"
+          ? "connection.keychainDenied"
+          : sessionState.errorCode === "locked"
+            ? "connection.keychainLocked"
+            : sessionState.errorCode === "unavailable"
+              ? "connection.keychainUnavailable"
+              : sessionState.errorCode === "missing_entitlement"
+                ? "connection.keychainMissingEntitlement"
+                : sessionState.errorCode === "migrate"
+                  ? "connection.keychainMigrateFailed"
+                  : "connection.keychainReadFailed"
+      : null;
+  const restoreErrorMessage = restoreErrorKey
+    ? t(restoreErrorKey)
+    : sessionState.error;
 
   const renderLogin = () => (
     <div className="connection-panel connection-panel-login" role="dialog" aria-modal={blocking || undefined} aria-label={L("登录 Server", "Sign in to Server")}>
@@ -1611,6 +1626,17 @@ export function ConnectionPanel({
       {sessionState.notice ? <div className="connection-notice">{sessionState.notice}</div> : null}
       {restoreReadError && restoreErrorMessage ? (
         <div className="connection-error">{restoreErrorMessage}</div>
+      ) : null}
+      {restoreReadError ? (
+        <button
+          type="button"
+          className="connection-secondary connection-submit"
+          disabled={accountBusy !== null || sessionState.busy}
+          onClick={() => void retryRestore()}
+        >
+          {accountBusy === "retry" ? <LoaderCircle size={14} className="connection-spin" /> : <RefreshCw size={14} />}
+          {t("connection.retryRead")}
+        </button>
       ) : null}
       <form
         className="connection-login-form"

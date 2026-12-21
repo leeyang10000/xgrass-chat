@@ -23,7 +23,7 @@ let currentInvoke: InvokeHandler = () => null;
 };
 
 const { DesktopSessionController } = await import("./desktopSession.ts");
-const { loadBoundServerSession, saveBoundServerSession } = await import("./serverSession.ts");
+const { loadBoundServerSession, parseStoreError, saveBoundServerSession } = await import("./serverSession.ts");
 
 interface RecordedCall {
   url: string;
@@ -242,7 +242,7 @@ test("denied keychain read shows restore error without auto-loop; manual retry s
   seedV2(env);
   env.secureGetHook = (key, index) => {
     if (key === "server_session_v2" && index === 1) {
-      throw new Error("读取安全存储失败：用户取消了钥匙串访问");
+      throw new Error("store_error:cancelled:读取安全存储失败：用户取消了钥匙串访问");
     }
     return env.store.get(key) ?? null;
   };
@@ -252,9 +252,11 @@ test("denied keychain read shows restore error without auto-loop; manual retry s
   const failed = controller.getSnapshot();
   assert.equal(failed.status, "error");
   assert.equal(failed.errorKind, "storage");
+  assert.equal(failed.errorCode, "cancelled");
   assert.equal(failed.hasSession, false);
   assert.equal(failed.user, null);
-  assert.match(failed.error ?? "", /无法读取钥匙串中的登录信息/);
+  assert.match(failed.error ?? "", /取消了钥匙串访问/);
+  assert.match(failed.error ?? "", /重试读取/);
   assert.equal(env.getCounts.server_session_v2, 1);
   assert.equal(env.fetchCalls.length, 0);
   assert.equal(env.deleteCounts.server_session_v2, undefined);
@@ -268,12 +270,54 @@ test("denied keychain read shows restore error without auto-loop; manual retry s
   controller.dispose();
 });
 
+test("missing entitlement read error is classified without treating it as expiry", async () => {
+  const env = resetEnv();
+  seedV2(env);
+  env.secureGetHook = (key, index) => {
+    if (key === "server_session_v2" && index === 1) {
+      throw new Error("store_error:missing_entitlement:读取安全存储失败：缺少钥匙串权限配置");
+    }
+    return env.store.get(key) ?? null;
+  };
+  env.fetchHandler = defaultUserFetch;
+  const controller = new DesktopSessionController();
+  await controller.init();
+  const failed = controller.getSnapshot();
+  assert.equal(failed.status, "error");
+  assert.equal(failed.errorKind, "storage");
+  assert.equal(failed.errorCode, "missing_entitlement");
+  assert.equal(failed.hasSession, false);
+  assert.match(failed.error ?? "", /缺少钥匙串权限配置/);
+  assert.doesNotMatch(failed.error ?? "", /登录已过期/);
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.deleteCounts.server_session_v2, undefined);
+  await controller.retryRestore();
+  assert.equal(controller.getSnapshot().user?.id, "u1");
+  controller.dispose();
+});
+
+test("invalid server origin is a pref error, not a keychain error", async () => {
+  assert.equal(parseStoreError("store_error:denied:钥匙串访问被拒绝").kind, "denied");
+  const env = resetEnv();
+  env.serverUrlPref = { status: "found", value: "not-a-url", errorCode: null };
+  env.fetchHandler = defaultUserFetch;
+  const controller = new DesktopSessionController();
+  await controller.init();
+  const state = controller.getSnapshot();
+  assert.equal(state.errorKind, "pref");
+  assert.equal(state.errorCode, "invalid");
+  assert.match(state.error ?? "", /Server 地址无效/);
+  assert.doesNotMatch(state.error ?? "", /钥匙串/);
+  assert.equal(env.getCounts.server_session_v2, undefined);
+  controller.dispose();
+});
+
 test("failed legacy migration write keeps the old legacy record; retry migrates with readback", async () => {
   const env = resetEnv();
   env.store.set("server_session", "tok-legacy");
   env.secureSetHook = (key, _value, index) => {
     if (key === "server_session_v2" && index === 1) {
-      throw new Error("写入安全存储失败：钥匙串访问被拒绝");
+      throw new Error("store_error:denied:写入安全存储失败：钥匙串访问被拒绝");
     }
   };
   env.fetchHandler = defaultUserFetch;

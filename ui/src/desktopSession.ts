@@ -25,6 +25,7 @@ import {
   resolveDesktopServerUrl,
   saveBoundServerSession,
   type BoundSessionLoadResult,
+  type StoreErrorKind,
 } from "./serverSession.ts";
 import { connectAccountDevice } from "./accountConnection.ts";
 import {
@@ -88,6 +89,7 @@ export interface DesktopSessionState {
   target: SessionTarget | null;
   error: string | null;
   errorKind: SessionErrorKind | null;
+  errorCode: string | null;
   notice: string | null;
   connectingHarnessId: string | null;
   busy: boolean;
@@ -111,6 +113,7 @@ function initialState(): DesktopSessionState {
     target: null,
     error: null,
     errorKind: null,
+    errorCode: null,
     notice: null,
     connectingHarnessId: null,
     busy: false,
@@ -142,9 +145,49 @@ function diagFailure(error: unknown): {
   return { category: "other", status: null };
 }
 
+function storageCopy(kind: StoreErrorKind): { error: string; code: string } {
+  switch (kind) {
+    case "cancelled":
+      return {
+        code: "cancelled",
+        error: "用户取消了钥匙串访问。请重试读取，并在系统对话框中允许。",
+      };
+    case "denied":
+      return {
+        code: "denied",
+        error: "钥匙串访问被拒绝。请重试读取，并在系统对话框中选择始终允许。",
+      };
+    case "locked":
+      return {
+        code: "locked",
+        error: "钥匙串已锁定。请解锁后重试读取。",
+      };
+    case "unavailable":
+      return {
+        code: "unavailable",
+        error: "钥匙串不可用。请稍后重试读取。",
+      };
+    case "missing_entitlement":
+      return {
+        code: "missing_entitlement",
+        error: "当前程序缺少钥匙串权限配置。请重试读取；若仍失败，请检查开发签名后重试。",
+      };
+    case "readback_mismatch":
+      return {
+        code: "readback_mismatch",
+        error: "登录信息写入后校验失败，原记录已保留。请重试读取。",
+      };
+    default:
+      return {
+        code: "other",
+        error: "无法读取钥匙串中的登录信息。请重试读取，或重新登录。",
+      };
+  }
+}
+
 function readFailurePatch(
   result: BoundSessionLoadResult,
-): { kind: SessionErrorKind; error: string } | null {
+): { kind: SessionErrorKind; error: string; code: string } | null {
   switch (result.status) {
     case "ok":
     case "absent":
@@ -153,59 +196,74 @@ function readFailurePatch(
       return result.reason === "invalid_pref"
         ? {
             kind: "mismatch",
+            code: "invalid_pref",
             error: "保存的 Server 地址无效，未向 Server 发送登录信息。请在 Server 地址中修正后重试。",
           }
         : {
             kind: "mismatch",
+            code: "origin_mismatch",
             error: "保存的登录信息属于其他 Server，未向当前地址发送。请检查 Server 地址或重新登录。",
           };
     case "pref_error":
       return result.reason === "corrupt"
         ? {
             kind: "pref",
+            code: "corrupt",
             error: "Server 地址设置文件损坏，未自动使用默认地址。请检查 Server 地址。",
           }
         : {
             kind: "pref",
+            code: "read_error",
             error: "无法读取 Server 地址设置，请检查 Server 地址后重试。",
           };
     case "invalid":
       return {
         kind: "storage",
-        error: "保存的登录信息无法解析，未向 Server 发送凭据。请重新登录或重试读取。",
+        code: "invalid",
+        error: "保存的登录信息无法解析，未向 Server 发送凭据。请重试读取或重新登录。",
       };
     case "error":
+      if (result.stage === "resolve") {
+        return {
+          kind: "pref",
+          code: "invalid_url",
+          error: "Server 地址无效，未读取登录信息。请检查 Server 地址。",
+        };
+      }
       if (result.stage === "write_v2" || result.stage === "verify_v2") {
         return {
           kind: "storage",
-          error: "无法迁移旧登录信息，原记录已保留。请重试或重新登录。",
+          code: "migrate",
+          error: "无法迁移旧登录信息，原记录已保留。请重试读取。",
         };
       }
-      return {
-        kind: "storage",
-        error: "无法读取钥匙串中的登录信息，请重新登录",
-      };
+      const copy = storageCopy(result.kind);
+      return { kind: "storage", ...copy };
   }
 }
 
 function urlResolutionFailurePatch(reason: "read_error" | "corrupt" | "invalid"): {
   kind: SessionErrorKind;
   error: string;
+  code: string;
 } {
   if (reason === "corrupt") {
     return {
       kind: "pref",
+      code: "corrupt",
       error: "Server 地址设置文件损坏，未自动使用默认地址。请检查 Server 地址。",
     };
   }
   if (reason === "invalid") {
     return {
       kind: "pref",
+      code: "invalid",
       error: "保存的 Server 地址无效，请检查 Server 地址。",
     };
   }
   return {
     kind: "pref",
+    code: "read_error",
     error: "无法读取 Server 地址设置，请检查 Server 地址后重试。",
   };
 }
@@ -272,6 +330,7 @@ export class DesktopSessionController {
       status: "error",
       errorKind: kind,
       error,
+      errorCode: extra.errorCode ?? null,
       connectingHarnessId: null,
       ...extra,
     });
@@ -376,6 +435,7 @@ export class DesktopSessionController {
           status: "error",
           errorKind: failure.kind,
           error: failure.error,
+          errorCode: failure.code,
           hasSession: false,
           user: null,
           keys: [],
@@ -423,6 +483,7 @@ export class DesktopSessionController {
           target: null,
           error: null,
           errorKind: null,
+          errorCode: null,
           notice: null,
           connectingHarnessId: null,
           busy: false,
@@ -447,6 +508,7 @@ export class DesktopSessionController {
         status: "error",
         errorKind: failure.kind,
         error: failure.error,
+        errorCode: failure.code,
         hasSession: false,
         user: null,
         keys: [],
@@ -477,6 +539,7 @@ export class DesktopSessionController {
       keysError: null,
       error: null,
       errorKind: null,
+      errorCode: null,
       connectingHarnessId: null,
       notice: loaded.legacyCleanupFailed
         ? "已迁移登录信息，但旧钥匙串条目清理失败；退出登录时会再次清理。"
@@ -1069,6 +1132,7 @@ export class DesktopSessionController {
         status: "checking",
         error: null,
         errorKind: null,
+        errorCode: null,
         connectingHarnessId: null,
         keysError: null,
         busy: false,

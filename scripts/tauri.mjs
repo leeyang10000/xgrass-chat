@@ -69,8 +69,58 @@ export function hostAppleTriple(arch) {
   return null;
 }
 
-export function hasConfiguredTargetRunner(text) {
+function unquoteTargetSpec(spec) {
+  const trimmed = String(spec ?? "").trim();
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+export function cfgAppliesToTriple(expr, triple) {
+  const lower = String(expr ?? "")
+    .toLowerCase()
+    .replace(/\s+/g, "");
+  const apple = String(triple).endsWith("-apple-darwin");
+  const arch = String(triple).split("-")[0] ?? "";
+  const mentionsMac = /macos|darwin/.test(lower);
+  const mentionsWin = /windows/.test(lower);
+  const mentionsLinux = /linux/.test(lower);
+  if ((mentionsWin || mentionsLinux) && apple && !mentionsMac) return "none";
+  if (mentionsMac && apple) {
+    if (lower.includes("aarch64") || lower.includes("arm64")) {
+      return arch === "aarch64" ? "match" : "none";
+    }
+    if (lower.includes("x86_64")) {
+      return arch === "x86_64" ? "match" : "none";
+    }
+    return "match";
+  }
+  if (/(?:^|[^a-z])unix(?:$|[^a-z])/.test(lower) && apple) return "match";
+  if (lower.includes("apple") && apple) return "match";
+  if (!mentionsMac && !mentionsWin && !mentionsLinux && !/target_os|target_arch/.test(lower)) {
+    return "ambiguous";
+  }
+  return "ambiguous";
+}
+
+export function sectionRunnerConflict(section, triple) {
+  const name = String(section ?? "").trim();
+  if (!name.startsWith("target.")) return "none";
+  const rest = unquoteTargetSpec(name.slice("target.".length));
+  if (rest === triple) return "match";
+  const cfg = /^cfg\((.*)\)$/.exec(rest);
+  if (!cfg) return "none";
+  return cfgAppliesToTriple(cfg[1], triple);
+}
+
+/** Whether `text` configures a Cargo runner that applies to `triple`. */
+export function configuredRunnerConflict(text, triple) {
   let section = "";
+  let result = "none";
   for (const rawLine of String(text ?? "").split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, "").trim();
     if (!line) continue;
@@ -79,11 +129,12 @@ export function hasConfiguredTargetRunner(text) {
       section = header[1].trim();
       continue;
     }
-    if (/^runner\s*=/.test(line) && section.startsWith("target")) {
-      return true;
-    }
+    if (!/^runner\s*=/.test(line)) continue;
+    const conflict = sectionRunnerConflict(section, triple);
+    if (conflict === "match") return "match";
+    if (conflict === "ambiguous" && result === "none") result = "ambiguous";
   }
-  return false;
+  return result;
 }
 
 function defaultCargoConfigTexts(env) {
@@ -120,14 +171,14 @@ export function planMacDevRunner({
 }) {
   const nextEnv = { ...env };
   if (platform !== "darwin") {
-    return { env: nextEnv, enabled: false, applied: [], skippedExistingRunner: false };
+    return { env: nextEnv, enabled: false, applied: [], skippedExistingRunner: false, skippedAmbiguous: false };
   }
   if (parseTauriCommand(args) !== "dev") {
-    return { env: nextEnv, enabled: false, applied: [], skippedExistingRunner: false };
+    return { env: nextEnv, enabled: false, applied: [], skippedExistingRunner: false, skippedAmbiguous: false };
   }
   const hostTriple = hostAppleTriple(arch);
   if (!hostTriple) {
-    return { env: nextEnv, enabled: false, applied: [], skippedExistingRunner: false };
+    return { env: nextEnv, enabled: false, applied: [], skippedExistingRunner: false, skippedAmbiguous: false };
   }
   const explicitTarget = parseOptionValue(args, "--target");
   const triples = new Set([hostTriple]);
@@ -135,16 +186,22 @@ export function planMacDevRunner({
     triples.add(explicitTarget);
   }
   const texts = configTexts ?? defaultCargoConfigTexts(env);
-  const hasConfiguredRunner = texts.some((text) => hasConfiguredTargetRunner(text));
   const applied = [];
   let skippedExistingRunner = false;
+  let skippedAmbiguous = false;
   for (const triple of triples) {
     const name = runnerEnvName(triple);
     if ((nextEnv[name] ?? "").trim()) {
       skippedExistingRunner = true;
       continue;
     }
-    if (hasConfiguredRunner) {
+    const conflicts = texts.map((text) => configuredRunnerConflict(text, triple));
+    if (conflicts.includes("match")) {
+      skippedExistingRunner = true;
+      continue;
+    }
+    if (conflicts.includes("ambiguous")) {
+      skippedAmbiguous = true;
       skippedExistingRunner = true;
       continue;
     }
@@ -154,7 +211,13 @@ export function planMacDevRunner({
   if (applied.length > 0) {
     nextEnv.XGRASS_MACOS_DEV_SIGN = "1";
   }
-  return { env: nextEnv, enabled: applied.length > 0, applied, skippedExistingRunner };
+  return {
+    env: nextEnv,
+    enabled: applied.length > 0,
+    applied,
+    skippedExistingRunner,
+    skippedAmbiguous,
+  };
 }
 
 /**
@@ -222,8 +285,13 @@ async function main() {
     cleanup = prepared.cleanup;
     for (const key of plan.applied) plan.env[key] = prepared.command;
   }
-  if (plan.skippedExistingRunner) {
-    console.error("[tauri-dev] 检测到已有自定义 Cargo runner，本次不覆盖。");
+  if (plan.enabled) {
+    console.error("[tauri-dev] 已为当前 macOS 目标注入开发签名 runner；实际签名结果以 macos-dev-runner 输出为准。");
+  }
+  if (plan.skippedAmbiguous) {
+    console.error("[tauri-dev] Cargo 配置含无法判断的 target cfg runner，本次不覆盖当前目标。");
+  } else if (plan.skippedExistingRunner) {
+    console.error("[tauri-dev] 当前 macOS 目标已有自定义 Cargo runner，本次不覆盖。");
   }
 
   let cliPath;

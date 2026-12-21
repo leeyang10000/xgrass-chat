@@ -5,7 +5,18 @@ export const en: Record<LocaleKey, string> = {
   "common.copy": "Copy",
   "common.copied": "Copied",
   "connection.keychainReadFailed":
-    "Could not read sign-in information from the keychain. Please sign in again.",
+    "Could not read sign-in information from the keychain. Retry reading, or sign in again.",
+  "connection.keychainCancelled":
+    "Keychain access was cancelled. Retry reading and allow access in the system dialog.",
+  "connection.keychainDenied":
+    "Keychain access was denied. Retry reading and choose Always Allow in the system dialog.",
+  "connection.keychainLocked": "The keychain is locked. Unlock it, then retry reading.",
+  "connection.keychainUnavailable": "The keychain is unavailable. Retry reading later.",
+  "connection.keychainMissingEntitlement":
+    "This build is missing keychain entitlements. Retry reading; if it still fails, check the development signing identity.",
+  "connection.keychainMigrateFailed":
+    "Could not migrate the previous sign-in record; the original item was kept. Retry reading.",
+  "connection.retryRead": "Retry reading",
 
   "process.done.thinking": "Analyzed request",
   "process.done.read": "Read file",

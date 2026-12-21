@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  configuredRunnerConflict,
   parseTauriCommand,
   planMacDevRunner,
   prepareRunnerCommand,
@@ -179,6 +180,7 @@ test("macOS dev runner auto-selects a unique Apple Development identity and igno
     });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /APP_ARGS:arg/);
+    assert.match(result.stderr, /\[macos-dev-runner\] signed xgrass-chat identifier=com\.xgrass\.chat/);
     assert.match(result.codesignLog, /--sign AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/);
   } finally {
     rmSync(fixture.base, { recursive: true, force: true });
@@ -323,6 +325,83 @@ test("tauri wrapper only enables the runner for macOS tauri dev", () => {
   });
   assert.equal(targeted.enabled, true);
   assert.ok(targeted.applied.includes("CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER"));
+});
+
+test("windows cargo runner config does not block the current macOS target", () => {
+  const windowsConfig = readFileSync(join(ROOT, ".cargo", "config.toml"), "utf8");
+  assert.match(windowsConfig, /x86_64-pc-windows-msvc/);
+  assert.equal(
+    configuredRunnerConflict(windowsConfig, "aarch64-apple-darwin"),
+    "none",
+  );
+  const planned = planMacDevRunner({
+    platform: "darwin",
+    arch: "arm64",
+    args: ["dev"],
+    env: { PATH: "/usr/bin" },
+    runnerPath: "/workspace/scripts/macos-dev-runner.sh",
+    configTexts: [windowsConfig],
+  });
+  assert.equal(planned.enabled, true);
+  assert.equal(planned.skippedExistingRunner, false);
+  assert.equal(
+    planned.env.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER,
+    "/workspace/scripts/macos-dev-runner.sh",
+  );
+});
+
+test("same-target macOS runner is a conflict; other apple arch is not", () => {
+  const armConfig = '[target.aarch64-apple-darwin]\nrunner = "custom"\n';
+  const x64Config = '[target.x86_64-apple-darwin]\nrunner = "custom"\n';
+  assert.equal(configuredRunnerConflict(armConfig, "aarch64-apple-darwin"), "match");
+  assert.equal(configuredRunnerConflict(x64Config, "aarch64-apple-darwin"), "none");
+  const same = planMacDevRunner({
+    platform: "darwin",
+    arch: "arm64",
+    args: ["dev"],
+    env: { PATH: "/usr/bin" },
+    runnerPath: "/workspace/scripts/macos-dev-runner.sh",
+    configTexts: [armConfig],
+  });
+  assert.equal(same.enabled, false);
+  assert.equal(same.skippedExistingRunner, true);
+  const other = planMacDevRunner({
+    platform: "darwin",
+    arch: "arm64",
+    args: ["dev"],
+    env: { PATH: "/usr/bin" },
+    runnerPath: "/workspace/scripts/macos-dev-runner.sh",
+    configTexts: [x64Config],
+  });
+  assert.equal(other.enabled, true);
+});
+
+test("unparseable cfg runner is an explicit skip, windows cfg is not", () => {
+  const macosCfg = `[target.'cfg(target_os = "macos")']\nrunner = "custom"\n`;
+  const windowsCfg = `[target.'cfg(windows)']\nrunner = "custom"\n`;
+  const unknownCfg = `[target.'cfg(all())']\nrunner = "custom"\n`;
+  assert.equal(configuredRunnerConflict(macosCfg, "aarch64-apple-darwin"), "match");
+  assert.equal(configuredRunnerConflict(windowsCfg, "aarch64-apple-darwin"), "none");
+  assert.equal(configuredRunnerConflict(unknownCfg, "aarch64-apple-darwin"), "ambiguous");
+  const ambiguous = planMacDevRunner({
+    platform: "darwin",
+    arch: "arm64",
+    args: ["dev"],
+    env: { PATH: "/usr/bin" },
+    runnerPath: "/workspace/scripts/macos-dev-runner.sh",
+    configTexts: [unknownCfg],
+  });
+  assert.equal(ambiguous.enabled, false);
+  assert.equal(ambiguous.skippedAmbiguous, true);
+  const windows = planMacDevRunner({
+    platform: "darwin",
+    arch: "arm64",
+    args: ["dev"],
+    env: { PATH: "/usr/bin" },
+    runnerPath: "/workspace/scripts/macos-dev-runner.sh",
+    configTexts: [windowsCfg],
+  });
+  assert.equal(windows.enabled, true);
 });
 
 test("tauri wrapper does not overwrite an existing cargo runner", () => {

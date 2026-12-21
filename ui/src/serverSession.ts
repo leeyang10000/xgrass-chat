@@ -292,12 +292,52 @@ export type BoundSessionLoadResult =
   | {
       status: "error";
       stage: "resolve" | "read_v2" | "read_legacy" | "write_v2" | "verify_v2";
+      kind: StoreErrorKind;
       message: string;
     };
+
+export type StoreErrorKind =
+  | "cancelled"
+  | "denied"
+  | "locked"
+  | "unavailable"
+  | "missing_entitlement"
+  | "readback_mismatch"
+  | "other";
+
+const STORE_ERROR_RE = /^store_error:([a-z_]+):(.*)$/s;
+const STORE_ERROR_KINDS: ReadonlySet<string> = new Set([
+  "cancelled",
+  "denied",
+  "locked",
+  "unavailable",
+  "missing_entitlement",
+  "readback_mismatch",
+  "other",
+]);
+
+export function parseStoreError(error: unknown): { kind: StoreErrorKind; message: string } {
+  const raw = failureMessage(error);
+  const match = STORE_ERROR_RE.exec(raw);
+  if (!match) return { kind: "other", message: raw };
+  const kind = STORE_ERROR_KINDS.has(match[1]) ? (match[1] as StoreErrorKind) : "other";
+  return { kind, message: match[2] };
+}
 
 function failureMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return String(error ?? "unknown error");
+}
+
+function storeFailure(
+  stage: "resolve" | "read_v2" | "read_legacy" | "write_v2" | "verify_v2",
+  error: unknown,
+): Extract<BoundSessionLoadResult, { status: "error" }> {
+  if (stage === "resolve") {
+    return { status: "error", stage, kind: "other", message: failureMessage(error) };
+  }
+  const parsed = parseStoreError(error);
+  return { status: "error", stage, kind: parsed.kind, message: parsed.message };
 }
 
 // Serialize save/migrate/clear so an older cleanup cannot race a newer write.
@@ -335,19 +375,20 @@ async function migrateLegacyRecord(
       return {
         status: "error",
         stage: "write_v2",
+        kind: "other",
         message: "会话状态已变更，已取消旧登录信息迁移",
       };
     }
     try {
       await desktop.secureStoreSet(SERVER_SESSION_KEY, JSON.stringify(session));
     } catch (error) {
-      return { status: "error", stage: "write_v2", message: failureMessage(error) };
+      return storeFailure("write_v2", error);
     }
     let readback: string | null;
     try {
       readback = await desktop.secureStoreGet(SERVER_SESSION_KEY);
     } catch (error) {
-      return { status: "error", stage: "verify_v2", message: failureMessage(error) };
+      return storeFailure("verify_v2", error);
     }
     const verified = classifyBoundServerSession(readback, expectedOrigin);
     if (
@@ -358,6 +399,7 @@ async function migrateLegacyRecord(
       return {
         status: "error",
         stage: "verify_v2",
+        kind: "readback_mismatch",
         message: "写入安全存储后校验失败",
       };
     }
@@ -386,7 +428,7 @@ async function runSessionLoad(
   try {
     rawV2 = await desktop.secureStoreGet(SERVER_SESSION_KEY);
   } catch (error) {
-    return { status: "error", stage: "read_v2", message: failureMessage(error) };
+    return storeFailure("read_v2", error);
   }
 
   if (rawV2 !== null) {
@@ -412,7 +454,7 @@ async function runSessionLoad(
   try {
     rawLegacy = await desktop.secureStoreGet(LEGACY_SERVER_SESSION_KEY);
   } catch (error) {
-    return { status: "error", stage: "read_legacy", message: failureMessage(error) };
+    return storeFailure("read_legacy", error);
   }
   if (rawLegacy === null) return { status: "absent" };
 
@@ -465,6 +507,7 @@ export function loadBoundServerSession(
     return Promise.resolve({
       status: "error",
       stage: "resolve",
+      kind: "other",
       message: "Server 地址无效",
     });
   }

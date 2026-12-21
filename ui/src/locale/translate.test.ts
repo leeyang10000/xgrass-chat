@@ -19,12 +19,13 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "composer.placeholder"), "How can I help?");
   assert.equal(
     translate("zh", "connection.keychainReadFailed"),
-    "无法读取钥匙串中的登录信息，请重新登录",
+    "无法读取钥匙串中的登录信息。请重试读取，或重新登录。",
   );
   assert.equal(
-    translate("en", "connection.keychainReadFailed"),
-    "Could not read sign-in information from the keychain. Please sign in again.",
+    translate("en", "connection.keychainDenied"),
+    "Keychain access was denied. Retry reading and choose Always Allow in the system dialog.",
   );
+  assert.equal(translate("zh", "connection.retryRead"), "重试读取");
   assert.equal(translate("en", "user.queued"), "Queued");
   assert.equal(translate("en", "queue.title", { count: 2 }), "2 queued messages");
   assert.equal(

@@ -121,4 +121,6 @@ if ! codesign --verify --strict "$BIN"; then
   fail "签名后 codesign --verify --strict 校验失败，已停止启动。"
 fi
 
+echo "[macos-dev-runner] signed $BIN_NAME identifier=com.xgrass.chat identity=$IDENTITY_NAME" >&2
+
 exec "$@"
