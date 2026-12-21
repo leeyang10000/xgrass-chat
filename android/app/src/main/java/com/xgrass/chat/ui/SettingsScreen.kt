@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -68,7 +69,7 @@ import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.notify.LocalNotificationManager
-import com.xgrass.chat.ui.components.showSettingsToast
+import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
 private enum class SettingsPage(val title: String) {
@@ -164,7 +165,7 @@ internal fun SettingsSubScaffold(
     content: @Composable () -> Unit,
 ) {
     val c = LocalXColors.current
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(title = title, subtitle = session?.let { "正在配置：${it.label}" }, onBack = onBack)
         DividerLine()
         BackHandler { onBack() }
@@ -188,7 +189,7 @@ internal fun LoadingPane(error: String?, onRetry: () -> Unit) {
     val c = LocalXColors.current
     val context = LocalContext.current
     LaunchedEffect(error) {
-        if (!error.isNullOrBlank()) showSettingsToast(context, error)
+        if (!error.isNullOrBlank()) showAppToast(context, error)
     }
     Column(
         Modifier.fillMaxSize().padding(24.dp),
@@ -288,7 +289,7 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
         scope.launch {
             val err = container.appearance.setAppearance(field, value)
             busy = false
-            if (err != null) showSettingsToast(context, err)
+            if (err != null) showAppToast(context, err)
         }
     }
 
@@ -418,10 +419,10 @@ private fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: (
             try {
                 val saved = container.settingsRepository.applySettings(patch)
                 applySettings(saved)
-                showSettingsToast(context, "已保存")
+                showAppToast(context, "已保存")
             } catch (e: Throwable) {
                 provider = previous.first; mode = previous.second; hasKey = previous.third
-                showSettingsToast(context, e.message ?: "保存失败，已回滚")
+                showAppToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
                 onDone()
@@ -542,7 +543,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 if (field == "locale") runCatching { container.appearance.setAppearance("locale", value) }
             } catch (e: Throwable) {
                 settings = previous
-                showSettingsToast(context, e.message ?: "保存失败，已回滚")
+                showAppToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -560,7 +561,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 refreshMeta(container)
             } catch (e: Throwable) {
                 settings = rollback
-                showSettingsToast(context, e.message ?: "保存失败，已回滚")
+                showAppToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -678,7 +679,7 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                 XButton("保存", onClick = {
                     val value = contextDraft.toIntOrNull()
                     if (value == null || value !in 8..1024) {
-                        showSettingsToast(context, "上下文上限需为 8–1024 之间的整数")
+                        showAppToast(context, "上下文上限需为 8–1024 之间的整数")
                     } else {
                         saveSettings(Json.obj("contextSizeK" to value))
                     }
@@ -736,10 +737,10 @@ private fun ProxyPage(container: AppContainer, session: SessionInfo?, onBack: ()
                 val raw = container.settingsRepository.applySettings(Json.obj("httpProxy" to value.trim()))
                 saved = raw.str("httpProxy", "").trim()
                 draft = saved
-                showSettingsToast(context, if (saved.isEmpty()) "已恢复直连" else "已保存节点代理")
+                showAppToast(context, if (saved.isEmpty()) "已恢复直连" else "已保存节点代理")
             } catch (e: Throwable) {
                 draft = saved
-                showSettingsToast(context, e.message ?: "保存失败，已回滚")
+                showAppToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -820,7 +821,7 @@ private fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
         refresh += 1
-        if (!granted) showSettingsToast(context, "未授予通知权限")
+        if (!granted) showAppToast(context, "未授予通知权限")
     }
     LaunchedEffect(refresh) { hasPermission = manager.hasPermission() }
 

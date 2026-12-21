@@ -88,11 +88,37 @@ class ServerApiTest {
         } catch (e: ServerError) {
             assertEquals("web_session_not_supported", e.code)
             assertTrue(e.message!!.contains("网页会话"))
-            assertTrue(e.message!!.contains("Bearer"))
+            assertTrue(e.message!!.contains("原生客户端"))
         }
         val request = server.takeRequest()
         assertEquals("desktop", Json.parseObject(request.body.readUtf8())!!.str("client"))
         assertEquals("android", request.getHeader("X-Xgrass-Client"))
+    }
+
+    @Test
+    fun webSessionSessionIdOnlyReportsClearError() {
+        server.enqueue(jsonResponse("""{"session_id":"ses_1"}"""))
+        val api = ServerApi("http://127.0.0.1:${server.port}", allowHttp = true)
+        try {
+            kotlinx.coroutines.runBlocking { api.login("a@example.com", "password123") }
+            fail("expected web session error")
+        } catch (e: ServerError) {
+            assertEquals("web_session_not_supported", e.code)
+            assertTrue(e.message!!.contains("原生客户端"))
+        }
+    }
+
+    @Test
+    fun nestedSessionTokenIsAcceptedAsBearer() {
+        server.enqueue(
+            jsonResponse(
+                """{"user":{"id":"usr_1","email":"a@example.com","created_at":"2026-01-01T00:00:00Z","role":"user"},"session":{"id":"ses_1","token":"xs_nested_bearer"}}"""
+            )
+        )
+        val api = ServerApi("http://127.0.0.1:${server.port}", allowHttp = true)
+        val auth = kotlinx.coroutines.runBlocking { api.login("a@example.com", "password123") }
+        assertEquals("xs_nested_bearer", auth.token)
+        assertEquals("usr_1", auth.user.id)
     }
 
     @Test

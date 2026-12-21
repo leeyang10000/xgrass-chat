@@ -1,6 +1,8 @@
 package com.xgrass.chat.data
 
+import android.util.Log
 import com.google.gson.JsonObject
+import com.xgrass.chat.BuildConfig
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -128,11 +130,24 @@ class ServerApi(
     }
 
     private fun parseAuth(payload: JsonObject): ServerAuth {
-        val token = payload.strOrNull("token")?.takeIf { it.isNotBlank() }
+        if (BuildConfig.DEBUG) {
+            val raw = payload.toString()
+            val truncated = if (raw.length > 500) raw.take(500) + "…" else raw
+            Log.d("XgrassServerApi", "auth response: $truncated")
+        }
+        val token = listOf(
+            payload.strOrNull("token"),
+            payload.strOrNull("access_token"),
+            payload.obj("session")?.strOrNull("token"),
+        ).firstOrNull { !it.isNullOrBlank() }
             ?: run {
-                if (payload.obj("user") != null || payload.has("csrf_token")) {
+                val hasWebSession = payload.obj("user") != null ||
+                    payload.has("csrf_token") ||
+                    !payload.strOrNull("session_id").isNullOrBlank() ||
+                    payload.obj("session") != null
+                if (hasWebSession) {
                     throw ServerError(
-                        "当前 Server 按网页会话签发、未下发 Bearer，需要支持原生客户端的 Server",
+                        "当前 Server 按网页会话签发，需要支持原生客户端的 Server",
                         code = "web_session_not_supported",
                     )
                 }

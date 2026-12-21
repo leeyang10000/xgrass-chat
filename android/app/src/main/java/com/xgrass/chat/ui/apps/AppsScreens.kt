@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -196,7 +197,7 @@ fun AppsLaunchpadScreen(
     val busy = list.busyKey != null
     val hasActiveFilter = query.trim().isNotEmpty() || category.isNotEmpty()
 
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(
             title = L("应用中心", "Apps"),
             subtitle = session?.label,
@@ -492,7 +493,7 @@ fun AppViewerScreen(
             }
         }
         is AppViewerState.Showing -> {
-            Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+            Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
                 TopBar(
                     title = state.appName,
                     onBack = onBack,

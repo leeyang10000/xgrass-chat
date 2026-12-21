@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -27,8 +28,15 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -128,6 +136,13 @@ fun buildColors(dark: Boolean, palette: PaletteId): XColors {
 val LocalXColors = staticCompositionLocalOf { buildColors(false, PaletteId.Neutral) }
 val LocalAppLocale = staticCompositionLocalOf { "zh" }
 
+private fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Suppress("DEPRECATION")
 @Composable
 fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
     val dark = when (state.theme) {
@@ -136,6 +151,20 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
         else -> isSystemInDarkTheme()
     }
     val colors = buildColors(dark, state.palette)
+    val view = LocalView.current
+    val window = remember(view) { view.context.findActivity()?.window }
+    SideEffect {
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+            window.statusBarColor = android.graphics.Color.TRANSPARENT
+            window.navigationBarColor = android.graphics.Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = false
+            }
+        }
+    }
     val scheme = if (dark) darkColorScheme(
         primary = colors.blue, onPrimary = colors.bg, background = colors.bg, onBackground = colors.text,
         surface = colors.surface, onSurface = colors.text, outline = colors.border, error = colors.danger,
@@ -276,6 +305,7 @@ fun TopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .statusBarsPadding()
             .height(56.dp)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

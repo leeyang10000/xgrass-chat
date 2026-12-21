@@ -127,7 +127,7 @@ fun MonospaceText(text: String, modifier: Modifier = Modifier, maxLines: Int = I
     }
 }
 
-fun showSettingsToast(context: Context, message: String) {
+fun showAppToast(context: Context, message: String) {
     if (message.isBlank()) return
     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 }

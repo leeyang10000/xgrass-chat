@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,7 +43,7 @@ import com.xgrass.chat.data.AccountDeviceSelector
 import com.xgrass.chat.data.ClaimedKey
 import com.xgrass.chat.data.LanBinding
 import com.xgrass.chat.data.ManualNode
-import com.xgrass.chat.ui.components.showSettingsToast
+import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
 private fun claimedKeyStatusText(key: ClaimedKey): String = when {
@@ -131,9 +132,9 @@ fun AuthContent(
                             claimBusy = false
                             if (err == null) {
                                 claimInput = ""
-                                showSettingsToast(context, "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。")
+                                showAppToast(context, "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。")
                             } else {
-                                showSettingsToast(context, err)
+                                showAppToast(context, err)
                             }
                         }
                     },
@@ -149,7 +150,7 @@ fun AuthContent(
             }
             if (account.keysError != null) {
                 LaunchedEffect(account.keysError) {
-                    showSettingsToast(context, "获取节点失败：${account.keysError}")
+                    showAppToast(context, "获取节点失败：${account.keysError}")
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -300,7 +301,7 @@ fun AuthContent(
 fun AuthScreen(container: AppContainer, onBack: () -> Unit, onRequireLogin: (() -> Unit)? = null) {
     val c = LocalXColors.current
     BackHandler { onBack() }
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(title = "鉴权", onBack = onBack)
         DividerLine()
         Box(Modifier.fillMaxSize()) {

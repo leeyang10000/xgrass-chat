@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,7 +53,7 @@ import com.xgrass.chat.data.bool
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
-import com.xgrass.chat.ui.components.showSettingsToast
+import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
 private data class ProviderEditForm(
@@ -111,7 +112,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             try {
                 block()
             } catch (e: Throwable) {
-                showSettingsToast(context, e.message ?: "操作失败")
+                showAppToast(context, e.message ?: "操作失败")
             } finally {
                 busy = false
             }
@@ -122,7 +123,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         payload = container.settingsRepository.selectModel(provider, model)
         refreshMeta(container)
         showModelPicker = false
-        showSettingsToast(context, "已切换当前模型")
+        showAppToast(context, "已切换当前模型")
     }
 
     fun chooseThinking(effort: String?) = withBusy {
@@ -131,14 +132,14 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         payload = container.settingsRepository.getProviders()
         refreshMeta(container)
         showThinkingPicker = false
-        showSettingsToast(context, if (effort.isNullOrEmpty()) "推理等级已恢复自动" else "已保存推理等级")
+        showAppToast(context, if (effort.isNullOrEmpty()) "推理等级已恢复自动" else "已保存推理等级")
     }
 
     fun saveWorkerModels(models: JsonArray) = withBusy {
         payload = container.settingsRepository.setWorkerModels(models)
         refreshMeta(container)
         showWorkerModels = false
-        showSettingsToast(context, "已保存子任务模型")
+        showAppToast(context, "已保存子任务模型")
     }
 
     fun openEditor(provider: ProviderView?) {
@@ -195,10 +196,10 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 payload = container.settingsRepository.saveProvider(body)
                 refreshMeta(container)
                 editing = null
-                showSettingsToast(context, "已保存提供商")
+                showAppToast(context, "已保存提供商")
             } catch (e: Throwable) {
                 editing = editing?.copy(saving = false)
-                showSettingsToast(context, e.message ?: "保存失败")
+                showAppToast(context, e.message ?: "保存失败")
             }
         }
     }
@@ -214,18 +215,18 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 )
                 if (remote.isEmpty()) {
                     editing = form.copy(fetching = false)
-                    showSettingsToast(context, "未获取到模型列表")
+                    showAppToast(context, "未获取到模型列表")
                 } else {
                     val merged = form.models.toMutableList()
                     for (model in remote) {
                         if (merged.none { it.id == model.id }) merged.add(model)
                     }
                     editing = form.copy(fetching = false, models = merged)
-                    showSettingsToast(context, "已获取 ${remote.size} 个模型")
+                    showAppToast(context, "已获取 ${remote.size} 个模型")
                 }
             } catch (e: Throwable) {
                 editing = editing?.copy(fetching = false)
-                showSettingsToast(context, e.message ?: "获取模型失败")
+                showAppToast(context, e.message ?: "获取模型失败")
             }
         }
     }
@@ -450,7 +451,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 withBusy {
                     payload = container.settingsRepository.deleteProvider(target.id)
                     refreshMeta(container)
-                    showSettingsToast(context, "已删除提供商")
+                    showAppToast(context, "已删除提供商")
                 }
             },
             onDismiss = { deleteTarget = null },
@@ -471,12 +472,12 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 XButton("取消", onClick = { workdirDraft = null }, primary = false, enabled = !busy)
                 Spacer(Modifier.width(8.dp))
                 XButton("保存", onClick = {
-                    if (working.trim().isEmpty()) { showSettingsToast(context, "工作目录不能为空"); return@XButton }
+                    if (working.trim().isEmpty()) { showAppToast(context, "工作目录不能为空"); return@XButton }
                     withBusy {
                         settings = container.settingsRepository.applySettings(Json.obj("workdir" to working.trim()))
                         refreshMeta(container)
                         workdirDraft = null
-                        showSettingsToast(context, "已保存工作目录")
+                        showAppToast(context, "已保存工作目录")
                     }
                 }, enabled = !busy)
             }
@@ -506,7 +507,7 @@ private fun ProviderEditorPage(
     }
     BackHandler { requestBack() }
 
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(
             title = if (form.id == null) "添加提供商" else "编辑提供商",
             subtitle = "正在配置：${form.displayName.ifBlank { form.id ?: "新提供商" }}",

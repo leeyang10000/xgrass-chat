@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -50,7 +51,7 @@ import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strList
 import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.showSettingsToast
+import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
 // ------------------------------------------------------------------ 浏览器
@@ -92,11 +93,11 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
             try {
                 settings = container.settingsRepository.applySettings(patch)
                 if (patch.has("browserExecutablePath")) pathDraft = settings.str("browserExecutablePath", "")
-                showSettingsToast(context, "已保存")
+                showAppToast(context, "已保存")
                 onDone?.invoke()
             } catch (e: Throwable) {
                 settings = previous
-                showSettingsToast(context, e.message ?: "保存失败，已回滚")
+                showAppToast(context, e.message ?: "保存失败，已回滚")
             } finally {
                 busy = false
             }
@@ -205,9 +206,9 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                     try {
                         val saved = container.settingsRepository.clearBrowserProfile()
                         settings = saved
-                        showSettingsToast(context, "已清理浏览器资料")
+                        showAppToast(context, "已清理浏览器资料")
                     } catch (e: Throwable) {
-                        showSettingsToast(context, e.message ?: "清理失败")
+                        showAppToast(context, e.message ?: "清理失败")
                     } finally { busy = false }
                 }
             },
@@ -258,11 +259,11 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
         scope.launch {
             try {
                 settings = container.settingsRepository.applySettings(patch)
-                showSettingsToast(context, "已保存")
+                showAppToast(context, "已保存")
                 refreshMeta(container)
             } catch (e: Throwable) {
                 settings = previous
-                showSettingsToast(context, e.message ?: "保存失败，已回滚")
+                showAppToast(context, e.message ?: "保存失败，已回滚")
             } finally { busy = false }
         }
     }
@@ -327,16 +328,16 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
                         try {
                             val result = container.settingsRepository.checkCua()
                             cuaStatus = result
-                            showSettingsToast(context, "已检查节点桌面授权状态")
+                            showAppToast(context, "已检查节点桌面授权状态")
                         } catch (e: com.xgrass.chat.data.HarnessError) {
                             if (e.status == 404) {
                                 runCatching { container.settingsRepository.getSettings() }.onSuccess { raw ->
                                     settings = raw; cuaStatus = raw.obj("cuaStatus")
-                                    showSettingsToast(context, "已读取节点缓存的桌面状态")
-                                }.onFailure { showSettingsToast(context, it.message ?: "检查失败") }
-                            } else showSettingsToast(context, e.message ?: "检查失败")
+                                    showAppToast(context, "已读取节点缓存的桌面状态")
+                                }.onFailure { showAppToast(context, it.message ?: "检查失败") }
+                            } else showAppToast(context, e.message ?: "检查失败")
                         } catch (e: Throwable) {
-                            showSettingsToast(context, e.message ?: "检查失败")
+                            showAppToast(context, e.message ?: "检查失败")
                         } finally { busy = false }
                     }
                 }, primary = false, enabled = !busy)
@@ -368,10 +369,10 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
                     try {
                         val result = container.settingsRepository.revokeCua()
                         cuaStatus = result
-                        showSettingsToast(context, "已撤销授权")
+                        showAppToast(context, "已撤销授权")
                         runCatching { container.settingsRepository.getSettings() }.onSuccess { settings = it }
                     } catch (e: Throwable) {
-                        showSettingsToast(context, e.message ?: "撤销失败")
+                        showAppToast(context, e.message ?: "撤销失败")
                     } finally { busy = false }
                 }
             },
@@ -420,7 +421,7 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
 
     fun create() {
         val name = newName.trim()
-        if (name.isEmpty()) { showSettingsToast(context, "请输入技能名称"); return }
+        if (name.isEmpty()) { showAppToast(context, "请输入技能名称"); return }
         if (busy) return
         busy = true
         scope.launch {
@@ -428,9 +429,9 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 val updated = container.settingsRepository.createSkill(name)
                 applyMeta(updated.raw)
                 newName = ""
-                showSettingsToast(context, "已创建技能 $name")
+                showAppToast(context, "已创建技能 $name")
             } catch (e: Throwable) {
-                showSettingsToast(context, e.message ?: "创建失败")
+                showAppToast(context, e.message ?: "创建失败")
             } finally { busy = false }
         }
     }
@@ -443,9 +444,9 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
             try {
                 val updated = container.settingsRepository.toggleSkill(skill.name, disable)
                 applyMeta(updated.raw)
-                showSettingsToast(context, if (disable) "已停用技能 ${skill.name}" else "已启用技能 ${skill.name}")
+                showAppToast(context, if (disable) "已停用技能 ${skill.name}" else "已启用技能 ${skill.name}")
             } catch (e: Throwable) {
-                showSettingsToast(context, e.message ?: "切换失败")
+                showAppToast(context, e.message ?: "切换失败")
             } finally { busy = false }
         }
     }
@@ -606,9 +607,9 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             try {
                 val updated = container.settingsRepository.toggleMcp(item.name, !item.enabled)
                 applyMeta(updated.raw)
-                showSettingsToast(context, if (item.enabled) "已停用 ${item.name}" else "已启用 ${item.name}")
+                showAppToast(context, if (item.enabled) "已停用 ${item.name}" else "已启用 ${item.name}")
             } catch (e: Throwable) {
-                showSettingsToast(context, e.message ?: "切换失败")
+                showAppToast(context, e.message ?: "切换失败")
             } finally { busy = false }
         }
     }
@@ -644,10 +645,10 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
                 val updated = container.settingsRepository.saveMcp(body)
                 applyMeta(updated.raw)
                 editing = null
-                showSettingsToast(context, "已保存 MCP 服务器 $name")
+                showAppToast(context, "已保存 MCP 服务器 $name")
             } catch (e: Throwable) {
                 editing = editing?.copy(saving = false)
-                showSettingsToast(context, e.message ?: "保存失败")
+                showAppToast(context, e.message ?: "保存失败")
             }
         }
     }
@@ -695,7 +696,7 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             }
             val mcpConfigError = mcp.strOrNull("error")?.takeIf { it.isNotBlank() }
             LaunchedEffect(mcpConfigError) {
-                if (mcpConfigError != null) showSettingsToast(context, "MCP 配置错误：$mcpConfigError")
+                if (mcpConfigError != null) showAppToast(context, "MCP 配置错误：$mcpConfigError")
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("MCP 服务器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -775,9 +776,9 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
                     try {
                         val updated = container.settingsRepository.deleteMcp(item.name)
                         applyMeta(updated.raw)
-                        showSettingsToast(context, "已删除 ${item.name}")
+                        showAppToast(context, "已删除 ${item.name}")
                     } catch (e: Throwable) {
-                        showSettingsToast(context, e.message ?: "删除失败")
+                        showAppToast(context, e.message ?: "删除失败")
                     } finally { busy = false }
                 }
             },
@@ -804,7 +805,7 @@ private fun McpEditorPage(
         if (dirty) confirmDiscard = true else onBack()
     }
     BackHandler { requestBack() }
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(
             title = if (draft.originalName == null) "添加 MCP 服务器" else "编辑 MCP 服务器",
             subtitle = "正在配置：${draft.name.ifBlank { "新服务器" }}",

@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -91,7 +93,6 @@ import com.xgrass.chat.ui.components.AttachmentChip
 import com.xgrass.chat.ui.components.AttachmentWrap
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.MarkdownText
-import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.PlanCardView
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.PresentedFiles
@@ -102,6 +103,7 @@ import com.xgrass.chat.ui.components.TaskListPanelView
 import com.xgrass.chat.ui.components.TaskReportCardView
 import com.xgrass.chat.ui.components.TodoChecklist
 import com.xgrass.chat.ui.components.ToolRow
+import com.xgrass.chat.ui.components.showAppToast
 import com.xgrass.chat.ui.components.toolDisplayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -129,6 +131,26 @@ fun ChatScreen(
 
     var taskPanelExpanded by remember { mutableStateOf(true) }
     var attachError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(chat.notice) {
+        val message = chat.notice ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        container.chatController.setNotice(null)
+    }
+    LaunchedEffect(chat.submitError) {
+        val message = chat.submitError ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        container.chatController.clearSubmitError()
+    }
+    LaunchedEffect(attachError) {
+        val message = attachError ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        attachError = null
+    }
+    LaunchedEffect(chat.historyError) {
+        val message = chat.historyError ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+    }
 
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -199,10 +221,10 @@ fun ChatScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         // ------------------------------------------------------------ top bar
         Row(
-            Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().statusBarsPadding().height(52.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BrandMark(21.dp)
@@ -243,7 +265,12 @@ fun ChatScreen(
                 }
                 chat.historyError != null && chat.entries.isEmpty() -> {
                     Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                        ErrorBanner(chat.historyError)
+                        Text(
+                            chat.historyError,
+                            color = c.muted,
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                        )
                         Spacer(Modifier.height(10.dp))
                         XButton(L("重试", "Retry"), onClick = { container.chatController.retryHistory() }, primary = false)
                     }
@@ -276,11 +303,6 @@ fun ChatScreen(
                                         )
                                     }
                                 }
-                            }
-                        }
-                        if (chat.historyError != null) {
-                            item(key = "history-error") {
-                                ErrorBanner(chat.historyError)
                             }
                         }
                         items(chat.entries, key = { it.id }) { entry ->
@@ -338,15 +360,6 @@ fun ChatScreen(
         val question = chat.questions.firstOrNull()
         val planReview = chat.planReviews.firstOrNull()
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-            if (chat.submitError != null) {
-                ErrorBanner(chat.submitError, Modifier.padding(bottom = 6.dp))
-            }
-            if (attachError != null) {
-                ErrorBanner(attachError, Modifier.padding(bottom = 6.dp))
-            }
-            if (chat.notice != null && chat.submitError == null) {
-                NoticeBanner(chat.notice, Modifier.padding(bottom = 6.dp))
-            }
             when {
                 approval != null -> {
                     ApprovalCardView(

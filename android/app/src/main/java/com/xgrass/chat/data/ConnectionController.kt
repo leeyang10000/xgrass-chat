@@ -373,6 +373,14 @@ class ConnectionController(
 
     fun clearNotice() = updateConnection { it.copy(notice = null, error = null) }
 
+    fun clearAccountNotice() {
+        _account.value = _account.value.copy(notice = null)
+    }
+
+    fun clearAccountError() {
+        _account.value = _account.value.copy(error = null)
+    }
+
     fun clearLanReauth() {
         _lanReauth.value = null
     }

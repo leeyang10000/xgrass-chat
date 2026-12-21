@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -78,6 +80,7 @@ import com.xgrass.chat.data.isEmulatorDevice
 import com.xgrass.chat.data.lanOrigin
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -239,10 +242,10 @@ fun ConnectionScreen(container: AppContainer, onClose: (() -> Unit)?) {
 @Composable
 private fun StartupCheckingView(onOther: () -> Unit, onClose: (() -> Unit)? = null) {
     val c = LocalXColors.current
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         if (onClose != null) {
             Row(
-                Modifier.align(Alignment.TopEnd).height(52.dp).padding(end = 8.dp),
+                Modifier.align(Alignment.TopEnd).statusBarsPadding().height(52.dp).padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconAction("×", onClose, contentDescription = "关闭连接面板")
@@ -253,6 +256,7 @@ private fun StartupCheckingView(onOther: () -> Unit, onClose: (() -> Unit)? = nu
                 .fillMaxWidth()
                 .heightIn(min = maxHeight)
                 .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -280,12 +284,18 @@ private fun RestoreErrorView(
     onLogout: () -> Unit,
 ) {
     val c = LocalXColors.current
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    val context = LocalContext.current
+    val message = error ?: "无法连接到 Server，请检查网络后重试。"
+    LaunchedEffect(message) {
+        showAppToast(context, message)
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         Column(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = maxHeight)
                 .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -294,8 +304,6 @@ private fun RestoreErrorView(
             Spacer(Modifier.height(10.dp))
             Text("Xgrass", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(22.dp))
-            ErrorBanner(error ?: "无法连接到 Server，请检查网络后重试。", Modifier.fillMaxWidth())
-            Spacer(Modifier.height(18.dp))
             XButton("重试", onClick = onRetry, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(10.dp))
             XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
@@ -319,6 +327,7 @@ private fun LoginView(
 ) {
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val account by container.connections.account.collectAsState()
     var mode by rememberSaveable { mutableStateOf("login") }
     var email by rememberSaveable { mutableStateOf("") }
@@ -330,6 +339,19 @@ private fun LoginView(
     var serverDraft by rememberSaveable(account.serverUrl) { mutableStateOf(account.serverUrl) }
     var serverError by remember { mutableStateOf<String?>(null) }
     val busy = account.busy
+    val shownError = error ?: account.error
+
+    LaunchedEffect(account.notice) {
+        val message = account.notice ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        container.connections.clearAccountNotice()
+    }
+    LaunchedEffect(shownError) {
+        val message = shownError ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        if (error == message) error = null
+        if (account.error == message) container.connections.clearAccountError()
+    }
 
     fun switchMode(next: String) {
         if (busy) return
@@ -385,11 +407,12 @@ private fun LoginView(
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         if (embedded && onClose != null) {
             Row(
                 Modifier
                     .align(Alignment.TopEnd)
+                    .statusBarsPadding()
                     .height(52.dp)
                     .padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -402,6 +425,7 @@ private fun LoginView(
                 .fillMaxWidth()
                 .heightIn(min = maxHeight)
                 .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -410,10 +434,6 @@ private fun LoginView(
             Spacer(Modifier.height(10.dp))
             Text("Xgrass", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(22.dp))
-            if (account.notice != null) {
-                NoticeBanner(account.notice)
-                Spacer(Modifier.height(10.dp))
-            }
             Text("邮箱", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(4.dp))
             XTextField(
@@ -457,11 +477,6 @@ private fun LoginView(
                     imeAction = ImeAction.Done,
                     onImeAction = { submit() },
                 )
-            }
-            val shownError = error ?: account.error
-            if (shownError != null) {
-                Spacer(Modifier.height(8.dp))
-                ErrorBanner(shownError, Modifier.fillMaxWidth())
             }
             Spacer(Modifier.height(14.dp))
             XButton(
@@ -538,6 +553,7 @@ private fun AccountDevicesView(
 ) {
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val account by container.connections.account.collectAsState()
     val connection by container.connections.connection.collectAsState()
     val session by container.nodeManager.info.collectAsState()
@@ -548,12 +564,21 @@ private fun AccountDevicesView(
     val busyConnecting = connection.connectingKey != null
     val checking = account.restoring || busyConnecting || (account.keysLoading && account.keys.isEmpty())
 
+    LaunchedEffect(account.error) {
+        val message = account.error ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+    }
+    LaunchedEffect(account.keysError) {
+        val message = account.keysError ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, "获取节点失败：$message")
+    }
+
     Box(Modifier.fillMaxSize().background(c.bg)) {
         Column(
-            Modifier.fillMaxSize().verticalScroll(scroll).imePadding().padding(horizontal = 16.dp),
+            Modifier.fillMaxSize().verticalScroll(scroll).imePadding().navigationBarsPadding().padding(horizontal = 16.dp),
         ) {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
@@ -580,14 +605,6 @@ private fun AccountDevicesView(
                     color = c.muted, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(6.dp))
-            }
-            if (account.error != null) {
-                ErrorBanner(account.error)
-                Spacer(Modifier.height(8.dp))
-            }
-            if (account.keysError != null) {
-                ErrorBanner("获取节点失败：${account.keysError}")
-                Spacer(Modifier.height(8.dp))
             }
             if (account.targetLabel != null && (account.error != null || checking)) {
                 Text(
@@ -800,6 +817,28 @@ private fun OtherConnectionsScreen(
     var panelStarted by remember {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
+
+    LaunchedEffect(connection.error) {
+        val message = connection.error ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        container.connections.clearNotice()
+    }
+    LaunchedEffect(connection.notice) {
+        val message = connection.notice ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        container.connections.clearNotice()
+    }
+    LaunchedEffect(actionError) {
+        val message = actionError ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        actionError = null
+    }
+    LaunchedEffect(actionNotice) {
+        val message = actionNotice ?: return@LaunchedEffect
+        if (message.isNotBlank()) showAppToast(context, message)
+        actionNotice = null
+    }
+
     fun hasNearbyWifiPermission(): Boolean =
         Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) ==
@@ -1050,9 +1089,12 @@ private fun OtherConnectionsScreen(
 
     Box(Modifier.fillMaxSize().background(c.bg)) {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding().padding(horizontal = 16.dp),
         ) {
-            Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().statusBarsPadding().height(52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     "‹ $backLabel",
                     color = c.blue,
@@ -1066,22 +1108,6 @@ private fun OtherConnectionsScreen(
                 )
                 Spacer(Modifier.weight(1f))
                 Text("其他连接方式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            }
-            if (connection.error != null) {
-                ErrorBanner(connection.error)
-                Spacer(Modifier.height(6.dp))
-            }
-            if (actionError != null) {
-                ErrorBanner(actionError)
-                Spacer(Modifier.height(6.dp))
-            }
-            if (connection.notice != null && actionNotice == null) {
-                NoticeBanner(connection.notice)
-                Spacer(Modifier.height(6.dp))
-            }
-            if (actionNotice != null) {
-                NoticeBanner(actionNotice)
-                Spacer(Modifier.height(6.dp))
             }
 
             // ---------------------------------------------------------- LAN group
