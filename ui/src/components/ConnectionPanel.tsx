@@ -1362,7 +1362,7 @@ export function ConnectionPanel({
           </div>
         ) : null}
 
-        {isTauri ? (
+        {isTauri && !sessionState.user ? (
           <section className="connection-group">
             <div className="connection-group-head">
               <h3 className="connection-group-title">{L("这台电脑", "This computer")}</h3>
