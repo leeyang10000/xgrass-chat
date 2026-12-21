@@ -7259,25 +7259,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   margin-top: -3px;
 }
 
-.auth-enroll-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 12px;
-  border-top: 0.5px solid var(--border);
-  opacity: 0.82;
-}
-
-.auth-enroll-row .auth-inline-input {
-  height: 29px;
-  font-size: 12px;
-}
-
-.auth-enroll-row .settings-cancel {
-  height: 29px;
-  gap: 4px;
-}
-
 .connection-primary.auth-danger-button {
   background: var(--red);
   color: #fff;

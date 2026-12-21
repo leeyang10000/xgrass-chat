@@ -87,10 +87,6 @@ export function AuthPanel({
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayError, setRelayError] = useState<string | null>(null);
-  const [enrollCode, setEnrollCode] = useState("");
-  const [enrollBusy, setEnrollBusy] = useState(false);
-  const [enrollError, setEnrollError] = useState<string | null>(null);
-  const [enrollNotice, setEnrollNotice] = useState<string | null>(null);
 
   // Machine name state.
   const [nameDraft, setNameDraft] = useState(DEFAULT_HARNESS_NAME);
@@ -113,6 +109,7 @@ export function AuthPanel({
 
   const effectiveHarnessName = nodeStatus?.harness_name?.trim() || DEFAULT_HARNESS_NAME;
   const nameDraftEffective = nameDraft.trim() || DEFAULT_HARNESS_NAME;
+  const activeNodeKeys = nodeKeys.filter((key) => !key.revoked_at);
 
   useEffect(() => {
     setNameDraft(effectiveHarnessName);
@@ -132,9 +129,6 @@ export function AuthPanel({
     setDialog(null);
     setDialogError(null);
     setRelayError(null);
-    setEnrollCode("");
-    setEnrollError(null);
-    setEnrollNotice(null);
     setClaimInput("");
     setShowClaim(false);
     setClaimError(null);
@@ -142,7 +136,6 @@ export function AuthPanel({
     setClaimBusy(false);
     setKeyBusy(false);
     setRelayBusy(false);
-    setEnrollBusy(false);
     setNameDraft(DEFAULT_HARNESS_NAME);
     setNameError(null);
     setNameNotice(null);
@@ -428,6 +421,10 @@ export function AuthPanel({
       );
       await loadLocal(startContext);
       if (!sameIdentity(startIdentity)) return;
+      await transport.nodeSyncNow(startContext).catch(() => {});
+      if (!sameIdentity(startIdentity)) return;
+      await session.refreshKeys();
+      if (!sameIdentity(startIdentity)) return;
       const current = transport.getConnection();
       if (
         current?.local &&
@@ -457,6 +454,7 @@ export function AuthPanel({
     try {
       const next = await transport.nodeSetRelayEnabled(enabled, context);
       setRelayStatus(next);
+      void session.refreshKeys();
       const current = transport.getConnection();
       if (!next.enabled && current && current.source === "relay") {
         transport.disconnectNode("relay_disabled");
@@ -465,31 +463,6 @@ export function AuthPanel({
       setRelayError(describeConnectError(error));
     } finally {
       setRelayBusy(false);
-    }
-  };
-
-  const enrollLocalNode = async () => {
-    if (!context || enrollBusy) return;
-    const code = enrollCode.trim();
-    if (!code) {
-      setEnrollError(L("请输入一次性登记码", "Enter the one-time enrollment code"));
-      return;
-    }
-    const startIdentity = identityRef.current;
-    const startContext = context;
-    setEnrollBusy(true);
-    setEnrollError(null);
-    setEnrollNotice(null);
-    try {
-      await transport.nodeEnroll({ server_url: sessionState.serverUrl, code }, startContext);
-      if (!sameIdentity(startIdentity)) return;
-      setEnrollCode("");
-      setEnrollNotice(L("已登记这台电脑。", "This computer enrolled."));
-      await loadLocal(startContext);
-    } catch (error) {
-      if (sameIdentity(startIdentity)) setEnrollError(describeConnectError(error));
-    } finally {
-      if (sameIdentity(startIdentity)) setEnrollBusy(false);
     }
   };
 
@@ -973,7 +946,7 @@ export function AuthPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {nodeKeys.map((key) => {
+                  {activeNodeKeys.map((key) => {
                     const revoked = Boolean(key.revoked_at);
                     return (
                       <tr key={key.id} data-revoked={revoked ? "true" : undefined}>
@@ -1036,7 +1009,7 @@ export function AuthPanel({
                       </tr>
                     );
                   })}
-                  {nodeKeys.length === 0 && !localError ? (
+                  {activeNodeKeys.length === 0 && !localError ? (
                     <tr>
                       <td colSpan={3} className="connection-empty">
                         {localLoading
@@ -1121,13 +1094,20 @@ export function AuthPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {sessionState.keys.map((key) => (
-                    <tr key={`${key.harness_id}:${key.id}`}>
-                      <td>{deviceDisplayName(key, sessionState.keys)}</td>
-                      <td>{relayStatusText(key.relay_status)}</td>
-                      <td title={key.last_seen ?? undefined}>{formatStamp(key.last_seen)}</td>
-                    </tr>
-                  ))}
+                  {sessionState.keys.map((key) => {
+                    const isLocalRow = Boolean(
+                      nodeStatus?.harness_id && key.harness_id === nodeStatus.harness_id,
+                    );
+                    const remoteStatus =
+                      isLocalRow && relayStatus ? relayStatus.status : key.relay_status;
+                    return (
+                      <tr key={`${key.harness_id}:${key.id}`}>
+                        <td>{deviceDisplayName(key, sessionState.keys)}</td>
+                        <td>{relayStatusText(remoteStatus)}</td>
+                        <td title={key.last_seen ?? undefined}>{formatStamp(key.last_seen)}</td>
+                      </tr>
+                    );
+                  })}
                   {sessionState.keys.length === 0 ? (
                     <tr>
                       <td colSpan={3} className="connection-empty">
@@ -1148,40 +1128,6 @@ export function AuthPanel({
             </>
           )}
         </section>
-
-        {isTauri && context ? (
-          <section className="settings-section">
-            <div className="auth-enroll-row">
-              <input
-                className="auth-inline-input"
-                aria-label={L("一次性登记码", "One-time enrollment code")}
-                value={enrollCode}
-                onChange={(event) => {
-                  setEnrollCode(event.target.value);
-                  setEnrollError(null);
-                  setEnrollNotice(null);
-                }}
-                placeholder={L("登记码（xe_…）", "Enrollment code (xe_…)")}
-                autoComplete="off"
-                disabled={enrollBusy}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void enrollLocalNode();
-                }}
-              />
-              <button
-                type="button"
-                className="settings-cancel"
-                disabled={enrollBusy}
-                onClick={() => void enrollLocalNode()}
-              >
-                {enrollBusy ? <LoaderCircle size={13} className="connection-spin" /> : null}
-                {L("登记", "Enroll")}
-              </button>
-            </div>
-            {enrollError ? <div className="connection-error">{enrollError}</div> : null}
-            {enrollNotice ? <div className="connection-notice">{enrollNotice}</div> : null}
-          </section>
-        ) : null}
       </div>
       {addKeyDialog}
       {renameDialog}
