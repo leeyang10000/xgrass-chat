@@ -19,6 +19,7 @@ use tauri_plugin_notification::NotificationExt;
 mod desktop_prefs;
 mod lan;
 mod screenshot;
+mod secure_store;
 mod sidecar;
 
 use sidecar::{SidecarInfo, SidecarManager};
@@ -215,34 +216,6 @@ fn desktop_pref_get(app: tauri::AppHandle, key: String) -> Option<String> {
 #[tauri::command]
 fn desktop_pref_set(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
     desktop_prefs::set_pref(&app, &key, &value)
-}
-
-fn secure_entry(key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("com.xgrass.chat", key).map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn secure_store_get(key: String) -> Result<Option<String>, String> {
-    match secure_entry(&key)?.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-#[tauri::command]
-fn secure_store_set(key: String, value: String) -> Result<(), String> {
-    secure_entry(&key)?
-        .set_password(&value)
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn secure_store_delete(key: String) -> Result<(), String> {
-    match secure_entry(&key)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 #[tauri::command]
@@ -1501,9 +1474,9 @@ fn main() {
             desktop_open_directory,
             desktop_pref_get,
             desktop_pref_set,
-            secure_store_get,
-            secure_store_set,
-            secure_store_delete,
+            secure_store::secure_store_get,
+            secure_store::secure_store_set,
+            secure_store::secure_store_delete,
             sidecar_info,
             sidecar_restart,
             lan::lan_discover,
