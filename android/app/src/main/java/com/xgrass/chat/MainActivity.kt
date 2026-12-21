@@ -71,7 +71,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     val pendingNotification by container.pendingNotification.collectAsState()
     val appsViewer by container.appsController.viewerState.collectAsState()
 
-    var connectPanelOpen by remember { mutableStateOf(true) }
+    var connectPanelOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<Int?>(null) }
     var previewRequest by remember { mutableStateOf<PreviewRequest?>(null) }
@@ -126,7 +126,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 
     LaunchedEffect(session == null) {
         if (session == null) {
-            connectPanelOpen = true
+            connectPanelOpen = false
             settingsOpen = false
             taskId = null
             previewRequest = null
@@ -140,6 +140,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
         val currentGeneration = session?.generation
         if (lastGeneration != currentGeneration) {
             lastGeneration = currentGeneration
+            connectPanelOpen = false
             settingsOpen = false
             taskId = null
             previewRequest = null

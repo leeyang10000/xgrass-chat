@@ -63,9 +63,48 @@ data class ManualNode(
     }
 }
 
+internal const val KEY_LAST_DEVICES_PREF = "server_last_devices"
+
+internal fun lastDeviceKey(serverUrl: String, userId: String): String =
+    java.net.URLEncoder.encode(serverUrl, "UTF-8") + "|" +
+        java.net.URLEncoder.encode(userId, "UTF-8")
+
+internal fun parseLastDeviceMap(raw: String?): Map<String, String> {
+    val obj = Json.parseObject(raw) ?: return emptyMap()
+    val out = LinkedHashMap<String, String>()
+    for ((key, value) in obj.entrySet()) {
+        if (value != null && value.isJsonPrimitive && value.asJsonPrimitive.isString) {
+            val id = value.asString.trim()
+            if (id.isNotEmpty()) out[key] = id
+        }
+    }
+    return out
+}
+
+internal fun withLastDevice(raw: String?, serverUrl: String, userId: String, harnessId: String): String {
+    val next = parseLastDeviceMap(raw).toMutableMap()
+    val id = harnessId.trim()
+    if (id.isNotEmpty() && serverUrl.isNotBlank() && userId.isNotBlank()) {
+        next[lastDeviceKey(serverUrl, userId)] = id
+    }
+    return Json.valueOf(next).toString()
+}
+
 interface SecureStore {
     fun getPref(key: String, default: String = ""): String
     fun setPref(key: String, value: String)
+
+    /** Last successfully connected device harness_id, scoped by Server + account. */
+    fun lastDevice(serverUrl: String, userId: String): String? {
+        if (serverUrl.isBlank() || userId.isBlank()) return null
+        return parseLastDeviceMap(getPref(KEY_LAST_DEVICES_PREF))[lastDeviceKey(serverUrl, userId)]
+    }
+
+    fun setLastDevice(serverUrl: String, userId: String, harnessId: String) {
+        if (serverUrl.isBlank() || userId.isBlank() || harnessId.isBlank()) return
+        val raw = getPref(KEY_LAST_DEVICES_PREF)
+        setPref(KEY_LAST_DEVICES_PREF, withLastDevice(raw, serverUrl, userId, harnessId))
+    }
 
     fun getAccountToken(): String?
     fun getAccountServerUrl(): String

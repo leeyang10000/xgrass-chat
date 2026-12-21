@@ -95,7 +95,31 @@ class NodeSessionManager(
         tier: String? = null,
         bindingHarnessId: String? = null,
         relayAccess: RelayAccess? = null,
-    ): NodeSession {
+    ): NodeSession = switchToIfCurrent(
+        harnessId, label, origin, token, source, meta, trustedCertPem, tier, bindingHarnessId, relayAccess,
+    ) { true }!!
+
+    /**
+     * Commit only if the owning attempt is still current. The guard is checked
+     * under the manager lock immediately before tearing down the old session.
+     */
+    @Synchronized
+    fun switchToIfCurrent(
+        harnessId: String,
+        label: String,
+        origin: String,
+        token: String,
+        source: String,
+        meta: NodeMeta,
+        trustedCertPem: String? = null,
+        tier: String? = null,
+        bindingHarnessId: String? = null,
+        relayAccess: RelayAccess? = null,
+        guard: () -> Boolean,
+    ): NodeSession? {
+        // Re-check the owning attempt while holding the manager lock so a
+        // superseded attempt can never commit or tear down the live session.
+        if (!guard()) return null
         val gen = generation.incrementAndGet()
         disposeCurrent(resetSignal = null)
         val allowHttp = origin.startsWith("http://") && isLoopbackOrigin(origin)

@@ -558,7 +558,9 @@ html.dialog-open .topbar {
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  /* Above the pre-login connection gate (1200) so Settings → Auth opens from
+     the login/Other-connections screens; below subdialogs/InfoTips (1300+). */
+  z-index: 1250;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -10456,5 +10458,212 @@ html.dark .connection-gate {
 
   .connection-brand h2 {
     font-size: 20px;
+  }
+}
+
+/* ------------------------------------------------------ login / auth layout */
+
+.connection-panel-login {
+  width: min(380px, 100%);
+}
+
+.connection-panel-other {
+  width: min(620px, 100%);
+}
+
+.connection-panel-account {
+  width: min(560px, 100%);
+}
+
+.connection-login-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+.connection-panel-login {
+  position: relative;
+}
+
+.connection-login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.connection-submit {
+  width: 100%;
+  justify-content: center;
+  min-height: 40px;
+}
+
+.connection-auth-switch {
+  align-self: center;
+  margin-top: -2px;
+}
+
+.connection-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--xg-login-muted, var(--secondary));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.connection-link:hover:not(:disabled) {
+  color: var(--xg-login-fg, var(--text));
+}
+
+.connection-link:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.connection-login-divider {
+  height: 1px;
+  background: var(--xg-login-border, var(--border));
+  opacity: 0.7;
+}
+
+.connection-server-details {
+  border-top: 1px dashed var(--xg-login-border, var(--border));
+  padding-top: 10px;
+  font-size: 12px;
+  color: var(--xg-login-muted, var(--secondary));
+}
+
+.connection-server-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+
+.connection-server-details > .connection-field {
+  margin-top: 10px;
+}
+
+.connection-checking {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 22px 0;
+  color: var(--xg-login-muted, var(--secondary));
+  font-size: 13px;
+}
+
+.connection-other-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.connection-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--xg-login-muted, var(--secondary));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.connection-back:hover {
+  color: var(--xg-login-fg, var(--text));
+}
+
+.connection-other-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.connection-brand-row {
+  flex-direction: row;
+  align-items: center;
+  text-align: left;
+  gap: 10px;
+}
+
+.connection-brand-row h2 {
+  font-size: 18px;
+}
+
+.connection-account-head-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.connection-panel-account .connection-panel-head {
+  align-items: flex-start;
+  text-align: left;
+  padding-right: 120px;
+}
+
+.connection-account-current {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--xg-login-border, var(--border));
+  border-radius: 10px;
+}
+
+.connection-target {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--xg-login-border, var(--border));
+  border-radius: 10px;
+}
+
+.connection-error-actions {
+  flex-wrap: wrap;
+}
+
+.connection-account-foot {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.connection-warning .connection-row {
+  margin-top: 8px;
+}
+
+.settings-pane[hidden] {
+  display: none;
+}
+
+.settings-pane {
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .connection-gate,
+  .connection-overlay {
+    padding: 12px;
+  }
+
+  .connection-panel {
+    padding: 18px 16px 16px;
+    max-height: calc(100vh - 24px);
   }
 }

@@ -6,6 +6,11 @@ import org.junit.Test
 
 class LanRegistryTest {
     @Test
+    fun emulatorActiveHostProbeUsesThirtySecondInterval() {
+        assertEquals(30_000L, LanDiscoveryManager.EMULATOR_PROBE_INTERVAL_MS)
+    }
+
+    @Test
     fun resolvedUpdatesInPlaceAndLostKeepsFiveSecondGraceThenRemoves() {
         val registry = LanRegistry()
         registry.onResolved("h_1", "书房电脑", "1.0", "192.168.1.8", 3443)

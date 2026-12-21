@@ -130,6 +130,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.model": "Model",
   "settings.nav.search": "Search",
   "settings.nav.general": "General",
+  "settings.nav.auth": "Auth",
+  "settings.authUnavailable": "Connect to a node to use this settings section",
   "settings.nav.proxy": "Proxy",
   "settings.nav.skills": "Skills",
   "settings.nav.mcp": "MCP",

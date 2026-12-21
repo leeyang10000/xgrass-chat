@@ -23,6 +23,7 @@ import {
 import { transport } from "./transport";
 import {
   addGenerationListener,
+  connectionAllowsChat,
   connectionIdentityEqual,
   type NodeConnection,
 } from "./connection";
@@ -87,7 +88,8 @@ import type {
 import { TranscriptPreferencesProvider } from "./lib/presentation-context";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
-import { SettingsDialog } from "./components/SettingsDialog";
+import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
+import { DesktopSessionController } from "./desktopSession";
 import { TaskPreview } from "./components/TaskPreview";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
@@ -324,6 +326,8 @@ export default function App() {
   );
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [desktopSession] = useState(() => new DesktopSessionController());
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [lanReauth, setLanReauth] = useState<LanReauthRequest | null>(null);
   const [sseStatus, setSseStatus] = useState<
     "idle" | "open" | "reconnecting" | "unauthorized" | "forbidden"
@@ -331,9 +335,7 @@ export default function App() {
   const connectionKey = connection
     ? `${connection.id}|${connection.origin}|${connection.tokenKind}|${connection.token ?? ""}`
     : "none";
-  const connectionReady = Boolean(
-    connection && connection.tokenKind === "api",
-  );
+  const connectionReady = connectionAllowsChat(connection);
   const capabilities = useMemo(
     () => transport.capabilities(),
     [connection],
@@ -364,6 +366,11 @@ export default function App() {
   const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const openSettings = useCallback((section: SettingsSection = "appearance") => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
+  const openAuthSettings = useCallback(() => openSettings("auth"), [openSettings]);
   const [appPlatform, dispatchApps] = useReducer(
     appPlatformReducer,
     EMPTY_APP_PLATFORM_STATE,
@@ -479,6 +486,10 @@ export default function App() {
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
   // forget the stored key, disconnect, and reopen the LAN key dialog.
   const notifyLanUnauthorized = useCallback((active: NodeConnection | null): boolean => {
+    if (active?.accountBound) {
+      desktopSession.handleAccountNodeAuthFailure(401);
+      return true;
+    }
     if (!active || active.source !== "lan") return false;
     void forgetStoredLanNode(active.id).catch(() => {});
     setLanReauth({
@@ -490,7 +501,7 @@ export default function App() {
     setConnectionError("Key 不正确，请重新输入");
     transport.disconnectNode("lan_unauthorized");
     return true;
-  }, []);
+  }, [desktopSession]);
 
   useEffect(() => {
     let previous = transport.getConnection();
@@ -510,7 +521,11 @@ export default function App() {
     [],
   );
 
-  useEffect(() => initSidecarBridge(), []);
+  useEffect(() => {
+    const stopSidecar = initSidecarBridge();
+    void desktopSession.init();
+    return stopSidecar;
+  }, [desktopSession]);
 
   useEffect(() => armSplashWatchdog(), []);
 
@@ -521,20 +536,20 @@ export default function App() {
     }
     const maybeDismiss = () => {
       if (
-        getSidecarConnectionState().phase !== "connecting" ||
+        desktopSession.getSnapshot().initialized ||
         transport.getConnection()?.tokenKind === "api"
       ) {
         dismissSplash();
       }
     };
     maybeDismiss();
-    const offSidecar = subscribeSidecarConnectionState(maybeDismiss);
+    const offSession = desktopSession.subscribe(maybeDismiss);
     const offConnection = transport.subscribeConnection(maybeDismiss);
     return () => {
-      offSidecar();
+      offSession();
       offConnection();
     };
-  }, []);
+  }, [desktopSession]);
 
   const loadComposerMeta = useCallback(async () => {
     if (!transport.getConnection() || transport.getConnection()?.tokenKind !== "api") {
@@ -1718,7 +1733,9 @@ export default function App() {
                 setConnectionError("节点凭据无效或已被撤销（401），请重新连接");
               }
             } else if (status === "forbidden") {
-              setConnectionError("节点凭据权限不足（403）");
+              if (!desktopSession.handleAccountNodeAuthFailure(403)) {
+                setConnectionError("节点凭据权限不足（403）");
+              }
             } else if (status === "open") {
               setConnectionError(null);
             }
@@ -2323,8 +2340,16 @@ export default function App() {
             connectionError={connectionError}
             lanReauth={lanReauth}
             onLanReauthConsumed={() => setLanReauth(null)}
+            session={desktopSession}
+            onOpenAuth={openAuthSettings}
           />
         </div>
+        <SettingsDialog
+          open={settingsOpen}
+          initialSection={settingsSection}
+          session={desktopSession}
+          onOpenChange={(nextOpen) => setSettingsOpen(nextOpen)}
+        />
       </TranscriptPreferencesProvider>
     );
   }
@@ -2398,7 +2423,7 @@ export default function App() {
             title={t("app.settings")}
             aria-haspopup="dialog"
             aria-expanded={settingsOpen}
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => openSettings("appearance")}
           >
             <Settings size={15} strokeWidth={1.5} aria-hidden="true" />
           </button>
@@ -2518,10 +2543,14 @@ export default function App() {
         onClose={() => setConnectionsOpen(false)}
         lanReauth={lanReauth}
         onLanReauthConsumed={() => setLanReauth(null)}
+        session={desktopSession}
+        onOpenAuth={openAuthSettings}
       />
 
       <SettingsDialog
         open={settingsOpen}
+        initialSection={settingsSection}
+        session={desktopSession}
         onSettingsSaved={applyTranscriptSettings}
         onOpenChange={(open) => {
           setSettingsOpen(open);

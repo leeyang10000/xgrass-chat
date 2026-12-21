@@ -611,7 +611,7 @@ class LanDiscoveryManager(
                 val previous = emulatorHostRow
                 emulatorHostRow = found
                 if (found != previous) publishRows()
-                delay(3000)
+                delay(EMULATOR_PROBE_INTERVAL_MS)
             }
         }
     }
@@ -648,6 +648,8 @@ class LanDiscoveryManager(
     companion object {
         /** Android NSD browse type (no `.local.`); Host still advertises [XGRASS_SERVICE_TYPE]. */
         const val SERVICE_TYPE = XGRASS_NSD_BROWSE_TYPE
+        /** Emulator host probe is an active probe and refreshes every 30 seconds. */
+        const val EMULATOR_PROBE_INTERVAL_MS = 30_000L
     }
 }
 

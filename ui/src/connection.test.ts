@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   claimedKeyConnectionState,
+  connectionAllowsChat,
   connectionIdentityEqual,
   deriveCapabilities,
+  planAccountDeviceSelection,
   deviceDisplayName,
   isTrustedNodeOrigin,
   normalizeTrustedNodeOrigin,
@@ -26,6 +28,7 @@ import {
   type NodeConnection,
   type SavedLanNode,
 } from "./connection.ts";
+import { startLanListScanner } from "./lanScanScheduler.ts";
 
 test("node origins normalize to http(s) origins and reject paths/credentials", () => {
   assert.equal(normalizeNodeOrigin(" http://127.0.0.1:3000/ "), "http://127.0.0.1:3000");
@@ -470,4 +473,125 @@ test("Server group hides this computer even when it is the only claimed device",
     rows.map((row) => ({ id: row.key.harness_id, name: row.key.name })),
     [{ id: "h_office", name: "办公室" }],
   );
+});
+
+test("account restore chooses local first, honors last device, and never swaps away from missing authorization", () => {
+  const keys = [
+    { harness_id: "h_other" },
+    { harness_id: "h_local" },
+  ];
+  assert.deepEqual(
+    planAccountDeviceSelection({ keys, lastDeviceId: null, localHarnessId: "h_local", isDesktop: true }),
+    { kind: "connect", harnessId: "h_local", source: "local" },
+  );
+  assert.deepEqual(
+    planAccountDeviceSelection({ keys, lastDeviceId: "h_other", localHarnessId: "h_local", isDesktop: true }),
+    { kind: "connect", harnessId: "h_other", source: "history" },
+  );
+  // History authorization disappeared: even with one remaining device, ask
+  // the user instead of silently switching.
+  const single = [{ harness_id: "h_other" }];
+  assert.deepEqual(
+    planAccountDeviceSelection({ keys: single, lastDeviceId: "h_gone", localHarnessId: "h_local", isDesktop: true }),
+    { kind: "choose", reason: "history-missing", targetHarnessId: "h_gone" },
+  );
+  // First-time unregistered local computer may enroll once.
+  assert.deepEqual(
+    planAccountDeviceSelection({
+      keys: [{ harness_id: "h_remote" }],
+      lastDeviceId: null,
+      localHarnessId: "h_local",
+      localEnrolled: false,
+      canManageLocal: true,
+      isDesktop: true,
+    }),
+    { kind: "enroll-local", harnessId: "h_local" },
+  );
+  // Already enrolled local computer without a matching key never enrolls again.
+  assert.deepEqual(
+    planAccountDeviceSelection({
+      keys: [{ harness_id: "h_remote" }],
+      lastDeviceId: null,
+      localHarnessId: "h_local",
+      localEnrolled: true,
+      canManageLocal: true,
+      isDesktop: true,
+    }),
+    { kind: "choose", reason: "no-local-match", targetHarnessId: "h_local" },
+  );
+  assert.deepEqual(
+    planAccountDeviceSelection({ keys: [], lastDeviceId: null, localHarnessId: null, isDesktop: true }),
+    { kind: "no-device" },
+  );
+});
+
+test("only verified API credentials allow chat; bootstrap is management-only", () => {
+  const base: NodeConnection = {
+    id: "h_local",
+    label: "这台电脑",
+    origin: "http://127.0.0.1:3000",
+    token: "xgb_boot",
+    tokenKind: "bootstrap",
+    protocolVersion: 1,
+    capabilities: {},
+    local: true,
+    shell: "tauri",
+    manageToken: "xgb_boot",
+  };
+  assert.equal(connectionAllowsChat(base), false);
+  assert.equal(connectionAllowsChat({ ...base, token: null }), false);
+  assert.equal(connectionAllowsChat({ ...base, tokenKind: "api", token: "xg_key" }), true);
+  assert.equal(connectionAllowsChat(null), false);
+});
+
+test("LAN list scanner scans immediately, every 30s, manually without overlap, and stops cleanly", async () => {
+  const timers = new Map<number, () => void>();
+  let nextId = 1;
+  let intervals: number[] = [];
+  const runs: Array<{ active: () => boolean; resolve: () => void }> = [];
+  const scanner = startLanListScanner({
+    intervalMs: 30_000,
+    schedule: (task, ms) => {
+      intervals.push(ms);
+      const id = nextId++;
+      timers.set(id, task);
+      return id;
+    },
+    cancel: (handle) => {
+      timers.delete(handle as number);
+    },
+    run: (isActive) =>
+      new Promise<void>((resolve) => {
+        runs.push({ active: isActive, resolve });
+      }),
+  });
+  // Immediate scan at t=0; interval is 30s.
+  assert.deepEqual(intervals, [30_000]);
+  assert.equal(runs.length, 1);
+  assert.equal(scanner.isScanning(), true);
+  // Manual refresh and a 30s tick while a scan is in flight do not overlap.
+  scanner.refresh();
+  timers.forEach((task) => task());
+  assert.equal(runs.length, 1);
+  runs[0].resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scanner.isScanning(), false);
+  // 30s tick starts the next round.
+  timers.forEach((task) => task());
+  assert.equal(runs.length, 2);
+  // Manual refresh after completion starts immediately without waiting.
+  runs[1].resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  scanner.refresh();
+  assert.equal(runs.length, 3);
+  assert.equal(runs[2].active(), true);
+  // Leaving the list clears the timer and invalidates late results.
+  scanner.stop();
+  assert.equal(runs[2].active(), false);
+  assert.equal(timers.size, 0);
+  // A stale interval callback cannot start another scan after stop.
+  scanner.refresh();
+  assert.equal(runs.length, 3);
 });

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   BookOpen,
   Bot,
   Globe,
   Info,
+  KeyRound,
   Laptop,
   Monitor,
   Moon,
@@ -40,6 +42,9 @@ import { CapabilitiesSection } from "./CapabilitiesSection";
 import { SkillsSection } from "./SkillsSection";
 import { McpSection } from "./McpSection";
 import { ProxySection } from "./ProxySection";
+import { AuthPanel } from "./AuthPanel";
+import type { DesktopSessionController } from "../desktopSession";
+import type { NodeConnection } from "../connection";
 
 const THEME_OPTIONS: Array<{
   id: ThemePreference;
@@ -51,7 +56,7 @@ const THEME_OPTIONS: Array<{
   { id: "system", key: "appearance.theme.system", icon: Monitor },
 ];
 
-type SettingsSection =
+export type SettingsSection =
   | "appearance"
   | "model"
   | "search"
@@ -61,27 +66,40 @@ type SettingsSection =
   | "proxy"
   | "skills"
   | "mcp"
+  | "auth"
   | "about";
 
 export function SettingsDialog({
   open,
+  initialSection,
+  session,
   onOpenChange,
   onSettingsSaved,
 }: {
   open: boolean;
+  /** Requested section when opened (e.g. "auth" from login/auth links). */
+  initialSection?: SettingsSection;
+  session: DesktopSessionController;
   onOpenChange: (open: boolean) => void;
   onSettingsSaved?: (settings: SettingsView) => void;
 }) {
   const { t } = useLocale();
   const [section, setSection] = useState<SettingsSection>("appearance");
+  const [visited, setVisited] = useState<Set<SettingsSection>>(new Set());
+  const [connection, setConnection] = useState<NodeConnection | null>(transport.getConnection());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [view, setView] = useState<SettingsView | null>(null);
   const [providers, setProviders] = useState<ProvidersPayload | null>(null);
+  const loadGen = useRef(0);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  const hasChatConnection = Boolean(connection && connection.tokenKind === "api");
+
+  useEffect(() => transport.subscribeConnection(setConnection), []);
 
   const load = useCallback(async () => {
+    const gen = ++loadGen.current;
     setLoading(true);
     setError("");
     try {
@@ -89,20 +107,50 @@ export function SettingsDialog({
         transport.getSettings(),
         transport.providers(),
       ]);
+      if (gen !== loadGen.current) return;
       setView(next);
       setProviders(nextProviders);
     } catch (loadError) {
+      if (gen !== loadGen.current) return;
       setError((loadError as Error).message || String(loadError));
     } finally {
-      setLoading(false);
+      if (gen === loadGen.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    setSection("appearance");
-    void load();
-  }, [open, load]);
+    if (!open) {
+      loadGen.current += 1;
+      return;
+    }
+    const requested = initialSection ?? (hasChatConnection ? "appearance" : "auth");
+    // Pre-login / bootstrap-only sessions expose only the Auth pane.
+    const nextSection: SettingsSection =
+      requested !== "auth" && !hasChatConnection ? "auth" : requested;
+    setSection(nextSection);
+    setVisited(new Set([nextSection]));
+    setError("");
+    if (hasChatConnection) {
+      void load();
+    } else {
+      loadGen.current += 1;
+      setView(null);
+      setProviders(null);
+      setLoading(false);
+    }
+    // Only opening/requesting a section re-initialises; a live connection
+    // later is picked up by the next open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialSection, load]);
+
+  useEffect(() => {
+    setVisited((current) => {
+      if (current.has(section)) return current;
+      const next = new Set(current);
+      next.add(section);
+      return next;
+    });
+  }, [section]);
 
   useEffect(() => {
     if (!open) return;
@@ -118,6 +166,60 @@ export function SettingsDialog({
   useDialogChrome(open);
 
   if (!open) return null;
+
+  const activeSection: SettingsSection =
+    section !== "auth" && !hasChatConnection ? "auth" : section;
+  const sectionButton = (
+    id: SettingsSection,
+    label: string,
+    Icon: typeof Sun,
+  ) => (
+    <button
+      key={id}
+      type="button"
+      className="dialog-nav-item"
+      aria-current={activeSection === id ? "page" : undefined}
+      disabled={id !== "auth" && !hasChatConnection}
+      title={
+        id !== "auth" && !hasChatConnection
+          ? t("settings.authUnavailable")
+          : undefined
+      }
+      onClick={() => {
+        setVisited((current) => {
+          if (current.has(id)) return current;
+          const next = new Set(current);
+          next.add(id);
+          return next;
+        });
+        setSection(id);
+      }}
+    >
+      <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
+      <span>{label}</span>
+    </button>
+  );
+
+  const showPane = (id: SettingsSection) =>
+    activeSection === id && (id === "auth" ? true : hasChatConnection);
+  const needsSettings =
+    activeSection !== "auth" &&
+    activeSection !== "appearance" &&
+    activeSection !== "about" &&
+    activeSection !== "skills" &&
+    activeSection !== "mcp";
+
+  const keepMounted = (id: SettingsSection, node: ReactNode) =>
+    visited.has(id) && (id === "auth" || hasChatConnection) ? (
+      <div
+        key={id}
+        className="settings-pane"
+        hidden={activeSection !== id}
+        aria-hidden={activeSection !== id ? "true" : undefined}
+      >
+        {node}
+      </div>
+    ) : null;
 
   return createPortal(
     <div
@@ -151,143 +253,103 @@ export function SettingsDialog({
 
         <div className="dialog-body">
           <nav className="dialog-nav" aria-label={t("settings.title")}>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "appearance" ? "page" : undefined}
-              onClick={() => setSection("appearance")}
-            >
-              <PaletteIcon size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.appearance")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "model" ? "page" : undefined}
-              onClick={() => setSection("model")}
-            >
-              <Bot size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.model")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "search" ? "page" : undefined}
-              onClick={() => setSection("search")}
-            >
-              <Search size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.search")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "general" ? "page" : undefined}
-              onClick={() => setSection("general")}
-            >
-              <SlidersHorizontal size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.general")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "browser" ? "page" : undefined}
-              onClick={() => setSection("browser")}
-            >
-              <Globe size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.browser")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "desktop" ? "page" : undefined}
-              onClick={() => setSection("desktop")}
-            >
-              <Laptop size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.desktop")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "proxy" ? "page" : undefined}
-              onClick={() => setSection("proxy")}
-            >
-              <Network size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.proxy")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "skills" ? "page" : undefined}
-              onClick={() => setSection("skills")}
-            >
-              <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.skills")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "mcp" ? "page" : undefined}
-              onClick={() => setSection("mcp")}
-            >
-              <Plug size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.mcp")}</span>
-            </button>
-            <button
-              type="button"
-              className="dialog-nav-item"
-              aria-current={section === "about" ? "page" : undefined}
-              onClick={() => setSection("about")}
-            >
-              <Info size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{t("settings.nav.about")}</span>
-            </button>
+            {sectionButton("appearance", t("settings.nav.appearance"), PaletteIcon)}
+            {sectionButton("model", t("settings.nav.model"), Bot)}
+            {sectionButton("search", t("settings.nav.search"), Search)}
+            {sectionButton("general", t("settings.nav.general"), SlidersHorizontal)}
+            {sectionButton("auth", t("settings.nav.auth"), KeyRound)}
+            {sectionButton("browser", t("settings.nav.browser"), Globe)}
+            {sectionButton("desktop", t("settings.nav.desktop"), Laptop)}
+            {sectionButton("proxy", t("settings.nav.proxy"), Network)}
+            {sectionButton("skills", t("settings.nav.skills"), BookOpen)}
+            {sectionButton("mcp", t("settings.nav.mcp"), Plug)}
+            {sectionButton("about", t("settings.nav.about"), Info)}
           </nav>
 
           <div className="dialog-panel">
-            {section === "appearance" ? (
-              <AppearancePane />
-            ) : section === "about" ? (
-              <AboutPane />
-            ) : section === "skills" ? (
-              <SkillsSection />
-            ) : section === "mcp" ? (
-              <McpSection />
-            ) : loading ? (
-              <div className="settings-loading">{t("settings.loading")}</div>
-            ) : view && providers ? (
-              section === "general" ? (
-                <GeneralSection
-                  settings={view}
-                  onSaved={(next) => {
-                    setView(next);
-                    onSettingsSaved?.(next);
-                  }}
-                />
-              ) : section === "proxy" ? (
-                <ProxySection settings={view} onSaved={setView} />
-              ) : section === "browser" || section === "desktop" ? (
-                <CapabilitiesSection
-                  pane={section}
-                  settings={view}
-                  onSaved={(next) => {
-                    setView(next);
-                    onSettingsSaved?.(next);
-                  }}
-                />
-              ) : section === "search" ? (
-                <SearchSection settings={view} onSaved={setView} />
-              ) : (
-                <ModelsSection
-                  payload={providers}
-                  onProvidersChange={setProviders}
-                  onSettingsSaved={setView}
-                />
-              )
-            ) : (
-              <div className="settings-error">
-                {error || t("settings.error")}
+            {keepMounted("auth", <AuthPanel session={session} onClose={close} />)}
+            {visited.has("appearance") ? (
+              <div className="settings-pane" hidden={!showPane("appearance")}>
+                <AppearancePane />
               </div>
-            )}
+            ) : null}
+            {visited.has("about") ? (
+              <div className="settings-pane" hidden={!showPane("about")}>
+                <AboutPane />
+              </div>
+            ) : null}
+            {visited.has("skills") ? (
+              <div className="settings-pane" hidden={!showPane("skills")}>
+                <SkillsSection />
+              </div>
+            ) : null}
+            {visited.has("mcp") ? (
+              <div className="settings-pane" hidden={!showPane("mcp")}>
+                <McpSection />
+              </div>
+            ) : null}
+            {needsSettings && loading ? (
+              <div className="settings-loading">{t("settings.loading")}</div>
+            ) : needsSettings && !(view && providers) ? (
+              <div className="settings-error">{error || t("settings.error")}</div>
+            ) : view && providers ? (
+              <>
+                {visited.has("general") ? (
+                  <div className="settings-pane" hidden={!showPane("general")}>
+                    <GeneralSection
+                      settings={view}
+                      onSaved={(next) => {
+                        setView(next);
+                        onSettingsSaved?.(next);
+                      }}
+                    />
+                  </div>
+                ) : null}
+                {visited.has("proxy") ? (
+                  <div className="settings-pane" hidden={!showPane("proxy")}>
+                    <ProxySection settings={view} onSaved={setView} />
+                  </div>
+                ) : null}
+                {visited.has("browser") ? (
+                  <div className="settings-pane" hidden={!showPane("browser")}>
+                    <CapabilitiesSection
+                      pane="browser"
+                      settings={view}
+                      onSaved={(next) => {
+                        setView(next);
+                        onSettingsSaved?.(next);
+                      }}
+                    />
+                  </div>
+                ) : null}
+                {visited.has("desktop") ? (
+                  <div className="settings-pane" hidden={!showPane("desktop")}>
+                    <CapabilitiesSection
+                      pane="desktop"
+                      settings={view}
+                      onSaved={(next) => {
+                        setView(next);
+                        onSettingsSaved?.(next);
+                      }}
+                    />
+                  </div>
+                ) : null}
+                {visited.has("search") ? (
+                  <div className="settings-pane" hidden={!showPane("search")}>
+                    <SearchSection settings={view} onSaved={setView} />
+                  </div>
+                ) : null}
+                {visited.has("model") ? (
+                  <div className="settings-pane" hidden={!showPane("model")}>
+                    <ModelsSection
+                      payload={providers}
+                      onProvidersChange={setProviders}
+                      onSettingsSaved={setView}
+                    />
+                  </div>
+                ) : null}
+              </>
+            ) : null}
           </div>
         </div>
       </div>

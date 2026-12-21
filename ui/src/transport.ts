@@ -69,6 +69,57 @@ import type {
 
 const isTauri = desktop.isTauri;
 
+// Connection attempts carry a version. Switching mode, retrying, changing
+// account/URL or logging out invalidates every older in-flight probe, so a
+// delayed response can never overwrite the user's newer selection.
+let attemptSequence = 0;
+let currentAttempt = 0;
+const activeAttemptControllers = new Map<number, AbortController>();
+
+function staleAttemptError(): HarnessError {
+  return new HarnessError("连接选择已变更，旧尝试已取消", {
+    code: "stale_connection",
+    stale: true,
+    aborted: true,
+  });
+}
+
+export function invalidateConnectionAttempts(): void {
+  currentAttempt = ++attemptSequence;
+  for (const controller of activeAttemptControllers.values()) {
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  }
+  activeAttemptControllers.clear();
+}
+
+export function currentConnectionAttempt(): number {
+  return currentAttempt;
+}
+
+export function isConnectionAttemptCurrent(attempt: number): boolean {
+  return attempt === currentAttempt;
+}
+
+function beginConnectionAttempt(): { id: number; controller: AbortController } {
+  const id = ++attemptSequence;
+  currentAttempt = id;
+  for (const controller of activeAttemptControllers.values()) {
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  }
+  activeAttemptControllers.clear();
+  const controller = new AbortController();
+  activeAttemptControllers.set(id, controller);
+  return { id, controller };
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
@@ -135,6 +186,10 @@ export interface ConfigureNodeInput {
   keyId?: string | null;
   /** Server API base used only for short-lived relay access tickets. */
   relayApiBase?: string | null;
+  /** Mark a connection established from an account-claimed device key. */
+  accountBound?: boolean;
+  /** Upper bound for async identity verification. */
+  timeoutMs?: number;
 }
 
 export interface NodeMetaResult {
@@ -305,6 +360,91 @@ addConnectionListener(() => {
   }
 });
 
+export interface LocalNodeContext {
+  /** Verified local sidecar origin. */
+  origin: string;
+  /** Local-only management token; never sent to a remote chat node. */
+  manageToken: string;
+}
+
+async function localNodeRequest<T>(
+  context: LocalNodeContext,
+  path: string,
+  options: { method?: string; body?: unknown; timeoutMs?: number } = {},
+): Promise<T> {
+  const origin = normalizeNodeOrigin(context.origin);
+  const token = context.manageToken.trim();
+  if (!token) {
+    throw new HarnessError("此操作需要本机受限管理凭据", {
+      status: 403,
+      code: "forbidden",
+    });
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
+  (timeout as unknown as { unref?: () => void }).unref?.();
+  const method = options.method ?? (options.body !== undefined ? "POST" : "GET");
+  let response: Response;
+  try {
+    response = await fetch(`${origin}${path}`, {
+      method,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+        ...(options.body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      credentials: "omit",
+      redirect: "error",
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new HarnessError("本机管理请求超时", {
+        code: "timeout",
+        network: true,
+      });
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new HarnessError(`无法连接本机节点：${detail}`, {
+      code: "network_error",
+      network: true,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+  let text = "";
+  try {
+    text = await response.text();
+  } catch {
+    text = "";
+  }
+  let payload: unknown = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const record =
+      payload && typeof payload === "object"
+        ? (payload as Record<string, unknown>)
+        : null;
+    const message =
+      typeof record?.message === "string"
+        ? record.message
+        : typeof record?.error === "string"
+          ? record.error
+          : text.trim() || response.statusText || `HTTP ${response.status}`;
+    throw new HarnessError(message, {
+      status: response.status,
+      code:
+        typeof record?.code === "string" ? record.code : `http_${response.status}`,
+    });
+  }
+  return payload as T;
+}
+
 export const transport = {
   kind: isTauri ? "tauri" : "http",
   isTauri,
@@ -350,62 +490,108 @@ export const transport = {
       throw new HarnessError("需要节点 key 才能连接", { code: "missing_key" });
     }
     const tokenKind = input.tokenKind ?? "api";
-    let meta: NodeMetaResult | null = null;
-    if (!input.skipMetaVerify && tokenKind === "api") {
-      const relayBinding: RelayAccessBinding | null =
-        input.source === "relay"
-          ? {
-              origin,
-              harnessId: input.harnessId ?? "",
-              keyId: input.keyId ?? "",
-              relayApiBase: input.relayApiBase,
-            }
-          : null;
-      if (input.source === "relay" && (!relayBinding?.harnessId || !relayBinding.keyId)) {
-        throw new HarnessError("relay binding requires harness and key identity", {
-          code: "relay_binding_required",
-        });
-      }
-      const probed = await probeNodeMeta(origin, token, undefined, input.trustedCa, relayBinding);
-      meta = probed.meta;
-      if (input.harnessId && meta.harness_id !== input.harnessId) {
-        throw new HarnessError(
-          "节点身份不匹配：meta 的 harness_id 与所选节点不一致",
-          { code: "identity_mismatch" },
-        );
-      }
-    }
-    if (
-      meta &&
-      input.protocolVersion !== undefined &&
-      meta.protocol_version !== input.protocolVersion
-    ) {
-      throw new HarnessError("节点协议版本不兼容", {
-        code: "protocol_mismatch",
+    const relayBinding: RelayAccessBinding | null =
+      input.source === "relay"
+        ? {
+            origin,
+            harnessId: input.harnessId ?? "",
+            keyId: input.keyId ?? "",
+            relayApiBase: input.relayApiBase,
+          }
+        : null;
+    if (input.source === "relay" && (!relayBinding?.harnessId || !relayBinding.keyId)) {
+      throw new HarnessError("relay binding requires harness and key identity", {
+        code: "relay_binding_required",
       });
     }
-    const connection: NodeConnection = {
-      id: meta?.harness_id ?? input.harnessId ?? origin,
-      label: input.label?.trim() || origin,
-      origin,
-      token,
-      tokenKind,
-      protocolVersion: meta?.protocol_version ?? input.protocolVersion ?? 1,
-      capabilities: meta?.capabilities ?? input.capabilities ?? {},
-      local: Boolean(input.local),
-      shell: detectShell(),
-      manageToken: input.manageToken ?? null,
-      source: input.source ?? (input.local ? "sidecar" : "manual"),
-      trustedCa: input.trustedCa?.trim() || null,
-      keyId: input.keyId?.trim() || null,
-      relayApiBase: input.relayApiBase ?? null,
-      harnessId: meta?.harness_id ?? input.harnessId ?? null,
+    const attempt = beginConnectionAttempt();
+    let timedOut = false;
+    const ensureCurrent = () => {
+      if (attempt.id !== currentAttempt) {
+        throw staleAttemptError();
+      }
     };
-    setNodeConnection(connection, "connect");
-    return connection;
+    const timeoutMs = input.timeoutMs ?? 15_000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (attempt.id === currentAttempt) {
+          timedOut = true;
+          attempt.controller.abort();
+        }
+      }, timeoutMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+    }
+    try {
+      let meta: NodeMetaResult | null = null;
+      if (!input.skipMetaVerify && tokenKind === "api") {
+        const probed = await probeNodeMeta(
+          origin,
+          token,
+          attempt.controller.signal,
+          input.trustedCa,
+          relayBinding,
+        );
+        ensureCurrent();
+        meta = probed.meta;
+        if (input.harnessId && meta.harness_id !== input.harnessId) {
+          throw new HarnessError(
+            "节点身份不匹配：meta 的 harness_id 与所选节点不一致",
+            { code: "identity_mismatch" },
+          );
+        }
+        if (
+          input.protocolVersion !== undefined &&
+          meta.protocol_version !== input.protocolVersion
+        ) {
+          throw new HarnessError("节点协议版本不兼容", {
+            code: "protocol_mismatch",
+          });
+        }
+      }
+      ensureCurrent();
+      const connection: NodeConnection = {
+        id: meta?.harness_id ?? input.harnessId ?? origin,
+        label: input.label?.trim() || origin,
+        origin,
+        token,
+        tokenKind,
+        protocolVersion: meta?.protocol_version ?? input.protocolVersion ?? 1,
+        capabilities: meta?.capabilities ?? input.capabilities ?? {},
+        local: Boolean(input.local),
+        shell: detectShell(),
+        manageToken: input.manageToken ?? null,
+        source: input.source ?? (input.local ? "sidecar" : "manual"),
+        trustedCa: input.trustedCa?.trim() || null,
+        keyId: input.keyId?.trim() || null,
+        relayApiBase: input.relayApiBase ?? null,
+        harnessId: meta?.harness_id ?? input.harnessId ?? null,
+        accountBound: Boolean(input.accountBound),
+      };
+      // Re-check immediately before mutating global state: a delayed probe from
+      // an older choice must never replace the newer selection.
+      ensureCurrent();
+      setNodeConnection(connection, "connect");
+      return connection;
+    } catch (error) {
+      ensureCurrent();
+      if (timedOut) {
+        throw new HarnessError("连接节点超时", {
+          code: "timeout",
+          network: true,
+        });
+      }
+      throw error;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (activeAttemptControllers.get(attempt.id) === attempt.controller) {
+        activeAttemptControllers.delete(attempt.id);
+      }
+    }
   },
 
   disconnectNode(reason = "disconnect"): void {
+    invalidateConnectionAttempts();
     clearRelayAccess(true);
     setNodeConnection(null, reason);
   },
@@ -889,13 +1075,20 @@ export const transport = {
     return token;
   },
 
-  async nodeKeys(): Promise<NodeKeyListResponse> {
+  async nodeKeys(context?: LocalNodeContext): Promise<NodeKeyListResponse> {
+    if (context) return localNodeRequest<NodeKeyListResponse>(context, "/api/node/keys");
     return requestJson<NodeKeyListResponse>("/api/node/keys", {
       tokenOverride: this.managementToken(),
     });
   },
 
-  async nodeCreateKey(name: string): Promise<NodeKeyCreateResponse> {
+  async nodeCreateKey(name: string, context?: LocalNodeContext): Promise<NodeKeyCreateResponse> {
+    if (context) {
+      return localNodeRequest<NodeKeyCreateResponse>(context, "/api/node/keys", {
+        method: "POST",
+        body: { name },
+      });
+    }
     return requestJson<NodeKeyCreateResponse>("/api/node/keys", {
       method: "POST",
       body: { name },
@@ -903,16 +1096,27 @@ export const transport = {
     });
   },
 
-  async nodeRenameKey(id: string, name: string): Promise<NodeKeyResponse> {
-    return requestJson<NodeKeyResponse>(`/api/node/keys/${encodeURIComponent(id)}`, {
+  async nodeRenameKey(id: string, name: string, context?: LocalNodeContext): Promise<NodeKeyResponse> {
+    const path = `/api/node/keys/${encodeURIComponent(id)}`;
+    if (context) {
+      return localNodeRequest<NodeKeyResponse>(context, path, {
+        method: "PATCH",
+        body: { name },
+      });
+    }
+    return requestJson<NodeKeyResponse>(path, {
       method: "PATCH",
       body: { name },
       tokenOverride: this.managementToken(),
     });
   },
 
-  async nodeRevokeKey(id: string): Promise<NodeKeyResponse> {
-    return requestJson<NodeKeyResponse>(`/api/node/keys/${encodeURIComponent(id)}`, {
+  async nodeRevokeKey(id: string, context?: LocalNodeContext): Promise<NodeKeyResponse> {
+    const path = `/api/node/keys/${encodeURIComponent(id)}`;
+    if (context) {
+      return localNodeRequest<NodeKeyResponse>(context, path, { method: "DELETE" });
+    }
+    return requestJson<NodeKeyResponse>(path, {
       method: "DELETE",
       tokenOverride: this.managementToken(),
     });
@@ -920,28 +1124,44 @@ export const transport = {
 
   async nodeRevealKey(
     id: string,
+    context?: LocalNodeContext,
   ): Promise<{ id: string; token: string; token_once: boolean }> {
-    return requestJson<{ id: string; token: string; token_once: boolean }>(
-      `/api/node/keys/${encodeURIComponent(id)}/reveal`,
-      {
-        method: "POST",
-        body: {},
-        tokenOverride: this.managementToken(),
-      },
-    );
+    const path = `/api/node/keys/${encodeURIComponent(id)}/reveal`;
+    if (context) {
+      return localNodeRequest<{ id: string; token: string; token_once: boolean }>(
+        context,
+        path,
+        { method: "POST", body: {} },
+      );
+    }
+    return requestJson<{ id: string; token: string; token_once: boolean }>(path, {
+      method: "POST",
+      body: {},
+      tokenOverride: this.managementToken(),
+    });
   },
 
-  async nodeStatus(): Promise<NodeStatusResponse> {
+  async nodeStatus(context?: LocalNodeContext): Promise<NodeStatusResponse> {
+    if (context) return localNodeRequest<NodeStatusResponse>(context, "/api/node/status");
     return requestJson<NodeStatusResponse>("/api/node/status", {
       tokenOverride: this.managementToken(),
     });
   },
 
-  async nodeEnroll(input: {
-    server_url: string;
-    code: string;
-    name?: string;
-  }): Promise<Record<string, unknown>> {
+  async nodeEnroll(
+    input: {
+      server_url: string;
+      code: string;
+      name?: string;
+    },
+    context?: LocalNodeContext,
+  ): Promise<Record<string, unknown>> {
+    if (context) {
+      return localNodeRequest<Record<string, unknown>>(context, "/api/node/enroll", {
+        method: "POST",
+        body: input,
+      });
+    }
     return requestJson<Record<string, unknown>>("/api/node/enroll", {
       method: "POST",
       body: input,
@@ -949,23 +1169,40 @@ export const transport = {
     });
   },
 
-  async nodeLoginServer(input: {
-    serverUrl: string;
-    sessionToken: string;
-    name?: string;
-  }): Promise<Record<string, unknown>> {
+  async nodeLoginServer(
+    input: {
+      serverUrl: string;
+      sessionToken: string;
+      name?: string;
+    },
+    context?: LocalNodeContext,
+  ): Promise<Record<string, unknown>> {
+    const body = {
+      server_url: input.serverUrl,
+      session_token: input.sessionToken,
+      ...(input.name ? { name: input.name } : {}),
+    };
+    if (context) {
+      return localNodeRequest<Record<string, unknown>>(context, "/api/node/login-server", {
+        method: "POST",
+        body,
+      });
+    }
     return requestJson<Record<string, unknown>>("/api/node/login-server", {
       method: "POST",
-      body: {
-        server_url: input.serverUrl,
-        session_token: input.sessionToken,
-        ...(input.name ? { name: input.name } : {}),
-      },
+      body,
       tokenOverride: this.managementToken(),
     });
   },
 
-  async nodeSyncNow(): Promise<void> {
+  async nodeSyncNow(context?: LocalNodeContext): Promise<void> {
+    if (context) {
+      await localNodeRequest<unknown>(context, "/api/node/sync-now", {
+        method: "POST",
+        body: {},
+      });
+      return;
+    }
     await requestJson("/api/node/sync-now", {
       method: "POST",
       body: {},
@@ -973,13 +1210,20 @@ export const transport = {
     });
   },
 
-  async nodeRelayStatus(): Promise<NodeRelayStatus> {
+  async nodeRelayStatus(context?: LocalNodeContext): Promise<NodeRelayStatus> {
+    if (context) return localNodeRequest<NodeRelayStatus>(context, "/api/node/relay");
     return requestJson<NodeRelayStatus>("/api/node/relay", {
       tokenOverride: this.managementToken(),
     });
   },
 
-  async nodeSetRelayEnabled(enabled: boolean): Promise<NodeRelayStatus> {
+  async nodeSetRelayEnabled(enabled: boolean, context?: LocalNodeContext): Promise<NodeRelayStatus> {
+    if (context) {
+      return localNodeRequest<NodeRelayStatus>(context, "/api/node/relay", {
+        method: "PUT",
+        body: { enabled },
+      });
+    }
     return requestJson<NodeRelayStatus>("/api/node/relay", {
       method: "PUT",
       body: { enabled },
@@ -987,7 +1231,14 @@ export const transport = {
     });
   },
 
-  async nodeShutdown(): Promise<void> {
+  async nodeShutdown(context?: LocalNodeContext): Promise<void> {
+    if (context) {
+      await localNodeRequest<unknown>(context, "/api/node/shutdown", {
+        method: "POST",
+        body: {},
+      });
+      return;
+    }
     await requestJson("/api/node/shutdown", {
       method: "POST",
       body: {},

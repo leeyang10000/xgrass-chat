@@ -12,6 +12,88 @@ export const RELEASE_SERVER_URL = "https://chat-server.example.com";
 /** Local debugging default for Tauri dev (matches xgrass-server's default port). */
 export const DEV_DEFAULT_SERVER_URL = "http://127.0.0.1:3100";
 
+/** Normalize a Server address to its http(s) origin; rejects paths/credentials. */
+export function normalizeServerUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new ServerClientError("Server 地址无效", { code: "invalid_server_url" });
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ServerClientError("Server 地址无效", { code: "invalid_server_url" });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ServerClientError("Server 地址只支持 http 或 https", {
+      code: "invalid_server_url",
+    });
+  }
+  if (parsed.username || parsed.password) {
+    throw new ServerClientError("Server 地址不能包含用户名或密码", {
+      code: "invalid_server_url",
+    });
+  }
+  if (parsed.search || parsed.hash) {
+    throw new ServerClientError("Server 地址不能包含查询参数或片段", {
+      code: "invalid_server_url",
+    });
+  }
+  if (parsed.pathname && parsed.pathname !== "/") {
+    throw new ServerClientError("Server 地址只填写协议、主机和端口", {
+      code: "invalid_server_url",
+    });
+  }
+  return parsed.origin;
+}
+
+export interface ServerUrlPolicy {
+  /** Desktop (Tauri) or Web (relative same-origin cookies). */
+  isDesktop: boolean;
+  /** Packaged release build: fixed origin, stored dev preference ignored. */
+  isRelease: boolean;
+  storedPref?: string | null;
+  releaseUrl?: string;
+  devDefaultUrl?: string;
+}
+
+/**
+ * Single source of truth for the effective Server base URL.
+ * Web uses the same origin (`""`); desktop release is fixed; desktop dev reads
+ * the normalized `server_url` preference and falls back to the local default.
+ */
+export function resolveServerUrl(policy: ServerUrlPolicy): string {
+  if (!policy.isDesktop) return "";
+  if (policy.isRelease) return policy.releaseUrl ?? RELEASE_SERVER_URL;
+  const fallback = policy.devDefaultUrl ?? DEV_DEFAULT_SERVER_URL;
+  const raw = (policy.storedPref ?? "").trim();
+  if (!raw) return fallback;
+  try {
+    return normalizeServerUrl(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export type ServerFailureKind =
+  | "unauthorized"
+  | "network"
+  | "validation"
+  | "other";
+
+/** Split Server failures so callers never treat network errors as 401/logout. */
+export function classifyServerFailure(error: unknown): ServerFailureKind {
+  if (error instanceof ServerClientError) {
+    if (error.status === 401) return "unauthorized";
+    if (error.network || error.code === "network_error") return "network";
+    if (error.status === null || error.status === 400 || error.status === 422) {
+      return "validation";
+    }
+    return "other";
+  }
+  return "other";
+}
+
 export interface ServerUser {
   id: string;
   email: string;

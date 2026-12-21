@@ -1,0 +1,57 @@
+import { HarnessError } from "./harnessClient.ts";
+import { ServerClientError } from "./serverClient.ts";
+
+export function errText(error: unknown): string {
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as { message: unknown }).message);
+  }
+  return String(error ?? "");
+}
+
+export function describeConnectError(error: unknown): string {
+  if (error instanceof HarnessError) {
+    if (error.status === 401) return "Key 无效或已撤销（401）";
+    if (error.status === 403) return "该凭据没有访问此接口的权限（403）";
+    if (error.code === "identity_mismatch") {
+      return "节点身份不匹配：已拒绝连接，不会静默切换节点";
+    }
+    if (error.code === "protocol_mismatch") {
+      return "节点协议版本不兼容，请升级另一侧";
+    }
+    if (error.code === "tls_certificate") {
+      return `节点 TLS 证书不受信任：${error.message}`;
+    }
+    if (error.code === "timeout") return "连接节点超时，请检查网络后重试";
+    if (error.network) {
+      return `无法连接节点（地址不可达或 TLS 证书不受信任）：${error.message}`;
+    }
+    return error.message || "连接失败";
+  }
+  return errText(error) || "连接失败";
+}
+
+export function describeServerError(error: unknown): string {
+  if (error instanceof ServerClientError) {
+    if (error.code === "invite_required") return "请输入邀请码";
+    if (error.code === "invite_invalid") return "邀请码无效";
+    if (error.code === "invite_expired") return "邀请码已过期";
+    if (error.code === "invite_exhausted") return "邀请码使用次数已用完";
+    if (error.code === "invite_revoked") return "邀请码已被撤销";
+    if (error.code === "email_taken") return "该邮箱已注册";
+    if (error.code === "account_disabled") return "账号已被禁用";
+    if (error.code === "invalid_credentials") return "邮箱或密码不正确";
+    if (error.code === "invalid_email") return "邮箱格式不正确";
+    if (error.code === "invalid_password") return "密码至少需要 8 个字符";
+    if (error.status === 401) return "登录会话无效或已过期，请重新登录";
+    if (error.status === 429) return "请求过于频繁，请稍后再试";
+    if (error.network) return `无法连接 Server：${error.message}`;
+    return error.message;
+  }
+  return errText(error);
+}
+
+export function sidetrackError(error: unknown): string {
+  if (error instanceof HarnessError) return describeConnectError(error);
+  if (error instanceof ServerClientError) return describeServerError(error);
+  return errText(error) || "连接失败";
+}

@@ -131,6 +131,8 @@ export const zh = {
   "settings.nav.model": "模型",
   "settings.nav.search": "搜索",
   "settings.nav.general": "通用",
+  "settings.nav.auth": "鉴权",
+  "settings.authUnavailable": "连接节点后才能使用此设置分区",
   "settings.nav.proxy": "代理",
   "settings.nav.skills": "技能",
   "settings.nav.mcp": "MCP",

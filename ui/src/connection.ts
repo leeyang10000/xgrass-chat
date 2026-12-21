@@ -37,6 +37,8 @@ export interface NodeConnection {
   relayApiBase?: string | null;
   /** Harness id verified from Server claim; used for relay access binding. */
   harnessId?: string | null;
+  /** True for a connection established from a verified Server account key. */
+  accountBound?: boolean;
 }
 
 export interface ConnectionChange {
@@ -156,6 +158,61 @@ export function isNodeConfigured(): boolean {
 
 export function nodeHasUsableApiKey(): boolean {
   return Boolean(activeConnection?.token && activeConnection.tokenKind === "api");
+}
+
+/** Only a verified API-key connection may open chat; bootstrap is management-only. */
+export function connectionAllowsChat(
+  connection: NodeConnection | null | undefined,
+): boolean {
+  return Boolean(connection && connection.tokenKind === "api" && connection.token);
+}
+
+export interface AccountSelectionInput {
+  keys: ReadonlyArray<{ harness_id?: string | null }>;
+  lastDeviceId?: string | null;
+  /** Harness id reported by the local sidecar, when available. */
+  localHarnessId?: string | null;
+  /** Local registration state; null/undefined means it could not be checked. */
+  localEnrolled?: boolean | null;
+  canManageLocal?: boolean;
+  isDesktop?: boolean;
+}
+
+export type AccountSelectionDecision =
+  | { kind: "connect"; harnessId: string; source: "history" | "local" }
+  | { kind: "enroll-local"; harnessId: string }
+  | { kind: "choose"; reason: "history-missing" | "no-local-match"; targetHarnessId?: string }
+  | { kind: "no-device" };
+
+/**
+ * Pure account-device target resolution shared by restore tests:
+ * - Saved history is exact; if its authorization disappeared, ask the user
+ *   instead of silently switching to another device (even if only one remains).
+ * - No history on desktop defaults to the local service's harness_id; a
+ *   first-time unenrolled local node may enroll once, but an already-enrolled
+ *   node without a matching key never enrolls again or rebinds automatically.
+ */
+export function planAccountDeviceSelection(
+  input: AccountSelectionInput,
+): AccountSelectionDecision {
+  const keys = input.keys;
+  const hasKey = (harnessId: string) =>
+    keys.some((key) => (key.harness_id ?? "").trim() === harnessId);
+  const history = input.lastDeviceId?.trim() || "";
+  if (history) {
+    if (hasKey(history)) return { kind: "connect", harnessId: history, source: "history" };
+    return { kind: "choose", reason: "history-missing", targetHarnessId: history };
+  }
+  const localId = input.localHarnessId?.trim() || "";
+  if (input.isDesktop && localId) {
+    if (hasKey(localId)) return { kind: "connect", harnessId: localId, source: "local" };
+    if (input.localEnrolled === false && input.canManageLocal) {
+      return { kind: "enroll-local", harnessId: localId };
+    }
+    return { kind: "choose", reason: "no-local-match", targetHarnessId: localId };
+  }
+  if (keys.length > 0) return { kind: "choose", reason: "no-local-match" };
+  return { kind: "no-device" };
 }
 
 export function managementTokenForActive(): string | null {

@@ -618,3 +618,115 @@ test("relay connections attach a short-lived access ticket to the exact node ori
   assert.equal(captured!.headers["x-xgrass-relay-access"], "xra_test_ticket");
   assert.equal(captured!.headers.authorization, "Bearer xg_relay_key");
 });
+
+test("delayed probe from an older connection attempt never overwrites a newer selection", async () => {
+  const originalFetch = globalThis.fetch;
+  let releaseFirst: ((response: Response) => void) | null = null;
+  const calls: Array<{ token: string }> = [];
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const token = (headers.Authorization ?? "").replace("Bearer ", "");
+    calls.push({ token });
+    if (token === "xg_first") {
+      return new Promise<Response>((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+    return Promise.resolve(
+      jsonResponse(metaFor(token === "xg_second" ? "h_second" : "h_other")),
+    );
+  }) as typeof fetch;
+  try {
+    const first = transport.configureNode({
+      origin: "http://127.0.0.1:4555",
+      token: "xg_first",
+      harnessId: "h_first",
+      label: "First",
+    });
+    await waitFor(() => releaseFirst !== null);
+    const second = await transport.configureNode({
+      origin: "http://127.0.0.1:4555",
+      token: "xg_second",
+      harnessId: "h_second",
+      label: "Second",
+    });
+    assert.equal(second.id, "h_second");
+    assert.equal(transport.getConnection()?.id, "h_second");
+    // Resolve the delayed first probe after the newer choice committed.
+    releaseFirst!(jsonResponse(metaFor("h_first")));
+    await assert.rejects(
+      first,
+      (error: unknown) => error instanceof HarnessError && error.code === "stale_connection",
+    );
+    assert.equal(transport.getConnection()?.id, "h_second");
+    assert.equal(calls.filter((call) => call.token === "xg_second").length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("identity mismatch or node key rejection keeps the previous verified connection", async () => {
+  const calls = installFetch((call) => {
+    if (call.headers.authorization === "Bearer xg_good") {
+      return jsonResponse(metaFor("h_good"));
+    }
+    if (call.headers.authorization === "Bearer xg_identity") {
+      // Claims to be a different node than the selected target.
+      return jsonResponse(metaFor("h_other"));
+    }
+    return jsonResponse({ code: "unauthorized", message: "revoked" }, 401);
+  });
+  const good = await transport.configureNode({
+    origin: "http://127.0.0.1:4555",
+    token: "xg_good",
+    harnessId: "h_good",
+    label: "Good",
+  });
+  assert.equal(good.id, "h_good");
+
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "http://127.0.0.1:4555",
+        token: "xg_identity",
+        harnessId: "h_selected",
+        label: "Bad identity",
+      }),
+    (error: unknown) => error instanceof HarnessError && error.code === "identity_mismatch",
+  );
+  assert.equal(transport.getConnection()?.id, "h_good");
+
+  await assert.rejects(
+    () =>
+      transport.configureNode({
+        origin: "http://127.0.0.1:4555",
+        token: "xg_revoked",
+        harnessId: "h_selected",
+        label: "Revoked",
+      }),
+    (error: unknown) => error instanceof HarnessError && error.status === 401,
+  );
+  assert.equal(transport.getConnection()?.id, "h_good");
+  assert.ok(calls.some((call) => call.url.endsWith("/api/meta")));
+});
+
+test("bootstrap credentials skip meta verify and cannot be treated as a chat connection", async () => {
+  const { connectionAllowsChat } = await import("./connection.ts");
+  const calls = installFetch(() => {
+    throw new Error("bootstrap skipMetaVerify must not probe /api/meta");
+  });
+  const connection = await transport.configureNode({
+    origin: "http://127.0.0.1:4555",
+    token: "xgb_boot",
+    tokenKind: "bootstrap",
+    harnessId: "h_local",
+    local: true,
+    source: "sidecar",
+    skipMetaVerify: true,
+    manageToken: "xgb_boot",
+    label: "这台电脑",
+  });
+  assert.equal(connection.tokenKind, "bootstrap");
+  assert.equal(connectionAllowsChat(connection), false);
+  assert.equal(calls.length, 0);
+});

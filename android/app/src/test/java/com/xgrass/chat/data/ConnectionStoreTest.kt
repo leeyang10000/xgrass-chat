@@ -54,6 +54,88 @@ class MemorySecureStore : SecureStore {
 
 class ConnectionStoreTest {
     @Test
+    fun lastDeviceIsScopedByServerAndAccountAndStoresOnlyHarnessId() {
+        val store = MemorySecureStore()
+        store.setLastDevice("https://a.example", "user-a", "h_1")
+        store.setLastDevice("https://a.example", "user-b", "h_2")
+        store.setLastDevice("https://b.example", "user-a", "h_3")
+        assertEquals("h_1", store.lastDevice("https://a.example", "user-a"))
+        assertEquals("h_2", store.lastDevice("https://a.example", "user-b"))
+        assertEquals("h_3", store.lastDevice("https://b.example", "user-a"))
+        assertNull(store.lastDevice("https://c.example", "user-a"))
+        // Cross-account switching never reuses another account's history.
+        store.setLastDevice("https://a.example", "user-b", "h_9")
+        assertEquals("h_1", store.lastDevice("https://a.example", "user-a"))
+        assertEquals("h_9", store.lastDevice("https://a.example", "user-b"))
+        val raw = store.getPref(KEY_LAST_DEVICES_PREF)
+        // Only harness ids are persisted (no tokens/passwords/keys).
+        assertFalse(raw.contains("xg_"))
+        val map = parseLastDeviceMap(raw)
+        // Update for the same Server/account replaces only that account's entry.
+        assertEquals(setOf("h_1", "h_9", "h_3"), map.values.toSet())
+    }
+
+    @Test
+    fun accountDeviceSelectionCoversZeroOneMultipleAndHistoryBranches() {
+        fun key(id: String, harness: String, endpoint: String? = "https://x.nodes.example.com") =
+            ClaimedKey(id = id, name = "Default", harnessId = harness, token = "xg_secret", relayEndpoint = endpoint)
+
+        assertTrue(AccountDeviceSelector.decide(emptyList(), null) is AccountDeviceDecision.ZeroDevices)
+
+        val one = key("k1", "h_1")
+        val single = AccountDeviceSelector.decide(listOf(one), null)
+        assertTrue(single is AccountDeviceDecision.Connect && single.key.harnessId == "h_1")
+
+        // Same machine with multiple claimed keys dedupes to one auto-connect target.
+        val sameMachineMultiKey = listOf(key("k2", "h_1", null), key("k1", "h_1"))
+        val deduped = AccountDeviceSelector.decide(sameMachineMultiKey, null)
+        assertTrue(deduped is AccountDeviceDecision.Connect && deduped.key.id == "k1")
+
+        val multiple = AccountDeviceSelector.decide(listOf(key("k1", "h_1"), key("k2", "h_2")), null)
+        assertTrue(multiple is AccountDeviceDecision.MultipleDevices && multiple.keys.size == 2)
+
+        val history = AccountDeviceSelector.decide(listOf(key("k1", "h_1"), key("k2", "h_2")), "h_2")
+        assertTrue(history is AccountDeviceDecision.Connect && history.key.harnessId == "h_2")
+
+        // Stale history never auto-switches, even when only one other device remains.
+        val stale = AccountDeviceSelector.decide(listOf(key("k1", "h_1")), "h_gone")
+        assertTrue(stale is AccountDeviceDecision.HistoryMissing && stale.harnessId == "h_gone")
+
+        // A failed keys load must not be treated as "zero devices": empty list without
+        // a successful load is HistoryMissing when history exists, ZeroDevices only
+        // when the empty list is a confirmed result with no history.
+        val failedLoadWithHistory = AccountDeviceSelector.decide(emptyList(), "h_1")
+        assertTrue(failedLoadWithHistory is AccountDeviceDecision.HistoryMissing)
+    }
+
+    @Test
+    fun refreshAndClaimMustNotReuseAStaleAutoConnectSelection() {
+        val gate = ConnectionAttemptGate()
+        val restoreAttempt = gate.begin()
+        // Opening Other ways / a manual connect invalidates the restore attempt.
+        gate.invalidate()
+        assertFalse(gate.isCurrent(restoreAttempt))
+        val direct = gate.begin()
+        assertTrue(gate.isCurrent(direct))
+        // A later keys refresh uses a new attempt only when the controller
+        // explicitly begins one; the previous restore id stays dead.
+        assertFalse(gate.isCurrent(restoreAttempt))
+    }
+
+    @Test
+    fun lateConnectionAttemptsCannotCommitAfterInvalidation() {
+        val gate = ConnectionAttemptGate()
+        val first = gate.begin()
+        val second = gate.begin()
+        assertFalse(gate.isCurrent(first))
+        assertTrue(gate.isCurrent(second))
+        gate.invalidate()
+        assertFalse(gate.isCurrent(second))
+        // Zero is never a valid attempt id.
+        assertFalse(gate.isCurrent(0L))
+    }
+
+    @Test
     fun lanBindingPersistsAcrossReloadAndForgetRemovesOnlyThatDevice() {
         val store = MemorySecureStore()
         val office = LanBinding("h_office", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_office")

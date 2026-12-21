@@ -17,7 +17,12 @@ import {
   isNodeConfigured,
   type NodeConnection,
 } from "./connection.ts";
-import { DEV_DEFAULT_SERVER_URL, RELEASE_SERVER_URL } from "./serverClient.ts";
+import {
+  DEV_DEFAULT_SERVER_URL,
+  RELEASE_SERVER_URL,
+  resolveServerUrl,
+} from "./serverClient.ts";
+import { loadBoundServerSession } from "./serverSession.ts";
 
 export interface RelayAccessBinding {
   origin: string;
@@ -53,10 +58,17 @@ async function relayApiBase(binding: RelayAccessBinding): Promise<string> {
     return binding.relayApiBase.trim().replace(/\/+$/, "");
   }
   if (!desktop.isTauri) return "";
-  const stored = (await desktop.prefGet("server_url").catch(() => null))?.trim();
-  if (stored) return stored.replace(/\/+$/, "");
   const env = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
-  return env?.PROD ? RELEASE_SERVER_URL : DEV_DEFAULT_SERVER_URL;
+  const stored = env?.PROD
+    ? null
+    : await desktop.prefGet("server_url").catch(() => null);
+  return resolveServerUrl({
+    isDesktop: true,
+    isRelease: Boolean(env?.PROD),
+    storedPref: stored,
+    releaseUrl: RELEASE_SERVER_URL,
+    devDefaultUrl: DEV_DEFAULT_SERVER_URL,
+  });
 }
 
 function relayBindingKey(binding: RelayAccessBinding, base: string): string {
@@ -69,8 +81,8 @@ async function relayAuth(
 ): Promise<{ headers: Record<string, string>; credentials: RequestCredentials }> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (desktop.isTauri) {
-    const token = await desktop.secureStoreGet("server_session").catch(() => null);
-    if (token) headers.Authorization = `Bearer ${token}`;
+    const session = await loadBoundServerSession(base).catch(() => null);
+    if (session?.token) headers.Authorization = `Bearer ${session.token}`;
     return { headers, credentials: "omit" };
   }
   const csrf = relayCookie("xg_csrf");

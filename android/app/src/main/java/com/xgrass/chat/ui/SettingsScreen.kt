@@ -73,7 +73,7 @@ import com.xgrass.chat.ui.components.NoticeBanner
 import kotlinx.coroutines.launch
 
 private enum class SettingsPage(val title: String) {
-    Appearance("外观"), Models("模型"), Search("搜索"), General("通用"), Browser("浏览器"),
+    Auth("鉴权"), Appearance("外观"), Models("模型"), Search("搜索"), General("通用"), Browser("浏览器"),
     Desktop("桌面"), Proxy("代理"), Skills("技能"), Mcp("MCP"), Notifications("后台提醒"), About("关于"),
 }
 
@@ -106,17 +106,27 @@ fun SettingsScreen(container: AppContainer, onClose: () -> Unit) {
                     color = c.muted, style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                 )
-                SettingsRow("外观", value = "${themeLabel(appearance.theme)} · ${appearance.palette.labelZh}") { page = SettingsPage.Appearance }
-                SettingsRow("模型", value = session?.model?.ifBlank { session?.provider.orEmpty() } ?: "") { page = SettingsPage.Models }
-                SettingsRow("搜索") { page = SettingsPage.Search }
-                SettingsRow("通用") { page = SettingsPage.General }
-                SettingsRow("浏览器") { page = SettingsPage.Browser }
-                SettingsRow("桌面") { page = SettingsPage.Desktop }
-                SettingsRow("代理") { page = SettingsPage.Proxy }
-                SettingsRow("技能") { page = SettingsPage.Skills }
-                SettingsRow("MCP") { page = SettingsPage.Mcp }
-                SettingsRow("后台提醒", value = "本设备") { page = SettingsPage.Notifications }
-                SettingsRow("关于") { page = SettingsPage.About }
+                val account by container.connections.account.collectAsState()
+                SettingsRow("鉴权", value = account.user?.email ?: "未登录") { page = SettingsPage.Auth }
+                if (session != null) {
+                    SettingsRow("外观", value = "${themeLabel(appearance.theme)} · ${appearance.palette.labelZh}") { page = SettingsPage.Appearance }
+                    SettingsRow("模型", value = session?.model?.ifBlank { session?.provider.orEmpty() } ?: "") { page = SettingsPage.Models }
+                    SettingsRow("搜索") { page = SettingsPage.Search }
+                    SettingsRow("通用") { page = SettingsPage.General }
+                    SettingsRow("浏览器") { page = SettingsPage.Browser }
+                    SettingsRow("桌面") { page = SettingsPage.Desktop }
+                    SettingsRow("代理") { page = SettingsPage.Proxy }
+                    SettingsRow("技能") { page = SettingsPage.Skills }
+                    SettingsRow("MCP") { page = SettingsPage.Mcp }
+                    SettingsRow("后台提醒", value = "本设备") { page = SettingsPage.Notifications }
+                    SettingsRow("关于") { page = SettingsPage.About }
+                } else {
+                    Text(
+                        "鉴权以外的设置需要连接节点后使用。",
+                        color = c.muted, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
                 Spacer(Modifier.height(24.dp))
             }
         }
@@ -124,6 +134,9 @@ fun SettingsScreen(container: AppContainer, onClose: () -> Unit) {
     }
 
     when (current) {
+        SettingsPage.Auth -> SettingsSubScaffold("鉴权", session, onBack = { page = null }) {
+            AuthContent(container)
+        }
         SettingsPage.Appearance -> AppearancePage(container, session, onBack = { page = null })
         SettingsPage.Models -> ModelsPage(container, session, onBack = { page = null })
         SettingsPage.Search -> SearchPage(container, session, onBack = { page = null })
