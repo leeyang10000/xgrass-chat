@@ -354,6 +354,12 @@ html.dark .app:has(> .connection-gate) {
   background: #151517;
 }
 
+/* The web login gate has no window buttons, so never let an empty topbar
+   cover the grid background. Keep the desktop drag bar for Tauri. */
+html:not(.tauri) .app:has(> .connection-gate) .topbar {
+  display: none;
+}
+
 /* The desktop shell clips its content to the native window radius so the
    close-button hover and the rest of the chrome follow the OS border. The web
    build keeps square corners. */
