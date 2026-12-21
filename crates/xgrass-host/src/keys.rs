@@ -925,6 +925,22 @@ impl HarnessStore {
         Ok(())
     }
 
+    /// Update only the friendly machine name reported during sync. Enrollment
+    /// credentials and relay state are left untouched.
+    pub fn set_harness_name(&self, name: &str) -> Result<String, String> {
+        let name = normalize_harness_name(name)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        conn.execute(
+            "INSERT INTO node_sync_state (singleton, harness_name) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET harness_name = excluded.harness_name",
+            params![&name],
+        )
+        .map_err(|error| format!("save harness name: {error}"))?;
+        Ok(name)
+    }
+
     pub fn set_sync_result(
         &self,
         accepted_revision: Option<i64>,
@@ -962,6 +978,20 @@ impl HarnessStore {
             "protocol_version": 1,
         }))
     }
+}
+
+fn normalize_harness_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("invalid_name: machine name must not be empty".into());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("invalid_name: machine name is limited to 80 characters".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("invalid_name: machine name must not contain control characters".into());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn normalize_key_name(name: &str) -> Result<String, String> {
@@ -1228,6 +1258,35 @@ mod tests {
                 .is_none());
             assert_eq!(store.revision().unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn set_harness_name_rejects_empty_and_preserves_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        store
+            .save_enrollment("http://127.0.0.1:3100", "xgd_test_credential", "Old Name")
+            .unwrap();
+        store.set_relay_desired(true, "http://127.0.0.1:3100", "h_test", Some(true)).unwrap();
+
+        for invalid in ["", "   ", "bad\nname"] {
+            assert!(store
+                .set_harness_name(invalid)
+                .unwrap_err()
+                .starts_with("invalid_name"));
+        }
+        assert_eq!(store.set_harness_name("  New Name  ").unwrap(), "New Name");
+
+        let config = store.sync_config().unwrap();
+        assert_eq!(config.harness_name.as_deref(), Some("New Name"));
+        assert_eq!(config.server_url.as_deref(), Some("http://127.0.0.1:3100"));
+        assert_eq!(config.device_credential.as_deref(), Some("xgd_test_credential"));
+        assert!(config.relay_enabled);
+        assert_eq!(config.relay_pending_enabled, Some(true));
+        assert_eq!(
+            store.sync_status_view().unwrap()["harness_name"],
+            "New Name"
+        );
     }
 
     #[test]

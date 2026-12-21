@@ -515,6 +515,43 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert!(!status_text.contains(&recovered_token));
     assert!(!status_text.contains("device_credential"));
 
+    // Machine name updates require management credentials and reject empty names.
+    let response = http
+        .patch(format!("{base2}/api/node/name"))
+        .bearer_auth(&ready2.token)
+        .json(&json!({"name": "Blocked"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(json_body(response).await["code"], "forbidden");
+    let response = http
+        .patch(format!("{base2}/api/node/name"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(json_body(response).await["code"], "invalid_name");
+    let response = http
+        .patch(format!("{base2}/api/node/name"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "  Renamed Node  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["harness_name"], "Renamed Node");
+    let response = http
+        .get(format!("{base2}/api/node/status"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["harness_name"], "Renamed Node");
+
     // Account login enrollment rejects an empty desktop session token.
     let response = http
         .post(format!("{base2}/api/node/login-server"))

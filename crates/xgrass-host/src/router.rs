@@ -442,6 +442,7 @@ fn api_routes() -> Router<HostState> {
         )
         .route("/api/node/keys/{id}/reveal", post(node_key_reveal))
         .route("/api/node/status", get(node_status))
+        .route("/api/node/name", patch(node_name_update))
         .route("/api/node/enroll", post(node_enroll))
         .route("/api/node/login-server", post(node_login_server))
         .route("/api/node/sync-now", post(node_sync_now))
@@ -580,6 +581,22 @@ fn node_store_error(error: String) -> Response {
     let mut response = json_error(status, code, &error);
     no_store_headers(response.headers_mut());
     response
+}
+
+async fn node_name_update(
+    State(state): State<HostState>,
+    Json(request): Json<KeyNameRequest>,
+) -> Response {
+    match state.store.set_harness_name(&request.name) {
+        Ok(harness_name) => {
+            state.sync_notify.notify_one();
+            let mut response = (StatusCode::OK, Json(json!({ "harness_name": harness_name })))
+                .into_response();
+            no_store_headers(response.headers_mut());
+            response
+        }
+        Err(error) => node_store_error(error),
+    }
 }
 
 async fn node_status(State(state): State<HostState>) -> Response {

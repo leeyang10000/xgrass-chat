@@ -7116,6 +7116,177 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   transform: translateX(16px);
 }
 
+/* ------------------------------------------------------ auth panel */
+
+.auth-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.auth-name-row .settings-row-title {
+  flex: 0 0 auto;
+  margin: 0;
+  cursor: default;
+}
+
+.auth-name-row .settings-save {
+  height: 31px;
+  gap: 5px;
+}
+
+.auth-inline-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  height: 31px;
+  padding: 0 9px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.auth-inline-input::placeholder {
+  color: var(--caption);
+}
+
+.auth-inline-input:focus {
+  border-color: color-mix(in srgb, var(--blue) 48%, var(--border-strong));
+  box-shadow: var(--focus-ring);
+}
+
+.auth-inline-input:disabled {
+  opacity: 0.72;
+  cursor: default;
+  color: var(--secondary);
+  background: color-mix(in srgb, var(--bg) 78%, var(--hover));
+}
+
+.auth-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 29px;
+}
+
+.auth-table-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auth-add-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 29px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.auth-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.auth-table th {
+  padding: 0 8px 6px;
+  border-bottom: 0.5px solid var(--border);
+  color: var(--tertiary);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.auth-table td {
+  padding: 9px 8px;
+  border-bottom: 0.5px solid var(--border);
+  color: var(--text);
+  line-height: 1.45;
+  vertical-align: middle;
+  word-break: break-word;
+}
+
+.auth-table th:first-child,
+.auth-table td:first-child {
+  padding-left: 0;
+}
+
+.auth-table th:last-child,
+.auth-table td:last-child {
+  padding-right: 0;
+  text-align: right;
+}
+
+.auth-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.auth-table tr[data-revoked="true"] {
+  opacity: 0.55;
+}
+
+.auth-table-actions {
+  justify-content: flex-end;
+}
+
+.auth-table td.connection-empty {
+  padding: 18px 0;
+  text-align: center;
+}
+
+.auth-key-badge {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--tertiary);
+  white-space: nowrap;
+}
+
+.auth-key-badge.revoked {
+  color: var(--red);
+}
+
+.auth-account-line {
+  margin-top: -3px;
+}
+
+.auth-enroll-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--border);
+  opacity: 0.82;
+}
+
+.auth-enroll-row .auth-inline-input {
+  height: 29px;
+  font-size: 12px;
+}
+
+.auth-enroll-row .settings-cancel {
+  height: 29px;
+  gap: 4px;
+}
+
+.connection-primary.auth-danger-button {
+  background: var(--red);
+  color: #fff;
+}
+
+.connection-primary.auth-danger-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 86%, var(--text));
+}
+
 .settings-check {
   display: flex;
   align-items: center;

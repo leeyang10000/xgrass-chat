@@ -1148,6 +1148,24 @@ export const transport = {
     });
   },
 
+  async nodeSetName(
+    name: string,
+    context?: LocalNodeContext,
+  ): Promise<{ harness_name: string }> {
+    const path = "/api/node/name";
+    if (context) {
+      return localNodeRequest<{ harness_name: string }>(context, path, {
+        method: "PATCH",
+        body: { name },
+      });
+    }
+    return requestJson<{ harness_name: string }>(path, {
+      method: "PATCH",
+      body: { name },
+      tokenOverride: this.managementToken(),
+    });
+  },
+
   async nodeEnroll(
     input: {
       server_url: string;
