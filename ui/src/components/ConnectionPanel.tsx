@@ -2036,7 +2036,7 @@ export function ConnectionPanel({
         </section>
 
         <div className="connection-row connection-account-foot">
-          <button type="button" className="connection-secondary" onClick={() => session.showOtherConnections(true)}>
+          <button type="button" className="connection-link" onClick={() => session.showOtherConnections(true)}>
             {L("其他连接方式", "Other connection ways")}
           </button>
           <button type="button" className="connection-link" onClick={onOpenAuth}>

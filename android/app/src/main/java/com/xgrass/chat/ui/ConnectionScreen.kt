@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -719,9 +720,26 @@ private fun AccountDevicesView(
                 }
             }
             Spacer(Modifier.height(14.dp))
-            XButton("其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(8.dp))
-            XButton("设置 → 鉴权", onClick = onAuth, primary = false, modifier = Modifier.fillMaxWidth())
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "其他连接方式",
+                    color = c.muted,
+                    fontSize = 13.sp,
+                    textDecoration = TextDecoration.Underline,
+                    modifier = Modifier.clickable(onClick = onOther).padding(vertical = 8.dp, horizontal = 4.dp),
+                )
+                Text(
+                    "设置 → 鉴权",
+                    color = c.muted,
+                    fontSize = 13.sp,
+                    textDecoration = TextDecoration.Underline,
+                    modifier = Modifier.clickable(onClick = onAuth).padding(vertical = 8.dp, horizontal = 4.dp),
+                )
+            }
             Spacer(Modifier.height(28.dp))
         }
     }
