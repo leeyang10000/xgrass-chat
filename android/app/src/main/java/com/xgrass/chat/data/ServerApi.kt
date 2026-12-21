@@ -47,7 +47,7 @@ class ServerApi(
                 "email" to email.trim(),
                 "password" to password,
                 "invite_code" to inviteCode.trim(),
-                "client" to "android",
+                "client" to "desktop",
             ),
             auth = false,
         ) ?: throw ServerError("注册响应为空", code = "invalid_response")
@@ -57,7 +57,7 @@ class ServerApi(
     suspend fun login(email: String, password: String): ServerAuth {
         val payload = request(
             "POST", "/v1/auth/login",
-            Json.obj("email" to email.trim(), "password" to password, "client" to "android"),
+            Json.obj("email" to email.trim(), "password" to password, "client" to "desktop"),
             auth = false,
         ) ?: throw ServerError("登录响应为空", code = "invalid_response")
         return parseAuth(payload)
@@ -128,8 +128,16 @@ class ServerApi(
     }
 
     private fun parseAuth(payload: JsonObject): ServerAuth {
-        val token = payload.strOrNull("token")
-            ?: throw ServerError("Server 未返回 Bearer session", code = "invalid_response")
+        val token = payload.strOrNull("token")?.takeIf { it.isNotBlank() }
+            ?: run {
+                if (payload.obj("user") != null || payload.has("csrf_token")) {
+                    throw ServerError(
+                        "当前 Server 按网页会话签发、未下发 Bearer，需要支持原生客户端的 Server",
+                        code = "web_session_not_supported",
+                    )
+                }
+                throw ServerError("Server 未返回 Bearer session", code = "invalid_response")
+            }
         val user = payload.obj("user") ?: throw ServerError("登录响应缺少用户", code = "invalid_response")
         return ServerAuth(
             user = parseUser(user),

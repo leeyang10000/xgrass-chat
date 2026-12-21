@@ -44,7 +44,7 @@ class ServerApiTest {
         assertEquals("android", request.getHeader("X-Xgrass-Client"))
         assertNull(request.getHeader("Cookie"))
         val body = Json.parseObject(request.body.readUtf8())!!
-        assertEquals("android", body.str("client"))
+        assertEquals("desktop", body.str("client"))
         assertEquals("a@example.com", body.str("email"))
     }
 
@@ -62,15 +62,37 @@ class ServerApiTest {
         val request = server.takeRequest()
         val body = Json.parseObject(request.body.readUtf8())!!
         assertEquals("BAD", body.str("invite_code"))
-        assertEquals("android", body.str("client"))
+        assertEquals("desktop", body.str("client"))
+        assertEquals("android", request.getHeader("X-Xgrass-Client"))
 
         server.enqueue(jsonResponse("""{"user":{"id":"usr_1","email":"a@example.com"}}"""))
         try {
             kotlinx.coroutines.runBlocking { api.login("a@example.com", "password123") }
             fail("expected missing token error")
         } catch (e: ServerError) {
-            assertEquals("invalid_response", e.code)
+            assertEquals("web_session_not_supported", e.code)
         }
+    }
+
+    @Test
+    fun webSessionResponseWithoutBearerReportsClearError() {
+        server.enqueue(
+            jsonResponse(
+                """{"user":{"id":"usr_1","email":"a@example.com","created_at":"2026-01-01T00:00:00Z","role":"user"},"session_id":"ses_1","csrf_token":"csrf_123"}"""
+            )
+        )
+        val api = ServerApi("http://127.0.0.1:${server.port}", allowHttp = true)
+        try {
+            kotlinx.coroutines.runBlocking { api.login("a@example.com", "password123") }
+            fail("expected web session error")
+        } catch (e: ServerError) {
+            assertEquals("web_session_not_supported", e.code)
+            assertTrue(e.message!!.contains("网页会话"))
+            assertTrue(e.message!!.contains("Bearer"))
+        }
+        val request = server.takeRequest()
+        assertEquals("desktop", Json.parseObject(request.body.readUtf8())!!.str("client"))
+        assertEquals("android", request.getHeader("X-Xgrass-Client"))
     }
 
     @Test
