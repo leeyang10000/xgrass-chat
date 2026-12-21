@@ -127,16 +127,15 @@ function runRunner(fixture, args, envUpdates = {}) {
   return { ...result, codesignLog };
 }
 
-test("macOS dev runner fails with guidance when no development identity exists", () => {
+test("macOS dev runner starts unsigned when no development identity exists", () => {
   const fixture = createFixture();
   try {
     const result = runRunner(fixture, [fixture.binary, "--flag"], {
       FAKE_SECURITY_OUTPUT: "     0 valid identities found",
     });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Apple Development/);
-    assert.match(result.stderr, /Xcode/);
-    assert.equal(result.stdout.includes("APP_ARGS"), false);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /临时签名启动/);
+    assert.match(result.stdout, /APP_ARGS:--flag/);
     assert.equal(result.codesignLog, "");
   } finally {
     rmSync(fixture.base, { recursive: true, force: true });

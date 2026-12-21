@@ -1,10 +1,10 @@
 #!/bin/sh
 # Cargo target runner for macOS `tauri dev`.
 #
-# Signs only the expected workspace debug artifact `xgrass-chat` with a stable
-# Apple Development identity and fixed identifier `com.xgrass.chat`, verifies
-# the signature, then execs the real binary (preserving args/signals). Anything
-# else is passed through untouched.
+# Signs the workspace debug artifact `xgrass-chat` with a stable Apple
+# Development identity and identifier `com.xgrass.chat` when one is available.
+# If no valid development identity exists, warns and starts unsigned so local
+# `tauri dev` still runs. Anything else is passed through untouched.
 
 set -u
 
@@ -55,8 +55,13 @@ fail() {
   exit 1
 }
 
+warn_unsigned() {
+  echo "[macos-dev-runner] 未找到可用的 Apple Development 身份，将使用临时签名启动；重新编译后钥匙串可能再次要求授权。" >&2
+  exec "$@"
+}
+
 if ! IDENTITIES_RAW=$(security find-identity -v -p codesigning 2>/dev/null); then
-  fail "无法查询代码签名身份。请确认 Xcode 钥匙串可用后重试。"
+  warn_unsigned "$@"
 fi
 
 DEV_IDENTITIES=$(printf '%s\n' "$IDENTITIES_RAW" | awk -F'"' '
@@ -73,7 +78,7 @@ DEV_IDENTITIES=$(printf '%s\n' "$IDENTITIES_RAW" | awk -F'"' '
 COUNT=$(printf '%s\n' "$DEV_IDENTITIES" | awk 'NF { count += 1 } END { print count + 0 }')
 
 if [ "$COUNT" -eq 0 ]; then
-  fail "未找到可用的 Apple Development 签名身份。请在 Xcode → Settings → Accounts 选择团队，进入 Manage Certificates 创建或导入 Apple Development 证书，并确认私钥在本机可用。不会使用临时签名。"
+  warn_unsigned "$@"
 fi
 
 WANT=${XGRASS_DEV_SIGN_IDENTITY:-}
