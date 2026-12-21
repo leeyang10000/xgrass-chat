@@ -255,6 +255,7 @@ fun ChatScreen(
 
         // ---------------------------------------------------------- transcript
         Box(Modifier.weight(1f).fillMaxWidth()) {
+            val historyError = chat.historyError
             when {
                 chat.loadingHistory && chat.entries.isEmpty() -> {
                     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -263,10 +264,10 @@ fun ChatScreen(
                         Text(L("正在连接节点…", "Connecting to node…"), color = c.muted, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-                chat.historyError != null && chat.entries.isEmpty() -> {
+                historyError != null && chat.entries.isEmpty() -> {
                     Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                         Text(
-                            chat.historyError,
+                            historyError,
                             color = c.muted,
                             style = MaterialTheme.typography.bodySmall,
                             textAlign = TextAlign.Center,
