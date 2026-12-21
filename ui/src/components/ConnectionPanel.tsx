@@ -1751,13 +1751,68 @@ export function ConnectionPanel({
     const isError = sessionState.status === "error";
     const kind = sessionState.errorKind;
     const hasKeys = accountKeys.length > 0;
-    const showKeyList =
-      Boolean(user) && hasKeys && (kind === "choose" || kind === "target" || kind === "identity" || kind === "protocol" || kind === "cert" || sessionState.status === "ready" || sessionState.status === "checking");
+    const localHarnessId = sidecarInfo?.harness_id?.trim() ?? "";
+    const localKey = localHarnessId
+      ? accountKeys.find((key) => key.harness_id?.trim() === localHarnessId)
+      : undefined;
+    const otherAccountKeys = localHarnessId
+      ? accountKeys.filter((key) => key.harness_id?.trim() !== localHarnessId)
+      : accountKeys;
+    const hasDevices = isTauri || accountKeys.length > 0;
+    const showDeviceList = Boolean(user) && hasDevices;
     const canSwitch = kind === "target" || kind === "identity" || kind === "protocol" || kind === "cert";
     const primaryKey =
       sessionState.target?.harnessId
         ? accountKeys.find((key) => key.harness_id === sessionState.target?.harnessId)
         : undefined;
+    const localDisplayName =
+      localKey && (localKey.harness_name ?? "").trim()
+        ? deviceDisplayName(localKey, accountKeys)
+        : L("这台电脑", "This computer");
+    const localAccountActive = Boolean(
+      localKey &&
+        connection &&
+        connection.accountBound &&
+        connection.id === localKey.harness_id &&
+        connection.tokenKind === "api",
+    );
+    const localRowActive = localChatReady || localAccountActive;
+    const localBusy = connectingRow === "local:sidecar";
+    const localStatusLabel =
+      localBusy ? null : localRowActive ? (
+        L("已连接", "Connected")
+      ) : localBootstrapActive ? (
+        L("需要聊天 Key", "Chat key required")
+      ) : sidecarState.phase === "connecting" ? (
+        L("启动中…", "Starting…")
+      ) : sidecarState.phase === "failed" ? (
+        L("重试", "Retry")
+      ) : sidecarState.phase === "ready" ? (
+        L("可连接", "Available")
+      ) : null;
+    const renderRelayAction = (key: ClaimedKey) =>
+      key.relay_status && key.relay_status !== "disabled" ? (
+        <button
+          type="button"
+          className="connection-icon-btn"
+          disabled={relayPolicyBusy === key.harness_id}
+          title={
+            key.relay_status === "revoked"
+              ? L("重新批准（不代替本机同意）", "Re-approve (does not replace local consent)")
+              : L("撤销此设备的远程访问", "Revoke remote access for this device")
+          }
+          aria-label={key.relay_status === "revoked" ? L("重新批准", "Re-approve") : L("撤销远程访问", "Revoke relay")}
+          onClick={() => void changeRelayPolicy(key)}
+        >
+          {relayPolicyBusy === key.harness_id ? (
+            <LoaderCircle size={13} className="connection-spin" />
+          ) : key.relay_status === "revoked" ? (
+            <KeyRound size={13} />
+          ) : (
+            <Ban size={13} />
+          )}
+        </button>
+      ) : null;
     return (
       <div className="connection-panel connection-panel-account" role="dialog" aria-modal={blocking || undefined} aria-label={L("账号与设备", "Account & devices")}>
         <header className="connection-panel-head">
@@ -1804,16 +1859,6 @@ export function ConnectionPanel({
                 ? L(`正在连接 ${sessionState.target.label}…`, `Connecting to ${sessionState.target.label}…`)
                 : L("正在检查连接…", "Checking connection…")}
             </span>
-          </div>
-        ) : null}
-
-        {sessionState.target ? (
-          <div className="connection-target">
-            <div className="connection-target-main">
-              <span className="connection-device-name">{sessionState.target.label}</span>
-              <span className="connection-device-meta"> · {sessionState.target.harnessId}</span>
-            </div>
-            {sessionState.error ? <div className="connection-key-meta">{sessionState.error}</div> : null}
           </div>
         ) : null}
 
@@ -1876,24 +1921,10 @@ export function ConnectionPanel({
           </div>
         ) : null}
 
-        {!blocking && sessionState.status === "ready" ? (
-          <div className="connection-account-current">
-            <span className="connection-key-meta">{L("当前设备", "Current device")}</span>
-            <span className="connection-device-name">
-              {connection?.tokenKind === "api"
-                ? `${connection.label}${connection.local ? L(" · 本机", " · local") : ""}`
-                : L("未连接", "Not connected")}
-            </span>
-          </div>
-        ) : null}
-
         <section className="connection-group">
           <div className="connection-group-head">
-            <h3 className="connection-group-title">{L("账号设备", "Account devices")}</h3>
+            <h3 className="connection-group-title">{L("设备", "Devices")}</h3>
             <div className="connection-group-actions">
-              <span className="connection-group-email" title={user?.email}>
-                {user?.email ?? ""}
-              </span>
               <button
                 type="button"
                 className="connection-icon-btn"
@@ -1906,9 +1937,39 @@ export function ConnectionPanel({
               </button>
             </div>
           </div>
-          {showKeyList ? (
+          {showDeviceList ? (
             <ul className="connection-device-list">
-              {accountKeys.map((key) => {
+              {isTauri ? (
+                <li>
+                  <div className="connection-device-row" data-current={localRowActive || undefined}>
+                    <button
+                      type="button"
+                      className="connection-device-select"
+                      disabled={
+                        (connectingRow !== null && connectingRow !== "local:sidecar") ||
+                        accountBusy !== null ||
+                        sessionState.connectingHarnessId !== null
+                      }
+                      title={`${localDisplayName} · ${L("本机", "local")}`}
+                      onClick={() => void connectLocal()}
+                    >
+                      <span className="connection-device-main">
+                        <span className="connection-device-name">{localDisplayName}</span>
+                        <span className="connection-device-badge">{L("本机", "local")}</span>
+                      </span>
+                      <span className="connection-device-status" data-active={localRowActive || undefined}>
+                        {localBusy ? (
+                          <LoaderCircle size={13} className="connection-spin" />
+                        ) : (
+                          localStatusLabel
+                        )}
+                      </span>
+                    </button>
+                    {localKey ? renderRelayAction(localKey) : null}
+                  </div>
+                </li>
+              ) : null}
+              {otherAccountKeys.map((key) => {
                 const displayName = deviceDisplayName(key, accountKeys);
                 const active = Boolean(
                   connection &&
@@ -1934,7 +1995,11 @@ export function ConnectionPanel({
                       <button
                         type="button"
                         className="connection-device-select"
-                        disabled={accountBusy !== null || sessionState.connectingHarnessId !== null}
+                        disabled={
+                          accountBusy !== null ||
+                          sessionState.connectingHarnessId !== null ||
+                          connectingRow !== null
+                        }
                         title={`${displayName} · ${key.harness_id} · ${statusLabel}`}
                         onClick={() => void switchAccountDevice(key, displayName)}
                       >
@@ -1951,28 +2016,7 @@ export function ConnectionPanel({
                           )}
                         </span>
                       </button>
-                      {key.relay_status && key.relay_status !== "disabled" ? (
-                        <button
-                          type="button"
-                          className="connection-icon-btn"
-                          disabled={relayPolicyBusy === key.harness_id}
-                          title={
-                            key.relay_status === "revoked"
-                              ? L("重新批准（不代替本机同意）", "Re-approve (does not replace local consent)")
-                              : L("撤销此设备的远程访问", "Revoke remote access for this device")
-                          }
-                          aria-label={key.relay_status === "revoked" ? L("重新批准", "Re-approve") : L("撤销远程访问", "Revoke relay")}
-                          onClick={() => void changeRelayPolicy(key)}
-                        >
-                          {relayPolicyBusy === key.harness_id ? (
-                            <LoaderCircle size={13} className="connection-spin" />
-                          ) : key.relay_status === "revoked" ? (
-                            <KeyRound size={13} />
-                          ) : (
-                            <Ban size={13} />
-                          )}
-                        </button>
-                      ) : null}
+                      {renderRelayAction(key)}
                     </div>
                   </li>
                 );
