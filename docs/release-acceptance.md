@@ -134,7 +134,10 @@ dependencies plus `libdbus-1-dev` for `keyring`.
   WebView; automated same-site Web/proxy tests passed, but a packaged WebView2
   and WKWebView cross-site cookie test was not run. If a target WebView blocks
   the cookie, Apps on that platform must be treated as disabled per P6.
-- PAT and Mobile are non-blocking; Mobile protocol is reserved only (no project).
+- PAT and Mobile are non-blocking; Mobile protocol is a thin notification
+  fan-out only (`/v1/devices` + `/v1/harness/notify`, no chat content, Server
+  still runs no `ChatService`). FCM is optional and disabled by default without
+  runtime credentials.
 - No final claim of "three-end delivery" is made; evidence above is the
   reproducible local automated baseline, with real-device/tunnel/packaged steps
   marked blocked/unverified.

@@ -1,0 +1,897 @@
+package com.xgrass.chat.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.xgrass.chat.AppContainer
+import com.xgrass.chat.data.HarnessApi
+import com.xgrass.chat.data.Json
+import com.xgrass.chat.data.NodeMeta
+import com.xgrass.chat.data.SessionInfo
+import com.xgrass.chat.data.arr
+import com.xgrass.chat.data.bool
+import com.xgrass.chat.data.obj
+import com.xgrass.chat.data.objects
+import com.xgrass.chat.data.str
+import com.xgrass.chat.data.strList
+import com.xgrass.chat.data.strOrNull
+import com.xgrass.chat.ui.components.ErrorBanner
+import com.xgrass.chat.ui.components.NoticeBanner
+import kotlinx.coroutines.launch
+
+// ------------------------------------------------------------------ 浏览器
+
+@Composable
+internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+    val c = LocalXColors.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var settings by remember { mutableStateOf(JsonObject()) }
+    var pathDraft by remember { mutableStateOf("") }
+    var busError by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val savedPath = settings.str("browserExecutablePath", "").trim()
+    val dirty = pathDraft.trim() != savedPath
+
+    suspend fun load() {
+        loading = true; loadError = null
+        try {
+            val raw = container.settingsRepository.getSettings()
+            settings = raw
+            pathDraft = raw.str("browserExecutablePath", "")
+        } catch (e: Throwable) {
+            loadError = e.message ?: "加载设置失败"
+        } finally {
+            loading = false
+        }
+    }
+    LaunchedEffect(session?.generation) { load() }
+
+    fun save(patch: JsonObject, onDone: (() -> Unit)? = null) {
+        if (busy) return
+        busy = true; busError = null; notice = null
+        val previous = settings
+        scope.launch {
+            try {
+                settings = container.settingsRepository.applySettings(patch)
+                if (patch.has("browserExecutablePath")) pathDraft = settings.str("browserExecutablePath", "")
+                notice = "已保存"
+                onDone?.invoke()
+            } catch (e: Throwable) {
+                settings = previous
+                busError = e.message ?: "保存失败，已回滚"
+            } finally {
+                busy = false
+            }
+        }
+    }
+    fun goBack() {
+        if (dirty) confirmDiscard = true else onBack()
+    }
+    BackHandler { goBack() }
+
+    SettingsSubScaffold("浏览器", session, { goBack() }) {
+        if (loading || loadError != null) {
+            LoadingPane(loadError) { scope.launch { load() } }
+            return@SettingsSubScaffold
+        }
+        val status = settings.obj("browserStatus")
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+            NodeImpactHint(session)
+            if (status != null) {
+                Column(
+                    Modifier
+                        .fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                        .background(c.surface, RoundedCornerShape(12.dp))
+                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                ) {
+                    Text("节点浏览器状态", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                    val ready = status.bool("ready")
+                    val state = status.str("state", "unknown")
+                    Text(
+                        (if (ready) "可用" else "不可用") + " · $state" + (status.strOrNull("brand")?.let { " · $it" } ?: ""),
+                        color = if (ready) c.brand else c.warn, style = MaterialTheme.typography.bodySmall,
+                    )
+                    status.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let {
+                        Text("受限原因：$it", color = c.warn, style = MaterialTheme.typography.bodySmall)
+                    }
+                    status.strOrNull("executablePath")?.takeIf { it.isNotBlank() }?.let {
+                        Text("引擎：$it", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    status.strOrNull("headlessNote")?.takeIf { it.isNotBlank() }?.let {
+                        Text(it, color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (status.bool("busy")) Text("浏览器资料当前正被任务占用。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    if (settings.bool("browserRestartRequired")) Text("已保存的路径或无头模式与正在运行的引擎不同，需要重启任务/节点后生效。", color = c.warn, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (busError != null) ErrorBanner(busError, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            SectionSwitchRow(
+                "启用工作子智能体浏览器",
+                "浏览器运行在节点机器上，不在手机上运行",
+                settings.bool("browserEnabled"), enabled = !busy,
+            ) { next -> settings = settings.deepCopy().also { it.addProperty("browserEnabled", next) }; save(Json.obj("browserEnabled" to next)) }
+            if (settings.bool("browserEnabled")) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    FieldLabel("操作审批策略")
+                    ChoiceChips(
+                        listOf("always" to "总是允许", "ask" to "每次询问"),
+                        settings.str("browserAutoApprove", "always").ifEmpty { "always" },
+                        { next -> settings = settings.deepCopy().also { it.addProperty("browserAutoApprove", next) }; save(Json.obj("browserAutoApprove" to next)) },
+                        enabled = !busy,
+                    )
+                    val origins = settings.strList("browserAlwaysAllowOrigins")
+                    if (origins.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("已记住来源：${origins.joinToString(", ")}", color = c.muted, fontSize = 11.sp)
+                    }
+                }
+                SectionSwitchRow("无头模式", "在节点上无窗口运行浏览器", settings.bool("browserHeadless", true), enabled = !busy) { next ->
+                    save(Json.obj("browserHeadless" to next))
+                }
+                SectionSwitchRow("保留登录状态", "在节点浏览器资料中保存登录 Cookie", settings.bool("browserPersistLogin", true), enabled = !busy) { next ->
+                    save(Json.obj("browserPersistLogin" to next))
+                }
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    FieldLabel("浏览器引擎路径", "节点上的可执行文件路径；留空自动检测")
+                    XTextField(
+                        value = pathDraft, onValueChange = { pathDraft = it; busError = null },
+                        placeholder = "自动检测", enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                        keyboardType = KeyboardType.Uri,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    XButton("保存引擎路径", onClick = { save(Json.obj("browserExecutablePath" to pathDraft.trim())) }, enabled = !busy && dirty)
+                }
+                DividerLine()
+                Column(Modifier.padding(16.dp)) {
+                    Text("清理浏览器资料", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("清除节点上浏览器资料的 Cookie、缓存与登录状态；正在运行的任务可能占用资料。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    XButton("清理资料", onClick = { confirmClear = true }, primary = false, danger = true, enabled = !busy)
+                }
+            } else {
+                Text("浏览器能力不可用或未启用时，节点上的工作子智能体不会使用浏览器；不会代替你降低权限。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+    if (confirmClear) {
+        ConfirmDialog(
+            title = "清理节点浏览器资料？", text = "将清除节点浏览器保存的 Cookie、登录状态与缓存。",
+            confirmLabel = "清理", danger = true,
+            onConfirm = {
+                confirmClear = false
+                if (busy) return@ConfirmDialog
+                busy = true; busError = null; notice = null
+                scope.launch {
+                    try {
+                        val saved = container.settingsRepository.clearBrowserProfile()
+                        settings = saved
+                        notice = "已清理浏览器资料"
+                    } catch (e: Throwable) {
+                        busError = e.message ?: "清理失败"
+                    } finally { busy = false }
+                }
+            },
+            onDismiss = { confirmClear = false },
+        )
+    }
+    if (confirmDiscard) {
+        ConfirmDialog(
+            title = "放弃未保存的更改？", text = "浏览器引擎路径尚未保存。",
+            confirmLabel = "放弃", danger = true,
+            onConfirm = { confirmDiscard = false; onBack() },
+            onDismiss = { confirmDiscard = false },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 桌面
+
+@Composable
+internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+    val c = LocalXColors.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var settings by remember { mutableStateOf(JsonObject()) }
+    var cuaStatus by remember { mutableStateOf<JsonObject?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmRevoke by remember { mutableStateOf(false) }
+    var confirmSystemInput by remember { mutableStateOf(false) }
+
+    suspend fun load() {
+        loading = true; loadError = null
+        try {
+            val raw = container.settingsRepository.getSettings()
+            settings = raw
+            cuaStatus = raw.obj("cuaStatus")
+        } catch (e: Throwable) {
+            loadError = e.message ?: "加载设置失败"
+        } finally { loading = false }
+    }
+    LaunchedEffect(session?.generation) { load() }
+
+    fun save(patch: JsonObject) {
+        if (busy) return
+        busy = true; error = null; notice = null
+        val previous = settings
+        scope.launch {
+            try {
+                settings = container.settingsRepository.applySettings(patch)
+                notice = "已保存"
+                refreshMeta(container)
+            } catch (e: Throwable) {
+                settings = previous
+                error = e.message ?: "保存失败，已回滚"
+            } finally { busy = false }
+        }
+    }
+
+    SettingsSubScaffold("桌面", session, onBack) {
+        if (loading || loadError != null) {
+            LoadingPane(loadError) { scope.launch { load() } }
+            return@SettingsSubScaffold
+        }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+            NodeImpactHint(session)
+            Text("桌面控制（CUA）在节点机器上操作应用与系统输入，手机上不运行本地 CUA。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            val status = cuaStatus
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                    .background(c.surface, RoundedCornerShape(12.dp)).border(1.dp, c.border, RoundedCornerShape(12.dp)).padding(12.dp),
+            ) {
+                Text("节点桌面控制状态", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                if (status == null) {
+                    Text("尚未检测。点击下方「检查授权」。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                } else {
+                    val ready = status.bool("ready")
+                    Text(
+                        (if (ready) "可用" else "不可用") + " · ${status.str("state", "unknown")}" +
+                            (status.strOrNull("version")?.let { " · v$it" } ?: "") +
+                            (status.strOrNull("platform")?.let { " · $it" } ?: ""),
+                        color = if (ready) c.brand else c.warn, style = MaterialTheme.typography.bodySmall,
+                    )
+                    status.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let {
+                        Text("受限原因：$it", color = c.warn, style = MaterialTheme.typography.bodySmall)
+                    }
+                    for (note in status.strList("notes").filter { it.isNotBlank() }) {
+                        Text(note, color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                val allowed = settings.strList("cuaAlwaysAllowApps")
+                if (allowed.isNotEmpty()) Text("已允许应用：${allowed.joinToString(", ")}", color = c.muted, style = MaterialTheme.typography.bodySmall)
+            }
+            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            SectionSwitchRow("启用桌面控制", "允许任务在节点桌面操作应用", settings.bool("cuaEnabled"), enabled = !busy) { next ->
+                save(Json.obj("cuaEnabled" to next))
+            }
+            if (settings.bool("cuaEnabled")) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    FieldLabel("操作审批策略")
+                    ChoiceChips(
+                        listOf("always" to "总是允许", "ask" to "每次询问"),
+                        settings.str("cuaAutoApprove", "ask").ifEmpty { "ask" },
+                        { next -> save(Json.obj("cuaAutoApprove" to next)) },
+                        enabled = !busy,
+                    )
+                }
+                SectionSwitchRow("允许系统级输入", "允许节点控制键盘、鼠标等系统输入（更高权限）", settings.bool("cuaAllowSystemInput"), enabled = !busy) { next ->
+                    if (next) confirmSystemInput = true else save(Json.obj("cuaAllowSystemInput" to false))
+                }
+            }
+            DividerLine()
+            Row(Modifier.fillMaxWidth().padding(16.dp)) {
+                XButton("检查授权", onClick = {
+                    if (busy) return@XButton
+                    busy = true; error = null; notice = null
+                    scope.launch {
+                        try {
+                            val result = container.settingsRepository.checkCua()
+                            cuaStatus = result
+                            notice = "已检查节点桌面授权状态"
+                        } catch (e: com.xgrass.chat.data.HarnessError) {
+                            if (e.status == 404) {
+                                runCatching { container.settingsRepository.getSettings() }.onSuccess { raw ->
+                                    settings = raw; cuaStatus = raw.obj("cuaStatus")
+                                    notice = "已读取节点缓存的桌面状态"
+                                }.onFailure { error = it.message ?: "检查失败" }
+                            } else error = e.message ?: "检查失败"
+                        } catch (e: Throwable) {
+                            error = e.message ?: "检查失败"
+                        } finally { busy = false }
+                    }
+                }, primary = false, enabled = !busy)
+                Spacer(Modifier.width(8.dp))
+                XButton("撤销授权", onClick = { confirmRevoke = true }, primary = false, danger = true, enabled = !busy)
+            }
+            Text("撤销授权会清除节点上已记住的桌面应用许可，但不更改当前启用开关。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+    if (confirmSystemInput) {
+        ConfirmDialog(
+            title = "允许节点系统级输入？",
+            text = "系统级输入允许节点桌面控制键盘与鼠标，能操作本机任意应用。请确认你信任该节点与正在运行的任务。",
+            confirmLabel = "允许", danger = true,
+            onConfirm = { confirmSystemInput = false; save(Json.obj("cuaAllowSystemInput" to true)) },
+            onDismiss = { confirmSystemInput = false },
+        )
+    }
+    if (confirmRevoke) {
+        ConfirmDialog(
+            title = "撤销节点桌面授权？", text = "将清除节点记住的桌面应用与系统输入许可。",
+            confirmLabel = "撤销", danger = true,
+            onConfirm = {
+                confirmRevoke = false
+                if (busy) return@ConfirmDialog
+                busy = true; error = null; notice = null
+                scope.launch {
+                    try {
+                        val result = container.settingsRepository.revokeCua()
+                        cuaStatus = result
+                        notice = "已撤销授权"
+                        runCatching { container.settingsRepository.getSettings() }.onSuccess { settings = it }
+                    } catch (e: Throwable) {
+                        error = e.message ?: "撤销失败"
+                    } finally { busy = false }
+                }
+            },
+            onDismiss = { confirmRevoke = false },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 技能
+
+private data class SkillItem(
+    val name: String,
+    val description: String,
+    val source: String,
+    val appName: String?,
+    val disabled: Boolean,
+)
+
+@Composable
+internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+    val c = LocalXColors.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var meta by remember { mutableStateOf<JsonObject?>(null) }
+    var newName by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+
+    suspend fun load() {
+        loading = true; loadError = null
+        try {
+            val raw = container.settingsRepository.getMeta()
+            meta = raw
+            container.nodeManager.updateMeta(HarnessApi.validateMeta(raw))
+        } catch (e: Throwable) {
+            loadError = e.message ?: "加载技能失败"
+        } finally { loading = false }
+    }
+    LaunchedEffect(session?.generation) { load() }
+
+    fun applyMeta(hostRaw: JsonObject) {
+        meta = hostRaw
+        runCatching { container.nodeManager.updateMeta(HarnessApi.validateMeta(hostRaw)) }
+    }
+
+    fun create() {
+        val name = newName.trim()
+        if (name.isEmpty()) { error = "请输入技能名称"; return }
+        if (busy) return
+        busy = true; error = null; notice = null
+        scope.launch {
+            try {
+                val updated = container.settingsRepository.createSkill(name)
+                applyMeta(updated.raw)
+                newName = ""
+                notice = "已创建技能 $name"
+            } catch (e: Throwable) {
+                error = e.message ?: "创建失败"
+            } finally { busy = false }
+        }
+    }
+
+    fun toggle(skill: SkillItem) {
+        if (busy) return
+        busy = true; error = null; notice = null
+        val disable = !skill.disabled
+        scope.launch {
+            try {
+                val updated = container.settingsRepository.toggleSkill(skill.name, disable)
+                applyMeta(updated.raw)
+                notice = if (disable) "已停用技能 ${skill.name}" else "已启用技能 ${skill.name}"
+            } catch (e: Throwable) {
+                error = e.message ?: "切换失败"
+            } finally { busy = false }
+        }
+    }
+
+    SettingsSubScaffold("技能", session, onBack) {
+        if (loading || loadError != null) {
+            LoadingPane(loadError) { scope.launch { load() } }
+            return@SettingsSubScaffold
+        }
+        val raw = meta ?: JsonObject()
+        val skills = raw.arr("skills").objects().map { o ->
+            SkillItem(
+                name = o.str("name"),
+                description = o.str("description"),
+                source = o.str("source", "workspace").ifEmpty { "workspace" },
+                appName = o.strOrNull("appName") ?: o.strOrNull("appKey"),
+                disabled = o.bool("disableModelInvocation"),
+            )
+        }
+        val diagnostics = raw.arr("skillDiagnostics").objects()
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+            NodeImpactHint(session)
+            Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建与切换。不会打开远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                XTextField(
+                    value = newName, onValueChange = { newName = it; error = null },
+                    placeholder = "新工作区技能名称", enabled = !busy, modifier = Modifier.weight(1f),
+                    onImeAction = { create() },
+                )
+                Spacer(Modifier.width(8.dp))
+                XButton("创建", onClick = { create() }, enabled = !busy && newName.isNotBlank())
+            }
+            DividerLine()
+            if (skills.isEmpty()) {
+                Text("暂无技能", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(16.dp))
+            }
+            for (skill in skills) {
+                val readOnly = skill.source == "builtin" || skill.source == "app"
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(skill.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.width(6.dp))
+                            Pill(
+                                when (skill.source) {
+                                    "builtin" -> "内置只读"
+                                    "app" -> "应用只读 · ${skill.appName.orEmpty()}"
+                                    else -> "工作区"
+                                },
+                                c.muted, c.bubble,
+                            )
+                        }
+                        if (skill.description.isNotBlank()) {
+                            Text(skill.description, color = c.muted, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (!readOnly && skill.disabled) Text("已停用（不向模型公开）", color = c.warn, fontSize = 11.sp)
+                    }
+                    if (readOnly) {
+                        Text("只读", color = c.muted, fontSize = 12.sp)
+                    } else {
+                        XSwitch(checked = !skill.disabled, onCheckedChange = { toggle(skill) }, enabled = !busy)
+                    }
+                }
+                DividerLine()
+            }
+            if (diagnostics.isNotEmpty()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("技能诊断", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    for (d in diagnostics) {
+                        Text("${d.str("path")}: ${d.str("message")}", color = c.warn, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ MCP
+
+private data class McpItem(
+    val name: String,
+    val transport: String,
+    val enabled: Boolean,
+    val source: String,
+    val appName: String?,
+    val command: String,
+    val args: List<String>,
+    val cwd: String,
+    val env: List<Pair<String, String?>>,
+    val url: String,
+    val headers: List<Pair<String, String?>>,
+    val error: String?,
+)
+
+private data class McpDraft(
+    val originalName: String?,
+    val name: String,
+    val transport: String,
+    val enabled: Boolean,
+    val command: String,
+    val argsLines: String,
+    val cwd: String,
+    val envLines: String,
+    val url: String,
+    val headersLines: String,
+    val saving: Boolean = false,
+    val error: String? = null,
+)
+
+private fun parseKv(lines: String, delimiter: Char): JsonArray {
+    val array = JsonArray()
+    for (raw in lines.lines()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        val idx = line.indexOf(delimiter)
+        if (idx <= 0) continue
+        val key = line.substring(0, idx).trim()
+        val value = line.substring(idx + 1).trim()
+        if (key.isEmpty()) continue
+        array.add(Json.obj("key" to key, "value" to value))
+    }
+    return array
+}
+
+@Composable
+internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+    val c = LocalXColors.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var meta by remember { mutableStateOf<JsonObject?>(null) }
+    var editing by remember { mutableStateOf<McpDraft?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var deleteTarget by remember { mutableStateOf<McpItem?>(null) }
+
+    suspend fun load() {
+        loading = true; loadError = null
+        try {
+            val raw = container.settingsRepository.getMeta()
+            meta = raw
+            container.nodeManager.updateMeta(HarnessApi.validateMeta(raw))
+        } catch (e: Throwable) {
+            loadError = e.message ?: "加载 MCP 失败"
+        } finally { loading = false }
+    }
+    LaunchedEffect(session?.generation) { load() }
+
+    fun applyMeta(hostRaw: JsonObject) {
+        meta = hostRaw
+        runCatching { container.nodeManager.updateMeta(HarnessApi.validateMeta(hostRaw)) }
+    }
+
+    fun toggle(item: McpItem) {
+        if (busy) return
+        busy = true; error = null; notice = null
+        scope.launch {
+            try {
+                val updated = container.settingsRepository.toggleMcp(item.name, !item.enabled)
+                applyMeta(updated.raw)
+                notice = if (item.enabled) "已停用 ${item.name}" else "已启用 ${item.name}"
+            } catch (e: Throwable) {
+                error = e.message ?: "切换失败"
+            } finally { busy = false }
+        }
+    }
+
+    fun save(draft: McpDraft) {
+        val name = draft.name.trim()
+        if (name.isEmpty()) { editing = draft.copy(error = "请填写名称"); return }
+        val body = Json.obj(
+            "name" to name,
+            "transport" to draft.transport,
+            "enabled" to draft.enabled,
+        )
+        if (draft.transport == "stdio") {
+            val command = draft.command.trim()
+            if (command.isEmpty()) { editing = draft.copy(error = "请填写启动命令"); return }
+            body.addProperty("command", command)
+            val args = JsonArray()
+            draft.argsLines.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { args.add(it) }
+            if (args.size() > 0) body.add("args", args)
+            if (draft.cwd.trim().isNotEmpty()) body.addProperty("cwd", draft.cwd.trim())
+            val env = parseKv(draft.envLines, '=')
+            if (env.size() > 0) body.add("env", env)
+        } else {
+            val url = draft.url.trim()
+            if (url.isEmpty()) { editing = draft.copy(error = "请填写服务地址"); return }
+            body.addProperty("url", url)
+            val headers = parseKv(draft.headersLines, ':')
+            if (headers.size() > 0) body.add("headers", headers)
+        }
+        editing = draft.copy(saving = true, error = null)
+        scope.launch {
+            try {
+                val updated = container.settingsRepository.saveMcp(body)
+                applyMeta(updated.raw)
+                editing = null
+                notice = "已保存 MCP 服务器 $name"
+            } catch (e: Throwable) {
+                editing = editing?.copy(saving = false, error = e.message ?: "保存失败")
+            }
+        }
+    }
+
+    val currentDraft = editing
+    if (currentDraft != null) {
+        McpEditorPage(
+            draft = currentDraft,
+            onChange = { editing = it },
+            onBack = { editing = null },
+            onSave = { save(it) },
+        )
+        return
+    }
+
+    SettingsSubScaffold("MCP", session, onBack) {
+        if (loading || loadError != null) {
+            LoadingPane(loadError) { scope.launch { load() } }
+            return@SettingsSubScaffold
+        }
+        val raw = meta ?: JsonObject()
+        val mcp = raw.obj("mcp") ?: JsonObject()
+        val servers = mcp.arr("servers").objects().map { o ->
+            McpItem(
+                name = o.str("name"),
+                transport = o.str("transport", "stdio").ifEmpty { "stdio" },
+                enabled = o.bool("enabled", true),
+                source = o.str("source", "config").ifEmpty { "config" },
+                appName = o.strOrNull("appName") ?: o.strOrNull("appKey"),
+                command = o.str("command"),
+                args = o.strList("args"),
+                cwd = o.str("cwd"),
+                env = o.arr("env").objects().map { it.str("key") to (it.strOrNull("value") ?: if (it.bool("hasValue")) "••••••" else "") },
+                url = o.str("url"),
+                headers = o.arr("headers").objects().map { it.str("key") to (it.strOrNull("value") ?: if (it.bool("hasValue")) "••••••" else "") },
+                error = o.strOrNull("error"),
+            )
+        }
+        val tools = mcp.strList("tools")
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+            NodeImpactHint(session)
+            Text("MCP 配置在节点上；应用提供的服务器为只读，不会打开节点远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            mcp.strOrNull("configPath")?.takeIf { it.isNotBlank() }?.let {
+                Text("配置文件（仅显示）：$it", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+            }
+            if (mcp.strOrNull("error")?.isNotBlank() == true) {
+                ErrorBanner("MCP 配置错误：${mcp.str("error")}", Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
+            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("MCP 服务器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text("＋ 添加服务器", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) {
+                    editing = McpDraft(null, "", "stdio", true, "", "", "", "", "", "")
+                }.padding(6.dp))
+            }
+            if (servers.isEmpty()) {
+                Text("暂无 MCP 服务器", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            }
+            for (item in servers) {
+                val readOnly = item.source == "app"
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            Text(item.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(6.dp))
+                            Pill(if (readOnly) "应用只读 · ${item.appName.orEmpty()}" else "配置", c.muted, c.bubble)
+                            Spacer(Modifier.width(4.dp))
+                            Pill(item.transport, c.muted, c.bubble)
+                        }
+                        if (readOnly) {
+                            Text(if (item.enabled) "已启用" else "已停用", color = c.muted, fontSize = 12.sp)
+                        } else {
+                            XSwitch(checked = item.enabled, onCheckedChange = { toggle(item) }, enabled = !busy)
+                        }
+                    }
+                    Text(
+                        if (item.transport == "stdio") listOf(item.command, item.args.joinToString(" ")).filter { it.isNotBlank() }.joinToString(" ")
+                        else item.url,
+                        color = c.muted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (item.error != null) Text("错误：${item.error}", color = c.danger, style = MaterialTheme.typography.bodySmall)
+                    if (!item.enabled && !readOnly) Text("已停用", color = c.warn, fontSize = 11.sp)
+                    if (!readOnly) {
+                        Row(Modifier.padding(top = 4.dp)) {
+                            Text("编辑", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) {
+                                editing = McpDraft(
+                                    originalName = item.name,
+                                    name = item.name,
+                                    transport = item.transport,
+                                    enabled = item.enabled,
+                                    command = item.command,
+                                    argsLines = item.args.joinToString("\n"),
+                                    cwd = item.cwd,
+                                    envLines = item.env.joinToString("\n") { (k, v) -> if (v.isNullOrBlank()) "$k=" else "$k=$v" },
+                                    url = item.url,
+                                    headersLines = item.headers.joinToString("\n") { (k, v) -> "$k: ${v.orEmpty()}" },
+                                )
+                            }.padding(6.dp))
+                            Text("删除", color = c.danger, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) { deleteTarget = item }.padding(6.dp))
+                        }
+                    }
+                }
+                DividerLine()
+            }
+            if (tools.isNotEmpty()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("已加载工具（${tools.size}）", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text(tools.joinToString(", "), color = c.muted, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    deleteTarget?.let { item ->
+        ConfirmDialog(
+            title = "删除 MCP 服务器「${item.name}」？",
+            text = "将从节点配置中移除该服务器及其参数/环境变量/请求头。",
+            confirmLabel = "删除", danger = true,
+            onConfirm = {
+                deleteTarget = null
+                if (busy) return@ConfirmDialog
+                busy = true; error = null; notice = null
+                scope.launch {
+                    try {
+                        val updated = container.settingsRepository.deleteMcp(item.name)
+                        applyMeta(updated.raw)
+                        notice = "已删除 ${item.name}"
+                    } catch (e: Throwable) {
+                        error = e.message ?: "删除失败"
+                    } finally { busy = false }
+                }
+            },
+            onDismiss = { deleteTarget = null },
+        )
+    }
+}
+
+@Composable
+private fun McpEditorPage(
+    draft: McpDraft,
+    onChange: (McpDraft) -> Unit,
+    onBack: () -> Unit,
+    onSave: (McpDraft) -> Unit,
+) {
+    val c = LocalXColors.current
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val initial = remember(draft.originalName) {
+        draft.copy(saving = false, error = null)
+    }
+    val dirty = draft.copy(saving = false, error = null) != initial
+    fun requestBack() {
+        if (draft.saving) return
+        if (dirty) confirmDiscard = true else onBack()
+    }
+    BackHandler { requestBack() }
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+        TopBar(
+            title = if (draft.originalName == null) "添加 MCP 服务器" else "编辑 MCP 服务器",
+            subtitle = "正在配置：${draft.name.ifBlank { "新服务器" }}",
+            onBack = { requestBack() },
+            actions = {
+                Text("保存", color = if (draft.saving) c.muted else c.blue, fontWeight = FontWeight.Medium, modifier = Modifier.clickable(enabled = !draft.saving) { onSave(draft) }.padding(12.dp))
+            },
+        )
+        DividerLine()
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            FieldLabel("名称")
+            XTextField(
+                value = draft.name, onValueChange = { onChange(draft.copy(name = it, error = null)) },
+                placeholder = "server-name", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+            FieldLabel("传输方式")
+            ChoiceChips(
+                listOf("stdio" to "stdio", "http" to "HTTP", "sse" to "SSE"),
+                draft.transport, { onChange(draft.copy(transport = it, error = null)) }, enabled = !draft.saving,
+            )
+            Spacer(Modifier.height(12.dp))
+            if (draft.transport == "stdio") {
+                FieldLabel("启动命令")
+                XTextField(
+                    value = draft.command, onValueChange = { onChange(draft.copy(command = it, error = null)) },
+                    placeholder = "npx", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                FieldLabel("参数", "每行一个参数")
+                XTextField(
+                    value = draft.argsLines, onValueChange = { onChange(draft.copy(argsLines = it)) },
+                    placeholder = "-y\n@modelcontextprotocol/server-filesystem", enabled = !draft.saving,
+                    modifier = Modifier.fillMaxWidth(), singleLine = false, minHeight = 76.dp,
+                )
+                Spacer(Modifier.height(10.dp))
+                FieldLabel("工作目录（可选）")
+                XTextField(
+                    value = draft.cwd, onValueChange = { onChange(draft.copy(cwd = it)) },
+                    placeholder = "/path/to/workdir", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                    keyboardType = KeyboardType.Uri,
+                )
+                Spacer(Modifier.height(10.dp))
+                FieldLabel("环境变量", "每行一个 KEY=VALUE")
+                XTextField(
+                    value = draft.envLines, onValueChange = { onChange(draft.copy(envLines = it)) },
+                    placeholder = "API_KEY=...", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                    singleLine = false, minHeight = 76.dp,
+                )
+            } else {
+                FieldLabel("服务地址")
+                XTextField(
+                    value = draft.url, onValueChange = { onChange(draft.copy(url = it, error = null)) },
+                    placeholder = "https://example.com/mcp", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                    keyboardType = KeyboardType.Uri,
+                )
+                Spacer(Modifier.height(10.dp))
+                FieldLabel("请求头", "每行一个 Key: Value")
+                XTextField(
+                    value = draft.headersLines, onValueChange = { onChange(draft.copy(headersLines = it)) },
+                    placeholder = "Authorization: Bearer ...", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                    singleLine = false, minHeight = 76.dp,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            SectionSwitchRow("启用该服务器", checked = draft.enabled, onCheckedChange = { onChange(draft.copy(enabled = it)) }, enabled = !draft.saving)
+            if (draft.error != null) ErrorBanner(draft.error, Modifier.padding(top = 6.dp))
+            Spacer(Modifier.height(12.dp))
+            XButton(if (draft.saving) "保存中…" else "保存", onClick = { onSave(draft) }, enabled = !draft.saving, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+    if (confirmDiscard) {
+        ConfirmDialog(
+            title = "放弃未保存的更改？", text = "当前 MCP 服务器配置尚未保存。",
+            confirmLabel = "放弃", danger = true,
+            onConfirm = { confirmDiscard = false; onBack() },
+            onDismiss = { confirmDiscard = false },
+        )
+    }
+}

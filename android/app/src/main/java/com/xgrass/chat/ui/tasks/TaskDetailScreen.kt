@@ -1,0 +1,354 @@
+package com.xgrass.chat.ui.tasks
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.xgrass.chat.AppContainer
+import com.xgrass.chat.data.PresentedFile
+import com.xgrass.chat.data.SessionInfo
+import com.xgrass.chat.data.TaskPreviewPayload
+import com.xgrass.chat.domain.AssistantEntry
+import com.xgrass.chat.domain.ChatEntry
+import com.xgrass.chat.domain.CompactEntry
+import com.xgrass.chat.domain.ReminderEntry
+import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.ui.LocalXColors
+import com.xgrass.chat.ui.Pill
+import com.xgrass.chat.ui.PreviewRequest
+import com.xgrass.chat.ui.TopBar
+import com.xgrass.chat.ui.XButton
+import com.xgrass.chat.ui.components.ErrorBanner
+import com.xgrass.chat.ui.components.MarkdownText
+import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.PresentedFiles
+import com.xgrass.chat.ui.components.ReminderCard
+import com.xgrass.chat.ui.components.TaskStatusPill
+import com.xgrass.chat.ui.components.TodoChecklist
+import com.xgrass.chat.ui.components.ToolRow
+import com.xgrass.chat.ui.components.taskStatusLabel
+import com.xgrass.chat.ui.DividerLine
+import com.xgrass.chat.data.PreviewSource
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun TaskDetailScreen(
+    container: AppContainer,
+    taskId: Int,
+    session: SessionInfo?,
+    onBack: () -> Unit,
+    onOpenPreview: (PreviewRequest) -> Unit,
+) {
+    val c = LocalXColors.current
+    BackHandler { onBack() }
+    val generation = session?.generation
+    val controller = remember(taskId, generation) { TaskDetailController(container, taskId) }
+    DisposableEffect(controller) {
+        controller.start()
+        onDispose { controller.close() }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, controller) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) controller.calibrate()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val state by controller.stateFlow.collectAsState()
+
+    Column(Modifier.fillMaxSize().background(c.bg)) {
+        TopBar(
+            title = "任务 #$taskId",
+            onBack = onBack,
+            actions = {
+                if (state.status.isNotBlank()) {
+                    TaskStatusPill(state.status)
+                    Spacer(Modifier.width(8.dp))
+                }
+            },
+        )
+        DividerLine()
+        when {
+            state.loading && state.payload == null -> {
+                Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Text("正在加载任务详情…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            state.error != null && state.payload == null -> {
+                Column(
+                    Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    BrandError(state.error ?: "加载失败")
+                    Spacer(Modifier.height(12.dp))
+                    if (!state.notFound && !state.forbidden) {
+                        XButton("重试", onClick = { controller.retry() }, primary = false)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    XButton("返回", onClick = onBack, primary = false)
+                }
+            }
+            else -> {
+                val payload = state.payload ?: return@Column
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    if (state.error != null) {
+                        ErrorBanner(state.error, Modifier.padding(bottom = 8.dp))
+                    }
+                    // Metadata
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(c.surface, RoundedCornerShape(14.dp))
+                            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+                            .padding(14.dp),
+                    ) {
+                        MetaRow("子智能体", payload.subAgentName.ifBlank { "子智能体" })
+                        MetaRow("类型", payload.className.ifBlank { "—" } + if (payload.classDescription.isNotBlank()) " · ${payload.classDescription}" else "")
+                        MetaRow("创建", formatTime(payload.createdAt) + "    更新 " + formatTime(payload.updatedAt))
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("任务", style = MaterialTheme.typography.bodySmall, color = c.muted)
+                    Spacer(Modifier.height(4.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(c.bubble, RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                    ) {
+                        SelectionContainer {
+                            Text(payload.taskText.ifBlank { "（无任务原文）" }, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+
+                    val todos = state.latestTodos
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("任务清单", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        if (todos.isNotEmpty()) {
+                            Text("${todos.count { it.status == "completed" }}/${todos.size}", color = c.muted, fontSize = 12.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    if (todos.isEmpty()) {
+                        Text("暂无任务清单", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        TodoChecklist(todos)
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("执行流程", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        if (state.live) Text("实时更新中", color = c.blue, fontSize = 11.sp)
+                    }
+                    val retryText = state.retryText
+                    if (retryText != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(retryText, color = c.warn, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (state.entries.isEmpty()) {
+                        Text("暂无执行记录", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 10.dp))
+                    } else {
+                        for (entry in state.entries) {
+                            TaskEntryView(
+                                entry = entry,
+                                onOpenPreview = onOpenPreview,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                    }
+
+                    val pending = state.pendingQuestion
+                    if (pending != null) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(c.surface, RoundedCornerShape(14.dp))
+                                .border(1.dp, c.border, RoundedCornerShape(14.dp))
+                                .padding(14.dp),
+                        ) {
+                            Text("等待用户回答", color = c.warn, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(4.dp))
+                            for (q in pending.questions) {
+                                Text(q.question, style = MaterialTheme.typography.bodyMedium)
+                                for (opt in q.options) Text("· ${opt.label}", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                XButton("返回对话", onClick = onBack, primary = false)
+                            }
+                            Text("任务详情为只读；请在主对话中处理等待中的提问。", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
+
+                    val summary = state.summary
+                    if (!summary.isNullOrBlank() || state.summaryFiles.isNotEmpty()) {
+                        Text("总结", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(6.dp))
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(c.surface, RoundedCornerShape(14.dp))
+                                .border(1.dp, c.border, RoundedCornerShape(14.dp))
+                                .padding(14.dp),
+                        ) {
+                            val summaryTitle = state.summaryTitle
+                            if (!summaryTitle.isNullOrBlank()) {
+                                Text(summaryTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Spacer(Modifier.height(4.dp))
+                            }
+                            if (!summary.isNullOrBlank()) MarkdownText(summary)
+                            if (state.summaryFiles.isNotEmpty()) {
+                                Spacer(Modifier.height(8.dp))
+                                PresentedFiles(state.summaryFiles) { file ->
+                                    onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path)))
+                                }
+                            }
+                        }
+                    } else if (!state.live && state.status in setOf("completed", "failed", "interrupted")) {
+                        Text("总结", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text("该任务没有记录总结或交付文件。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(28.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrandError(message: String) {
+    ErrorBanner(message)
+}
+
+@Composable
+private fun MetaRow(label: String, value: String) {
+    val c = LocalXColors.current
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(label, color = c.muted, fontSize = 12.sp, modifier = Modifier.width(84.dp))
+        Text(value, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> Unit) {
+    val c = LocalXColors.current
+    when (entry) {
+        is UserEntry -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Column(
+                Modifier
+                    .widthIn(max = 300.dp)
+                    .background(c.bubble, RoundedCornerShape(topStart = 19.dp, topEnd = 19.dp, bottomStart = 19.dp, bottomEnd = 7.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                if (entry.attachments.isNotEmpty()) {
+                    Text(entry.attachments.joinToString("、") { it.name }, color = c.blue, fontSize = 11.sp)
+                }
+                if (entry.text.isNotBlank()) SelectionContainer { Text(entry.text, style = MaterialTheme.typography.bodyMedium) }
+            }
+        }
+        is ReminderEntry -> ReminderCard(entry.schedule, entry.occurrenceAt, entry.prompt)
+        is CompactEntry -> Text("已折叠 ${entry.count} 条历史消息", color = c.muted, style = MaterialTheme.typography.bodySmall)
+        is AssistantEntry -> {
+            var toggled by remember(entry.id) { mutableStateOf<Boolean?>(null) }
+            val expanded = toggled ?: entry.live
+            Column(Modifier.fillMaxWidth()) {
+                val hasProcess = entry.thinking.isNotBlank() || entry.tools.isNotEmpty()
+                if (hasProcess) {
+                    val summary = listOf(
+                        if (entry.thinking.isNotBlank()) (if (entry.thinkingRunning) "正在思考" else "已思考") else "",
+                        if (entry.tools.isNotEmpty()) (if (entry.tools.any { it.running }) "正在执行 ${entry.tools.size} 个步骤" else "已查看 ${entry.tools.size} 个步骤") else "",
+                    ).filter { it.isNotBlank() }.joinToString(" · ")
+                    Row(
+                        Modifier.fillMaxWidth().clickable { toggled = !expanded }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(if (expanded) "⌄" else "›", color = c.muted, modifier = Modifier.width(18.dp), fontSize = 13.sp)
+                        Text(summary, color = c.muted, fontSize = 12.sp)
+                    }
+                    if (expanded) {
+                        if (entry.thinking.isNotBlank()) {
+                            Text(entry.thinking, color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 14.dp, bottom = 4.dp))
+                        }
+                        for (tool in entry.tools) Box(Modifier.padding(start = 8.dp)) { ToolRow(tool) }
+                    }
+                }
+                if (entry.text.isNotBlank()) {
+                    MarkdownText(entry.text)
+                } else if (entry.live) {
+                    Text("正在思考…", color = c.muted, style = MaterialTheme.typography.bodySmall, fontStyle = FontStyle.Italic)
+                }
+                if (entry.notice != null) {
+                    Spacer(Modifier.height(4.dp))
+                    NoticeBanner(entry.notice)
+                }
+                if (entry.presented.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    PresentedFiles(entry.presented) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }
+                }
+                if (entry.taskReports.isNotEmpty()) {
+                    for (report in entry.taskReports) {
+                        if (report.summary.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            MarkdownText(report.summary)
+                        }
+                    }
+                }
+                if (entry.error != null) {
+                    Spacer(Modifier.height(4.dp))
+                    ErrorBanner(entry.error)
+                }
+            }
+        }
+        else -> Unit
+    }
+}
+
+private fun formatTime(raw: String): String {
+    if (raw.isBlank()) return "—"
+    return runCatching {
+        val instant = Instant.parse(raw)
+        DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault()).format(instant)
+    }.getOrElse { raw }
+}

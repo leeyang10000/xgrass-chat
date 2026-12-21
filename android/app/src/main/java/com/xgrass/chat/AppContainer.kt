@@ -1,0 +1,96 @@
+package com.xgrass.chat
+
+import android.app.Application
+import android.content.Intent
+import com.xgrass.chat.data.AndroidSecureStore
+import com.xgrass.chat.data.AppearanceController
+import com.xgrass.chat.data.ChatController
+import com.xgrass.chat.data.ConnectionController
+import com.xgrass.chat.data.LanDiscoveryManager
+import com.xgrass.chat.data.NodeSessionManager
+import com.xgrass.chat.data.PreviewRepository
+import com.xgrass.chat.data.SecureStore
+import com.xgrass.chat.data.SettingsRepository
+import com.xgrass.chat.data.TaskRepository
+import com.xgrass.chat.notify.EventForegroundService
+import com.xgrass.chat.notify.LocalNotificationManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+
+data class NotificationTarget(
+    val harnessId: String,
+    val nodeLabel: String,
+    val kind: String,
+)
+
+/** Application-scoped graph shared by Compose UI and the foreground notification service. */
+class AppContainer(private val application: Application) {
+    val store: SecureStore = AndroidSecureStore(application)
+    val notifications = LocalNotificationManager(application, store)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val nodeManager: NodeSessionManager
+    val previewRepository: PreviewRepository
+    val chatController: ChatController
+    val lanDiscovery: LanDiscoveryManager
+    val connections: ConnectionController
+    val settingsRepository: SettingsRepository
+    val taskRepository: TaskRepository
+    val appearance: AppearanceController
+
+    val pendingNotification = MutableStateFlow<NotificationTarget?>(null)
+
+    init {
+        // This callback runs only after the constructor completes (on connect/switch/disconnect).
+        nodeManager = NodeSessionManager { _ ->
+            previewRepository.onSessionReset()
+            chatController.handleSessionReset(nodeManager.currentGeneration())
+        }
+        previewRepository = PreviewRepository(application, store, nodeManager)
+        chatController = ChatController(nodeManager, store)
+        lanDiscovery = LanDiscoveryManager(application, store)
+        connections = ConnectionController(store, nodeManager, previewRepository, lanDiscovery)
+        settingsRepository = SettingsRepository(nodeManager)
+        taskRepository = TaskRepository(nodeManager)
+        appearance = AppearanceController(store, nodeManager, settingsRepository)
+
+        chatController.onNotification = { kind, harnessId, eventId ->
+            val info = nodeManager.info.value
+            if (info != null && info.harnessId == harnessId) {
+                notifications.notify(kind, harnessId, eventId, info.label)
+            }
+        }
+        scope.launch {
+            nodeManager.info.collect { info ->
+                if (info != null && notifications.backgroundEnabled()) {
+                    EventForegroundService.start(application)
+                } else if (info == null) {
+                    EventForegroundService.stop(application)
+                }
+            }
+        }
+    }
+
+    fun syncForegroundService() {
+        val hasSession = nodeManager.info.value != null
+        if (hasSession && notifications.backgroundEnabled()) {
+            EventForegroundService.start(application)
+        } else {
+            EventForegroundService.stop(application)
+        }
+    }
+
+    fun handleNotificationIntent(intent: Intent?) {
+        val harnessId = intent?.getStringExtra(LocalNotificationManager.EXTRA_NOTIFY_HARNESS_ID) ?: return
+        val label = intent.getStringExtra(LocalNotificationManager.EXTRA_NOTIFY_NODE_LABEL).orEmpty()
+        val kind = intent.getStringExtra(LocalNotificationManager.EXTRA_NOTIFY_KIND).orEmpty()
+        pendingNotification.value = NotificationTarget(harnessId, label, kind)
+    }
+
+    fun consumeNotificationTarget() {
+        pendingNotification.value = null
+    }
+}

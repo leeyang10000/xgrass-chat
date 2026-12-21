@@ -1,0 +1,410 @@
+package com.xgrass.chat.data
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import java.net.Inet4Address
+import java.util.ArrayDeque
+import java.util.Locale
+
+data class LanDiscoveryState(
+    val started: Boolean = false,
+    val scanning: Boolean = false,
+    val rows: List<LanRow> = emptyList(),
+    val error: String? = null,
+    val permissionDenied: Boolean = false,
+    val networkAvailable: Boolean = true,
+    val networkLabel: String = "",
+    val everResolved: Boolean = false,
+)
+
+/**
+ * Continuous Android NSD/mDNS discovery for _xgrass-harness._tcp.local.
+ * Incremental by harness id, keeps lost rows for 5s, invalidates old network
+ * callbacks on Wi-Fi changes, and shares one discovery session across callers.
+ */
+class LanDiscoveryManager(
+    context: Context,
+    private val store: SecureStore,
+) {
+    private val appContext = context.applicationContext
+    private val nsd = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val connectivity = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val registry = LanRegistry()
+    private val owners = HashSet<String>()
+    private val resolveQueue = ArrayDeque<Pair<NsdServiceInfo, String>>()
+    private val serviceToHarness = HashMap<String, String>()
+    private val generation = java.util.concurrent.atomic.AtomicLong(0)
+
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var resolving = false
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var graceJob: Job? = null
+    private var retryJob: Job? = null
+    private var retryAttempt = 0
+    private var foregroundOwner: String? = null
+
+    private val _state = MutableStateFlow(LanDiscoveryState())
+    val state: StateFlow<LanDiscoveryState> = _state
+
+    /** Start (or join) the shared discovery session for a caller (panel/account picker). */
+    fun start(owner: String, foreground: Boolean = false) {
+        owners.add(owner)
+        if (foreground) foregroundOwner = owner
+        if (_state.value.started) return
+        _state.value = LanDiscoveryState(started = true, scanning = true, networkAvailable = true)
+        registerNetworkCallback()
+        acquireMulticastLock()
+        startNsdBrowse(clear = true)
+    }
+
+    fun stop(owner: String) {
+        owners.remove(owner)
+        if (foregroundOwner == owner) foregroundOwner = null
+        if (owners.isNotEmpty()) return
+        stopInternal()
+    }
+
+    /** Foreground/background transitions: panel close/background stops scanning and callbacks. */
+    fun setForeground(owner: String, foreground: Boolean) {
+        if (foreground) {
+            foregroundOwner = owner
+            if (owner !in owners) start(owner, foreground = true)
+            if (!_state.value.scanning || _state.value.error != null) requestRefresh()
+        } else {
+            if (foregroundOwner == owner) foregroundOwner = null
+            if (owners.remove(owner)) {
+                if (owners.isEmpty()) stopInternal()
+            }
+        }
+    }
+
+    /** Manual refresh/retry: never runs a second concurrent browse. */
+    fun requestRefresh() {
+        if (!_state.value.started) return
+        if (!_state.value.networkAvailable) {
+            // Re-check connectivity; network callback will resume discovery.
+            refreshNetworkAvailability()
+            return
+        }
+        retryJob?.cancel()
+        retryJob = null
+        retryAttempt = 0
+        startNsdBrowse(clear = false)
+    }
+
+    private fun stopInternal() {
+        retryJob?.cancel(); retryJob = null
+        graceJob?.cancel(); graceJob = null
+        stopNsdBrowse()
+        unregisterNetworkCallback()
+        releaseMulticastLock()
+        generation.incrementAndGet()
+        registry.clear()
+        resolveQueue.clear()
+        serviceToHarness.clear()
+        _state.value = LanDiscoveryState(started = false)
+    }
+
+    private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        runCatching {
+            val lock = wifi?.createMulticastLock("xgrass-mdns") ?: return
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            multicastLock = lock
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching { multicastLock?.let { if (it.isHeld) it.release() } }
+        multicastLock = null
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = refreshNetworkAvailability()
+            override fun onLost(network: Network) = refreshNetworkAvailability()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refreshNetworkAvailability()
+        }
+        runCatching { connectivity.registerDefaultNetworkCallback(cb) }
+        networkCallback = cb
+        refreshNetworkAvailability()
+    }
+
+    private fun unregisterNetworkCallback() {
+        networkCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        networkCallback = null
+    }
+
+    private fun refreshNetworkAvailability() {
+        if (!_state.value.started) return
+        val network = connectivity.activeNetwork
+        val caps = if (network != null) connectivity.getNetworkCapabilities(network) else null
+        val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val isLan = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        val label = when {
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "以太网"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "移动网络"
+            else -> ""
+        }
+        val available = hasInternet && isLan
+        val previous = _state.value.networkAvailable
+        if (!available) {
+            if (_state.value.networkAvailable || _state.value.rows.isNotEmpty()) {
+                // New network: invalidate old callbacks, candidates and pending resolutions.
+                generation.incrementAndGet()
+                stopNsdBrowse()
+                registry.clear()
+                resolveQueue.clear()
+                serviceToHarness.clear()
+                resolveState = ResolveState()
+                _state.value = _state.value.copy(
+                    rows = emptyList(),
+                    scanning = false,
+                    networkAvailable = false,
+                    networkLabel = label,
+                    error = null,
+                )
+            }
+            return
+        }
+        if (previous != available || _state.value.networkLabel != label) {
+            // Switching Wi-Fi invalidates old callbacks and restarts fresh discovery.
+            generation.incrementAndGet()
+            stopNsdBrowse()
+            if (previous != available) {
+                registry.clear()
+                resolveQueue.clear()
+                serviceToHarness.clear()
+                resolveState = ResolveState()
+            }
+            _state.value = _state.value.copy(rows = registry.snapshot(), networkAvailable = true, networkLabel = label)
+            startNsdBrowse(clear = previous != available)
+        }
+    }
+
+    private var resolveState = ResolveState()
+
+    private data class ResolveState(val resolving: Boolean = false)
+
+    private fun startNsdBrowse(clear: Boolean) {
+        val gen = generation.incrementAndGet()
+        stopNsdBrowseOnly()
+        resolveState = ResolveState()
+        resolveQueue.clear()
+        if (clear) {
+            registry.clear()
+            serviceToHarness.clear()
+            _state.value = _state.value.copy(rows = emptyList(), everResolved = false)
+        }
+        try {
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    if (generation.get() != gen) return
+                    retryAttempt = 0
+                    _state.value = _state.value.copy(
+                        scanning = true, error = null, permissionDenied = false,
+                        rows = registry.snapshot(),
+                    )
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (generation.get() != gen) return
+                    if (serviceInfo.serviceType?.trimEnd('.') != SERVICE_TYPE.trimEnd('.')) return
+                    resolveQueue.add(serviceInfo to gen.toString())
+                    runNextResolve()
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                    if (generation.get() != gen) return
+                    val id = serviceToHarness.remove(serviceInfo.serviceName)
+                    if (id != null) {
+                        registry.onLost(id, System.currentTimeMillis())
+                        publishRows()
+                        scheduleGraceTick(gen)
+                    }
+                }
+
+                override fun onDiscoveryStopped(serviceType: String) {
+                    if (generation.get() != gen) return
+                    _state.value = _state.value.copy(scanning = false)
+                }
+
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    if (generation.get() != gen) return
+                    handleDiscoveryFailure(gen, discoveryErrorText(errorCode))
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    if (generation.get() != gen) return
+                    // Ignore stop failures; a new session was already requested or stopped.
+                }
+            }
+            discoveryListener = listener
+            nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            _state.value = _state.value.copy(scanning = true, permissionDenied = false)
+        } catch (e: SecurityException) {
+            handleDiscoveryFailure(gen, "缺少局域网发现权限", permissionDenied = true)
+        } catch (e: Throwable) {
+            handleDiscoveryFailure(gen, "局域网发现异常：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun handleDiscoveryFailure(gen: Long, message: String, permissionDenied: Boolean = false) {
+        if (generation.get() != gen) return
+        discoveryListener = null
+        _state.value = _state.value.copy(
+            scanning = false,
+            error = message,
+            permissionDenied = permissionDenied,
+            rows = registry.snapshot(),
+        )
+        if (owners.isEmpty()) return
+        if (!_state.value.networkAvailable) return
+        retryJob?.cancel()
+        val delayMs = minOf(30_000L, 1000L shl minOf(retryAttempt, 5))
+        retryAttempt += 1
+        retryJob = scope.launch {
+            delay(delayMs)
+            if (_state.value.started && _state.value.networkAvailable) startNsdBrowse(clear = false)
+        }
+    }
+
+    private fun discoveryErrorText(errorCode: Int): String = when (errorCode) {
+        0 -> "系统局域网发现服务不可用（错误 0）"
+        1 -> "局域网发现请求被拒绝（错误 1）"
+        3 -> "局域网发现已在运行（错误 3）"
+        else -> "无法启动局域网发现（错误 $errorCode）"
+    }
+
+    private fun stopNsdBrowse() {
+        stopNsdBrowseOnly()
+        resolveState = ResolveState()
+        resolveQueue.clear()
+    }
+
+    private fun stopNsdBrowseOnly() {
+        val listener = discoveryListener ?: return
+        discoveryListener = null
+        runCatching { nsd.stopServiceDiscovery(listener) }
+    }
+
+    private fun runNextResolve() {
+        if (resolveState.resolving) return
+        val next = resolveQueue.poll() ?: return
+        val (info, genText) = next
+        val gen = genText.toLongOrNull() ?: return
+        if (generation.get() != gen) return
+        resolveState = ResolveState(resolving = true)
+        try {
+            nsd.resolveService(info, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    if (gen == generation.get()) {
+                        resolveState = ResolveState()
+                        runNextResolve()
+                    }
+                }
+
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    if (gen == generation.get()) {
+                        handleResolved(serviceInfo)
+                        resolveState = ResolveState()
+                        runNextResolve()
+                    }
+                }
+            })
+        } catch (e: Throwable) {
+            resolveState = ResolveState()
+            if (gen == generation.get()) runNextResolve()
+        }
+    }
+
+    private fun handleResolved(info: NsdServiceInfo) {
+        val attrs = info.attributes ?: emptyMap()
+        val id = attrs["id"]?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        if (id.isEmpty()) return
+        val port = info.port
+        if (port <= 0 || port > 65535) return
+        val name = attrs["name"]?.toString(Charsets.UTF_8)?.trim().orEmpty().ifEmpty { "Xgrass Node" }
+        val ver = attrs["ver"]?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val host = preferredHost(info)
+        if (host.isEmpty()) return
+        serviceToHarness[info.serviceName] = id
+        val accepted = registry.onResolved(id, name, ver, host, port)
+        if (accepted) {
+            _state.value = _state.value.copy(everResolved = true)
+        }
+        publishRows()
+        scheduleGraceTick(generation.get())
+    }
+
+    private fun preferredHost(info: NsdServiceInfo): String {
+        @Suppress("DEPRECATION")
+        val addresses = info.host?.hostAddress?.let { listOf(it) } ?: emptyList()
+        val v4 = ArrayList<String>()
+        for (addr in addresses) {
+            val parsed = runCatching { java.net.InetAddress.getByName(addr) }.getOrNull()
+            if (parsed is Inet4Address && isRoutableIpv4(parsed)) v4.add(parsed.hostAddress.orEmpty())
+        }
+        v4.firstOrNull()?.let { return it }
+        val hostname = info.host?.hostName?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
+        return hostname
+    }
+
+    private fun isRoutableIpv4(ip: Inet4Address): Boolean =
+        !ip.isLoopbackAddress && !ip.isAnyLocalAddress && !ip.isLinkLocalAddress &&
+            !ip.isMulticastAddress && ip.address.last().toInt() and 0xff != 255
+
+    private fun publishRows() {
+        _state.value = _state.value.copy(rows = registry.snapshot())
+    }
+
+    private fun scheduleGraceTick(gen: Long) {
+        graceJob?.cancel()
+        graceJob = scope.launch {
+            delay(5000)
+            if (generation.get() != gen) return@launch
+            registry.tick(System.currentTimeMillis(), 5000)
+            publishRows()
+        }
+    }
+
+    fun dispose() {
+        owners.clear()
+        stopInternal()
+        scope.cancel()
+    }
+
+    companion object {
+        const val SERVICE_TYPE = "_xgrass-harness._tcp.local."
+    }
+}
+
+private fun CoroutineScope.cancel() {
+    (coroutineContext[Job])?.cancel()
+}
+

@@ -139,6 +139,77 @@ pub struct ClaimedKey {
     pub frp_status: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub platform: String,
+    pub device_id: String,
+    pub push_provider: String,
+    pub last_seen: String,
+}
+
+#[derive(Debug)]
+pub enum DeviceError {
+    Conflict,
+    InvalidInput(String),
+    Store(String),
+}
+
+/// Internal recipient row for harness notification fan-out. Never serialized
+/// to API responses.
+#[derive(Debug, Clone)]
+pub struct NotifyRecipient {
+    pub id: String,
+    pub provider: String,
+    pub token: Option<String>,
+    pub token_ciphertext: Option<String>,
+}
+
+pub const MAX_DEVICE_ID_LEN: usize = 128;
+pub const MAX_PUSH_TOKEN_LEN: usize = 4096;
+
+/// Validate a device registration payload before it reaches the store.
+pub fn validate_device_fields(
+    platform: &str,
+    device_id: &str,
+    push_provider: &str,
+    push_token: Option<&str>,
+) -> Result<(), String> {
+    if platform != "android" {
+        return Err("platform must be android".into());
+    }
+    if device_id.is_empty()
+        || device_id.len() > MAX_DEVICE_ID_LEN
+        || !device_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Err("invalid device_id".into());
+    }
+    match push_provider {
+        "fcm" => {
+            let Some(token) = push_token else {
+                return Err("push_token is required when push_provider is fcm".into());
+            };
+            if token.is_empty()
+                || token.len() > MAX_PUSH_TOKEN_LEN
+                || !token
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() && !c.is_ascii_control())
+            {
+                return Err("invalid push_token".into());
+            }
+        }
+        "none" => {
+            if push_token.is_some() {
+                return Err("push_token must be omitted when push_provider is none".into());
+            }
+        }
+        _ => return Err("push_provider must be fcm or none".into()),
+    }
+    Ok(())
+}
+
 /// FRP protocol negotiation + explicit local opt-in sent on authenticated sync.
 #[derive(Debug, Clone, Default)]
 pub struct FrpSyncState {
@@ -1117,6 +1188,229 @@ impl ServerStore {
             harness_name: Some(harness_name),
             frp_status,
         }))
+    }
+
+    // -------------------------------------------------------------- devices
+
+    pub async fn upsert_device(
+        &self,
+        account_id: &str,
+        platform: &str,
+        device_id: &str,
+        push_provider: &str,
+        push_token: Option<&str>,
+    ) -> Result<DeviceInfo, DeviceError> {
+        validate_device_fields(platform, device_id, push_provider, push_token)
+            .map_err(DeviceError::InvalidInput)?;
+        let now = now_utc();
+        for attempt in 1..=TX_MAX_ATTEMPTS {
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT CONVERT(id USING utf8mb4), CONVERT(account_id USING utf8mb4) FROM devices WHERE device_id = ?",
+            )
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| DeviceError::Store("lookup device failed".into()))?;
+            if let Some((id, owner)) = existing {
+                if owner != account_id {
+                    return Err(DeviceError::Conflict);
+                }
+                let ciphertext = match (push_provider, push_token) {
+                    ("fcm", Some(token)) => Some(
+                        encrypt_server_secret(&self.master_key, device_aad(account_id, &id), token)
+                            .map_err(|_| DeviceError::Store("encrypt push token failed".into()))?,
+                    ),
+                    _ => None,
+                };
+                let result = sqlx::query(
+                    "UPDATE devices SET platform = ?, provider = ?, token_ciphertext = ?, last_seen = ? WHERE id = ? AND account_id = ?",
+                )
+                .bind(platform)
+                .bind(push_provider)
+                .bind(ciphertext.as_deref())
+                .bind(&now)
+                .bind(&id)
+                .bind(account_id)
+                .execute(&self.pool)
+                .await;
+                match result {
+                    Ok(_) => {
+                        return Ok(DeviceInfo {
+                            id,
+                            platform: platform.to_string(),
+                            device_id: device_id.to_string(),
+                            push_provider: push_provider.to_string(),
+                            last_seen: now,
+                        })
+                    }
+                    Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
+                        retry_delay(attempt).await;
+                        continue;
+                    }
+                    Err(_) => return Err(DeviceError::Store("update device failed".into())),
+                }
+            }
+            let id = random_id("dev_");
+            let ciphertext = match (push_provider, push_token) {
+                ("fcm", Some(token)) => Some(
+                    encrypt_server_secret(&self.master_key, device_aad(account_id, &id), token)
+                        .map_err(|_| DeviceError::Store("encrypt push token failed".into()))?,
+                ),
+                _ => None,
+            };
+            let result = sqlx::query(
+                "INSERT INTO devices (id, account_id, platform, device_id, provider, token_ciphertext, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(account_id)
+            .bind(platform)
+            .bind(device_id)
+            .bind(push_provider)
+            .bind(ciphertext.as_deref())
+            .bind(&now)
+            .execute(&self.pool)
+            .await;
+            match result {
+                Ok(_) => {
+                    return Ok(DeviceInfo {
+                        id,
+                        platform: platform.to_string(),
+                        device_id: device_id.to_string(),
+                        push_provider: push_provider.to_string(),
+                        last_seen: now,
+                    })
+                }
+                Err(error) if is_duplicate_for(&error, "uq_devices_device_id") => continue,
+                Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
+                    retry_delay(attempt).await;
+                    continue;
+                }
+                Err(_) => return Err(DeviceError::Store("register device failed".into())),
+            }
+        }
+        Err(DeviceError::Store("register device failed".into()))
+    }
+
+    pub async fn list_devices(&self, account_id: &str) -> Result<Vec<DeviceInfo>, String> {
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT CONVERT(id USING utf8mb4), platform, CONVERT(device_id USING utf8mb4), provider, last_seen FROM devices WHERE account_id = ? ORDER BY last_seen DESC, id DESC",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| "list devices failed".to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, platform, device_id, push_provider, last_seen)| DeviceInfo {
+                    id,
+                    platform,
+                    device_id,
+                    push_provider,
+                    last_seen,
+                },
+            )
+            .collect())
+    }
+
+    pub async fn delete_device(&self, account_id: &str, id: &str) -> Result<bool, String> {
+        let changed = sqlx::query("DELETE FROM devices WHERE id = ? AND account_id = ?")
+            .bind(id)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| "delete device failed".to_string())?
+            .rows_affected();
+        Ok(changed > 0)
+    }
+
+    /// Devices belonging to accounts that currently own an active (unrevoked)
+    /// claimed API key for this harness. The list is ordered for determinism.
+    pub async fn harness_notify_recipients(
+        &self,
+        harness_id: &str,
+    ) -> Result<Vec<NotifyRecipient>, String> {
+        let rows: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
+            "SELECT CONVERT(d.id USING utf8mb4), d.provider, d.token_ciphertext, CONVERT(d.account_id USING utf8mb4), CONVERT(d.device_id USING utf8mb4) FROM devices d JOIN users u ON u.id = d.account_id AND u.disabled_at IS NULL WHERE d.platform = 'android' AND EXISTS (SELECT 1 FROM api_keys k WHERE k.harness_id = ? AND k.account_id = d.account_id AND k.revoked_at IS NULL) ORDER BY d.id LIMIT 200",
+        )
+        .bind(harness_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| "list notify recipients failed".to_string())?;
+        let mut recipients = Vec::with_capacity(rows.len());
+        for (id, provider, token_ciphertext, account_id, device_id) in rows {
+            let token = if provider == "fcm" {
+                match token_ciphertext.as_deref() {
+                    Some(ciphertext) => match decrypt_server_secret(
+                        &self.master_key,
+                        device_aad(&account_id, &id),
+                        ciphertext,
+                    ) {
+                        Ok(token) => Some(token),
+                        Err(_) => {
+                            tracing::warn!(
+                                device_id = %device_id,
+                                "stored push token could not be decrypted"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            recipients.push(NotifyRecipient {
+                id,
+                provider,
+                token,
+                token_ciphertext,
+            });
+        }
+        Ok(recipients)
+    }
+
+    /// Record a notify delivery attempt. Returns false for a duplicate
+    /// `(harness_id, event_id, kind)` tuple, which is treated idempotently.
+    pub async fn record_harness_notify(
+        &self,
+        harness_id: &str,
+        kind: &str,
+        event_id: &str,
+    ) -> Result<bool, String> {
+        let result = sqlx::query(
+            "INSERT INTO harness_notify_events (harness_id, kind, event_id, received_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(harness_id)
+        .bind(kind)
+        .bind(event_id)
+        .bind(now_utc())
+        .execute(&self.pool)
+        .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(error) if is_duplicate_for(&error, "PRIMARY") => Ok(false),
+            Err(_) => Err("record notify event failed".to_string()),
+        }
+    }
+
+    /// Remove a device registration only if it still holds the exact token
+    /// ciphertext that the provider reported invalid.
+    pub async fn remove_invalid_device_token(
+        &self,
+        id: &str,
+        token_ciphertext: &str,
+    ) -> Result<bool, String> {
+        let changed = sqlx::query(
+            "DELETE FROM devices WHERE id = ? AND provider = 'fcm' AND token_ciphertext = ?",
+        )
+        .bind(id)
+        .bind(token_ciphertext)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| "remove invalid device token failed".to_string())?
+        .rows_affected();
+        Ok(changed > 0)
     }
 
     // ----------------------------------------------------------------- FRP
@@ -3118,6 +3412,10 @@ fn key_aad(harness_id: &str, key_id: &str) -> String {
     format!("xgrass-server-key-v1:{harness_id}:{key_id}")
 }
 
+fn device_aad(account_id: &str, device_row_id: &str) -> String {
+    format!("xgrass-server-device-v1:{account_id}:{device_row_id}")
+}
+
 fn master_key_path(data_dir: &Path) -> PathBuf {
     if let Ok(value) = std::env::var("XGRASS_SERVER_MASTER_KEY_FILE") {
         if !value.trim().is_empty() {
@@ -3468,6 +3766,27 @@ const CREATE_TABLES: &[&str] = &[
         UNIQUE KEY uq_harness_frp_proxy_name (proxy_name),
         UNIQUE KEY uq_harness_frp_domain (domain),
         CONSTRAINT fk_harness_frp_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS devices (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        account_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        platform VARCHAR(32) NOT NULL,
+        device_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        provider VARCHAR(16) NOT NULL,
+        token_ciphertext MEDIUMTEXT NULL,
+        last_seen VARCHAR(32) NOT NULL,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_devices_device_id (device_id),
+        KEY idx_devices_account (account_id, id),
+        CONSTRAINT fk_devices_account FOREIGN KEY (account_id) REFERENCES users (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS harness_notify_events (
+        harness_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        kind VARCHAR(32) NOT NULL,
+        event_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        received_at VARCHAR(32) NOT NULL,
+        PRIMARY KEY (harness_id, event_id, kind),
+        CONSTRAINT fk_harness_notify_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
 ];
 
@@ -4574,6 +4893,144 @@ mod tests {
             .unwrap();
             assert_eq!(loser_keys.0, 0);
             admin.close().await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires isolated MySQL 8.4"]
+    async fn mysql_devices_upsert_rotation_isolation_notify_and_cleanup() {
+        with_mysql_database(|db| async move {
+            let temp = tempfile::tempdir().unwrap();
+            let store = open_test_store(&db, &temp.path().join("data")).await;
+            let owner = store
+                .create_user("device-owner@example.com", "hash")
+                .await
+                .unwrap();
+            let other = store
+                .create_user("device-other@example.com", "hash")
+                .await
+                .unwrap();
+
+            assert!(validate_device_fields("ios", "d1", "none", None).is_err());
+            assert!(validate_device_fields("android", "d1", "fcm", None).is_err());
+            assert!(validate_device_fields("android", "d1", "none", Some("t")).is_err());
+
+            let first = store
+                .upsert_device(
+                    &owner.id,
+                    "android",
+                    "android-1",
+                    "fcm",
+                    Some("fcm-token-1"),
+                )
+                .await
+                .unwrap();
+            assert!(first.id.starts_with("dev_"));
+            assert_eq!(first.push_provider, "fcm");
+            // Upsert for the same owner rotates provider/token and keeps the row id.
+            let rotated = store
+                .upsert_device(
+                    &owner.id,
+                    "android",
+                    "android-1",
+                    "fcm",
+                    Some("fcm-token-2"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rotated.id, first.id);
+            // Another account cannot take over the same device_id.
+            assert!(matches!(
+                store
+                    .upsert_device(&other.id, "android", "android-1", "none", None)
+                    .await,
+                Err(DeviceError::Conflict)
+            ));
+            let other_device = store
+                .upsert_device(&other.id, "android", "android-2", "none", None)
+                .await
+                .unwrap();
+            assert_eq!(store.list_devices(&owner.id).await.unwrap().len(), 1);
+            assert_eq!(store.list_devices(&other.id).await.unwrap().len(), 1);
+            assert!(!store.delete_device(&other.id, &first.id).await.unwrap());
+            assert_eq!(store.list_devices(&owner.id).await.unwrap().len(), 1);
+
+            // Stored token ciphertext decrypts for authorized notify recipients
+            // only after the account claims an active key for the harness.
+            let (harness, _credential) = enroll(&store, "h_notify_node", "Notify").await.unwrap();
+            store
+                .sync_harness(
+                    &harness,
+                    "h_notify_node",
+                    "Notify",
+                    1,
+                    &[SyncKeyInput {
+                        id: "key_notify".into(),
+                        name: "Notify".into(),
+                        token: Some("xg_notify_token_123".into()),
+                        revoked_at: None,
+                    }],
+                )
+                .await
+                .unwrap();
+            assert!(store
+                .harness_notify_recipients("h_notify_node")
+                .await
+                .unwrap()
+                .is_empty());
+            store
+                .claim_key(&owner.id, "xg_notify_token_123")
+                .await
+                .unwrap();
+            let recipients = store
+                .harness_notify_recipients("h_notify_node")
+                .await
+                .unwrap();
+            assert_eq!(recipients.len(), 1);
+            assert_eq!(recipients[0].id, first.id);
+            assert_eq!(recipients[0].token.as_deref(), Some("fcm-token-2"));
+            let ciphertext = recipients[0].token_ciphertext.clone().unwrap();
+
+            // Duplicate (harness, kind, event) is detected; a different kind is distinct.
+            assert!(store
+                .record_harness_notify("h_notify_node", "chat_done", "evt_1")
+                .await
+                .unwrap());
+            assert!(!store
+                .record_harness_notify("h_notify_node", "chat_done", "evt_1")
+                .await
+                .unwrap());
+            assert!(store
+                .record_harness_notify("h_notify_node", "approval_ask", "evt_1")
+                .await
+                .unwrap());
+
+            // Invalid-token cleanup only removes when the ciphertext still matches.
+            assert!(!store
+                .remove_invalid_device_token(&first.id, "stale-ciphertext")
+                .await
+                .unwrap());
+            assert!(store
+                .remove_invalid_device_token(&first.id, &ciphertext)
+                .await
+                .unwrap());
+            assert!(store
+                .harness_notify_recipients("h_notify_node")
+                .await
+                .unwrap()
+                .is_empty());
+
+            // Owner can delete only their own remaining rows.
+            assert!(!store.delete_device(&other.id, &first.id).await.unwrap());
+            assert!(store
+                .delete_device(&other.id, &other_device.id)
+                .await
+                .unwrap());
+            assert!(!store
+                .delete_device(&other.id, &other_device.id)
+                .await
+                .unwrap());
         })
         .await;
     }

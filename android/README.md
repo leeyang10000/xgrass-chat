@@ -1,0 +1,114 @@
+# Xgrass Chat Android 客户端
+
+原生 Kotlin + Jetpack Compose（`com.xgrass.chat`），对齐 Xgrass 桌面端与 Web 端的连接、聊天、远端设置、任务详情与文件预览。Android 只是第三个远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机运行 `xgrass-harness`、CUA、PTY 或 Apps 运行时。
+
+## 环境与构建
+
+- JDK：17+（本机验证使用 Android Studio 自带 JBR 25，`JAVA_HOME` 指向其安装目录）
+- Android SDK：`compileSdk = 37`，`minSdk = 26`，`targetSdk = 35`；构建工具 36.0.0
+- Gradle：9.6.0（仓库内 Wrapper，`android/gradlew` / `android/gradlew.bat`）
+- Kotlin 2.2.10 + Compose Compiler Gradle Plugin；AGP 9.5.1
+- 依赖：Compose Material3、OkHttp 4.12、Gson 2.11、AndroidX Security Crypto（Keystore + EncryptedSharedPreferences）、Markwon 4.6.2、Media3 ExoPlayer 1.4.1、PDFBox-Android 2.0.27.0、AndroidSVG 1.4
+
+```powershell
+# Windows 示例
+$env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
+cd android
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+# 有模拟器/真机时
+.\gradlew.bat :app:connectedDebugAndroidTest
+```
+
+Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`。
+
+```powershell
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.xgrass.chat/.MainActivity
+```
+
+`local.properties` 中的 `sdk.dir` 是本机路径，不要提交到版本库。
+
+## Server 地址与模拟器
+
+- Release 固定 `https://chat-server.example.com`，Debug 默认 `http://127.0.0.1:3100`。
+- Debug 可在「登录 Server」页面显式覆盖 Server 地址；明文 HTTP 仅允许 Debug 回环（`127.0.0.1` / `localhost`，见 `src/debug/res/xml/network_security_config.xml`）。
+- 模拟器连接本机 Server：`adb reverse tcp:3100 tcp:3100`，然后使用默认 Debug 地址。真实设备请用 HTTPS 或局域网证书受信任的节点。
+- 账号登录/注册以 `client: "android"` 和 `X-Xgrass-Client: android` 获取可撤销 Bearer session，不使用浏览器 Cookie；账号凭据永不发送到节点。
+
+## 连接
+
+### 独立「局域网」分组（仅 Android）
+
+- 进入连接面板即启动 Android NSD / mDNS 持续发现 `_xgrass-harness._tcp.local.`；监听发现/解析/丢失，按设备增量更新，不清空整表。
+- 节点丢失后保留 5 秒宽限；期间重新发现会取消移除。已记住设备在 5 秒后显示「未发现 · 已记住」但不删除 Key；当前已连接节点以实际通信状态为准。
+- 监听默认网络变化：切换 Wi-Fi / 断网会立即作废旧网络候选与迟到回调（generation 失效），恢复网络、返回前台或授权后自动重新发现。可恢复错误按 1/2/4/8/… 退避（上限 30 秒）；关闭面板或退后台释放 NSD 回调、重试任务与 MulticastLock。
+- 扫描只接收广播线索，不发送 API Key，不自动连接或切换节点。同名设备/伪造相同 `harness_id` 的不同主机会被标记「身份异常」并禁止连接或发送密钥。
+- 首次点击：先无凭据校验 TLS（不跳过证书与主机名校验，支持用户逐 origin 信任私有 CA 证书），再输入掩码 `xg_` API Key；仅当 `/api/meta` 鉴权、`protocol_version == 1` 且 `harness_id` 匹配后才切换连接。失败或取消保留原连接；取消清空输入；目标消失时暂停提交，不把输入转交其他设备。
+- 默认勾选「记住此设备」：绑定保存 `harness_id + HTTPS host + port + 证书信任`，Key 经 Android Keystore 加密保存；再次点击同一可信目标直接验证并连接。主机、端口或信任关系变化时必须重新确认并输入 Key，禁止自动把旧 Key 发往新目标。未勾选只用于当前连接。
+- 401：仅清除该绑定的失效 Key，行标记「需重新输入」并弹出空白重填框；若当前连接因此失效则停止旧流并回到连接面板。403 显示权限不足并允许更换。超时/离线/证书/身份/协议失败不清除原凭据，不静默尝试其他来源。
+- 更多菜单：更换 API Key（验证成功前保留原有效记录）、忘记此设备（确认后仅删除本机 LAN 绑定与密钥；若正在使用则断开；不撤销节点 Key，不影响手填与 Server 记录）。
+
+### 手填直连与 Server 已认领节点
+
+- 手填直连：名称、HTTPS 节点地址、Key；仅连接信任节点，成功后保存到加密存储，支持删除（不影响 LAN/Server）。
+- 账号认领：`GET /v1/keys`、`POST /v1/keys/claim`；点击已认领节点自动选址：先共享同一发现会话等待局域网候选并先用无凭据 TLS 校验，再发送账号节点 Key 校验 `/api/meta`；局域网不可达时回退到 `/v1/keys` 返回的 `frp_endpoint`（仅接受 `https://<label>.nodes.example.com`，无需手机运行 frpc）。证书、身份、协议或鉴权失败立即停止，不会静默尝试其他来源。界面显示「扫描中」「正在通过 FRP 连接」「重新连接中」「无可用地址」等原因。
+- FRP 前提：Server 已为该节点发布有效 FRP 端点（部署默认关闭，客户端不会开启生产隧道）；节点需开启 LAN + TLS 才会通过 mDNS 广播。
+- 退出账号：注销当前会话并尽力解绑本设备通知；正在使用的账号节点连接会断开，独立 LAN 与手填连接不受影响。Server 会话 401 同样清理账号状态。
+
+## 聊天
+
+- 单列对话：连接 `/api/events` 后缓冲 SSE，加载 `/api/history`，再归并 `live-snapshot` 与增量；`beforeSeq` 翻页加载更早消息。断线按 500ms→10s 上限退避重连，`onReconnected` 先重新加载历史校准；节点 401/403 停止重试并区分账号/节点错误。
+- 发送 `POST /api/chat`（`{text, attachments:[{name,data:base64}], mentions, now, plan}`），处理 HTTP 200 的 `ok:false`；系统文件选择器读取 `content://` 附件（单个上限 20 MiB），只发送文件名与 base64，不发送手机路径。
+- 忙时发送按节点设置「排队（本地队列，回复结束后自动发送）」或「立即插话（`/api/steer`）」；支持停止 `/api/abort`、压缩 `/api/compact`、计划模式 `/api/mode`、审批 `/api/approval`、提问 `/api/question`（含取消）、计划审核 `/api/plan-review`。写请求不自动重试。
+- 顶部显示节点名与流状态；点击节点名打开连接面板，齿轮进入设置。上下文占用显示在输入区下方；空态提供示例提示；麦克风仅在系统语音识别可用时显示。
+- 任务卡、任务报告卡与输入框上方任务列表面板共用同一个只读任务详情；切换节点/退出会递增 generation、取消旧作用域与 HTTP/SSE、清理草稿、历史、弹窗、队列与预览缓存，并丢弃迟到响应。
+
+## 设置（10 个远端分区 + 本机后台提醒）
+
+设置目录顶部显示当前节点；二级页标注「正在配置：<节点>」并提示远端设置影响使用同一节点的其他客户端。每个分区独立加载、报错、重试；只提交改动字段；切换节点立即丢弃旧页与迟到响应；表单有未保存更改时返回会确认放弃；密钥只显示是否已配置，留空不覆盖，清除/删除/扩大权限需确认。
+
+1. **外观**：主题、六套配色、中英文、字号；连接后以节点 `/api/appearance` 为准并乐观预览，失败回滚；未连接仅写本机偏好，不自动写回新节点。
+2. **模型**：`/api/providers` 列表与自定义提供商增改删、API Key 更新、模型增删/获取（`/api/models/list`）、上下文窗口、当前模型（`/api/providers/select`）、推理等级（`/api/settings`）、子任务模型（`/api/providers/worker-models`）、节点工作目录（`/api/settings`）；环境变量检测（`/api/env-status`）。
+3. **搜索**：提供商（关闭/博查/Brave/DeepSeek/DuckDuckGo）、模式、密钥保存与明确清除（`/api/settings`）。
+4. **通用**：忙时发送、派发后行为、串并行、异常恢复、中断策略、图片处理、过程详略/折叠时机/回复范围走 `/api/appearance`；权限（放宽需确认）与上下文上限走 `/api/settings`。隐藏桌面自启与截图快捷键。
+5. **浏览器 / 桌面**：展示节点状态、受限原因；启用/审批策略/无头/引擎路径/登录持久化走 `/api/settings`，清理资料 `/api/browser-profile/clear`，CUA 检查与撤销授权 `/api/cua/check`、`/api/cua/revoke`；系统输入等更高权限操作二次确认。
+6. **代理**：校验并保存节点 `httpProxy`，明确清空恢复直连；不修改手机网络。
+7. **技能 / MCP**：通过 `/api/meta` 读取 `/api/skills`、`/api/skills/toggle` 创建/切换工作区技能；内置与应用来源只读；MCP 支持 stdio/HTTP/SSE 表单、参数、环境变量、请求头、增改、启停、删除（`/api/mcp`、`/api/mcp/toggle`、`DELETE /api/mcp/{name}`）；应用来源只读；不打开节点远端目录。
+8. **后台提醒**：本机开关、权限请求、渠道说明、系统通知设置入口；不写节点设置。
+9. **关于**：实际 APK 版本/包名/构建类型、Server 地址、节点协议与模型信息。
+
+## 任务详情
+
+- 入口：聊天中的任务卡（`TaskCard`）、任务报告卡（`TaskReportCard`）、输入区上方可折叠任务列表；均打开同一个 `TaskDetailScreen(taskId)`。
+- 只使用 `GET /api/tasks/{taskId}/preview`，解析 `task/subAgent/class/messages/summary/pendingQuestion`；不展示或保存 class 系统提示与技能原文。清单取最近一次有效非空 `todo_write` 结果（不假设 `latestTodos` 字段）。
+- 只读；不提供删除/重跑/中断。实时事件复用主聊天唯一 SSE：按 generation 与 `agent.taskId`（报告按 `task_id`）过滤 `subagent`/`subagent-settled`/`subagent-summary`/`subagent-report`，处理文本/推理/tool/retry/等待回答/工作区变更/结束；初次加载期间缓冲增量，结束/重连/回前台重新拉取校准；关闭只取消详情订阅，不影响主聊天流。
+- 加载、空记录、失败重试、404 已删除、403 权限不足、未知状态均有明确文案；同一 `taskId` 在不同节点/代次不复用状态。返回聊天保留滚动位置、草稿与附件。
+
+## 文件预览
+
+统一 `PreviewSource`（本地 `content://`、当前节点受控路径、内嵌文本、外部 HTTPS 图片）与全屏 `FilePreviewScreen`，覆盖待发送附件、历史附件、助手交付文件、计划与审核卡、任务详情/报告文件。
+
+- **图片**：PNG/JPEG/GIF/WebP/BMP/SVG/AVIF/ICO；ImageDecoder 按需降采样（低内存设备更低）、EXIF 方向、GIF/WebP 动图、双指缩放/平移/双击/复位；SVG 用 AndroidSVG 本地渲染，不执行脚本、不加载外部资源。
+- **音视频**：Media3 ExoPlayer + `ProgressiveMediaSource`（不解析 HLS 等跨地址播放列表），节点文件经 OkHttp 流式请求支持 `Range/206`，仅向当前节点 origin 附加 Bearer，拒绝重定向；音频不显示画面区；播放/暂停/进度/时长/全屏；不支持编码明确提示；退出或切节点释放播放器。
+- **PDF**：`PdfRenderer` 连续滚动、页码跳转、缩放、缩略图与目录导航/无目录提示；前 300 页按需渲染，正文单页 ≤16MP、缩略图 ≤2MP，低内存设备更低；加密/损坏/空文档分别提示；目录由 PDFBox-Android 读取。
+- **Word `.docx`**：本地安全 OOXML 解析（标题层级、段落、列表、表格、内嵌图片；流式 LazyColumn）。
+- **Excel `.xlsx`**：本地解析（多工作表切换、行列号、双向滚动、共享字符串、数值/日期格式、公式缓存值；每表最多 200 行 × 80 列并提示截断；不执行公式/外部连接）。
+- **PowerPoint `.pptx`**：本地解析（演示顺序、页码、文字、嵌入图片、空页提示；最多 300 页、每页 8 张图片）。
+- **文本与代码**：等宽、选择复制、轻量语法高亮、长行滚动；Markdown（Markwon GFM 子集）与 HTML（清洗脚本/表单/远程引用后的静态排版）支持预览/源码双模式；超过 40,000 字符明确截断提示，另存保留原文件。
+- **不支持类型**（ZIP、旧版 `.doc/.xls/.ppt`、未知二进制等）：显示文件名/格式/大小，不渲染乱码；仅在用户明确操作后通过系统文件选择器「另存为」，或经 FileProvider 临时只读 URI「用其他应用打开」，不自动打开/安装/执行。
+- **安全与限制**：`GET /api/attachment?path=<编码路径>` 只附加到当前节点 Bearer，不跟随跳转；下载写入按账号/节点/代次/文件 hash 隔离的应用私有缓存；文档与文本 64 MiB 限制（先检查已知大小、未知大小边读边计数），媒体不受该限制；切节点/退出清理缓存；预览待发送附件不上传；外部图片不带任何节点/账号凭据。
+
+## 通知
+
+- 本地三层渠道：回复完成、提醒到期、等待审批，可独立开关；Android 13+ 在后台提醒页请求 `POST_NOTIFICATIONS`，拒绝权限不阻塞聊天与连接。
+- 聊天已聚焦（前台且未被全屏浮层覆盖）时抑制本地通知；同一节点同一事件 ID 去重（SSE 与推送共用内存表）。点击通知先检查当前账号与节点：同节点回到对话；跨节点/未连接仅打开连接面板并要求先验证连接，绝不直接批准任何操作。
+- 可选前台服务（用户主动开启「后台保持通知连接」）：`dataSync` 类型，遵守 Android 15 超时；仅保持当前进程 SSE，仅连接期间接收提醒，不承诺用户强行停止应用后的送达。
+- 远端推送：无 Google 服务/未配置 FCM 时注册 `push_provider: "none"` 并降级为本地 SSE/前台服务；Server 支持可替换 FCM HTTP v1 发送器，凭据仅来自运行环境，不写入数据库；本客户端构建不包含 Google 私有配置。
+- 测试入口/说明：Debug Server `/v1/devices` 可查看本设备注册；真实 FCM 需要测试项目、已登记且启用通知的节点与支持 GMS 的设备，本仓库测试替身通过不等于真实送达。
+
+## 测试与已知限制
+
+- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`ConnectionStoreTest`、`OfficeParsersTest`（51 个，0 失败）。
+- `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过。
+- 真机/模拟器上的 NSD 发现、局域网私有 CA、真实 FRP 隧道、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；未配置环境时仅在交接报告中标注未验证，不视为通过。
+- 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

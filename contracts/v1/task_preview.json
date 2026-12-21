@@ -1,0 +1,106 @@
+{
+  "task": {
+    "id": 42,
+    "classId": 1,
+    "subAgentId": 2,
+    "task": "汇总周报，保留来源链接。",
+    "status": "running",
+    "sessionId": "s1",
+    "createdAt": "2026-01-01T09:00:00Z",
+    "updatedAt": "2026-01-01T09:02:00Z"
+  },
+  "subAgent": {
+    "id": 2,
+    "classId": 1,
+    "name": "资料整理助手",
+    "status": "working",
+    "createdAt": "2026-01-01T09:00:00Z",
+    "updatedAt": "2026-01-01T09:02:00Z"
+  },
+  "class": {
+    "id": 1,
+    "name": "文档整理",
+    "description": "整理文档",
+    "systemPrompt": "<redacted-class-prompt>",
+    "mcp": [],
+    "tools": [],
+    "skills": [
+      {
+        "name": "example",
+        "description": "example skill",
+        "content": "<redacted-skill-content>"
+      }
+    ],
+    "createdAt": "2026-01-01T00:00:00Z",
+    "updatedAt": "2026-01-01T00:00:00Z"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "text": "汇总周报",
+      "timestamp": 1000
+    },
+    {
+      "role": "assistant",
+      "text": "正在整理",
+      "thinking": "先读记录",
+      "timestamp": 2000,
+      "tools": [
+        {
+          "id": "t1",
+          "name": "todo_write",
+          "args": {},
+          "content": "ok",
+          "details": {
+            "todos": [
+              {
+                "id": "1",
+                "content": "读取记录",
+                "status": "completed"
+              },
+              {
+                "id": "2",
+                "content": "合并重复条目",
+                "status": "pending"
+              }
+            ]
+          }
+        }
+      ],
+      "stopReason": "stop"
+    }
+  ],
+  "summary": {
+    "title": "汇总结果",
+    "summary": "已合并三份记录。[1]",
+    "files": [
+      {
+        "path": "/workspace/汇总.md",
+        "description": "合并结果"
+      }
+    ],
+    "citations": [
+      {
+        "index": 1,
+        "url": "https://example.test"
+      }
+    ]
+  },
+  "pendingQuestion": {
+    "requestId": "req_1",
+    "questions": [
+      {
+        "id": "q1",
+        "question": "保留原始日期格式吗？",
+        "options": [
+          {
+            "label": "保留"
+          },
+          {
+            "label": "标准化"
+          }
+        ]
+      }
+    ]
+  }
+}

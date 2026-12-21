@@ -93,6 +93,17 @@ npm run tauri dev
 
 桌面端带系统托盘：左键托盘图标显示/隐藏窗口，右键菜单可显示窗口或退出；关闭窗口时隐藏到托盘而不是退出。macOS 关窗口后 Dock 图标也去掉，只留菜单栏托盘，从托盘再次打开时 Dock 图标恢复。debug 与 release 都使用 Windows GUI subsystem，不显示控制台黑框。
 
+## Android 原生客户端
+
+`android/` 是独立的 Kotlin + Jetpack Compose 模块（`com.xgrass.chat`，minSdk 26 / targetSdk 35），支持独立局域网发现与可信设备记忆、手填直连、Server 账号与已认领节点（LAN 优先 / FRP 回退）、单列聊天与审批/提问/计划、10 个远端设置分区、只读任务详情、应用内图片/音视频/PDF/Office/文本预览以及本地通知 / 可选前台服务 / 可选 FCM。
+
+```bash
+cd android
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
+
+Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。完整说明见 [`android/README.md`](android/README.md)。
+
 ## 桌面安装包
 
 本机打包前先安装依赖：

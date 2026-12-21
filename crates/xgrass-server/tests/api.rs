@@ -1571,6 +1571,68 @@ fn contract_fixtures_match_server_wire_shapes() {
     let status = load("frp_status_response.json");
     assert_eq!(status["ready"], false);
     assert_eq!(status["status"], "connecting");
+
+    // Mobile devices + harness notify contract fixtures.
+    use xgrass_server::api::{
+        validate_device_request, validate_notify_request, DeviceDeleteResponse, DeviceListResponse,
+        DeviceRegisterRequest, DeviceResponse, NotifyRequest, NotifyResponse,
+    };
+    use xgrass_server::push::NotifyKind;
+    let register: DeviceRegisterRequest =
+        serde_json::from_value(load("devices_register_request.json")).unwrap();
+    validate_device_request(&register).unwrap();
+    assert_eq!(register.platform, "android");
+    assert_eq!(register.push_provider, "fcm");
+    assert!(register.push_token.is_some());
+    let register_response_value = load("devices_register_response.json");
+    let register_response: DeviceResponse =
+        serde_json::from_value(register_response_value.clone()).unwrap();
+    assert_eq!(register_response.device.platform, "android");
+    assert_eq!(register_response.device.push_provider, "fcm");
+    assert_eq!(
+        serde_json::to_value(&register_response).unwrap(),
+        register_response_value
+    );
+    let list_value = load("devices_list_response.json");
+    let list: DeviceListResponse = serde_json::from_value(list_value.clone()).unwrap();
+    assert_eq!(list.devices.len(), 2);
+    assert!(list.devices.iter().any(|d| d.push_provider == "none"));
+    assert_eq!(serde_json::to_value(&list).unwrap(), list_value);
+    let list_text = list_value.to_string();
+    assert!(!list_text.contains("push_token"));
+    assert!(!list_text.contains("token_ciphertext"));
+    let delete: DeviceDeleteResponse =
+        serde_json::from_value(load("devices_delete_response.json")).unwrap();
+    assert!(delete.ok && delete.deleted);
+
+    let notify_value = load("harness_notify_request.json");
+    let notify: NotifyRequest = serde_json::from_value(notify_value.clone()).unwrap();
+    assert_eq!(
+        validate_notify_request(&notify, &notify.harness_id),
+        Ok(NotifyKind::ChatDone)
+    );
+    assert_eq!(serde_json::to_value(&notify).unwrap(), notify_value);
+    let notify_response_value = load("harness_notify_response.json");
+    let notify_response: NotifyResponse =
+        serde_json::from_value(notify_response_value.clone()).unwrap();
+    assert!(notify_response.ok && notify_response.accepted && !notify_response.duplicate);
+    assert_eq!(
+        serde_json::to_value(&notify_response).unwrap(),
+        notify_response_value
+    );
+    let duplicate_value = load("harness_notify_duplicate_response.json");
+    let duplicate: NotifyResponse = serde_json::from_value(duplicate_value.clone()).unwrap();
+    assert!(duplicate.ok && !duplicate.accepted && duplicate.duplicate);
+    assert_eq!(serde_json::to_value(&duplicate).unwrap(), duplicate_value);
+    for name in ["error_device_conflict.json", "error_invalid_input.json"] {
+        let error = load(name);
+        assert!(error["code"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+        assert!(error["message"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+    }
 }
 
 async fn run_cli(label: &str, args: Vec<String>, envs: Vec<(&str, &str)>) -> std::process::Output {
@@ -1769,4 +1831,370 @@ async fn cli_missing_or_invalid_database_url_fails_without_creating_secrets() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("xgrass-server"), "{label}: {stdout}");
     }
+}
+
+struct FailingTestPushSender;
+
+impl xgrass_server::push::PushSender for FailingTestPushSender {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn send<'a>(
+        &'a self,
+        _token: &'a str,
+        _message: xgrass_server::push::PushMessage<'a>,
+    ) -> xgrass_server::push::BoxFuture<'a, xgrass_server::push::PushResult> {
+        Box::pin(async { xgrass_server::push::PushResult::Failed("mock push failure".into()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_android_session_devices_and_harness_notify_flow() {
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            ServerStore::open_url(db.url(), &temp.path().join("server-data"))
+                .await
+                .unwrap(),
+        );
+        let server = start_server_with_store(
+            ServerOptions {
+                port: Some(0),
+                ui_dir: None,
+                frp: Some(FrpServerConfig::default()),
+                push_sender: Some(Arc::new(FailingTestPushSender)),
+                ..Default::default()
+            },
+            store,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
+        let invite = server
+            .state
+            .store
+            .create_invite(None, 4, None, Some("android"))
+            .await
+            .unwrap();
+
+        // Android body client yields the desktop-style Bearer session, no cookies.
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({
+                "email": "android-a@example.com",
+                "password": "password-android-123",
+                "invite_code": invite.code,
+                "client": "android"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get_all("set-cookie").iter().count(), 0);
+        let reg_a = body(response).await;
+        assert_eq!(reg_a["token_kind"], "session");
+        assert!(reg_a["token"].as_str().unwrap().starts_with("xs_"));
+        assert!(reg_a["session_id"].is_string());
+        assert!(reg_a["expires_at"].is_string());
+        let token_a = reg_a["token"].as_str().unwrap().to_string();
+
+        // Header X-Xgrass-Client: android behaves like desktop login too.
+        let response = http
+            .post(format!("{base}/v1/auth/login"))
+            .header("X-Xgrass-Client", "android")
+            .json(&json!({
+                "email": "android-a@example.com",
+                "password": "password-android-123"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers().get_all("set-cookie").iter().count(), 0);
+        assert_eq!(body(response).await["token_kind"], "session");
+
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({
+                "email": "android-b@example.com",
+                "password": "password-android-456",
+                "invite_code": invite.code,
+                "client": "android"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let token_b = body(response).await["token"].as_str().unwrap().to_string();
+
+        // Device registration/upsert/list/delete with strict fields.
+        let response = http
+            .post(format!("{base}/v1/devices"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "platform": "android",
+                "device_id": "android-device-a",
+                "push_provider": "fcm",
+                "push_token": "fcm-token-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let device_text = response.text().await.unwrap();
+        assert!(!device_text.contains("fcm-token-1"));
+        assert!(!device_text.contains("push_token"));
+        let device_a: Value = serde_json::from_str(&device_text).unwrap();
+        let device_a_id = device_a["device"]["id"].as_str().unwrap().to_string();
+
+        let response = http
+            .post(format!("{base}/v1/devices"))
+            .bearer_auth(&token_b)
+            .json(&json!({
+                "platform": "android",
+                "device_id": "android-device-b",
+                "push_provider": "none"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let device_b: Value = body(response).await;
+        let device_b_id = device_b["device"]["id"].as_str().unwrap().to_string();
+
+        let response = http
+            .post(format!("{base}/v1/devices"))
+            .bearer_auth(&token_b)
+            .json(&json!({
+                "platform": "android",
+                "device_id": "android-device-a",
+                "push_provider": "none"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(body(response).await["code"], "device_conflict");
+
+        // Unknown fields and PAT callers are rejected.
+        let response = http
+            .post(format!("{base}/v1/devices"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "platform": "android",
+                "device_id": "android-device-x",
+                "push_provider": "none",
+                "extra": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "invalid_input");
+        let response = http
+            .post(format!("{base}/v1/auth/tokens"))
+            .bearer_auth(&token_a)
+            .json(&json!({"name": "android pat", "scopes": ["keys:read"]}))
+            .send()
+            .await
+            .unwrap();
+        let pat = body(response).await["token"].as_str().unwrap().to_string();
+        let response = http
+            .get(format!("{base}/v1/devices"))
+            .bearer_auth(&pat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(body(response).await["code"], "insufficient_scope");
+
+        // Lists and deletes are account-isolated without leaking tokens.
+        let response = http
+            .get(format!("{base}/v1/devices"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let list_text = response.text().await.unwrap();
+        assert!(!list_text.contains("fcm-token-1"));
+        let list_a: Value = serde_json::from_str(&list_text).unwrap();
+        assert_eq!(list_a["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(list_a["devices"][0]["id"], device_a_id.as_str());
+        let response = http
+            .delete(format!("{base}/v1/devices/{device_b_id}"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["deleted"], false);
+        let response = http
+            .get(format!("{base}/v1/devices"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["devices"].as_array().unwrap().len(), 1);
+
+        // Token rotation updates the existing row id.
+        let response = http
+            .post(format!("{base}/v1/devices"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "platform": "android",
+                "device_id": "android-device-a",
+                "push_provider": "fcm",
+                "push_token": "fcm-token-2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["device"]["id"], device_a_id.as_str());
+        let response = http
+            .delete(format!("{base}/v1/devices/{device_a_id}"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body(response).await["deleted"], true);
+        // Re-register for notify fan-out.
+        let response = http
+            .post(format!("{base}/v1/devices"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "platform": "android",
+                "device_id": "android-device-a",
+                "push_provider": "fcm",
+                "push_token": "fcm-token-3"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        // Enroll harness through the account session and claim its key.
+        let response = http
+            .post(format!("{base}/v1/harness/login"))
+            .bearer_auth(&token_a)
+            .json(&json!({"harness_id": "h_notify_http", "name": "Notify HTTP"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let harness_credential = body(response).await["device_credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let key_token = "xg_notify_http_key_123456";
+        let response = http
+            .post(format!("{base}/v1/harness/sync"))
+            .bearer_auth(&harness_credential)
+            .json(&json!({
+                "harness_id": "h_notify_http",
+                "name": "Notify HTTP",
+                "revision": 1,
+                "keys": [{"id": "key_1", "name": "Default", "token": key_token, "revoked_at": null}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token_a)
+            .json(&json!({"api_key": key_token}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        // Notify auth, strict envelope, mismatch and duplicate handling.
+        let notify_url = format!("{base}/v1/harness/notify");
+        let response = http
+            .post(&notify_url)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_notify_http", "event_id": "evt_1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&token_a)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_notify_http", "event_id": "evt_1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&harness_credential)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_notify_http", "event_id": "evt_1", "text": "secret"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(body(response).await["code"], "invalid_input");
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&harness_credential)
+            .json(&json!({"kind": "chat", "harness_id": "h_notify_http", "event_id": "evt_1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&harness_credential)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_wrong", "event_id": "evt_1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&harness_credential)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_notify_http", "event_id": ""}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+
+        // Push failure is counted but never breaks the accepted response.
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&harness_credential)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_notify_http", "event_id": "evt_1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let first = body(response).await;
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["accepted"], true);
+        assert_eq!(first["duplicate"], false);
+        assert_eq!(first["recipients"], 1);
+        assert_eq!(first["pushed"], 0);
+        assert_eq!(first["failed"], 1);
+
+        let response = http
+            .post(&notify_url)
+            .bearer_auth(&harness_credential)
+            .json(&json!({"kind": "chat_done", "harness_id": "h_notify_http", "event_id": "evt_1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let duplicate = body(response).await;
+        assert_eq!(duplicate["accepted"], false);
+        assert_eq!(duplicate["duplicate"], true);
+        assert_eq!(duplicate["recipients"], 0);
+
+        server.stop().await;
+    })
+    .await;
 }

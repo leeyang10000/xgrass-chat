@@ -41,6 +41,9 @@ pub struct ServerState {
     /// configured dev/browser origins). Same-origin browser requests are also
     /// accepted by matching the Host header.
     pub allowed_origins: Arc<Vec<String>>,
+    /// Replaceable mobile push transport; disabled by default without runtime
+    /// FCM environment credentials.
+    pub push: Arc<dyn crate::push::PushSender>,
 }
 
 pub fn admin_hosts_from_env() -> Vec<String> {
@@ -93,6 +96,7 @@ impl ServerState {
             admin_dir: crate::default_admin_dir(),
             admin_hosts: Arc::new(admin_hosts_from_env()),
             allowed_origins: Arc::new(allowed_origins_from_env()),
+            push: crate::push::sender_from_env(),
         }
     }
 }

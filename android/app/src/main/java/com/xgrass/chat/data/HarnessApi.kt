@@ -1,0 +1,550 @@
+package com.xgrass.chat.data
+
+import java.util.Base64
+import com.google.gson.JsonObject
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okio.Buffer
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+data class AttachmentResult(val bytes: ByteArray, val contentType: String, val contentLength: Long = -1)
+
+/** Node data-plane client bound to one origin, token and trust configuration. */
+class HarnessApi(
+    val origin: String,
+    private val token: String?,
+    private val pinnedCertPem: String? = null,
+    private val allowLoopbackHttp: Boolean = false,
+) {
+    private val httpUrl: HttpUrl = normalizeOrigin(origin, allowLoopbackHttp)
+    private val baseOrigin = httpUrl.newBuilder().encodedPath("/").build().toString().trimEnd('/')
+
+    /** Read client (GET/SSE/streaming); safe to retry stale pooled connections. */
+    val okHttpClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = true) }
+    /** Write client: never automatically retries writes after connection failures. */
+    private val writeClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = false) }
+
+    fun client(): OkHttpClient = okHttpClient
+
+    private fun buildClient(caPem: String?, retryConnection: Boolean): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(retryConnection)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+        if (!caPem.isNullOrBlank()) {
+            val trust = trustManagerForPem(caPem)
+            val ssl = SSLContext.getInstance("TLS")
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            kmf.init(null, null)
+            ssl.init(kmf.keyManagers, arrayOf<TrustManager>(trust), SecureRandom())
+            builder.sslSocketFactory(ssl.socketFactory as SSLSocketFactory, trust)
+        }
+        // Defense in depth: never attach node credentials to a foreign origin.
+        builder.addInterceptor { chain ->
+            val request = chain.request()
+            val sameOrigin = request.url.scheme == httpUrl.scheme &&
+                request.url.host == httpUrl.host && request.url.port == httpUrl.port
+            val authed = if (token != null && sameOrigin && request.header("Authorization") == null) {
+                request.newBuilder().header("Authorization", "Bearer $token").build()
+            } else request
+            chain.proceed(authed)
+        }
+        return builder.build()
+    }
+
+    private fun urlFor(path: String): HttpUrl {
+        if (path.startsWith("http://") || path.startsWith("https://") || path.startsWith("//")) {
+            throw HarnessError("节点请求只接受受控的相对 API 路径", code = "invalid_node_url")
+        }
+        val normalized = if (path.startsWith("/")) path else "/$path"
+        return (baseOrigin + normalized).toHttpUrlOrNull()
+            ?: throw HarnessError("节点地址无效", code = "invalid_node_url")
+    }
+
+    suspend fun getJson(path: String): JsonObject? = requestJson("GET", path)
+
+    suspend fun postJson(path: String, body: JsonObject = JsonObject()): JsonObject? =
+        requestJson("POST", path, body)
+
+    suspend fun requestJson(
+        method: String,
+        path: String,
+        body: JsonObject? = null,
+        tokenOverride: String? = null,
+    ): JsonObject? {
+        val url = urlFor(path)
+        val builder = Request.Builder().url(url).header("Accept", "application/json")
+        if (tokenOverride != null) builder.header("Authorization", "Bearer $tokenOverride")
+        val requestBody = when {
+            body != null -> body.toString().toRequestBody(JSON_MEDIA)
+            method == "POST" || method == "PUT" || method == "PATCH" -> JsonObject().toString().toRequestBody(JSON_MEDIA)
+            else -> null
+        }
+        val request = builder.method(method, requestBody).build()
+        val response = try {
+            val client = if (method == "GET" || method == "HEAD") okHttpClient else writeClient
+            awaitCall(client.newCall(request))
+        } catch (e: IOException) {
+            throw networkError(e)
+        }
+        response.use { resp ->
+            val text = try {
+                resp.body?.string().orEmpty()
+            } catch (e: IOException) {
+                throw networkError(e)
+            }
+            if (!resp.isSuccessful) throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+            if (text.isBlank()) return null
+            return Json.parseObject(text)
+                ?: throw HarnessError("节点返回了无法解析的 JSON", status = resp.code, code = "invalid_response")
+        }
+    }
+
+    suspend fun fetchMeta(): NodeMeta {
+        val payload = requestJson("GET", "/api/meta")
+            ?: throw HarnessError("节点 meta 响应无效", code = "invalid_meta")
+        return validateMeta(payload)
+    }
+
+    suspend fun fetchAttachment(path: String): AttachmentResult = withContext(Dispatchers.IO) {
+        val response = try {
+            val request = Request.Builder()
+                .url(urlFor("/api/attachment?path=${encodeUrlComponent(path)}"))
+                .header("Accept", "*/*")
+                .build()
+            okHttpClient.newCall(request).execute()
+        } catch (e: IOException) {
+            throw networkError(e)
+        }
+        response.use { resp ->
+            if (!resp.isSuccessful) {
+                val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+            }
+            val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body")
+            val declared = body.contentLength()
+            if (declared > MAX_DOCUMENT_BYTES) {
+                throw HarnessError("文件过大，超过 64 MiB 限制", code = "too_large")
+            }
+            val out = java.io.ByteArrayOutputStream(if (declared in 1..MAX_DOCUMENT_BYTES) declared.toInt() else 8192)
+            val buffer = ByteArray(16 * 1024)
+            var total = 0L
+            body.byteStream().use { input ->
+                while (true) {
+                    if (!coroutineContext.isActive) throw HarnessError("请求已取消", code = "aborted", aborted = true)
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_DOCUMENT_BYTES) {
+                        throw HarnessError("文件过大，超过 64 MiB 限制", code = "too_large")
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
+            AttachmentResult(
+                out.toByteArray(),
+                resp.header("Content-Type") ?: "application/octet-stream",
+                if (declared >= 0) declared else total,
+            )
+        }
+    }
+
+    suspend fun downloadToFile(path: String, destination: File, maxBytes: Long = MAX_DOCUMENT_BYTES): Long =
+        withContext(Dispatchers.IO) {
+            val response = try {
+                val request = Request.Builder()
+                    .url(urlFor("/api/attachment?path=${encodeUrlComponent(path)}"))
+                    .header("Accept", "*/*")
+                    .build()
+                okHttpClient.newCall(request).execute()
+            } catch (e: IOException) {
+                throw networkError(e)
+            }
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                    throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+                }
+                val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body")
+                if (body.contentLength() > maxBytes) throw HarnessError("文件过大", code = "too_large")
+                destination.parentFile?.mkdirs()
+                var total = 0L
+                val buffer = ByteArray(16 * 1024)
+                destination.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            if (!coroutineContext.isActive) {
+                                destination.delete()
+                                throw HarnessError("请求已取消", code = "aborted", aborted = true)
+                            }
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                destination.delete()
+                                throw HarnessError("文件过大", code = "too_large")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+                total
+            }
+        }
+
+    fun mediaUrl(path: String): String = "/api/attachment?path=${encodeUrlComponent(path)}"
+
+    /**
+     * Subscribe to /api/events on this node. Reconnects with capped backoff;
+     * 401/403 stop retrying and are reported through status. The callback
+     * receives parsed ChatEvents and status strings: open/reconnecting/unauthorized/forbidden/closed.
+     */
+    fun subscribeEvents(
+        scope: CoroutineScope,
+        backoffMs: LongArray = longArrayOf(500, 1000, 2000, 4000, 8000, 10000),
+        onReconnected: suspend () -> Unit = {},
+        onStatus: (String) -> Unit = {},
+        onEvent: suspend (ChatEvent) -> Unit,
+    ): Job = scope.launch(Dispatchers.IO) {
+        var attempt = 0
+        var everOpened = false
+        while (isActive) {
+            val call = okHttpClient.newCall(
+                Request.Builder()
+                    .url(urlFor("/api/events"))
+                    .header("Accept", "text/event-stream")
+                    .build(),
+            )
+            var reconnect = true
+            try {
+                val response = awaitCall(call)
+                response.use { resp ->
+                    when {
+                        resp.code == 401 -> {
+                            onStatus("unauthorized"); reconnect = false; return@use
+                        }
+                        resp.code == 403 -> {
+                            onStatus("forbidden"); reconnect = false; return@use
+                        }
+                        !resp.isSuccessful -> {
+                            val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                            throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+                        }
+                    }
+                    val body = resp.body ?: throw HarnessError("事件流没有响应体", code = "empty_stream")
+                    attempt = 0
+                    if (everOpened) {
+                        onReconnected()
+                        ensureActive()
+                    }
+                    everOpened = true
+                    onStatus("open")
+                    val parser = SseParser()
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(8 * 1024)
+                        while (isActive) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            for (frame in parser.push(buffer, 0, read)) {
+                                parseSseChatEvent(frame)?.let { onEvent(it) }
+                            }
+                        }
+                        for (frame in parser.finish()) {
+                            parseSseChatEvent(frame)?.let { onEvent(it) }
+                        }
+                    }
+                }
+                if (!isActive || !reconnect) return@launch
+                if (call.isCanceled()) return@launch
+                onStatus("reconnecting")
+            } catch (e: IOException) {
+                if (!isActive) return@launch
+                onStatus("reconnecting")
+            } catch (e: HarnessError) {
+                if (e.status == 401 || e.code == "unauthorized") {
+                    onStatus("unauthorized"); return@launch
+                }
+                if (e.status == 403) {
+                    onStatus("forbidden"); return@launch
+                }
+                if (!isActive) return@launch
+                onStatus("reconnecting")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            }
+            val delayMs = backoffMs[minOf(attempt, backoffMs.size - 1)]
+            attempt += 1
+            delay(delayMs)
+        }
+    }
+
+    private suspend fun awaitCall(call: Call): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!cont.isActive) return
+                if (call.isCanceled()) {
+                    cont.cancel()
+                } else {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) cont.resume(response) else response.close()
+            }
+        })
+    }
+
+    private fun errorFromResponse(status: Int, statusText: String, text: String): HarnessError {
+        val payload = Json.parseObject(text)
+        if (payload != null) {
+            val explicit = payload.strOrNull("message")
+            if (!explicit.isNullOrEmpty()) {
+                return HarnessError(explicit, status = status, code = payload.strOrNull("code") ?: "http_$status")
+            }
+            // Migration compatibility: legacy handlers return `{error: "code: message"}`.
+            val legacy = payload.strOrNull("error")
+            if (!legacy.isNullOrEmpty()) {
+                val colon = legacy.indexOf(':')
+                val code = if (colon > 0) legacy.substring(0, colon).trim() else "http_$status"
+                return HarnessError(legacy, status = status, code = code.ifEmpty { "http_$status" })
+            }
+        }
+        return HarnessError(text.trim().ifEmpty { statusText.ifEmpty { "HTTP $status" } }, status = status, code = "http_$status")
+    }
+
+    companion object {
+        const val MAX_DOCUMENT_BYTES = 64L * 1024 * 1024
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        fun normalizeOrigin(raw: String, allowLoopbackHttp: Boolean = false): HttpUrl {
+            val trimmed = raw.trim().trimEnd('/')
+            val parsed = trimmed.toHttpUrlOrNull() ?: throw HarnessError("节点地址无效", code = "invalid_origin")
+            if (parsed.scheme != "https") {
+                val loopback = parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "::1"
+                if (!(allowLoopbackHttp && loopback)) {
+                    throw HarnessError("节点地址必须使用 HTTPS", code = "insecure_origin")
+                }
+            }
+            return parsed
+        }
+
+        fun validateMeta(payload: JsonObject): NodeMeta {
+            val protocol = payload.int("protocol_version", -1)
+            if (protocol != 1) {
+                throw HarnessError("节点协议版本不兼容：需要 1，节点返回 ${payload.strOrNull("protocol_version") ?: protocol}", code = "protocol_mismatch")
+            }
+            val harnessId = payload.strOrNull("harness_id").orEmpty()
+            if (harnessId.isEmpty()) throw HarnessError("节点 meta 缺少 harness_id", code = "invalid_meta")
+            val caps = payload.obj("capabilities")?.entrySet()?.associate { (k, v) ->
+                k to (v.isJsonPrimitive && runCatching { v.asBoolean }.getOrDefault(false))
+            } ?: emptyMap()
+            return NodeMeta(
+                harnessId = harnessId,
+                protocolVersion = protocol,
+                capabilities = caps,
+                provider = payload.str("provider"),
+                model = payload.str("model"),
+                workdir = payload.str("workdir"),
+                thinking = payload.str("thinking"),
+                permission = payload.str("permission"),
+                schedules = payload.int("schedules"),
+                raw = payload,
+            )
+        }
+
+        /** Validate TLS of an origin without sending any credential. Returns peer certificate PEM on failure. */
+        suspend fun verifyTls(origin: String, pinnedCertPem: String? = null, allowLoopbackHttp: Boolean = false): Result<String?> =
+            withContext(Dispatchers.IO) {
+                val base = try {
+                    normalizeOrigin(origin, allowLoopbackHttp)
+                } catch (e: HarnessError) {
+                    return@withContext Result.failure(e)
+                }
+                if (base.scheme == "http") return@withContext Result.success(null)
+                val url = base.newBuilder().encodedPath("/api/meta").build()
+                val client = OkHttpClient.Builder()
+                    .followRedirects(false).followSslRedirects(false)
+                    .retryOnConnectionFailure(false)
+                    .connectTimeout(3, TimeUnit.SECONDS).readTimeout(3, TimeUnit.SECONDS)
+                    .apply {
+                        if (!pinnedCertPem.isNullOrBlank()) {
+                            val trust = trustManagerForPem(pinnedCertPem)
+                            val ssl = SSLContext.getInstance("TLS")
+                            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+                            kmf.init(null, null)
+                            ssl.init(kmf.keyManagers, arrayOf<TrustManager>(trust), SecureRandom())
+                            sslSocketFactory(ssl.socketFactory as SSLSocketFactory, trust)
+                        }
+                    }
+                    .build()
+                try {
+                    client.newCall(Request.Builder().url(url).header("Accept", "application/json").build()).execute().use { resp ->
+                        // Any HTTP status proves TLS + hostname verification succeeded; no key was sent.
+                        Result.success(null)
+                    }
+                } catch (e: SSLException) {
+                    val pem = runCatching { capturePeerCertificatePem(origin) }.getOrNull()
+                    val certError = HarnessError(
+                        "节点 TLS 证书不受信任：${e.message ?: e.javaClass.simpleName}",
+                        code = "tls_certificate",
+                        certificate = true,
+                        certificatePem = pem,
+                    )
+                    Result.failure(certError)
+                } catch (e: IOException) {
+                    Result.failure(networkError(e))
+                }
+            }
+
+        /**
+         * Verify TLS + node identity + auth with the node key. Never follows redirects.
+         * The expected harness id is optional (used by manual connect) or required (LAN/account).
+         */
+        suspend fun probeNodeMeta(
+            origin: String,
+            token: String,
+            expectedHarnessId: String? = null,
+            pinnedCertPem: String? = null,
+            allowLoopbackHttp: Boolean = false,
+        ): NodeMeta {
+            val api = HarnessApi(origin, token, pinnedCertPem, allowLoopbackHttp)
+            val meta = api.fetchMeta()
+            if (!expectedHarnessId.isNullOrEmpty() && meta.harnessId != expectedHarnessId) {
+                throw HarnessError("节点身份不匹配：meta 的 harness_id 与所选节点不一致", code = "identity_mismatch")
+            }
+            return meta
+        }
+
+        private fun networkError(e: IOException): HarnessError {
+            if (e is SSLException || e is SSLHandshakeException) {
+                return HarnessError(
+                    "节点 TLS 证书不受信任：${e.message ?: e.javaClass.simpleName}",
+                    code = "tls_certificate",
+                    network = true,
+                    certificate = true,
+                )
+            }
+            val detail = when (e) {
+                is SocketTimeoutException -> "连接超时"
+                is UnknownHostException -> "无法解析主机名"
+                else -> e.message ?: e.javaClass.simpleName
+            }
+            return HarnessError("无法连接到节点：$detail", code = "network_error", network = true)
+        }
+
+        private fun encodeUrlComponent(value: String): String =
+            java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+        private fun splitPemCertificates(input: String): List<String> {
+            val blocks = ArrayList<String>()
+            var current: StringBuilder? = null
+            for (rawLine in input.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.startsWith("-----BEGIN CERTIFICATE-----")) current = StringBuilder()
+                current?.append(line)?.append('\n')
+                if (line.startsWith("-----END CERTIFICATE-----") && current != null) {
+                    blocks.add(current.toString())
+                    current = null
+                }
+            }
+            return blocks
+        }
+
+        private fun certificatesFromPem(pem: String): List<X509Certificate> {
+            val factory = CertificateFactory.getInstance("X.509")
+            val blocks = splitPemCertificates(pem).ifEmpty { listOf(pem) }
+            return blocks.flatMap { block ->
+                runCatching {
+                    factory.generateCertificates(ByteArrayInputStream(block.toByteArray())).map { it as X509Certificate }
+                }.getOrDefault(emptyList())
+            }
+        }
+
+        private fun trustManagerForPem(pem: String): X509TrustManager {
+            val certs = certificatesFromPem(pem)
+            require(certs.isNotEmpty()) { "pinned certificate is empty" }
+            val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+            certs.forEachIndexed { index, cert -> keyStore.setCertificateEntry("pinned-$index", cert) }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(keyStore)
+            return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+        }
+
+        /** Fetch the peer certificate chain without validating it. Never sends credentials. */
+        private fun capturePeerCertificatePem(origin: String): String? {
+            val url = origin.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
+            var socket: javax.net.ssl.SSLSocket? = null
+            return try {
+                val permissive = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+                val ssl = SSLContext.getInstance("TLS")
+                val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+                kmf.init(null, null)
+                ssl.init(kmf.keyManagers, arrayOf<TrustManager>(permissive), SecureRandom())
+                val raw = java.net.Socket()
+                raw.connect(java.net.InetSocketAddress(url.host, url.port), 1500)
+                raw.soTimeout = 2000
+                socket = ssl.socketFactory.createSocket(raw, url.host, url.port, true) as javax.net.ssl.SSLSocket
+                socket.startHandshake()
+                val chain = socket.session.peerCertificates.filterIsInstance<X509Certificate>()
+                if (chain.isEmpty()) return null
+                val encoder = Base64.getEncoder()
+                chain.joinToString("") { cert ->
+                    "-----BEGIN CERTIFICATE-----\n" +
+                        encoder.encodeToString(cert.encoded).chunked(64).joinToString("\n") +
+                        "\n-----END CERTIFICATE-----\n"
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { socket?.close() }
+            }
+        }
+    }
+}
+
+

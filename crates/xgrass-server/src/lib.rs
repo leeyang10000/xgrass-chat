@@ -4,6 +4,7 @@
 pub mod api;
 pub mod auth;
 pub mod frp;
+pub mod push;
 pub mod store;
 
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +18,7 @@ use crate::auth::ServerState;
 pub use crate::frp::FrpServerConfig;
 use crate::store::ServerStore;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ServerOptions {
     pub port: Option<u16>,
     pub bind: Option<IpAddr>,
@@ -28,6 +29,25 @@ pub struct ServerOptions {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub frp: Option<FrpServerConfig>,
+    /// Optional push transport override for isolated tests.
+    pub push_sender: Option<Arc<dyn crate::push::PushSender>>,
+}
+
+impl std::fmt::Debug for ServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerOptions")
+            .field("port", &self.port)
+            .field("bind", &self.bind)
+            .field("data_dir", &self.data_dir)
+            .field("ui_dir", &self.ui_dir)
+            .field("admin_dir", &self.admin_dir)
+            .field("admin_hosts", &self.admin_hosts)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("frp", &self.frp)
+            .field("push_sender_configured", &self.push_sender.is_some())
+            .finish()
+    }
 }
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
@@ -165,6 +185,9 @@ pub async fn start_server_with_store(
         .map_err(|error| format!("invalid FRP configuration: {error}"))?;
     let ui_dir = options.ui_dir.clone().or_else(default_ui_dir);
     let mut state = ServerState::new(store, frp, ui_dir);
+    if let Some(push_sender) = options.push_sender.clone() {
+        state.push = push_sender;
+    }
     if let Some(admin_dir) = options.admin_dir.clone() {
         state.admin_dir = Some(admin_dir);
     }

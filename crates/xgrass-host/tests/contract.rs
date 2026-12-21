@@ -187,3 +187,34 @@ fn contract_app_open_fixture_uses_relative_controlled_url() {
     assert!(open["app"].get("uiType").is_some());
     assert!(open["app"].get("multiInstance").is_some());
 }
+
+#[test]
+fn contract_mobile_notify_fixtures_match_host_serialization() {
+    let request = fixture("harness_notify_request.json");
+    let payload: xgrass_host::notify::NotifyPayload =
+        serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(payload.kind, "chat_done");
+    assert_eq!(serde_json::to_value(&payload).unwrap(), request);
+    assert_eq!(payload.harness_id, "h_node_1");
+    assert!(payload.event_id.starts_with("evt_"));
+
+    // Every closed notify kind round-trips as an FCM data-only kind string.
+    for kind in ["chat_done", "schedule_reminder", "approval_ask"] {
+        let payload = xgrass_host::notify::NotifyPayload {
+            kind: kind.into(),
+            harness_id: "h_node_1".into(),
+            event_id: "evt_1".into(),
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 3);
+        assert_eq!(value["kind"], kind);
+    }
+
+    let response = fixture("harness_notify_response.json");
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["accepted"], true);
+    assert_eq!(response["duplicate"], false);
+    let duplicate = fixture("harness_notify_duplicate_response.json");
+    assert_eq!(duplicate["accepted"], false);
+    assert_eq!(duplicate["duplicate"], true);
+}

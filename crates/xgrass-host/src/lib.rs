@@ -7,6 +7,7 @@ pub mod auth;
 pub mod discovery;
 pub mod frpc;
 pub mod keys;
+pub mod notify;
 pub mod router;
 pub mod state;
 pub mod sync;
@@ -377,6 +378,7 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
 
     apps_proxy::spawn_revocation_listener(state.clone());
     sync::spawn_sync_loop(state.clone());
+    notify::spawn_notify_loop(state.clone());
 
     let mdns_publisher = if resolved.lan_enabled && state.tls {
         let name = state

@@ -9,7 +9,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 use tower_http::services::{ServeDir, ServeFile};
@@ -19,9 +20,11 @@ use crate::auth::{
     session_cookie_header, verify_password, AdminUser, AuthUser, ServerState,
 };
 use crate::frp::{handle_frp_plugin, is_valid_dns_label, FrpIssued};
+use crate::push::{fanout_push, FanoutRecipient, NotifyKind, PUSH_SEND_TIMEOUT};
 use crate::store::{
-    random_token, AdminUserError, ClaimError, EnrollError, FrpSyncState, LoginHarnessError,
-    RegisterError, SyncError, SyncKeyInput, User, SESSION_TTL_SECS,
+    random_token, AdminUserError, ClaimError, DeviceError, DeviceInfo, EnrollError, FrpSyncState,
+    HarnessRecord, LoginHarnessError, RegisterError, SyncError, SyncKeyInput, User,
+    SESSION_TTL_SECS,
 };
 
 fn no_store(mut response: Response) -> Response {
@@ -156,6 +159,9 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/harness/login", post(login_harness))
         .route("/v1/harness/sync", post(sync_harness))
         .route("/v1/harness/frp/refresh", post(refresh_harness_frp))
+        .route("/v1/harness/notify", post(harness_notify))
+        .route("/v1/devices", get(list_devices).post(register_device))
+        .route("/v1/devices/{id}", delete(delete_device))
         .route("/v1/keys/claim", post(claim_key))
         .route("/v1/keys", get(list_keys))
         .route("/internal/frp-plugin", post(frp_plugin))
@@ -254,16 +260,18 @@ async fn unknown_api() -> Response {
     )
 }
 
+fn is_bearer_client_name(value: &str) -> bool {
+    value.eq_ignore_ascii_case("desktop")
+        || value.eq_ignore_ascii_case("tauri")
+        || value.eq_ignore_ascii_case("android")
+}
+
 fn wants_desktop_client(body_client: Option<&str>, headers: &axum::http::HeaderMap) -> bool {
-    body_client
-        .map(|value| value.eq_ignore_ascii_case("desktop") || value.eq_ignore_ascii_case("tauri"))
-        .unwrap_or(false)
+    body_client.map(is_bearer_client_name).unwrap_or(false)
         || headers
             .get("x-xgrass-client")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value.eq_ignore_ascii_case("desktop") || value.eq_ignore_ascii_case("tauri")
-            })
+            .is_some_and(is_bearer_client_name)
 }
 
 fn user_json(user: &User) -> Value {
@@ -938,6 +946,321 @@ async fn refresh_harness_frp(
     }))
 }
 
+// ----------------------------------------------------------------- devices
+
+const MAX_DEVICE_BODY_BYTES: usize = 8 * 1024;
+const MAX_NOTIFY_BODY_BYTES: usize = 2 * 1024;
+const MAX_NOTIFY_EVENT_ID_LEN: usize = 128;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRegisterRequest {
+    pub platform: String,
+    pub device_id: String,
+    pub push_provider: String,
+    #[serde(default)]
+    pub push_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceResponse {
+    pub device: DeviceInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceListResponse {
+    pub devices: Vec<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceDeleteResponse {
+    pub ok: bool,
+    pub deleted: bool,
+}
+
+/// Parse a JSON request body strictly with a small explicit size cap. Unknown
+/// fields are rejected by `#[serde(deny_unknown_fields)]` on the request type.
+fn parse_strict_body<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Result<T, Response> {
+    if body.len() > max_bytes {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "request body is too large",
+        ));
+    }
+    serde_json::from_slice(body).map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "request body must be a valid JSON object with only the documented fields",
+        )
+    })
+}
+
+pub fn validate_device_request(request: &DeviceRegisterRequest) -> Result<(), String> {
+    crate::store::validate_device_fields(
+        &request.platform,
+        &request.device_id,
+        &request.push_provider,
+        request.push_token.as_deref(),
+    )
+}
+
+async fn register_device(
+    State(state): State<ServerState>,
+    user: AuthUser,
+    body: axum::body::Bytes,
+) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "device registration requires a user session",
+        );
+    }
+    let request: DeviceRegisterRequest = match parse_strict_body(&body, MAX_DEVICE_BODY_BYTES) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if let Err(error) = validate_device_request(&request) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_input", &error);
+    }
+    match state
+        .store
+        .upsert_device(
+            &user.session.user_id,
+            &request.platform,
+            &request.device_id,
+            &request.push_provider,
+            request.push_token.as_deref(),
+        )
+        .await
+    {
+        Ok(device) => json_no_store(json!(DeviceResponse { device })),
+        Err(DeviceError::InvalidInput(error)) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_input", &error)
+        }
+        Err(DeviceError::Conflict) => error_response(
+            StatusCode::CONFLICT,
+            "device_conflict",
+            "this device id is already registered to another account",
+        ),
+        Err(DeviceError::Store(error)) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
+    }
+}
+
+async fn list_devices(State(state): State<ServerState>, user: AuthUser) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "device listing requires a user session",
+        );
+    }
+    match state.store.list_devices(&user.session.user_id).await {
+        Ok(devices) => json_no_store(json!(DeviceListResponse { devices })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+async fn delete_device(
+    State(state): State<ServerState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "device removal requires a user session",
+        );
+    }
+    if id.is_empty() || id.len() > 128 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "invalid device id",
+        );
+    }
+    match state.store.delete_device(&user.session.user_id, &id).await {
+        Ok(deleted) => json_no_store(json!(DeviceDeleteResponse { ok: true, deleted })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+// ------------------------------------------------------- harness notify
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyRequest {
+    pub kind: String,
+    pub harness_id: String,
+    pub event_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotifyResponse {
+    pub ok: bool,
+    pub accepted: bool,
+    pub duplicate: bool,
+    pub recipients: usize,
+    pub pushed: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyRequestError {
+    Forbidden,
+    InvalidInput(String),
+}
+
+/// Validate the closed notification envelope. The authenticated device
+/// credential determines the harness; the body id must match exactly.
+pub fn validate_notify_request(
+    request: &NotifyRequest,
+    authenticated_harness_id: &str,
+) -> Result<NotifyKind, NotifyRequestError> {
+    if request.harness_id != authenticated_harness_id {
+        return Err(NotifyRequestError::Forbidden);
+    }
+    let kind = NotifyKind::parse(&request.kind).ok_or_else(|| {
+        NotifyRequestError::InvalidInput(
+            "kind must be chat_done, schedule_reminder, or approval_ask".into(),
+        )
+    })?;
+    if request.event_id.is_empty()
+        || request.event_id.len() > MAX_NOTIFY_EVENT_ID_LEN
+        || !request
+            .event_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Err(NotifyRequestError::InvalidInput("invalid event_id".into()));
+    }
+    Ok(kind)
+}
+
+async fn authenticate_harness_device(
+    state: &ServerState,
+    headers: &axum::http::HeaderMap,
+) -> Result<HarnessRecord, Response> {
+    let Some(token) = harness_bearer(headers) else {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing harness device credential",
+        ));
+    };
+    match state.store.authenticate_harness(&token).await {
+        Ok(Some(harness)) => Ok(harness),
+        Ok(None) => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid harness device credential",
+        )),
+        Err(error) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            &error,
+        )),
+    }
+}
+
+async fn deliver_harness_notify(
+    state: &ServerState,
+    harness_id: &str,
+    kind: NotifyKind,
+    event_id: &str,
+) -> Result<NotifyResponse, String> {
+    let recipients = state.store.harness_notify_recipients(harness_id).await?;
+    let first_delivery = state
+        .store
+        .record_harness_notify(harness_id, kind.as_str(), event_id)
+        .await?;
+    if !first_delivery {
+        return Ok(NotifyResponse {
+            ok: true,
+            accepted: false,
+            duplicate: true,
+            recipients: 0,
+            pushed: 0,
+            failed: 0,
+        });
+    }
+    let fanout_input: Vec<FanoutRecipient> = recipients
+        .iter()
+        .map(|recipient| FanoutRecipient {
+            device_id: recipient.id.clone(),
+            provider: recipient.provider.clone(),
+            token: recipient.token.clone(),
+        })
+        .collect();
+    let outcome = fanout_push(
+        state.push.as_ref(),
+        &fanout_input,
+        kind,
+        harness_id,
+        event_id,
+        PUSH_SEND_TIMEOUT,
+    )
+    .await;
+    for invalid_id in &outcome.invalid_device_ids {
+        if let Some(recipient) = recipients.iter().find(|item| &item.id == invalid_id) {
+            if let Some(ciphertext) = recipient.token_ciphertext.as_deref() {
+                if let Err(error) = state
+                    .store
+                    .remove_invalid_device_token(invalid_id, ciphertext)
+                    .await
+                {
+                    tracing::warn!("remove invalid device token failed: {error}");
+                }
+            }
+        }
+    }
+    Ok(NotifyResponse {
+        ok: true,
+        accepted: true,
+        duplicate: false,
+        recipients: outcome.recipients,
+        pushed: outcome.pushed,
+        failed: outcome.failed,
+    })
+}
+
+async fn harness_notify(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let harness = match authenticate_harness_device(&state, &headers).await {
+        Ok(harness) => harness,
+        Err(response) => return response,
+    };
+    let request: NotifyRequest = match parse_strict_body(&body, MAX_NOTIFY_BODY_BYTES) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let kind = match validate_notify_request(&request, &harness.id) {
+        Ok(kind) => kind,
+        Err(NotifyRequestError::Forbidden) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "device credential does not belong to this harness id",
+            )
+        }
+        Err(NotifyRequestError::InvalidInput(message)) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_input", &message)
+        }
+    };
+    match deliver_harness_notify(&state, &harness.id, kind, &request.event_id).await {
+        Ok(response) => json_no_store(json!(response)),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
 // -------------------------------------------------------------------- keys
 
 #[derive(Debug, Deserialize)]
@@ -1372,4 +1695,186 @@ async fn edge_authorize(State(state): State<ServerState>, request: Request) -> R
 #[allow(dead_code)]
 fn _method_placeholder() -> Method {
     Method::GET
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    fn header_map(name: &'static str, value: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_static(value));
+        headers
+    }
+
+    #[test]
+    fn android_body_or_header_requests_bearer_session_like_desktop() {
+        let empty = HeaderMap::new();
+        assert!(wants_desktop_client(Some("android"), &empty));
+        assert!(wants_desktop_client(Some("ANDROID"), &empty));
+        assert!(!wants_desktop_client(Some("ios"), &empty));
+        assert!(!wants_desktop_client(None, &empty));
+        assert!(wants_desktop_client(
+            None,
+            &header_map("x-xgrass-client", "android")
+        ));
+        assert!(wants_desktop_client(
+            Some("desktop"),
+            &header_map("x-xgrass-client", "tauri")
+        ));
+        assert!(!wants_desktop_client(
+            Some("web"),
+            &header_map("x-xgrass-client", "web")
+        ));
+    }
+
+    #[test]
+    fn device_registration_validation_and_strict_fields() {
+        let valid_fcm = r#"{"platform":"android","device_id":"android-123","push_provider":"fcm","push_token":"fcm-token-abc"}"#;
+        let request: DeviceRegisterRequest =
+            parse_strict_body(valid_fcm.as_bytes(), MAX_DEVICE_BODY_BYTES)
+                .unwrap_or_else(|_| panic!("valid fcm request rejected"));
+        assert!(validate_device_request(&request).is_ok());
+
+        let valid_none =
+            r#"{"platform":"android","device_id":"android-123","push_provider":"none"}"#;
+        let request: DeviceRegisterRequest =
+            parse_strict_body(valid_none.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
+        assert!(validate_device_request(&request).is_ok());
+
+        // Unknown fields, including arbitrary content, are rejected.
+        for body in [
+            r#"{"platform":"android","device_id":"d","push_provider":"none","extra":1}"#,
+            r#"{"platform":"ios","device_id":"d","push_provider":"none"}"#,
+            r#"{"platform":"android","device_id":"","push_provider":"none"}"#,
+            r#"{"platform":"android","device_id":"has space","push_provider":"none"}"#,
+            r#"{"platform":"android","device_id":"d","push_provider":"fcm"}"#,
+            r#"{"platform":"android","device_id":"d","push_provider":"fcm","push_token":""}"#,
+            r#"{"platform":"android","device_id":"d","push_provider":"none","push_token":"token"}"#,
+            r#"{"platform":"android","device_id":"d","push_provider":"apns"}"#,
+        ] {
+            match parse_strict_body::<DeviceRegisterRequest>(body.as_bytes(), MAX_DEVICE_BODY_BYTES)
+            {
+                Ok(request) => assert!(
+                    validate_device_request(&request).is_err(),
+                    "expected validation failure for {body}"
+                ),
+                Err(_) => {}
+            }
+        }
+        let too_long_id = format!(
+            r#"{{"platform":"android","device_id":"{}","push_provider":"none"}}"#,
+            "a".repeat(129)
+        );
+        let request: DeviceRegisterRequest =
+            parse_strict_body(too_long_id.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
+        assert!(validate_device_request(&request).is_err());
+        let too_long_token = format!(
+            r#"{{"platform":"android","device_id":"d","push_provider":"fcm","push_token":"{}"}}"#,
+            "t".repeat(4097)
+        );
+        let request: DeviceRegisterRequest =
+            parse_strict_body(too_long_token.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
+        assert!(validate_device_request(&request).is_err());
+        // Oversized body is rejected before parsing.
+        let huge = vec![b'a'; MAX_DEVICE_BODY_BYTES + 1];
+        assert!(parse_strict_body::<DeviceRegisterRequest>(&huge, MAX_DEVICE_BODY_BYTES).is_err());
+    }
+
+    #[test]
+    fn device_metadata_serialization_never_contains_push_token() {
+        let info = DeviceInfo {
+            id: "dev_123".into(),
+            platform: "android".into(),
+            device_id: "android-123".into(),
+            push_provider: "fcm".into(),
+            last_seen: "2026-01-01T00:00:00Z".into(),
+        };
+        let text = serde_json::to_string(&DeviceResponse {
+            device: info.clone(),
+        })
+        .unwrap();
+        assert!(!text.contains("push_token"));
+        assert!(!text.contains("token_ciphertext"));
+        let list = serde_json::to_string(&DeviceListResponse {
+            devices: vec![info],
+        })
+        .unwrap();
+        assert!(!list.contains("push_token"));
+        let delete = serde_json::to_value(DeviceDeleteResponse {
+            ok: true,
+            deleted: false,
+        })
+        .unwrap();
+        assert_eq!(delete, json!({"ok": true, "deleted": false}));
+    }
+
+    #[test]
+    fn notify_request_validation_rejects_mismatch_unknown_fields_and_bad_values() {
+        let request = NotifyRequest {
+            kind: "chat_done".into(),
+            harness_id: "h_node_1".into(),
+            event_id: "event-123".into(),
+        };
+        assert_eq!(
+            validate_notify_request(&request, "h_node_1"),
+            Ok(NotifyKind::ChatDone)
+        );
+        assert_eq!(
+            validate_notify_request(&request, "h_other"),
+            Err(NotifyRequestError::Forbidden)
+        );
+        for kind in ["schedule_reminder", "approval_ask"] {
+            let request = NotifyRequest {
+                kind: kind.into(),
+                ..request.clone()
+            };
+            assert!(validate_notify_request(&request, "h_node_1").is_ok());
+        }
+        for kind in ["chat", "done", "", "CHAT_DONE"] {
+            let request = NotifyRequest {
+                kind: kind.into(),
+                ..request.clone()
+            };
+            assert!(matches!(
+                validate_notify_request(&request, "h_node_1"),
+                Err(NotifyRequestError::InvalidInput(_))
+            ));
+        }
+        for event_id in ["", "has space", "bad/slash", &"a".repeat(129)] {
+            let request = NotifyRequest {
+                event_id: event_id.into(),
+                ..request.clone()
+            };
+            assert!(matches!(
+                validate_notify_request(&request, "h_node_1"),
+                Err(NotifyRequestError::InvalidInput(_))
+            ));
+        }
+        // Unknown fields such as chat content are rejected by the parser.
+        let with_text =
+            r#"{"kind":"chat_done","harness_id":"h_node_1","event_id":"e1","text":"secret"}"#;
+        assert!(
+            parse_strict_body::<NotifyRequest>(with_text.as_bytes(), MAX_NOTIFY_BODY_BYTES)
+                .is_err()
+        );
+        let with_title =
+            r#"{"kind":"approval_ask","harness_id":"h_node_1","event_id":"e1","title":"rm"}"#;
+        assert!(
+            parse_strict_body::<NotifyRequest>(with_title.as_bytes(), MAX_NOTIFY_BODY_BYTES)
+                .is_err()
+        );
+        let bad_shape = r#"["chat_done"]"#;
+        assert!(
+            parse_strict_body::<NotifyRequest>(bad_shape.as_bytes(), MAX_NOTIFY_BODY_BYTES)
+                .is_err()
+        );
+        let missing = r#"{"kind":"chat_done","harness_id":"h_node_1"}"#;
+        assert!(
+            parse_strict_body::<NotifyRequest>(missing.as_bytes(), MAX_NOTIFY_BODY_BYTES).is_err()
+        );
+        let too_large = vec![b' '; MAX_NOTIFY_BODY_BYTES + 1];
+        assert!(parse_strict_body::<NotifyRequest>(&too_large, MAX_NOTIFY_BODY_BYTES).is_err());
+    }
 }

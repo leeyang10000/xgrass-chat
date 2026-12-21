@@ -138,3 +138,37 @@ history/settings requests. Switching node increments the generation, cancels
 all in-flight requests/subscriptions, clears history/approvals/drafts/Apps and
 revokes object URLs; stale results are dropped. Write requests are never
 auto-replayed after a disconnect.
+
+## 6. Native Android client (`android/`)
+
+The Android module is a third remote shell over the same two contracts:
+
+- `ServerApi` (`/v1/auth/*`, `/v1/keys`, `/v1/keys/claim`, `/v1/devices`)
+  mirrors `ui/src/serverClient.ts`, logs in with `client: "android"` to get a
+  revocable Bearer session (never cookies), and registers `push_provider:
+  "none"` when no Google configuration is present.
+- `HarnessApi` mirrors `ui/src/harnessClient.ts` / `ui/src/transport.ts`:
+  relative `/api/*` paths only, redirects rejected, single origin Bearer,
+  `/api/meta` protocol/identity checks, `/api/events` SSE with the shared
+  `contracts/v1/sse.json` parser semantics, `/api/attachment` with Range
+  streaming for media and a 64 MiB document limit, and generation-scoped
+  cancellation (`NodeSessionManager`).
+- `domain/ChatReducer` mirrors `ui/src/history.ts` + `ui/src/turns.ts`
+  (single transcript, live snapshot hydration, approvals/questions/plans,
+  task cards/reports, schedule reminders). `domain/OfficeParsers` provides
+  secure local OOXML parsing for non-executing docx/xlsx/pptx previews.
+- `ConnectionController` keeps three independent connection classes:
+  Android-only remembered LAN devices (Android Keystore-encrypted, bound to
+  `harness_id + host + port + trust`), manual direct HTTPS nodes, and Server
+  accounts whose claimed nodes prefer verified LAN discovery and fall back to
+  trusted `frp_endpoint` hosts.
+- Settings pages call the existing `/api/settings`, `/api/appearance`,
+  `/api/providers*`, `/api/models/list`, `/api/env-status`, `/api/skills*`,
+  `/api/mcp*`, `/api/browser-profile/clear`, `/api/cua/*` routes without
+  reimplementing node logic. Task detail is read-only through
+  `GET /api/tasks/{id}/preview` plus filtered deltas from the single SSE stream.
+- Notifications: local channels + optional foreground `dataSync` service; SSE
+  and push share local fixed-text templates and event dedupe. Server-side
+  `/v1/devices` + `/v1/harness/notify` fan out only `{kind, harness_id,
+  event_id}` to authorized account devices; FCM sender is optional and disabled
+  without runtime credentials (no Google keys in MySQL).

@@ -1,0 +1,797 @@
+package com.xgrass.chat.domain
+
+import com.google.gson.JsonObject
+import com.xgrass.chat.data.AttachmentRef
+import com.xgrass.chat.data.ApprovalAsk
+import com.xgrass.chat.data.ChatEvent
+import com.xgrass.chat.data.HistoryPayload
+import com.xgrass.chat.data.Json
+import com.xgrass.chat.data.PlanCard
+import com.xgrass.chat.data.PlanReviewAsk
+import com.xgrass.chat.data.PresentedFile
+import com.xgrass.chat.data.QuestionAsk
+import com.xgrass.chat.data.QuestionSpec
+import com.xgrass.chat.data.ReminderRef
+import com.xgrass.chat.data.ScheduleRecord
+import com.xgrass.chat.data.TaskCard
+import com.xgrass.chat.data.TaskReportCard
+import com.xgrass.chat.data.TodoItem
+import com.xgrass.chat.data.arr
+import com.xgrass.chat.data.bool
+import com.xgrass.chat.data.int
+import com.xgrass.chat.data.long
+import com.xgrass.chat.data.obj
+import com.xgrass.chat.data.objects
+import com.xgrass.chat.data.str
+import com.xgrass.chat.data.strOrNull
+
+sealed interface ChatEntry {
+    val id: String
+}
+
+data class UserEntry(
+    override val id: String,
+    val text: String,
+    val timestamp: Long,
+    val attachments: List<AttachmentRef> = emptyList(),
+    val reminder: ReminderRef? = null,
+    val plan: Boolean = false,
+    val serverId: String? = null,
+) : ChatEntry
+
+data class ToolUi(
+    val id: String,
+    val name: String,
+    val title: String? = null,
+    val args: JsonObject = JsonObject(),
+    val content: String = "",
+    val isError: Boolean = false,
+    val running: Boolean = false,
+    val todos: List<TodoItem> = emptyList(),
+)
+
+data class AssistantEntry(
+    override val id: String,
+    val timestamp: Long,
+    val thinking: String = "",
+    val thinkingRunning: Boolean = false,
+    val text: String = "",
+    val tools: List<ToolUi> = emptyList(),
+    val planCards: List<PlanCard> = emptyList(),
+    val taskCards: List<TaskCard> = emptyList(),
+    val taskReports: List<TaskReportCard> = emptyList(),
+    val presented: List<PresentedFile> = emptyList(),
+    val cards: List<ScheduleRecord> = emptyList(),
+    val error: String? = null,
+    val stopReason: String = "stop",
+    val durationMs: Long = 0,
+    val live: Boolean = false,
+    val finalized: Boolean = false,
+    val retryText: String? = null,
+    val notice: String? = null,
+) : ChatEntry
+
+data class CompactEntry(
+    override val id: String,
+    val timestamp: Long,
+    val count: Int = 0,
+    val summary: String = "",
+    val live: Boolean = false,
+) : ChatEntry
+
+data class ReminderEntry(
+    override val id: String,
+    val schedule: ScheduleRecord,
+    val occurrenceAt: Long?,
+    val prompt: String,
+) : ChatEntry
+
+data class JobEntry(
+    override val id: String,
+    val label: String,
+    val status: String,
+    val output: String?,
+    val timestamp: Long,
+) : ChatEntry
+
+data class QueuedMessage(
+    val id: String,
+    val text: String,
+    val attachments: List<com.xgrass.chat.data.PendingAttachment> = emptyList(),
+    val mentions: List<com.xgrass.chat.data.WorkspaceEntry> = emptyList(),
+    val plan: Boolean = false,
+)
+
+data class ChatState(
+    val entries: List<ChatEntry> = emptyList(),
+    val schedules: List<ScheduleRecord> = emptyList(),
+    val busy: Boolean = false,
+    val queued: List<QueuedMessage> = emptyList(),
+    val streamStatus: String = "idle",
+    val streamGeneration: Long = 0,
+    val approvals: List<ApprovalAsk> = emptyList(),
+    val questions: List<QuestionAsk> = emptyList(),
+    val planReviews: List<PlanReviewAsk> = emptyList(),
+    val todos: List<TodoItem> = emptyList(),
+    val planModeActive: Boolean = false,
+    val planModePending: Boolean = false,
+    val pressureTokens: Long = 0,
+    val contextWindow: Long = 0,
+    val hasMore: Boolean = false,
+    val beforeSeq: Int? = null,
+    val loadingHistory: Boolean = false,
+    val loadingOlder: Boolean = false,
+    val historyError: String? = null,
+    val draft: String = "",
+    val draftAttachments: List<com.xgrass.chat.data.PendingAttachment> = emptyList(),
+    val submitting: Boolean = false,
+    val submitError: String? = null,
+    val notice: String? = null,
+) {
+    val contextPercent: Int
+        get() = if (contextWindow <= 0 || pressureTokens <= 0) 0
+        else ((pressureTokens * 100.0) / contextWindow).toInt().coerceIn(0, 100)
+
+    /** Cards still considered active for the collapsible task list (history cards stay in timeline). */
+    val runningTasks: List<TaskCard>
+        get() = entries.asSequence()
+            .filterIsInstance<AssistantEntry>()
+            .flatMap { it.taskCards.asSequence() }
+            .filter { it.status == "pending" || it.status == "running" || it.status == "waiting_user" || it.status == "sleeping" }
+            .distinctBy { it.taskId }
+            .toList()
+
+    val allTasks: List<TaskCard>
+        get() = entries.asSequence()
+            .filterIsInstance<AssistantEntry>()
+            .flatMap { it.taskCards.asSequence() }
+            .distinctBy { it.taskId }
+            .toList()
+}
+
+object ChatReducer {
+    fun fromHistory(payload: HistoryPayload, generation: Long, keepLive: AssistantEntry? = null): ChatState {
+        val entries = ArrayList<ChatEntry>()
+        var index = 0
+        var roundStart: Long? = null
+        for (item in payload.messages) {
+            val role = item.str("role")
+            when (role) {
+                "compact" -> entries.add(
+                    CompactEntry(
+                        id = "history-compact-${index++}",
+                        timestamp = item.long("timestamp"),
+                        count = item.int("count"),
+                        summary = item.str("summary"),
+                    ),
+                )
+                "job" -> {
+                    val ts = item.long("timestamp")
+                    entries.add(
+                        AssistantEntry(
+                            id = "history-job-${index++}",
+                            timestamp = roundStart ?: ts,
+                            tools = listOf(
+                                ToolUi(
+                                    id = "job-${item.str("jobId")}",
+                                    name = "job",
+                                    title = item.str("label").ifEmpty { "后台任务" },
+                                    content = item.str("output"),
+                                ),
+                            ),
+                            finalized = true,
+                        ),
+                    )
+                }
+                "user" -> {
+                    val ts = item.long("timestamp")
+                    roundStart = ts
+                    val reminderObj = item.obj("reminder")
+                    if (reminderObj != null) {
+                        val scheduleId = reminderObj.strOrNull("scheduleId")
+                        val title = reminderObj.strOrNull("title")
+                        val prompt = reminderObj.strOrNull("prompt")
+                        val schedule = payload.schedules.firstOrNull { s ->
+                            (scheduleId != null && s.id == scheduleId) || (title != null && s.title == title)
+                        } ?: ScheduleRecord(
+                            id = scheduleId ?: "reminder-$index",
+                            title = title ?: "自动提醒",
+                            prompt = prompt.orEmpty(),
+                            target = "this_session",
+                            frequency = "已触发",
+                            createdAt = ts,
+                            updatedAt = ts,
+                        )
+                        entries.add(
+                            ReminderEntry(
+                                id = "history-reminder-${index++}",
+                                schedule = schedule.copy(prompt = prompt?.takeIf { it.isNotEmpty() } ?: schedule.prompt),
+                                occurrenceAt = reminderObj.get("occurrenceAt")?.let { runCatching { it.asLong }.getOrNull() } ?: ts,
+                                prompt = prompt.orEmpty(),
+                            ),
+                        )
+                    } else {
+                        entries.add(
+                            UserEntry(
+                                id = "history-user-${index++}",
+                                text = item.str("text"),
+                                timestamp = ts,
+                                attachments = parseAttachments(item),
+                                plan = item.bool("plan"),
+                            ),
+                        )
+                    }
+                }
+                "assistant" -> {
+                    val ts = item.long("timestamp")
+                    val tools = item.arr("tools").objects().map { t ->
+                        val details = t.obj("details")
+                        ToolUi(
+                            id = t.str("id").ifEmpty { "tool-${index}" },
+                            name = t.str("name"),
+                            args = t.obj("args") ?: JsonObject(),
+                            content = t.str("content"),
+                            isError = t.bool("isError"),
+                            running = false,
+                            todos = parseTodos(details),
+                        )
+                    }
+                    val planCards = ArrayList<PlanCard>()
+                    val taskCards = ArrayList<TaskCard>()
+                    val presented = ArrayList<PresentedFile>()
+                    val schedules = ArrayList<ScheduleRecord>()
+                    for (t in item.arr("tools").objects()) {
+                        val details = t.obj("details") ?: continue
+                        val plan = details.strOrNull("plan")
+                        if (!plan.isNullOrEmpty() || t.str("name") == "exit_plan_mode") {
+                            planCards.add(
+                                PlanCard(
+                                    id = "plan-${t.str("id")}",
+                                    title = details.str("title", "计划"),
+                                    path = details.strOrNull("path"),
+                                    plan = plan,
+                                ),
+                            )
+                        }
+                        val single = details.obj("taskCard")
+                        if (single != null) taskCards.add(TaskCard.fromJson(single))
+                        details.arr("taskCards").objects().forEach { taskCards.add(TaskCard.fromJson(it)) }
+                        details.arr("files").objects().forEach {
+                            val p = it.str("path")
+                            if (p.isNotEmpty()) presented.add(PresentedFile(p, it.strOrNull("description")))
+                        }
+                        details.obj("schedule")?.let { schedules.add(ScheduleRecord.fromJson(it)) }
+                    }
+                    val report = item.obj("taskReport")?.let { TaskReportCard.fromJson(it) }
+                    val assistant = AssistantEntry(
+                        id = "history-assistant-${index++}",
+                        timestamp = roundStart ?: ts,
+                        thinking = item.str("thinking"),
+                        text = item.str("text"),
+                        tools = tools,
+                        planCards = planCards,
+                        taskCards = taskCards,
+                        taskReports = listOfNotNull(report),
+                        presented = presented,
+                        cards = schedules,
+                        error = item.strOrNull("error"),
+                        stopReason = item.str("stopReason", "stop"),
+                        durationMs = runCatching { ts - (roundStart ?: ts) }.getOrDefault(0).coerceAtLeast(0),
+                        finalized = true,
+                    )
+                    val prev = entries.lastOrNull()
+                    if (prev is AssistantEntry && report == null && prev.taskReports.isEmpty()) {
+                        // Merge consecutive assistant log rows into one turn row.
+                        entries[entries.size - 1] = prev.copy(
+                            thinking = listOf(prev.thinking, assistant.thinking).filter { it.isNotBlank() }.joinToString("\n"),
+                            text = listOf(prev.text, assistant.text).filter { it.isNotBlank() }.joinToString("\n"),
+                            tools = prev.tools + assistant.tools,
+                            planCards = if (assistant.planCards.isNotEmpty()) assistant.planCards else prev.planCards,
+                            taskCards = mergeTaskCards(prev.taskCards, assistant.taskCards),
+                            taskReports = prev.taskReports + assistant.taskReports,
+                            presented = prev.presented + assistant.presented,
+                            cards = prev.cards + assistant.cards,
+                            error = assistant.error ?: prev.error,
+                            stopReason = assistant.stopReason.ifEmpty { prev.stopReason },
+                        )
+                    } else {
+                        entries.add(assistant)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        val live = keepLive?.takeIf { it.live }
+        if (live != null) entries.add(live)
+        val stats = payload.raw.obj("stats")
+        return ChatState(
+            entries = entries,
+            schedules = payload.schedules,
+            hasMore = payload.hasMore,
+            beforeSeq = payload.beforeSeq,
+            contextWindow = stats?.long("contextWindow") ?: 0,
+            pressureTokens = stats?.long("pressureTokens") ?: 0,
+            streamGeneration = generation,
+        )
+    }
+
+    fun prependHistory(state: ChatState, payload: HistoryPayload): ChatState {
+        val older = fromHistory(payload, state.streamGeneration)
+        return state.copy(
+            entries = older.entries + state.entries,
+            schedules = mergeSchedules(older.schedules, state.schedules),
+            hasMore = payload.hasMore,
+            beforeSeq = payload.beforeSeq,
+            loadingOlder = false,
+            historyError = null,
+        )
+    }
+
+    /** Apply one SSE frame or local state event. */
+    fun reduce(state: ChatState, event: ChatEvent, now: Long = System.currentTimeMillis()): ChatState {
+        return when (event.type) {
+            "user" -> applyUserEvent(state, event, now)
+            "live-snapshot" -> applyLiveSnapshot(state, event, now)
+            "turn-start" -> {
+                val live = state.lastLive()
+                val hasUserAfter = live != null && state.entries.dropWhile { it.id != live.id }.drop(1).any { it is UserEntry }
+                val nextEntries = if (live != null && hasUserAfter) {
+                    state.entries.map { if (it.id == live.id) live.copy(live = false, finalized = true, thinkingRunning = false) else it }
+                } else state.entries
+                state.copy(
+                    entries = nextEntries,
+                    busy = true,
+                    approvals = emptyList(),
+                    questions = emptyList(),
+                    planReviews = emptyList(),
+                    notice = null,
+                ).withLive { it.copy(live = true, finalized = false, retryText = null) }
+            }
+            "step-start" -> state
+            "retry" -> state.withLive {
+                it.copy(retryText = "第 ${event.raw.int("attempt")}/${event.raw.int("max_attempts")} 次重试：${event.raw.str("reason")}")
+            }
+            "thinking-start" -> state.withLive { it.copy(thinkingRunning = true) }
+            "thinking-delta" -> state.withLive { it.copy(thinking = it.thinking + event.delta, thinkingRunning = true) }
+            "thinking-end" -> state.withLive { it.copy(thinkingRunning = false) }
+            "text-delta" -> state.withLive { it.copy(text = it.text + event.delta) }
+            "tool-start" -> state.withLive { a ->
+                val existing = a.tools.any { it.id == event.toolCallId }
+                val tools = if (existing) a.tools.map {
+                    if (it.id == event.toolCallId) it.copy(name = event.toolName, args = event.args, running = true) else it
+                } else a.tools + ToolUi(event.toolCallId.ifEmpty { "tool-${a.tools.size}" }, event.toolName, args = event.args, running = true)
+                a.copy(tools = tools)
+            }
+            "tool-update" -> state.withLive { a ->
+                a.copy(tools = a.tools.map {
+                    if (it.id == event.toolCallId) it.copy(
+                        name = event.toolName.ifEmpty { it.name },
+                        content = event.delta.ifEmpty { event.raw.str("text").ifEmpty { it.content } },
+                        args = if (event.args.size() > 0) event.args else it.args,
+                    ) else it
+                })
+            }
+            "tool-end" -> applyToolEnd(state, event)
+            "context" -> state.copy(
+                pressureTokens = computePressure(event.raw) ?: state.pressureTokens,
+                contextWindow = event.raw.get("context_window")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: state.contextWindow,
+            )
+            "approval-ask" -> state.copy(
+                approvals = state.approvals.filter { it.requestId != event.requestId } + ApprovalAsk(
+                    event.requestId, event.toolName, event.permissions, event.justification,
+                    event.command, event.rememberable,
+                ),
+                busy = true,
+            )
+            "approval-dismiss" -> state.copy(approvals = state.approvals.filter { it.requestId != event.requestId })
+            "question-ask" -> state.copy(
+                questions = state.questions.filter { it.requestId != event.requestId } + QuestionAsk(
+                    event.requestId,
+                    event.questions.mapIndexed { i, q -> if (q.id.isBlank()) q.copy(id = "q${i + 1}") else q },
+                ),
+                busy = true,
+            )
+            "plan-review-ask" -> state.copy(
+                planReviews = state.planReviews.filter { it.requestId != event.requestId } + PlanReviewAsk(
+                    event.requestId, event.plan, event.title, event.path,
+                ),
+                busy = true,
+            )
+            "mode" -> state.copy(planModeActive = event.active, planModePending = event.pending)
+            "todo" -> state.copy(
+                todos = event.todos,
+                entries = updateLatestAssistant(state.entries) { a ->
+                    val idx = a.tools.indexOfLast { it.name == "todo_write" }
+                    if (idx >= 0) a.copy(tools = a.tools.mapIndexed { i, t -> if (i == idx) t.copy(todos = event.todos) else t })
+                    else a
+                },
+            )
+            "subagent" -> applySubagentEvent(state, event, settled = false)
+            "subagent-settled" -> applySubagentEvent(state, event, settled = true)
+            "subagent-summary" -> applyTaskStatus(state, event.agent?.let { taskIdOf(it) }, "completed")
+            "subagent-report" -> applySubagentReport(state, event)
+            "schedule-created" -> event.schedule?.let { s ->
+                val schedules = mergeSchedules(state.schedules, listOf(s))
+                state.copy(schedules = schedules, entries = state.entries + AssistantEntry(
+                    id = "schedule-${s.id}-${now}",
+                    timestamp = now,
+                    cards = listOf(s),
+                    finalized = true,
+                ))
+            } ?: state
+            "schedule-trigger" -> {
+                val schedule = event.schedule ?: ScheduleRecord(id = "reminder-${now}", title = "提醒", frequency = "已触发")
+                val closed = state.entries.map { e ->
+                    if (e is AssistantEntry && e.live && (e.text.isNotBlank() || e.tools.isNotEmpty())) e.copy(live = false, finalized = true) else e
+                }
+                state.copy(
+                    schedules = mergeSchedules(state.schedules, listOf(schedule)),
+                    entries = closed + ReminderEntry("reminder-${schedule.id}-${event.occurrenceAt ?: now}", schedule, event.occurrenceAt, schedule.prompt),
+                )
+            }
+            "error" -> {
+                val message = if (event.raw.strOrNull("log_path") != null) "${event.message}\n${event.raw.str("log_path")}" else event.message
+                state.copy(
+                    busy = false,
+                    entries = updateLatestAssistant(state.entries) { it.copy(error = message, live = false, finalized = true) },
+                )
+            }
+            "done" -> {
+                val settled = state.entries.mapNotNull { e ->
+                    if (e is AssistantEntry && e.live) {
+                        val produced = e.text.isNotBlank() || e.tools.isNotEmpty()
+                        val aborted = e.error?.contains("abort", ignoreCase = true) == true
+                        val result = e.copy(
+                            live = false,
+                            finalized = true,
+                            thinkingRunning = false,
+                            durationMs = event.raw.get("duration_ms")?.let { runCatching { it.asLong }.getOrNull() } ?: (now - e.timestamp).coerceAtLeast(1),
+                            stopReason = if (aborted) "aborted" else if (produced || e.error == null) "stop" else "error",
+                        )
+                        if (produced || e.error != null) result else null
+                    } else e
+                }
+                state.copy(
+                    entries = settled,
+                    busy = false,
+                    approvals = emptyList(),
+                    questions = emptyList(),
+                    planReviews = emptyList(),
+                    pressureTokens = computePressure(event.raw) ?: state.pressureTokens,
+                    contextWindow = event.raw.get("context_window")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: state.contextWindow,
+                )
+            }
+            "compaction-start" -> {
+                if (state.entries.any { it is CompactEntry && it.live }) state
+                else state.copy(entries = state.entries + CompactEntry("compact-${state.streamGeneration}-${now}", now, live = true), busy = true)
+            }
+            "compaction-end" -> {
+                val shadowed = event.raw.int("shadowed")
+                val summary = event.raw.str("summary")
+                state.copy(entries = state.entries.mapNotNull { e ->
+                    if (e is CompactEntry && e.live) {
+                        if (shadowed <= 0 && summary.isEmpty()) null
+                        else e.copy(live = false, count = shadowed, summary = summary)
+                    } else e
+                })
+            }
+            "turn-end" -> state.copy(entries = updateLatestAssistant(state.entries) { if (it.live) it.copy(thinkingRunning = false) else it })
+            "job" -> {
+                val job = event.raw.obj("job") ?: return state
+                val label = job.str("label").ifEmpty { job.str("kind", "后台任务") }
+                val step = ToolUi(job.str("jobId", "job-${now}"), "job", title = label, content = job.str("output"), running = job.str("status") == "running")
+                state.copy(entries = updateLatestAssistant(state.entries) { it.copy(tools = it.tools + step) })
+            }
+            else -> state
+        }
+    }
+
+    private fun applyUserEvent(state: ChatState, event: ChatEvent, now: Long): ChatState {
+        if (state.entries.any { it is UserEntry && it.serverId == event.id && event.id.isNotEmpty() }) return state
+        val attachments = event.raw.arr("attachments").objects().map {
+            AttachmentRef(it.str("name"), it.str("path"), it.get("size")?.let { s -> runCatching { s.asLong }.getOrNull() })
+        }
+        val plan = event.raw.bool("plan")
+        var index = state.entries.lastIndex
+        while (index >= 0) {
+            val candidate = state.entries[index]
+            if (candidate is AssistantEntry && candidate.live && !candidate.finalized &&
+                candidate.text.isEmpty() && candidate.thinking.isEmpty() && candidate.tools.isEmpty()
+            ) {
+                index -= 1
+                continue
+            }
+            break
+        }
+        val candidate = state.entries.getOrNull(index)
+        if (candidate is UserEntry && candidate.serverId == null && candidate.text == event.text) {
+            val updated = candidate.copy(
+                serverId = event.id,
+                attachments = if (candidate.attachments.isNotEmpty()) candidate.attachments else attachments,
+                plan = candidate.plan || plan,
+            )
+            return state.copy(entries = state.entries.toMutableList().also { it[index] = updated })
+        }
+        val entry = UserEntry(
+            id = if (event.id.isNotEmpty()) event.id else "user-${now}",
+            text = event.text,
+            timestamp = now,
+            attachments = attachments,
+            plan = plan,
+            serverId = event.id.ifEmpty { null },
+        )
+        return state.copy(entries = state.entries + entry)
+    }
+
+    private fun applyLiveSnapshot(state: ChatState, event: ChatEvent, now: Long): ChatState {
+        val raw = event.raw
+        val busy = raw.bool("busy")
+        if (!busy) {
+            return state.copy(busy = false, approvals = emptyList(), questions = emptyList(), planReviews = emptyList())
+        }
+        val thinking = raw.str("thinking")
+        val text = raw.str("text")
+        val tools = raw.arr("tools").objects().map { t ->
+            ToolUi(
+                id = t.str("tool_call_id").ifEmpty { "tool-${t.hashCode()}" },
+                name = t.str("tool_name"),
+                args = t.obj("args") ?: JsonObject(),
+                content = t.str("content"),
+                isError = t.bool("is_error"),
+                running = t.bool("running", true),
+                todos = parseTodos(t.obj("details")),
+            )
+        }
+        val approvals = raw.arr("approvals").objects().map { a ->
+            ApprovalAsk(
+                a.str("request_id"), a.str("tool_name"), a.str("permissions"),
+                a.str("justification"), a.strOrNull("command"), a.bool("rememberable"),
+            )
+        }
+        val questions = raw.arr("questions").objects().map { q ->
+            QuestionAsk(
+                q.str("request_id"),
+                q.arr("questions").objects().mapIndexed { i, spec ->
+                    val parsed = QuestionSpec.fromJson(spec)
+                    if (parsed.id.isBlank()) parsed.copy(id = "q${i + 1}") else parsed
+                },
+            )
+        }
+        val reviews = raw.arr("plan_reviews").objects().map {
+            PlanReviewAsk(it.str("request_id"), it.str("plan"), it.str("title"), it.strOrNull("path"))
+        }
+        val existingIndex = state.entries.indexOfLast { it is AssistantEntry && it.live }
+        val base = if (existingIndex >= 0) state.entries[existingIndex] as AssistantEntry
+        else AssistantEntry("live-${state.streamGeneration}-${now}", now)
+        val hydrated = base.copy(
+            thinking = thinking, thinkingRunning = thinking.isNotEmpty() || tools.any { it.running },
+            text = text, tools = tools, live = true, finalized = false,
+        )
+        val entries = if (existingIndex >= 0) state.entries.toMutableList().also { it[existingIndex] = hydrated }
+        else state.entries + hydrated
+        return state.copy(
+            entries = entries,
+            busy = true,
+            approvals = approvals,
+            questions = questions,
+            planReviews = reviews,
+            todos = tools.lastOrNull { it.name == "todo_write" }?.todos ?: state.todos,
+        )
+    }
+
+    private fun applyToolEnd(state: ChatState, event: ChatEvent): ChatState {
+        val details = event.details
+        val todos = parseTodos(details)
+        val planCard: PlanCard?
+        val newTasks = ArrayList<TaskCard>()
+        val files = ArrayList<PresentedFile>()
+        var schedule: ScheduleRecord? = null
+        if (details != null) {
+            val plan = details.strOrNull("plan")
+            planCard = if (!plan.isNullOrEmpty() || event.toolName == "exit_plan_mode") {
+                PlanCard("plan-${event.toolCallId}", details.str("title", "计划"), details.strOrNull("path"), plan)
+            } else null
+            details.obj("taskCard")?.let { c -> TaskCard.fromJson(c).takeIf { it.taskId > 0 }?.let { newTasks.add(it) } }
+            details.arr("taskCards").objects().forEach { c -> TaskCard.fromJson(c).takeIf { it.taskId > 0 }?.let { newTasks.add(it) } }
+            if (event.toolName == "present" || details.arr("files").size() > 0) {
+                details.arr("files").objects().forEach {
+                    val p = it.str("path")
+                    if (p.isNotEmpty()) files.add(PresentedFile(p, it.strOrNull("description")))
+                }
+            }
+            details.obj("schedule")?.let { schedule = ScheduleRecord.fromJson(it) }
+        } else {
+            planCard = null
+        }
+        return state.withLive { a ->
+            val existing = a.tools.any { it.id == event.toolCallId }
+            val updatedTools = if (existing) a.tools.map {
+                if (it.id == event.toolCallId) it.copy(
+                    name = event.toolName.ifEmpty { it.name },
+                    content = event.content.ifEmpty { it.content },
+                    isError = event.isError,
+                    running = false,
+                    todos = if (todos.isNotEmpty()) todos else it.todos,
+                ) else it
+            } else a.tools + ToolUi(
+                event.toolCallId.ifEmpty { "tool-${a.tools.size}" }, event.toolName,
+                content = event.content, isError = event.isError, running = false, todos = todos,
+            )
+            var next = a.copy(
+                tools = updatedTools,
+                planCards = if (planCard != null && a.planCards.none { it.id == planCard.id }) a.planCards + planCard else a.planCards,
+                taskCards = mergeTaskCards(a.taskCards, newTasks),
+                presented = (a.presented + files).distinctBy { it.path },
+                cards = schedule?.let { if (a.cards.any { c -> c.id == it.id }) a.cards else a.cards + it } ?: a.cards,
+            )
+            next
+        }.let { s ->
+            var next = s
+            if (todos.isNotEmpty()) next = next.copy(todos = todos)
+            if (schedule != null) next = next.copy(schedules = mergeSchedules(next.schedules, listOf(schedule)))
+            next
+        }
+    }
+
+    private fun applySubagentEvent(state: ChatState, event: ChatEvent, settled: Boolean): ChatState {
+        val agent = event.agent ?: return state
+        val taskId = taskIdOf(agent) ?: return state
+        val status = if (settled) {
+            when (agent.str("stopReason")) {
+                "completed" -> "completed"
+                "interrupted" -> "interrupted"
+                "timeout" -> "interrupted"
+                "" -> "sleeping"
+                else -> "failed"
+            }
+        } else if (agent.str("event") == "waiting-user") "waiting_user"
+        else when (val rawStatus = agent.str("status", "running")) {
+            "working" -> "running"
+            else -> rawStatus
+        }
+        val existing = state.allTasks.firstOrNull { it.taskId == taskId }
+        val card = existing?.copy(
+            status = status,
+            capability = agent.strOrNull("capability") ?: existing.capability,
+            capabilityApp = agent.strOrNull("capabilityApp") ?: existing.capabilityApp,
+        ) ?: TaskCard(
+            taskId = taskId,
+            subAgentId = agent.int("subAgentId"),
+            subAgentName = agent.str("name", "子智能体"),
+            task = agent.str("task", "任务 #$taskId"),
+            status = status,
+            capability = agent.strOrNull("capability"),
+            capabilityApp = agent.strOrNull("capabilityApp"),
+        )
+        return upsertTaskCard(state, card)
+    }
+
+    private fun applySubagentReport(state: ChatState, event: ChatEvent): ChatState {
+        val taskId = event.taskId ?: event.taskReport?.taskId
+        val report = event.taskReport
+        val status = when (report?.status) {
+            "failed" -> "failed"
+            "interrupted" -> "interrupted"
+            else -> "completed"
+        }
+        var next = if (taskId != null) applyTaskStatus(state, taskId, status) else state
+        val assistant = AssistantEntry(
+            id = "report-${taskId ?: System.nanoTime()}",
+            timestamp = System.currentTimeMillis(),
+            text = report?.summary ?: event.summary,
+            taskReports = listOfNotNull(report),
+            presented = event.files,
+            finalized = true,
+            stopReason = "stop",
+        )
+        if (next.allTasks.none { it.taskId == (taskId ?: -1) } && taskId != null) {
+            // Older events may not carry a dispatch card; still show the task row.
+            next = upsertTaskCard(
+                next,
+                TaskCard(
+                    taskId = taskId,
+                    task = report?.task.orEmpty().ifEmpty { "任务 #$taskId" },
+                    subAgentName = report?.subAgentName.orEmpty().ifEmpty { "子智能体" },
+                    status = status,
+                ),
+            )
+        }
+        val live = next.lastLive()
+        val cleaned = if (live != null && live.text.isEmpty() && live.tools.isEmpty() && live.thinking.isEmpty() && live.taskCards.isEmpty()) {
+            next.entries.filterNot { it.id == live.id }
+        } else next.entries
+        return next.copy(entries = cleaned + assistant)
+    }
+
+    private fun applyTaskStatus(state: ChatState, taskId: Int?, status: String): ChatState {
+        if (taskId == null) return state
+        val existing = state.allTasks.firstOrNull { it.taskId == taskId } ?: return state
+        return upsertTaskCard(state, existing.copy(status = status))
+    }
+
+    private fun upsertTaskCard(state: ChatState, card: TaskCard): ChatState {
+        val entries = state.entries.map { entry ->
+            if (entry is AssistantEntry) {
+                val idx = entry.taskCards.indexOfFirst { it.taskId == card.taskId }
+                if (idx >= 0) {
+                    if (entry.taskCards[idx] == card) entry
+                    else entry.copy(taskCards = entry.taskCards.toMutableList().also { it[idx] = card })
+                } else entry
+            } else entry
+        }
+        if (entries.any { e -> e is AssistantEntry && e.taskCards.any { it.taskId == card.taskId } }) {
+            return state.copy(entries = entries)
+        }
+        // Put new agent-only cards on the live/latest assistant.
+        val list = entries.toMutableList()
+        val idx = list.indexOfLast { it is AssistantEntry && it.live }.let { if (it >= 0) it else list.indexOfLast { it is AssistantEntry } }
+        if (idx >= 0) {
+            val a = list[idx] as AssistantEntry
+            list[idx] = a.copy(taskCards = a.taskCards + card)
+            return state.copy(entries = list)
+        }
+        list.add(AssistantEntry("task-${card.taskId}", System.currentTimeMillis(), taskCards = listOf(card), finalized = true))
+        return state.copy(entries = list)
+    }
+
+    private fun ChatState.withLive(transform: (AssistantEntry) -> AssistantEntry): ChatState {
+        val list = entries.toMutableList()
+        val idx = list.indexOfLast { it is AssistantEntry && it.live }
+        if (idx >= 0) {
+            list[idx] = transform(list[idx] as AssistantEntry)
+        } else {
+            val base = AssistantEntry("live-${streamGeneration}-${System.nanoTime()}", System.currentTimeMillis(), live = true)
+            list.add(transform(base))
+        }
+        return copy(entries = list)
+    }
+
+    private fun ChatState.lastLive(): AssistantEntry? = entries.lastOrNull { it is AssistantEntry && it.live } as? AssistantEntry
+
+    private fun updateLatestAssistant(entries: List<ChatEntry>, transform: (AssistantEntry) -> AssistantEntry): List<ChatEntry> {
+        val idx = entries.indexOfLast { it is AssistantEntry && it.live }.let { if (it >= 0) it else entries.indexOfLast { it is AssistantEntry } }
+        if (idx < 0) return entries
+        return entries.toMutableList().also { it[idx] = transform(it[idx] as AssistantEntry) }
+    }
+
+    private fun mergeTaskCards(old: List<TaskCard>, incoming: List<TaskCard>): List<TaskCard> {
+        val result = old.toMutableList()
+        for (card in incoming) {
+            val idx = result.indexOfFirst { it.taskId == card.taskId }
+            if (idx >= 0) result[idx] = card else result.add(card)
+        }
+        return result
+    }
+
+    private fun mergeSchedules(a: List<ScheduleRecord>, b: List<ScheduleRecord>): List<ScheduleRecord> {
+        val map = LinkedHashMap<String, ScheduleRecord>()
+        (a + b).forEach { map[it.id.ifEmpty { it.title + it.prompt }] = it }
+        return map.values.toList()
+    }
+
+    private fun taskIdOf(agent: JsonObject): Int? =
+        if (agent.has("taskId")) agent.int("taskId") else if (agent.has("task_id")) agent.int("task_id") else null
+
+    private fun computePressure(raw: JsonObject): Long? {
+        val pressure = raw.get("pressure_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() }
+        if (pressure != null) return pressure
+        val input = raw.get("input_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: return null
+        val cacheRead = raw.get("cache_read_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: 0
+        val cacheWrite = raw.get("cache_write_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: 0
+        return input + cacheRead + cacheWrite
+    }
+
+    private fun parseTodos(details: JsonObject?): List<TodoItem> =
+        details?.arr("todos")?.objects()?.map {
+            TodoItem(it.str("id"), it.str("content"), it.str("status", "pending"))
+        }?.takeIf { it.isNotEmpty() } ?: emptyList()
+
+    private fun parseAttachments(item: JsonObject): List<AttachmentRef> =
+        item.arr("attachments").objects().mapNotNull {
+            val path = it.str("path")
+            val name = it.str("name").ifEmpty { path.substringAfterLast('/').substringAfterLast('\\') }
+            if (path.isEmpty() && name.isEmpty()) null
+            else AttachmentRef(name, path, it.get("size")?.let { s -> runCatching { s.asLong }.getOrNull() })
+        }
+}
+

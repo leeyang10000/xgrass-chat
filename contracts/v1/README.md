@@ -32,6 +32,15 @@ Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
 | `claim_request.json` / `claim_response.json` | `POST /v1/keys/claim` | Account claims a node key; optional device name/FRP status fields |
 | `claim_conflict.json` | `POST /v1/keys/claim` 409 | Other account already owns the key (no owner leak) |
 | `sync_request.json` / `sync_response.json` | `POST /v1/harness/sync` | Full key snapshot, optional `frp` protocol/local opt-in, `frp` config or null |
+| `harness_notify_request.json` / `harness_notify_response.json` | `POST /v1/harness/notify` | Closed `{kind, harness_id, event_id}` envelope (no chat content); `xgd_` credential only |
+| `harness_notify_duplicate_response.json` | `POST /v1/harness/notify` | Idempotent duplicate `(harness_id, event_id, kind)` delivery: `accepted:false`, `duplicate:true` |
+| `task_preview.json` | `GET /api/tasks/{id}/preview` | Sanitized task preview sample consumed by Android `TaskPreviewTest`; class prompt/skill content redacted, real producer shape covered by core `task_preview_returns_metadata_and_child_messages` |
+| `settings_patch.json` | `POST /api/settings` / `POST /api/appearance` | Sanitized partial settings/appearance patch samples consumed by Android tests (only changed fields) |
+| `devices_register_request.json` / `devices_register_response.json` | `POST /v1/devices` | Android device registration/upsert; response is metadata only (never the push token) |
+| `devices_list_response.json` | `GET /v1/devices` | Account-isolated device metadata list; never returns push tokens |
+| `devices_delete_response.json` | `DELETE /v1/devices/{id}` | Account-isolated removal result |
+| `error_device_conflict.json` | `POST /v1/devices` 409 | Device id already registered to another account |
+| `error_invalid_input.json` | Any API 400 | Malformed, oversized or unknown-field request body |
 | `frp_control.json` | `POST /v1/harness/sync` / `POST /v1/harness/frp/refresh` | `frp_http_v1` node control config: assigned domain, per-node `xfrp_` credential, probe challenge, renewal time |
 | `frp_status_response.json` | `POST /v1/harness/frp/refresh` | Lightweight renewal/revocation poll and Server readiness state |
 | `frp_plugin_login_request.json` / `frp_plugin_login_response.json` | frps v0.72.1 HTTP plugin `Login` | Full login content with `unchange:false` and authenticated `user`/`run_id` |
@@ -100,9 +109,51 @@ Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
   protected `/apps/*` with exact Web/node Origin checks, and the internal probe
   route. Unknown paths return JSON 404.
 
+## Mobile notification protocol
+
+- **Android session shape**: `POST /v1/auth/login` and `/v1/auth/register`
+  accept body `client: "android"` or header `X-Xgrass-Client: android` and
+  return the same Bearer session JSON as the desktop client (`token`,
+  `token_kind: "session"`, no HttpOnly cookies). The regular web login keeps
+  issuing cookies plus CSRF.
+- **Devices**: all `/v1/devices*` routes require a user session Bearer (PATs are
+  rejected with `403 insufficient_scope`). `POST /v1/devices` accepts exactly
+  `{platform:"android", device_id, push_provider:"fcm"|"none", push_token?}`;
+  unknown fields, wrong platform/provider, missing FCM token, a token with
+  `none`, and oversized values return `400 invalid_input`. `device_id` is
+  unique across accounts; re-registering the same id for the owning account
+  rotates the provider/token and refreshes `last_seen` (409 `device_conflict`
+  for another account). Lists are account-isolated and never include push
+  tokens. `DELETE /v1/devices/{id}` is scoped to the current account.
+- **Harness notify**: `POST /v1/harness/notify` is authenticated only by the
+  node device credential (`xgd_`, same as sync). Body is exactly
+  `{kind, harness_id, event_id}`; `kind` is closed to `chat_done`,
+  `schedule_reminder`, `approval_ask`; unknown fields (including any chat
+  content, title, command or attachment), a `harness_id` mismatch (403),
+  empty/oversized/invalid `event_id` are rejected. Duplicate deliveries for the
+  same `(harness_id, event_id, kind)` return `accepted:false, duplicate:true`
+  without re-fanning out.
+- **Fan-out authorization**: recipients are Android devices of accounts that
+  own an active (unrevoked) claimed API key for the informing `harness_id`.
+  `provider:"none"` devices count as recipients but receive no network push.
+  FCM HTTP v1 is an optional replaceable transport configured only from runtime
+  environment (`XGRASS_FCM_PROJECT_ID` + `XGRASS_FCM_ACCESS_TOKEN` or
+  `XGRASS_FCM_ACCESS_TOKEN_FILE`, optional `XGRASS_FCM_ENDPOINT`); with no
+  credentials it is disabled by default and the request still succeeds with
+  `pushed:0`. Push failures/timeouts are counted in `failed` and never fail the
+  response; permanent invalid tokens (`404`/`UNREGISTERED`) remove that stored
+  registration if its ciphertext still matches. Google credentials/private keys
+  are never stored in MySQL.
+- **Host reporting**: an enrolled node whose runtime `XGRASS_SERVER_URL` matches
+  its enrolled server best-effort POSTs `done -> chat_done`,
+  `schedule-trigger -> schedule_reminder`, `approval-ask -> approval_ask`
+  asynchronously through a bounded queue with a 5s timeout. Unconfigured nodes
+  make no outbound requests; failures are only logged.
+
 ## Executable checks
 
 - `cargo test -p xgrass-host contract`
 - `cargo test -p xgrass-server contract`
 - `pnpm --dir ui test` (includes `src/transport-contract.test.ts`)
 - `pnpm run test:builtin-apps`
+- `cd android && ./gradlew :app:testDebugUnitTest` (SSE, meta/error, devices, LAN bindings, settings, task preview)

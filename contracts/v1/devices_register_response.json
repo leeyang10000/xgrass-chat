@@ -1,0 +1,9 @@
+{
+  "device": {
+    "id": "dev_0123456789abcdef01234567",
+    "platform": "android",
+    "device_id": "android-device-123",
+    "push_provider": "fcm",
+    "last_seen": "2026-01-01T00:00:00Z"
+  }
+}

@@ -1,0 +1,622 @@
+package com.xgrass.chat.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.xgrass.chat.AppContainer
+import com.xgrass.chat.data.HarnessApi
+import com.xgrass.chat.data.Json
+import com.xgrass.chat.data.ProviderModel
+import com.xgrass.chat.data.ProviderView
+import com.xgrass.chat.data.ProvidersPayload
+import com.xgrass.chat.data.SessionInfo
+import com.xgrass.chat.data.arr
+import com.xgrass.chat.data.bool
+import com.xgrass.chat.data.objects
+import com.xgrass.chat.data.str
+import com.xgrass.chat.data.strOrNull
+import com.xgrass.chat.ui.components.ErrorBanner
+import com.xgrass.chat.ui.components.NoticeBanner
+import kotlinx.coroutines.launch
+
+private data class ProviderEditForm(
+    val id: String?,
+    val displayName: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val hasSavedKey: Boolean,
+    val models: List<ProviderModel>,
+    val source: String,
+    val env: List<String> = emptyList(),
+    val baseUrlEnv: List<String> = emptyList(),
+    val retryMode: String? = null,
+    val saving: Boolean = false,
+    val fetching: Boolean = false,
+    val error: String? = null,
+    val notice: String? = null,
+    val envStatus: Map<String, Boolean> = emptyMap(),
+)
+
+@Composable
+internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+    val c = LocalXColors.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var payload by remember { mutableStateOf<ProvidersPayload?>(null) }
+    var settings by remember { mutableStateOf(JsonObject()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    var showThinkingPicker by remember { mutableStateOf(false) }
+    var showWorkerModels by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<ProviderEditForm?>(null) }
+    var workdirDraft by remember { mutableStateOf<String?>(null) }
+    var deleteTarget by remember { mutableStateOf<ProviderView?>(null) }
+
+    suspend fun load() {
+        loading = true; loadError = null
+        try {
+            val providers = container.settingsRepository.getProviders()
+            val rawSettings = container.settingsRepository.getSettings()
+            payload = providers
+            settings = rawSettings
+        } catch (e: Throwable) {
+            loadError = e.message ?: "加载模型设置失败"
+        } finally {
+            loading = false
+        }
+    }
+    LaunchedEffect(session?.generation) { load() }
+
+    fun withBusy(block: suspend () -> Unit) {
+        if (busy) return
+        busy = true; error = null; notice = null
+        scope.launch {
+            try {
+                block()
+            } catch (e: Throwable) {
+                error = e.message ?: "操作失败"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun selectModel(provider: String, model: String) = withBusy {
+        payload = container.settingsRepository.selectModel(provider, model)
+        refreshMeta(container)
+        showModelPicker = false
+        notice = "已切换当前模型"
+    }
+
+    fun chooseThinking(effort: String?) = withBusy {
+        val body = if (effort.isNullOrEmpty()) Json.obj("thinkingClear" to true) else Json.obj("thinking" to effort)
+        container.settingsRepository.applySettings(body)
+        payload = container.settingsRepository.getProviders()
+        refreshMeta(container)
+        showThinkingPicker = false
+        notice = if (effort.isNullOrEmpty()) "推理等级已恢复自动" else "已保存推理等级"
+    }
+
+    fun saveWorkerModels(models: JsonArray) = withBusy {
+        payload = container.settingsRepository.setWorkerModels(models)
+        refreshMeta(container)
+        showWorkerModels = false
+        notice = "已保存子任务模型"
+    }
+
+    fun openEditor(provider: ProviderView?) {
+        editing = if (provider == null) ProviderEditForm(
+            id = null, displayName = "", baseUrl = "", apiKey = "", hasSavedKey = false,
+            models = emptyList(), source = "custom",
+        ) else ProviderEditForm(
+            id = provider.id, displayName = provider.displayName, baseUrl = provider.baseUrl,
+            apiKey = "", hasSavedKey = provider.hasApiKey, models = provider.models,
+            source = provider.source, env = provider.env, baseUrlEnv = provider.baseUrlEnv,
+            retryMode = provider.retryMode,
+        )
+        if (provider != null && provider.env.isNotEmpty()) {
+            scope.launch {
+                runCatching { container.settingsRepository.envStatus(provider.env) }.onSuccess { status ->
+                    editing = editing?.takeIf { it.id == provider.id }?.copy(envStatus = status)
+                }
+            }
+        }
+    }
+
+    fun saveProvider(form: ProviderEditForm) {
+        val name = form.displayName.trim()
+        if (name.isEmpty()) { editing = form.copy(error = "请填写名称"); return }
+        val base = form.baseUrl.trim()
+        if (form.source == "custom" && base.isEmpty()) { editing = form.copy(error = "请填写接口地址"); return }
+        if (base.isNotEmpty() && !base.startsWith("http://", true) && !base.startsWith("https://", true)) {
+            editing = form.copy(error = "接口地址需以 http:// 或 https:// 开头"); return
+        }
+        val models = form.models.filter { it.id.isNotBlank() }
+        if (models.isEmpty()) { editing = form.copy(error = "至少添加一个模型"); return }
+        val existing = payload?.providers.orEmpty()
+        val id = form.id ?: run {
+            val baseId = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "provider" }
+            var candidate = baseId
+            var n = 2
+            while (existing.any { it.id == candidate }) { candidate = "$baseId-${n++}" }
+            candidate
+        }
+        val body = Json.obj(
+            "id" to id,
+            "displayName" to name,
+            "baseUrl" to base,
+            "models" to models.map { it.toJson() },
+            "source" to form.source,
+        )
+        if (form.apiKey.trim().isNotEmpty()) body.addProperty("apiKey", form.apiKey.trim())
+        if (form.env.isNotEmpty()) body.add("env", Json.valueOf(form.env))
+        if (form.baseUrlEnv.isNotEmpty()) body.add("baseUrlEnv", Json.valueOf(form.baseUrlEnv))
+        if (!form.retryMode.isNullOrBlank()) body.addProperty("retryMode", form.retryMode)
+        editing = form.copy(saving = true, error = null, notice = null)
+        scope.launch {
+            try {
+                payload = container.settingsRepository.saveProvider(body)
+                refreshMeta(container)
+                editing = null
+                notice = "已保存提供商"
+            } catch (e: Throwable) {
+                editing = editing?.copy(saving = false, error = e.message ?: "保存失败")
+            }
+        }
+    }
+
+    fun fetchRemoteModels(form: ProviderEditForm) {
+        val base = form.baseUrl.trim()
+        if (base.isEmpty()) { editing = form.copy(error = "请先填写接口地址"); return }
+        editing = form.copy(fetching = true, error = null, notice = null)
+        scope.launch {
+            try {
+                val remote = container.settingsRepository.listRemoteModels(
+                    base, form.apiKey.trim().ifEmpty { null }, form.id,
+                )
+                if (remote.isEmpty()) {
+                    editing = form.copy(fetching = false, error = "未获取到模型列表")
+                } else {
+                    val merged = form.models.toMutableList()
+                    for (model in remote) {
+                        if (merged.none { it.id == model.id }) merged.add(model)
+                    }
+                    editing = form.copy(fetching = false, models = merged, notice = "已获取 ${remote.size} 个模型")
+                }
+            } catch (e: Throwable) {
+                editing = editing?.copy(fetching = false, error = e.message ?: "获取模型失败")
+            }
+        }
+    }
+
+    val currentEdit = editing
+    if (currentEdit != null) {
+        ProviderEditorPage(
+            form = currentEdit,
+            onChange = { editing = it },
+            onBack = { editing = null },
+            onForceClose = { editing = null },
+            onSave = { saveProvider(it) },
+            onFetchModels = { fetchRemoteModels(it) },
+        )
+        return
+    }
+
+    SettingsSubScaffold("模型", session, onBack) {
+        if (loading || loadError != null) {
+            LoadingPane(loadError) { scope.launch { load() } }
+            return@SettingsSubScaffold
+        }
+        val data = payload
+        if (data == null) {
+            LoadingPane("没有模型数据") { scope.launch { load() } }
+            return@SettingsSubScaffold
+        }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            NodeImpactHint(session)
+            if (error != null) ErrorBanner(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            if (notice != null) NoticeBanner(notice, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            Spacer(Modifier.height(4.dp))
+            SettingsRow(
+                "当前提供商",
+                value = data.providers.firstOrNull { it.id == data.activeProvider }?.displayName ?: data.activeProvider ?: "未设置",
+                onClick = { showModelPicker = true },
+            )
+            SettingsRow(
+                "推理等级",
+                value = data.thinking.ifEmpty { "自动" },
+                onClick = { showThinkingPicker = true },
+            )
+            val workerCount = data.workerModels.size()
+            SettingsRow(
+                "子任务模型",
+                value = if (workerCount == 0) "仅当前模型" else "$workerCount 条路由",
+                onClick = { showWorkerModels = true },
+            )
+            DividerLine()
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("提供商管理", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text("＋ 添加提供商", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { openEditor(null) }.padding(6.dp))
+            }
+            if (data.providers.isEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(16.dp)) {
+                    NoticeBanner("还没有配置提供商。添加一个提供商并配置模型后即可开始对话。")
+                }
+                XButton("添加提供商", onClick = { openEditor(null) }, modifier = Modifier.padding(horizontal = 16.dp))
+            }
+            for (provider in data.providers) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { openEditor(provider) }.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(provider.displayName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(6.dp))
+                            Pill(
+                                when (provider.source) {
+                                    "builtin" -> "内置"
+                                    "catalog" -> "目录"
+                                    else -> "自定义"
+                                },
+                                c.muted, c.bubble,
+                            )
+                        }
+                        Text(
+                            listOf(
+                                provider.baseUrl.ifEmpty { "使用默认接口地址" },
+                                "${provider.models.size} 个模型",
+                                if (provider.hasApiKey) "密钥已配置" else "未配置密钥",
+                            ).joinToString(" · "),
+                            color = c.muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!provider.ready) {
+                            Text("当前不可直接请求（可能缺少密钥或环境变量）", color = c.warn, fontSize = 11.sp)
+                        }
+                    }
+                    Text("编辑", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) { openEditor(provider) }.padding(8.dp))
+                    Text("删除", color = c.danger, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) { deleteTarget = provider }.padding(8.dp))
+                }
+                DividerLine()
+            }
+            DividerLine()
+            SettingsRow("工作目录", value = settings.str("workdir"), onClick = { workdirDraft = settings.str("workdir") })
+            Text("工作目录保存在节点上；更改会影响该节点后续会话与任务的文件根目录。", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+        }
+    }
+
+    if (showModelPicker) {
+        XDialog(title = "选择模型", onDismiss = { if (!busy) showModelPicker = false }) {
+            Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                val data = payload
+                if (data == null || data.providers.isEmpty()) {
+                    Text("暂无提供商，请先添加提供商。", color = c.muted)
+                }
+                for (provider in data?.providers.orEmpty()) {
+                    Text(
+                        provider.displayName,
+                        color = c.muted, fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                    )
+                    for (model in provider.models) {
+                        val active = provider.id == data?.activeProvider && model.id == data?.activeModel
+                        Row(
+                            Modifier.fillMaxWidth().clickable(enabled = !busy) { selectModel(provider.id, model.id) }.padding(vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(if (active) "✓" else "", color = c.blue, modifier = Modifier.width(24.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(model.name.ifEmpty { model.id }, style = MaterialTheme.typography.bodyMedium)
+                                if (model.name.isNotEmpty() && model.name != model.id) Text(model.id, color = c.muted, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
+        }
+    }
+
+    if (showThinkingPicker) {
+        val data = payload
+        XDialog(title = "推理等级", onDismiss = { if (!busy) showThinkingPicker = false }) {
+            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                val current = data?.thinking.orEmpty()
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = !busy) { chooseThinking(null) }.padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(if (current.isEmpty()) "✓" else "", color = c.blue, modifier = Modifier.width(24.dp))
+                    Text("自动（模型默认）", style = MaterialTheme.typography.bodyMedium)
+                }
+                for (effort in data?.reasoning?.efforts.orEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable(enabled = !busy) { chooseThinking(effort.wire ?: effort.id) }.padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(if (current == effort.id || current == effort.wire) "✓" else "", color = c.blue, modifier = Modifier.width(24.dp))
+                        Column {
+                            Text(effort.name, style = MaterialTheme.typography.bodyMedium)
+                            if (effort.wire != null && effort.wire != effort.id) Text(effort.wire, color = c.muted, fontSize = 11.sp)
+                        }
+                    }
+                }
+                if (data?.reasoning?.efforts.isNullOrEmpty()) {
+                    Text("当前模型没有声明可选推理等级；可保持自动。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
+                }
+            }
+            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
+        }
+    }
+
+    if (showWorkerModels) {
+        val data = payload
+        XDialog(title = "子任务模型", onDismiss = { if (!busy) showWorkerModels = false }) {
+            val key = remember(showWorkerModels) {
+                val initial = LinkedHashSet<String>()
+                data?.workerModels?.objects()?.forEach { o ->
+                    val p = o.str("provider"); val m = o.str("model")
+                    if (p.isNotEmpty() && m.isNotEmpty()) initial.add("$p\u0000$m")
+                }
+                mutableStateOf<MutableSet<String>>(initial)
+            }
+            val selected = key
+            Text("选择主对话可以派发给子任务的路由；不选则仅使用当前对话模型。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(6.dp))
+            Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                for (provider in data?.providers.orEmpty()) {
+                    Text(provider.displayName, color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
+                    for (model in provider.models) {
+                        val key = "${provider.id}\u0000${model.id}"
+                        val checked = key in selected.value
+                        Row(
+                            Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                                val next = selected.value.toMutableSet()
+                                if (checked) next.remove(key) else next.add(key)
+                                selected.value = next
+                            }.padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(if (checked) "☑" else "□", color = if (checked) c.blue else c.muted, modifier = Modifier.width(24.dp))
+                            Text(model.name.ifEmpty { model.id }, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+                if (data?.providers.isNullOrEmpty()) Text("暂无可用提供商", color = c.muted)
+            }
+            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                XButton("取消", onClick = { showWorkerModels = false }, primary = false, enabled = !busy)
+                Spacer(Modifier.width(8.dp))
+                XButton("保存", onClick = {
+                    val array = JsonArray()
+                    for (key in selected.value) {
+                        val parts = key.split("\u0000")
+                        if (parts.size == 2) array.add(Json.obj("provider" to parts[0], "model" to parts[1]))
+                    }
+                    saveWorkerModels(array)
+                }, enabled = !busy)
+            }
+        }
+    }
+
+    deleteTarget?.let { target ->
+        ConfirmDialog(
+            title = "删除提供商「${target.displayName}」？",
+            text = "将从节点删除该提供商的配置与 API Key。如果它是当前提供商，节点会回退到其他可用配置。",
+            confirmLabel = "删除", danger = true,
+            onConfirm = {
+                deleteTarget = null
+                withBusy {
+                    payload = container.settingsRepository.deleteProvider(target.id)
+                    refreshMeta(container)
+                    notice = "已删除提供商"
+                }
+            },
+            onDismiss = { deleteTarget = null },
+        )
+    }
+
+    workdirDraft?.let { draft ->
+        var working by remember(draft) { mutableStateOf(draft) }
+        XDialog(title = "工作目录", onDismiss = { if (!busy) workdirDraft = null }) {
+            Text("节点上的绝对目录路径。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(6.dp))
+            XTextField(
+                value = working, onValueChange = { working = it }, placeholder = "/workspace",
+                enabled = !busy, modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri,
+            )
+            if (error != null) ErrorBanner(error, Modifier.padding(top = 6.dp))
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                XButton("取消", onClick = { workdirDraft = null }, primary = false, enabled = !busy)
+                Spacer(Modifier.width(8.dp))
+                XButton("保存", onClick = {
+                    if (working.trim().isEmpty()) { error = "工作目录不能为空"; return@XButton }
+                    withBusy {
+                        settings = container.settingsRepository.applySettings(Json.obj("workdir" to working.trim()))
+                        refreshMeta(container)
+                        workdirDraft = null
+                        notice = "已保存工作目录"
+                    }
+                }, enabled = !busy)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderEditorPage(
+    form: ProviderEditForm,
+    onChange: (ProviderEditForm) -> Unit,
+    onBack: () -> Unit,
+    onForceClose: () -> Unit,
+    onSave: (ProviderEditForm) -> Unit,
+    onFetchModels: (ProviderEditForm) -> Unit,
+) {
+    val c = LocalXColors.current
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val initial = remember(form.id) {
+        form.copy(saving = false, fetching = false, error = null, notice = null, envStatus = emptyMap(), apiKey = "")
+    }
+    val dirty = form.copy(saving = false, fetching = false, error = null, notice = null, envStatus = emptyMap(), apiKey = "") != initial ||
+        form.apiKey.isNotBlank()
+    fun requestBack() {
+        if (form.saving) return
+        if (dirty) confirmDiscard = true else onForceClose()
+    }
+    BackHandler { requestBack() }
+
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+        TopBar(
+            title = if (form.id == null) "添加提供商" else "编辑提供商",
+            subtitle = "正在配置：${form.displayName.ifBlank { form.id ?: "新提供商" }}",
+            onBack = { requestBack() },
+            actions = { Text("保存", color = if (form.saving) c.muted else c.blue, fontWeight = FontWeight.Medium, modifier = Modifier.clickable(enabled = !form.saving) { onSave(form) }.padding(12.dp)) },
+        )
+        DividerLine()
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            Text(
+                "这些设置保存在节点上；提供商标识：${form.id ?: "保存后自动生成"}（${when (form.source) { "builtin" -> "内置"; "catalog" -> "目录"; else -> "自定义" }}）",
+                color = c.muted, fontSize = 11.sp,
+            )
+            if (form.env.isNotEmpty()) {
+                val configured = form.env.filter { form.envStatus[it] == true }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "环境变量：${form.env.joinToString(", ")}" + when {
+                        form.envStatus.isEmpty() -> ""
+                        configured.isNotEmpty() -> "（已检测到：${configured.joinToString(", ")}）"
+                        else -> "（节点上尚未设置）"
+                    },
+                    color = c.muted, fontSize = 11.sp,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            FieldLabel("名称")
+            XTextField(
+                value = form.displayName, onValueChange = { onChange(form.copy(displayName = it, error = null)) },
+                placeholder = "DeepSeek", enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+            FieldLabel("接口地址")
+            XTextField(
+                value = form.baseUrl, onValueChange = { onChange(form.copy(baseUrl = it, error = null)) },
+                placeholder = "https://api.example.com", enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
+                keyboardType = KeyboardType.Uri,
+            )
+            Spacer(Modifier.height(12.dp))
+            FieldLabel("API Key", if (form.hasSavedKey) "已配置密钥，留空保持不变" else "尚未配置密钥")
+            XTextField(
+                value = form.apiKey, onValueChange = { onChange(form.copy(apiKey = it, error = null)) },
+                placeholder = if (form.hasSavedKey) "已配置，留空不变" else "输入 API Key",
+                password = true, enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("模型列表", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                if (form.fetching) {
+                    Text("获取中…", color = c.muted, fontSize = 12.sp)
+                } else {
+                    Text("获取模型", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !form.saving) { onFetchModels(form) }.padding(6.dp))
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            for ((index, model) in form.models.withIndex()) {
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    XTextField(
+                        value = model.id,
+                        onValueChange = { value ->
+                            val next = form.models.toMutableList()
+                            next[index] = model.copy(id = value, name = if (model.name == model.id) value else model.name)
+                            onChange(form.copy(models = next, error = null))
+                        },
+                        placeholder = "模型 ID", enabled = !form.saving, modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    XTextField(
+                        value = model.contextWindow?.toString().orEmpty(),
+                        onValueChange = { value ->
+                            val next = form.models.toMutableList()
+                            next[index] = model.copy(contextWindow = value.filter { it.isDigit() }.toIntOrNull())
+                            onChange(form.copy(models = next))
+                        },
+                        placeholder = "上下文", enabled = !form.saving, modifier = Modifier.width(82.dp),
+                        keyboardType = KeyboardType.Number,
+                    )
+                    Box(Modifier.size(36.dp).clickable(enabled = !form.saving) {
+                        onChange(form.copy(models = form.models.toMutableList().also { it.removeAt(index) }))
+                    }, contentAlignment = Alignment.Center) { Text("×", color = c.muted) }
+                }
+                val detected = model.detectedContextWindow
+                if (detected != null) Text("上次探测窗口：$detected tokens", color = c.muted, fontSize = 11.sp)
+            }
+            Text(
+                "＋ 添加模型",
+                color = if (form.saving) c.muted else c.blue, fontSize = 13.sp,
+                modifier = Modifier.clickable(enabled = !form.saving) {
+                    onChange(form.copy(models = form.models + ProviderModel(id = "", name = ""), error = null))
+                }.padding(vertical = 10.dp),
+            )
+            if (form.error != null) { Spacer(Modifier.height(4.dp)); ErrorBanner(form.error) }
+            if (form.notice != null) { Spacer(Modifier.height(4.dp)); NoticeBanner(form.notice) }
+            Spacer(Modifier.height(16.dp))
+            XButton(
+                text = if (form.saving) "保存中…" else "保存",
+                onClick = { onSave(form) },
+                enabled = !form.saving,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+    if (confirmDiscard) {
+        ConfirmDialog(
+            title = "放弃未保存的更改？",
+            text = "当前提供商的修改尚未保存。",
+            confirmLabel = "放弃", danger = true,
+            onConfirm = { confirmDiscard = false; onForceClose() },
+            onDismiss = { confirmDiscard = false },
+        )
+    }
+}

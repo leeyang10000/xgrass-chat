@@ -1,0 +1,12 @@
+{
+  "settings_patch": {
+    "httpProxy": "",
+    "permission": "workspace-write",
+    "contextSizeK": 128
+  },
+  "appearance_patch": {
+    "theme": "dark",
+    "palette": "forest",
+    "busySend": "queue"
+  }
+}

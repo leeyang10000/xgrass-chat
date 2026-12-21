@@ -1,0 +1,106 @@
+package com.xgrass.chat.data
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+
+/** Node settings / providers / skills / MCP / capabilities API facade. */
+class SettingsRepository(private val nodeManager: NodeSessionManager) {
+
+    private suspend fun <T> call(block: suspend (NodeSession, HarnessApi) -> T): T {
+        val session = nodeManager.current() ?: throw HarnessError("尚未连接节点", code = "not_connected")
+        val gen = session.generation
+        try {
+            val result = block(session, session.api)
+            if (!nodeManager.isCurrent(gen)) {
+                throw HarnessError("连接已切换，旧响应已丢弃", code = "stale_connection", stale = true, aborted = true)
+            }
+            return result
+        } catch (e: HarnessError) {
+            if (e.status == 401 || e.status == 403) {
+                if (nodeManager.isCurrent(gen)) nodeManager.reportAuthFailure(gen, e.status)
+            }
+            throw e
+        }
+    }
+
+    suspend fun getSettings(): JsonObject = call { _, api -> api.getJson("/api/settings") ?: JsonObject() }
+
+    suspend fun getMeta(): JsonObject = call { _, api -> api.getJson("/api/meta") ?: throw HarnessError("meta 响应为空") }
+
+    suspend fun getProviders(): ProvidersPayload = call { _, api ->
+        ProvidersPayload.fromJson(api.getJson("/api/providers") ?: JsonObject())
+    }
+
+    suspend fun saveProvider(provider: JsonObject): ProvidersPayload = call { _, api ->
+        ProvidersPayload.fromJson(api.postJson("/api/providers", provider) ?: JsonObject())
+    }
+
+    suspend fun deleteProvider(id: String): ProvidersPayload = call { _, api ->
+        ProvidersPayload.fromJson(api.requestJson("DELETE", "/api/providers/${encode(id)}") ?: JsonObject())
+    }
+
+    suspend fun selectModel(provider: String, model: String): ProvidersPayload = call { _, api ->
+        ProvidersPayload.fromJson(api.postJson("/api/providers/select", Json.obj("provider" to provider, "model" to model)) ?: JsonObject())
+    }
+
+    suspend fun setWorkerModels(models: JsonArray): ProvidersPayload = call { _, api ->
+        ProvidersPayload.fromJson(api.postJson("/api/providers/worker-models", Json.obj("models" to models)) ?: JsonObject())
+    }
+
+    suspend fun listRemoteModels(baseUrl: String, apiKey: String?, providerId: String?): List<ProviderModel> = call { _, api ->
+        val body = Json.obj("baseUrl" to baseUrl)
+        if (!apiKey.isNullOrBlank()) body.addProperty("apiKey", apiKey)
+        if (!providerId.isNullOrBlank()) body.addProperty("providerId", providerId)
+        val payload = api.postJson("/api/models/list", body) ?: JsonObject()
+        payload.arr("models").objects().map { ProviderModel.fromJson(it) }
+    }
+
+    suspend fun envStatus(names: List<String>): Map<String, Boolean> = call { _, api ->
+        if (names.isEmpty()) return@call emptyMap()
+        val payload = api.postJson("/api/env-status", Json.obj("names" to names)) ?: JsonObject()
+        payload.entrySet().associate { (k, v) -> k to (v.isJsonPrimitive && runCatching { v.asBoolean }.getOrDefault(false)) }
+    }
+
+    suspend fun applyAppearance(body: JsonObject): JsonObject = call { _, api ->
+        api.postJson("/api/appearance", body) ?: throw HarnessError("外观响应为空")
+    }
+
+    suspend fun applySettings(body: JsonObject): JsonObject = call { _, api ->
+        api.postJson("/api/settings", body) ?: JsonObject()
+    }
+
+    suspend fun clearBrowserProfile(): JsonObject = call { _, api ->
+        api.postJson("/api/browser-profile/clear", JsonObject()) ?: JsonObject()
+    }
+
+    suspend fun checkCua(): JsonObject? = call { _, api -> api.postJson("/api/cua/check", JsonObject()) }
+
+    suspend fun revokeCua(): JsonObject? = call { _, api -> api.postJson("/api/cua/revoke", JsonObject()) }
+
+    suspend fun saveMcp(server: JsonObject): NodeMeta = call { _, api ->
+        val payload = api.postJson("/api/mcp", server) ?: throw HarnessError("MCP 响应为空")
+        HarnessApi.validateMeta(payload)
+    }
+
+    suspend fun toggleMcp(name: String, enabled: Boolean): NodeMeta = call { _, api ->
+        val payload = api.postJson("/api/mcp/toggle", Json.obj("name" to name, "enabled" to enabled)) ?: throw HarnessError("MCP 响应为空")
+        HarnessApi.validateMeta(payload)
+    }
+
+    suspend fun deleteMcp(name: String): NodeMeta = call { _, api ->
+        val payload = api.requestJson("DELETE", "/api/mcp/${encode(name)}") ?: throw HarnessError("MCP 响应为空")
+        HarnessApi.validateMeta(payload)
+    }
+
+    suspend fun createSkill(name: String): NodeMeta = call { _, api ->
+        val payload = api.postJson("/api/skills", Json.obj("name" to name)) ?: throw HarnessError("技能响应为空")
+        HarnessApi.validateMeta(payload)
+    }
+
+    suspend fun toggleSkill(name: String, disabled: Boolean): NodeMeta = call { _, api ->
+        val payload = api.postJson("/api/skills/toggle", Json.obj("name" to name, "disabled" to disabled)) ?: throw HarnessError("技能响应为空")
+        HarnessApi.validateMeta(payload)
+    }
+
+    private fun encode(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+}

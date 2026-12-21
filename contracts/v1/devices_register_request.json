@@ -1,0 +1,6 @@
+{
+  "platform": "android",
+  "device_id": "android-device-123",
+  "push_provider": "fcm",
+  "push_token": "fcm-placeholder-token-not-real"
+}
