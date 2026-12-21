@@ -272,7 +272,7 @@ internal suspend fun refreshMeta(container: AppContainer) {
 // ------------------------------------------------------------------ 外观
 
 @Composable
-internal fun AppearancePage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
+private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
     val appearance by container.appearance.state.collectAsState()
     val scope = rememberCoroutineScope()

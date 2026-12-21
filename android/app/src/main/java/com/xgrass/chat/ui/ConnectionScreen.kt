@@ -11,6 +11,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -237,18 +238,24 @@ fun ConnectionScreen(container: AppContainer, onClose: (() -> Unit)?) {
 @Composable
 private fun StartupCheckingView(onOther: () -> Unit, onClose: (() -> Unit)? = null) {
     val c = LocalXColors.current
-    Box(Modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+        if (onClose != null) {
+            Row(
+                Modifier.align(Alignment.TopEnd).height(52.dp).padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconAction("×", onClose, contentDescription = "关闭连接面板")
+            }
+        }
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 24.dp),
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (onClose != null) {
-                Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                    IconAction("×", onClose, contentDescription = "关闭连接面板")
-                }
-            } else {
-                Spacer(Modifier.height(72.dp))
-            }
             BrandMark(56.dp)
             Spacer(Modifier.height(10.dp))
             Text("Xgrass", style = MaterialTheme.typography.titleLarge)
@@ -260,7 +267,6 @@ private fun StartupCheckingView(onOther: () -> Unit, onClose: (() -> Unit)? = nu
             }
             Spacer(Modifier.height(24.dp))
             XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -273,28 +279,33 @@ private fun RestoreErrorView(
     onLogout: () -> Unit,
 ) {
     val c = LocalXColors.current
-    Column(
-        Modifier.fillMaxSize().background(c.bg).verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Spacer(Modifier.height(64.dp))
-        BrandMark(56.dp)
-        Spacer(Modifier.height(10.dp))
-        Text("Xgrass", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(22.dp))
-        ErrorBanner(error ?: "无法连接到 Server，请检查网络后重试。", Modifier.fillMaxWidth())
-        Spacer(Modifier.height(18.dp))
-        XButton("重试", onClick = onRetry, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(10.dp))
-        XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "退出登录",
-            color = c.muted,
-            fontSize = 13.sp,
-            modifier = Modifier.clickable { onLogout() }.padding(12.dp),
-        )
-        Spacer(Modifier.height(24.dp))
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            BrandMark(56.dp)
+            Spacer(Modifier.height(10.dp))
+            Text("Xgrass", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(22.dp))
+            ErrorBanner(error ?: "无法连接到 Server，请检查网络后重试。", Modifier.fillMaxWidth())
+            Spacer(Modifier.height(18.dp))
+            XButton("重试", onClick = onRetry, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "退出登录",
+                color = c.muted,
+                fontSize = 13.sp,
+                modifier = Modifier.clickable { onLogout() }.padding(12.dp),
+            )
+        }
     }
 }
 
@@ -373,18 +384,27 @@ private fun LoginView(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(c.bg)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+        if (embedded && onClose != null) {
+            Row(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .height(52.dp)
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconAction("×", { onClose() }, contentDescription = "关闭连接面板")
+            }
+        }
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 24.dp),
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (embedded) {
-                Row(Modifier.fillMaxWidth().height(52.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                    IconAction("×", { onClose?.invoke() }, contentDescription = "关闭连接面板")
-                }
-            } else {
-                Spacer(Modifier.height(52.dp))
-            }
             BrandMark(56.dp)
             Spacer(Modifier.height(10.dp))
             Text("Xgrass", style = MaterialTheme.typography.titleLarge)
@@ -754,7 +774,6 @@ private fun OtherConnectionsScreen(
     var deleteManual by remember { mutableStateOf<ManualNode?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
     var actionNotice by remember { mutableStateOf<String?>(null) }
-    var showLocalAppearance by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -964,11 +983,6 @@ private fun OtherConnectionsScreen(
         )
     }
 
-    if (showLocalAppearance) {
-        AppearancePage(container, session = null, onBack = { showLocalAppearance = false })
-        return
-    }
-
     BackHandler {
         if (lanDialog == null && manualDialog == null && certTrust == null &&
             forgotTarget == null && deleteManual == null
@@ -1167,13 +1181,6 @@ private fun OtherConnectionsScreen(
             }
             Spacer(Modifier.height(16.dp))
             XButton("设置 → 鉴权", onClick = onOpenAuth, primary = false, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "本机外观与语言",
-                color = c.muted,
-                fontSize = 12.sp,
-                modifier = Modifier.clickable { showLocalAppearance = true }.padding(vertical = 10.dp),
-            )
             Spacer(Modifier.height(28.dp))
         }
     }
