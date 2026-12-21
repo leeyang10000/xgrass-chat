@@ -264,6 +264,9 @@ fn migrate_node_tables(
             .map_err(|error| format!("check default node key: {error}"))?;
         if !has_default {
             insert_default_key_tx(&tx, master_key, None)?;
+        }
+        let added = seed_configured_key(&tx, master_key, default_key)?;
+        if !has_default || added {
             tx.execute(
                 "UPDATE harness_identity SET keys_initialized = 1, revision = revision + 1 WHERE singleton = 1",
                 [],
@@ -283,23 +286,43 @@ fn migrate_node_tables(
     )
     .map_err(|error| format!("insert harness identity: {error}"))?;
     insert_default_key_tx(&tx, master_key, None)?;
-    if let Some(key) = default_key.filter(|key| !key.is_empty()) {
-        let token = key
-            .to_str()
-            .filter(|token| {
-                token.strip_prefix("xg_").is_some_and(|suffix| {
-                    (32..=128).contains(&suffix.len())
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                })
-            })
-            .ok_or("XGRASS_DEFAULT_API_KEY must match xg_[A-Za-z0-9_-]{32,128}")?;
-        insert_default_key_tx(&tx, master_key, Some(token))?;
-    }
+    seed_configured_key(&tx, master_key, default_key)?;
     tx.commit()
         .map_err(|error| format!("commit node initialization: {error}"))?;
     Ok(harness_id)
+}
+
+fn seed_configured_key(
+    tx: &rusqlite::Transaction<'_>,
+    master_key: &[u8; MASTER_KEY_BYTES],
+    default_key: Option<&std::ffi::OsStr>,
+) -> Result<bool, String> {
+    let Some(key) = default_key.filter(|key| !key.is_empty()) else {
+        return Ok(false);
+    };
+    let seeded: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM node_api_keys WHERE is_default = 2)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("check configured node key: {error}"))?;
+    if seeded {
+        return Ok(false);
+    }
+    let token = key
+        .to_str()
+        .filter(|token| {
+            token.strip_prefix("xg_").is_some_and(|suffix| {
+                (32..=128).contains(&suffix.len())
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        })
+        .ok_or("XGRASS_DEFAULT_API_KEY must match xg_[A-Za-z0-9_-]{32,128}")?;
+    insert_default_key_tx(tx, master_key, Some(token))?;
+    Ok(true)
 }
 
 impl HarnessStore {
@@ -1204,6 +1227,30 @@ mod tests {
                 .unwrap()
                 .is_none());
             assert_eq!(store.revision().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn existing_node_adds_configured_key_once_without_rotating_generated_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let original = store.token_for_ensure_key().unwrap();
+        let revision = store.revision().unwrap();
+        let id = store.harness_id().unwrap();
+        drop(store);
+        let token = random_token("xg_");
+        for _ in 0..2 {
+            let store =
+                HarnessStore::open_with_default_key(dir.path(), Some(token.as_ref())).unwrap();
+            assert_eq!(store.harness_id().unwrap(), id);
+            assert_eq!(store.revision().unwrap(), revision + 1);
+            assert_eq!(store.token_for_ensure_key().unwrap(), original);
+            let (key_id, default) = store.authenticate_api_token(&token).unwrap().unwrap();
+            assert!(default);
+            assert!(store
+                .revoke_key(&key_id)
+                .unwrap_err()
+                .starts_with("default_key_protected"));
         }
     }
 
