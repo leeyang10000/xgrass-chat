@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+fun envOrNull(name: String): String? =
+    System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }
+
 android {
     namespace = "com.xgrass.chat"
     compileSdk = 37
@@ -14,6 +17,20 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        create("release") {
+            val storePath = envOrNull("ANDROID_KEYSTORE_FILE")
+            if (storePath != null) {
+                storeFile = file(storePath)
+                storePassword = envOrNull("ANDROID_KEYSTORE_PASSWORD")
+                    ?: error("ANDROID_KEYSTORE_PASSWORD is required when ANDROID_KEYSTORE_FILE is set")
+                keyAlias = envOrNull("ANDROID_KEY_ALIAS")
+                    ?: error("ANDROID_KEY_ALIAS is required when ANDROID_KEYSTORE_FILE is set")
+                keyPassword = envOrNull("ANDROID_KEY_PASSWORD") ?: storePassword
+            }
+        }
     }
 
     buildTypes {
@@ -28,6 +45,13 @@ android {
             buildConfigField("String", "DEFAULT_SERVER_URL", "\"https://chat-server.example.com\"")
             buildConfigField("boolean", "SERVER_OVERRIDE_ALLOWED", "false")
             buildConfigField("String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\"")
+            // Installable APK without extra CI secrets: debug keystore.
+            // Production uploads set ANDROID_KEYSTORE_FILE (+ password/alias).
+            signingConfig = if (envOrNull("ANDROID_KEYSTORE_FILE") != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

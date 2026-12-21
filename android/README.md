@@ -19,12 +19,14 @@ cd android
 .\gradlew.bat :app:connectedDebugAndroidTest
 ```
 
-Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`。
+Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`。Release APK（生产 Server 地址，不可覆盖）：`android/app/build/outputs/apk/release/app-release.apk`。未设置 `ANDROID_KEYSTORE_FILE` 时 release 使用 debug keystore，便于本机/CI 侧载。
 
 ```powershell
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.xgrass.chat/.MainActivity
 ```
+
+GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产物写入 Release `android-v<versionName>`（`xgrass-chat-android-<version>.apk` 与 `.sha256`）。同版本再次运行会覆盖 APK。可选仓库 Secrets：`ANDROID_KEYSTORE_BASE64`（JKS/PKCS12 的 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`（缺省同 store 密码）；三者须同时配置，否则保持 debug 签名。发新版本先改 `app/build.gradle.kts` 的 `versionName`/`versionCode`。
 
 `local.properties` 中的 `sdk.dir` 是本机路径，不要提交到版本库。
 

@@ -100,7 +100,7 @@ cd android
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。完整说明、应用 WebView 范围/证书限制/中继 Web Origin 配置与验证环境见 [`android/README.md`](android/README.md)，测试与未验证项见 [`android/ACCEPTANCE.md`](android/ACCEPTANCE.md)，原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
+Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。GitHub Release 用 Actions → **Publish Android APK** 手动打包（tag `android-v<versionName>`）。完整说明、应用 WebView 范围/证书限制/中继 Web Origin 配置与验证环境见 [`android/README.md`](android/README.md)，测试与未验证项见 [`android/ACCEPTANCE.md`](android/ACCEPTANCE.md)，原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
 
 ## 桌面安装包
 
@@ -174,6 +174,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 - `.github/workflows/relay-edge.yml`：仅 `workflow_dispatch`（需 `production-relay` environment 与必填原因），独立执行共享 Caddy 站点片段的启用/停用/回滚；启用前备份并用 `caddy validate` 校验，失败自动恢复旧片段。普通 Server/Harness 发布不改变中继授权范围。
 - `.github/workflows/publish-harness.yml`：仅 `workflow_dispatch`，校验 tag 后向 ACR 推送 `xgrass-harness` 的输入 tag 与提交 SHA7（去重），并行构建 Windows/Linux/macOS 二进制，并发布 GitHub Release `harness-<tag>`（含 `compose.node.yaml`、`env.node.example` 等与三个二进制包）；**不 SSH、不部署主机、不改 Server/control 面**，只需现有 `ACR_USERNAME`/`ACR_PASSWORD` secrets 与内置 `GITHUB_TOKEN`。
 - `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
+- `.github/workflows/publish-android.yml`：仅 `workflow_dispatch`，在同一 SHA 上跑 JVM 测试/`lintDebug`/`assembleRelease`，把 APK 发到 GitHub Release `android-v<versionName>`（版本取自 `android/app/build.gradle.kts`，同 tag 可覆盖 APK）。可选 Secrets `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`；未配置时用 Android debug keystore 签名以便侧载，**不 SSH、不部署、不推送 ACR/Play**。
 
 | 平台 | 产物 | 说明 |
 |---|---|---|
@@ -181,7 +182,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | macOS | unsigned `.dmg` | 未签名/未公证，需右键打开 |
 | Ubuntu x64 | `.deb` | 链接 Ubuntu 24.04 glibc |
 
-不需要额外 secrets，只用内置 `GITHUB_TOKEN`。发新版本先改 `src-tauri/tauri.conf.json` 的 `version`，再手动运行工作流。
+桌面发布不需要额外 secrets，只用内置 `GITHUB_TOKEN`。发新版本先改 `src-tauri/tauri.conf.json` 的 `version`，再手动运行工作流。Android 发布同样只用 `GITHUB_TOKEN`；发新版本先改 `android/app/build.gradle.kts` 的 `versionName`/`versionCode`，再运行 **Publish Android APK**。
 
 ## 环境变量
 
