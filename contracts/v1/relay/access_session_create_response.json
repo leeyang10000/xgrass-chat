@@ -1,0 +1,12 @@
+{
+  "id": "rls_example_session_01",
+  "endpoint": "https://abcd1234.nodes.example.com",
+  "access_token": "xra_FAKE_SHORT_LIVED_TICKET_PLACEHOLDER",
+  "expires_at": "2026-12-21T12:05:00Z",
+  "renew_after": "2026-12-21T12:04:00Z",
+  "origin": "https://chat.example.com",
+  "harness_id": "h_example_node_01",
+  "key_id": "xk_example_key_01",
+  "client_id": "cli_example_install_01",
+  "generation": 3
+}

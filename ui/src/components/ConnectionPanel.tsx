@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  Ban,
   Check,
   ChevronDown,
   Copy,
@@ -32,8 +33,8 @@ import {
   ServerClient,
   ServerClientError,
   type ClaimedKey,
-  type NodeFrpStatus,
   type NodeKeyMeta,
+  type NodeRelayStatus,
   type NodeStatusResponse,
   type ServerUser,
 } from "../serverClient";
@@ -240,14 +241,11 @@ export function ConnectionPanel({
   // Local node key management dialog.
   const [nodeKeys, setNodeKeys] = useState<NodeKeyMeta[]>([]);
   const [nodeStatus, setNodeStatus] = useState<NodeStatusResponse | null>(null);
-  const [frpStatus, setFrpStatus] = useState<NodeFrpStatus | null>(null);
-  const [frpBusy, setFrpBusy] = useState(false);
-  const [frpError, setFrpError] = useState<string | null>(null);
-  const [frpConfigOpen, setFrpConfigOpen] = useState(false);
-  const [frpConfigBusy, setFrpConfigBusy] = useState(false);
-  const [frpTokenDraft, setFrpTokenDraft] = useState("");
-  const [frpCaDraft, setFrpCaDraft] = useState("");
-  const [frpServerNameDraft, setFrpServerNameDraft] = useState("");
+  const [relayStatus, setRelayStatus] = useState<NodeRelayStatus | null>(null);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [relayPolicyBusy, setRelayPolicyBusy] = useState<string | null>(null);
+  const [relayPolicyError, setRelayPolicyError] = useState<string | null>(null);
   const [newKeyName, setNewKeyName] = useState("");
   const [createdToken, setCreatedToken] = useState<{
     id: string;
@@ -721,11 +719,11 @@ export function ConnectionPanel({
         const status = await transport.nodeStatus();
         setNodeStatus(status);
         try {
-          const frp = await transport.nodeFrpStatus();
-          setFrpStatus(frp);
-          setFrpError(null);
+          const relay = await transport.nodeRelayStatus();
+          setRelayStatus(relay);
+          setRelayError(null);
         } catch {
-          setFrpStatus(null);
+          setRelayStatus(null);
         }
         return status;
       } catch {
@@ -738,41 +736,69 @@ export function ConnectionPanel({
     }
   }, [connection]);
 
-  const toggleLocalFrp = useCallback(async () => {
-    if (!frpStatus || frpBusy) return;
-    setFrpBusy(true);
-    setFrpError(null);
+  const toggleLocalRelay = useCallback(async () => {
+    if (!relayStatus || relayBusy) return;
+    if (relayStatus.managed_by_env) return;
+    setRelayBusy(true);
+    setRelayError(null);
     try {
-      const next = await transport.nodeSetFrpAuthorized(!frpStatus.authorized);
-      setFrpStatus(next);
+      const next = await transport.nodeSetRelayEnabled(!relayStatus.enabled);
+      setRelayStatus(next);
+      if (!next.enabled && connection && !connection.local) {
+        transport.disconnectNode("relay_disabled");
+      }
     } catch (error) {
-      setFrpError(describeConnectError(error));
+      setRelayError(describeConnectError(error));
     } finally {
-      setFrpBusy(false);
+      setRelayBusy(false);
     }
-  }, [frpStatus, frpBusy]);
+  }, [relayStatus, relayBusy, connection]);
 
-  const saveLocalFrpConfig = useCallback(async () => {
-    if (frpConfigBusy) return;
-    setFrpConfigBusy(true);
-    setFrpError(null);
-    try {
-      await transport.nodeFrpConfig({
-        ...(frpTokenDraft.trim() ? { transport_token: frpTokenDraft.trim() } : {}),
-        ...(frpCaDraft.trim() ? { ca_pem: frpCaDraft.trim() } : {}),
-        ...(frpServerNameDraft.trim() ? { server_name: frpServerNameDraft.trim() } : {}),
-      });
-      setFrpTokenDraft("");
-      setFrpCaDraft("");
-      setFrpConfigOpen(false);
-      const next = await transport.nodeFrpStatus();
-      setFrpStatus(next);
-    } catch (error) {
-      setFrpError(describeConnectError(error));
-    } finally {
-      setFrpConfigBusy(false);
-    }
-  }, [frpConfigBusy, frpTokenDraft, frpCaDraft, frpServerNameDraft]);
+  const changeOwnerRelayPolicy = useCallback(
+    async (key: ClaimedKey) => {
+      if (relayPolicyBusy) return;
+      setRelayPolicyBusy(key.harness_id);
+      setRelayPolicyError(null);
+      try {
+        const action = key.relay_status === "revoked" ? "approve" : "revoke";
+        const client = serverClient();
+        try {
+          await client.setHarnessRelayPolicy(key.harness_id, {
+            action,
+            expected_epoch: key.relay_policy_epoch ?? 0,
+          });
+        } catch (error) {
+          if (
+            error instanceof ServerClientError &&
+            error.status === 409 &&
+            action === "revoke"
+          ) {
+            // Refresh list once to obtain the latest epoch, then retry once.
+            const refreshed = await client.listKeys();
+            setClaimedKeys(refreshed.keys ?? []);
+            const latest = refreshed.keys.find((item) => item.harness_id === key.harness_id);
+            if (!latest) throw error;
+            await client.setHarnessRelayPolicy(key.harness_id, {
+              action,
+              expected_epoch: latest.relay_policy_epoch ?? 0,
+            });
+          } else {
+            throw error;
+          }
+        }
+        const refreshed = await client.listKeys();
+        setClaimedKeys(refreshed.keys ?? []);
+        if (action === "revoke" && connection && connection.id === key.harness_id) {
+          transport.disconnectNode("relay_revoked");
+        }
+      } catch (error) {
+        setRelayPolicyError(describeConnectError(error));
+      } finally {
+        setRelayPolicyBusy(null);
+      }
+    },
+    [relayPolicyBusy, connection, serverClient],
+  );
 
   useEffect(() => {
     if (!open || !canManageLocalKeys) return;
@@ -1754,13 +1780,19 @@ export function ConnectionPanel({
           }
         }
       }
+      const relayApiBase = isTauri
+        ? releaseServer
+          ? RELEASE_SERVER_URL
+          : serverUrl
+        : "";
       const candidates = planCandidates({
         shell: shell as "tauri" | "web",
         selectedNode: {
           id: key.harness_id,
           name: label,
-          frpEndpoint: key.frp_endpoint,
+          relayEndpoint: key.relay_endpoint ?? null,
           localHint: key.local,
+          keyId: key.id,
         },
         sidecar,
         lanCandidates,
@@ -1768,7 +1800,7 @@ export function ConnectionPanel({
       if (candidates.length === 0) {
         // Never fall back to a manual editable address or store the Server
         // key for another origin. Report "no available address" without
-        // guessing whether FRP is enabled.
+        // guessing whether relay is enabled.
         throw new Error(L("暂无可用地址", "No usable address yet"));
       }
       let lastError: unknown = null;
@@ -1783,13 +1815,15 @@ export function ConnectionPanel({
             label,
             local: candidate.kind === "sidecar",
             source:
-              candidate.kind === "frp"
-                ? "frp"
+              candidate.kind === "relay"
+                ? "relay"
                 : candidate.kind === "lan"
                   ? "lan"
                   : candidate.kind === "sidecar"
                     ? "sidecar"
                     : "manual",
+            keyId: key.id,
+            relayApiBase,
             manageToken:
               candidate.kind === "sidecar" ? sidecarInfoForKey?.manage_token ?? null : null,
             trustedCa:
@@ -1804,7 +1838,7 @@ export function ConnectionPanel({
           lastError = error;
           const network = error instanceof HarnessError && error.network;
           if (network && candidate.kind === "sidecar") {
-            // Loopback sidecar not reachable: continue to LAN/FRP candidate.
+            // Loopback sidecar not reachable: continue to LAN/relay candidate.
             continue;
           }
           if (network && candidate.kind === "lan") {
@@ -1815,7 +1849,7 @@ export function ConnectionPanel({
               ),
             );
           }
-          // Auth, identity, protocol, cert or FRP failures are terminal.
+          // Auth, identity, protocol, cert or relay failures are terminal.
           throw error;
         }
       }
@@ -2579,126 +2613,81 @@ export function ConnectionPanel({
               {keyNotice ? <div className="connection-notice">{keyNotice}</div> : null}
               <div className="connection-field">
                 <span className="connection-field-label">
-                  {L("远程访问隧道（FRP）", "Remote tunnel (FRP)")}
+                  {L("允许远程访问（原生中继）", "Allow remote access (native relay)")}
                   <InfoTip
                     text={L(
-                      "需节点本地授权、Server 总开关与试点名单同时允许才会公布地址；缺二进制或密钥不影响本机模式。",
-                      "An address is published only with local opt-in, Server switch and pilot allow-list; missing binaries or keys never affect local mode.",
+                      "仅在本机授权、Server 总开关与试点名单同时允许时公布地址；Caddy 与 Server 作为受信任中继可见请求内容与节点 key，不提供端到端加密；关闭后本机与局域网不受影响。",
+                      "An address is published only with local opt-in, Server switch and pilot allow-list. Caddy and Server are trusted relays that can see request content and node keys (no end-to-end encryption). Local and LAN modes keep working when disabled.",
                     )}
                   />
                 </span>
-                {frpStatus ? (
+                {relayStatus ? (
                   <>
                     <div className="connection-key-meta">
-                      {frpStatus.authorized
-                        ? L("已授权", "Authorized")
-                        : L("未授权", "Not authorized")}
+                      {relayStatus.enabled ? L("已开启", "Enabled") : L("已关闭", "Disabled")}
                       {" · "}
-                      {frpStatus.state === "online"
-                        ? L("已上线", "Online")
-                        : frpStatus.state === "waiting_ready"
-                          ? L("等待 Server 探测", "Waiting for Server probe")
-                          : frpStatus.state === "running"
-                            ? L("隧道进程运行中", "Tunnel process running")
-                            : frpStatus.state === "missing_config"
-                              ? L("缺少本地配置", "Missing local configuration")
-                              : frpStatus.state === "error"
-                                ? L("隧道错误", "Tunnel error")
-                                : frpStatus.state === "expired"
-                                  ? L("凭据已过期", "Credential expired")
-                                  : L("未运行", "Not running")}
+                      {relayStatus.status === "ready"
+                        ? L("可远程访问", "Ready")
+                        : relayStatus.status === "connecting"
+                          ? L("连接中", "Connecting")
+                          : relayStatus.status === "offline"
+                            ? L("离线（等待重连）", "Offline (retrying)")
+                            : relayStatus.status === "revoked"
+                              ? L("已撤销", "Revoked")
+                              : relayStatus.status === "unsupported"
+                                ? L("协议不兼容", "Unsupported")
+                                : L("未启用", "Disabled")}
+                      {relayStatus.managed_by_env ? ` · ${L("环境管理", "managed by env")}` : ""}
                     </div>
-                    <div className="connection-key-meta">
-                      {L("最后同步：", "Last sync: ")}
-                      {frpStatus.last_sync_at || L("无", "never")}
-                    </div>
-                    {frpStatus.error ? (
-                      <div className="connection-error">{frpStatus.error}</div>
-                    ) : null}
-                    {frpStatus.missing.length > 0 ? (
+                    {relayStatus.reason_code ? (
                       <div className="connection-key-meta">
-                        {L("缺少：", "Missing: ")}
-                        {frpStatus.missing.join(", ")}
+                        {L("原因：", "Reason: ")}
+                        {relayStatus.reason_code}
+                      </div>
+                    ) : null}
+                    {relayStatus.public_origin ? (
+                      <div className="connection-key-meta">{relayStatus.public_origin}</div>
+                    ) : null}
+                    {relayStatus.last_connected_at ? (
+                      <div className="connection-key-meta">
+                        {L("最近连接：", "Last connected: ")}
+                        {relayStatus.last_connected_at}
+                      </div>
+                    ) : null}
+                    {relayStatus.retry_at ? (
+                      <div className="connection-key-meta">
+                        {L("下次重试：", "Next retry: ")}
+                        {relayStatus.retry_at}
                       </div>
                     ) : null}
                     <button
                       type="button"
                       className="connection-secondary"
-                      disabled={frpBusy || frpStatus.env_authorized}
-                      onClick={() => void toggleLocalFrp()}
+                      disabled={relayBusy || relayStatus.managed_by_env}
+                      title={
+                        relayStatus.managed_by_env
+                          ? L(
+                              "Docker/XGRASS_RELAY_ENABLED 由部署管理员管理远程访问",
+                              "Remote access is managed by XGRASS_RELAY_ENABLED in this Docker deployment",
+                            )
+                          : undefined
+                      }
+                      onClick={() => void toggleLocalRelay()}
                     >
-                      {frpBusy ? (
+                      {relayBusy ? (
                         <LoaderCircle size={13} className="connection-spin" />
                       ) : null}
-                      {frpStatus.authorized
+                      {relayStatus.enabled
                         ? L("关闭远程访问", "Disable remote access")
                         : L("开启远程访问", "Enable remote access")}
                     </button>
-                    <button
-                      type="button"
-                      className="connection-secondary"
-                      onClick={() => setFrpConfigOpen((value) => !value)}
-                    >
-                      {frpConfigOpen
-                        ? L("收起本地隧道配置", "Hide local tunnel config")
-                        : L("配置本地隧道", "Configure local tunnel")}
-                    </button>
-                    {frpConfigOpen ? (
-                      <div className="connection-field">
-                        <span className="connection-key-meta">
-                          {L(
-                            "仅保存在本机私有配置（0600），不会通过 Server 同步。",
-                            "Stored only in this node's private local config (0600), never synced through Server.",
-                          )}
-                        </span>
-                        <input
-                          className="connection-input"
-                          type="password"
-                          autoComplete="off"
-                          value={frpTokenDraft}
-                          onChange={(event) => setFrpTokenDraft(event.target.value)}
-                          placeholder={L("frps transport token", "frps transport token")}
-                        />
-                        <input
-                          className="connection-input"
-                          autoComplete="off"
-                          value={frpServerNameDraft}
-                          onChange={(event) => setFrpServerNameDraft(event.target.value)}
-                          placeholder={L("控制服务器名称（serverName）", "Control server name (serverName)")}
-                        />
-                        <textarea
-                          className="connection-input"
-                          rows={3}
-                          autoComplete="off"
-                          value={frpCaDraft}
-                          onChange={(event) => setFrpCaDraft(event.target.value)}
-                          placeholder={L("控制 CA 证书 PEM（可选）", "Control CA certificate PEM (optional)")}
-                        />
-                        <button
-                          type="button"
-                          className="connection-primary"
-                          disabled={
-                            frpConfigBusy ||
-                            (!frpTokenDraft.trim() &&
-                              !frpCaDraft.trim() &&
-                              !frpServerNameDraft.trim())
-                          }
-                          onClick={() => void saveLocalFrpConfig()}
-                        >
-                          {frpConfigBusy ? (
-                            <LoaderCircle size={13} className="connection-spin" />
-                          ) : null}
-                          {L("保存本地配置", "Save local config")}
-                        </button>
-                      </div>
-                    ) : null}
                   </>
                 ) : (
                   <div className="connection-key-meta">
-                    {L("暂无法获取隧道状态", "Tunnel status unavailable")}
+                    {L("暂无法获取远程访问状态", "Remote access status unavailable")}
                   </div>
                 )}
-                {frpError ? <div className="connection-error">{frpError}</div> : null}
+                {relayError ? <div className="connection-error">{relayError}</div> : null}
               </div>
               <ul className="connection-key-list">
                 {nodeKeys.map((key) => (
@@ -3206,6 +3195,32 @@ export function ConnectionPanel({
                         )}
                       </span>
                     </button>
+                    {key.relay_status && key.relay_status !== "disabled" ? (
+                      <button
+                        type="button"
+                        className="connection-icon-btn"
+                        disabled={relayPolicyBusy === key.harness_id}
+                        title={
+                          key.relay_status === "revoked"
+                            ? L("重新批准（不代替本机同意）", "Re-approve (does not replace local consent)")
+                            : L("撤销此设备的远程访问", "Revoke remote access for this device")
+                        }
+                        aria-label={
+                          key.relay_status === "revoked"
+                            ? L("重新批准", "Re-approve")
+                            : L("撤销远程访问", "Revoke relay")
+                        }
+                        onClick={() => void changeOwnerRelayPolicy(key)}
+                      >
+                        {relayPolicyBusy === key.harness_id ? (
+                          <LoaderCircle size={13} className="connection-spin" />
+                        ) : key.relay_status === "revoked" ? (
+                          <KeyRound size={13} />
+                        ) : (
+                          <Ban size={13} />
+                        )}
+                      </button>
+                    ) : null}
                   </div>
                 </li>
               );
@@ -3220,6 +3235,9 @@ export function ConnectionPanel({
           </ul>
           {serverKeysError ? (
             <div className="connection-error">{serverKeysError}</div>
+          ) : null}
+          {relayPolicyError ? (
+            <div className="connection-error">{relayPolicyError}</div>
           ) : null}
         </section>
       </div>

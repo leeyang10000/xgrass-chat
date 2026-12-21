@@ -1,0 +1,83 @@
+# Independent, manual approval workflow for relay edge enable/disable/rollback.
+# Ordinary Server/Harness releases never run this workflow and never change
+# relay authorization. It backs up the shared Caddy site fragment, validates
+# Caddy before reload, and restores the previous fragment on rollback.
+# Requires the production-relay environment and explicit reason.
+
+name: Relay edge migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "enable | disable | rollback"
+        type: choice
+        options: [enable, disable, rollback]
+        required: true
+      reason:
+        description: Approval / change reason
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-edge
+  cancel-in-progress: false
+
+jobs:
+  edge:
+    runs-on: ubuntu-latest
+    environment: production-relay
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Apply relay edge change with backup, validate and rollback
+        uses: appleboy/ssh-action@v1
+        env:
+          ACTION: ${{ inputs.action }}
+          REASON: ${{ inputs.reason }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          envs: ACTION,REASON
+          script: |
+            set -euo pipefail
+            test -n "$REASON" || { echo "reason required" >&2; exit 1; }
+            root=/root/xgrass-chat
+            stage=/tmp/xgrass-relay-edge
+            rm -rf "$stage" && mkdir -p "$stage"
+            echo "$ACTION" > "$stage/action"
+            echo "$REASON" > "$stage/reason"
+
+            # Locate the live shared edge container by its Caddyfile import.
+            edge="$(docker ps --format '{{.ID}}' | while read -r cid; do
+              docker exec "$cid" grep -Fq 'import /etc/caddy/sites/*.caddy' /etc/caddy/Caddyfile 2>/dev/null && echo "$cid" && break
+            done)"
+            test -n "$edge" || { echo "shared Caddy edge not found" >&2; exit 1; }
+            host_sites="$(docker inspect "$edge" --format '{{range .Mounts}}{{if eq .Destination "/etc/caddy/sites"}}{{.Source}}{{end}}{{end}}')"
+            test -n "$host_sites" || { echo "shared Caddy sites mount not found" >&2; exit 1; }
+            mkdir -p "$host_sites/.backup"
+            ts="$(date -u +%Y%m%dT%H%M%SZ)"
+            if [ "$ACTION" = "rollback" ]; then
+              latest="$(ls -1t "$host_sites/.backup"/chat.caddy.* 2>/dev/null | head -n1 || true)"
+              test -n "$latest" || { echo "no chat.caddy backup found" >&2; exit 1; }
+              cp "$latest" "$host_sites/chat.caddy"
+            else
+              cp "$host_sites/chat.caddy" "$host_sites/.backup/chat.caddy.${ts}" 2>/dev/null || true
+              test -f /tmp/xgrass-relay-edge/Caddyfile.site || { echo "Caddyfile.site must be staged by an operator before enabling" >&2; exit 1; }
+              cp /tmp/xgrass-relay-edge/Caddyfile.site "$host_sites/chat.caddy"
+            fi
+            if ! docker exec "$edge" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+              test -f "$host_sites/.backup/chat.caddy.${ts}" && cp "$host_sites/.backup/chat.caddy.${ts}" "$host_sites/chat.caddy"
+              docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
+              echo "caddy validate failed; previous site fragment restored" >&2
+              exit 1
+            fi
+            docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
+            echo "relay edge action=$ACTION applied (server relay switch/allow-list are separate configuration)"

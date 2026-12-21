@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::io::SeekFrom;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -62,37 +63,61 @@ pub fn build_router(state: HostState, ui_dir: Option<std::path::PathBuf>) -> Rou
         .merge(app_router().with_state(state))
 }
 
-/// Dedicated FRP tunnel router. It reuses the authenticated business handlers
-/// but has its own strict middleware:
+/// Dedicated private loopback relay business router. It reuses the
+/// authenticated business handlers behind an outer per-listener random token
+/// check (the header is stripped before routing) and the strict relay
+/// middleware:
 /// - no node management/bootstrap/manage credentials or IPC;
-/// - only `/api/*` (business) and protected `/apps/*` routes plus the internal
-///   probe path;
-/// - exact Web Origin for API calls and independent iframe/WSS origin checks;
-/// - never trusts loopback merely because the request came from 127.0.0.1.
-pub fn build_tunnel_router(state: HostState) -> Router {
-    let api = tunnel_api_routes();
+/// - only `/api/*` (business allow-list) and protected `/apps/*` routes;
+/// - exact Web/Node Origin checks and native no-Origin bearer support.
+pub fn build_relay_tunnel_router(state: HostState, internal_token: String) -> Router {
+    let api = relay_api_routes();
     let api = api
         .fallback(unknown_api)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            tunnel_api_middleware,
+            relay_api_middleware,
         ))
         .with_state(state.clone());
     let apps = app_router()
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            tunnel_app_origin_middleware,
+            relay_app_origin_middleware,
         ))
         .with_state(state.clone());
+    let token = Arc::new(internal_token);
     Router::new()
-        .route("/_xgrass/internal/frp-probe", get(tunnel_probe))
         .merge(api)
         .merge(apps)
+        .layer(middleware::from_fn(
+            move |request: Request, next: middleware::Next| {
+                let token = token.clone();
+                async move {
+                    let provided = request
+                        .headers()
+                        .get(xgrass_relay_protocol::HEADER_INTERNAL_TOKEN)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if !crate::keys::constant_time_eq(&token, &provided) {
+                        return json_error(StatusCode::NOT_FOUND, "not_found", "unknown route");
+                    }
+                    let mut request = request;
+                    request
+                        .headers_mut()
+                        .remove(xgrass_relay_protocol::HEADER_INTERNAL_TOKEN);
+                    request
+                        .extensions_mut()
+                        .insert(crate::state::RelayRequestContext { secure: true });
+                    next.run(request).await
+                }
+            },
+        ))
         .with_state(state)
 }
 
-fn tunnel_api_routes() -> Router<HostState> {
+fn relay_api_routes() -> Router<HostState> {
     Router::new()
         .route("/api/chat", post(chat))
         .route("/api/steer", post(steer))
@@ -122,23 +147,33 @@ fn tunnel_api_routes() -> Router<HostState> {
         .route("/api/events", get(events))
 }
 
-fn tunnel_cors_headers(response: &mut Response, origin: Option<&str>) {
+fn relay_origin_allowed(state: &HostState, origin: &str) -> bool {
+    origin == state.relay_web_origin || state.allowed_origins.iter().any(|item| item == origin)
+}
+
+fn relay_cors_headers(response: &mut Response, origin: Option<&str>) {
     if let Some(origin) = origin {
-        if let Ok(value) = HeaderValue::from_str(origin) {
-            let headers = response.headers_mut();
-            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-            headers.insert(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_static(
-                    "content-range, content-length, content-disposition, accept-ranges",
-                ),
-            );
+        if relay_origin_allowed_unchecked(origin).is_some() {
+            if let Ok(value) = HeaderValue::from_str(origin) {
+                let headers = response.headers_mut();
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static(
+                        "content-range, content-length, content-disposition, accept-ranges",
+                    ),
+                );
+            }
         }
     }
 }
 
-fn tunnel_preflight_response(origin: &str) -> Response {
+fn relay_origin_allowed_unchecked(origin: &str) -> Option<()> {
+    (!origin.is_empty()).then_some(())
+}
+
+fn relay_preflight_response(origin: &str) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;
     let headers = response.headers_mut();
@@ -153,7 +188,7 @@ fn tunnel_preflight_response(origin: &str) -> Response {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "authorization, content-type, accept, cache-control, last-event-id",
+            "authorization, content-type, accept, cache-control, last-event-id, range, if-range, if-none-match, if-modified-since, x-xgrass-client",
         ),
     );
     headers.insert(
@@ -163,7 +198,7 @@ fn tunnel_preflight_response(origin: &str) -> Response {
     response
 }
 
-async fn tunnel_api_middleware(
+async fn relay_api_middleware(
     State(state): State<HostState>,
     request: Request,
     next: middleware::Next,
@@ -180,6 +215,14 @@ async fn tunnel_api_middleware(
         return json_error(StatusCode::NOT_FOUND, "not_found", "unknown API route");
     }
     let method = request.method().clone();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| path.clone());
+    if !xgrass_relay_protocol::is_allowed_api_request(method.as_str(), &target) {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "unknown API route");
+    }
     let origin = request
         .headers()
         .get(header::ORIGIN)
@@ -189,23 +232,26 @@ async fn tunnel_api_middleware(
         && request
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-    let Some(origin_value) = origin.as_deref() else {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "forbidden_origin",
-            "tunnel requests require the configured Web Origin",
-        );
-    };
-    if origin_value != state.frp_web_origin {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "forbidden_origin",
-            "request origin is not allowed through the node tunnel",
-        );
+    if let Some(origin_value) = origin.as_deref() {
+        if !relay_origin_allowed(&state, origin_value) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "request origin is not allowed through the node relay",
+            );
+        }
     }
     if is_preflight {
-        return tunnel_preflight_response(origin_value);
+        let Some(origin_value) = origin.as_deref() else {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "relay preflight requires the configured Web Origin",
+            );
+        };
+        return relay_preflight_response(origin_value);
     }
+    // Native Android requests omit Origin; they still require a valid node key.
     let token = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -232,7 +278,7 @@ async fn tunnel_api_middleware(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
         );
-        tunnel_cors_headers(&mut response, origin.as_deref());
+        relay_cors_headers(&mut response, origin.as_deref());
         return response;
     };
     state.store.touch_key(&key_id);
@@ -241,7 +287,7 @@ async fn tunnel_api_middleware(
         key_id: key_id.clone(),
     });
     let mut response = next.run(request).await;
-    tunnel_cors_headers(&mut response, origin.as_deref());
+    relay_cors_headers(&mut response, origin.as_deref());
     response
 }
 
@@ -254,15 +300,28 @@ fn origin_of_url(raw: &str) -> Option<String> {
     })
 }
 
-async fn tunnel_app_origin_middleware(
+async fn relay_app_origin_middleware(
     State(state): State<HostState>,
     request: Request,
     next: middleware::Next,
 ) -> Response {
-    let mut allowed = vec![state.frp_web_origin.clone()];
-    if let Some(public) = state.frp_public_origin() {
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    if !xgrass_relay_protocol::is_allowed_app_request(request.method().as_str(), &target) {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "unknown app route");
+    }
+    let mut allowed = vec![state.relay_web_origin.clone()];
+    if let Some(public) = state.relay_public_origin() {
         if !allowed.contains(&public) {
             allowed.push(public);
+        }
+    }
+    for origin in state.allowed_origins.iter() {
+        if !allowed.contains(origin) {
+            allowed.push(origin.clone());
         }
     }
     let method = request.method().clone();
@@ -329,47 +388,6 @@ async fn tunnel_app_origin_middleware(
     next.run(request).await
 }
 
-async fn tunnel_probe(State(state): State<HostState>, headers: HeaderMap) -> Response {
-    let Some(challenge) = state.frp_probe_challenge() else {
-        return json_error(StatusCode::NOT_FOUND, "not_found", "probe is not active");
-    };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let expected_host = state
-        .frp_public_origin()
-        .and_then(|origin| url::Url::parse(&origin).ok())
-        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()));
-    if expected_host.as_deref() != Some(host.as_str()) {
-        return json_error(StatusCode::NOT_FOUND, "not_found", "probe host mismatch");
-    }
-    let provided = headers
-        .get("x-xgrass-frp-challenge")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    if !crate::frpc::probe_challenge_matches(Some(&challenge), provided) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "probe challenge mismatch",
-        );
-    }
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "harness_id": state.harness_id,
-            "probe": challenge,
-        })),
-    )
-        .into_response();
-    no_store_headers(response.headers_mut());
-    response
-}
-
 fn api_routes() -> Router<HostState> {
     Router::new()
         .route("/api/chat", post(chat))
@@ -425,10 +443,9 @@ fn api_routes() -> Router<HostState> {
         .route("/api/node/enroll", post(node_enroll))
         .route("/api/node/login-server", post(node_login_server))
         .route("/api/node/sync-now", post(node_sync_now))
-        .route("/api/node/frp", get(node_frp_status).post(node_frp_toggle))
         .route(
-            "/api/node/frp/config",
-            get(node_frp_config_get).post(node_frp_config_set),
+            "/api/node/relay",
+            get(node_relay_status).put(node_relay_toggle),
         )
         .route("/api/node/shutdown", post(node_shutdown))
 }
@@ -569,7 +586,7 @@ async fn node_status(State(state): State<HostState>) -> Response {
     if let Some(object) = value.as_object_mut() {
         object.insert("lan_enabled".into(), json!(state.lan_enabled));
         object.insert("tls".into(), json!(state.tls));
-        object.insert("frp_running".into(), json!(state.frpc.is_running()));
+        object.insert("relay".into(), json!(state.relay.status_view()));
         object.insert(
             "manage_credentials".into(),
             json!({
@@ -646,137 +663,50 @@ async fn node_login_server(
 
 async fn node_sync_now(State(state): State<HostState>) -> Response {
     state.sync_notify.notify_one();
+    state.relay.notify();
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     no_store_headers(response.headers_mut());
     response
 }
 
-async fn node_frp_status(State(state): State<HostState>) -> Response {
-    let mut status = state.frpc.status(&state);
-    if let Ok(stored) = state.store.sync_config() {
-        status.authorized_stored = stored.frp_authorized;
-        status.authorized = crate::frpc::env_frp_authorized() || stored.frp_authorized;
-    }
-    let mut response = (StatusCode::OK, Json(status)).into_response();
+async fn node_relay_status(State(state): State<HostState>) -> Response {
+    let mut response = (StatusCode::OK, Json(json!(state.relay.status_view()))).into_response();
     no_store_headers(response.headers_mut());
     response
 }
 
 #[derive(Debug, Deserialize)]
-struct FrpToggerRequest {
-    authorized: bool,
+struct RelayToggleRequest {
+    enabled: bool,
 }
 
-async fn node_frp_toggle(
+async fn node_relay_toggle(
     State(state): State<HostState>,
-    Json(request): Json<FrpToggerRequest>,
+    Json(request): Json<RelayToggleRequest>,
 ) -> Response {
-    if let Err(error) = state.store.set_frp_authorized(request.authorized) {
-        return node_store_error(error);
-    }
-    if !request.authorized && !crate::frpc::env_frp_authorized() {
-        state.frpc.stop().await;
-    }
-    if let Err(error) = crate::sync::sync_now(&state).await {
-        tracing::warn!("sync after FRP opt-in change failed: {error}");
-    }
-    state.sync_notify.notify_one();
-    node_frp_status(State(state)).await
-}
-
-async fn node_frp_config_get(State(state): State<HostState>) -> Response {
-    let local = crate::frpc::load_local_config(&state.data_dir);
-    let default_ca = state.data_dir.join("frp-ca.pem");
-    let ca_file = std::env::var("XGRASS_FRP_CA_FILE")
-        .ok()
-        .or_else(|| std::env::var("XGRASS_FRPC_CA_FILE").ok())
-        .or_else(|| std::env::var("XGRASS_FRP_TRUSTED_CA_FILE").ok())
-        .filter(|value| !value.trim().is_empty())
-        .or(local.ca_file)
-        .unwrap_or_else(|| {
-            if default_ca.is_file() {
-                default_ca.display().to_string()
+    match state.relay.set_enabled(&state, request.enabled).await {
+        Ok(view) => {
+            let mut response = (StatusCode::OK, Json(json!(view))).into_response();
+            no_store_headers(response.headers_mut());
+            response
+        }
+        Err(error) => {
+            let code = error
+                .split_once(':')
+                .map(|(code, _)| code)
+                .unwrap_or("relay_error");
+            let status = if code == "enrollment_required" {
+                StatusCode::CONFLICT
+            } else if code == "managed_by_env" {
+                StatusCode::CONFLICT
             } else {
-                String::new()
-            }
-        });
-    let token_file = std::env::var("XGRASS_FRP_TRANSPORT_TOKEN")
-        .is_ok_and(|v| !v.trim().is_empty())
-        || std::env::var("XGRASS_FRP_TRANSPORT_TOKEN_FILE").is_ok_and(|v| !v.trim().is_empty())
-        || local
-            .transport_token
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-    let server_name = std::env::var("XGRASS_FRP_SERVER_NAME")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or(local.server_name)
-        .unwrap_or_default();
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({
-            "transport_token_configured": token_file,
-            "ca_file": if ca_file.is_empty() { Value::Null } else { json!(ca_file) },
-            "ca_configured": !ca_file.is_empty() && std::path::Path::new(&ca_file).is_file(),
-            "server_name": if server_name.is_empty() { Value::Null } else { json!(server_name) },
-            "env_authorized": crate::frpc::env_frp_authorized(),
-        })),
-    )
-        .into_response();
-    no_store_headers(response.headers_mut());
-    response
-}
-
-#[derive(Debug, Deserialize)]
-struct FrpConfigRequest {
-    #[serde(default)]
-    transport_token: Option<String>,
-    #[serde(default)]
-    ca_file: Option<String>,
-    #[serde(default)]
-    ca_pem: Option<String>,
-    #[serde(default)]
-    server_name: Option<String>,
-}
-
-async fn node_frp_config_set(
-    State(state): State<HostState>,
-    Json(request): Json<FrpConfigRequest>,
-) -> Response {
-    let mut ca_file = request.ca_file;
-    if let Some(pem) = request.ca_pem.as_deref() {
-        match crate::frpc::save_local_ca_pem(&state.data_dir, pem) {
-            Ok(path) => ca_file = Some(path.display().to_string()),
-            Err(error) => {
-                let mut response = json_error(StatusCode::BAD_REQUEST, "invalid_ca", &error);
-                no_store_headers(response.headers_mut());
-                return response;
-            }
+                StatusCode::BAD_REQUEST
+            };
+            let mut response = json_error(status, code, &error);
+            no_store_headers(response.headers_mut());
+            response
         }
     }
-    let update = crate::frpc::FrpLocalConfigFile {
-        transport_token: request.transport_token,
-        ca_file,
-        server_name: request.server_name,
-    };
-    if let Err(error) = crate::frpc::save_local_config(&state.data_dir, &update) {
-        let mut response = json_error(StatusCode::BAD_REQUEST, "config_failed", &error);
-        no_store_headers(response.headers_mut());
-        return response;
-    }
-    // Restart the managed process against the new local configuration.
-    state.frpc.stop().await;
-    if let Err(error) = crate::sync::sync_now(&state).await {
-        tracing::warn!("sync after FRP local config change failed: {error}");
-    }
-    state.sync_notify.notify_one();
-    let mut response = (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "missing": state.frpc.status(&state).missing })),
-    )
-        .into_response();
-    no_store_headers(response.headers_mut());
-    response
 }
 
 async fn node_shutdown(State(state): State<HostState>) -> Response {
@@ -1474,7 +1404,7 @@ async fn meta(State(state): State<HostState>) -> Json<Value> {
         object.insert("protocol_version".into(), json!(PROTOCOL_VERSION));
         object.insert(
             "capabilities".into(),
-            node_capabilities(state.frpc.is_running(), state.lan_enabled),
+            node_capabilities(state.relay.is_active(), state.lan_enabled),
         );
     }
     Json(value)

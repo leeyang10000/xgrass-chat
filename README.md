@@ -7,24 +7,22 @@
 | Harness 数据面 `xgrass-harness` | `cargo run -p xgrass-host --bin xgrass-harness`（或 `pnpm dev`） | 鉴权 Bearer HTTP `/api/*` + fetch SSE `/api/events` |
 | 兼容入口 `xgrass-web` | `cargo run -p xgrass-web`（`pnpm dev:web`） | 同一 `xgrass-host` 实现的薄入口，不再是无鉴权第二套服务 |
 | Tauri 2 桌面 | `npm run tauri dev` | 自动拉起自有 `xgrass-harness` sidecar，经 HTTP/SSE 连接；本机窗口/托盘/截图/安全存储走 IPC |
-| Server 控制面 `xgrass-server` | 需 MySQL 8.4 `XGRASS_SERVER_DATABASE_URL`，`cargo run -p xgrass-server -- serve` → <http://127.0.0.1:3100> | 邀请制账号、设备登记、认领、版本化同步、FRP 授权、管理 API `/v1/admin/*`、托管 `ui/dist` 与 `admin/dist` |
-| 管理后台 `admin/` | `pnpm --dir admin dev`（代理 `/v1` → `127.0.0.1:3100`） | 管理员 Web 控制台（登录、总览、邀请码、用户），生产由 `chat-admin.example.com` 同源托管 |
+| Server 控制面 `xgrass-server` | 需 MySQL 8.4 `XGRASS_SERVER_DATABASE_URL`，`cargo run -p xgrass-server -- serve` → <http://127.0.0.1:3100> | 邀请制账号、设备登记、认领、版本化同步、原生应用层中继与远程访问会话、黑名单/权限模板/四类配额、流量统计、管理 API `/v1/admin/*`、托管 `ui/dist` 与 `admin/dist` |
+| 管理后台 `admin/` | `pnpm --dir admin dev`（代理 `/v1` → `127.0.0.1:3100`） | 管理员 Web 控制台（登录、总览、邀请码、用户、设备管理、远程会话、黑名单、权限模板、流量统计、审计日志），生产由 `chat-admin.example.com` 同源托管 |
 
-三端共用 `ui/`（Vite + React 19），管理后台使用独立 `admin/`（React 19 + Vite + Tailwind 4 + Radix + TanStack Router/Query/Table + Zustand）。数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-frp.md`、`docs/docker-deploy.md`、`docs/release-acceptance.md`。
+三端共用 `ui/`（Vite + React 19），管理后台使用独立 `admin/`（React 19 + Vite + Tailwind 4 + Radix + TanStack Router/Query/Table + Zustand）。数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-relay.md`、`docs/docker-deploy.md`、`docs/release-acceptance.md`。
 
 ## Docker 快速入口（linux/amd64）
 
-两张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）与 `xgrass-frps` 及控制面 Compose 位于 `deploy/docker/`；节点 Harness 镜像由独立手动 `.github/workflows/publish-harness.yml` 发布到 ACR（`xgrass-harness` 的输入 tag 与 SHA7）并发布 GitHub Release `harness-<tag>`（compose + env 示例 + 各平台二进制），**不随 Server 构建/部署**。控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面数据目录为 `data/server`（主密钥）与 `data/mysql`（生产在 `/root/xgrass-chat/data/`）。完整端口/DNS/证书/备份/升级/首次切换/受限功能说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass-frps:<tag>`、`.../xgrass/xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后推送手动输入 tag 与提交 SHA7（去重），默认 `deploy=true`（首次迁移或仅发布要显式取消），部署 job 使用受保护 `production` environment；`publish-harness.yml` 只推送 `xgrass-harness` 并发布 Release，不 SSH、不部署。不再使用 GHCR 或 push/PR 自动发布。
+两张非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）与节点镜像 `xgrass-harness` 及控制面 Compose 位于 `deploy/docker/`；`xgrass-frps` 等旧 FRP 镜像/入口已删除。节点 Harness 镜像由独立手动 `.github/workflows/publish-harness.yml` 发布到 ACR（`xgrass-harness` 的输入 tag 与 SHA7）并发布 GitHub Release `harness-<tag>`（compose + env 示例 + 各平台二进制），**不随 Server 构建/部署**。控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面数据目录为 `data/server`（主密钥）与 `data/mysql`（生产在 `/root/xgrass-chat/data/`）。完整端口/DNS/证书/备份/升级/首次切换/原生中继说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md) 与 [`docs/deploy-relay.md`](docs/deploy-relay.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass/xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后只推送 Server 镜像（输入 tag 与提交 SHA7，去重），默认 `deploy=true`（部署 job 使用受保护 `production` environment，只更新 Server 容器与 Compose/env 模板，不重启 MySQL、不覆盖共享 Caddy）；`relay-edge.yml` 是独立审批的 `production-relay` 边缘启停/回滚流程；`publish-harness.yml` 只推送 `xgrass-harness` 并发布 Release，不 SSH、不部署。不再使用 GHCR 或 push/PR 自动发布。
 
 要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、管理后台 `https://chat-admin.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）；节点推荐在 `.env.node` 填 `XGRASS_SERVER_URL`、`XGRASS_LOGIN_EMAIL`、`XGRASS_LOGIN_PASSWORD`（密码只留本地 `600` env，不写进镜像/日志/Compose 默认值），首次启动自动邮箱密码入网并绑定账号。源码构建与本地验收：
 
 ```bash
 set -euo pipefail
-for component in server frps; do
-  docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-    -f "deploy/docker/Dockerfile.$component" \
-    -t "xgrass-local/xgrass-$component:test" . || exit 1
-done
+docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
+  -f deploy/docker/Dockerfile.server \
+  -t xgrass-local/xgrass-server:test . || exit 1
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
 
@@ -45,7 +43,7 @@ node_stack up -d
 
 节点首次 `up` 由 Harness 同进程用邮箱密码登录 Server、完成入网并立即同步默认 `xg_` key；该 key **自动归属该账号**并出现在账号 key 列表，无需手动粘贴 claim。成功后卷内保存加密的 `xgd_`，重启复用凭据、不再用密码请求登录。可选管理员 enroll-code 流程仍保留：先 `node_stack stop harness`，再由 `control exec -T server xgrass-server enroll-code` 签码并在节点本地交互输入 `node_stack run --rm --no-deps harness enroll --server-url https://chat-server.example.com --code "$CODE"`（`unset CODE` 后 `node_stack up -d`）；该节点不绑定账号，仍需登录后在 UI 粘贴 `xg_` key 认领。一次性码仅本地交互输入，不写入日志/镜像/env/历史。
 
-共享边缘 Caddy 使用 `network_mode: host`，Chat `server` 只把 `127.0.0.1:3100` 映射到容器 3100，供 Caddy 反代；不要对公网暴露 3100。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.example.com`，不承诺跨域共享会话。生产默认不启动 `frps`（`frp` profile 实验性；启用还必须叠加 `compose.frp.yaml` 与 `FRP_IP`，且当前版本门禁未通过），详见 `docs/deploy-frp.md`。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 `docs/docker-deploy.md`。
+共享边缘 Caddy 使用 `network_mode: host`，Chat `server` 把 `127.0.0.1:3100:3100` 映射给控制面，并只在宿主回环 `127.0.0.1:3101:3101` 暴露私有节点业务入口给 Caddy；不要对公网暴露 3100/3101。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.example.com`，不承诺跨域共享会话。原生应用层中继默认关闭（`XGRASS_RELAY_ENABLED=0`，空试点名单拒绝启用），不使用 FRP/frps；开启需按 [`docs/deploy-relay.md`](docs/deploy-relay.md) 单独审批。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
 
 ### 首次连接（Harness / 桌面 / Server）
 
@@ -95,7 +93,7 @@ npm run tauri dev
 
 ## Android 原生客户端
 
-`android/` 是独立的 Kotlin + Jetpack Compose 模块（`com.xgrass.chat`，minSdk 26 / targetSdk 35），支持独立局域网发现与可信设备记忆、手填直连、Server 账号与已认领节点（LAN 优先 / FRP 回退）、单列聊天与审批/提问/计划、10 个远端设置分区、只读任务详情、应用内图片/音视频/PDF/Office/文本预览以及本地通知 / 可选前台服务 / 可选 FCM。
+`android/` 是独立的 Kotlin + Jetpack Compose 模块（`com.xgrass.chat`，minSdk 26 / targetSdk 35），支持独立局域网发现与可信设备记忆、手填直连、Server 账号与已认领节点（LAN 优先 / 原生中继回退，短周期远程访问票据仅内存保存）、单列聊天与审批/提问/计划、10 个远端设置分区、只读任务详情、应用内图片/音视频/PDF/Office/文本预览以及本地通知 / 可选前台服务 / 可选 FCM。
 
 ```bash
 cd android
@@ -171,9 +169,10 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 
 ## GitHub Actions 手动 CI 与发布
 
-- `.github/workflows/ci.yml`：仅 `workflow_dispatch`，`contents: read`；Rust 三平台矩阵（不编译/测试 `xgrass-harness` crate）、UI 与 admin 构建及 UI 测试、内置应用测试、FRP 下载器测试、Buildx 仅本地 `linux/amd64` load Server 与 frps 两张镜像 + `scripts/docker-smoke.sh`（默认只测 server+frps，节点 Harness 检查需显式 `SMOKE_INCLUDE_HARNESS=1` 且本地已加载镜像）；不登录、不推送、不 SSH、无 GHCR/packages 写权限。
-- `.github/workflows/publish-server.yml`：仅 `workflow_dispatch`，`tag` 默认 `latest`、`deploy` 默认 `true`（首次迁移/仅发布显式取消）；登录前校验 tag，向 ACR 推送 `xgrass-chat-server`、`xgrass-frps` 两张镜像的输入 tag 与提交 SHA7（去重），记录每张镜像完整引用/digest/结果；全成功且 `deploy=true` 才在受保护的 `production` environment 审批后 SSH 部署 Server 并原子更新共享边缘 `sites/chat.caddy`（本 workflow 不构建/推送 `xgrass-harness`）。需要 Secrets `ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`；手动 CI 需先对同一 SHA 通过，发布不复用 CI 镜像。完整首次迁移、验证和回滚见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
-- `.github/workflows/publish-harness.yml`：仅 `workflow_dispatch`，校验 tag 后向 ACR 推送 `xgrass-harness` 的输入 tag 与提交 SHA7（去重），并行构建 Windows/Linux/macOS 二进制，并发布 GitHub Release `harness-<tag>`（含 `compose.node.yaml`、`env.node.example`、`env.release` 与三个二进制包）；**不 SSH、不部署主机、不改 Server/control 面**，只需现有 `ACR_USERNAME`/`ACR_PASSWORD` secrets 与内置 `GITHUB_TOKEN`。
+- `.github/workflows/ci.yml`：仅 `workflow_dispatch`，`contents: read`；Rust 三平台矩阵（不编译/测试 `xgrass-harness` crate）、UI 与 admin lint/构建及 UI/admin 测试、内置应用测试、`scripts/prepare-sidecar.test.mjs` 无 FRP 打包断言、Buildx 仅本地 `linux/amd64` load Server 镜像 + `scripts/docker-smoke.sh`；不登录、不推送、不 SSH、无 GHCR/packages 写权限。
+- `.github/workflows/publish-server.yml`：仅 `workflow_dispatch`，`tag` 默认 `latest`、`deploy` 默认 `true`（仅发布/首次迁移可显式取消）；登录前校验 tag，只向 ACR 推送 `xgrass-chat-server` 的输入 tag 与提交 SHA7（去重），校验 digest；`deploy=true` 时在受保护的 `production` environment 审批后 SSH 上传无秘密模板并仅更新 Server 容器（不重启 MySQL、不覆盖共享 Caddy、不启动/启用中继；本 workflow 不构建/推送 `xgrass-harness`）。需要 Secrets `ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`；手动 CI 需先对同一 SHA 通过，发布不复用 CI 镜像。完整说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+- `.github/workflows/relay-edge.yml`：仅 `workflow_dispatch`（需 `production-relay` environment 与必填原因），独立执行共享 Caddy 站点片段的启用/停用/回滚；启用前备份并用 `caddy validate` 校验，失败自动恢复旧片段。普通 Server/Harness 发布不改变中继授权范围。
+- `.github/workflows/publish-harness.yml`：仅 `workflow_dispatch`，校验 tag 后向 ACR 推送 `xgrass-harness` 的输入 tag 与提交 SHA7（去重），并行构建 Windows/Linux/macOS 二进制，并发布 GitHub Release `harness-<tag>`（含 `compose.node.yaml`、`env.node.example` 等与三个二进制包）；**不 SSH、不部署主机、不改 Server/control 面**，只需现有 `ACR_USERNAME`/`ACR_PASSWORD` secrets 与内置 `GITHUB_TOKEN`。
 - `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
 
 | 平台 | 产物 | 说明 |
@@ -200,7 +199,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `PORT` / `XGRASS_PORT` | `3000` | 旧端口变量（兼容优先级） |
 | `XGRASS_BIND` | `127.0.0.1` | Harness 绑定地址；非 loopback 或 `--lan` 需要 TLS 证书/key |
 | `XGRASS_LAN_BIND` | — | `--lan` 时的绑定接口地址 |
-| `XGRASS_TLS_CERT` / `XGRASS_TLS_KEY` | — | 节点 HTTPS 证书/key（PEM）；LAN 与每节点 FRP HTTPS 子域需要 |
+| `XGRASS_TLS_CERT` / `XGRASS_TLS_KEY` | — | 节点 HTTPS 证书/key（PEM）；LAN TLS 需要 |
 | `XGRASS_TRUSTED_CA` | — | 桌面 LAN 探测额外信任的 CA（PEM），证书/主机名校验失败不会发送 key |
 | `XGRASS_ALLOWED_ORIGINS` | Tauri + 本地 Vite 来源 | 精确 CORS 允许来源（逗号分隔），不信任整个局域网；生产含 `https://chat.example.com,https://chat-admin.example.com` |
 | `XGRASS_MANAGE_TOKEN` | — | 本机父进程/管理员注入的受限管理凭据（仅管理 `/api/node/*`，不能聊天）；sidecar 由桌面父进程生成 |
@@ -214,8 +213,10 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_SERVER_MASTER_KEY_FILE` | `<data_dir>/server-master.key` | Server 文件主密钥路径；保持 32 字节 Base64、Unix `0600`，已有密文缺密钥时拒绝启动并提示恢复 |
 | `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
 | `XGRASS_TEST_MYSQL_ADMIN_URL` | 未设置 | **仅测试工具**读取：指向一次性临时 MySQL 8.4 的管理员 URL（需建删测试库权限），与生产 `XGRASS_SERVER_DATABASE_URL` 分开；禁止指向线上库或传给 Harness 子进程 |
-| `XGRASS_FRP_ENABLED` / `XGRASS_FRP_ADDR` / `XGRASS_FRP_NODE_DOMAIN_SUFFIX` / `XGRASS_FRP_PUBLIC_SCHEME` | 未启用（`XGRASS_FRP_ENABLED=0`） | 实验性；固定 v0.72.1 互通门禁未通过，保持默认关闭；启用还需叠加 `compose.frp.yaml`、`FRP_IP` 与 `--profile frp`，缺失时 `frp=null`（见 `docs/deploy-frp.md`） |
-| `XGRASS_FRPC_PATH` | 安装目录/`src-tauri/binaries` | Host 管理的 frpc 路径（可选能力，缺失不影响本地聊天） |
+| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_PILOT_NODES` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_WEB_ORIGIN` | `0` / 空 / `nodes.example.com` / `https://chat.example.com` | 原生应用层中继总开关，默认关闭；启用必须有非空试点 `harness_id` 名单、节点本机/环境授权、所有者绑定与远程访问会话。详见 `docs/deploy-relay.md` |
+| `XGRASS_RELAY_INGRESS_BIND` / `XGRASS_RELAY_INGRESS_TRUSTED_CIDRS` | `127.0.0.1:3101` / `127.0.0.1/32,::1/128,172.16.0.0/12` | 私有业务监听与可信 Caddy 来源 CIDR；Compose 内监听 `0.0.0.0:3101` 但只映射宿主回环 |
+| `XGRASS_RELAY_MAX_*` / `XGRASS_RELAY_*_TIMEOUT_MS` / `XGRASS_RELAY_ACCESS_*` | 见 `deploy/docker/env.control.example` | 每节点/全局活跃流、长流、短操作预留、待配对、心跳/开流/首响应超时、访问票据 TTL/续期、策略 5 秒复核与流量批次保留期 |
+| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_WEB_ORIGIN` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_CA_FILE`（节点 Host） | `0` / `https://chat.example.com` / `nodes.example.com` / — | 节点远程访问授权（Docker 环境变量为管理员显式授权，UI 只读显示 `managed_by_env`）、精确来源、后缀与可选自托管 CA PEM；不读取旧 FRP 配置/路径 |
 | `XGRASS_UI_DIR` | `ui/dist` | Server 聊天 Web 静态文件目录覆盖（Harness 仅 `--ui-dir` 显式兼容托管） |
 | `XGRASS_ADMIN_DIR` | `admin/dist` | Server 管理后台 SPA 静态文件目录覆盖；容器内为 `/app/admin` |
 | `XGRASS_ADMIN_HOSTS` | `chat-admin.example.com` | 逗号分隔的 Host 列表；命中时 Server 提供管理后台 SPA，其余 Host 仍提供聊天 UI / API |
@@ -262,7 +263,7 @@ cargo run -p xgrass-server -- enroll-code --ttl-minutes 30
 cargo run -p xgrass-server -- create-user --email admin@example.com --password 'strong-password'
 ```
 
-Server 只把账号/会话/登记/节点/认领/FRP 元数据存入 MySQL；`server-master.key` 仍是独立文件主密钥。首次启动空库会生成新主密钥，已存在 API 或 FRP 密文但缺密钥会拒绝启动并提示恢复；空 MySQL 不含旧 `server.db` 的用户、节点或认领数据，旧 SQLite 文件不读、不删、不改。Docker 控制面数据放在 compose 旁的 `data/server` 与 `data/mysql`（生产为 `/root/xgrass-chat/data/`），Compose 配置与首次切换步骤见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+Server 把账号/会话/登录客户端安装/设备登记/节点/认领/中继授权与域名/权限模板/黑名单/流量日汇总/审计日志存入 MySQL；`server-master.key` 仍是独立文件主密钥。首次启动空库会生成新主密钥，已存在密文但缺密钥会拒绝启动并提示恢复；空 MySQL 不含旧 `server.db` 的用户、节点或认领数据，旧 SQLite 文件不读、不删、不改。旧 `harness_frp` 表与旧列仅作历史兼容保留，不读作授权、不迁移旧 token。Docker 控制面数据放在 compose 旁的 `data/server` 与 `data/mysql`（生产为 `/root/xgrass-chat/data/`），Compose 配置与首次切换步骤见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
 
 - 数据目录互斥：同一规范化数据目录只允许一个 Harness 实例；第二实例返回可识别的 `already_running`，不会接管已有独立实例（桌面可改用手填连接）。
 - `--ensure-key` sidecar 握手在锁、迁移、服务与监听都成功后向 stdout 仅输出一行 `{protocol_version,harness_id,port,token,token_kind}`；日志走 stderr 且不输出 key。
@@ -503,9 +504,14 @@ pnpm --dir ui test
 pnpm --dir ui build
 pnpm run test:builtin-apps
 node scripts/prepare-sidecar.mjs          # 桌面 dev/build 预处理带 triple 后缀的 Host
-node scripts/fetch-frp.mjs               # 可选：固定版本 frp 二进制（校验 SHA-256）
-node --test scripts/fetch-frp.test.mjs   # 下载器参数/缓存/校验测试
+node --test scripts/prepare-sidecar.test.mjs  # 无 FRP 下载/打包与 Compose/Caddy 断言
+pnpm --dir admin test
+pnpm --dir admin lint
+pnpm --dir admin build
+cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+cd ..
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh  # 已加载镜像的 Docker 冒烟
+bash scripts/relay-integration.sh         # 隔离真实中继验收脚手架（需 Docker 与已加载镜像）
 pnpm run tauri dev
 pnpm run tauri:build:win
 ```

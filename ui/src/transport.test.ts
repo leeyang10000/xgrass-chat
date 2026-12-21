@@ -184,7 +184,9 @@ test("configureNode verifies meta identity/protocol/auth before selecting the no
       transport.configureNode({
         origin: "https://evil.example.com",
         token: "xg_node_key",
-        source: "frp",
+        harnessId: "h_remote",
+        keyId: "key_remote",
+        source: "relay",
       }),
     (error: unknown) =>
       error instanceof HarnessError && error.code === "untrusted_origin",
@@ -547,4 +549,72 @@ test("rapid switch aborts the old in-flight request and rejects stale responses"
   assert.deepEqual(current.apps, []);
   const connection: NodeConnection | null = transport.getConnection();
   assert.equal(connection?.id, "h_new");
+});
+
+test("relay connections attach a short-lived access ticket to the exact node origin only", async () => {
+  const origin = "https://xgrass-a.nodes.example.com";
+  const calls = installFetch((call) => {
+    if (call.url === "/v1/relay/sessions" && call.method === "POST") {
+      return jsonResponse({
+        id: "rls_test",
+        harness_id: "h_relay",
+        key_id: "key_relay",
+        access_token: "xra_test_ticket",
+        expires_at: new Date(Date.now() + 300000).toISOString(),
+        renew_after: new Date(Date.now() + 240000).toISOString(),
+      });
+    }
+    if (call.url === `${origin}/api/meta`) {
+      if (call.headers["x-xgrass-relay-access"] !== "xra_test_ticket") {
+        return jsonResponse({ code: "unauthorized", message: "ticket required" }, 401);
+      }
+      return jsonResponse(metaFor("h_relay"));
+    }
+    if (call.url === `${origin}/api/chat`) {
+      if (call.headers["x-xgrass-relay-access"] !== "xra_test_ticket") {
+        return jsonResponse({ code: "unauthorized", message: "ticket required" }, 401);
+      }
+      return jsonResponse({ ok: true });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+  const connection = await transport.configureNode({
+    origin,
+    token: "xg_relay_key",
+    harnessId: "h_relay",
+    keyId: "key_relay",
+    source: "relay",
+    relayApiBase: "",
+  });
+  assert.equal(connection.source, "relay");
+  assert.equal(connection.keyId, "key_relay");
+  const sessionCall = calls.find((call) => call.url === "/v1/relay/sessions")!;
+  assert.deepEqual(sessionCall.body, { harness_id: "h_relay", key_id: "key_relay" });
+  assert.equal(sessionCall.credentials, "include");
+  const metaCall = calls.find((call) => call.url === `${origin}/api/meta`)!;
+  assert.equal(metaCall.headers.authorization, "Bearer xg_relay_key");
+  assert.equal(metaCall.headers["x-xgrass-relay-access"], "xra_test_ticket");
+  assert.equal(metaCall.credentials, "omit");
+  assert.ok(!Object.keys(metaCall.headers).some((name) => name.includes("cookie")));
+  // Node management paths never receive the relay access header.
+  let captured: RecordedCall | null = null;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    captured = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: lowerHeaders(init),
+      credentials: init?.credentials,
+      redirect: init?.redirect,
+      body: init?.body ?? null,
+    };
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+  try {
+    await requestJson("/api/chat", { method: "POST", body: { text: "hi" } });
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(captured!.headers["x-xgrass-relay-access"], "xra_test_ticket");
+  assert.equal(captured!.headers.authorization, "Bearer xg_relay_key");
 });

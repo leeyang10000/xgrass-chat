@@ -57,9 +57,10 @@ in `xgrass-host`, `xgrass-server` and `ui` (`transport-contract.test.ts`).
    are SHA-256 of high-entropy random tokens.
 3. Credential domains are independent: business API keys (`xg_...`), local
    management (`--ensure-key` bootstrap token or local CLI), device enrollment
-   credentials (`xgd_...`), account sessions / PATs, and FRP per-node
-   credentials are separate. Business keys cannot manage other keys. Local
-   management permission is never synced to an account.
+   credentials (`xgd_...`), account sessions / PATs, login-client
+   installations, remote access sessions/tickets and one-time grants are
+   separate. Business keys cannot manage other keys. Local management
+   permission is never synced to an account.
 4. Apps reuse the Harness outward listener only through an allow-listed proxy;
    the private `127.0.0.1:0` AppGateway is never exposed directly. App HTML is
    never mounted on the control-plane SPA origin.
@@ -76,12 +77,11 @@ in `xgrass-host`, `xgrass-server` and `ui` (`transport-contract.test.ts`).
 | Node HTTPS certificate/key | `XGRASS_TLS_CERT`, `XGRASS_TLS_KEY` (PEM) | LAN discovery and HTTPS bind disabled |
 | Trusted CA for LAN clients | `XGRASS_TRUSTED_CA` or OS trust store | LAN candidates cannot be verified; no key sent |
 | Allowed Web/Tauri origins | `XGRASS_ALLOWED_ORIGINS` | Only built-in Tauri/Vite loopback origins |
-| FRP pinned binaries | `scripts/fetch-frp.mjs`, `XGRASS_FRPC_PATH`, `XGRASS_FRPS_PATH` | Remote tunnel lower capability; `frp=null`; local/offline still works |
-| Node FRP authorization | Server frp plugin + per-node credential derived in sync | Public tunnel not advertised (`frp=null`) |
-| Server data/key dirs | `XGRASS_SERVER_DATA_DIR`, `<data>/server-master.key` | Server refuses to persist encrypted keys without a key file |
+| `XGRASS_SERVER_DATA_DIR` / `XGRASS_SERVER_MASTER_KEY_FILE` | `<data>/server` / `<data>/server-master.key` | Server data directory and file master key; missing key with existing ciphertext refuses to start |
 | Master key files | `<harness data>/harness-master.key`, `<server data>/server-master.key` | Created on first initialization with owner-only permissions |
+| Native relay | `XGRASS_RELAY_ENABLED=0` default, `XGRASS_RELAY_PILOT_NODES` empty, plus node-side local/env authorization | Remote relay not advertised; local/offline/LAN still work (see `docs/deploy-relay.md`) |
 
-These gaps block real LAN/FRP acceptance on machines without certificates,
+These gaps block real remote-relay and LAN acceptance on machines without certificates,
 domains or a second host; offline desktop, local HTTP and Server integration
 are tested without them.
 

@@ -15,8 +15,8 @@
       "revoked_at": "2026-01-03T00:00:00Z"
     }
   ],
-  "frp": {
-    "protocol": "frp_http_v1",
+  "relay": {
+    "protocol": "xgrass_relay_v1",
     "local_enabled": true
   }
 }

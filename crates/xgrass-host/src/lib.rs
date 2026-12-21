@@ -5,9 +5,9 @@
 pub mod apps_proxy;
 pub mod auth;
 pub mod discovery;
-pub mod frpc;
 pub mod keys;
 pub mod notify;
+pub mod relay;
 pub mod router;
 pub mod state;
 pub mod sync;
@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use xgrass_core::{ChatService, Config};
 
 use crate::apps_proxy::AppSessions;
-use crate::frpc::FrpcManager;
 use crate::keys::{DataDirLock, HarnessStore};
+use crate::relay::RelayManager;
 use crate::state::{allowed_origins_from_env, HostState, PROTOCOL_VERSION};
 
 #[derive(Debug, Clone, Default)]
@@ -181,7 +181,6 @@ pub struct RunningHost {
     pub tls: bool,
     pub ready: Option<ReadyInfo>,
     serve_task: tokio::task::JoinHandle<()>,
-    tunnel_serve_task: tokio::task::JoinHandle<()>,
     lock: Arc<DataDirLock>,
     mdns: Mutex<Option<discovery::MdnsPublisher>>,
 }
@@ -191,12 +190,14 @@ impl RunningHost {
     /// release the data-directory lock. Idempotent.
     pub async fn shutdown(self) {
         self.state.request_shutdown();
+        self.state.relay.cancel_current();
         self.state.cancels.cancel_all();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.serve_task).await;
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(5), self.tunnel_serve_task).await;
-        self.state.frpc.stop().await;
-        self.state.set_frp_probe_challenge(None);
+        self.state.set_relay_public_origin(None);
+        self.state.set_relay_listener_token(None);
+        if let Ok(mut slot) = self.state.tunnel_port.lock() {
+            *slot = None;
+        }
         if let Ok(mut slot) = self.mdns.lock() {
             if let Some(publisher) = slot.take() {
                 publisher.stop();
@@ -216,7 +217,6 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
     let store = Arc::new(HarnessStore::open(&data_dir)?);
     let harness_id = store.harness_id()?;
 
-    let mut startup_frp = None;
     match sync::configured_login_env()? {
         sync::LoginEnv::Absent => {}
         sync::LoginEnv::Incomplete(message) => return Err(message),
@@ -225,9 +225,7 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
             email,
             password,
         } => {
-            let (_, frp) =
-                sync::login_with_store_inner(store.as_ref(), &url, &email, &password, None).await?;
-            startup_frp = frp;
+            sync::login_with_store_inner(store.as_ref(), &url, &email, &password, None).await?;
         }
     }
 
@@ -249,7 +247,7 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
 
     let (revoked_tx, _) = broadcast::channel::<String>(64);
     let apps = Arc::new(AppSessions::new());
-    let frpc = Arc::new(FrpcManager::new());
+    let relay = Arc::new(RelayManager::new());
     let state = HostState {
         service,
         store,
@@ -265,13 +263,13 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
         data_dir: data_dir.clone(),
         port: Arc::new(Mutex::new(None)),
         tunnel_port: Arc::new(Mutex::new(None)),
-        frp_probe_challenge: Arc::new(Mutex::new(None)),
-        frp_public_origin: Arc::new(Mutex::new(None)),
-        frp_web_origin: state::frp_web_origin_from_env(),
+        relay_listener_token: Arc::new(Mutex::new(None)),
+        relay_public_origin: Arc::new(Mutex::new(None)),
+        relay_web_origin: state::relay_web_origin_from_env(),
         tls: resolved.tls_cert.is_some(),
         lan_enabled: resolved.lan_enabled,
         apps,
-        frpc: frpc.clone(),
+        relay: relay.clone(),
     };
 
     // Bind before announcing readiness. A port conflict is a startup error.
@@ -294,33 +292,7 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
         state.add_own_origin(format!("{scheme}://{}:{port}", local_addr.ip()));
     }
 
-    // Dedicated loopback-only HTTP listener for the FRP tunnel. It reuses the
-    // authenticated business router but never node management or bootstrap.
-    let tunnel_listener = std::net::TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))
-        .map_err(|error| format!("cannot bind dedicated FRP tunnel listener: {error}"))?;
-    tunnel_listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("configure tunnel listener: {error}"))?;
-    let tunnel_addr = tunnel_listener
-        .local_addr()
-        .map_err(|error| format!("tunnel listener address: {error}"))?;
-    if let Ok(mut slot) = state.tunnel_port.lock() {
-        *slot = Some(tunnel_addr.port());
-    }
-    tracing::info!(
-        "xgrass-harness dedicated FRP tunnel listener on http://127.0.0.1:{}",
-        tunnel_addr.port()
-    );
-
-    frpc.attach_state(state.clone());
-    if state.frp_authorized() {
-        frpc.apply(startup_frp).await;
-    } else {
-        frpc.apply(None).await;
-    }
-
     let router = router::build_router(state.clone(), resolved.ui_dir.clone());
-    let tunnel_router = router::build_tunnel_router(state.clone());
     let shutdown_token = state.shutdown.clone();
 
     let tls_config = if let (Some(cert), Some(key)) = (&resolved.tls_cert, &resolved.tls_key) {
@@ -335,20 +307,6 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
     } else {
         None
     };
-
-    let tunnel_handle = axum_server::Handle::new();
-    let tunnel_shutdown_handle = tunnel_handle.clone();
-    let tunnel_shutdown_token = state.shutdown.clone();
-    let tunnel_server = axum_server::from_tcp(tunnel_listener).handle(tunnel_handle);
-    let tunnel_serve_task = tokio::spawn(async move {
-        tokio::spawn(async move {
-            tunnel_shutdown_token.cancelled().await;
-            tunnel_shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(3)));
-        });
-        if let Err(error) = tunnel_server.serve(tunnel_router.into_make_service()).await {
-            tracing::warn!("harness FRP tunnel listener stopped: {error}");
-        }
-    });
 
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
@@ -379,6 +337,7 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
     apps_proxy::spawn_revocation_listener(state.clone());
     sync::spawn_sync_loop(state.clone());
     notify::spawn_notify_loop(state.clone());
+    relay.attach_state(state.clone());
 
     let mdns_publisher = if resolved.lan_enabled && state.tls {
         let name = state
@@ -427,7 +386,6 @@ pub async fn start_host(options: HostOptions) -> Result<RunningHost, String> {
         tls: resolved.tls_cert.is_some(),
         ready,
         serve_task,
-        tunnel_serve_task,
         lock,
         mdns: Mutex::new(mdns_publisher),
     })

@@ -1,0 +1,7 @@
+{
+  "subject_type": "user",
+  "subject_id": "usr_example_01",
+  "scope": "remote",
+  "reason": "abuse of remote access",
+  "expires_at": "2026-12-31T00:00:00Z"
+}

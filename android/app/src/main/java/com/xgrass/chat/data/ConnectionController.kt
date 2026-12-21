@@ -263,7 +263,7 @@ class ConnectionController(
         } catch (_: Throwable) {
         }
         val session = nodeManager.current()
-        if (session != null && (session.source == "frp" || session.source == "account-lan" || session.source == "account-manual")) {
+        if (session != null && (session.source == "relay" || session.source == "account-lan" || session.source == "account-manual")) {
             nodeManager.disconnect()
             previewRepository.onSessionReset()
         }
@@ -274,7 +274,7 @@ class ConnectionController(
     private fun expireAccount(message: String) {
         store.clearAccount()
         val session = nodeManager.current()
-        if (session != null && (session.source == "frp" || session.source == "account-lan" || session.source == "account-manual")) {
+        if (session != null && (session.source == "relay" || session.source == "account-lan" || session.source == "account-manual")) {
             nodeManager.disconnect()
             previewRepository.onSessionReset()
         }
@@ -341,7 +341,7 @@ class ConnectionController(
 
     // ------------------------------------------------- saved node connections
 
-    /** Connect an account-claimed node: LAN first (if discovered), then FRP. */
+    /** Connect an account-claimed node: LAN first (if discovered), then native relay. */
     fun connectClaimedNode(key: ClaimedKey, manualOrigin: String? = null) {
         if (_connection.value.connectingKey != null) return
         val job = scope.launch {
@@ -401,21 +401,21 @@ class ConnectionController(
                         outcome.message.contains("身份") || outcome.message.contains("协议") || outcome.message.contains("HTTPS"))) {
                     return outcome // terminal: never silently fall back after auth/cert/identity/protocol failure
                 }
-                // Only unreachable/network candidates advance to FRP.
+                // Only unreachable/network candidates advance to native relay.
             }
-            if (key.frpEndpoint.isNullOrBlank()) {
-                val reason = when (key.frpStatus) {
-                    "disabled" -> "节点未开启 FRP，且未在局域网发现该节点"
-                    "connecting" -> "FRP 隧道正在连接，请稍后重试"
-                    "offline", "revoked" -> "FRP 端点离线，且未在局域网发现该节点"
-                    else -> "无可用地址：未在局域网发现该节点，且没有可用的 FRP 端点"
+            if (key.relayEndpoint.isNullOrBlank()) {
+                val reason = when (key.relayStatus) {
+                    "disabled", "unsupported" -> "节点未开启远程访问，且未在局域网发现该节点"
+                    "connecting" -> "远程访问正在建立连接，请稍后重试"
+                    "offline", "revoked" -> "远程访问离线，且未在局域网发现该节点"
+                    else -> "无可用地址：未在局域网发现该节点，且没有可用的远程访问端点"
                 }
                 return ConnectOutcome.Error(reason)
             }
-            val origin = trustedFrpOrigin(key.frpEndpoint)
-                ?: return ConnectOutcome.Error("FRP 端点不在受信任的节点域名范围内")
-            updateConnection { it.copy(connectingLabel = "正在通过 FRP 连接") }
-            return connectClaimedAt(key, origin, "FRP", expectedHarnessId = key.harnessId, pinnedCertPem = null, trustedFrp = true)
+            val origin = trustedRelayOrigin(key.relayEndpoint)
+                ?: return ConnectOutcome.Error("远程访问端点不在受信任的节点域名范围内")
+            updateConnection { it.copy(connectingLabel = "正在通过中继连接") }
+            return connectClaimedAt(key, origin, "中继", expectedHarnessId = key.harnessId, pinnedCertPem = null, trustedRelay = true)
         } finally {
             lanDiscovery.stop("account")
         }
@@ -427,12 +427,12 @@ class ConnectionController(
         label: String,
         expectedHarnessId: String? = key.harnessId,
         pinnedCertPem: String? = null,
-        trustedFrp: Boolean = false,
+        trustedRelay: Boolean = false,
     ): ConnectOutcome {
         val origin = try {
             val normalized = HarnessApi.normalizeOrigin(rawOrigin, allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(rawOrigin)).toString()
-            if (trustedFrp) {
-                trustedFrpOrigin(normalized) ?: return ConnectOutcome.Error("FRP 端点不在受信任的节点域名范围内")
+            if (trustedRelay) {
+                trustedRelayOrigin(normalized) ?: return ConnectOutcome.Error("远程访问端点不在受信任的节点域名范围内")
             }
             normalized.trimEnd('/')
         } catch (e: HarnessError) {
@@ -447,12 +447,18 @@ class ConnectionController(
                 status = null,
             )
         }
+        val relayAccess = if (trustedRelay) RelayAccess(serverApi(), key.harnessId, key.id) else null
         val meta = try {
-            HarnessApi.probeNodeMeta(origin, key.token, expectedHarnessId, pinnedCertPem, allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(origin))
+            HarnessApi.probeNodeMeta(
+                origin, key.token, expectedHarnessId, pinnedCertPem,
+                allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(origin),
+                relayAccess = relayAccess,
+            )
         } catch (e: HarnessError) {
+            relayAccess?.disconnect()
             return ConnectOutcome.Error(e.message ?: "连接失败", status = e.status)
         }
-        val sessionSource = if (trustedFrp) "frp" else if (label == "手填地址") "account-manual" else "account-lan"
+        val sessionSource = if (trustedRelay) "relay" else if (label == "手填地址") "account-manual" else "account-lan"
         nodeManager.switchTo(
             harnessId = key.harnessId,
             label = key.displayName,
@@ -462,15 +468,16 @@ class ConnectionController(
             meta = meta,
             trustedCertPem = pinnedCertPem,
             tier = label,
+            relayAccess = relayAccess,
         )
         return ConnectOutcome.Success()
     }
 
-    fun trustedFrpOrigin(raw: String): String? = Companion.trustedFrpOrigin(raw)
+    fun trustedRelayOrigin(raw: String): String? = Companion.trustedRelayOrigin(raw)
 
     companion object {
         /** Accept only HTTPS single-label hosts under nodes.example.com on 443. */
-        fun trustedFrpOrigin(raw: String): String? {
+        fun trustedRelayOrigin(raw: String): String? {
             val parsed = raw.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
             if (parsed.scheme != "https") return null
             if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null

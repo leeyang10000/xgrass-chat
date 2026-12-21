@@ -1,11 +1,21 @@
 import { useAuthStore } from '@/stores/auth'
 
 import type {
+  AdminAuditLog,
+  AdminClient,
+  AdminHarness,
   AdminStats,
   AdminUser,
   AuthResponse,
+  BanRecord,
   Invite,
   MeResponse,
+  PermissionValues,
+  PolicyTemplate,
+  RelayAccessSession,
+  RelayOverview,
+  RelayPolicyView,
+  UsageSummary,
 } from './types'
 
 const BASE = import.meta.env.VITE_API_BASE || ''
@@ -145,4 +155,119 @@ export const api = {
       method: 'PATCH',
       body,
     }).then((data) => data.user),
+
+  relayOverview: () => request<RelayOverview>('/admin/relay/overview'),
+
+  policies: () =>
+    request<{ templates: PolicyTemplate[]; default_template_id: string | null }>(
+      '/admin/policies',
+    ),
+
+  createPolicy: (body: { name: string; permissions: PermissionValues }) =>
+    request<{ template: PolicyTemplate }>('/admin/policies', {
+      method: 'POST',
+      body,
+    }).then((data) => data.template),
+
+  updatePolicy: (
+    id: string,
+    body: { expected_version: number; name?: string; permissions?: PermissionValues },
+  ) =>
+    request<{ template: PolicyTemplate }>(`/admin/policies/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body,
+    }).then((data) => data.template),
+
+  accountPolicy: (id: string) =>
+    request<{
+      user: AdminUser
+      effective: {
+        account_id: string
+        source: string
+        template_id: string | null
+        template_name: string | null
+        version: number
+        permissions: PermissionValues
+      }
+      usage: { bound_harnesses: number; online_harnesses: number; login_clients: number; remote_sessions: number }
+    }>(`/admin/users/${encodeURIComponent(id)}/policy`),
+
+  setAccountPolicy: (
+    id: string,
+    body: {
+      template_id?: string
+      overrides?: Partial<Record<keyof PermissionValues, unknown>>
+      expected_version?: number
+    },
+  ) =>
+    request<{ effective: unknown; usage: unknown }>(
+      `/admin/users/${encodeURIComponent(id)}/policy`,
+      { method: 'PUT', body },
+    ),
+
+  bans: (params: { subject_type?: string; subject_id?: string; active?: boolean } = {}) =>
+    request<{ bans: BanRecord[]; now: string }>(`/admin/bans${toQuery(params)}`),
+
+  createBan: (body: {
+    subject_type: string
+    subject_id: string
+    scope: string
+    reason: string
+    expires_at?: string
+  }) =>
+    request<{ ban: BanRecord }>('/admin/bans', { method: 'POST', body }).then(
+      (data) => data.ban,
+    ),
+
+  liftBan: (id: string, reason: string) =>
+    request<{ ban: BanRecord }>(`/admin/bans/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: { reason },
+    }).then((data) => data.ban),
+
+  harnesses: (params: { search?: string } = {}) =>
+    request<{ harnesses: AdminHarness[] }>(`/admin/harnesses${toQuery(params)}`),
+
+  setHarnessOwner: (
+    id: string,
+    body: { owner_account_id: string | null; reason: string },
+  ) =>
+    request<{ ok: boolean }>(`/admin/harnesses/${encodeURIComponent(id)}/owner`, {
+      method: 'PUT',
+      body,
+    }),
+
+  harnessRelayPolicy: (
+    id: string,
+    body: { action: 'revoke' | 'approve'; reason: string; expected_epoch?: number },
+  ) =>
+    request<{ relay: RelayPolicyView }>(
+      `/admin/harnesses/${encodeURIComponent(id)}/relay-policy`,
+      { method: 'PUT', body },
+    ).then((data) => data.relay),
+
+  clients: (params: { user_id?: string } = {}) =>
+    request<{ clients: AdminClient[] }>(`/admin/clients${toQuery(params)}`),
+
+  revokeClient: (id: string, reason: string) =>
+    request<{ ok: boolean }>(`/admin/clients/${encodeURIComponent(id)}${toQuery({ reason })}`, {
+      method: 'DELETE',
+    }),
+
+  relaySessions: () =>
+    request<{ active: RelayAccessSession[]; recent: RelayAccessSession[] }>(
+      '/admin/relay-sessions',
+    ),
+
+  endRelaySession: (id: string, reason: string) =>
+    request<{ ok: boolean }>(`/admin/relay-sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: { reason },
+    }),
+
+  usage: (params: { from?: string; to?: string; group_by?: string; limit?: number } = {}) =>
+    request<UsageSummary>(`/admin/usage${toQuery(params)}`),
+
+  audit: (params: { actor?: string; action?: string; target_type?: string; limit?: number } = {}) =>
+    request<{ logs: AdminAuditLog[] }>(`/admin/audit${toQuery(params)}`),
 }

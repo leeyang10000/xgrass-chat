@@ -1,0 +1,50 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = join(import.meta.dirname, "..");
+const read = (path) => readFileSync(join(root, path), "utf8");
+
+test("packaging config and build scripts contain no FRP download/distribution chain", () => {
+  const tauri = JSON.parse(read("src-tauri/tauri.conf.json"));
+  assert.deepEqual(tauri.bundle.externalBin, ["binaries/cua-driver", "binaries/xgrass-harness"]);
+  const prepare = read("scripts/prepare-sidecar.mjs");
+  assert.ok(!/frpc|frps|fetch-frp/i.test(prepare), "prepare-sidecar must not fetch/package legacy FRP");
+  const dockerfile = read("deploy/docker/Dockerfile.harness");
+  assert.ok(!/frpc|frps|fetch-frp/i.test(dockerfile), "harness image must not download/copy FRP");
+  const sidecar = read("src-tauri/src/sidecar.rs");
+  assert.ok(!/resolve_frpc_binary|XGRASS_FRPC_PATH/.test(sidecar), "desktop must not inject legacy FRP path");
+  assert.equal(existsSync(join(root, "scripts/fetch-frp.mjs")), false);
+  assert.equal(existsSync(join(root, "scripts/fetch-frp.test.mjs")), false);
+  assert.equal(existsSync(join(root, "deploy/docker/Dockerfile.frps")), false);
+  assert.equal(existsSync(join(root, "deploy/docker/frps.toml")), false);
+  assert.equal(existsSync(join(root, "deploy/docker/compose.frp.yaml")), false);
+  const notices = read("THIRD_PARTY_NOTICES.md");
+  assert.ok(!/fatedier\/frp/i.test(notices), "third-party notices must reflect actual shipped artifacts");
+});
+
+test("compose control defaults relay off and only maps private loopback ingress", () => {
+  const control = read("deploy/docker/compose.control.yaml");
+  assert.ok(!/frps|frp/i.test(control), "compose must not define legacy FRP services or ports");
+  assert.ok(control.includes("XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-0}"));
+  assert.ok(control.includes('127.0.0.1:3101:3101'));
+  assert.ok(control.includes('127.0.0.1:3100:3100'));
+  const node = read("deploy/docker/compose.node.yaml");
+  assert.ok(!/FRP|frpc/i.test(node));
+  assert.ok(node.includes("XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-0}"));
+  const ci = read("deploy/docker/compose.ci.yaml");
+  assert.ok(ci.includes("CI_CONTROL_HTTP_PORT:-18090"), "smoke Caddy uses a fresh high port");
+  assert.ok(!/7000|18080/.test(ci), "old FRP ports must not reappear in CI compose");
+});
+
+test("Caddy site allows relay WSS only on API domain and nodes use private ingress", () => {
+  const site = read("deploy/docker/Caddyfile.site");
+  assert.ok(site.includes("path /v1/relay/control /v1/relay/data"));
+  assert.ok(site.includes("header Upgrade websocket"));
+  assert.ok(site.includes("{$CHAT_API_SITE:chat-server.example.com}"));
+  const nodes = read("deploy/docker/Caddyfile.nodes");
+  assert.ok(nodes.includes("{$CHAT_RELAY_UPSTREAM:127.0.0.1:3101}"));
+  assert.ok(nodes.includes("X-Xgrass-Relay-Sni {http.request.tls.server_name}"));
+  assert.ok(!/forward_auth|CHAT_FRP/i.test(nodes));
+});

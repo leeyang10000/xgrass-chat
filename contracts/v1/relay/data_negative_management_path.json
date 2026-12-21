@@ -1,0 +1,7 @@
+{
+  "type": "request_head",
+  "request_id": "req_0123456789abcdef0123456789abcdef",
+  "method": "GET",
+  "path_and_query": "/api/node/keys",
+  "headers": []
+}

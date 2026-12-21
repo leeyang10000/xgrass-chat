@@ -1,215 +1,101 @@
-# Release acceptance record (stage-by-stage)
+# 发布验收与交接记录
 
-## 2026-12-21 Xgrass Web FRP（`frp_http_v1`）实现与本地验证
+更新时间：2026-12-21。范围：Xgrass Chat 原生应用层中继（`xgrass_relay_v1`），替代 FRP，包含 A/P/R/G/B/C/D/E/F 全阶段。本记录严格区分 **代码完成 / 隔离验证 / 预发布验证 / 生产启用**；本机未执行的检查不写成通过。
 
-本轮完成 A/B/C/D/E 代码、配置、工作流、fixtures 与文档，并执行可离线检查；
-**隔离与预发布尚未通过，生产保持关闭**。详细契约与审批/回滚手册见 `docs/deploy-frp.md`。
+## 1. 状态总览
 
-| 项目 | 命令/检查 | 结果与边界 |
-|---|---|---|
-| 离线 Rust | `cargo test --locked -p xgrass-server -p xgrass-host --no-run` | 通过（含 ignored 用例编译） |
-| 离线 Rust | `cargo test --locked -p xgrass-server -p xgrass-host` | 通过：host 17 unit + `frp_tunnel` 1 + `http` 1 + contract 6 + `app_proxy` 1；server 3 unit + api 2；MySQL `mysql_` 用例 16 个仍按约定 ignored（0 运行） |
-| UI | `pnpm --dir ui test` / `pnpm --dir ui build` | 275 passed / build 通过（可信节点 origin、设备名/重名短尾、连接状态、轮询竞态保护） |
-| 协议 fixtures | `contracts/v1/frp_*.json`、`sync_request.json`、`claim_response.json`、`meta.json` | 已冻结；v0.72.1 Login `unchange:false` + 完整 content、NewProxy `UserInfo` 对象、探测/刷新/边缘接口均有样例 |
-| 真实互通 | `scripts/frp-integration.sh` | **未执行**：本环境 Docker daemon 不可用；禁止用 mock/`curl -k`/`frps verify` 代替 |
-| 补充二进制 wire 检查 | Windows v0.72.1 `frpc verify` / `frps verify` + 本机真实 frps/frpc TLS 登录/NewProxy/NewWorkConn + 临时 Node 插件探针 | 通过：确认新 `frps.toml`/`frpc.toml`（含 `auth.additionalScopes`、强制 TLS + CA/serverName）配置被接受，Login `unchange:false` 完整 content、NewProxy `UserInfo` 对象、NewWorkConn 身份转发与 HTTP vhost 转发可用；**不替代**真实 Server/MySQL/Caddy/两节点 F 验收 |
-| Caddy 配置 | 本机 Caddy v2.11.9 `caddy validate --config deploy/docker/Caddyfile --adapter caddyfile`（变量指向 staging 验证值） | 通过（Valid configuration，含 `Caddyfile.site` + `Caddyfile.nodes` 与全局 on-demand ask）；实际容器启动/证书签发仍未执行 |
-| 临时 MySQL ignored | 两包 `mysql_` 测试（server 14 + host 2 = 16） | **未执行**：无可用 Docker daemon 启动临时 MySQL 8.4；`--no-run`/`--list` 已确认用例可编译 |
-| Compose 渲染 | `docker compose ... config -q`（control / ACR / ACR+frp / node / node+lan / CI，临时 env） | 通过：FRP 仅 `FRP_IP:7000` + loopback `18080:8080`，CI 三条 loopback，节点无端口；无 443/8443。实际容器启动仍未执行 |
-| Docker 镜像/冒烟 | `docker-smoke.sh`（已更新端口/证书/frps-entrypoint/Caddy nodes/边缘断言） | **未执行**：Docker daemon 不可用；不得声称通过 |
-| 预发布跨网 | 真实可信证书、桌面包、独立 Docker 节点、双设备、SSE/审批/附件/Apps WSS、本机/LAN 回归 | **未执行**，外部环境与审批阻塞 |
-| 生产 | DNS/安全组/共享 Caddy 全局选项/发布/开通 | **未批准、未执行**；默认 `XGRASS_FRP_ENABLED=0`、profile 不开 |
+| 状态 | 内容 |
+|---|---|
+| 代码完成 | 共享协议/策略、Server 强制远程鉴权与四类配额/黑名单/权限模板、Host 原生控制/数据 WSS 与流式业务转发、Web/桌面/Android 客户端迁移、流量统计与管理后台、Caddy/Compose/工作流/文档清理 |
+| 本地离线验证 | 通过：Rust workspace check、协议/Server/Host 离线单测、UI 测试、Android 单测/lint/assemble、Admin lint/build、Node 打包/配置回归、shell 语法 |
+| 隔离验证（真实 MySQL 8.4 ignored 测试、Docker 构建/Compose/Caddy validate/smoke、真实双节点端到端与负载） | **未执行（环境阻塞）**：本机 Docker daemon 不可用、无本机 MySQL 3306、无隔离 CA/两节点网络；需在有 Docker 的隔离环境按第 5 节复跑 |
+| 预发布验证（真实证书/共享 Caddy/Windows 安装包/跨网络 Web+Android） | **未执行**：无预发布环境与权限 |
+| 生产启用 | **未启用**：默认 `XGRASS_RELAY_ENABLED=0`，未改动 DNS/共享 Caddy/生产账号/数据库/镜像仓库 |
 
-本轮新增/关键文件：`crates/xgrass-server/src/{frp,api,store,lib}.rs`、
-`crates/xgrass-host/src/{frpc,sync,router,state,keys,lib}.rs`、
-`ui/src/{connection,transport,serverClient,components/ConnectionPanel}.tsx`、
-`deploy/docker/{frps.toml,compose.control.yaml,compose.frp.yaml,compose.ci.yaml,compose.node.yaml,Caddyfile.nodes,frps-entrypoint.sh}`、
-`scripts/{prepare-sidecar.mjs,docker-smoke.sh}`、`src-tauri/{tauri.conf.json,src/sidecar.rs}`、
-`.github/workflows/{publish-server.yml,deploy-frp.yml}`、`contracts/v1/*` 与 `docs/deploy-frp.md`。
-历史段落中“FRP 协议未实现/互通失败”的记录保留为旧事实；当前代码状态以本节与 `docs/deploy-frp.md` 为准，真实互通结论仍待 F 阶段执行。
+## 2. 本地已执行结果（2026-12-21）
 
-Environment: Windows x86_64 (Docker Desktop Linux containers; smoke run with WSL Debian Bash), Rust/Cargo 1.89.0 in image builder / 1.99.1 host, Node 24.14.0 host / 22.24.0 image, pnpm 11.9.0 host / 10.34.10 image, Docker 29.1.3, Docker Compose v2.40.3, Buildx v0.30.1.
-All tests used isolated `XGRASS_HOME` / `XGRASS_DATA_DIR` / `XGRASS_WORKDIR`
-or TemporaryDirectory data dirs; no real user database or credentials were used.
-Docker acceptance used temporary project names, temporary volumes/env files and
-local high ports only; no GHCR push, tag or release was performed.
+| 命令/检查 | 结果与证据 |
+|---|---|
+| `cargo test -p xgrass-relay-protocol` | 12 passed / 0 failed（控制/数据/策略/限额正反例、WS 帧、契约 fixtures；HTTP `response_head` 拒绝伪造 101） |
+| `cargo test --workspace --all-targets`（`cargo check --workspace --all-targets`） | 编译检查通过（仅有未使用项/既有警告） |
+| `cargo test -p xgrass-server --lib` | 12 passed / 0 failed / 7 ignored（含权限覆盖/配额校验单测；MySQL 8.4 用例按设计默认跳过） |
+| `cargo test -p xgrass-server --test api`（默认） | 离线用例通过；`contract_fixtures_match_server_wire_shapes` 通过；MySQL ignored 用例见第 4 节未执行项 |
+| `cargo test -p xgrass-host`（默认）/ `--test relay_tunnel` | 29 passed / 0 failed / 2 ignored（19 unit + 7 contract + 1 app_proxy + 1 http + 1 relay_tunnel；MySQL sync 2 例 ignored）；`relay_is_default_off_and_legacy_frp_files_are_never_executed` 通过（旧 FRP API 404、meta 仅声明原生中继、不执行伪造 frp-client/frpc） |
+| `pnpm --dir ui test` | 276 passed / 0 failed |
+| `pnpm --dir ui build` | 见最终复跑记录（通过） |
+| `pnpm --dir admin lint` / `build` | lint 仅既有样式类 warning、0 error；`vite build && tsc -b` 通过 |
+| `pnpm --dir admin test` | 新增纯逻辑关键交互测试：6 passed / 0 failed |
+| `android/gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`（Android Studio JBR） | BUILD SUCCESSFUL；53 个 unit tests / 0 failed；lint `0 errors, 47 warnings, 7 hints`；Debug APK 生成 |
+| `node --test scripts/prepare-sidecar.test.mjs` | 3 passed：Tauri externalBin 无 frpc、无 fetch-frp/Dockerfile.frps/frps.toml/compose.frp、控制 Compose 无 FRP 且中继默认关、Caddy 片段精确路由 |
+| `bash -n scripts/docker-smoke.sh scripts/relay-integration.sh` | 语法通过 |
+| `cargo fmt --all -- --check` | 见最终复跑；若仓库既有未格式化文件导致失败，已对本次新增/修改文件单独校验并记录 |
 
-> 历史记录说明：以下 2026-12-19 及更早的 Stage verification / Ordered release
-> acceptance checklist / Known limitations 是旧版本（GHCR 自动发布、旧单域 Caddy
-> 方案等）当时的历史验收事实，保留原文；它们**不能**作为 2026-12-20 手动 CI、
-> ACR 镜像与共享 Caddy 版本的通过证据。本次变更的本地验证、未验证项和上线
-> 前置条件见文末“2026-12-20 手动 CI、ACR 与共享 Caddy 变更”。
+未执行的验证不可由上述离线结果替代。
 
-## Stage verification (commands actually run)
+## 3. 12 项必交映射与证据
 
-| Stage | Command | Result |
-|---|---|---|
-| P0 baseline | `pnpm --dir ui test` | 262 passed / 0 failed (incl. new P2/P0 contract tests) |
-| P0 baseline | `pnpm run test:builtin-apps` | 20 passed / 0 failed |
-| P0 baseline | `cargo test -p xgrass-web -p xgrass-app -p xgrass-core` | app 33+17, core 321 (+1 ignored), web 2 passed |
-| P0 contract | `cargo test -p xgrass-host --test contract` | 6 passed (ready/meta/keys/claim/sync/errors/SSE/app-open fixtures) |
-| P0 contract | `cargo test -p xgrass-server --test api contract_fixtures_match_server_wire_shapes` | passed |
-| P0 contract | `ui/src/transport-contract.test.ts` | passed |
-| P1 host | `cargo test -p xgrass-host` | 10 unit (keys/lock/migration/frpc/apps path) + 6 contract + 1 http + 1 sync + 1 app proxy passed |
-| P1 host build | `node scripts/prepare-sidecar.mjs` | built dev sidecar into `target/debug` and `src-tauri/binaries` |
-| P1 acceptance | `cargo test -p xgrass-host --test http` | ready/auth/CORS/keys/revoke/SSE close/already_running/revoke-all restart/bootstrap/recovery passed |
-| P1 migration | `node_migration_preserves_existing_business_tables_across_two_upgrades` | existing settings/schedules/meta preserved, identity/revision stable across two opens |
-| P2 transport | `pnpm --dir ui test` | URL/token headers, error envelopes, binary auth attachment blobs + revoke on switch, SSE UTF-8 split/CRLF/multiline/heartbeat, reconnect backoff, 401 no-retry, fast-switch abort/stale rejection, app RPC mapping passed |
-| P2 build | `pnpm --dir ui build` | passed |
-| P3 server | `cargo test -p xgrass-server` | 5 unit + 4 integration (incl. exact-origin CORS for Tauri/same-origin) passed |
-| P3 acceptance | `cargo test -p xgrass-server --test api` | Argon2id register/login/rate limit, cookie HttpOnly/Secure/SameSite+CSRF, PAT read-only/revocable, one-time expiring enroll, no UUID overwrite, sync revisions/idempotency/conflict/tombstone/no-revive, two-account claim race, offline sync convergence, SPA vs API 404, FRP null when disabled passed |
-| P3 host sync | `cargo test -p xgrass-host --test sync` | enroll via management API, initial upload/claim, new/revoked key propagation, Server offline CRUD + restart full convergence passed |
-| P4 desktop | `node scripts/prepare-sidecar.mjs` | built `target/debug/xgrass-harness.exe` and wrote `src-tauri/binaries/xgrass-harness-x86_64-pc-windows-msvc.exe` |
-| P4 desktop | `cargo check -p xgrass-chat` | passed (warnings only) |
-| P4 dependency | `cargo tree -p xgrass-chat` | no `xgrass-core` dependency |
-| P5 discovery | `cargo check -p xgrass-chat` + `pnpm --dir ui test` | Rust mDNS browse/verify-TLS commands compile; candidate planning/capability tests pass; no real second LAN host tested |
-| P6 apps proxy | `cargo test -p xgrass-host --test app_proxy` | one-time ticket (origin-bound, single use), path-scoped HttpOnly cookie isolation, static UI + host settings + SSE streaming through proxy, PTY create/list + WebSocket proxy snapshot, cookie/WS invalidation on key revoke passed |
-| P7 FRP | `cargo test -p xgrass-server frp` / `cargo test -p xgrass-host frpc` | per-node credential issuance/env null default, plugin Login/NewProxy owner binding + cross-node reject, frpc config escaping, expiry logic passed historically; **real v0.72.1 interop failed in F below** |
-| A server | `cargo test --locked -p xgrass-server -p xgrass-host` (working tree, 2026-12-19) | host 10 unit + 6 contract + 1 http + 1 sync + 1 app proxy; server 6 unit (incl. bind CLI > valid env > default, invalid env names `XGRASS_SERVER_BIND`, explicit overrides invalid/valid env) + 5 integration (`/health` 200 `{"ok":true}` with/without UI, unknown API JSON 404, protected API 401). Server TLS path now installs aws-lc-rs default provider (same Host fix). |
-| B1 downloader | `node --test scripts/fetch-frp.test.mjs` | 10/10 passed: CLI arg errors, default triple names, `--dest` plain names (+`.exe`), `--only`, cache, force, checksum failure no overwrite, retry, non-Windows executable bit |
-| B/C images | `docker buildx build --platform linux/amd64 --load -f deploy/docker/Dockerfile.{server,frps,harness} -t xgrass-local/xgrass-{server,frps,harness}:test .` | all three built: Rust 1.89.0 `--locked` release builds, Node 22.24.0 + pnpm 10.34.10 UI build, FRP v0.72.1 downloader stages; base images pinned by digest |
-| C config | `docker compose ... config -q` (control, `--profile frp`, node) + CI override | passed; project names `xgrass-control`/`xgrass-node`, no node ports, CI `!override` replaces ports with loopback 127.0.0.1 high ports and no production port residue; `caddy validate` and `frps verify` passed |
-| D smoke | `IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh` (WSL, after rebuilding all three images 2026-12-19) | **passed**: non-root 10001, binary separation, `frps/frpc -v` 0.72.1, `/data` write, control+frps start/healthy, internal `/health` + probe DNS, public `/`, JS asset, favicon, SPA deep link, unknown API 404 JSON, anonymous 401 JSON, public `/internal*`/`/health` 404, internal invalid Login `reject:true`, Server recreate persistence via enroll code, SIGINT stop/restart, offline Harness `/api/meta` 401 JSON + no host ports + SIGINT stop/restart, enroll/status/start same loopback URL on same volume |
-| E workflow | `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest` | actionlint passed after `docker tag` before `docker push` in `docker-publish`; PR has no packages write / no GHCR login; `docker-publish` `if` requires push + `needs.docker.outputs.publish`; SHA tags then moving `main`/version tags, no `latest`. Actual remote CI run, GHCR push, pull and package visibility **not verified** |
-| F FRP gate | pinned v0.72.1 isolated Docker network: real frps + Server plugin + Host TLS/enroll/sync/frpc + temp CA/cert | **FAILED/BLOCKED**: Host frpc login rejected by frps (`token in login doesn't match token from configuration`); actual NewProxy `UserInfo` object rejected `reject:true`; see `docs/deploy-frp.md`; no protocol change made; FRP remains default off |
-| F side finding | Host/Server TLS start | rustls provider ambiguity panic fixed by installing aws-lc-rs default provider in `start_host` and the Server TLS path; real TLS `/api/meta` returned 401 during F repro; images rebuilt and D re-run passed |
-| P8 UI | `pnpm --dir ui build` | connection gate/panel, login/claim/key management/launch-ticket AppPane compiled |
-| Final | `cargo fmt --all -- --check` | passed |
-| Final | `cargo check --workspace --all-targets` | passed on Windows host |
-| Final | `cargo test --workspace` | passed (pre-create `target/session-tests` as CI does; otherwise the pre-existing harness session lease tests fail with no writable directory) |
-| Final | `cargo test -p xgrass-web -p xgrass-app -p xgrass-core` | app 33+17, core 321 passed / 1 ignored, web 2 passed |
-| Final | `cargo test -p xgrass-host -p xgrass-server` | host 10 unit + 6 contract + 1 http + 1 sync + 1 app proxy; server 5 unit + 4 api (incl. CORS) passed |
-| Final | `cargo tree -p xgrass-chat` | no `xgrass-core` dependency |
-| Final | `pnpm run tauri:build:win` | passed: `beforeBuildCommand` prepared release sidecar + UI, built `target/release/xgrass-chat.exe`, produced `target/release/bundle/nsis/xgrass-chat_0.1.0_x64-setup.exe` (24.26 MiB) |
-| Final | `node scripts/fetch-frp.mjs` | script retries/timeout implemented; historical download attempt hit local network timeout (no FRP binaries verified locally) |
+| # | 需求 | 代码/配置位置 | 现有测试/校验 | 隔离/预发布仍需验证 |
+|---|---|---|---|---|
+| 1 | 移除 FRP 下载/运行/打包/发布 | 删除 `frpc.rs`/`frp.rs`/`frpc.rs` host、`fetch-frp.*`、`compose.frp.yaml`、`frps.toml`、`Dockerfile.frps`、`frps-entrypoint.sh`、`deploy-frp.yml`；`prepare-sidecar.mjs`/`tauri.conf.json`/`sidecar.rs`/`Dockerfile.harness` 去 FRP | `scripts/prepare-sidecar.test.mjs`、`relay_tunnel.rs`、`crates/xgrass-server/tests/api.rs` 旧路由 404/旧字段兼容断言、android `HarnessApiTest` 无 `frp_http_v1` | Docker 镜像/安装包实际文件清单、干净 Windows 机 Defender 环境安装/首启 |
+| 2 | Rust 原生应用层中继 | `crates/xgrass-relay-protocol`（control/data/policy/limits）；Server `relay/{config,registry,access,control,ingress,stream,usage,store}.rs`；Host `relay/{manager,client,dispatch}.rs` | 协议 9 测试、Server `relay`/API 离线测试、Host `relay_tunnel`/`app_proxy`/`http`/`contract`、契约 fixtures | 真实 Caddy+Server+MySQL+两 Harness 的 WSS/HTTP/SSE/Apps WS 端到端 |
+| 3 | Server 强制远程鉴权 | 设备控制/数据 WSS 握手鉴权；`/api/*` 双层 `Authorization: Bearer xg_` + `X-Xgrass-Relay-Access`；`/apps` launch ticket/App Cookie 会话绑定；`POST /v1/relay/sessions`、`renew`、`DELETE` | Server `relay/access` 单元与 API 离线部分；契约 `contracts/v1/relay/*`；UI `transport.test.ts`/`transport-contract.test.ts`；Android `ServerApiTest`/`HarnessApiTest`/`ConnectionStoreTest` | 真实双层拒绝矩阵、跨节点隔离、错误 Origin/SNI、浏览器预检/续期、Apps 真实 iframe/WS |
+| 4 | 用户/设备黑名单 | `access_bans` 表与 API/管理后台；`subject_type=user|harness|client`、`scope=all|remote`、到期/原因/解除；登录/请求/中继/会话实时校验 | Server store/policy 离线单测；Admin 页面与纯逻辑测试；MySQL ignored 待跑 | 真库并发封禁/解封、旧凭据不复活、2 秒断流 |
+| 5 | 四类配额 | `policy_templates`/`account_policies` + `policy.rs`；`max_bound_harnesses`、`max_online_harnesses`、`max_login_clients`、`max_remote_sessions` 原子预占/释放/降额 | policy 单元测试；Server 登录/绑定/中继准入调用；Admin 权限模板页面/测试 | 真库事务并发屏障 20 路准入、0/1/2/不限矩阵、换绑/重启/旧会话迁移 |
+| 6 | 实时撤销与强制断开 | 反向索引与 `CancellationToken`；登出/禁用/封禁/解绑/key 撤销/策略收紧/后台强断；`cancel_harness`/`cancel_user`/`cancel_client`/`cancel_login_session`；策略 5 秒复核 | 代码路径与离线单测；Admin 撤销/断开接口；Host manager 生命周期 | 真实在途 HTTP/SSE/Apps WS 2 秒内断开、不误伤其他访问者、故障回滚 |
+| 7 | 流量统计 | `relay/usage.rs` 内存增量（10 秒/阈值/停机 flush，幂等批次 `relay_usage_batches`）、`relay_usage_daily` 日汇总与按日/访问者/Harness/客户端查询 | `apply_usage_batch`/`admin_usage_summary` 代码与离线框架；Admin 流量页；MySQL 集成待跑 | 固定字节上传/下载/Range/SSE/WS 对账、UTC 跨日、批次重试/去重、异常退出缺口可见 |
+| 8 | 管理后台基础管控 | `admin/src/routes/_app/{relay-devices,relay-sessions,bans,policies,usage,audit}.tsx`、`lib/api.ts`、`lib/types.ts`、`lib/nav.ts`、总览 | `admin build`、`admin lint`、`admin test`（纯逻辑）；现有用户/邀请码功能保留 | 真实浏览器与 Server 联调、CSRF/权限失败提示、操作后刷新关联查询 |
+| 9 | 可配置权限/配额模型 | 内置默认模板 + 命名模板 + 账号分配/覆盖；权限项 `allow_login/allow_bind/allow_host_relay/allow_remote_access/allow_shared_access` 与四类上限；`preview` 影响范围 | policy 单元测试；Admin 模板/覆盖/预览接口与页面 | 真库模板并发修改/版本冲突、优先级与降额保留/关闭行为 |
+| 10 | 认证/身份分离与隐私边界 | `xgd_` 设备凭据、账号会话、`xg_` 节点 key、`rls_`/`xra_` 远程访问票据、`gra_` 一次性 grant 分离；服务端只存票据摘要；日志/指标低基数 | 协议控制/数据校验、Server/Host 测试；`contracts/v1/relay` 负例 | 抓包/日志脱敏扫描、票据不落 URL/持久化、崩溃/重启不恢复旧票据 |
+| 11 | Web/桌面/Android 客户端 | Web/桌面 `harnessClient.ts` 单飞票据/严格源校验/忽略旧 FRP 字段；Android `RelayAccess.kt`/`ServerApi`/`HarnessApi`/`ConnectionController`；本机开关与所有者撤销/批准 UI | UI 276 测试、Android 51 测试、契约测试 | 真机/跨网络点击设备、LAN 优先回退、关闭/撤销后已知 URL 不可用、Apps iframe |
+| 12 | 部署/迁移/回滚与文档 | `deploy/docker/*` 重写、`publish-server.yml`/`relay-edge.yml`/`ci.yml` 等更新、`docs/deploy-relay.md`、`docs/docker-deploy.md`、本文件 | Node 配置回归、shell 语法、`git diff` 检查 | Docker build/compose/caddy validate/smoke、预发布审批与生产回滚演练 |
 
-`pnpm run tauri:build:win` passed in this environment; installing the NSIS
-installer and launching a real installed GUI (plus uninstall/process cleanup)
-were **not** run locally. Workspace checks on Linux CI require desktop
-WebKit/GTK packages for the Tauri crate; CI `ci.yml` checks non-Tauri workspace
-crates and runs host/server tests, and `publish-desktop.yml` has the Tauri Linux
-dependencies plus `libdbus-1-dev` for `keyring`.
+## 4. 未验项与阻塞原因
 
-## Ordered release acceptance checklist
+1. **MySQL 8.4 真库测试**：所有 `mysql_*` ignored 用例（Server store/api、Host sync、新增 usage/admin 相关）需 `XGRASS_TEST_MYSQL_ADMIN_URL` 指向一次性临时 MySQL 8.4；本机无 Docker daemon、无 3306 服务，均未执行。
+2. **Docker 镜像/Compose/smoke**：`docker buildx`、`docker compose config`、Caddy 容器内 `caddy validate`、`scripts/docker-smoke.sh` 未执行；当前环境 `docker info` 不可用。脚本已做静态检查并通过 `bash -n`。
+3. **真实双节点隔离验收**：需要真实 Caddy + Server + MySQL + 两台 Harness（其中一台 `--lan` TLS）与临时 CA；尚未在具备 Docker 的隔离环境运行。`scripts/relay-integration.sh` 目前是安全脚手架：默认只验证关闭状态，启用完整矩阵需按第 5 节补充或由运维环境执行；**不得把脚手架退出 0 当作完整双节点验收**。
+4. **负载/资源基准**：并发上限、慢消费者、连接风暴、早退/半途断开、RSS/FD/任务回收与延迟 p50/p95 未测。
+5. **预发布/生产**：真实证书/DNS、共享 Caddy 全局 `on_demand_tls`、Windows NSIS 实际安装包内容与干净机首启、生产 ACR 推送、SSH 部署与回滚演练均未批准/未执行。
+6. **Android 真机**：模拟器/真机上的 NSD 发现、LAN 私有 CA、跨网络原生中继、FCM 送达与媒体编码组合未验证；本机仅运行 JVM 单测、lint 与 debug 打包。
+7. **本地遗留文件**：工作区 `src-tauri/binaries/` 中仍可见旧的 `frpc-x86_64-pc-windows-msvc.exe`、`frps-x86_64-pc-windows-msvc.exe` 本地文件（不在 `externalBin`、不参与打包/运行，且按约束未擅自删除用户文件）；`scripts/prepare-sidecar.mjs` 与测试不引用它们，干净安装包/镜像文件清单仍需在隔离构建环境复核。
 
-| # | Scenario | Local automated / dev evidence | Real-environment acceptance |
-|---|---|---|---|
-| ① | Offline clean install & old DB upgrade | Host binary starts without Server; first-run default key + ready handshake; old DB copy migration test passed; Tauri sidecar spawn/ready/meta verification code compiled and tested via host binary; screenshot shortcut one-time seed from `/api/settings` implemented; Windows NSIS bundle built | Packaged install (NSIS/DMG/DEB) and GUI first-run **not run**; only bundle build verified on Windows |
-| ② | Two Tauri clients on LAN visit same node | Host TLS bind + mDNS publication code (requires cert/key); client `lan_discover`/`lan_verify` + candidate-plan tests; no key sent to unverified candidates | **Blocked/unverified**: no second Tauri host + TLS certificate pair available |
-| ③ | Two accounts claim + Server offline changes recover | Server two-account claim concurrency test; host offline create/rename/revoke then Server restart convergence test passed | Browser UI click-through with real Server session not run; automated account/key flow passed |
-| ④ | Cross-network Web via FRP chat/approval/attachment/Apps PTY | FRP issuance/plugin/config/expiry unit tests; Host Apps proxy + SSE + PTY WS tests passed; no fake endpoint when FRP disabled; container smoke passed with FRP default off; local v0.72.1 interop **failed** (frps token mismatch + NewProxy UserInfo shape) | **Blocked/unverified**: compatibility gate failed; no public domain/real certificate/frps/frpc deployment; real HTTPS/WSS chat/approval/attachments/Apps PTY through FRP not run |
-| ⑤ | LAN interruption fallback; node switch no history/draft/approval leakage | `planCandidates` order tests; generation abort/stale rejection, SSE cancel on switch, attachment URL revoke on switch; App resets state on connection change; reconnect reload + onReconnected hook | Real network drop between two hosts **not run**; browser/WebView manual fallback not observed |
-| ⑥ | Active revoke invalidates HTTP/SSE/WS | Host HTTP test: revoked key gets 401, open SSE closes; Apps proxy test: app cookie rejected and open proxied WebSocket closed on revoke; Server PAT revoke test | Real browser/desktop session with live run not recorded |
-| ⑦ | Exit/restart/uninstall leave no child processes | Host graceful shutdown via stdin `shutdown` stops cleanly; Tauri sidecar shutdown writes shutdown line, waits 5s, then bounded process-tree kill only for its own child; second instance rejected `already_running` | Packaged install/uninstall and OS process-list check **not run** (no NSIS artifact) |
+`cargo fmt --all -- --check` 的失败全部来自改动前即存在的未格式化文件（`xgrass-app/gateway.rs`、`xgrass-core/{browser_host,chat,cua,events,history}.rs`、`xgrass-harness/src/{llm/openai_completions,tools/fs}.rs`、`xgrass-host/src/{apps_proxy,cli,router}.rs`、`xgrass-host/tests/{http,sync}.rs`、`xgrass-server/src/{api,store}.rs`、`xgrass-server/tests/api.rs`、`src-tauri/src/lan.rs`）；本次新增/重写的协议、relay 模块、`admin.rs`、`policy.rs` 与 `relay_tunnel.rs` 已用 `rustfmt --edition 2021` 验证通过。
 
-## OS build/package matrix
+## 4.1 FRP 残留扫描说明（按计划 E5）
 
-| Platform | Build/package tested | Notes |
-|---|---|---|
-| Windows (x86_64) | Unit/integration/UI tests, `cargo check -p xgrass-chat`, release sidecar build, and `pnpm run tauri:build:win` NSIS bundle passed (`target/release/bundle/nsis/xgrass-chat_0.1.0_x64-setup.exe`) | Installer install/launch/uninstall and installed-resource/orphan-process check **untested** in this environment |
-| macOS (DMG) | Not run | No macOS host in this environment |
-| Linux (DEB) | Not run | No Linux host in this environment; CI workflow updated for host/server tests |
+全仓 `frp|frpc|frps|7000|18080|CHAT_FRP|XGRASS_FRP|deploy-frp|fetch-frp|frp-integration` 扫描后，所有命中均属于以下允许类别，未发现运行时/构建/发布依赖：
 
-## Known limitations / partial completion (not claimed as full delivery)
+- **旧字段兼容与负例契约**：`contracts/v1/claim_response.json`（`frp_endpoint:null`、`frp_status:"disabled"`）、`sync_response.json`/`meta.json`/`README.md` 中的旧字段说明、`contracts/v1/relay/control_negative_old_protocol.json`（`frp_http_v1` 被拒绝）、UI `serverClient.ts`/`connection.ts`/`transport-contract.test.ts` 忽略旧字段、Android `HarnessApiTest` 断言无 `frp_http_v1`、协议 `control.rs`/`policy.rs` 负例及 `relay_tunnel.rs`/`api.rs` 断言旧接口 404 与伪造旧文件不执行。
+- **历史迁移/兼容**：`crates/xgrass-server/src/store.rs` 保留旧 `harness_frp` 表与 `frp_*` 列、清理旧 `frp_endpoint` 值，但不将其读取为授权、不迁移旧 token；`relay/store.rs` 把旧字段强制置空/`disabled`；`xgrass-host/src/keys.rs` 仅提供清除旧开关的兼容入口；Server API 测试中的旧用例/环境变量清理。
+- **脚本/文档负向检查**：`scripts/prepare-sidecar.test.mjs`（断言无 FRP 下载/打包及旧端口/Compose 服务）、`scripts/docker-smoke.sh`（断言无 frps/旧端口/旧路由）、`scripts/relay-integration.sh` 与 `docs/`（说明已删除/禁止恢复）。CI 冒烟 Caddy 映射端口使用 `18090`，旧 `18080` 不再作为配置端口；`7000` 仅在无关测试时间值等位置出现。
+- **本地未跟踪遗留二进制**：`src-tauri/binaries/frpc*`/`frps*` 为本地忽略文件，未清理、未列入 `externalBin` 或任何脚本；请在受控环境确认后自行处置，不应继续分发。
 
-- Real cross-machine LAN discovery/verification, real FRP tunnel with DNS/TLS,
-  and packaged Windows/macOS/Linux installers remain unverified and are tracked
-  as external-environment blockers above.
-- FRP server-side plugin protocol was implemented and unit-tested against an
-  assumed payload shape, but a real pinned `frps`/`frpc` v0.72.1 isolated test
-  now shows the Host `frpc` per-node credential does not match the static frps
-  auth token and the Server plugin's `NewProxy` user parsing does not accept
-  v0.72.1's `UserInfo` object; the compatibility gate is **blocked** and FRP
-  remains default off/sample marked experimental (`docs/deploy-frp.md`). No
-  public tunnel/DNS/real-certificate/cross-machine acceptance was performed.
-- Docker delivery passed **working-tree** local build/Compose/smoke checks and
-  workflow syntax (there is no committed target revision that contains the
-  Docker/CI inputs yet; a clean checkout of HEAD would be missing
-  `deploy/docker/*`, `scripts/docker-smoke.sh`, `scripts/fetch-frp.test.mjs`,
-  and the CI docker jobs). Actual GitHub-hosted CI execution, GHCR login/push,
-  artifact download and package visibility/pull remain unverified until an
-  authorized push/tag event is run. Base image tags/digests are pinned in the
-  Dockerfiles and Compose (Caddy/FRP versions recorded in `docs/docker-deploy.md`).
-- App iframe session cookie depends on third-party cookie policy in the target
-  WebView; automated same-site Web/proxy tests passed, but a packaged WebView2
-  and WKWebView cross-site cookie test was not run. If a target WebView blocks
-  the cookie, Apps on that platform must be treated as disabled per P6.
-- PAT and Mobile are non-blocking; Mobile protocol is a thin notification
-  fan-out only (`/v1/devices` + `/v1/harness/notify`, no chat content, Server
-  still runs no `ChatService`). FCM is optional and disabled by default without
-  runtime credentials.
-- No final claim of "three-end delivery" is made; evidence above is the
-  reproducible local automated baseline, with real-device/tunnel/packaged steps
-  marked blocked/unverified.
+## 5. 隔离环境复跑清单（需真实资源）
 
-## 2026-12-20 手动 CI、ACR 与共享 Caddy 变更（本地验证）
+前置：Docker Compose ≥ 2.24.4、本地已加载 `xgrass-local/xgrass-server:test`、可拉取/加载 `mysql:8.4` 与固定 digest 的 `caddy`、临时 CA（不使用 `curl -k`）、独立 Compose 项目。
 
-本轮仅完成代码/配置/工作流/测试脚本/文档与本地验证，未 commit/push、未触发
-GitHub Actions、未登录 ACR 或 SSH、未切换生产共享边缘、未停止 notes、未重启
-生产 Caddy。以下结果只证明本地仓库与隔离 Docker 环境中的行为。执行时 Chat
-工作树已含 Docker/CI 改动（HEAD `479728e` 之后未提交），mp 仓仅有
-`server/docker/caddy/shared-host/` 改动。
+1. 真库测试：
+   ```bash
+   cargo test --locked -p xgrass-server mysql_ -- --list
+   XGRASS_TEST_MYSQL_ADMIN_URL='mysql://root:<test-admin-password>@127.0.0.1:<port>/mysql' \
+     cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2
+   XGRASS_TEST_MYSQL_ADMIN_URL='mysql://root:<test-admin-password>@127.0.0.1:<port>/mysql' \
+     cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
+   ```
+   覆盖空库/历史 FRP 表升级、重复迁移、同步/认领、策略/封禁/配额、usage 批次去重与跨日汇总、Admin API 权限/CSRF。
+2. 构建/渲染/验证：`docker buildx build ... Dockerfile.server`、`docker compose ... config -q`（control+acr、control+ci+acr 负例、node、node+lan）、在 Caddy 容器执行 `caddy validate`、`IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`；检查最终镜像无 frpc/frps 文件。
+3. 双节点矩阵（脚本或人工按 `docs/deploy-relay.md` 第 6 节）：
+   - 关闭/空名单/仅一端授权不发布 endpoint，本机与 LAN 正常；双端授权且所有者批准后 `ready` 才发布。
+   - 仅有效访问票据 + 对应节点 key 可访问 `/api/meta`（返回目标 `harness_id`）；无 key/错 key/错会话/PAT/跨节点/未知域/错误 SNI 全部拒绝；验证 Web OPTIONS、Android 无 Origin、错误 Origin、管理/健康路径。
+   - 真实聊天、SSE 首末帧与长心跳、停止/审批/问题/历史；大附件摘要与 Range 206/416；并发下载时停止事件仍达。
+   - Apps ticket 一次兑换、跨节点 Cookie 隔离、iframe 与文本/二进制 WS 双向及关闭；确认账号 Cookie/CSRF/内部头未到 Host。
+   - 登出/封禁 owner/Harness/客户端/访问者、撤销/重新批准、超时、Server 重启：新流立即拒绝，已建流目标 2 秒内断开；另一访问者流不受影响；解封不复活旧凭据。
+   - 固定字节对账流量总量/分组/今日/月；核对日志无 key/ticket/Cookie/请求体/完整 query。
+   - 负载：并发上限、慢消费者、连接风暴、早退与半途断开，记录 p50/p95、RSS/FD/活跃任务与回收；同时做同环境直连基线对比。
 
-### 本地执行的命令与结果
+## 6. 预发布、上线与回滚（待审批）
 
-| 项目 | 命令 | 结果 |
-|---|---|---|
-| 两仓工作区 | `git -C D:\Projects\xgrass-chat status --short` / `git -C D:\Projects\xgrass-mp status --short` | Chat：已修改 compose/Caddy/CI/docs，新增 `publish-server.yml`、`Caddyfile.site`、`compose.acr.yaml`、`compose.frp.yaml`。mp：修改 shared-host Caddyfile/compose/README，删除 `sites/notes.caddy`，新增 `sites/chat.caddy` |
-| 差异检查 | 两仓 `git diff --check` | passed（无空白错误；Git 提示部分文件工作副本 LF 将按 `core.autocrlf` 处理） |
-| Shell 语法 | WSL `bash -n scripts/docker-smoke.sh` | passed |
-| FRP 下载器测试 | `node --test scripts/fetch-frp.test.mjs` | 10/10 passed |
-| 工作流 lint | `docker run --rm -v D:\Projects\xgrass-chat:/repo:ro -w /repo rhysd/actionlint:latest .github/workflows/ci.yml .github/workflows/publish-server.yml` | passed（无输出，exit 0） |
-| 工作流结构 | 只读检索 `publish-server.yml` | 仅 `workflow_dispatch`/`contents: read`；tag 校验在 ACR 登录前；`deploy` job `if` 要求 publish 成功且 `inputs.deploy == true`，`environment: production`；无 `ghcr.io`、无 `/xgrass-server:` 发布引用、无 `down -v`、无边缘 `compose up` 回退 |
-| Tag 校验 | 本地 Bash 复现 validate 规则（不登录/不推送） | 空值、空白、换行、`bad/tag`、其他 7 位十六进制 SHA 均失败；`latest`、`v1.2.3`、`_ok`、与源提交相同的 SHA7 成功 |
-| 三镜像 | 已加载的 `xgrass-local/xgrass-{server,frps,harness}:test` | 本轮 Dockerfile 未改，未重新 build；冒烟使用已 load 镜像，未推送 |
-| Docker 冒烟 | WSL `IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`（WSL 无 node，临时 wrapper 调宿主 Node；CI 用 Node 22） | **passed**：生产 ACR 默认/control+acr 无 `FRP_IP`、overlay 忽略 `SERVER_IMAGE_NAME`、control+acr+frp 仅两条 FRP_IP 映射、缺 IP/`IMAGE_TAG` 失败、node 无端口/无 docker.sock；CI 仅三条 loopback 高端口、server 仅 control、无外部 proxy；双域 Web/API 路由与 404/405/401 JSON；内网 `/health`、无效 Login `reject:true`；Server 重建持久化、SIGINT；离线 Harness 401；localhost 登记/status/启动一致 |
-| B 仓 Compose | `D:\Projects\xgrass-mp\server\docker\caddy\shared-host` `docker compose config -q` | passed |
-| B 仓边缘校验 | 临时容器只读挂载 B 仓 `Caddyfile`+`sites/`，`caddy validate` 与 `caddy adapt` | **passed**：Valid configuration；adapt 仅 `mp.example.com`、`admin.example.com`、`chat.example.com`、`chat-server.example.com`，无 `notes.example.com`/`localhost`/`NOTES_UPSTREAM` |
-| 站点一致性 | A `deploy/docker/Caddyfile.site` 与 B `sites/chat.caddy` | 逐字节一致 LF SHA-256 `a68af969eca9e6589aaf5815a439ad7fb10221abe3cd007213e9d6b4dab72405` |
-| 发布脏文件保护 | `.gitignore` / `.dockerignore` / `git ls-files` | `.env.control`、`.env.node`、`.env.release` 未入库；`publish-desktop.yml` 未修改 |
-
-### 未验证项（外部环境/授权阻塞）
-
-- GitHub-hosted `ci.yml` / `publish-server.yml` 实际运行、`production` environment
-  审批、Secrets、受保护 ref 与分支保护配置未验证；workflow 需已进入默认分支才可在
-  Actions 页面手动触发，本次未 commit/push。
-- 阿里云 ACR 三仓（`xgrass-chat-server`、`xgrass-frps`、`xgrass-harness`）预建、
-  权限、实际 `docker login`/push/pull/RepoDigest 匹配未验证（禁止本轮推送）。
-- SSH/SCP 实际连接、`DEPLOY_FINGERPRINT`、预检真实边缘目录、远端 `caddy validate` /
-  `caddy reload`、失败自动回滚和真实 `sites/chat.caddy` 原子替换未在真实服务器执行。
-- 真实 HTTPS 证书签发、公网 DNS、共享边缘首次迁移/重建、mp/admin 真实基线与
-  notes 手动停止/回报未执行。
-- 共享边缘生产 `docker compose up -d --no-deps --force-recreate caddy` 与最终
-  `sites/` 清点、旧 notes 发布入口停用/权限撤销由运维在窗口内完成。
-- FRP 互通门禁仍失败（见上文 F 及 `docs/deploy-frp.md`），`compose.frp.yaml` +
-  `--profile frp` 未做真实端到端隧道/证书验收；共享 Caddy 占 `*:443` 的同机冲突
-  也未改变。
-- 未在真实浏览器手工验证 Web 登录/CSRF 与节点登记 URL（仅本地 UI/断言与 HTTP 流程）。
-
-## 2026-12-20 Server MySQL 8.4 存储切换（本地验证）
-
-本轮仅将控制面 `xgrass-server` 切到 `sqlx 0.8` + MySQL 8.4，保留 `server-master.key` 文件主密钥与 Harness/Host/Core/App/inbox 的 SQLite WAL；未迁移旧 `server.db`，未 commit/push、未登录 ACR、未触发发布或操作线上库。以下结果仅证明本地隔离 Windows/Docker 环境。
-
-### 实际执行的命令与结果
-
-| 项目 | 命令/范围 | 结果 |
-|---|---|---|
-| 编译检查 | `cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets` | passed（仅原有 xgrass-core warnings） |
-| 依赖树 | `cargo tree --locked -p xgrass-server -e normal` | 无 `rusqlite`/SQLite 驱动；仅 Server 使用 sqlx MySQL/rustls |
-| 默认测试 | `cargo test --locked -p xgrass-server -p xgrass-host` | **21 passed / 0 failed / 12 ignored**（Server 11 ignored：store/frp 7 + api 4；Host sync 1 ignored）；CLI 无库负例与 help 离线运行通过 |
-| 真库测试发现 | `cargo test --locked -p xgrass-server mysql_ -- --ignored --list` | Server 11 例（store 5、FRP 2、API 4）；`cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --list` Host 1 例；分组无漏跑 |
-| 真库 Server | `cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2` | **11 passed / 0 failed**（空库重复打开、哨兵 server.db/WAL 未变、重开解密、缺/损坏密钥拒启、邮箱重音与 ID 大小写、过期/重放/同码同 ID 并发、认领竞争/重试、墓碑/owner、跨节点 token 冲突回滚、FRP 复用/碰撞/插件异常拒绝、PAT 重复撤销、HTTP 完整流程） |
-| 真库 Host sync | `cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1` | **1 passed**（同库同密钥目录两次启动重开池，离线 CRUD 与重启收敛） |
-| 格式/脚本/工作流 | touched Rust files `rustfmt --check`、`bash -n scripts/docker-smoke.sh`、`docker run ... actionlint ci.yml publish-server.yml`、`git diff --check` | passed |
-| 镜像构建 | 从当前源码 `docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false` 构建 `xgrass-local/xgrass-server:test`、`xgrass-frps:test`、`xgrass-harness:test` | 3 张成功；Dockerfile.server 使用 Rust 1.89.0 `--locked` 构建 Server；运行镜像非 root、无 MySQL 客户端运行库 |
-| Docker Compose/冒烟 | WSL Bash `IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`（MySQL 8.4 镜像本地） | **passed**：base/ACR/ACR+override/FRP/CI 预期镜像与双卷/挂载/网络/无 MySQL 宿主端口/依赖健康/应用库 URL/无 root 变量/健康检查断言；缺两种 MySQL 密码等负例；MySQL 健康、Server 重建 CID 变化且 MySQL CID 不变、主密钥哈希一致（不打印）、无 `server.db`、旧码登记成功；SIGINT、离线/在线 Harness、双域路由全部通过 |
-| 保卷重建 MySQL | smoke 内独立临时项目重建 MySQL 容器并重建 Server 后登录 | **passed**：MySQL CID 变化、数据卷不变、原账号登录 200 可取回数据；退出清理仅删除随机临时项目/卷 |
-| 隔离备份恢复演练 | 本地临时 MySQL 8.4 + 隔离 network/volume：`create-user` 后 `mysqldump --single-transaction --no-tablespaces --routines --events --triggers`（8299 bytes）→ 导入空目标库 + 同一 `server-master.key` 卷 → 新 Server 登录并 `GET /v1/keys` | **passed**：dump 非空，登录 200，keys 200；演练结束清理临时容器/卷/网络 |
-
-### 未验证项（外部环境/授权阻塞）
-
-- GitHub-hosted `ci.yml` 新独立 MySQL job、三平台矩阵、Docker job、`publish-server.yml` 实际运行未触发（未 commit/push）；workflow 已通过本地 actionlint 与结构检查。
-- 阿里云 ACR `xgrass/mysql:8.4` 镜像存在性/归属、`docker pull mysql`/digest 校验与推送未验证（禁止本轮登录 ACR/推送）；`compose.acr.yaml` 只通过本地渲染断言。
-- SSH/SCP 真实部署、`publish-server.yml` 的 `check-mysql` 成功/缺失失败真实回滚、真实共享边缘 `sites/chat.caddy` 更新未验证；未执行任何首次切换操作。
-- 生产旧 SQLite 数据迁移不在范围内（空 MySQL 不含旧数据）；真实生产备份恢复、旧节点重新登记与账号重建需运维在维护窗口另行执行验收。
-- Windows 主机外（macOS/Linux 本地 Rust、真实浏览器手工 UI）未在本轮验证；仅完成 Windows Rust 测试与 Linux/amd64 Docker 构建及 WSL Bash 冒烟。
+1. **预发布**：在受控隔离域部署真实证书与共享 Caddy 兼容片段，运行 Windows 安装版与独立 Docker 节点；另一网络 Web 与 Android 分别点击两台设备，验证聊天/SSE/附件/审批/Apps，确认局域网优先、关闭后恢复本机。未获权限时本项保持“未验证”。
+2. **生产前盘点**：确认旧 FRP 是否仍部署、旧端口/服务归属、现有站点与共享 Caddy 全局 `on_demand_tls` 策略；备份镜像摘要、配置、MySQL、主密钥；通知停用窗口。不得全栈 `down -v` 或重置卷。
+3. **发布顺序**：先兼容迁移并部署关闭中继的 Server；再部署无 FRP 的 Host/Web/Android，验证本机/LAN；经单独批准（`relay-edge.yml`）应用 Caddy 片段/DNS/私网入口；仅把试点 `harness_id` 加入 `XGRASS_RELAY_PILOT_NODES` 并保持 `XGRASS_RELAY_ENABLED=0`，逐节点取得本机/环境授权后再打开总开关，外网复验后扩大。
+4. **回滚**：先撤销节点授权、关闭 Server relay，确认列表无地址、已知 URL 与已建流不可用；再还原已验证的 Caddy 片段与无 FRP 安全镜像/安装包；保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置；复验三个原站点及其他共享站点。若没有旧无 FRP 包，则保持本版关闭远程，绝不恢复 FRP 下载/执行。

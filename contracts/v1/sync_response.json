@@ -1,4 +1,9 @@
 {
   "accepted_revision": 5,
-  "frp": null
+  "relay": {
+    "protocol": "xgrass_relay_v1",
+    "status": "offline",
+    "public_origin": "https://xgrass-example.nodes.example.com",
+    "policy_epoch": 1
+  }
 }

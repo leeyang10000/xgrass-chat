@@ -51,6 +51,7 @@ class HarnessApi(
     private val token: String?,
     private val pinnedCertPem: String? = null,
     private val allowLoopbackHttp: Boolean = false,
+    private val relayAccess: RelayAccess? = null,
 ) {
     private val httpUrl: HttpUrl = normalizeOrigin(origin, allowLoopbackHttp)
     private val baseOrigin = httpUrl.newBuilder().encodedPath("/").build().toString().trimEnd('/')
@@ -61,6 +62,12 @@ class HarnessApi(
     private val writeClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = false) }
 
     fun client(): OkHttpClient = okHttpClient
+
+    private suspend fun relayTicketFor(path: String, tokenOverride: String?): String? {
+        if (relayAccess == null || tokenOverride != null) return null
+        if (path.startsWith("/api/node")) return null
+        return runCatching { relayAccess?.ensureToken() }.getOrNull()
+    }
 
     private fun buildClient(caPem: String?, retryConnection: Boolean): OkHttpClient {
         val builder = OkHttpClient.Builder()
@@ -114,6 +121,7 @@ class HarnessApi(
         val url = urlFor(path)
         val builder = Request.Builder().url(url).header("Accept", "application/json")
         if (tokenOverride != null) builder.header("Authorization", "Bearer $tokenOverride")
+        relayTicketFor(path, tokenOverride)?.let { builder.header("X-Xgrass-Relay-Access", it) }
         val requestBody = when {
             body != null -> body.toString().toRequestBody(JSON_MEDIA)
             method == "POST" || method == "PUT" || method == "PATCH" -> JsonObject().toString().toRequestBody(JSON_MEDIA)
@@ -146,12 +154,13 @@ class HarnessApi(
     }
 
     suspend fun fetchAttachment(path: String): AttachmentResult = withContext(Dispatchers.IO) {
+        val ticket = relayTicketFor("/api/attachment", null)
         val response = try {
-            val request = Request.Builder()
+            val builder = Request.Builder()
                 .url(urlFor("/api/attachment?path=${encodeUrlComponent(path)}"))
                 .header("Accept", "*/*")
-                .build()
-            okHttpClient.newCall(request).execute()
+            if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
+            okHttpClient.newCall(builder.build()).execute()
         } catch (e: IOException) {
             throw networkError(e)
         }
@@ -190,12 +199,13 @@ class HarnessApi(
 
     suspend fun downloadToFile(path: String, destination: File, maxBytes: Long = MAX_DOCUMENT_BYTES): Long =
         withContext(Dispatchers.IO) {
+            val ticket = relayTicketFor("/api/attachment", null)
             val response = try {
-                val request = Request.Builder()
+                val builder = Request.Builder()
                     .url(urlFor("/api/attachment?path=${encodeUrlComponent(path)}"))
                     .header("Accept", "*/*")
-                    .build()
-                okHttpClient.newCall(request).execute()
+                if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
+                okHttpClient.newCall(builder.build()).execute()
             } catch (e: IOException) {
                 throw networkError(e)
             }
@@ -248,12 +258,12 @@ class HarnessApi(
         var attempt = 0
         var everOpened = false
         while (isActive) {
-            val call = okHttpClient.newCall(
-                Request.Builder()
-                    .url(urlFor("/api/events"))
-                    .header("Accept", "text/event-stream")
-                    .build(),
-            )
+            val ticket = relayTicketFor("/api/events", null)
+            val requestBuilder = Request.Builder()
+                .url(urlFor("/api/events"))
+                .header("Accept", "text/event-stream")
+            if (ticket != null) requestBuilder.header("X-Xgrass-Relay-Access", ticket)
+            val call = okHttpClient.newCall(requestBuilder.build())
             var reconnect = true
             try {
                 val response = awaitCall(call)
@@ -447,8 +457,9 @@ class HarnessApi(
             expectedHarnessId: String? = null,
             pinnedCertPem: String? = null,
             allowLoopbackHttp: Boolean = false,
+            relayAccess: RelayAccess? = null,
         ): NodeMeta {
-            val api = HarnessApi(origin, token, pinnedCertPem, allowLoopbackHttp)
+            val api = HarnessApi(origin, token, pinnedCertPem, allowLoopbackHttp, relayAccess)
             val meta = api.fetchMeta()
             if (!expectedHarnessId.isNullOrEmpty() && meta.harnessId != expectedHarnessId) {
                 throw HarnessError("节点身份不匹配：meta 的 harness_id 与所选节点不一致", code = "identity_mismatch")

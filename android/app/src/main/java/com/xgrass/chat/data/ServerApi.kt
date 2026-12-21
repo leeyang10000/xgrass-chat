@@ -151,12 +151,52 @@ class ServerApi(
         name = o.str("name"),
         harnessId = o.str("harness_id"),
         token = o.str("token"),
-        frpEndpoint = o.strOrNull("frp_endpoint"),
         lastSeen = o.strOrNull("last_seen"),
         local = o.bool("local"),
         harnessName = o.strOrNull("harness_name"),
-        frpStatus = o.strOrNull("frp_status"),
+        relayStatus = o.strOrNull("relay_status"),
+        relayEndpoint = o.strOrNull("relay_endpoint"),
+        relayPolicyEpoch = o.long("relay_policy_epoch", 0L),
     )
+
+    suspend fun createRelaySession(harnessId: String, keyId: String): RelaySessionCreated {
+        val payload = request(
+            "POST",
+            "/v1/relay/sessions",
+            Json.obj("harness_id" to harnessId, "key_id" to keyId),
+        ) ?: throw ServerError("relay session response is empty", code = "invalid_response")
+        val id = payload.str("id")
+        val token = payload.str("access_token")
+        if (id.isBlank() || token.isBlank()) {
+            throw ServerError("relay session missing id or access_token", code = "invalid_response")
+        }
+        return RelaySessionCreated(
+            id = id,
+            accessToken = token,
+            expiresAt = payload.strOrNull("expires_at"),
+            renewAfter = payload.strOrNull("renew_after"),
+        )
+    }
+
+    suspend fun renewRelaySession(id: String): RelaySessionRenewed {
+        val payload = request(
+            "POST",
+            "/v1/relay/sessions/${encodeComponent(id)}/renew",
+            JsonObject(),
+        ) ?: throw ServerError("relay renewal response is empty", code = "invalid_response")
+        val token = payload.str("access_token")
+        if (token.isBlank()) throw ServerError("relay renewal missing access_token", code = "invalid_response")
+        return RelaySessionRenewed(
+            id = id,
+            accessToken = token,
+            expiresAt = payload.strOrNull("expires_at"),
+            renewAfter = payload.strOrNull("renew_after"),
+        )
+    }
+
+    suspend fun endRelaySession(id: String) {
+        request("DELETE", "/v1/relay/sessions/${encodeComponent(id)}")
+    }
 
     private suspend fun request(
         method: String,

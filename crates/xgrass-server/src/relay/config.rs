@@ -1,0 +1,290 @@
+//! Relay server configuration resolved from explicit environment variables.
+//! Disabled by default; enabling requires explicit pilot allow-list and exact
+//! trusted origins/suffix so public relay never opens implicitly.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use xgrass_relay_protocol::limits::*;
+
+#[derive(Debug, Clone)]
+pub struct RelayConfig {
+    pub enabled: bool,
+    pub pilot_nodes: Vec<String>,
+    pub node_domain_suffix: String,
+    pub web_origin: String,
+    pub ingress_bind: SocketAddr,
+    pub trusted_ingress_cidrs: Vec<String>,
+    pub max_active_per_node: usize,
+    pub max_long_per_node: usize,
+    pub reserved_short_slots: usize,
+    pub max_pending_per_node: usize,
+    pub max_active_global: usize,
+    pub max_pending_global: usize,
+    pub open_timeout_ms: u64,
+    pub first_response_ms: u64,
+    pub heartbeat_ms: u64,
+    pub heartbeat_timeout_ms: u64,
+    pub policy_revalidate_secs: u64,
+    pub access_ttl_secs: i64,
+    pub access_renew_after_secs: i64,
+    pub usage_flush_secs: u64,
+    pub usage_retention_days: i64,
+    pub audit_retention_days: i64,
+}
+
+fn env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_bool(name: &str) -> bool {
+    env_trimmed(name)
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    env_trimmed(name)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn env_i64(name: &str, default: i64) -> i64 {
+    env_trimmed(name)
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env_trimmed(name)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+impl RelayConfig {
+    pub fn from_env() -> Self {
+        let pilot_nodes = env_trimmed("XGRASS_RELAY_PILOT_NODES")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let ingress_bind = env_trimmed("XGRASS_RELAY_INGRESS_BIND")
+            .and_then(|value| value.parse::<SocketAddr>().ok())
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3101));
+        let trusted = env_trimmed("XGRASS_RELAY_INGRESS_TRUSTED_CIDRS")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    "127.0.0.1/32".to_string(),
+                    "::1/128".to_string(),
+                    "172.16.0.0/12".to_string(),
+                ]
+            });
+        Self {
+            enabled: env_bool("XGRASS_RELAY_ENABLED"),
+            pilot_nodes,
+            node_domain_suffix: env_trimmed("XGRASS_RELAY_NODE_DOMAIN_SUFFIX")
+                .unwrap_or_else(|| "nodes.example.com".to_string())
+                .trim_matches('.')
+                .to_ascii_lowercase(),
+            web_origin: env_trimmed("XGRASS_RELAY_WEB_ORIGIN")
+                .unwrap_or_else(|| "https://chat.example.com".to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            ingress_bind,
+            trusted_ingress_cidrs: trusted,
+            max_active_per_node: env_usize(
+                "XGRASS_RELAY_MAX_ACTIVE_PER_NODE",
+                DEFAULT_MAX_ACTIVE_PER_NODE,
+            ),
+            max_long_per_node: env_usize(
+                "XGRASS_RELAY_MAX_LONG_PER_NODE",
+                DEFAULT_MAX_LONG_STREAMS_PER_NODE,
+            ),
+            reserved_short_slots: env_usize(
+                "XGRASS_RELAY_RESERVED_SHORT_SLOTS",
+                DEFAULT_RESERVED_SHORT_SLOTS,
+            ),
+            max_pending_per_node: env_usize(
+                "XGRASS_RELAY_MAX_PENDING_PER_NODE",
+                DEFAULT_MAX_PENDING_PER_NODE,
+            ),
+            max_active_global: env_usize(
+                "XGRASS_RELAY_MAX_ACTIVE_GLOBAL",
+                DEFAULT_MAX_ACTIVE_GLOBAL,
+            ),
+            max_pending_global: env_usize(
+                "XGRASS_RELAY_MAX_PENDING_GLOBAL",
+                DEFAULT_MAX_PENDING_GLOBAL,
+            ),
+            open_timeout_ms: env_u64("XGRASS_RELAY_OPEN_TIMEOUT_MS", DEFAULT_OPEN_TIMEOUT_MS),
+            first_response_ms: env_u64("XGRASS_RELAY_FIRST_RESPONSE_MS", DEFAULT_FIRST_RESPONSE_MS),
+            heartbeat_ms: env_u64("XGRASS_RELAY_HEARTBEAT_MS", DEFAULT_HEARTBEAT_MS).max(1000),
+            heartbeat_timeout_ms: env_u64(
+                "XGRASS_RELAY_HEARTBEAT_TIMEOUT_MS",
+                DEFAULT_HEARTBEAT_TIMEOUT_MS,
+            )
+            .max(3000),
+            policy_revalidate_secs: env_u64(
+                "XGRASS_RELAY_POLICY_REVALIDATE_SECS",
+                POLICY_REVALIDATE_INTERVAL_SECS,
+            ),
+            access_ttl_secs: env_i64("XGRASS_RELAY_ACCESS_TTL_SECS", 300),
+            access_renew_after_secs: env_i64("XGRASS_RELAY_ACCESS_RENEW_AFTER_SECS", 240),
+            usage_flush_secs: env_u64("XGRASS_RELAY_USAGE_FLUSH_SECS", 10),
+            usage_retention_days: env_i64("XGRASS_RELAY_USAGE_RETENTION_DAYS", 400),
+            audit_retention_days: env_i64("XGRASS_RELAY_AUDIT_RETENTION_DAYS", 365),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.pilot_nodes.is_empty() {
+            return Err(
+                "XGRASS_RELAY_ENABLED requires a non-empty XGRASS_RELAY_PILOT_NODES".into(),
+            );
+        }
+        for id in &self.pilot_nodes {
+            if id.len() < 3
+                || id.len() > 128
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err("XGRASS_RELAY_PILOT_NODES contains an invalid harness id".into());
+            }
+        }
+        if !dns_suffix_valid(&self.node_domain_suffix) {
+            return Err(
+                "XGRASS_RELAY_NODE_DOMAIN_SUFFIX must be a valid lowercase DNS suffix without scheme, port or wildcard"
+                    .into(),
+            );
+        }
+        if !is_exact_https_origin(&self.web_origin) {
+            return Err("XGRASS_RELAY_WEB_ORIGIN must be an exact https origin".into());
+        }
+        if self.heartbeat_timeout_ms <= self.heartbeat_ms {
+            return Err("relay heartbeat timeout must exceed heartbeat interval".into());
+        }
+        if self.reserved_short_slots >= self.max_active_per_node {
+            return Err("reserved short slots must be less than max active streams".into());
+        }
+        if self.max_long_per_node > self.max_active_per_node {
+            return Err("max long streams cannot exceed max active streams".into());
+        }
+        if self.trusted_ingress_cidrs.is_empty() {
+            return Err("XGRASS_RELAY_INGRESS_TRUSTED_CIDRS must not be empty".into());
+        }
+        Ok(())
+    }
+
+    pub fn pilot_allows(&self, harness_id: &str) -> bool {
+        self.pilot_nodes.iter().any(|item| item == harness_id)
+    }
+
+    pub fn public_origin_for_label(&self, label: &str) -> String {
+        format!("https://{label}.{}", self.node_domain_suffix)
+    }
+}
+
+pub fn is_exact_https_origin(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.host_str().is_some_and(|host| {
+            host.contains('.')
+                && !host.starts_with('.')
+                && !host.ends_with('.')
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        })
+}
+
+pub fn dns_suffix_valid(raw: &str) -> bool {
+    let suffix = raw.trim_matches('.');
+    if suffix.is_empty() || suffix.len() > 200 || !suffix.contains('.') {
+        return false;
+    }
+    suffix.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+pub fn label_valid(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn parse_cidr(raw: &str) -> Option<(u32, u8)> {
+    let (ip, prefix) = raw.split_once('/')?;
+    let ip: Ipv4Addr = ip.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    Some((u32::from(ip), prefix))
+}
+
+pub fn ip_in_cidrs(ip: IpAddr, cidrs: &[String]) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let target = u32::from(v4);
+            cidrs.iter().any(|raw| {
+                parse_cidr(raw).is_some_and(|(network, prefix)| {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    target & mask == network & mask
+                })
+            })
+        }
+        IpAddr::V6(v6) => cidrs
+            .iter()
+            .any(|raw| raw == "::1/128" && v6 == std::net::Ipv6Addr::LOCALHOST),
+    }
+}

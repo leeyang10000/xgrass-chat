@@ -43,7 +43,9 @@ class HarnessApiTest {
         }
         assertEquals(1, meta.protocolVersion)
         assertEquals("h_01J00000000000000000000000", meta.harnessId)
-        assertEquals(true, meta.capabilities["frp_http_v1"])
+        assertEquals(true, meta.capabilities["xgrass_relay_v1"])
+        assertEquals(false, meta.capabilities["relay"])
+        assertNull(meta.capabilities["frp_http_v1"])
         val req = server.takeRequest()
         assertEquals("/api/meta", req.path)
         assertEquals("Bearer xg_test_key", req.getHeader("Authorization"))

@@ -17,6 +17,275 @@ import {
   isNodeConfigured,
   type NodeConnection,
 } from "./connection.ts";
+import { DEV_DEFAULT_SERVER_URL, RELEASE_SERVER_URL } from "./serverClient.ts";
+
+export interface RelayAccessBinding {
+  origin: string;
+  harnessId: string;
+  keyId: string;
+  relayApiBase?: string | null;
+}
+
+interface RelayTicket {
+  key: string;
+  binding: RelayAccessBinding;
+  id: string;
+  token: string;
+  renewAtMs: number;
+  expiresAtMs: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+let activeRelayTicket: RelayTicket | null = null;
+let relayTicketInFlight: { key: string; promise: Promise<RelayTicket> } | null = null;
+
+function relayCookie(name: string): string | null {
+  if (typeof document === "undefined" || !document.cookie) return null;
+  for (const part of document.cookie.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name) return decodeURIComponent(rest.join("="));
+  }
+  return null;
+}
+
+async function relayApiBase(binding: RelayAccessBinding): Promise<string> {
+  if (binding.relayApiBase !== undefined && binding.relayApiBase !== null) {
+    return binding.relayApiBase.trim().replace(/\/+$/, "");
+  }
+  if (!desktop.isTauri) return "";
+  const stored = (await desktop.prefGet("server_url").catch(() => null))?.trim();
+  if (stored) return stored.replace(/\/+$/, "");
+  const env = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
+  return env?.PROD ? RELEASE_SERVER_URL : DEV_DEFAULT_SERVER_URL;
+}
+
+function relayBindingKey(binding: RelayAccessBinding, base: string): string {
+  return `${base}|${binding.origin}|${binding.harnessId}|${binding.keyId}`;
+}
+
+async function relayAuth(
+  method: string,
+  base: string,
+): Promise<{ headers: Record<string, string>; credentials: RequestCredentials }> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (desktop.isTauri) {
+    const token = await desktop.secureStoreGet("server_session").catch(() => null);
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return { headers, credentials: "omit" };
+  }
+  const csrf = relayCookie("xg_csrf");
+  if (csrf && method !== "GET" && method !== "HEAD") headers["X-CSRF-Token"] = csrf;
+  return { headers, credentials: "include" };
+}
+
+function parseTimeMs(raw: unknown, fallbackMs: number): number {
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now() + fallbackMs;
+}
+
+function relayError(status: number, text: string): HarnessError {
+  let payload: unknown = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = null;
+  }
+  return errorFromPayload(status, `HTTP ${status}`, text);
+}
+
+async function endRemoteRelaySession(ticket: RelayTicket): Promise<void> {
+  try {
+    const base = await relayApiBase(ticket.binding);
+    const auth = await relayAuth("DELETE", base);
+    await fetch(`${base}/v1/relay/sessions/${encodeURIComponent(ticket.id)}`, {
+      method: "DELETE",
+      headers: auth.headers,
+      credentials: auth.credentials,
+      redirect: "error",
+      keepalive: true,
+    });
+  } catch {
+    // Best-effort release; Server expiry also ends the session.
+  }
+}
+
+function releaseRelayTicket(notifyServer: boolean): void {
+  const ticket = activeRelayTicket;
+  activeRelayTicket = null;
+  relayTicketInFlight = null;
+  if (!ticket) return;
+  if (ticket.timer !== null) clearTimeout(ticket.timer);
+  if (notifyServer) void endRemoteRelaySession(ticket);
+}
+
+function scheduleRelayRenewal(ticket: RelayTicket): void {
+  if (ticket.timer !== null) clearTimeout(ticket.timer);
+  const delay = Math.max(1000, ticket.renewAtMs - Date.now() + 1000);
+  const handle = setTimeout(() => {
+    void renewRelayTicket(ticket);
+  }, delay);
+  (handle as unknown as { unref?: () => void }).unref?.();
+  ticket.timer = handle;
+}
+
+async function renewRelayTicket(ticket: RelayTicket): Promise<void> {
+  if (activeRelayTicket !== ticket) return;
+  const base = await relayApiBase(ticket.binding);
+  const auth = await relayAuth("POST", base);
+  const headers = {
+    ...auth.headers,
+    "content-type": "application/json",
+  };
+  let response: Response;
+  try {
+    response = await fetch(
+      `${base}/v1/relay/sessions/${encodeURIComponent(ticket.id)}/renew`,
+      {
+        method: "POST",
+        headers,
+        body: "{}",
+        credentials: auth.credentials,
+        redirect: "error",
+      },
+    );
+  } catch {
+    if (activeRelayTicket === ticket) {
+      const retry = setTimeout(() => void renewRelayTicket(ticket), 5000);
+      (retry as unknown as { unref?: () => void }).unref?.();
+      ticket.timer = retry;
+    }
+    return;
+  }
+  if (activeRelayTicket !== ticket) return;
+  const text = await response.text();
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403 || response.status === 409) {
+      releaseRelayTicket(false);
+    } else if (Date.now() < ticket.expiresAtMs) {
+      const retry = setTimeout(() => void renewRelayTicket(ticket), 5000);
+      (retry as unknown as { unref?: () => void }).unref?.();
+      ticket.timer = retry;
+    } else {
+      releaseRelayTicket(false);
+    }
+    return;
+  }
+  try {
+    const payload = JSON.parse(text) as {
+      access_token?: string;
+      expires_at?: string;
+      renew_after?: string;
+    };
+    if (typeof payload.access_token !== "string" || !payload.access_token) {
+      releaseRelayTicket(false);
+      return;
+    }
+    ticket.token = payload.access_token;
+    ticket.renewAtMs = parseTimeMs(payload.renew_after, 4 * 60 * 1000);
+    ticket.expiresAtMs = parseTimeMs(payload.expires_at, 5 * 60 * 1000);
+    scheduleRelayRenewal(ticket);
+  } catch {
+    releaseRelayTicket(false);
+  }
+}
+
+async function createRelayTicket(binding: RelayAccessBinding): Promise<RelayTicket> {
+  const base = await relayApiBase(binding);
+  const key = relayBindingKey(binding, base);
+  const auth = await relayAuth("POST", base);
+  const headers = { ...auth.headers, "content-type": "application/json" };
+  let response: Response;
+  try {
+    response = await fetch(`${base}/v1/relay/sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ harness_id: binding.harnessId, key_id: binding.keyId }),
+      credentials: auth.credentials,
+      redirect: "error",
+    });
+  } catch (failure) {
+    const detail = failure instanceof Error ? failure.message : String(failure);
+    throw new HarnessError(`无法获取中继访问票据：${detail}`, {
+      code: "network_error",
+      network: true,
+    });
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    throw relayError(response.status, text);
+  }
+  let payload: {
+    id?: string;
+    access_token?: string;
+    renew_after?: string;
+    expires_at?: string;
+  };
+  try {
+    payload = JSON.parse(text) as typeof payload;
+  } catch {
+    throw new HarnessError("中继票据响应无效", { code: "invalid_response" });
+  }
+  if (typeof payload.id !== "string" || typeof payload.access_token !== "string") {
+    throw new HarnessError("中继票据响应缺少字段", { code: "invalid_response" });
+  }
+  const ticket: RelayTicket = {
+    key,
+    binding,
+    id: payload.id,
+    token: payload.access_token,
+    renewAtMs: parseTimeMs(payload.renew_after, 4 * 60 * 1000),
+    expiresAtMs: parseTimeMs(payload.expires_at, 5 * 60 * 1000),
+    timer: null,
+  };
+  if (activeRelayTicket && activeRelayTicket.key !== key) {
+    releaseRelayTicket(true);
+  }
+  activeRelayTicket = ticket;
+  scheduleRelayRenewal(ticket);
+  return ticket;
+}
+
+/** Obtain or reuse the current short-lived Server relay access ticket. */
+export async function ensureRelayAccess(binding: RelayAccessBinding): Promise<string> {
+  if (!binding.harnessId || !binding.keyId) {
+    throw new HarnessError("中继连接缺少设备或密钥标识", {
+      code: "relay_binding_required",
+    });
+  }
+  const base = await relayApiBase(binding);
+  const key = relayBindingKey(binding, base);
+  if (activeRelayTicket && activeRelayTicket.key === key) {
+    return activeRelayTicket.token;
+  }
+  if (relayTicketInFlight && relayTicketInFlight.key === key) {
+    return (await relayTicketInFlight.promise).token;
+  }
+  if (activeRelayTicket && activeRelayTicket.key !== key) {
+    releaseRelayTicket(true);
+  }
+  const promise = createRelayTicket(binding);
+  relayTicketInFlight = { key, promise };
+  try {
+    const ticket = await promise;
+    return ticket.token;
+  } finally {
+    if (relayTicketInFlight?.promise === promise) relayTicketInFlight = null;
+  }
+}
+
+export function clearRelayAccess(notifyServer = true): void {
+  releaseRelayTicket(notifyServer);
+}
+
+addGenerationListener(() => {
+  const connection = getConnection();
+  if (!connection || connection.source !== "relay") {
+    releaseRelayTicket(true);
+  }
+});
 
 export interface HarnessErrorOptions {
   status?: number | null;
@@ -184,6 +453,26 @@ export async function nodeFetch(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
+  if (
+    connection?.source === "relay" &&
+    options.tokenOverride === undefined &&
+    !normalizedNodePath(path).startsWith("/api/node")
+  ) {
+    const relayToken = await ensureRelayAccess({
+      origin: connection.origin,
+      harnessId: connection.harnessId ?? connection.id,
+      keyId: connection.keyId ?? "",
+      relayApiBase: connection.relayApiBase,
+    });
+    if (getConnectionGeneration() !== generation) {
+      throw new HarnessError("连接已切换，旧请求已取消", {
+        code: "stale_connection",
+        stale: true,
+        aborted: true,
+      });
+    }
+    headers["X-Xgrass-Relay-Access"] = relayToken;
+  }
 
   const controller = new AbortController();
   const entry = { generation, controller };
@@ -247,6 +536,9 @@ export async function nodeFetch(
   }
 
   if (!response.ok) {
+    if (connection?.source === "relay" && (response.status === 401 || response.status === 403)) {
+      clearRelayAccess(false);
+    }
     if (options.stream) {
       return response;
     }

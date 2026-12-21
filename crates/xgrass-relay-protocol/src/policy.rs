@@ -1,0 +1,349 @@
+//! Shared routing policy: only structured single-request business targets from
+//! the existing Harness API/Apps allow-list are ever relayed. This is not a
+//! proxy for arbitrary `Host`, TCP targets, management routes or paths.
+
+use crate::limits::URI_MAX_BYTES;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetError {
+    BadRequest,
+    Forbidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteClass {
+    Api,
+    Apps,
+}
+
+/// Validate a raw in-site request target (`path` plus optional `?query`).
+/// Absolute URIs, authority forms, backslashes, control characters, ambiguous
+/// paths, encoded separators/traversal and repeated decoding are rejected while
+/// legitimate percent-encoded attachment query parameters remain accepted.
+pub fn validate_target(raw: &str) -> Result<(), TargetError> {
+    if raw.is_empty() || raw.len() > URI_MAX_BYTES || !raw.starts_with('/') {
+        return Err(TargetError::BadRequest);
+    }
+    if raw.starts_with("//") {
+        return Err(TargetError::BadRequest);
+    }
+    if raw
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\' || byte == b'#')
+    {
+        return Err(TargetError::BadRequest);
+    }
+    let (path, query) = match raw.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (raw, None),
+    };
+    validate_path(path)?;
+    if let Some(query) = query {
+        validate_query(query)?;
+    }
+    Ok(())
+}
+
+fn validate_path(path: &str) -> Result<(), TargetError> {
+    if !path.starts_with('/') || path.contains("//") {
+        return Err(TargetError::BadRequest);
+    }
+    for segment in path.split('/').skip(1) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(TargetError::BadRequest);
+        }
+    }
+    // Decode percent escapes in the path and reject separators, traversal and
+    // nested `%` (which would indicate repeated decoding), plus malformed
+    // escapes. Non-path query parameters are checked separately.
+    let decoded = decode_once_strict(path)?;
+    if decoded.contains("//")
+        || decoded
+            .split('/')
+            .skip(1)
+            .any(|segment| segment == "." || segment == ".." || segment.is_empty())
+        || decoded.ends_with('/')
+        || decoded.contains('\\')
+        || decoded.contains('%')
+        || decoded.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(TargetError::BadRequest);
+    }
+    Ok(())
+}
+
+fn validate_query(query: &str) -> Result<(), TargetError> {
+    // Query parameters such as attachment paths legitimately percent-encode
+    // `/`. Only reject malformed escapes, control characters and double
+    // encoding (`%25`) which could smuggle a second decoding round.
+    let decoded = decode_once_strict_query(query)?;
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return Err(TargetError::BadRequest);
+    }
+    if decoded.contains('%') {
+        return Err(TargetError::BadRequest);
+    }
+    Ok(())
+}
+
+fn decode_once_strict(input: &str) -> Result<String, TargetError> {
+    decode_hex(input, true)
+}
+
+fn decode_once_strict_query(input: &str) -> Result<String, TargetError> {
+    decode_hex(input, false)
+}
+
+fn decode_hex(input: &str, reject_path_escapes: bool) -> Result<String, TargetError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(TargetError::BadRequest);
+            }
+            let hi = hex_value(bytes[index + 1]).ok_or(TargetError::BadRequest)?;
+            let lo = hex_value(bytes[index + 2]).ok_or(TargetError::BadRequest)?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err(TargetError::BadRequest);
+            }
+            if reject_path_escapes && matches!(decoded, b'/' | b'\\' | b'.' | b'%' | b'?' | b'#') {
+                return Err(TargetError::BadRequest);
+            }
+            out.push(decoded);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| TargetError::BadRequest)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strips the query and returns the validated path.
+pub fn classify_target(raw: &str) -> Result<(RouteClass, &str), TargetError> {
+    validate_target(raw)?;
+    let path = raw.split('?').next().unwrap_or(raw);
+    if path.starts_with("/apps/") {
+        validate_app_prefix(path)?;
+        Ok((RouteClass::Apps, path))
+    } else if path.starts_with("/api/") {
+        Ok((RouteClass::Api, path))
+    } else {
+        Err(TargetError::Forbidden)
+    }
+}
+
+fn validate_app_prefix(path: &str) -> Result<(), TargetError> {
+    if matches!(
+        path,
+        "/apps/__launch" | "/apps/__launch.js" | "/apps/__launch/exchange"
+    ) || path.starts_with("/apps/release/")
+        || path.starts_with("/apps/dev/")
+    {
+        if path == "/apps/release/" || path == "/apps/dev/" {
+            return Err(TargetError::Forbidden);
+        }
+        Ok(())
+    } else {
+        Err(TargetError::Forbidden)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApiMethod {
+    Get,
+    Post,
+}
+
+/// Route/method allow-list mirrored from `tunnel_api_routes` in
+/// `xgrass-host/src/router.rs`. Keep these in sync; consistency tests assert
+/// every route registered there is represented here.
+pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
+    const GET: &[ApiMethod] = &[ApiMethod::Get];
+    const POST: &[ApiMethod] = &[ApiMethod::Post];
+    match path {
+        "/api/chat"
+        | "/api/steer"
+        | "/api/abort"
+        | "/api/compact"
+        | "/api/approval"
+        | "/api/question"
+        | "/api/mode"
+        | "/api/plan-review"
+        | "/api/apps/get"
+        | "/api/apps/start"
+        | "/api/apps/stop"
+        | "/api/apps/open"
+        | "/api/apps/close"
+        | "/api/apps/send-message" => Some(POST),
+        "/api/workspace-entries"
+        | "/api/history"
+        | "/api/kb/page"
+        | "/api/attachment"
+        | "/api/meta"
+        | "/api/schedules"
+        | "/api/settings"
+        | "/api/providers"
+        | "/api/apps"
+        | "/api/events" => Some(GET),
+        _ if dynamic_api_route(path, "/api/tasks/", "/preview", true) => Some(GET),
+        _ if dynamic_api_route(path, "/api/sub-agents/", "/interrupt", false) => Some(POST),
+        _ => None,
+    }
+}
+
+fn dynamic_api_route(path: &str, prefix: &str, suffix: &str, numeric: bool) -> bool {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix(suffix) else {
+        return false;
+    };
+    if id.is_empty() || id.contains('/') {
+        return false;
+    }
+    if numeric {
+        id.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }
+}
+
+/// Check method + target against the strict allow-list.
+pub fn is_allowed_api_request(method: &str, raw_target: &str) -> bool {
+    let Ok((RouteClass::Api, path)) = classify_target(raw_target) else {
+        return false;
+    };
+    let Some(methods) = api_route_methods(path) else {
+        return false;
+    };
+    match method {
+        "GET" => methods.contains(&ApiMethod::Get),
+        "HEAD" => methods.contains(&ApiMethod::Get),
+        "POST" => methods.contains(&ApiMethod::Post),
+        "OPTIONS" => true,
+        _ => false,
+    }
+}
+
+pub fn is_allowed_app_request(method: &str, raw_target: &str) -> bool {
+    let Ok((RouteClass::Apps, path)) = classify_target(raw_target) else {
+        return false;
+    };
+    match (method, path) {
+        ("GET" | "HEAD", "/apps/__launch" | "/apps/__launch.js") => true,
+        ("POST", "/apps/__launch/exchange") => true,
+        ("GET" | "HEAD" | "POST" | "OPTIONS", _)
+            if path.starts_with("/apps/release/") || path.starts_with("/apps/dev/") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn path_allows_head(raw_target: &str) -> bool {
+    let Ok((_, path)) = classify_target(raw_target) else {
+        return false;
+    };
+    if path.starts_with("/apps/") {
+        return true;
+    }
+    api_route_methods(path).is_some_and(|methods| methods.contains(&ApiMethod::Get))
+}
+
+pub fn path_allows_options(raw_target: &str) -> bool {
+    let Ok((_, path)) = classify_target(raw_target) else {
+        return false;
+    };
+    if path.starts_with("/apps/") {
+        return true;
+    }
+    api_route_methods(path).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_list_matches_methods_and_rejects_management_or_unknown() {
+        assert!(is_allowed_api_request("POST", "/api/chat"));
+        assert!(!is_allowed_api_request("GET", "/api/chat"));
+        assert!(is_allowed_api_request("GET", "/api/meta"));
+        assert!(is_allowed_api_request("HEAD", "/api/meta"));
+        assert!(is_allowed_api_request("OPTIONS", "/api/meta"));
+        assert!(is_allowed_api_request("GET", "/api/events?since=12"));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/attachment?path=%2Ftmp%2Fa%20b.png"
+        ));
+        assert!(is_allowed_api_request("GET", "/api/tasks/42/preview"));
+        assert!(!is_allowed_api_request("GET", "/api/tasks/abc/preview"));
+        assert!(is_allowed_api_request(
+            "POST",
+            "/api/sub-agents/agent-1/interrupt"
+        ));
+        for (method, path) in [
+            ("POST", "/api/settings"),
+            ("POST", "/api/providers"),
+            ("POST", "/api/apps/install-zip"),
+            ("GET", "/api/node"),
+            ("GET", "/api/node/keys"),
+            ("GET", "/api/cua/check"),
+            ("GET", "/api/mcp"),
+            ("GET", "/internal/caddy/ask"),
+            ("GET", "/health"),
+            ("GET", "/v1/keys"),
+            ("GET", "/_xgrass/internal/frp-probe"),
+            ("GET", "/api/unknown"),
+            ("CONNECT", "/api/meta"),
+            ("PUT", "/api/meta"),
+        ] {
+            assert!(!is_allowed_api_request(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn target_validation_rejects_smuggling_but_keeps_attachment_query() {
+        for bad in [
+            "",
+            "api/meta",
+            "//evil.example/api/meta",
+            "http://evil.example/api/meta",
+            "/api/../api/meta",
+            "/api/%2e%2e/api/meta",
+            "/api/%2Fmeta",
+            "/api/a%5cb",
+            "/api/a\\b",
+            "/api/%252e%252e/x",
+            "/api/meta#frag",
+            "/api/a//b",
+            "/api/meta?x=%00",
+            "/api/meta?x=%zz",
+            "/api/meta?x=%252e%252e",
+            "/api/meta\r\nX: y",
+        ] {
+            assert!(validate_target(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_target("/api/attachment?path=%2Ftmp%2Fa%20b.png").is_ok());
+        assert!(validate_target("/apps/release/demo/index.html?access=abc%20def").is_ok());
+        assert!(classify_target("/apps/release/").is_err());
+        assert!(classify_target("/apps/other/x").is_err());
+        assert!(is_allowed_app_request("POST", "/apps/__launch/exchange"));
+        assert!(!is_allowed_app_request("POST", "/apps/__launch"));
+    }
+}

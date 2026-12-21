@@ -118,16 +118,16 @@ class ConnectionStoreTest {
     }
 
     @Test
-    fun trustedFrpOriginAcceptsOnlyHttpsSingleLabelNodes() {
-        assertEquals("https://xgrass-abc.nodes.example.com", ConnectionController.trustedFrpOrigin("https://xgrass-abc.nodes.example.com/"))
-        assertNull(ConnectionController.trustedFrpOrigin("http://xgrass-abc.nodes.example.com"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://evil.example.com"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://a.b.nodes.example.com"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://nodes.example.com"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://xgrass-abc.nodes.example.com:8443"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://user:pass@xgrass-abc.nodes.example.com"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://xgrass-abc.nodes.example.com/api"))
-        assertNull(ConnectionController.trustedFrpOrigin("https://xgrass-abc.nodes.example.com/?q=1"))
+    fun trustedRelayOriginAcceptsOnlyHttpsSingleLabelNodes() {
+        assertEquals("https://xgrass-abc.nodes.example.com", ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com/"))
+        assertNull(ConnectionController.trustedRelayOrigin("http://xgrass-abc.nodes.example.com"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://evil.example.com"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://a.b.nodes.example.com"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com:8443"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://user:pass@xgrass-abc.nodes.example.com"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com/api"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com/?q=1"))
     }
 }
 

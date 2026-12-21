@@ -1,0 +1,12 @@
+{
+  "type": "hello",
+  "protocol": "xgrass_relay_v1",
+  "policy_epoch": 7,
+  "capabilities": {
+    "http": true,
+    "sse": true,
+    "apps": true,
+    "apps_ws": true,
+    "attachments": true
+  }
+}

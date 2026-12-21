@@ -41,17 +41,59 @@ export interface ServerAuthResponse {
   token_kind?: string;
 }
 
+export type RelayStatus =
+  | "disabled"
+  | "connecting"
+  | "offline"
+  | "ready"
+  | "revoked"
+  | "unsupported";
+
 export interface ClaimedKey {
   id: string;
   name: string;
   harness_id: string;
   token: string;
-  frp_endpoint: string | null;
+  /** Legacy: always null; never used as a remote candidate. */
+  frp_endpoint?: string | null;
   last_seen: string | null;
   local: boolean;
   /** Optional new fields; absent on older Servers. */
   harness_name?: string | null;
-  frp_status?: "disabled" | "connecting" | "offline" | "ready" | "revoked" | string | null;
+  /** Legacy status: omitted or disabled; never used for relay. */
+  frp_status?: RelayStatus | string | null;
+  relay_status?: RelayStatus | string | null;
+  relay_endpoint?: string | null;
+  /** Optimistic epoch for owner revoke/re-approve. */
+  relay_policy_epoch?: number;
+}
+
+export interface RelaySession {
+  id: string;
+  harness_id: string;
+  key_id: string;
+  client_id: string;
+  endpoint: string;
+  origin: string;
+  access_token: string;
+  expires_at: string;
+  renew_after: string;
+  generation: number;
+}
+
+export interface RelaySessionRenewal {
+  id: string;
+  access_token: string;
+  expires_at: string;
+  renew_after: string;
+}
+
+export interface RelayPolicyView {
+  protocol?: string | null;
+  status: RelayStatus | string;
+  public_origin?: string | null;
+  policy_epoch: number;
+  reason_code?: string | null;
 }
 
 export interface ClaimResponse {
@@ -330,6 +372,37 @@ export class ServerClient {
   async listKeys(): Promise<KeysResponse> {
     return this.request<KeysResponse>("/v1/keys");
   }
+
+  async createRelaySession(input: { harness_id: string; key_id: string }): Promise<RelaySession> {
+    return this.request<RelaySession>("/v1/relay/sessions", {
+      method: "POST",
+      body: input,
+    });
+  }
+
+  async renewRelaySession(id: string): Promise<RelaySessionRenewal> {
+    return this.request<RelaySessionRenewal>(
+      `/v1/relay/sessions/${encodeURIComponent(id)}/renew`,
+      { method: "POST", body: {} },
+    );
+  }
+
+  async endRelaySession(id: string): Promise<void> {
+    await this.request(`/v1/relay/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  /** Owner-only revoke/re-approve (does not replace local device consent). */
+  async setHarnessRelayPolicy(
+    harnessId: string,
+    input: { action: "revoke" | "approve"; expected_epoch: number },
+  ): Promise<{ relay: RelayPolicyView }> {
+    return this.request(`/v1/harnesses/${encodeURIComponent(harnessId)}/relay-policy`, {
+      method: "PUT",
+      body: input,
+    });
+  }
 }
 
 /** Node key management via the Harness `/api/node/*` endpoints. */
@@ -371,27 +444,16 @@ export interface NodeStatusResponse {
   last_sync_error: string | null;
   lan_enabled: boolean;
   tls: boolean;
-  frp_running: boolean;
-  frp_authorized?: boolean;
+  relay: NodeRelayStatus;
 }
 
-export interface NodeFrpStatus {
-  authorized: boolean;
-  env_authorized: boolean;
-  authorized_stored: boolean;
-  running: boolean;
-  ready: boolean;
-  state: string;
-  error: string | null;
-  missing: string[];
-  endpoint: string | null;
-  proxy_name: string | null;
-  expires_at: string | null;
-  protocol: string | null;
-  renew_after: string | null;
-  binary: string | null;
-  server_url: string | null;
-  last_sync_at: string | null;
-  last_sync_error: string | null;
-  server_status: string | null;
+export interface NodeRelayStatus {
+  enabled: boolean;
+  effective: boolean;
+  status: RelayStatus | string;
+  reason_code?: string | null;
+  public_origin?: string | null;
+  last_connected_at?: string | null;
+  retry_at?: string | null;
+  managed_by_env: boolean;
 }

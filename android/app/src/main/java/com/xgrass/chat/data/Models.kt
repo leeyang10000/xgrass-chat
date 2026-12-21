@@ -50,17 +50,32 @@ data class ClaimedKey(
     val name: String,
     val harnessId: String,
     val token: String,
-    val frpEndpoint: String? = null,
     val lastSeen: String? = null,
     val local: Boolean = false,
     val harnessName: String? = null,
-    val frpStatus: String? = null,
+    val relayStatus: String? = null,
+    val relayEndpoint: String? = null,
+    val relayPolicyEpoch: Long = 0,
 ) {
     val displayName: String
         get() = harnessName?.trim()?.takeIf { it.isNotEmpty() }
             ?: name.trim().takeIf { it.isNotEmpty() }
             ?: "Xgrass Node"
 }
+
+data class RelaySessionCreated(
+    val id: String,
+    val accessToken: String,
+    val expiresAt: String?,
+    val renewAfter: String?,
+)
+
+data class RelaySessionRenewed(
+    val id: String,
+    val accessToken: String,
+    val expiresAt: String?,
+    val renewAfter: String?,
+)
 
 data class DeviceInfo(
     val id: String,

@@ -115,8 +115,8 @@ class ServerApiTest {
             val key = api.claimKey(" xg_example_only_not_a_real_key_000000000000 ")
             assertEquals("h_01J00000000000000000000000", key.harnessId)
             assertEquals("Office PC", key.displayName)
-            assertNull(key.frpEndpoint)
-            assertEquals("disabled", key.frpStatus)
+            assertNull(key.relayEndpoint)
+            assertEquals("disabled", key.relayStatus)
             assertTrue(api.listKeys().isEmpty())
             val device = api.registerDevice("android-device-123", "none")
             assertEquals("android-device-123", device?.str("device_id"))
@@ -144,6 +144,45 @@ class ServerApiTest {
         val deleteReq = server.takeRequest()
         assertEquals("DELETE", deleteReq.method)
         assertEquals("/v1/devices/dev_0123456789abcdef01234567", deleteReq.path)
+    }
+
+    @Test
+    fun relaySessionCreateRenewAndEndUseBearerSession() {
+        server.enqueue(
+            jsonResponse(
+                """{"id":"rls_1","harness_id":"h_1","key_id":"key_1","access_token":"xra_first","expires_at":"2099-01-01T00:00:00Z","renew_after":"2099-01-01T00:00:00Z"}"""
+            )
+        )
+        server.enqueue(
+            jsonResponse(
+                """{"id":"rls_1","access_token":"xra_second","expires_at":"2099-01-01T00:00:00Z","renew_after":"2099-01-01T00:00:00Z"}"""
+            )
+        )
+        server.enqueue(jsonResponse("""{"ok":true}"""))
+        val api = ServerApi("http://127.0.0.1:${server.port}", bearer = "xs_session", allowHttp = true)
+        kotlinx.coroutines.runBlocking {
+            val created = api.createRelaySession("h_1", "key_1")
+            assertEquals("rls_1", created.id)
+            assertEquals("xra_first", created.accessToken)
+            val renewed = api.renewRelaySession(created.id)
+            assertEquals("xra_second", renewed.accessToken)
+            api.endRelaySession(created.id)
+        }
+        val createReq = server.takeRequest()
+        assertEquals("POST", createReq.method)
+        assertEquals("/v1/relay/sessions", createReq.path)
+        assertEquals("Bearer xs_session", createReq.getHeader("Authorization"))
+        val createBody = Json.parseObject(createReq.body.readUtf8())!!
+        assertEquals("h_1", createBody.str("harness_id"))
+        assertEquals("key_1", createBody.str("key_id"))
+        val renewReq = server.takeRequest()
+        assertEquals("POST", renewReq.method)
+        assertEquals("/v1/relay/sessions/rls_1/renew", renewReq.path)
+        assertEquals("Bearer xs_session", renewReq.getHeader("Authorization"))
+        val endReq = server.takeRequest()
+        assertEquals("DELETE", endReq.method)
+        assertEquals("/v1/relay/sessions/rls_1", endReq.path)
+        assertEquals("Bearer xs_session", endReq.getHeader("Authorization"))
     }
 
     @Test

@@ -28,9 +28,15 @@ export interface NodeConnection {
    */
   manageToken?: string | null;
   /** Where the connection came from; used for UI copy. */
-  source?: "sidecar" | "manual" | "server" | "lan" | "frp";
+  source?: "sidecar" | "manual" | "server" | "lan" | "relay";
   /** Per-origin pinned self-signed certificate PEM (LAN desktop). */
   trustedCa?: string | null;
+  /** Key id bound to a Server relay access session (never persisted in URLs). */
+  keyId?: string | null;
+  /** Server API base used only for short-lived relay access tickets. */
+  relayApiBase?: string | null;
+  /** Harness id verified from Server claim; used for relay access binding. */
+  harnessId?: string | null;
 }
 
 export interface ConnectionChange {
@@ -91,7 +97,7 @@ function configuredNodeSuffix(explicit?: string | null): string {
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /**
- * Trusted deployment policy for public FRP node origins:
+ * Trusted deployment policy for public relay node origins:
  * - HTTPS only, default port, exact origin without path/query/fragment/userinfo;
  * - a single valid DNS label directly under the configured node suffix
  *   (default `nodes.example.com`), never an arbitrary host/IP/port.
@@ -243,11 +249,12 @@ export function addGenerationListener(
 export interface NodeSummary {
   id: string;
   name: string;
-  frpEndpoint: string | null;
+  relayEndpoint: string | null;
   localHint: boolean;
+  keyId?: string | null;
 }
 
-export type CandidateKind = "sidecar" | "lan" | "frp" | "manual";
+export type CandidateKind = "sidecar" | "lan" | "relay" | "manual";
 
 export interface ConnectionCandidate {
   kind: CandidateKind;
@@ -264,16 +271,16 @@ export interface PlanInput {
   /** Trusted LAN candidates discovered with verified TLS identity. */
   lanCandidates: ConnectionCandidate[];
   manualOrigin?: string | null;
-  /** Override trusted FRP node suffix for deployment policy/tests. */
+  /** Override trusted relay node suffix for deployment policy/tests. */
   trustedNodeSuffix?: string | null;
 }
 
 /**
  * Deterministic candidate order for one user-selected node (P5):
- * - Web: manual origin if entered, otherwise the node's FRP endpoint. Web never
+ * - Web: manual origin if entered, otherwise the node's relay endpoint. Web never
  *   scans mDNS or touches a desktop sidecar.
  * - Tauri: own matching sidecar on loopback first; then trusted LAN candidates;
- *   then the node's FRP endpoint. An explicit manual origin replaces discovery.
+ *   then the node's relay endpoint. An explicit manual origin replaces discovery.
  * Auth/cert/identity failures are terminal and never fall through to a
  * different node; only unreachable/network candidates advance.
  */
@@ -311,13 +318,13 @@ export function planCandidates(input: PlanInput): ConnectionCandidate[] {
       }
     }
   }
-  const frp = input.selectedNode.frpEndpoint;
-  if (frp) {
-    const origin = normalizeTrustedNodeOrigin(frp, input.trustedNodeSuffix);
+  const relay = input.selectedNode.relayEndpoint;
+  if (relay) {
+    const origin = normalizeTrustedNodeOrigin(relay, input.trustedNodeSuffix);
     if (origin && !candidates.some((seen) => seen.origin === origin)) {
-      candidates.push({ kind: "frp", origin, verified: true });
+      candidates.push({ kind: "relay", origin, verified: true });
     }
-    // Invalid, untrusted or placeholder endpoints are ignored, never guessed.
+    // Invalid, untrusted or legacy endpoints are ignored, never guessed.
   }
   return candidates;
 }
@@ -329,22 +336,33 @@ export type ClaimedKeyConnectionState =
   | "disabled"
   | "unknown";
 
-/** Derive UI state for an account device without guessing FRP enablement. */
+/** Derive UI state for an account device without guessing relay enablement. */
 export function claimedKeyConnectionState(
-  key: { frp_endpoint?: string | null; frp_status?: string | null },
+  key: {
+    relay_endpoint?: string | null;
+    relay_status?: string | null;
+    /** Legacy FRP fields are ignored: old endpoints are never candidates. */
+    frp_endpoint?: string | null;
+    frp_status?: string | null;
+  },
   suffix?: string | null,
 ): ClaimedKeyConnectionState {
-  if (key.frp_endpoint) {
-    return isTrustedNodeOrigin(key.frp_endpoint, suffix) ? "ready" : "unknown";
+  const status = key.relay_status;
+  if (key.relay_endpoint) {
+    if (!isTrustedNodeOrigin(key.relay_endpoint, suffix)) return "unknown";
+    return status === "ready" || status == null ? "ready" : "unknown";
   }
-  switch (key.frp_status) {
+  switch (status) {
     case "ready":
+      // A ready status without a valid endpoint is never used blindly.
+      return key.relay_endpoint === null ? "connecting" : "unknown";
     case "connecting":
       return "connecting";
     case "offline":
     case "revoked":
       return "offline";
     case "disabled":
+    case "unsupported":
       return "disabled";
     default:
       return "unknown";

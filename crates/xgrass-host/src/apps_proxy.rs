@@ -250,6 +250,16 @@ impl AppSessions {
         ticket: &str,
         parent_origin: &str,
     ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
+        self.exchange_ticket_secure(state, ticket, parent_origin, state.tls)
+    }
+
+    pub fn exchange_ticket_secure(
+        &self,
+        state: &HostState,
+        ticket: &str,
+        parent_origin: &str,
+        secure_transport: bool,
+    ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
         if ticket.is_empty() || ticket.len() > 256 || parent_origin.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -317,12 +327,12 @@ impl AppSessions {
         };
         guard.sessions.insert(token_digest(&value), session);
         drop(guard);
-        let same_site = if state.tls { "None" } else { "Lax" };
+        let same_site = if secure_transport { "None" } else { "Lax" };
         // Partitioned keeps the session cookie usable inside third-party remote
         // node iframes while the Secure/None pair satisfies the partitioned
         // cookie requirements on TLS deployments.
-        let partitioned = if state.tls { "; Partitioned" } else { "" };
-        let secure = if state.tls { "; Secure" } else { "" };
+        let partitioned = if secure_transport { "; Partitioned" } else { "" };
+        let secure = if secure_transport { "; Secure" } else { "" };
         let cookie = format!(
             "{cookie_name}={value}; Path={}; HttpOnly; SameSite={same_site}{partitioned}; Max-Age={}{secure}",
             entry.path_prefix,
@@ -581,11 +591,13 @@ struct ExchangeRequest {
 
 async fn launch_exchange(
     State(state): State<HostState>,
+    relay_ctx: Option<axum::Extension<crate::state::RelayRequestContext>>,
     Json(request): Json<ExchangeRequest>,
 ) -> Response {
+    let secure = state.tls || relay_ctx.is_some();
     match state
         .apps
-        .exchange_ticket(&state, &request.ticket, &request.parent_origin)
+        .exchange_ticket_secure(&state, &request.ticket, &request.parent_origin, secure)
     {
         Ok((cookie, redirect_url, _)) => {
             let mut response = (
@@ -683,8 +695,22 @@ async fn app_proxy(State(state): State<HostState>, request: Request) -> Response
         let headers = parts.headers.clone();
         let cancel = session.cancel.clone();
         let session_key = session.session_key.clone();
+        let (upstream_stream, selected) = match connect_upstream_websocket(&upstream, &headers, port).await {
+            Ok(value) => value,
+            Err(_) => {
+                return crate::auth::json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "gateway_unreachable",
+                    "app gateway WebSocket is unreachable",
+                )
+            }
+        };
+        let ws = match selected {
+            Some(protocol) => ws.protocols([protocol]),
+            None => ws,
+        };
         return ws.on_upgrade(move |socket| {
-            bridge_websocket(socket, upstream, headers, port, cancel, session_key)
+            bridge_websocket(socket, upstream_stream, cancel, session_key)
         });
     }
 
@@ -828,18 +854,14 @@ impl Stream for CancellableStream {
     }
 }
 
-async fn bridge_websocket(
-    socket: WebSocket,
-    upstream_url: String,
-    headers: axum::http::HeaderMap,
+async fn connect_upstream_websocket(
+    upstream_url: &str,
+    headers: &axum::http::HeaderMap,
     port: u16,
-    cancel: CancellationToken,
-    session_key: String,
-) {
-    let mut client_request = match upstream_url.as_str().into_client_request() {
-        Ok(request) => request,
-        Err(_) => return,
-    };
+) -> Result<(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, Option<String>), String> {
+    let mut client_request = upstream_url
+        .into_client_request()
+        .map_err(|_| "invalid upstream websocket URL".to_string())?;
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
         if is_hop_by_hop(&lower)
@@ -860,6 +882,18 @@ async fn bridge_websocket(
             }
         }
     }
+    let offered = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(offered) = offered {
+        if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(offered) {
+            client_request
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
+        }
+    }
     if let Ok(origin) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
         "http://127.0.0.1:{port}"
     )) {
@@ -867,22 +901,32 @@ async fn bridge_websocket(
             .headers_mut()
             .insert(tokio_tungstenite::tungstenite::http::header::ORIGIN, origin);
     }
-    let upstream = match tokio_tungstenite::connect_async(client_request).await {
-        Ok((stream, _response)) => stream,
-        Err(error) => {
-            let mut socket = socket;
-            let _ = socket
-                .send(AxumMessage::Text(
-                    json!({ "type": "error", "code": "gateway_unreachable", "message": error.to_string() })
-                        .to_string()
-                        .into(),
-                ))
-                .await;
-            let _ = socket.close().await;
-            let _ = session_key;
-            return;
-        }
-    };
+    let (upstream, response) = tokio_tungstenite::connect_async(client_request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let selected = response
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .filter(|selected| {
+            offered.is_some_and(|offered| {
+                offered
+                    .split(',')
+                    .any(|item| item.trim() == selected.as_str())
+            })
+        });
+    Ok((upstream, selected))
+}
+
+async fn bridge_websocket(
+    socket: WebSocket,
+    upstream: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    cancel: CancellationToken,
+    session_key: String,
+) {
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
     {

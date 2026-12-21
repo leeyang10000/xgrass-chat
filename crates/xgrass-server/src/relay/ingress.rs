@@ -1,0 +1,1801 @@
+//! Private business ingress listener (Caddy -> Server). Validates trusted
+//! source CIDR, edge-overwritten SNI/Host proof headers, exact assigned node
+//! domain, strict route policy, double authentication and live access tickets,
+//! then streams the single business request through a paired Host data link.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use futures::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use xgrass_relay_protocol::WsFrame;
+use xgrass_relay_protocol::{
+    classify_target, is_allowed_api_request, is_allowed_app_request, validate_target, DataMessage,
+    ErrorCode, HeaderPairs, RequestKind, RouteClass, TargetError, HEADER_PROOF_HOST,
+    HEADER_PROOF_SNI, RELAY_ACCESS_HEADER,
+};
+
+use crate::relay::access::{AccessContext, AccessError};
+use crate::relay::config::{ip_in_cidrs, label_valid};
+use crate::relay::registry::{DataEvent, DataLink, RelayRegistry};
+use crate::relay::stream::{
+    error_code_to_status, forward_http, parse_app_cookie, path_prefix_from_app_url,
+    RelayHttpRequest, ResponseIntercept, UsageAccum,
+};
+use crate::store::{now_utc, token_digest, ServerStore};
+use crate::ServerState;
+
+pub fn build_ingress_router(state: ServerState) -> Router {
+    let router: Router<ServerState> = Router::new().fallback(ingress_handler);
+    router.with_state(state)
+}
+
+struct IngressAuth {
+    harness_id: String,
+    label: String,
+    public_origin: String,
+}
+
+fn bearer_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty() && token.len() <= 1024).then(|| token.to_string())
+}
+
+fn origin_of(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn referer_origin(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::REFERER)?.to_str().ok()?.trim();
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{}:{port}", parsed.scheme(), host),
+        None => format!("{}://{}", parsed.scheme(), host),
+    })
+}
+
+fn api_origin_allowed(state: &ServerState, origin: &str) -> bool {
+    origin == state.relay.config.web_origin
+        || state.allowed_origins.iter().any(|item| item == origin)
+}
+
+fn app_origin_allowed(state: &ServerState, auth: &IngressAuth, origin: &str) -> bool {
+    origin == state.relay.config.web_origin
+        || origin == auth.public_origin
+        || state.allowed_origins.iter().any(|item| item == origin)
+}
+
+fn is_websocket_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn error_response(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    allow_origin: Option<&str>,
+    extra: Option<serde_json::Value>,
+) -> Response {
+    let mut body = json!({ "code": code, "message": message });
+    if let Some(extra) = extra {
+        if let (Some(map), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                map.insert(key.clone(), (*value).clone());
+            }
+        }
+    }
+    let mut response = (status, axum::Json(body)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Some(origin) = allow_origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            headers.insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(
+                    "content-range, content-length, content-disposition, accept-ranges",
+                ),
+            );
+        }
+    }
+    response
+}
+
+fn access_error_response(err: AccessError, allow_origin: Option<&str>) -> Response {
+    let mut response = (err.status, axum::Json(err.body())).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if err.status == StatusCode::UNAUTHORIZED && err.code == "unauthorized" {
+        headers.insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"xgrass-relay\""),
+        );
+    }
+    if let Some(origin) = allow_origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    response
+}
+
+fn error_code_response(code: ErrorCode, allow_origin: Option<&str>) -> Response {
+    let (status, text) = error_code_to_status(code);
+    error_response(status, text, "relay request failed", allow_origin, None)
+}
+
+async fn relay_row_by_label(
+    store: &ServerStore,
+    label: &str,
+) -> Result<Option<RelayLabelRow>, String> {
+    let row: Option<(
+        String,
+        Option<String>,
+        i8,
+        i8,
+        i64,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT CONVERT(r.harness_id USING utf8mb4), CONVERT(h.owner_account_id USING utf8mb4), r.local_enabled, r.owner_revoked, r.policy_epoch, CONVERT(r.protocol USING utf8mb4), CONVERT(r.label USING utf8mb4) FROM harness_relay r JOIN harnesses h ON h.id = r.harness_id WHERE r.label = ?",
+    )
+    .bind(label)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|_| "lookup relay label failed".to_string())?;
+    Ok(row.map(
+        |(
+            harness_id,
+            owner_account_id,
+            local_enabled,
+            owner_revoked,
+            policy_epoch,
+            protocol,
+            label,
+        )| {
+            RelayLabelRow {
+                harness_id,
+                owner_account_id,
+                local_enabled: local_enabled != 0,
+                owner_revoked: owner_revoked != 0,
+                policy_epoch: policy_epoch.max(0) as u64,
+                protocol,
+                label,
+            }
+        },
+    ))
+}
+
+struct RelayLabelRow {
+    harness_id: String,
+    owner_account_id: Option<String>,
+    local_enabled: bool,
+    owner_revoked: bool,
+    policy_epoch: u64,
+    protocol: Option<String>,
+    label: String,
+}
+
+async fn authenticate_ingress(
+    state: &ServerState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Result<IngressAuth, Response> {
+    let config = &state.relay.config;
+    if !config.enabled {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "relay is disabled",
+            None,
+            None,
+        ));
+    }
+    if !ip_in_cidrs(peer.ip(), &config.trusted_ingress_cidrs) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "untrusted ingress source",
+            None,
+            None,
+        ));
+    }
+    let proof_host = headers
+        .get(HEADER_PROOF_HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let proof_sni = headers
+        .get(HEADER_PROOF_SNI)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim())
+        .unwrap_or("");
+    let host_without_port = if host_header.starts_with('[') {
+        host_header.to_string()
+    } else {
+        host_header.split(':').next().unwrap_or("").to_string()
+    }
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    if proof_host.is_empty()
+        || proof_sni.is_empty()
+        || proof_host != proof_sni
+        || proof_host != host_without_port
+    {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "relay edge host proof mismatch",
+            None,
+            None,
+        ));
+    }
+    let suffix = format!(".{}", config.node_domain_suffix);
+    let Some(label) = proof_host.strip_suffix(&suffix) else {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown node domain",
+            None,
+            None,
+        ));
+    };
+    if label.contains('.') || !label_valid(label) {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown node domain",
+            None,
+            None,
+        ));
+    }
+    let row = match relay_row_by_label(&state.store, label).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return Err(error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "unknown node domain",
+                None,
+                None,
+            ))
+        }
+        Err(_) => {
+            return Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_error",
+                "relay authorisation unavailable",
+                None,
+                None,
+            ))
+        }
+    };
+    if row.label != label
+        || !row.local_enabled
+        || row.owner_revoked
+        || row.protocol.as_deref() != Some(xgrass_relay_protocol::PROTOCOL)
+        || !config.pilot_allows(&row.harness_id)
+    {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown or unauthorised node domain",
+            None,
+            None,
+        ));
+    }
+    let Some(owner_id) = row.owner_account_id.clone() else {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown or unauthorised node domain",
+            None,
+            None,
+        ));
+    };
+    // Owner bans/policy are enforced live on every request.
+    if let Ok(Some(_)) = state
+        .store
+        .active_ban("harness", &row.harness_id, "remote")
+        .await
+    {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown or unauthorised node domain",
+            None,
+            None,
+        ));
+    }
+    if let Ok(Some(_)) = state.store.active_ban("user", &owner_id, "remote").await {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown or unauthorised node domain",
+            None,
+            None,
+        ));
+    }
+    let owner_policy = match state.store.effective_policy(&owner_id).await {
+        Ok(policy) => policy,
+        Err(_) => {
+            return Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_error",
+                "relay authorisation unavailable",
+                None,
+                None,
+            ))
+        }
+    };
+    if owner_policy.source == "denied"
+        || !owner_policy.permissions.allow_host_relay
+        || !owner_policy.permissions.allow_remote_access
+    {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown or unauthorised node domain",
+            None,
+            None,
+        ));
+    }
+    let session = state.relay.current_session(&row.harness_id);
+    match session {
+        Some(session)
+            if session.ready.load(std::sync::atomic::Ordering::SeqCst)
+                && session.policy_epoch == row.policy_epoch
+                && session.generation > 0 =>
+        {
+            let _ = row.policy_epoch;
+        }
+        _ => {
+            return Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "offline",
+                "harness is offline",
+                None,
+                None,
+            ))
+        }
+    }
+    Ok(IngressAuth {
+        public_origin: config.public_origin_for_label(label),
+        harness_id: row.harness_id,
+        label: label.to_string(),
+    })
+}
+
+fn header_pair(name: &str, value: &HeaderValue) -> Option<(String, String)> {
+    let value = value.to_str().ok()?;
+    if name.is_empty() || value.is_empty() || value.len() > 16 * 1024 {
+        return None;
+    }
+    Some((name.to_ascii_lowercase(), value.to_string()))
+}
+
+fn collect_allowed_headers(headers: &HeaderMap, allow: &[&str]) -> HeaderPairs {
+    let mut pairs = Vec::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if allow.iter().any(|item| *item == lower) {
+            if let Some(pair) = header_pair(&lower, value) {
+                pairs.push(pair);
+            }
+        }
+    }
+    pairs
+}
+
+fn parse_cookie_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for value in headers.get_all(header::COOKIE).iter() {
+        let Ok(raw) = value.to_str() else { continue };
+        for piece in raw.split(';') {
+            if let Some((name, value)) = piece.trim().split_once('=') {
+                let name = name.trim();
+                let value = value.trim();
+                if !name.is_empty() && !value.is_empty() && name.len() <= 128 && value.len() <= 1024
+                {
+                    pairs.push((name.to_string(), value.to_string()));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn parse_protocols(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| {
+                    !item.is_empty()
+                        && item.len() <= 128
+                        && item.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+                })
+                .take(16)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn preflight_response(origin: &str, api: bool) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, HEAD, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        if api {
+            HeaderValue::from_static(
+                "authorization, content-type, accept, x-xgrass-relay-access, cache-control, last-event-id, range, if-range, if-none-match, if-modified-since",
+            )
+        } else {
+            HeaderValue::from_static("content-type, accept, range, if-range")
+        },
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    if !api {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn ingress_handler(State(state): State<ServerState>, request: Request) -> Response {
+    let Some(peer) = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0)
+    else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "untrusted ingress source",
+            None,
+            None,
+        );
+    };
+    let auth = match authenticate_ingress(&state, request.headers(), peer).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let method = request.method().clone();
+    let raw_target = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    if let Err(error) = validate_target(&raw_target) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "invalid request target",
+            None,
+            None,
+        );
+    }
+    let route = match classify_target(&raw_target) {
+        Ok((route, _)) => route,
+        Err(TargetError::Forbidden) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "unknown route",
+                None,
+                None,
+            )
+        }
+        Err(TargetError::BadRequest) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "invalid request target",
+                None,
+                None,
+            )
+        }
+    };
+    let origin = origin_of(request.headers());
+    let headers_snapshot = request.headers().clone();
+    let allow_origin = match route {
+        RouteClass::Api => origin
+            .as_deref()
+            .filter(|origin| api_origin_allowed(&state, origin))
+            .map(str::to_string),
+        RouteClass::Apps => origin
+            .as_deref()
+            .filter(|origin| app_origin_allowed(&state, &auth, origin))
+            .map(str::to_string),
+    };
+    if let Some(origin) = origin.as_deref() {
+        let allowed = match route {
+            RouteClass::Api => api_origin_allowed(&state, origin),
+            RouteClass::Apps => app_origin_allowed(&state, &auth, origin),
+        };
+        if !allowed {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "request origin is not allowed",
+                None,
+                None,
+            );
+        }
+    }
+    let is_preflight = method == Method::OPTIONS
+        && headers_snapshot.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    if is_preflight {
+        let allowed = match route {
+            RouteClass::Api => is_allowed_api_request("OPTIONS", &raw_target),
+            RouteClass::Apps => is_allowed_app_request("OPTIONS", &raw_target),
+        };
+        return match allow_origin.as_deref() {
+            Some(origin) if allowed => preflight_response(origin, route == RouteClass::Api),
+            _ => error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "preflight origin or route is not allowed",
+                allow_origin.as_deref(),
+                None,
+            ),
+        };
+    }
+    match route {
+        RouteClass::Api => {
+            handle_api(
+                &state,
+                &auth,
+                request,
+                method,
+                raw_target,
+                origin,
+                allow_origin,
+            )
+            .await
+        }
+        RouteClass::Apps => {
+            handle_apps(
+                &state,
+                &auth,
+                request,
+                method,
+                raw_target,
+                origin,
+                allow_origin,
+            )
+            .await
+        }
+    }
+}
+
+async fn harness_key_id(store: &ServerStore, harness_id: &str, token: &str) -> Option<String> {
+    let digest = token_digest(token);
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT CONVERT(key_id USING utf8mb4) FROM api_keys WHERE harness_id = ? AND token_digest = ? AND revoked_at IS NULL",
+    )
+    .bind(harness_id)
+    .bind(&digest)
+    .fetch_optional(store.pool())
+    .await
+    .ok()?;
+    row.map(|(key_id,)| key_id)
+}
+
+async fn handle_api(
+    state: &ServerState,
+    auth: &IngressAuth,
+    request: Request,
+    method: Method,
+    raw_target: String,
+    origin: Option<String>,
+    allow_origin: Option<String>,
+) -> Response {
+    let method_str = method.as_str().to_uppercase();
+    if !is_allowed_api_request(&method_str, &raw_target) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown API route",
+            allow_origin.as_deref(),
+            None,
+        );
+    }
+    if method_str == "OPTIONS" {
+        return match allow_origin.as_deref() {
+            Some(origin) => preflight_response(origin, true),
+            None => error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "origin is required for preflight",
+                None,
+                None,
+            ),
+        };
+    }
+    let headers = request.headers().clone();
+    let Some(node_token) = bearer_from_headers(&headers) else {
+        let mut response = error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid node API key",
+            allow_origin.as_deref(),
+            None,
+        );
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
+        );
+        return response;
+    };
+    let Some(key_id) = harness_key_id(&state.store, &auth.harness_id, &node_token).await else {
+        let mut response = error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid node API key",
+            allow_origin.as_deref(),
+            None,
+        );
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
+        );
+        return response;
+    };
+    let Some(ticket) = headers
+        .get(RELAY_ACCESS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "relay access ticket is required",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let access = match state
+        .relay
+        .access
+        .validate_token(
+            &state.relay,
+            &state.store,
+            &ticket,
+            &auth.harness_id,
+            Some(&key_id),
+            origin.as_deref(),
+        )
+        .await
+    {
+        Ok(context) => context,
+        Err(err) => return access_error_response(err, allow_origin.as_deref()),
+    };
+    let path = raw_target.split('?').next().unwrap_or(&raw_target);
+    let long_stream = path == "/api/events";
+    let intercept = if method_str == "POST" && path == "/api/apps/open" {
+        ResponseIntercept::AppsOpen {
+            path_prefix_fallback: String::new(),
+        }
+    } else {
+        ResponseIntercept::None
+    };
+    let allowed = [
+        "authorization",
+        "origin",
+        "accept",
+        "content-type",
+        "content-length",
+        "range",
+        "if-range",
+        "if-none-match",
+        "if-modified-since",
+        "cache-control",
+        "last-event-id",
+        "x-xgrass-client",
+    ];
+    // Never forward the relay access ticket or cookies to Host.
+    let forward_pairs = collect_allowed_headers(&headers, &allowed)
+        .into_iter()
+        .filter(|(name, value)| !(name == "origin" && !api_origin_allowed(state, value)))
+        .collect::<HeaderPairs>();
+    let Some(session) = state.relay.current_session(&auth.harness_id) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline",
+            "harness is offline",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let pending = match state.relay.open_request(
+        &session,
+        RequestKind::Http,
+        state.relay.config.open_timeout_ms,
+        long_stream,
+        access.cancel.clone(),
+    ) {
+        Ok(pending) => pending,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::Busy {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                if code == ErrorCode::Busy {
+                    "busy"
+                } else {
+                    code.as_str()
+                },
+                "relay stream limit reached or harness unavailable",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let request_id = pending.request_id.clone();
+    let (link, active) = match pending.wait().await {
+        Ok(pair) => pair,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::OpenTimeout {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else if code == ErrorCode::Busy {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                code.as_str(),
+                "relay open failed",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let body = request.into_body();
+    let relay_request = RelayHttpRequest {
+        access: access.clone(),
+        request_id,
+        harness_id: auth.harness_id.clone(),
+        method: method_str,
+        path_and_query: raw_target.clone(),
+        headers: forward_pairs,
+        long_stream,
+        body,
+    };
+    match forward_http(state.relay.clone(), link, active, relay_request, intercept).await {
+        Ok(mut result) => {
+            filter_headers_in_place(
+                result.response.headers_mut(),
+                ResponseMode::Api,
+                allow_origin.as_deref(),
+                None,
+            );
+            result.response
+        }
+        Err((status, code)) => error_response(
+            status,
+            error_code_to_status(code).1,
+            "relay request failed",
+            allow_origin.as_deref(),
+            None,
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Api,
+    Apps,
+}
+
+fn filter_headers_in_place(
+    headers: &mut HeaderMap,
+    mode: ResponseMode,
+    origin: Option<&str>,
+    app_prefix: Option<&str>,
+) {
+    let keep: &[&str] = match mode {
+        ResponseMode::Api => &[
+            "content-type",
+            "content-length",
+            "content-range",
+            "accept-ranges",
+            "content-disposition",
+            "cache-control",
+            "etag",
+            "last-modified",
+            "vary",
+            "x-content-type-options",
+            "www-authenticate",
+            "location",
+        ],
+        ResponseMode::Apps => &[
+            "content-type",
+            "content-length",
+            "content-range",
+            "accept-ranges",
+            "content-disposition",
+            "cache-control",
+            "etag",
+            "last-modified",
+            "vary",
+            "x-content-type-options",
+            "content-security-policy",
+            "content-security-policy-report-only",
+            "x-frame-options",
+            "cross-origin-resource-policy",
+            "cross-origin-embedder-policy",
+            "referrer-policy",
+            "permissions-policy",
+            "location",
+        ],
+    };
+    let original = headers.clone();
+    let mut filtered = HeaderMap::new();
+    for (name, value) in original.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if keep.contains(&lower.as_str()) {
+            if lower == "location" {
+                if let Ok(raw) = value.to_str() {
+                    if raw.starts_with('/') && !raw.starts_with("//") && !raw.contains('\\') {
+                        filtered.append(name.clone(), value.clone());
+                    }
+                }
+                continue;
+            }
+            filtered.append(name.clone(), value.clone());
+        } else if mode == ResponseMode::Apps && lower == "set-cookie" {
+            if let Ok(raw) = value.to_str() {
+                if let Some(sanitized) = sanitize_set_cookie(raw, app_prefix) {
+                    if let Ok(value) = HeaderValue::from_str(&sanitized) {
+                        filtered.append(header::SET_COOKIE, value);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(origin) = origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            filtered.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            filtered.insert(header::VARY, HeaderValue::from_static("Origin"));
+            if mode == ResponseMode::Api {
+                filtered.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static(
+                        "content-range, content-length, content-disposition, accept-ranges",
+                    ),
+                );
+            }
+        }
+    }
+    *headers = filtered;
+}
+
+fn sanitize_set_cookie(raw: &str, prefix: Option<&str>) -> Option<String> {
+    let mut parts = raw.split(';');
+    let first = parts.next()?.trim();
+    let (name, value) = first.split_once('=')?;
+    let name = name.trim();
+    let value = value.trim();
+    if !name.starts_with("xg_app_") || value.is_empty() || value.len() > 256 {
+        return None;
+    }
+    let mut path: Option<String> = None;
+    let mut same_site: Option<String> = None;
+    let mut partitioned = false;
+    let mut max_age: Option<String> = None;
+    for attr in parts {
+        let attr = attr.trim();
+        let lower = attr.to_ascii_lowercase();
+        if lower == "partitioned" {
+            partitioned = true;
+        } else if let Some((key, val)) = attr.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim();
+            match key.as_str() {
+                "path" => {
+                    if val.starts_with("/apps/") && !val.contains("..") && !val.contains('\\') {
+                        path = Some(val.to_string());
+                    } else {
+                        return None;
+                    }
+                }
+                "samesite" => {
+                    if matches!(val.to_ascii_lowercase().as_str(), "none" | "lax" | "strict") {
+                        same_site = Some(val.to_string());
+                    }
+                }
+                "max-age" => {
+                    if val.chars().all(|c| c.is_ascii_digit()) {
+                        max_age = Some(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let path = path?;
+    if let Some(prefix) = prefix {
+        if path != prefix && !path.starts_with(&format!("{prefix}/")) {
+            return None;
+        }
+    }
+    let mut out = format!("{name}={value}; Path={path}; HttpOnly; Secure");
+    if let Some(same_site) = same_site {
+        out.push_str("; SameSite=");
+        out.push_str(&same_site);
+    } else {
+        out.push_str("; SameSite=None");
+    }
+    if partitioned {
+        out.push_str("; Partitioned");
+    }
+    if let Some(max_age) = max_age {
+        out.push_str("; Max-Age=");
+        out.push_str(&max_age);
+    }
+    if out.len() > 1024 {
+        return None;
+    }
+    Some(out)
+}
+
+async fn handle_apps(
+    state: &ServerState,
+    auth: &IngressAuth,
+    request: Request,
+    method: Method,
+    raw_target: String,
+    origin: Option<String>,
+    allow_origin: Option<String>,
+) -> Response {
+    let method_str = method.as_str().to_uppercase();
+    if !is_allowed_app_request(&method_str, &raw_target) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown app route",
+            allow_origin.as_deref(),
+            None,
+        );
+    }
+    let path = raw_target
+        .split('?')
+        .next()
+        .unwrap_or(&raw_target)
+        .to_string();
+    if method_str == "OPTIONS" {
+        return match allow_origin.as_deref() {
+            Some(origin) => preflight_response(origin, false),
+            None => error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "origin is required for preflight",
+                None,
+                None,
+            ),
+        };
+    }
+    if method_str == "POST" && path == "/apps/__launch/exchange" {
+        return handle_apps_exchange(state, auth, request, raw_target, origin, allow_origin).await;
+    }
+    // All other apps requests authenticate via a bound xg_app_* cookie.
+    let cookies = parse_cookie_pairs(request.headers());
+    let mut matched: Option<(AccessContext, Vec<String>)> = None;
+    for (name, value) in &cookies {
+        if !name.starts_with("xg_app_") {
+            continue;
+        }
+        let Some(binding) = state.relay.access.lookup_app_cookie(value) else {
+            continue;
+        };
+        if binding.harness_id != auth.harness_id {
+            continue;
+        }
+        if path != binding.path_prefix && !path.starts_with(&format!("{}/", binding.path_prefix)) {
+            continue;
+        }
+        let context = match state
+            .relay
+            .access
+            .validate_by_id(&state.relay, &state.store, &binding.access_id)
+            .await
+        {
+            Ok(context) => context,
+            Err(err) => return access_error_response(err, allow_origin.as_deref()),
+        };
+        if context.harness_id != auth.harness_id {
+            continue;
+        }
+        // Collect every cookie bound to the same access session and prefix.
+        let mut pairs = Vec::new();
+        for (candidate_name, candidate_value) in &cookies {
+            if !candidate_name.starts_with("xg_app_") {
+                continue;
+            }
+            if let Some(candidate_binding) = state.relay.access.lookup_app_cookie(candidate_value) {
+                if candidate_binding.access_id == context.access_id
+                    && candidate_binding.harness_id == auth.harness_id
+                    && (path == candidate_binding.path_prefix
+                        || path.starts_with(&format!("{}/", candidate_binding.path_prefix)))
+                {
+                    pairs.push(format!("{candidate_name}={candidate_value}"));
+                }
+            }
+        }
+        matched = Some((context, pairs));
+        break;
+    }
+    let Some((access, cookie_pairs)) = matched else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "app_session_required",
+            "open the app from the host to obtain an app session",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let headers = request.headers().clone();
+    if is_websocket_request(&headers) {
+        return handle_app_ws(
+            state,
+            auth,
+            request,
+            raw_target,
+            origin,
+            allow_origin,
+            access,
+            cookie_pairs.join("; "),
+        )
+        .await;
+    }
+    let referer = referer_origin(&headers);
+    if let Some(origin) = origin.as_deref() {
+        if !app_origin_allowed(state, auth, origin) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app origin is not allowed",
+                None,
+                None,
+            );
+        }
+    } else if matches!(method_str.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        let ok = referer
+            .as_deref()
+            .is_some_and(|value| app_origin_allowed(state, auth, value));
+        if !ok {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app request origin cannot be verified",
+                allow_origin.as_deref(),
+                None,
+            );
+        }
+    } else if let Some(referer) = referer.as_deref() {
+        if !app_origin_allowed(state, auth, referer) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_app_origin",
+                "app referer is not allowed",
+                None,
+                None,
+            );
+        }
+    }
+    let mut allowed_headers: HeaderPairs = Vec::new();
+    allowed_headers.push(("cookie".into(), cookie_pairs.join("; ")));
+    if let Some(origin) = origin.as_ref() {
+        allowed_headers.push(("origin".into(), origin.clone()));
+    }
+    if let Some(referer) = referer.as_ref() {
+        allowed_headers.push(("referer".into(), referer.clone()));
+    }
+    allowed_headers.extend(collect_allowed_headers(
+        &headers,
+        &[
+            "accept",
+            "content-type",
+            "content-length",
+            "range",
+            "if-range",
+            "if-none-match",
+            "if-modified-since",
+            "cache-control",
+            "x-xgrass-client",
+        ],
+    ));
+    let Some(session) = state.relay.current_session(&auth.harness_id) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline",
+            "harness is offline",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let pending = match state.relay.open_request(
+        &session,
+        RequestKind::Http,
+        state.relay.config.open_timeout_ms,
+        false,
+        access.cancel.clone(),
+    ) {
+        Ok(pending) => pending,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::Busy {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                code.as_str(),
+                "relay stream limit reached",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let request_id = pending.request_id.clone();
+    let (link, active) = match pending.wait().await {
+        Ok(pair) => pair,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::OpenTimeout {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                code.as_str(),
+                "relay open failed",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let relay_request = RelayHttpRequest {
+        access,
+        request_id,
+        harness_id: auth.harness_id.clone(),
+        method: method_str,
+        path_and_query: raw_target,
+        headers: allowed_headers,
+        long_stream: false,
+        body: request.into_body(),
+    };
+    match forward_http(
+        state.relay.clone(),
+        link,
+        active,
+        relay_request,
+        ResponseIntercept::None,
+    )
+    .await
+    {
+        Ok(mut result) => {
+            filter_headers_in_place(
+                result.response.headers_mut(),
+                ResponseMode::Apps,
+                allow_origin.as_deref(),
+                None,
+            );
+            result.response
+        }
+        Err((status, code)) => error_response(
+            status,
+            error_code_to_status(code).1,
+            "relay request failed",
+            allow_origin.as_deref(),
+            None,
+        ),
+    }
+}
+
+async fn handle_apps_exchange(
+    state: &ServerState,
+    auth: &IngressAuth,
+    request: Request,
+    raw_target: String,
+    _origin: Option<String>,
+    allow_origin: Option<String>,
+) -> Response {
+    let headers = request.headers().clone();
+    let body = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_launch",
+                "launch exchange body is too large or unreadable",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_launch",
+                "launch exchange body is not valid JSON",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let Some(ticket) = parsed
+        .get("ticket")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_launch",
+            "launch ticket is required",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let parent_origin = parsed
+        .get("parent_origin")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if parent_origin.is_empty()
+        || !(parent_origin == state.relay.config.web_origin
+            || parent_origin == auth.public_origin
+            || state
+                .allowed_origins
+                .iter()
+                .any(|item| item == parent_origin))
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_launch_origin",
+            "launch parent origin is not allowed",
+            allow_origin.as_deref(),
+            None,
+        );
+    }
+    let Some(binding) = state.relay.access.consume_app_ticket(ticket) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_launch_ticket",
+            "launch ticket is invalid, expired, or already used",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    if binding.harness_id != auth.harness_id {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_launch_origin",
+            "launch ticket belongs to another node",
+            allow_origin.as_deref(),
+            None,
+        );
+    }
+    let access = match state
+        .relay
+        .access
+        .validate_by_id(&state.relay, &state.store, &binding.access_id)
+        .await
+    {
+        Ok(context) => context,
+        Err(err) => return access_error_response(err, allow_origin.as_deref()),
+    };
+    if access.harness_id != auth.harness_id {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_launch_origin",
+            "launch ticket access session belongs to another node",
+            allow_origin.as_deref(),
+            None,
+        );
+    }
+    let Some(session) = state.relay.current_session(&auth.harness_id) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline",
+            "harness is offline",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let pending = match state.relay.open_request(
+        &session,
+        RequestKind::Http,
+        state.relay.config.open_timeout_ms,
+        false,
+        access.cancel.clone(),
+    ) {
+        Ok(pending) => pending,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::Busy {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                code.as_str(),
+                "relay stream limit reached",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let request_id = pending.request_id.clone();
+    let (link, active) = match pending.wait().await {
+        Ok(pair) => pair,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::OpenTimeout {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                code.as_str(),
+                "relay open failed",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let mut allowed_headers: HeaderPairs = vec![
+        ("content-type".into(), "application/json".into()),
+        ("accept".into(), "application/json".into()),
+    ];
+    if let Some(origin) = origin_of(&headers) {
+        allowed_headers.push(("origin".into(), origin));
+    }
+    allowed_headers.extend(collect_allowed_headers(
+        &headers,
+        &["referer", "x-xgrass-client"],
+    ));
+    let relay_request = RelayHttpRequest {
+        access,
+        request_id,
+        harness_id: auth.harness_id.clone(),
+        method: "POST".into(),
+        path_and_query: raw_target,
+        headers: allowed_headers,
+        long_stream: false,
+        body: Body::from(body),
+    };
+    match forward_http(
+        state.relay.clone(),
+        link,
+        active,
+        relay_request,
+        ResponseIntercept::AppsExchange {
+            path_prefix: binding.path_prefix.clone(),
+        },
+    )
+    .await
+    {
+        Ok(mut result) => {
+            filter_headers_in_place(
+                result.response.headers_mut(),
+                ResponseMode::Apps,
+                allow_origin.as_deref(),
+                Some(&binding.path_prefix),
+            );
+            result.response
+        }
+        Err((status, code)) => error_response(
+            status,
+            error_code_to_status(code).1,
+            "relay request failed",
+            allow_origin.as_deref(),
+            None,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_app_ws(
+    state: &ServerState,
+    auth: &IngressAuth,
+    request: Request,
+    raw_target: String,
+    origin: Option<String>,
+    allow_origin: Option<String>,
+    access: AccessContext,
+    cookie_header: String,
+) -> Response {
+    let Some(origin) = origin else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_app_origin",
+            "app WebSocket requires an allowed Origin",
+            None,
+            None,
+        );
+    };
+    if !app_origin_allowed(state, auth, &origin) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_app_origin",
+            "app WebSocket origin is not allowed",
+            None,
+            None,
+        );
+    }
+    let protocols = parse_protocols(request.headers());
+    let (mut parts, _body) = request.into_parts();
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, state).await {
+        Ok(upgrade) => upgrade,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_websocket",
+                "invalid WebSocket upgrade request",
+                None,
+                None,
+            )
+        }
+    };
+    let Some(session) = state.relay.current_session(&auth.harness_id) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline",
+            "harness is offline",
+            allow_origin.as_deref(),
+            None,
+        );
+    };
+    let pending = match state.relay.open_request(
+        &session,
+        RequestKind::AppWs,
+        state.relay.config.open_timeout_ms,
+        true,
+        access.cancel.clone(),
+    ) {
+        Ok(pending) => pending,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::Busy {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                code.as_str(),
+                "relay stream limit reached",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let request_id = pending.request_id.clone();
+    let (mut link, active) = match pending.wait().await {
+        Ok(pair) => pair,
+        Err(code) => {
+            return error_response(
+                if code == ErrorCode::OpenTimeout {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                code.as_str(),
+                "relay open failed",
+                allow_origin.as_deref(),
+                None,
+            )
+        }
+    };
+    let open = DataMessage::WsOpen {
+        request_id: request_id.clone(),
+        path_and_query: raw_target,
+        origin: Some(origin),
+        cookie: Some(cookie_header),
+        protocols: protocols.clone(),
+    };
+    if let Err(code) = link.send_message(&open).await {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            code.as_str(),
+            "app WebSocket open failed",
+            allow_origin.as_deref(),
+            None,
+        );
+    }
+    let deadline = Duration::from_millis(state.relay.config.first_response_ms.max(1000));
+    let accepted = tokio::select! {
+        biased;
+        _ = active.cancel.cancelled() => Err(ErrorCode::Cancelled),
+        next = tokio::time::timeout(deadline, link.recv()) => match next {
+            Ok(Some(DataEvent::Text(DataMessage::WsAccept { request_id: got, subprotocol }))) if got == request_id => {
+                if let Some(selected) = &subprotocol {
+                    if !protocols.iter().any(|item| item == selected) {
+                        Err(ErrorCode::BadRequest)
+                    } else {
+                        Ok(Some(selected.clone()))
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            Ok(Some(DataEvent::Text(DataMessage::WsReject { code, .. }))) => Err(code),
+            Ok(Some(DataEvent::Text(DataMessage::Error { code, .. }))) => Err(code),
+            Ok(Some(DataEvent::Text(DataMessage::Cancel { .. }))) => Err(ErrorCode::Cancelled),
+            Ok(Some(DataEvent::Text(_))) => Err(ErrorCode::UpstreamFailed),
+            Ok(Some(DataEvent::Binary(_))) | Ok(Some(DataEvent::Closed)) | Ok(None) => Err(ErrorCode::UpstreamFailed),
+            Err(_) => Err(ErrorCode::Timeout),
+        }
+    };
+    let selected = match accepted {
+        Ok(selected) => selected,
+        Err(code) => {
+            link.cancel.cancel();
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                code.as_str(),
+                "app WebSocket upgrade rejected",
+                allow_origin.as_deref(),
+                None,
+            );
+        }
+    };
+    let registry = state.relay.clone();
+    let access_for_task = access.clone();
+    let upgrade = match selected {
+        Some(protocol) => upgrade.protocols([protocol]),
+        None => upgrade,
+    };
+    upgrade.on_upgrade(move |socket| async move {
+        app_ws_bridge(socket, link, active, request_id, registry, access_for_task).await;
+    })
+}
+
+async fn app_ws_bridge(
+    socket: WebSocket,
+    link: DataLink,
+    active: crate::relay::registry::ActiveStream,
+    request_id: String,
+    registry: Arc<RelayRegistry>,
+    access: AccessContext,
+) {
+    let _ = request_id;
+    let (mut sink, mut stream) = socket.split();
+    let (sink_tx, mut sink_rx) = mpsc::channel::<Message>(8);
+    let cancel = CancellationToken::new();
+    let writer_cancel = cancel.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = writer_cancel.cancelled() => break,
+                msg = sink_rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    if sink.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = sink.close().await;
+    });
+    let DataLink {
+        tx,
+        mut rx,
+        cancel: data_cancel,
+    } = link;
+    let usage = Arc::new(UsageAccum {
+        upload: std::sync::atomic::AtomicU64::new(0),
+        download: std::sync::atomic::AtomicU64::new(0),
+        requests: std::sync::atomic::AtomicU64::new(1),
+    });
+    let browser_to_host = {
+        let tx = tx.clone();
+        let sink_tx = sink_tx.clone();
+        let cancel = cancel.clone();
+        let data_cancel = data_cancel.clone();
+        let usage = usage.clone();
+        tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = data_cancel.cancelled() => break,
+                    msg = stream.next() => msg,
+                };
+                let Some(Ok(msg)) = msg else { break };
+                match msg {
+                    Message::Text(text) => {
+                        let payload = text.as_str().as_bytes().to_vec();
+                        let len = payload.len() as u64;
+                        let frame = match WsFrame::Text(text.as_str().to_string()).encode() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            result = tx.send(crate::relay::registry::DataWire::Binary(frame)) => result,
+                        };
+                        if sent.is_err() {
+                            break;
+                        }
+                        usage
+                            .upload
+                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Message::Binary(bytes) => {
+                        let payload = bytes.to_vec();
+                        let len = payload.len() as u64;
+                        let frame = match WsFrame::Binary(payload).encode() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            result = tx.send(crate::relay::registry::DataWire::Binary(frame)) => result,
+                        };
+                        if sent.is_err() {
+                            break;
+                        }
+                        usage
+                            .upload
+                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Message::Ping(payload) => {
+                        let _ = sink_tx.try_send(Message::Pong(payload));
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(frame) => {
+                        let (code, reason) = frame
+                            .map(|f| (f.code, f.reason.to_string()))
+                            .unwrap_or((1000, String::new()));
+                        if let Ok(bytes) = (WsFrame::Close { code, reason }).encode() {
+                            let _ = tx
+                                .send(crate::relay::registry::DataWire::Binary(bytes))
+                                .await;
+                        }
+                        break;
+                    }
+                }
+            }
+            cancel.cancel();
+        })
+    };
+    let host_to_browser = {
+        let cancel = cancel.clone();
+        let data_cancel = data_cancel.clone();
+        let usage = usage.clone();
+        let sink_tx = sink_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = data_cancel.cancelled() => break,
+                    _ = active.cancel.cancelled() => break,
+                    event = rx.recv() => event,
+                };
+                match event {
+                    Some(DataEvent::Binary(bytes)) => {
+                        let Ok(frame) = WsFrame::decode(&bytes) else {
+                            break;
+                        };
+                        let (message, len) = match frame {
+                            WsFrame::Text(text) => {
+                                let len = text.len() as u64;
+                                (Message::Text(text.into()), len)
+                            }
+                            WsFrame::Binary(payload) => {
+                                let len = payload.len() as u64;
+                                (Message::Binary(payload.into()), len)
+                            }
+                            WsFrame::Close { code, reason } => {
+                                let _ = sink_tx
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code,
+                                        reason: reason.into(),
+                                    })))
+                                    .await;
+                                break;
+                            }
+                        };
+                        if sink_tx.send(message).await.is_err() {
+                            break;
+                        }
+                        usage
+                            .download
+                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some(DataEvent::Text(DataMessage::Error { .. }))
+                    | Some(DataEvent::Text(DataMessage::Cancel { .. }))
+                    | Some(DataEvent::Closed)
+                    | None => break,
+                    Some(DataEvent::Text(_)) => {}
+                }
+            }
+            cancel.cancel();
+        })
+    };
+    drop(sink_tx);
+    drop(tx);
+    let _ = browser_to_host.await;
+    let _ = host_to_browser.await;
+    cancel.cancel();
+    data_cancel.cancel();
+    let _ = writer.await;
+    let upload = usage.upload.load(std::sync::atomic::Ordering::Relaxed);
+    let download = usage.download.load(std::sync::atomic::Ordering::Relaxed);
+    registry
+        .usage
+        .record(
+            &access.user_id,
+            &access.harness_id,
+            Some(&access.client_id),
+            upload,
+            download,
+            1,
+        )
+        .await;
+}

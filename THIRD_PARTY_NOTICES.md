@@ -1,12 +1,5 @@
 # Third-party notices
 
-## FRP (fatedier/frp) v0.72.1 — Apache License 2.0
-
-Optional `frpc`/`frps` binaries are fetched by `scripts/fetch-frp.mjs` from
-official GitHub releases with pinned SHA-256 checksums. `frps` is deployed only
-with `xgrass-server`; `frpc` is managed by `xgrass-host` when a tunnel config is
-issued by the control plane.
-
 ## Cua Driver (MIT)
 
 The desktop-control sidecar is an unmodified build of

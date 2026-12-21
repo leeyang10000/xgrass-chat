@@ -1,0 +1,8 @@
+{
+  "type": "ws_open",
+  "request_id": "req_0123456789abcdef0123456789abcdef",
+  "path_and_query": "/apps/release/demo/terminal?ptyAccess=FAKE",
+  "origin": "https://xgrass-example.nodes.example.com",
+  "cookie": "xg_app_FAKE=as_FAKE",
+  "protocols": ["xterm", "binary"]
+}

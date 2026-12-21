@@ -12,7 +12,13 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
+import { Route as AppAuditRouteImport } from './routes/_app/audit'
+import { Route as AppBansRouteImport } from './routes/_app/bans'
 import { Route as AppInvitesRouteImport } from './routes/_app/invites'
+import { Route as AppPoliciesRouteImport } from './routes/_app/policies'
+import { Route as AppRelayDevicesRouteImport } from './routes/_app/relay-devices'
+import { Route as AppRelaySessionsRouteImport } from './routes/_app/relay-sessions'
+import { Route as AppUsageRouteImport } from './routes/_app/usage'
 import { Route as AppUsersRouteImport } from './routes/_app/users'
 
 const AppRoute = AppRouteImport.update({
@@ -29,9 +35,39 @@ const AppIndexRoute = AppIndexRouteImport.update({
   path: '/',
   getParentRoute: () => AppRoute,
 } as any)
+const AppAuditRoute = AppAuditRouteImport.update({
+  id: '/audit',
+  path: '/audit',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppBansRoute = AppBansRouteImport.update({
+  id: '/bans',
+  path: '/bans',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppInvitesRoute = AppInvitesRouteImport.update({
   id: '/invites',
   path: '/invites',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppPoliciesRoute = AppPoliciesRouteImport.update({
+  id: '/policies',
+  path: '/policies',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppRelayDevicesRoute = AppRelayDevicesRouteImport.update({
+  id: '/relay-devices',
+  path: '/relay-devices',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppRelaySessionsRoute = AppRelaySessionsRouteImport.update({
+  id: '/relay-sessions',
+  path: '/relay-sessions',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppUsageRoute = AppUsageRouteImport.update({
+  id: '/usage',
+  path: '/usage',
   getParentRoute: () => AppRoute,
 } as any)
 const AppUsersRoute = AppUsersRouteImport.update({
@@ -43,12 +79,24 @@ const AppUsersRoute = AppUsersRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/login': typeof LoginRoute
+  '/audit': typeof AppAuditRoute
+  '/bans': typeof AppBansRoute
   '/invites': typeof AppInvitesRoute
+  '/policies': typeof AppPoliciesRoute
+  '/relay-devices': typeof AppRelayDevicesRoute
+  '/relay-sessions': typeof AppRelaySessionsRoute
+  '/usage': typeof AppUsageRoute
   '/users': typeof AppUsersRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
+  '/audit': typeof AppAuditRoute
+  '/bans': typeof AppBansRoute
   '/invites': typeof AppInvitesRoute
+  '/policies': typeof AppPoliciesRoute
+  '/relay-devices': typeof AppRelayDevicesRoute
+  '/relay-sessions': typeof AppRelaySessionsRoute
+  '/usage': typeof AppUsageRoute
   '/users': typeof AppUsersRoute
   '/': typeof AppIndexRoute
 }
@@ -56,17 +104,54 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/login': typeof LoginRoute
+  '/_app/audit': typeof AppAuditRoute
+  '/_app/bans': typeof AppBansRoute
   '/_app/invites': typeof AppInvitesRoute
+  '/_app/policies': typeof AppPoliciesRoute
+  '/_app/relay-devices': typeof AppRelayDevicesRoute
+  '/_app/relay-sessions': typeof AppRelaySessionsRoute
+  '/_app/usage': typeof AppUsageRoute
   '/_app/users': typeof AppUsersRoute
   '/_app/': typeof AppIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/login' | '/invites' | '/users'
+  fullPaths:
+    | '/'
+    | '/login'
+    | '/audit'
+    | '/bans'
+    | '/invites'
+    | '/policies'
+    | '/relay-devices'
+    | '/relay-sessions'
+    | '/usage'
+    | '/users'
   fileRoutesByTo: FileRoutesByTo
-  to: '/login' | '/invites' | '/users' | '/'
+  to:
+    | '/login'
+    | '/audit'
+    | '/bans'
+    | '/invites'
+    | '/policies'
+    | '/relay-devices'
+    | '/relay-sessions'
+    | '/usage'
+    | '/users'
+    | '/'
   id:
-    '__root__' | '/_app' | '/login' | '/_app/invites' | '/_app/users' | '/_app/'
+    | '__root__'
+    | '/_app'
+    | '/login'
+    | '/_app/audit'
+    | '/_app/bans'
+    | '/_app/invites'
+    | '/_app/policies'
+    | '/_app/relay-devices'
+    | '/_app/relay-sessions'
+    | '/_app/usage'
+    | '/_app/users'
+    | '/_app/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -97,11 +182,53 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppIndexRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/audit': {
+      id: '/_app/audit'
+      path: '/audit'
+      fullPath: '/audit'
+      preLoaderRoute: typeof AppAuditRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/bans': {
+      id: '/_app/bans'
+      path: '/bans'
+      fullPath: '/bans'
+      preLoaderRoute: typeof AppBansRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/invites': {
       id: '/_app/invites'
       path: '/invites'
       fullPath: '/invites'
       preLoaderRoute: typeof AppInvitesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/policies': {
+      id: '/_app/policies'
+      path: '/policies'
+      fullPath: '/policies'
+      preLoaderRoute: typeof AppPoliciesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/relay-devices': {
+      id: '/_app/relay-devices'
+      path: '/relay-devices'
+      fullPath: '/relay-devices'
+      preLoaderRoute: typeof AppRelayDevicesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/relay-sessions': {
+      id: '/_app/relay-sessions'
+      path: '/relay-sessions'
+      fullPath: '/relay-sessions'
+      preLoaderRoute: typeof AppRelaySessionsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/usage': {
+      id: '/_app/usage'
+      path: '/usage'
+      fullPath: '/usage'
+      preLoaderRoute: typeof AppUsageRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/users': {
@@ -115,13 +242,25 @@ declare module '@tanstack/react-router' {
 }
 
 interface AppRouteChildren {
+  AppAuditRoute: typeof AppAuditRoute
+  AppBansRoute: typeof AppBansRoute
   AppInvitesRoute: typeof AppInvitesRoute
+  AppPoliciesRoute: typeof AppPoliciesRoute
+  AppRelayDevicesRoute: typeof AppRelayDevicesRoute
+  AppRelaySessionsRoute: typeof AppRelaySessionsRoute
+  AppUsageRoute: typeof AppUsageRoute
   AppUsersRoute: typeof AppUsersRoute
   AppIndexRoute: typeof AppIndexRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
+  AppAuditRoute: AppAuditRoute,
+  AppBansRoute: AppBansRoute,
   AppInvitesRoute: AppInvitesRoute,
+  AppPoliciesRoute: AppPoliciesRoute,
+  AppRelayDevicesRoute: AppRelayDevicesRoute,
+  AppRelaySessionsRoute: AppRelaySessionsRoute,
+  AppUsageRoute: AppUsageRoute,
   AppUsersRoute: AppUsersRoute,
   AppIndexRoute: AppIndexRoute,
 }

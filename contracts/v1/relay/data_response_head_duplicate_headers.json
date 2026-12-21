@@ -1,0 +1,11 @@
+{
+  "type": "response_head",
+  "request_id": "req_0123456789abcdef0123456789abcdef",
+  "status": 200,
+  "headers": [
+    ["content-type", "text/event-stream; charset=utf-8"],
+    ["cache-control", "no-store"],
+    ["set-cookie", "xg_app_FAKE=as_FAKE; Path=/apps/release/demo; HttpOnly; SameSite=None; Partitioned"],
+    ["set-cookie", "xg_app_FAKE2=as_FAKE2; Path=/apps/release/demo; HttpOnly; SameSite=None; Partitioned"]
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "type": "open",
+  "request_id": "req_0123456789abcdef0123456789abcdef",
+  "kind": "http",
+  "grant": "grant_FAKE_one_time_placeholder_0123456789abcdef",
+  "deadline_ms": 10000
+}

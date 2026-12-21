@@ -41,6 +41,7 @@ jobs:
         run: |
           cargo test -p xgrass-app
           cargo test -p xgrass-core
+          cargo test -p xgrass-relay-protocol
           cargo test --locked -p xgrass-host
           cargo test --locked -p xgrass-server
           cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
@@ -103,7 +104,6 @@ jobs:
           }
           require_case "server store" "store::tests::mysql_master_key_lifecycle" "$server_list"
           require_case "server login" "store::tests::mysql_user_login_enrolls_and_auto_claims_keys" "$server_list"
-          require_case "server frp" "frp::tests::mysql_frp_plugin" "$server_list"
           require_case "server api" "mysql_accounts_sync_claim_pat_frp_and_spa_separation" "$server_list"
           require_case "host sync" "mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart" "$host_list"
           require_case "host login" "mysql_host_login_server_auto_claims_without_enroll_code" "$host_list"
@@ -144,7 +144,10 @@ jobs:
       - run: pnpm --dir ui build
       - run: pnpm --dir ui test
       - run: pnpm --dir admin install --frozen-lockfile
+      - run: pnpm --dir admin lint
+      - run: pnpm --dir admin test
       - run: pnpm --dir admin build
+      - run: node --test scripts/prepare-sidecar.test.mjs
       - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs
 
   android:
@@ -202,13 +205,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node (FRP downloader tests + compose assertions)
+      - name: Set up Node (compose assertions)
         uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Test FRP downloader
-        run: node --test scripts/fetch-frp.test.mjs
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -230,24 +230,7 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Build xgrass-frps (linux/amd64, loaded locally)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.frps
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: xgrass-local/xgrass-frps:test
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=xgrass-frps
-          cache-to: type=gha,mode=max,scope=xgrass-frps
-          provenance: false
-          sbom: false
-
-      - name: Docker smoke (loaded server + frps images only)
+      - name: Docker smoke (loaded server image only)
         env:
           IMAGE_PREFIX: xgrass-local
           IMAGE_TAG: test

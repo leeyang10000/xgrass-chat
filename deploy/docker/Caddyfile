@@ -1,12 +1,10 @@
 # Smoke-only Caddy entrypoint (NOT used in production; production copies only
 # Caddyfile.site/Caddyfile.nodes to the shared edge sites directory and adds
 # the global on_demand_tls option in the shared-host review).
-# The existing Harness smoke client uses --network container:<caddy> and
-# http://localhost, which proxies only /v1/* to CHAT_UPSTREAM.
 
 {
 	on_demand_tls {
-		ask {$CHAT_FRP_ASK_URL:http://127.0.0.1:3100/internal/caddy/ask}
+		ask {$CHAT_RELAY_ASK_URL:http://127.0.0.1:3100/internal/caddy/ask}
 	}
 }
 

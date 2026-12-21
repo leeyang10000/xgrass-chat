@@ -1,9 +1,10 @@
-# Xgrass Web FRP node site fragment (independent, rollbackable).
+# Xgrass native relay node site fragment (independent, rollbackable).
 # Requires the shared Caddy global option:
-#   { on_demand_tls { ask {$CHAT_FRP_ASK_URL:http://127.0.0.1:3100/internal/caddy/ask} } }
-# The ask endpoint only approves certificate issuance for assigned/authorised
-# exact node domains. Every proxied request is separately authorised through
-# forward_auth (SNI+Host match, path allow-list, active readiness lease).
+#   { on_demand_tls { ask {$CHAT_RELAY_ASK_URL:http://127.0.0.1:3100/internal/caddy/ask} } }
+# The ask endpoint only approves certificate issuance for exact assigned,
+# authorised and in-pilot node domains. Every proxied request is validated by
+# the Server private business ingress (127.0.0.1:3101) which re-checks SNI/Host
+# proof headers, route policy and live access sessions.
 *.nodes.example.com {
 	tls {
 		on_demand
@@ -15,32 +16,30 @@
 
 	route {
 		# Management, health, control-plane API, internal probe and unknown
-		# paths never enter the tunnel listener.
+		# paths never enter the private business ingress.
 		respond @blocked 404
 
-		forward_auth {$CHAT_UPSTREAM:127.0.0.1:3100} {
-			uri /internal/edge/authorize
+		# API: strip account cookies/CSRF, overwrite proof headers, never add
+		# node credentials. Server handles OPTIONS preflight and strips the
+		# relay access header before Host sees it.
+		reverse_proxy @api {$CHAT_RELAY_UPSTREAM:127.0.0.1:3101} {
 			header_up Host {http.request.host}
-			header_up X-Xgrass-Host {http.request.host}
-			header_up X-Xgrass-Sni {http.request.tls.server_name}
-			header_up X-Xgrass-Original-Uri {http.request.uri}
-			header_up X-Xgrass-Original-Method {http.request.method}
-			header_up -Cookie
-		}
-
-		# Account cookies and CSRF tokens must not enter the node tunnel on
-		# /api. Apps iframe cookies stay path-scoped on /apps.
-		reverse_proxy @api {$CHAT_FRP_VHOST_UPSTREAM:127.0.0.1:18080} {
-			header_up Host {http.request.host}
-			flush_interval -1
+			header_up X-Xgrass-Relay-Host {http.request.host}
+			header_up X-Xgrass-Relay-Sni {http.request.tls.server_name}
 			header_up -Cookie
 			header_up -X-Csrf-Token
+			header_up -X-Xgrass-Relay-Internal
 		}
 
-		reverse_proxy @apps {$CHAT_FRP_VHOST_UPSTREAM:127.0.0.1:18080} {
+		# Apps: keep xg_app_* cookies for the Server allow-list; never inject
+		# internal markers. Caddy automatically flushes text/event-stream
+		# responses; no blind flush_interval -1 is used.
+		reverse_proxy @apps {$CHAT_RELAY_UPSTREAM:127.0.0.1:3101} {
 			header_up Host {http.request.host}
-			flush_interval -1
+			header_up X-Xgrass-Relay-Host {http.request.host}
+			header_up X-Xgrass-Relay-Sni {http.request.tls.server_name}
 			header_up -X-Csrf-Token
+			header_up -X-Xgrass-Relay-Internal
 		}
 
 		respond 404

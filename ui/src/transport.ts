@@ -42,8 +42,11 @@ import {
 } from "./connection.ts";
 import {
   HarnessError,
+  clearRelayAccess,
+  ensureRelayAccess,
   requestJson,
   subscribeHarnessEvents,
+  type RelayAccessBinding,
   type SseStatus,
   type SubscribeSseOptions,
 } from "./harnessClient.ts";
@@ -56,9 +59,12 @@ import * as desktop from "./desktopBridge.ts";
 import type {
   NodeKeyCreateResponse,
   NodeKeyListResponse,
-  NodeFrpStatus,
   NodeKeyResponse,
+  NodeRelayStatus,
   NodeStatusResponse,
+  RelayPolicyView,
+  RelaySession,
+  RelaySessionRenewal,
 } from "./serverClient.ts";
 
 const isTauri = desktop.isTauri;
@@ -125,6 +131,10 @@ export interface ConfigureNodeInput {
   skipMetaVerify?: boolean;
   /** Pinned self-signed certificate PEM for a LAN origin (desktop only). */
   trustedCa?: string | null;
+  /** Key id bound to a Server relay access session (never in URLs). */
+  keyId?: string | null;
+  /** Server API base used only for short-lived relay access tickets. */
+  relayApiBase?: string | null;
 }
 
 export interface NodeMetaResult {
@@ -198,9 +208,14 @@ export async function probeNodeMeta(
   token: string,
   signal?: AbortSignal,
   trustedCa?: string | null,
+  relayBinding?: RelayAccessBinding | null,
 ): Promise<{ meta: NodeMetaResult; metaUrl: string }> {
   const normalized = normalizeNodeOrigin(origin);
   const url = `${normalized}/api/meta`;
+  let relayAccess: string | null = null;
+  if (relayBinding) {
+    relayAccess = await ensureRelayAccess(relayBinding);
+  }
   if (desktop.isTauri && trustedCa?.trim()) {
     if (signal?.aborted) {
       throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
@@ -245,6 +260,7 @@ export async function probeNodeMeta(
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${token}`,
+        ...(relayAccess ? { "X-Xgrass-Relay-Access": relayAccess } : {}),
       },
       credentials: "omit",
       redirect: "error",
@@ -324,7 +340,7 @@ export const transport = {
    */
   async configureNode(input: ConfigureNodeInput): Promise<NodeConnection> {
     const origin = normalizeNodeOrigin(input.origin);
-    if (input.source === "frp" && !isTrustedNodeOrigin(origin)) {
+    if (input.source === "relay" && !isTrustedNodeOrigin(origin)) {
       throw new HarnessError("节点地址不在受信任的部署范围内", {
         code: "untrusted_origin",
       });
@@ -336,7 +352,21 @@ export const transport = {
     const tokenKind = input.tokenKind ?? "api";
     let meta: NodeMetaResult | null = null;
     if (!input.skipMetaVerify && tokenKind === "api") {
-      const probed = await probeNodeMeta(origin, token, undefined, input.trustedCa);
+      const relayBinding: RelayAccessBinding | null =
+        input.source === "relay"
+          ? {
+              origin,
+              harnessId: input.harnessId ?? "",
+              keyId: input.keyId ?? "",
+              relayApiBase: input.relayApiBase,
+            }
+          : null;
+      if (input.source === "relay" && (!relayBinding?.harnessId || !relayBinding.keyId)) {
+        throw new HarnessError("relay binding requires harness and key identity", {
+          code: "relay_binding_required",
+        });
+      }
+      const probed = await probeNodeMeta(origin, token, undefined, input.trustedCa, relayBinding);
       meta = probed.meta;
       if (input.harnessId && meta.harness_id !== input.harnessId) {
         throw new HarnessError(
@@ -367,12 +397,16 @@ export const transport = {
       manageToken: input.manageToken ?? null,
       source: input.source ?? (input.local ? "sidecar" : "manual"),
       trustedCa: input.trustedCa?.trim() || null,
+      keyId: input.keyId?.trim() || null,
+      relayApiBase: input.relayApiBase ?? null,
+      harnessId: meta?.harness_id ?? input.harnessId ?? null,
     };
     setNodeConnection(connection, "connect");
     return connection;
   },
 
   disconnectNode(reason = "disconnect"): void {
+    clearRelayAccess(true);
     setNodeConnection(null, reason);
   },
 
@@ -939,29 +973,16 @@ export const transport = {
     });
   },
 
-  async nodeFrpStatus(): Promise<NodeFrpStatus> {
-    return requestJson<NodeFrpStatus>("/api/node/frp", {
+  async nodeRelayStatus(): Promise<NodeRelayStatus> {
+    return requestJson<NodeRelayStatus>("/api/node/relay", {
       tokenOverride: this.managementToken(),
     });
   },
 
-  async nodeSetFrpAuthorized(authorized: boolean): Promise<NodeFrpStatus> {
-    return requestJson<NodeFrpStatus>("/api/node/frp", {
-      method: "POST",
-      body: { authorized },
-      tokenOverride: this.managementToken(),
-    });
-  },
-
-  async nodeFrpConfig(input: {
-    transport_token?: string;
-    ca_file?: string;
-    ca_pem?: string;
-    server_name?: string;
-  }): Promise<{ ok: boolean; missing: string[] }> {
-    return requestJson<{ ok: boolean; missing: string[] }>("/api/node/frp/config", {
-      method: "POST",
-      body: input,
+  async nodeSetRelayEnabled(enabled: boolean): Promise<NodeRelayStatus> {
+    return requestJson<NodeRelayStatus>("/api/node/relay", {
+      method: "PUT",
+      body: { enabled },
       tokenOverride: this.managementToken(),
     });
   },

@@ -16,14 +16,14 @@ use tower::ServiceExt as _;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{
-    append_set_cookie, clear_cookie_headers, csrf_cookie_header, error_response, hash_password,
-    session_cookie_header, verify_password, AdminUser, AuthUser, ServerState,
+    append_set_cookie, clear_cookie_headers, client_cookie_header, csrf_cookie_header,
+    error_response, hash_password, session_cookie_header, verify_password, AdminUser, AuthUser,
+    ServerState, CLIENT_COOKIE, CLIENT_INSTALL_HEADER,
 };
-use crate::frp::{handle_frp_plugin, is_valid_dns_label, FrpIssued};
 use crate::push::{fanout_push, FanoutRecipient, NotifyKind, PUSH_SEND_TIMEOUT};
 use crate::store::{
-    random_token, AdminUserError, ClaimError, DeviceError, DeviceInfo, EnrollError, FrpSyncState,
-    HarnessRecord, LoginHarnessError, RegisterError, SyncError, SyncKeyInput, User,
+    random_token, AdminUserError, ClaimError, DeviceError, DeviceInfo, EnrollError, HarnessRecord,
+    LoginHarnessError, LoginSessionError, RegisterError, SyncError, SyncKeyInput, User,
     SESSION_TTL_SECS,
 };
 
@@ -158,20 +158,27 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/harness/enroll", post(enroll_harness))
         .route("/v1/harness/login", post(login_harness))
         .route("/v1/harness/sync", post(sync_harness))
-        .route("/v1/harness/frp/refresh", post(refresh_harness_frp))
+        .route("/v1/harness/relay", axum::routing::put(put_harness_relay))
+        .route(
+            "/v1/harnesses/{id}/relay-policy",
+            axum::routing::put(put_harness_relay_policy),
+        )
         .route("/v1/harness/notify", post(harness_notify))
+        .route(
+            "/v1/relay/sessions",
+            get(list_relay_sessions).post(create_relay_session),
+        )
+        .route("/v1/relay/sessions/{id}/renew", post(renew_relay_session))
+        .route("/v1/relay/sessions/{id}", delete(end_relay_session))
         .route("/v1/devices", get(list_devices).post(register_device))
         .route("/v1/devices/{id}", delete(delete_device))
         .route("/v1/keys/claim", post(claim_key))
         .route("/v1/keys", get(list_keys))
-        .route("/internal/frp-plugin", post(frp_plugin))
         .route("/internal/caddy/ask", get(caddy_ask))
-        .route(
-            "/internal/edge/authorize",
-            axum::routing::any(edge_authorize),
-        )
         .route("/v1/{*path}", axum::routing::any(unknown_api))
         .route("/api/{*path}", axum::routing::any(unknown_api))
+        .merge(crate::relay::control::routes())
+        .merge(crate::admin::admin_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cors_middleware,
@@ -289,6 +296,8 @@ struct CredentialsRequest {
     password: String,
     #[serde(default)]
     client: Option<String>,
+    #[serde(default)]
+    client_install: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,49 +308,168 @@ struct RegisterRequest {
     invite_code: Option<String>,
     #[serde(default)]
     client: Option<String>,
+    #[serde(default)]
+    client_install: Option<String>,
 }
 
-async fn issue_web_or_desktop_session(state: &ServerState, user: &User, desktop: bool) -> Response {
+fn cookie_install(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|piece| piece.trim().split_once('='))
+        .find(|(name, _)| *name == CLIENT_COOKIE)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn provided_client_install(
+    headers: &axum::http::HeaderMap,
+    body: Option<&str>,
+    web: bool,
+) -> Option<String> {
+    headers
+        .get(CLIENT_INSTALL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            body.map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| if web { cookie_install(headers) } else { None })
+}
+
+fn client_kind_of(
+    desktop: bool,
+    headers: &axum::http::HeaderMap,
+    body: Option<&str>,
+) -> &'static str {
+    if !desktop {
+        return "web";
+    }
+    let android = headers
+        .get("x-xgrass-client")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.eq_ignore_ascii_case("android"))
+        .unwrap_or(false)
+        || body.is_some_and(|value| value.eq_ignore_ascii_case("android"));
+    if android {
+        "android"
+    } else {
+        "desktop"
+    }
+}
+
+async fn issue_web_or_desktop_session(
+    state: &ServerState,
+    headers: &axum::http::HeaderMap,
+    user: &User,
+    desktop: bool,
+    body_client: Option<&str>,
+    body_install: Option<&str>,
+) -> Response {
     let csrf = if desktop {
         None
     } else {
         Some(random_token("xcs_"))
     };
-    let (token, session_id, expires_at) = match state
+    let install = provided_client_install(headers, body_install, !desktop);
+    let kind = client_kind_of(desktop, headers, body_client);
+    let label = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(120).collect::<String>());
+    let created = match state
         .store
-        .create_session(
+        .create_login_session(
             &user.id,
-            "session",
-            None,
-            &[],
-            SESSION_TTL_SECS,
+            &user.email,
+            kind,
+            label.as_deref(),
+            install.as_deref(),
             csrf.as_deref(),
+            SESSION_TTL_SECS,
         )
         .await
     {
-        Ok(value) => value,
-        Err(error) => {
+        Ok(created) => created,
+        Err(LoginSessionError::Unauthorized) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "account not found",
+            )
+        }
+        Err(LoginSessionError::Disabled) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "account_disabled",
+                "account is disabled",
+            )
+        }
+        Err(LoginSessionError::Banned(code)) => {
+            return error_response(StatusCode::FORBIDDEN, code, "access is banned")
+        }
+        Err(LoginSessionError::Denied(code)) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                code,
+                "login is not allowed by policy",
+            )
+        }
+        Err(LoginSessionError::InvalidInstallation) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "remote_denied",
+                "client installation credential is not valid for this account",
+            )
+        }
+        Err(LoginSessionError::Quota { code, used, limit }) => {
+            let kind = if code == "login_client_limit" {
+                crate::policy::LimitKind::LoginClients
+            } else {
+                crate::policy::LimitKind::LoginClients
+            };
+            return json_no_store_status(
+                StatusCode::CONFLICT,
+                crate::policy::quota_error_json(kind, used, limit),
+            );
+        }
+        Err(LoginSessionError::Store(error)) => {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
     if desktop {
-        return json_no_store(json!({
+        let mut body = json!({
             "user": user_json(user),
-            "token": token,
-            "session_id": session_id,
-            "expires_at": expires_at,
+            "token": created.token,
+            "session_id": created.session_id,
+            "expires_at": created.expires_at,
             "token_kind": "session",
-        }));
+            "client_id": created.client_id,
+        });
+        if let Some(credential) = &created.client_credential {
+            body["client_credential"] = json!(credential);
+        }
+        return json_no_store(body);
     }
     let mut response = json_no_store(json!({
         "user": user_json(user),
-        "session_id": session_id,
-        "expires_at": expires_at,
+        "session_id": created.session_id,
+        "expires_at": created.expires_at,
         "csrf_token": csrf.clone().unwrap_or_default(),
+        "client_id": created.client_id,
     }));
+    if let Some(credential) = &created.client_credential {
+        append_set_cookie(&mut response, &client_cookie_header(state, credential));
+    }
     append_set_cookie(
         &mut response,
-        &session_cookie_header(state, &token, SESSION_TTL_SECS),
+        &session_cookie_header(state, &created.token, SESSION_TTL_SECS),
     );
     if let Some(csrf) = csrf {
         append_set_cookie(
@@ -349,6 +477,14 @@ async fn issue_web_or_desktop_session(state: &ServerState, user: &User, desktop:
             &csrf_cookie_header(state, &csrf, SESSION_TTL_SECS),
         );
     }
+    response
+}
+
+fn json_no_store_status(status: StatusCode, value: Value) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -443,7 +579,20 @@ async fn register(
     if !desktop {
         state.rate.reset(&rate_key);
     }
-    issue_web_or_desktop_session(&state, &user, desktop).await
+    let response = issue_web_or_desktop_session(
+        &state,
+        &headers,
+        &user,
+        desktop,
+        request.client.as_deref(),
+        request.client_install.as_deref(),
+    )
+    .await;
+    if !desktop {
+        // The installation cookie is only set on a successful login; keep the
+        // reset even when quota/bans rejected above.
+    }
+    response
 }
 
 async fn login(
@@ -491,7 +640,15 @@ async fn login(
     }
     state.rate.reset(&rate_key);
     let desktop = wants_desktop_client(request.client.as_deref(), &headers);
-    issue_web_or_desktop_session(&state, &user, desktop).await
+    issue_web_or_desktop_session(
+        &state,
+        &headers,
+        &user,
+        desktop,
+        request.client.as_deref(),
+        request.client_install.as_deref(),
+    )
+    .await
 }
 
 async fn logout(State(state): State<ServerState>, user: AuthUser) -> Response {
@@ -502,6 +659,11 @@ async fn logout(State(state): State<ServerState>, user: AuthUser) -> Response {
     {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error);
     }
+    state
+        .relay
+        .access
+        .cancel_login_session(&state.store, &user.session.session_id)
+        .await;
     let mut response = json_no_store(json!({ "ok": true }));
     for cookie in clear_cookie_headers(&state) {
         append_set_cookie(&mut response, &cookie);
@@ -725,16 +887,51 @@ async fn login_harness(
             "too many harness login attempts; wait a minute and retry",
         );
     }
+    if state
+        .store
+        .active_ban("user", &user.session.user_id, "remote")
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "user_banned",
+            "account is banned from binding harnesses",
+        );
+    }
+    let policy = match state.store.effective_policy(&user.session.user_id).await {
+        Ok(policy) => policy,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "policy lookup failed",
+            )
+        }
+    };
+    if policy.source == "denied" || !policy.permissions.allow_bind {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "remote_denied",
+            "binding harnesses is not allowed by account policy",
+        );
+    }
     match state
         .store
         .login_harness(&user.session.user_id, &request.harness_id, &request.name)
         .await
     {
-        Ok((harness, device_credential)) => json_no_store(json!({
-            "harness_id": harness.id,
-            "device_credential": device_credential,
-            "protocol_version": 1,
-        })),
+        Ok((harness, device_credential)) => {
+            let _ = crate::relay::store::bump_relay_epoch(&state.store, &harness.id, false).await;
+            state.relay.cancel_harness(&harness.id);
+            json_no_store(json!({
+                "harness_id": harness.id,
+                "device_credential": device_credential,
+                "protocol_version": 1,
+            }))
+        }
         Err(LoginHarnessError::InvalidInput(message)) => {
             error_response(StatusCode::BAD_REQUEST, "invalid_input", &message)
         }
@@ -743,6 +940,10 @@ async fn login_harness(
             "harness_already_enrolled",
             "this harness id is already bound to another account or enrolled locally",
         ),
+        Err(LoginHarnessError::BoundLimit { used, limit }) => json_no_store_status(
+            StatusCode::CONFLICT,
+            crate::policy::quota_error_json(crate::policy::LimitKind::BoundHarnesses, used, limit),
+        ),
         Err(LoginHarnessError::Store(error)) => {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
@@ -750,7 +951,7 @@ async fn login_harness(
 }
 
 #[derive(Debug, Deserialize)]
-struct SyncFrpRequest {
+struct SyncRelayRequest {
     #[serde(default)]
     protocol: Option<String>,
     #[serde(default)]
@@ -765,7 +966,7 @@ struct SyncRequest {
     #[serde(default)]
     keys: Vec<SyncKeyInput>,
     #[serde(default)]
-    frp: Option<SyncFrpRequest>,
+    relay: Option<SyncRelayRequest>,
 }
 
 fn harness_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -807,22 +1008,20 @@ async fn sync_harness(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
-    let frp_state = match request.frp.as_ref() {
-        Some(frp) => FrpSyncState {
-            protocol: frp.protocol.clone(),
-            local_enabled: frp.local_enabled,
-        },
-        None => FrpSyncState::default(),
+    let (relay_protocol, relay_local_enabled) = match request.relay.as_ref() {
+        Some(relay) => (relay.protocol.as_deref(), relay.local_enabled),
+        None => (None, false),
     };
     let outcome = match state
         .store
-        .sync_harness_with_frp(
+        .sync_harness_with_relay(
             &harness,
             &request.harness_id,
             &request.name,
             request.revision,
             &request.keys,
-            &frp_state,
+            relay_protocol,
+            relay_local_enabled,
         )
         .await
     {
@@ -869,29 +1068,43 @@ async fn sync_harness(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
-    let frp: Option<FrpIssued> = match state.store.issue_frp(&harness.id, &state.frp).await {
-        Ok(issued) => issued,
-        Err(error) => {
-            tracing::warn!("issue FRP config for {}: {error}", harness.id);
-            None
-        }
-    };
+    if !outcome.idempotent {
+        // Key snapshot changes/credential rotation bump the relay epoch: stop
+        // current streams so Host must revalidate and reconnect.
+        state.relay.cancel_harness(&harness.id);
+        state
+            .relay
+            .access
+            .cancel_harness(&state.store, &harness.id)
+            .await;
+    }
+    let record = crate::relay::store::relay_record(&state.store, &harness.id)
+        .await
+        .ok()
+        .flatten();
+    let view = crate::relay::store::relay_view(
+        &state.relay.config,
+        &harness.id,
+        record.as_ref(),
+        &state.relay,
+    );
     json_no_store(json!({
         "accepted_revision": outcome.accepted_revision,
-        "frp": frp,
+        "relay": view.to_json(),
     }))
 }
 
 #[derive(Debug, Deserialize)]
-struct RefreshFrpRequest {
+struct PutHarnessRelayRequest {
+    enabled: bool,
     #[serde(default)]
-    harness_id: Option<String>,
+    expected_epoch: u64,
 }
 
-async fn refresh_harness_frp(
+async fn put_harness_relay(
     State(state): State<ServerState>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<RefreshFrpRequest>,
+    Json(request): Json<PutHarnessRelayRequest>,
 ) -> Response {
     let Some(token) = harness_bearer(&headers) else {
         return error_response(
@@ -913,37 +1126,369 @@ async fn refresh_harness_frp(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
-    if request
-        .harness_id
-        .as_deref()
-        .is_some_and(|id| id.trim() != harness.id)
+    match crate::relay::store::toggle_relay_intent(
+        &state.store,
+        &harness.id,
+        request.enabled,
+        request.expected_epoch,
+    )
+    .await
     {
+        Ok((_record, changed)) => {
+            if changed {
+                state.relay.cancel_harness(&harness.id);
+                state
+                    .relay
+                    .access
+                    .cancel_harness(&state.store, &harness.id)
+                    .await;
+            }
+            let record = crate::relay::store::relay_record(&state.store, &harness.id)
+                .await
+                .ok()
+                .flatten();
+            let view = crate::relay::store::relay_view(
+                &state.relay.config,
+                &harness.id,
+                record.as_ref(),
+                &state.relay,
+            );
+            json_no_store(json!({ "relay": view.to_json() }))
+        }
+        Err(crate::relay::store::RelayToggleError::NotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "harness relay authorization does not exist; sync locally-enabled first",
+        ),
+        Err(crate::relay::store::RelayToggleError::NoOwner) => error_response(
+            StatusCode::FORBIDDEN,
+            "remote_denied",
+            "harness has no bound owner account",
+        ),
+        Err(crate::relay::store::RelayToggleError::ProtocolUnsupported) => error_response(
+            StatusCode::FORBIDDEN,
+            "unsupported_protocol",
+            "harness protocol is not xgrass_relay_v1",
+        ),
+        Err(crate::relay::store::RelayToggleError::Conflict(current)) => {
+            let extra = json!({ "policy_epoch": current });
+            let mut response = error_response(
+                StatusCode::CONFLICT,
+                "policy_conflict",
+                "relay policy epoch changed; sync and retry",
+            );
+            if let Some(map) = extra.as_object() {
+                let mut value = json!({
+                    "code": "policy_conflict",
+                    "message": "relay policy epoch changed; sync and retry",
+                    "policy_epoch": map.get("policy_epoch").cloned().unwrap_or(json!(0)),
+                });
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("policy_epoch".into(), json!(current));
+                }
+                response = json_no_store_status(StatusCode::CONFLICT, value);
+            }
+            response
+        }
+        Err(crate::relay::store::RelayToggleError::Store(error)) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RelayPolicyRequest {
+    action: String,
+    #[serde(default)]
+    expected_epoch: u64,
+}
+
+async fn put_harness_relay_policy(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    user: AuthUser,
+    Json(request): Json<RelayPolicyRequest>,
+) -> Response {
+    if !user.is_web_session() {
         return error_response(
             StatusCode::FORBIDDEN,
-            "forbidden",
-            "device credential does not belong to this harness id",
+            "insufficient_scope",
+            "an owner interactive session is required to change relay authorisation",
         );
     }
-    let frp: Option<FrpIssued> = match state.store.issue_frp(&harness.id, &state.frp).await {
-        Ok(issued) => issued,
-        Err(error) => {
-            tracing::warn!("refresh FRP config for {}: {error}", harness.id);
-            None
+    let revoke = match request.action.as_str() {
+        "revoke" => true,
+        "approve" => false,
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_action",
+                "action must be revoke or approve",
+            )
         }
     };
-    let status = match state
-        .store
-        .frp_status_for_harness(&harness.id, &state.frp)
+    match crate::relay::store::set_owner_revoked(
+        &state.store,
+        &id,
+        &user.session.user_id,
+        revoke,
+        request.expected_epoch,
+    )
+    .await
+    {
+        Ok(_record) => {
+            state.relay.cancel_harness(&id);
+            state.relay.access.cancel_harness(&state.store, &id).await;
+            let record = crate::relay::store::relay_record(&state.store, &id)
+                .await
+                .ok()
+                .flatten();
+            let view = crate::relay::store::relay_view(
+                &state.relay.config,
+                &id,
+                record.as_ref(),
+                &state.relay,
+            );
+            json_no_store(json!({ "relay": view.to_json() }))
+        }
+        Err(crate::relay::store::OwnerPolicyError::NotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "harness relay record not found",
+        ),
+        Err(crate::relay::store::OwnerPolicyError::NotOwner) => error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the harness owner can change relay authorisation",
+        ),
+        Err(crate::relay::store::OwnerPolicyError::Conflict(current)) => json_no_store_status(
+            StatusCode::CONFLICT,
+            json!({
+                "code": "policy_conflict",
+                "message": "relay policy epoch changed; refresh and retry",
+                "policy_epoch": current,
+            }),
+        ),
+        Err(crate::relay::store::OwnerPolicyError::InvalidInput(message)) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_input", &message)
+        }
+        Err(crate::relay::store::OwnerPolicyError::Store(error)) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
+        }
+    }
+}
+
+// -------------------------------------------------------- relay access
+
+#[derive(Debug, Deserialize)]
+struct CreateRelaySessionRequest {
+    harness_id: String,
+    key_id: String,
+}
+
+fn relay_origin_allowed(state: &ServerState, origin: &str) -> bool {
+    origin == state.relay.config.web_origin
+        || state.allowed_origins.iter().any(|item| item == origin)
+}
+
+fn relay_access_error(err: crate::relay::access::AccessError) -> Response {
+    let mut response = (err.status, Json(err.body())).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn require_interactive_session(user: &AuthUser) -> Result<String, Response> {
+    if !user.is_web_session() {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "interactive login session required; PATs, device credentials and node keys cannot issue relay access",
+        ));
+    }
+    let Some(client_id) = user.session.client_id.clone() else {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "remote_denied",
+            "sign in again to register a trusted client installation before remote access",
+        ));
+    };
+    Ok(client_id)
+}
+
+fn relay_request_origin(
+    state: &ServerState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, Response> {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(origin) = &origin {
+        if !relay_origin_allowed(state, origin) {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "request origin is not allowed for relay access",
+            ));
+        }
+    }
+    Ok(origin)
+}
+
+async fn create_relay_session(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    user: AuthUser,
+    Json(request): Json<CreateRelaySessionRequest>,
+) -> Response {
+    let client_id = match require_interactive_session(&user) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let origin = match relay_request_origin(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let harness_id = request.harness_id.trim();
+    let key_id = request.key_id.trim();
+    if harness_id.is_empty() || key_id.is_empty() || harness_id.len() > 128 || key_id.len() > 128 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "harness_id and key_id are required",
+        );
+    }
+    let rate_key = format!("relay-session:issue:{}", user.session.user_id);
+    if !state.rate.allow(&rate_key, 120, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many relay session attempts",
+        );
+    }
+    match state
+        .relay
+        .access
+        .issue(
+            &state.relay,
+            &state.store,
+            &state.relay.config,
+            &user.session.user_id,
+            &user.session.session_id,
+            Some(&client_id),
+            harness_id,
+            key_id,
+            origin.as_deref(),
+        )
         .await
     {
-        Ok(status) => status.unwrap_or_else(|| "disabled".to_string()),
-        Err(_) => "offline".to_string(),
+        Ok(created) => json_no_store(json!({
+            "id": created.id,
+            "harness_id": created.harness_id,
+            "key_id": created.key_id,
+            "client_id": created.client_id,
+            "endpoint": created.endpoint,
+            "origin": created.origin,
+            "access_token": created.access_token,
+            "expires_at": created.expires_at,
+            "renew_after": created.renew_after,
+            "generation": created.generation,
+        })),
+        Err(err) => relay_access_error(err),
+    }
+}
+
+async fn renew_relay_session(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    user: AuthUser,
+) -> Response {
+    let client_id = match require_interactive_session(&user) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    json_no_store(json!({
-        "frp": frp,
-        "ready": status == "ready",
-        "status": status,
-    }))
+    let origin = match relay_request_origin(&state, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let rate_key = format!("relay-session:renew:{}", user.session.user_id);
+    if !state.rate.allow(&rate_key, 600, Duration::from_secs(60)) {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many relay session renewals",
+        );
+    }
+    match state
+        .relay
+        .access
+        .renew(
+            &state.relay,
+            &state.store,
+            &user.session.user_id,
+            &user.session.session_id,
+            Some(&client_id),
+            &id,
+            origin.as_deref(),
+        )
+        .await
+    {
+        Ok(renewed) => json_no_store(json!({
+            "id": renewed.id,
+            "access_token": renewed.access_token,
+            "expires_at": renewed.expires_at,
+            "renew_after": renewed.renew_after,
+        })),
+        Err(err) => relay_access_error(err),
+    }
+}
+
+async fn end_relay_session(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    user: AuthUser,
+) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "interactive login session required",
+        );
+    }
+    match state
+        .relay
+        .access
+        .end(&state.store, &user.session.user_id, &id)
+        .await
+    {
+        Ok(_) => json_no_store(json!({ "ok": true })),
+        Err(err) => relay_access_error(err),
+    }
+}
+
+async fn list_relay_sessions(State(state): State<ServerState>, user: AuthUser) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "interactive login session required",
+        );
+    }
+    let sessions: Vec<Value> = state
+        .relay
+        .access
+        .snapshot_active()
+        .into_iter()
+        .filter(|value| {
+            value.get("user_id").and_then(Value::as_str) == Some(user.session.user_id.as_str())
+        })
+        .collect();
+    json_no_store(json!({ "sessions": sessions }))
 }
 
 // ----------------------------------------------------------------- devices
@@ -1297,7 +1842,10 @@ async fn claim_key(
         );
     }
     match state.store.claim_key(&user.session.user_id, api_key).await {
-        Ok(key) => json_no_store(json!({ "key": key })),
+        Ok(mut key) => {
+            crate::relay::store::overlay_claimed_key(&state, &mut key);
+            json_no_store(json!({ "key": key }))
+        }
         Err(ClaimError::NotFound) => error_response(
             StatusCode::NOT_FOUND,
             "key_not_found",
@@ -1323,7 +1871,12 @@ async fn list_keys(State(state): State<ServerState>, user: AuthUser) -> Response
         );
     }
     match state.store.list_user_keys(&user.session.user_id).await {
-        Ok(keys) => json_no_store(json!({ "keys": keys })),
+        Ok(mut keys) => {
+            for key in keys.iter_mut() {
+                crate::relay::store::overlay_claimed_key(&state, key);
+            }
+            json_no_store(json!({ "keys": keys }))
+        }
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
     }
 }
@@ -1520,27 +2073,6 @@ async fn admin_update_user(
     }
 }
 
-async fn frp_plugin(State(state): State<ServerState>, body: axum::body::Bytes) -> Response {
-    let request: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            return json_no_store(json!({
-                "reject": true,
-                "reject_reason": "malformed plugin request",
-                "unchange": true,
-            }))
-        }
-    };
-    let response = handle_frp_plugin(&state.store, &state.frp, &request).await;
-    if response.get("reject").and_then(Value::as_bool) == Some(false)
-        && request.get("op").and_then(Value::as_str) == Some("NewProxy")
-    {
-        // NewProxy only triggers a readiness check; it never marks ready.
-        state.frp_probe_wake.notify_one();
-    }
-    json_no_store(response)
-}
-
 #[derive(Debug, Deserialize)]
 struct CaddyAskQuery {
     #[serde(default)]
@@ -1553,7 +2085,7 @@ async fn caddy_ask(
 ) -> Response {
     if !state
         .rate
-        .allow("frp-caddy-ask:global", 300, Duration::from_secs(60))
+        .allow("relay-caddy-ask:global", 300, Duration::from_secs(60))
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1576,7 +2108,7 @@ async fn caddy_ask(
             .into_response();
     }
     if !state.rate.allow(
-        &format!("frp-caddy-ask:{domain}"),
+        &format!("relay-caddy-ask:{domain}"),
         30,
         Duration::from_secs(60),
     ) {
@@ -1586,108 +2118,83 @@ async fn caddy_ask(
         )
             .into_response();
     }
-    match state.store.frp_cert_allowed(domain, &state.frp).await {
-        Ok(Some(_)) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CACHE_CONTROL, "no-store")],
-        )
-            .into_response(),
+    // Only exact assigned, authorised and in-pilot node domains are approved
+    // for on-demand certificate issuance. Issuance itself never authorises
+    // routing; ingress revalidates every request.
+    let suffix = format!(".{}", state.relay.config.node_domain_suffix);
+    let Some(label) = domain
+        .to_ascii_lowercase()
+        .strip_suffix(&suffix)
+        .map(str::to_string)
+    else {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    if label.contains('.') || !crate::relay::config::label_valid(&label) {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
     }
-}
-
-fn edge_original_path(headers: &axum::http::HeaderMap, request_path: &str) -> String {
-    ["x-xgrass-original-uri", "x-forwarded-uri"]
-        .into_iter()
-        .find_map(|name| {
-            headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| request_path.to_string())
-}
-
-fn edge_path_allowed(raw: &str) -> bool {
-    let path = raw.split('?').next().unwrap_or(raw);
-    let path = path.split('#').next().unwrap_or(path);
-    if !path.starts_with('/') || path.contains("..") || path.contains('\\') || path.contains("//") {
-        return false;
-    }
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-        return false;
-    }
-    if lower == "/api/node" || lower.starts_with("/api/node/") {
-        return false;
-    }
-    if lower.starts_with("/api/") || lower.starts_with("/apps/") {
-        return true;
-    }
-    false
-}
-
-async fn edge_authorize(State(state): State<ServerState>, request: Request) -> Response {
-    let headers = request.headers();
-    let host = headers
-        .get("x-xgrass-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let sni = headers
-        .get("x-xgrass-sni")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if host.is_empty() || sni.is_empty() || host != sni {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "edge_host_mismatch",
-            "TLS SNI and Host must match the assigned node domain",
-        );
-    }
-    if !is_valid_dns_label(host.split('.').next().unwrap_or(""))
-        || !host.split('.').next().unwrap_or("").starts_with("xgrass-")
+    let row: Option<(
+        String,
+        Option<String>,
+        i8,
+        i8,
+        Option<String>,
+    )> = match sqlx::query_as(
+        "SELECT CONVERT(r.harness_id USING utf8mb4), CONVERT(h.owner_account_id USING utf8mb4), r.local_enabled, r.owner_revoked, CONVERT(r.protocol USING utf8mb4) FROM harness_relay r JOIN harnesses h ON h.id = r.harness_id WHERE r.label = ?",
+    )
+    .bind(&label)
+    .fetch_optional(state.store.pool())
+    .await
     {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "edge_domain_invalid",
-            "node domain is not an assigned xgrass node domain",
-        );
+        Ok(row) => row,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CACHE_CONTROL, "no-store")],
+            )
+                .into_response()
+        }
+    };
+    let Some((harness_id, owner_id, local_enabled, owner_revoked, protocol)) = row else {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    };
+    let mut allowed = state.relay.config.enabled
+        && state.relay.config.pilot_allows(&harness_id)
+        && local_enabled != 0
+        && owner_revoked == 0
+        && protocol.as_deref() == Some(xgrass_relay_protocol::PROTOCOL);
+    if allowed {
+        if let Some(owner_id) = owner_id.as_deref() {
+            if state
+                .store
+                .active_ban("harness", &harness_id, "remote")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+                || state
+                    .store
+                    .active_ban("user", owner_id, "remote")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                allowed = false;
+            } else if let Ok(policy) = state.store.effective_policy(owner_id).await {
+                allowed = policy.source != "denied"
+                    && policy.permissions.allow_host_relay
+                    && policy.permissions.allow_remote_access;
+            } else {
+                allowed = false;
+            }
+        } else {
+            allowed = false;
+        }
     }
-    let original = edge_original_path(headers, request.uri().path());
-    if !edge_path_allowed(&original) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "edge_path_forbidden",
-            "path is not allowed through the node tunnel",
-        );
-    }
-    match state.store.frp_route_active(&host, &state.frp).await {
-        Ok(Some(_)) => Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(axum::body::Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Ok(None) => error_response(
-            StatusCode::FORBIDDEN,
-            "edge_route_inactive",
-            "node tunnel route is not active or ready",
-        ),
-        Err(_) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "edge_unavailable",
-            "edge authorisation unavailable",
-        ),
+    if allowed {
+        (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
     }
 }
 

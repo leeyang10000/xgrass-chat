@@ -1,10 +1,12 @@
 //! Self-hosted Xgrass control plane: accounts, enrollment, node sync, key
 //! claim/retrieval and static SPA hosting. It never runs a ChatService.
 
+pub mod admin;
 pub mod api;
 pub mod auth;
-pub mod frp;
+pub mod policy;
 pub mod push;
+pub mod relay;
 pub mod store;
 
 use std::net::{IpAddr, SocketAddr};
@@ -15,7 +17,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::ServerState;
-pub use crate::frp::FrpServerConfig;
+use crate::relay::RelayConfig;
 use crate::store::ServerStore;
 
 #[derive(Clone, Default)]
@@ -28,7 +30,7 @@ pub struct ServerOptions {
     pub admin_hosts: Option<Vec<String>>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
-    pub frp: Option<FrpServerConfig>,
+    pub relay: Option<RelayConfig>,
     /// Optional push transport override for isolated tests.
     pub push_sender: Option<Arc<dyn crate::push::PushSender>>,
 }
@@ -44,7 +46,7 @@ impl std::fmt::Debug for ServerOptions {
             .field("admin_hosts", &self.admin_hosts)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
-            .field("frp", &self.frp)
+            .field("relay", &self.relay)
             .field("push_sender_configured", &self.push_sender.is_some())
             .finish()
     }
@@ -149,15 +151,20 @@ pub fn resolve_bind(cli_bind: Option<IpAddr>) -> Result<IpAddr, String> {
 pub struct RunningServer {
     pub state: ServerState,
     pub port: u16,
+    pub ingress_port: Option<u16>,
     pub tls: bool,
     pub shutdown: CancellationToken,
     serve_task: tokio::task::JoinHandle<()>,
+    ingress_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningServer {
     pub async fn stop(self) {
         self.shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.serve_task).await;
+        if let Some(task) = self.ingress_task {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
     }
 }
 
@@ -177,14 +184,12 @@ pub async fn start_server_with_store(
     let port = resolve_port(options.port)?;
     let bind_ip = resolve_bind(options.bind)?;
     let addr = SocketAddr::new(bind_ip, port);
-    let frp = options
-        .frp
-        .clone()
-        .unwrap_or_else(FrpServerConfig::from_env);
-    frp.validate()
-        .map_err(|error| format!("invalid FRP configuration: {error}"))?;
+    let relay_config = options.relay.clone().unwrap_or_else(RelayConfig::from_env);
+    relay_config
+        .validate()
+        .map_err(|error| format!("invalid relay configuration: {error}"))?;
     let ui_dir = options.ui_dir.clone().or_else(default_ui_dir);
-    let mut state = ServerState::new(store, frp, ui_dir);
+    let mut state = ServerState::with_relay(store, ui_dir, relay_config);
     if let Some(push_sender) = options.push_sender.clone() {
         state.push = push_sender;
     }
@@ -224,6 +229,36 @@ pub async fn start_server_with_store(
 
     let router = api::build_router(state.clone());
     let shutdown = CancellationToken::new();
+
+    // Private business ingress (Caddy -> 127.0.0.1:3101 by default). Never
+    // created when relay is disabled.
+    let (ingress_task, ingress_port) = if state.relay.config.enabled {
+        let bind = state.relay.config.ingress_bind;
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|error| format!("cannot bind relay ingress {bind}: {error}"))?;
+        let local = listener
+            .local_addr()
+            .map_err(|error| format!("relay ingress address: {error}"))?;
+        let ingress_router = relay::ingress::build_ingress_router(state.clone());
+        let ingress_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let result = axum::serve(
+                listener,
+                ingress_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                ingress_shutdown.cancelled().await;
+            })
+            .await;
+            if let Err(error) = result {
+                tracing::warn!("relay ingress stopped: {error}");
+            }
+        });
+        (Some(task), Some(local.port()))
+    } else {
+        (None, None)
+    };
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     let token_for_task = shutdown.clone();
@@ -259,32 +294,24 @@ pub async fn start_server_with_store(
         })
     };
 
-    if state.frp.enabled {
-        let probe_state = state.clone();
-        let probe_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            loop {
-                crate::frp::run_probe_cycle(&probe_state.store, &probe_state.frp).await;
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(
-                        probe_state.frp.probe_interval_secs.max(1),
-                    )) => {}
-                    _ = probe_state.frp_probe_wake.notified() => {}
-                    _ = probe_shutdown.cancelled() => break,
-                }
-            }
-        });
-    }
-
     let scheme = if tls { "https" } else { "http" };
     tracing::info!("xgrass-server listening on {scheme}://{local_addr}");
 
+    relay::spawn_maintenance(state.clone(), shutdown.clone());
+    relay::usage::spawn_flush_loop(
+        state.relay.usage.clone(),
+        state.store.clone(),
+        Duration::from_secs(state.relay.config.usage_flush_secs.max(1)),
+        shutdown.clone(),
+    );
     Ok(RunningServer {
         state,
         port,
+        ingress_port,
         tls,
         shutdown,
         serve_task,
+        ingress_task,
     })
 }
 

@@ -4,6 +4,7 @@ members = [
     "crates/xgrass-core",
     "crates/xgrass-harness",
     "crates/xgrass-host",
+    "crates/xgrass-relay-protocol",
     "crates/xgrass-sandbox",
     "crates/xgrass-server",
     "crates/xgrass-web",
@@ -22,6 +23,7 @@ xgrass-app = { path = "crates/xgrass-app" }
 xgrass-core = { path = "crates/xgrass-core" }
 xgrass-harness = { path = "crates/xgrass-harness" }
 xgrass-host = { path = "crates/xgrass-host" }
+xgrass-relay-protocol = { path = "crates/xgrass-relay-protocol" }
 xgrass-sandbox = { path = "crates/xgrass-sandbox" }
 xgrass-server = { path = "crates/xgrass-server" }
 aes-gcm = "0.10"
@@ -31,7 +33,8 @@ fs4 = { version = "0.13", features = ["sync"] }
 mdns-sd = "0.17"
 rustls-pemfile = "2"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "1"
 url = "2"
 cookie = "0.18"
 subtle = "2"

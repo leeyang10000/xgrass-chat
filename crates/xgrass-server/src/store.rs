@@ -19,11 +19,6 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{MySql, MySqlConnection, MySqlPool, Row, Transaction};
 use url::Url;
 
-use crate::frp::{
-    is_valid_dns_label, FrpIssued, FrpLoginInfo, FrpProbeTarget, FrpServerConfig,
-    FRP_CREDENTIAL_TTL_HOURS, FRP_PROTOCOL, FRP_RENEW_BEFORE_HOURS,
-};
-
 pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub const PAT_DEFAULT_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
@@ -103,6 +98,8 @@ pub struct AuthSession {
     pub csrf_digest: Option<String>,
     pub expires_at: String,
     pub created_at: String,
+    /// Client installation bound to an interactive login session.
+    pub client_id: Option<String>,
 }
 
 impl AuthSession {
@@ -126,17 +123,25 @@ pub struct ClaimedKey {
     pub name: String,
     pub harness_id: String,
     pub token: String,
+    /// Legacy field: always null for relay nodes (never used as a candidate).
     pub frp_endpoint: Option<String>,
     pub last_seen: Option<String>,
     pub local: bool,
     /// Optional human-readable device name (new servers; absent on old ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_name: Option<String>,
-    /// Optional FRP state for this device: disabled/connecting/offline/ready/
-    /// revoked. Absent on old servers so the UI can say "no address" without
-    /// guessing whether FRP is enabled.
+    /// Legacy status: omitted or `disabled`; never carries relay addresses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frp_status: Option<String>,
+    /// Native relay state: disabled/connecting/offline/ready/revoked/unsupported.
+    #[serde(default)]
+    pub relay_status: Option<String>,
+    /// Exact HTTPS node origin; non-null only when `relay_status == ready`.
+    #[serde(default)]
+    pub relay_endpoint: Option<String>,
+    /// DB authorization epoch for optimistic owner policy updates.
+    #[serde(default)]
+    pub relay_policy_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,21 +215,6 @@ pub fn validate_device_fields(
     Ok(())
 }
 
-/// FRP protocol negotiation + explicit local opt-in sent on authenticated sync.
-#[derive(Debug, Clone, Default)]
-pub struct FrpSyncState {
-    pub protocol: Option<String>,
-    pub local_enabled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FrpRouteInfo {
-    pub harness_id: String,
-    pub proxy_name: String,
-    pub domain: String,
-    pub endpoint: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct SyncKeyInput {
     pub id: String,
@@ -252,6 +242,7 @@ pub enum EnrollError {
 pub enum LoginHarnessError {
     InvalidInput(String),
     AlreadyEnrolled,
+    BoundLimit { used: i64, limit: i64 },
     Store(String),
 }
 
@@ -282,6 +273,30 @@ pub enum RegisterError {
     InviteRevoked,
     EmailTaken,
     Store(String),
+}
+
+#[derive(Debug)]
+pub enum LoginSessionError {
+    Unauthorized,
+    Disabled,
+    Banned(&'static str),
+    Denied(&'static str),
+    InvalidInstallation,
+    Quota {
+        code: &'static str,
+        used: i64,
+        limit: i64,
+    },
+    Store(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginSessionCreated {
+    pub token: String,
+    pub session_id: String,
+    pub expires_at: String,
+    pub client_id: String,
+    pub client_credential: Option<String>,
 }
 
 #[derive(Debug)]
@@ -333,6 +348,12 @@ pub struct ServerStore {
     pool: MySqlPool,
     master_key: [u8; 32],
     master_key_path: PathBuf,
+}
+
+impl ServerStore {
+    pub(crate) fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
 }
 
 enum TxErr<D> {
@@ -583,6 +604,193 @@ impl ServerStore {
         Ok((raw, id, expires_at))
     }
 
+    /// Create an interactive login session with a server-registered client
+    /// installation identity. All quota checks and writes happen under one
+    /// transaction with the account row locked.
+    pub async fn create_login_session(
+        &self,
+        user_id: &str,
+        email: &str,
+        client_kind: &str,
+        label: Option<&str>,
+        provided_install: Option<&str>,
+        csrf_token: Option<&str>,
+        ttl_secs: i64,
+    ) -> Result<LoginSessionCreated, LoginSessionError> {
+        let now_dt = chrono::Utc::now();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let expires_at = (now_dt + chrono::Duration::seconds(ttl_secs))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| LoginSessionError::Store("begin login session failed".into()))?;
+        let locked: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT disabled_at FROM users WHERE id = ? FOR UPDATE")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| LoginSessionError::Store("lock login account failed".into()))?;
+        let Some((disabled_at,)) = locked else {
+            let _ = tx.rollback().await;
+            return Err(LoginSessionError::Unauthorized);
+        };
+        if disabled_at.is_some() {
+            let _ = tx.rollback().await;
+            return Err(LoginSessionError::Disabled);
+        }
+        if crate::policy::active_ban_in_tx(&mut tx, "user", user_id, "all", &now)
+            .await
+            .map_err(|_| LoginSessionError::Store("login ban lookup failed".into()))?
+            .is_some()
+        {
+            let _ = tx.rollback().await;
+            return Err(LoginSessionError::Banned("user_banned"));
+        }
+        let policy = crate::policy::effective_policy_on(&mut tx, user_id)
+            .await
+            .map_err(LoginSessionError::Store)?;
+        if policy.source == "denied" || !policy.permissions.allow_login {
+            let _ = tx.rollback().await;
+            return Err(LoginSessionError::Denied("remote_denied"));
+        }
+        let mut client_credential: Option<String> = None;
+        let client_id: String;
+        let provided = provided_install.map(str::trim).filter(|v| !v.is_empty());
+        let existing: Option<(String, String)> = if let Some(credential) = provided {
+            sqlx::query_as(
+                "SELECT CONVERT(id USING utf8mb4), CONVERT(user_id USING utf8mb4) FROM client_installations WHERE credential_digest = ? AND revoked_at IS NULL",
+            )
+            .bind(token_digest(credential))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| LoginSessionError::Store("lookup client installation failed".into()))?
+        } else {
+            None
+        };
+        if let Some((found_id, found_user)) = existing {
+            if found_user != user_id {
+                let _ = tx.rollback().await;
+                return Err(LoginSessionError::InvalidInstallation);
+            }
+            if crate::policy::active_ban_in_tx(&mut tx, "client", &found_id, "all", &now)
+                .await
+                .map_err(|_| LoginSessionError::Store("client ban lookup failed".into()))?
+                .is_some()
+            {
+                let _ = tx.rollback().await;
+                return Err(LoginSessionError::Banned("client_banned"));
+            }
+            client_id = found_id;
+            if let Some(limit) = policy.permissions.max_login_clients {
+                let active_for_client: Option<(i64,)> = sqlx::query_as(
+                    "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND kind = 'session' AND client_id = ? AND revoked_at IS NULL AND expires_at > ?",
+                )
+                .bind(user_id)
+                .bind(&client_id)
+                .bind(&now)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| LoginSessionError::Store("count client sessions failed".into()))?;
+                if active_for_client.map(|r| r.0).unwrap_or(0) == 0 {
+                    let used: i64 = {
+                        let row: (i64,) = sqlx::query_as(
+                            "SELECT COUNT(DISTINCT COALESCE(client_id, CONCAT('legacy:', id))) FROM sessions WHERE user_id = ? AND kind = 'session' AND revoked_at IS NULL AND expires_at > ?",
+                        )
+                        .bind(user_id)
+                        .bind(&now)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|_| LoginSessionError::Store("count login clients failed".into()))?;
+                        row.0
+                    };
+                    if used >= limit {
+                        let _ = tx.rollback().await;
+                        return Err(LoginSessionError::Quota {
+                            code: "login_client_limit",
+                            used,
+                            limit,
+                        });
+                    }
+                }
+            }
+            sqlx::query("UPDATE client_installations SET last_seen_at = ? WHERE id = ?")
+                .bind(&now)
+                .bind(&client_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| LoginSessionError::Store("touch client installation failed".into()))?;
+        } else {
+            if let Some(limit) = policy.permissions.max_login_clients {
+                let used: i64 = {
+                    let row: (i64,) = sqlx::query_as(
+                        "SELECT COUNT(DISTINCT COALESCE(client_id, CONCAT('legacy:', id))) FROM sessions WHERE user_id = ? AND kind = 'session' AND revoked_at IS NULL AND expires_at > ?",
+                    )
+                    .bind(user_id)
+                    .bind(&now)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| LoginSessionError::Store("count login clients failed".into()))?;
+                    row.0
+                };
+                if used >= limit {
+                    let _ = tx.rollback().await;
+                    return Err(LoginSessionError::Quota {
+                        code: "login_client_limit",
+                        used,
+                        limit,
+                    });
+                }
+            }
+            let id = random_id("cli_");
+            let credential = random_token("xgc_");
+            sqlx::query(
+                "INSERT INTO client_installations (id, user_id, credential_digest, client_kind, label, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+            )
+            .bind(&id)
+            .bind(user_id)
+            .bind(token_digest(&credential))
+            .bind(client_kind)
+            .bind(label)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| LoginSessionError::Store("create client installation failed".into()))?;
+            client_id = id;
+            client_credential = Some(credential);
+        }
+        let session_id = random_id("ses_");
+        let raw = random_token("xs_");
+        let csrf_digest = csrf_token.map(token_digest);
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, token_digest, kind, name, scopes, csrf_digest, created_at, expires_at, revoked_at, last_used_at, client_id) VALUES (?, ?, ?, 'session', NULL, '', ?, ?, ?, NULL, NULL, ?)",
+        )
+        .bind(&session_id)
+        .bind(user_id)
+        .bind(token_digest(&raw))
+        .bind(csrf_digest.as_deref())
+        .bind(&now)
+        .bind(&expires_at)
+        .bind(&client_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| LoginSessionError::Store("create login session failed".into()))?;
+        tx.commit()
+            .await
+            .map_err(|_| LoginSessionError::Store("commit login session failed".into()))?;
+        let _ = email;
+        Ok(LoginSessionCreated {
+            token: raw,
+            session_id,
+            expires_at,
+            client_id,
+            client_credential,
+        })
+    }
+
     pub async fn find_session(&self, token: &str) -> Result<Option<AuthSession>, String> {
         let digest = token_digest(token);
         let now = now_utc();
@@ -596,10 +804,13 @@ impl ServerStore {
             Option<String>,
             String,
             String,
+            Option<String>,
         )> = sqlx::query_as(
-            "SELECT CONVERT(s.id USING utf8mb4), CONVERT(s.user_id USING utf8mb4), CONVERT(u.email USING utf8mb4), u.role, s.kind, s.scopes, CONVERT(s.csrf_digest USING utf8mb4), s.expires_at, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND u.disabled_at IS NULL",
+            "SELECT CONVERT(s.id USING utf8mb4), CONVERT(s.user_id USING utf8mb4), CONVERT(u.email USING utf8mb4), u.role, s.kind, s.scopes, CONVERT(s.csrf_digest USING utf8mb4), s.expires_at, s.created_at, CONVERT(s.client_id USING utf8mb4) FROM sessions s JOIN users u ON u.id = s.user_id LEFT JOIN client_installations ci ON ci.id = s.client_id AND ci.user_id = s.user_id WHERE s.token_digest = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND u.disabled_at IS NULL AND (s.client_id IS NULL OR ci.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM access_bans b WHERE b.lifted_at IS NULL AND b.starts_at <= ? AND (b.expires_at IS NULL OR b.expires_at > ?) AND b.scope = 'all' AND ((b.subject_type = 'user' AND b.subject_id = s.user_id) OR (b.subject_type = 'client' AND b.subject_id = s.client_id)))",
         )
         .bind(&digest)
+        .bind(&now)
+        .bind(&now)
         .bind(&now)
         .fetch_optional(&self.pool)
         .await
@@ -614,6 +825,7 @@ impl ServerStore {
             csrf_digest,
             expires_at,
             created_at,
+            client_id,
         )) = row
         else {
             return Ok(None);
@@ -637,6 +849,7 @@ impl ServerStore {
             csrf_digest,
             expires_at,
             created_at,
+            client_id,
         }))
     }
 
@@ -896,40 +1109,33 @@ impl ServerStore {
         revision: i64,
         keys: &[SyncKeyInput],
     ) -> Result<SyncOutcome, SyncError> {
-        self.sync_harness_with_frp(
+        self.sync_harness_with_relay(
             credential_harness,
             body_harness_id,
             name,
             revision,
             keys,
-            &FrpSyncState::default(),
+            None,
+            false,
         )
         .await
     }
 
-    /// Sync the key snapshot and record FRP protocol negotiation / local
-    /// opt-in. Old callers keep the legacy `sync_harness` behaviour (no FRP).
-    pub async fn sync_harness_with_frp(
+    /// Sync the key snapshot and relay protocol/local intent. Explicit relay
+    /// toggles use `toggle_relay_intent`; sync never overrides newer closes or
+    /// owner revocations.
+    pub async fn sync_harness_with_relay(
         &self,
         credential_harness: &HarnessRecord,
         body_harness_id: &str,
         name: &str,
         revision: i64,
         keys: &[SyncKeyInput],
-        frp: &FrpSyncState,
+        relay_protocol: Option<&str>,
+        relay_local_enabled: bool,
     ) -> Result<SyncOutcome, SyncError> {
-        if let Some(protocol) = frp.protocol.as_deref() {
-            if protocol.len() > 64
-                || protocol.is_empty()
-                || !protocol
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                return Err(SyncError::InvalidInput(
-                    "invalid frp protocol identifier".into(),
-                ));
-            }
-        }
+        crate::relay::store::validate_sync_protocol(relay_protocol)
+            .map_err(SyncError::InvalidInput)?;
         if credential_harness.id != body_harness_id {
             return Err(SyncError::Forbidden);
         }
@@ -998,13 +1204,34 @@ impl ServerStore {
                 &normalized,
                 &snapshot_digest,
                 &now,
-                frp.protocol.as_deref(),
-                frp.local_enabled,
             )
             .await
             {
                 Ok(outcome) => match tx.commit().await {
-                    Ok(()) => return Ok(outcome),
+                    Ok(()) => {
+                        if let Err(error) = crate::relay::store::sync_relay_intent(
+                            self,
+                            &credential_harness.id,
+                            relay_protocol,
+                            relay_local_enabled,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "relay intent update for {} failed: {error}",
+                                credential_harness.id
+                            );
+                        }
+                        if !outcome.idempotent {
+                            let _ = crate::relay::store::bump_relay_epoch(
+                                self,
+                                &credential_harness.id,
+                                false,
+                            )
+                            .await;
+                        }
+                        return Ok(outcome);
+                    }
                     Err(_) => return Err(SyncError::Store("commit sync failed".into())),
                 },
                 Err(TxErr::Domain(error)) => {
@@ -1070,18 +1297,84 @@ impl ServerStore {
     }
 
     pub async fn list_user_keys(&self, user_id: &str) -> Result<Vec<ClaimedKey>, String> {
-        let ids: Vec<(String, String)> = sqlx::query_as(
-            "SELECT CONVERT(k.harness_id USING utf8mb4), CONVERT(k.key_id USING utf8mb4) FROM api_keys k WHERE k.account_id = ? AND k.revoked_at IS NULL ORDER BY k.name COLLATE utf8mb4_0900_ai_ci, k.key_id",
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i8>,
+            Option<i8>,
+            Option<String>,
+            Option<i64>,
+        )> = sqlx::query_as(
+            "SELECT CONVERT(k.harness_id USING utf8mb4), CONVERT(k.key_id USING utf8mb4), k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.name, CONVERT(r.label USING utf8mb4), CONVERT(r.protocol USING utf8mb4), r.local_enabled, r.owner_revoked, r.updated_at, r.policy_epoch FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN harness_relay r ON r.harness_id = h.id WHERE k.account_id = ? AND k.revoked_at IS NULL ORDER BY k.name COLLATE utf8mb4_0900_ai_ci, k.key_id",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|_| "list keys failed".to_string())?;
         let mut out = Vec::new();
-        for (harness_id, key_id) in ids {
-            if let Some(key) = self.load_claimed_key(&harness_id, &key_id, user_id).await? {
-                out.push(key);
-            }
+        for (
+            harness_id,
+            key_id,
+            name,
+            ciphertext,
+            _revoked_at,
+            _account_id,
+            last_seen,
+            harness_name,
+            label,
+            protocol,
+            local_enabled,
+            owner_revoked,
+            updated_at,
+            policy_epoch,
+        ) in rows
+        {
+            let Some(ciphertext) = ciphertext else {
+                continue;
+            };
+            let token = match decrypt_server_secret(
+                &self.master_key,
+                key_aad(&harness_id, &key_id),
+                &ciphertext,
+            ) {
+                Ok(token) => token,
+                Err(_) => return Err("load claimed key failed".to_string()),
+            };
+            let record = label.filter(|value| !value.is_empty()).map(|label| {
+                crate::relay::store::RelayRecord {
+                    harness_id: harness_id.clone(),
+                    label,
+                    local_enabled: local_enabled.unwrap_or(0) != 0,
+                    owner_revoked: owner_revoked.unwrap_or(0) != 0,
+                    policy_epoch: policy_epoch.unwrap_or(0).max(0) as u64,
+                    protocol,
+                    updated_at: updated_at.unwrap_or_default(),
+                    last_status_at: None,
+                }
+            });
+            let relay_status = crate::relay::store::claimed_key_base_status(record.as_ref());
+            out.push(ClaimedKey {
+                id: key_id,
+                name,
+                harness_id: harness_id.clone(),
+                token,
+                frp_endpoint: None,
+                last_seen,
+                local: false,
+                harness_name: Some(harness_name),
+                frp_status: Some("disabled".to_string()),
+                relay_status: Some(relay_status),
+                relay_endpoint: None,
+                relay_policy_epoch: record.as_ref().map(|r| r.policy_epoch).unwrap_or(0),
+            });
         }
         Ok(out)
     }
@@ -1098,19 +1391,15 @@ impl ServerStore {
             Option<String>,
             Option<String>,
             Option<String>,
-            Option<String>,
             String,
             Option<String>,
-            i64,
             Option<String>,
+            Option<i8>,
+            Option<i8>,
             Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
+            Option<i64>,
         )> = sqlx::query_as(
-            "SELECT k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.frp_endpoint, h.name, CONVERT(h.frp_protocol USING utf8mb4), h.frp_local_enabled, CONVERT(f.harness_id USING utf8mb4), f.revoked_at, f.ready_at, f.lease_expires_at, f.expires_at, CONVERT(f.domain USING utf8mb4), f.last_probe_at FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN harness_frp f ON f.harness_id = h.id WHERE k.harness_id = ? AND k.key_id = ?",
+            "SELECT k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.name, CONVERT(r.label USING utf8mb4), CONVERT(r.protocol USING utf8mb4), r.local_enabled, r.owner_revoked, r.updated_at, r.policy_epoch FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN harness_relay r ON r.harness_id = h.id WHERE k.harness_id = ? AND k.key_id = ?",
         )
         .bind(harness_id)
         .bind(key_id)
@@ -1123,17 +1412,13 @@ impl ServerStore {
             revoked_at,
             account_id,
             last_seen,
-            stored_endpoint,
             harness_name,
-            frp_protocol,
-            frp_local_enabled,
-            frp_harness,
-            frp_revoked,
-            frp_ready_at,
-            frp_lease_expires,
-            frp_expires_at,
-            frp_domain,
-            frp_last_probe_at,
+            label,
+            protocol,
+            local_enabled,
+            owner_revoked,
+            updated_at,
+            policy_epoch,
         )) = row
         else {
             return Ok(None);
@@ -1147,50 +1432,179 @@ impl ServerStore {
         let token =
             decrypt_server_secret(&self.master_key, key_aad(harness_id, key_id), &ciphertext)
                 .map_err(|_| "load claimed key failed".to_string())?;
-        let frp_present = frp_harness.is_some();
-        let frp_leaked = frp_domain
-            .as_deref()
-            .filter(|domain| {
-                frp_present
-                    && frp_revoked.is_none()
-                    && frp_ready_at.is_some()
-                    && timestamp_in_future(frp_lease_expires.as_deref())
-                    && timestamp_in_future(frp_expires_at.as_deref())
-                    && stored_endpoint
-                        .as_deref()
-                        .is_some_and(|endpoint| endpoint == format!("https://{domain}"))
-            })
-            .map(|_| stored_endpoint.clone().unwrap_or_default());
-        let frp_status = if frp_revoked.is_some() {
-            Some("revoked".to_string())
-        } else if !frp_present
-            || frp_local_enabled == 0
-            || frp_protocol.as_deref() != Some(FRP_PROTOCOL)
-        {
-            Some("disabled".to_string())
-        } else if !timestamp_in_future(frp_expires_at.as_deref()) {
-            Some("offline".to_string())
-        } else if frp_leaked.is_some() {
-            Some("ready".to_string())
-        } else if frp_last_probe_at.is_some() {
-            Some("offline".to_string())
-        } else {
-            Some("connecting".to_string())
-        };
+        let record =
+            label
+                .filter(|value| !value.is_empty())
+                .map(|label| crate::relay::store::RelayRecord {
+                    harness_id: harness_id.to_string(),
+                    label,
+                    local_enabled: local_enabled.unwrap_or(0) != 0,
+                    owner_revoked: owner_revoked.unwrap_or(0) != 0,
+                    policy_epoch: policy_epoch.unwrap_or(0).max(0) as u64,
+                    protocol,
+                    updated_at: updated_at.unwrap_or_default(),
+                    last_status_at: None,
+                });
+        let relay_status = crate::relay::store::claimed_key_base_status(record.as_ref());
         Ok(Some(ClaimedKey {
             id: key_id.to_string(),
             name,
             harness_id: harness_id.to_string(),
             token,
-            frp_endpoint: frp_leaked,
+            frp_endpoint: None,
             last_seen,
             local: false,
             harness_name: Some(harness_name),
-            frp_status,
+            frp_status: Some("disabled".to_string()),
+            relay_status: Some(relay_status),
+            relay_endpoint: None,
+            relay_policy_epoch: record.as_ref().map(|r| r.policy_epoch).unwrap_or(0),
         }))
     }
 
     // -------------------------------------------------------------- devices
+
+    pub async fn apply_usage_batch(
+        &self,
+        batch_id: &str,
+        batch: &[(
+            String,
+            String,
+            String,
+            String,
+            crate::relay::usage::UsageDelta,
+        )],
+        now: &str,
+        _retention_days: i64,
+    ) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| "begin usage batch failed".to_string())?;
+        let inserted = sqlx::query(
+            "INSERT IGNORE INTO relay_usage_batches (batch_id, applied_at) VALUES (?, ?)",
+        )
+        .bind(batch_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "record usage batch failed".to_string())?
+        .rows_affected();
+        if inserted == 0 {
+            let _ = tx.commit().await;
+            return Ok(());
+        }
+        for (day, visitor_id, harness_id, client_id, delta) in batch {
+            sqlx::query(
+                "INSERT INTO relay_usage_daily (day, visitor_id, harness_id, client_id, upload_bytes, download_bytes, requests, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE upload_bytes = upload_bytes + VALUES(upload_bytes), download_bytes = download_bytes + VALUES(download_bytes), requests = requests + VALUES(requests), updated_at = VALUES(updated_at)",
+            )
+            .bind(day)
+            .bind(visitor_id)
+            .bind(harness_id)
+            .bind(client_id)
+            .bind(delta.upload_bytes as i64)
+            .bind(delta.download_bytes as i64)
+            .bind(delta.requests as i64)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "write usage row failed".to_string())?;
+        }
+        tx.commit()
+            .await
+            .map_err(|_| "commit usage batch failed".to_string())?;
+        Ok(())
+    }
+
+    pub async fn admin_usage_summary(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        group_by: &str,
+        limit: i64,
+    ) -> Result<serde_json::Value, String> {
+        let now = now_utc();
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let month_start = chrono::Utc::now().format("%Y-%m-01").to_string();
+        let totals: (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT CAST(COALESCE(SUM(upload_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(download_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(requests), 0) AS SIGNED) FROM relay_usage_daily WHERE (? IS NULL OR day >= ?) AND (? IS NULL OR day <= ?)",
+        )
+        .bind(from)
+        .bind(from)
+        .bind(to)
+        .bind(to)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|_| "sum usage totals failed".to_string())?;
+        let today_sum: (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT CAST(COALESCE(SUM(upload_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(download_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(requests), 0) AS SIGNED) FROM relay_usage_daily WHERE day = ?",
+        )
+        .bind(&today)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|_| "sum today usage failed".to_string())?;
+        let month_sum: (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT CAST(COALESCE(SUM(upload_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(download_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(requests), 0) AS SIGNED) FROM relay_usage_daily WHERE day >= ?",
+        )
+        .bind(&month_start)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|_| "sum month usage failed".to_string())?;
+        let group_col = match group_by {
+            "day" => "day",
+            "visitor" => "visitor_id",
+            "harness" => "harness_id",
+            "client" => "client_id",
+            _ => "day",
+        };
+        let sql = format!(
+            "SELECT CONVERT({group_col} USING utf8mb4), CAST(COALESCE(SUM(upload_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(download_bytes), 0) AS SIGNED), CAST(COALESCE(SUM(requests), 0) AS SIGNED) FROM relay_usage_daily WHERE (? IS NULL OR day >= ?) AND (? IS NULL OR day <= ?) GROUP BY {group_col} ORDER BY {group_col} DESC LIMIT ?"
+        );
+        let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(&sql)
+            .bind(from)
+            .bind(from)
+            .bind(to)
+            .bind(to)
+            .bind(limit.clamp(1, 500))
+            .fetch_all(self.pool())
+            .await
+            .map_err(|_| "query usage groups failed".to_string())?;
+        let groups: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|(key, upload, download, requests)| {
+                serde_json::json!({
+                    "key": key,
+                    "upload_bytes": upload,
+                    "download_bytes": download,
+                    "requests": requests,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "generated_at": now,
+            "today": today,
+            "totals": {
+                "upload_bytes": totals.0.unwrap_or(0),
+                "download_bytes": totals.1.unwrap_or(0),
+                "requests": totals.2.unwrap_or(0),
+            },
+            "today_totals": {
+                "upload_bytes": today_sum.0.unwrap_or(0),
+                "download_bytes": today_sum.1.unwrap_or(0),
+                "requests": today_sum.2.unwrap_or(0),
+            },
+            "month_totals": {
+                "upload_bytes": month_sum.0.unwrap_or(0),
+                "download_bytes": month_sum.1.unwrap_or(0),
+                "requests": month_sum.2.unwrap_or(0),
+            },
+            "group_by": group_by,
+            "groups": groups,
+        }))
+    }
+
+    // ---------------------------------------------------------- devices
 
     pub async fn upsert_device(
         &self,
@@ -1411,706 +1825,6 @@ impl ServerStore {
         .map_err(|_| "remove invalid device token failed".to_string())?
         .rows_affected();
         Ok(changed > 0)
-    }
-
-    // ----------------------------------------------------------------- FRP
-
-    pub async fn issue_frp(
-        &self,
-        harness_id: &str,
-        config: &FrpServerConfig,
-    ) -> Result<Option<FrpIssued>, String> {
-        if !config.enabled {
-            self.clear_frp_publish(harness_id).await;
-            return Ok(None);
-        }
-        if let Err(error) = config.validate() {
-            self.revoke_frp(harness_id).await?;
-            return Err(error);
-        }
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let mut tx = match self.pool.begin().await {
-                Ok(tx) => tx,
-                Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
-                    retry_delay(attempt).await;
-                    continue;
-                }
-                Err(_) => return Err("issue FRP config failed".into()),
-            };
-            match issue_frp_tx(&mut tx, &self.master_key, harness_id, config, &now_utc()).await {
-                Ok(issued) => match tx.commit().await {
-                    Ok(()) => return Ok(issued),
-                    Err(_) => return Err("commit FRP config failed".into()),
-                },
-                Err(TxErr::Domain(error)) => {
-                    let _ = tx.rollback().await;
-                    return Err(error);
-                }
-                Err(TxErr::Db(error))
-                    if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS =>
-                {
-                    let _ = tx.rollback().await;
-                    retry_delay(attempt).await;
-                    continue;
-                }
-                Err(TxErr::Db(_)) => {
-                    let _ = tx.rollback().await;
-                    return Err("issue FRP config failed".into());
-                }
-            }
-        }
-    }
-
-    async fn clear_frp_publish(&self, harness_id: &str) {
-        let _ = sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-            .bind(harness_id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query(
-            "UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL WHERE harness_id = ?",
-        )
-        .bind(harness_id)
-        .execute(&self.pool)
-        .await;
-    }
-
-    /// Revoke all tunnel authorisation for a harness immediately. The known
-    /// domain stops being accepted by edge checks and the published endpoint
-    /// is cleared; the next authorised sync rotates to a fresh credential.
-    pub async fn revoke_frp(&self, harness_id: &str) -> Result<(), String> {
-        let now = now_utc();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| "revoke FRP failed".to_string())?;
-        if sqlx::query(
-            "UPDATE harness_frp SET revoked_at = ?, ready_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE harness_id = ?",
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(harness_id)
-        .execute(&mut *tx)
-        .await
-        .is_err()
-        {
-            let _ = tx.rollback().await;
-            return Err("revoke FRP failed".into());
-        }
-        if sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-            .bind(harness_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-        {
-            let _ = tx.rollback().await;
-            return Err("revoke FRP failed".into());
-        }
-        tx.commit()
-            .await
-            .map_err(|_| "revoke FRP failed".to_string())
-    }
-
-    pub async fn frp_login_allowed(
-        &self,
-        proxy_name: &str,
-        credential: &str,
-    ) -> Result<bool, String> {
-        let info = self.frp_lookup_active(proxy_name).await?;
-        Ok(info.is_some_and(|row| row.credential_valid(credential, None, None)))
-    }
-
-    async fn frp_lookup_active(&self, proxy_name: &str) -> Result<Option<FrpRow>, String> {
-        let row: Option<(
-            String,
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "SELECT CONVERT(f.harness_id USING utf8mb4), CONVERT(h.frp_protocol USING utf8mb4), h.frp_local_enabled, CONVERT(f.domain USING utf8mb4), CONVERT(f.credential_digest USING utf8mb4), f.expires_at, CONVERT(f.revoked_at USING utf8mb4), CONVERT(f.proxy_name USING utf8mb4), CONVERT(f.last_run_id USING utf8mb4), CONVERT(f.probe_challenge USING utf8mb4), CONVERT(h.frp_endpoint USING utf8mb4) FROM harness_frp f JOIN harnesses h ON h.id = f.harness_id WHERE f.proxy_name = ?",
-        )
-        .bind(proxy_name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| "lookup FRP credential failed".to_string())?;
-        Ok(row.map(
-            |(
-                harness_id,
-                protocol,
-                local_enabled,
-                domain,
-                digest,
-                expires_at,
-                revoked_at,
-                proxy_name,
-                last_run_id,
-                probe_challenge,
-                published_endpoint,
-            )| FrpRow {
-                harness_id,
-                protocol,
-                local_enabled: local_enabled != 0,
-                domain,
-                digest,
-                expires_at,
-                revoked_at,
-                proxy_name,
-                last_run_id,
-                probe_challenge,
-                published_endpoint,
-                lease_expires_at: None,
-                ready_at: None,
-            },
-        ))
-    }
-
-    pub async fn frp_begin_login(
-        &self,
-        proxy_name: &str,
-        credential: &str,
-        run_id: &str,
-        config: &FrpServerConfig,
-    ) -> Result<Option<FrpLoginInfo>, String> {
-        if config.validate().is_err() {
-            return Ok(None);
-        }
-        let Some(row) = self.frp_lookup_active(proxy_name).await? else {
-            return Ok(None);
-        };
-        if !row.eligible(&config) || !row.credential_valid(credential, None, None) {
-            return Ok(None);
-        }
-        let Some(domain) = row.domain.clone() else {
-            return Ok(None);
-        };
-        let Some(suffix) = config.node_domain_suffix.as_deref() else {
-            return Ok(None);
-        };
-        if !domain.ends_with(&format!(".{}", suffix.trim_matches('.'))) {
-            return Ok(None);
-        }
-        let updated = sqlx::query(
-            "UPDATE harness_frp SET session_generation = session_generation + 1, last_run_id = ?, updated_at = ? WHERE harness_id = ? AND proxy_name = ? AND revoked_at IS NULL",
-        )
-        .bind(run_id)
-        .bind(now_utc())
-        .bind(&row.harness_id)
-        .bind(proxy_name)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| "update FRP login session failed".to_string())?
-        .rows_affected();
-        if updated != 1 {
-            return Ok(None);
-        }
-        Ok(Some(FrpLoginInfo {
-            harness_id: row.harness_id,
-            proxy_name: proxy_name.to_string(),
-            domain,
-            run_id: run_id.to_string(),
-        }))
-    }
-
-    pub async fn frp_new_proxy_allowed(
-        &self,
-        proxy_name: &str,
-        run_id: &str,
-        credential: &str,
-        domain: &str,
-        config: &FrpServerConfig,
-    ) -> Result<bool, String> {
-        if config.validate().is_err() {
-            return Ok(false);
-        }
-        let Some(row) = self.frp_lookup_active(proxy_name).await? else {
-            return Ok(false);
-        };
-        let Some(expected_domain) = row.domain.as_deref() else {
-            return Ok(false);
-        };
-        let Some(suffix) = config.node_domain_suffix.as_deref() else {
-            return Ok(false);
-        };
-        Ok(row.proxy_name == proxy_name
-            && row.eligible(config)
-            && row.credential_valid(credential, Some(run_id), None)
-            && expected_domain == domain
-            && expected_domain.ends_with(&format!(".{}", suffix.trim_matches('.'))))
-    }
-
-    pub async fn frp_work_conn_allowed(
-        &self,
-        user_name: &str,
-        run_id: &str,
-        credential: &str,
-        config: &FrpServerConfig,
-    ) -> Result<bool, String> {
-        if config.validate().is_err() {
-            return Ok(false);
-        }
-        let Some(row) = self.frp_lookup_active(user_name).await? else {
-            return Ok(false);
-        };
-        Ok(row.eligible(config) && row.credential_valid(credential, Some(run_id), None))
-    }
-
-    pub async fn frp_close_proxy(
-        &self,
-        proxy_name: &str,
-        user_name: &str,
-        run_id: &str,
-        credential: &str,
-        config: &FrpServerConfig,
-    ) -> Result<bool, String> {
-        if proxy_name != user_name || config.validate().is_err() {
-            return Ok(false);
-        }
-        let Some(row) = self.frp_lookup_active(proxy_name).await? else {
-            return Ok(false);
-        };
-        if !row.eligible(config) || !row.credential_valid(credential, Some(run_id), None) {
-            return Ok(false);
-        }
-        let now = now_utc();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| "update FRP close failed".to_string())?;
-        sqlx::query(
-            "UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL WHERE harness_id = ? AND last_run_id = ?",
-        )
-        .bind(&row.harness_id)
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| "update FRP close failed".to_string())?;
-        sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-            .bind(&row.harness_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| "update FRP close failed".to_string())?;
-        tx.commit()
-            .await
-            .map_err(|_| "update FRP close failed".to_string())?;
-        let _ = now;
-        Ok(true)
-    }
-
-    pub async fn frp_proxy_owner(&self, proxy_name: &str) -> Result<Option<String>, String> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT CONVERT(harness_id USING utf8mb4) FROM harness_frp WHERE proxy_name = ?",
-        )
-        .bind(proxy_name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| "lookup FRP proxy owner failed".to_string())?;
-        Ok(row.map(|(harness_id,)| harness_id))
-    }
-
-    pub async fn frp_probe_targets(
-        &self,
-        config: &FrpServerConfig,
-    ) -> Result<Vec<FrpProbeTarget>, String> {
-        if !config.enabled || config.validate().is_err() {
-            return Ok(Vec::new());
-        }
-        let rows: Vec<(
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "SELECT CONVERT(f.harness_id USING utf8mb4), CONVERT(f.proxy_name USING utf8mb4), CONVERT(f.domain USING utf8mb4), CONVERT(h.frp_protocol USING utf8mb4), h.frp_local_enabled, f.expires_at, CONVERT(f.revoked_at USING utf8mb4), CONVERT(f.probe_challenge USING utf8mb4) FROM harness_frp f JOIN harnesses h ON h.id = f.harness_id WHERE f.domain IS NOT NULL AND f.probe_challenge IS NOT NULL",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| "lookup FRP probe targets failed".to_string())?;
-        let mut targets = Vec::new();
-        for (
-            harness_id,
-            proxy_name,
-            domain,
-            protocol,
-            local_enabled,
-            expires_at,
-            revoked_at,
-            challenge,
-        ) in rows
-        {
-            if local_enabled == 0
-                || revoked_at.is_some()
-                || protocol.as_deref() != Some(FRP_PROTOCOL)
-                || !config.pilot_allows(&harness_id)
-                || !timestamp_in_future(expires_at.as_deref())
-            {
-                continue;
-            }
-            let (Some(domain), Some(challenge)) = (domain, challenge) else {
-                continue;
-            };
-            if !challenge_is_valid(&challenge) {
-                continue;
-            }
-            targets.push(FrpProbeTarget {
-                harness_id,
-                proxy_name,
-                endpoint: format!("https://{domain}"),
-                domain,
-                probe_challenge: challenge,
-            });
-        }
-        Ok(targets)
-    }
-
-    pub async fn frp_record_probe(
-        &self,
-        harness_id: &str,
-        proxy_name: &str,
-        domain: &str,
-        probe_challenge: &str,
-        ok: bool,
-        error: Option<&str>,
-        config: &FrpServerConfig,
-    ) -> Result<bool, String> {
-        if !config.enabled || config.validate().is_err() {
-            return Ok(false);
-        }
-        let now = chrono::Utc::now();
-        let now_text = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let lease_until = (now + chrono::Duration::seconds(config.lease_secs as i64))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| "record FRP probe failed".to_string())?;
-        let row: Option<(
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "SELECT CONVERT(h.frp_protocol USING utf8mb4), CONVERT(f.proxy_name USING utf8mb4), CONVERT(f.domain USING utf8mb4), CONVERT(f.probe_challenge USING utf8mb4), f.expires_at, h.frp_local_enabled, CONVERT(f.revoked_at USING utf8mb4), CONVERT(f.harness_id USING utf8mb4) FROM harness_frp f JOIN harnesses h ON h.id = f.harness_id WHERE f.harness_id = ? FOR UPDATE",
-        )
-        .bind(harness_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| "record FRP probe failed".to_string())?;
-        let Some((
-            protocol,
-            row_proxy,
-            row_domain,
-            row_challenge,
-            expires_at,
-            local_enabled,
-            revoked_at,
-            _,
-        )) = row
-        else {
-            let _ = tx.rollback().await;
-            return Ok(false);
-        };
-        let valid = protocol.as_deref() == Some(FRP_PROTOCOL)
-            && local_enabled != 0
-            && revoked_at.is_none()
-            && timestamp_in_future(expires_at.as_deref())
-            && row_proxy == proxy_name
-            && row_domain.as_deref() == Some(domain)
-            && row_challenge.as_deref() == Some(probe_challenge)
-            && config.pilot_allows(harness_id);
-        if !valid {
-            let _ = tx.rollback().await;
-            return Ok(false);
-        }
-        if ok {
-            sqlx::query(
-                "UPDATE harness_frp SET ready_at = ?, lease_expires_at = ?, last_probe_at = ?, last_probe_error = NULL WHERE harness_id = ?",
-            )
-            .bind(&now_text)
-            .bind(&lease_until)
-            .bind(&now_text)
-            .bind(harness_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| "record FRP probe failed".to_string())?;
-            sqlx::query("UPDATE harnesses SET frp_endpoint = ? WHERE id = ?")
-                .bind(format!("https://{domain}"))
-                .bind(harness_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| "record FRP probe failed".to_string())?;
-        } else {
-            let message = error.unwrap_or("probe failed");
-            let message: String = message.chars().take(200).collect();
-            sqlx::query(
-                "UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL, last_probe_at = ?, last_probe_error = ? WHERE harness_id = ?",
-            )
-            .bind(&now_text)
-            .bind(&message)
-            .bind(harness_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| "record FRP probe failed".to_string())?;
-            sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-                .bind(harness_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| "record FRP probe failed".to_string())?;
-        }
-        tx.commit()
-            .await
-            .map_err(|_| "record FRP probe failed".to_string())?;
-        Ok(true)
-    }
-
-    /// Clear endpoints/readiness for revoked, expired, unauthorised or
-    /// lease-expired rows. Runs every probe cycle and before edge checks.
-    pub async fn frp_sweep(&self, config: &FrpServerConfig) -> Result<(), String> {
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        if !config.enabled || config.validate().is_err() {
-            sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE frp_endpoint IS NOT NULL")
-                .execute(&self.pool)
-                .await
-                .map_err(|_| "sweep FRP failed".to_string())?;
-            sqlx::query("UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL WHERE ready_at IS NOT NULL OR lease_expires_at IS NOT NULL")
-                .execute(&self.pool)
-                .await
-                .map_err(|_| "sweep FRP failed".to_string())?;
-            return Ok(());
-        }
-        sqlx::query(
-            "UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL WHERE (lease_expires_at IS NOT NULL AND lease_expires_at <= ?) OR (expires_at <= ?) OR revoked_at IS NOT NULL",
-        )
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| "sweep FRP failed".to_string())?;
-        let endpoints: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT CONVERT(h.id USING utf8mb4), CONVERT(h.frp_endpoint USING utf8mb4) FROM harnesses h JOIN harness_frp f ON f.harness_id = h.id WHERE h.frp_endpoint IS NOT NULL",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| "sweep FRP failed".to_string())?;
-        for (harness_id, endpoint) in endpoints {
-            if !config.pilot_allows(&harness_id) {
-                sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-                    .bind(&harness_id)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|_| "sweep FRP failed".to_string())?;
-                let _ = endpoint;
-            }
-        }
-        sqlx::query(
-            "UPDATE harnesses h LEFT JOIN harness_frp f ON f.harness_id = h.id SET h.frp_endpoint = NULL WHERE h.frp_endpoint IS NOT NULL AND (f.harness_id IS NULL OR f.revoked_at IS NOT NULL OR f.ready_at IS NULL OR f.lease_expires_at IS NULL OR f.lease_expires_at <= ? OR f.expires_at <= ? OR f.domain IS NULL OR h.frp_protocol IS NULL OR h.frp_protocol <> ? OR h.frp_local_enabled = 0 OR h.frp_endpoint <> CONCAT('https://', f.domain))",
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(FRP_PROTOCOL)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| "sweep FRP failed".to_string())?;
-        Ok(())
-    }
-
-    pub async fn frp_route_active(
-        &self,
-        domain: &str,
-        config: &FrpServerConfig,
-    ) -> Result<Option<FrpRouteInfo>, String> {
-        if !config.enabled || config.validate().is_err() {
-            return Ok(None);
-        }
-        let Some(row) = self.frp_lookup_by_domain(domain).await? else {
-            return Ok(None);
-        };
-        let Some(suffix) = config.node_domain_suffix.as_deref() else {
-            return Ok(None);
-        };
-        let suffix = suffix.trim_matches('.');
-        let endpoint = format!("https://{domain}");
-        let ready = row.eligible(config)
-            && row.proxy_name != ""
-            && row.domain.as_deref() == Some(domain)
-            && domain.ends_with(&format!(".{suffix}"))
-            && row.published_endpoint.as_deref() == Some(endpoint.as_str())
-            && row.ready_at.is_some()
-            && timestamp_in_future(row.lease_expires_at.as_deref())
-            && timestamp_in_future(Some(row.expires_at.as_str()));
-        if !ready {
-            return Ok(None);
-        }
-        Ok(Some(FrpRouteInfo {
-            harness_id: row.harness_id,
-            proxy_name: row.proxy_name,
-            domain: domain.to_string(),
-            endpoint,
-        }))
-    }
-
-    /// Certificate issuance approval: only assigned + authorised exact node
-    /// domains (single label under the configured suffix). Does not require a
-    /// live tunnel lease because TLS is established before HTTP arrives.
-    pub async fn frp_cert_allowed(
-        &self,
-        domain: &str,
-        config: &FrpServerConfig,
-    ) -> Result<Option<String>, String> {
-        if !config.enabled || config.validate().is_err() {
-            return Ok(None);
-        }
-        let Some(suffix) = config.node_domain_suffix.as_deref() else {
-            return Ok(None);
-        };
-        let suffix = suffix.trim_matches('.');
-        let Some(label) = domain.strip_suffix(&format!(".{suffix}")) else {
-            return Ok(None);
-        };
-        if !is_valid_dns_label(label) || !domain.ends_with(&format!(".{suffix}")) {
-            return Ok(None);
-        }
-        let Some(row) = self.frp_lookup_by_domain(domain).await? else {
-            return Ok(None);
-        };
-        if row.domain.as_deref() != Some(domain) || !row.eligible(config) || row.proxy_name == "" {
-            return Ok(None);
-        }
-        Ok(Some(row.harness_id))
-    }
-
-    async fn frp_lookup_by_domain(&self, domain: &str) -> Result<Option<FrpRow>, String> {
-        let row: Option<(
-            String,
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "SELECT CONVERT(f.harness_id USING utf8mb4), CONVERT(h.frp_protocol USING utf8mb4), h.frp_local_enabled, CONVERT(f.domain USING utf8mb4), CONVERT(f.credential_digest USING utf8mb4), f.expires_at, CONVERT(f.revoked_at USING utf8mb4), CONVERT(f.proxy_name USING utf8mb4), CONVERT(f.last_run_id USING utf8mb4), CONVERT(f.probe_challenge USING utf8mb4), CONVERT(h.frp_endpoint USING utf8mb4), CONVERT(f.lease_expires_at USING utf8mb4), CONVERT(f.ready_at USING utf8mb4) FROM harness_frp f JOIN harnesses h ON h.id = f.harness_id WHERE f.domain = ?",
-        )
-        .bind(domain)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| "lookup FRP route failed".to_string())?;
-        Ok(row.map(
-            |(
-                harness_id,
-                protocol,
-                local_enabled,
-                domain,
-                digest,
-                expires_at,
-                revoked_at,
-                proxy_name,
-                last_run_id,
-                probe_challenge,
-                published_endpoint,
-                lease_expires_at,
-                ready_at,
-            )| FrpRow {
-                harness_id,
-                protocol,
-                local_enabled: local_enabled != 0,
-                domain,
-                digest,
-                expires_at,
-                revoked_at,
-                proxy_name,
-                last_run_id,
-                probe_challenge,
-                published_endpoint,
-                lease_expires_at,
-                ready_at,
-            },
-        ))
-    }
-
-    pub async fn frp_status_for_harness(
-        &self,
-        harness_id: &str,
-        config: &FrpServerConfig,
-    ) -> Result<Option<String>, String> {
-        if !config.enabled || config.validate().is_err() {
-            return Ok(Some("disabled".to_string()));
-        }
-        let row: Option<(
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "SELECT CONVERT(h.frp_protocol USING utf8mb4), CONVERT(f.domain USING utf8mb4), CONVERT(f.expires_at USING utf8mb4), CONVERT(f.revoked_at USING utf8mb4), h.frp_local_enabled, CONVERT(f.lease_expires_at USING utf8mb4), CONVERT(f.ready_at USING utf8mb4), CONVERT(f.last_probe_at USING utf8mb4) FROM harnesses h LEFT JOIN harness_frp f ON f.harness_id = h.id WHERE h.id = ?",
-        )
-        .bind(harness_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| "lookup FRP status failed".to_string())?;
-        let Some((
-            protocol,
-            domain,
-            expires_at,
-            revoked_at,
-            local_enabled,
-            lease,
-            ready,
-            last_probe,
-        )) = row
-        else {
-            return Ok(None);
-        };
-        let Some(domain) = domain else {
-            return Ok(Some("disabled".to_string()));
-        };
-        let _ = domain;
-        let status = if revoked_at.is_some() {
-            "revoked"
-        } else if protocol.as_deref() != Some(FRP_PROTOCOL)
-            || local_enabled == 0
-            || !config.pilot_allows(harness_id)
-        {
-            "disabled"
-        } else if !timestamp_in_future(expires_at.as_deref()) {
-            "offline"
-        } else if ready.is_some() && timestamp_in_future(lease.as_deref()) {
-            "ready"
-        } else if last_probe.is_some() {
-            "offline"
-        } else {
-            "connecting"
-        };
-        Ok(Some(status.to_string()))
     }
 
     // --------------------------------------------------------------- admin
@@ -2671,6 +2385,16 @@ async fn login_harness_tx(
     credential_digest: &str,
     now: &str,
 ) -> Result<HarnessRecord, TxErr<LoginHarnessError>> {
+    let locked_user: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT disabled_at FROM users WHERE id = ? FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if locked_user.is_none() {
+        return Err(TxErr::Domain(LoginHarnessError::InvalidInput(
+            "account not found".into(),
+        )));
+    }
     let existing: Option<(
         String,
         Option<String>,
@@ -2702,6 +2426,24 @@ async fn login_harness_tx(
             last_seen,
             frp_endpoint,
         });
+    }
+    let policy = crate::policy::effective_policy_on(tx, user_id)
+        .await
+        .map_err(|error| TxErr::Domain(LoginHarnessError::Store(error)))?;
+    if !policy.permissions.allow_bind {
+        return Err(TxErr::Domain(LoginHarnessError::InvalidInput(
+            "binding harnesses is not allowed by account policy".into(),
+        )));
+    }
+    let bound: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM harnesses WHERE owner_account_id = ?")
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    if crate::policy::exceeded(bound.0, policy.permissions.max_bound_harnesses) {
+        return Err(TxErr::Domain(LoginHarnessError::BoundLimit {
+            used: bound.0,
+            limit: policy.permissions.max_bound_harnesses.unwrap_or(0),
+        }));
     }
     let inserted = sqlx::query(
         "INSERT INTO harnesses (id, name, device_credential_digest, last_revision, last_seen, frp_endpoint, last_snapshot_digest, created_at, owner_account_id) VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?)",
@@ -2737,8 +2479,6 @@ async fn sync_harness_tx(
     normalized: &[SyncKeyInput],
     snapshot_digest: &str,
     now: &str,
-    frp_protocol: Option<&str>,
-    frp_local_enabled: bool,
 ) -> Result<SyncOutcome, TxErr<SyncError>> {
     let current: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT last_revision, CONVERT(last_snapshot_digest USING utf8mb4), CONVERT(owner_account_id USING utf8mb4) FROM harnesses WHERE id = ? FOR UPDATE",
@@ -2754,16 +2494,12 @@ async fn sync_harness_tx(
     }
     if revision == current_revision {
         if current_digest.as_deref() == Some(snapshot_digest) {
-            sqlx::query(
-                "UPDATE harnesses SET last_seen = ?, name = ?, frp_protocol = COALESCE(?, frp_protocol), frp_local_enabled = ? WHERE id = ?",
-            )
-            .bind(now)
-            .bind(name)
-            .bind(frp_protocol)
-            .bind(if frp_local_enabled { 1 } else { 0 })
-            .bind(harness_id)
-            .execute(&mut **tx)
-            .await?;
+            sqlx::query("UPDATE harnesses SET last_seen = ?, name = ? WHERE id = ?")
+                .bind(now)
+                .bind(name)
+                .bind(harness_id)
+                .execute(&mut **tx)
+                .await?;
             return Ok(SyncOutcome {
                 accepted_revision: revision,
                 idempotent: true,
@@ -2901,14 +2637,12 @@ async fn sync_harness_tx(
         .await?;
     }
     sqlx::query(
-        "UPDATE harnesses SET name = ?, last_revision = ?, last_seen = ?, last_snapshot_digest = ?, frp_protocol = COALESCE(?, frp_protocol), frp_local_enabled = ? WHERE id = ?",
+        "UPDATE harnesses SET name = ?, last_revision = ?, last_seen = ?, last_snapshot_digest = ? WHERE id = ?",
     )
     .bind(name)
     .bind(revision)
     .bind(now)
     .bind(snapshot_digest)
-    .bind(frp_protocol)
-    .bind(if frp_local_enabled { 1 } else { 0 })
     .bind(harness_id)
     .execute(&mut **tx)
     .await?;
@@ -2956,382 +2690,6 @@ async fn claim_key_tx(
         }
     }
     Ok((harness_id, key_id))
-}
-
-#[derive(Debug, Clone)]
-struct FrpRow {
-    harness_id: String,
-    protocol: Option<String>,
-    local_enabled: bool,
-    domain: Option<String>,
-    digest: Option<String>,
-    expires_at: String,
-    revoked_at: Option<String>,
-    proxy_name: String,
-    last_run_id: Option<String>,
-    probe_challenge: Option<String>,
-    published_endpoint: Option<String>,
-    lease_expires_at: Option<String>,
-    ready_at: Option<String>,
-}
-
-impl FrpRow {
-    fn eligible(&self, config: &FrpServerConfig) -> bool {
-        config.enabled
-            && config.validate().is_ok()
-            && config.pilot_allows(&self.harness_id)
-            && self.protocol.as_deref() == Some(FRP_PROTOCOL)
-            && self.local_enabled
-            && self.revoked_at.is_none()
-            && timestamp_in_future(Some(&self.expires_at))
-    }
-
-    fn credential_valid(
-        &self,
-        credential: &str,
-        expected_run_id: Option<&str>,
-        _expected_domain: Option<&str>,
-    ) -> bool {
-        let Some(digest) = self.digest.as_deref() else {
-            return false;
-        };
-        let computed = token_digest(credential);
-        let digest_ok = computed.len() == digest.len()
-            && subtle::ConstantTimeEq::ct_eq(computed.as_bytes(), digest.as_bytes()).into();
-        if !digest_ok || !self.eligible_digest_only() {
-            return false;
-        }
-        if let Some(run_id) = expected_run_id {
-            if self.last_run_id.as_deref() != Some(run_id) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn eligible_digest_only(&self) -> bool {
-        self.revoked_at.is_none()
-            && self.protocol.as_deref() == Some(FRP_PROTOCOL)
-            && self.local_enabled
-            && timestamp_in_future(Some(&self.expires_at))
-    }
-}
-
-fn timestamp_in_future(value: Option<&str>) -> bool {
-    value
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-        .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > chrono::Utc::now())
-}
-
-fn challenge_is_valid(challenge: &str) -> bool {
-    challenge.len() >= 16
-        && challenge.len() <= 128
-        && challenge
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// Base DNS label derived from a stable harness id. Comments in the plan:
-/// never accept arbitrary hostnames/ports from a node; only this server-side
-/// derivation is used, lowercased for DNS case-insensitive uniqueness.
-pub fn frp_label_base(harness_id: &str) -> String {
-    let mut body: String = harness_id
-        .strip_prefix("h_")
-        .unwrap_or(harness_id)
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .map(|c| c.to_ascii_lowercase())
-        .take(24)
-        .collect();
-    if body.is_empty() {
-        body.push_str("node");
-    }
-    format!("xgrass-{body}")
-}
-
-fn frp_hash_suffix(input: &str, len: usize) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    let hex = hex_encode(&hasher.finalize());
-    hex.chars().take(len).collect()
-}
-
-pub fn frp_domain_for_label(label: &str, suffix: &str) -> String {
-    format!(
-        "{}.{}",
-        label.to_ascii_lowercase(),
-        suffix.trim().trim_matches('.').to_ascii_lowercase()
-    )
-}
-
-async fn issue_frp_tx(
-    tx: &mut Transaction<'_, MySql>,
-    master_key: &[u8; 32],
-    harness_id: &str,
-    config: &FrpServerConfig,
-    now: &str,
-) -> Result<Option<FrpIssued>, TxErr<String>> {
-    let addr = config
-        .frps_addr
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| TxErr::Domain("FRP address is not configured".into()))?;
-    let suffix = config
-        .node_domain_suffix
-        .as_deref()
-        .map(|value| value.trim().trim_matches('.').to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| TxErr::Domain("FRP node domain suffix is not configured".into()))?;
-    let harness: Option<(Option<String>, i64)> = sqlx::query_as(
-        "SELECT CONVERT(frp_protocol USING utf8mb4), frp_local_enabled FROM harnesses WHERE id = ? FOR UPDATE",
-    )
-    .bind(harness_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some((protocol, local_enabled)) = harness else {
-        return Err(TxErr::Domain("issue FRP config failed".into()));
-    };
-    let eligible = protocol.as_deref() == Some(FRP_PROTOCOL)
-        && local_enabled != 0
-        && config.pilot_allows(harness_id);
-    if !eligible {
-        sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-            .bind(harness_id)
-            .execute(&mut **tx)
-            .await?;
-        // Local opt-out, missing protocol or non-pilot is "disabled", not
-        // "revoked". Keep an existing revoked_at; never stamp a new one here.
-        sqlx::query(
-            "UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE harness_id = ? AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(harness_id)
-        .execute(&mut **tx)
-        .await?;
-        return Ok(None);
-    }
-
-    let existing: Option<(String, Option<String>, String, String, Option<String>, Option<String>)> =
-        sqlx::query_as(
-            "SELECT CONVERT(proxy_name USING utf8mb4), CONVERT(domain USING utf8mb4), expires_at, credential_ciphertext, CONVERT(probe_challenge USING utf8mb4), CONVERT(revoked_at USING utf8mb4) FROM harness_frp WHERE harness_id = ? FOR UPDATE",
-        )
-        .bind(harness_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    let now_dt = chrono::Utc::now();
-    let existing_usable_name = existing.as_ref().is_some_and(|(name, _, _, _, _, _)| {
-        name.len() <= 63 && is_valid_dns_label(name) && name.starts_with("xgrass-")
-    });
-    let mut proxy_name = if existing_usable_name {
-        existing.as_ref().unwrap().0.clone()
-    } else {
-        frp_label_base(harness_id)
-    };
-    // Resolve normalisation collisions deterministically with a hash suffix.
-    let mut hash_len = 12usize;
-    loop {
-        let candidate_domain = frp_domain_for_label(&proxy_name, &suffix);
-        let conflict: Option<(String,)> = sqlx::query_as(
-            "SELECT CONVERT(harness_id USING utf8mb4) FROM harness_frp WHERE harness_id <> ? AND (proxy_name = ? OR domain = ?) LIMIT 1",
-        )
-        .bind(harness_id)
-        .bind(&proxy_name)
-        .bind(&candidate_domain)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if conflict.is_none() {
-            break;
-        }
-        if existing_usable_name
-            && existing
-                .as_ref()
-                .is_some_and(|(name, _, _, _, _, _)| *name == proxy_name)
-        {
-            // Legacy own name conflicts with another row (corrupt/legacy data):
-            // derive a fresh collision-safe name.
-            proxy_name = format!(
-                "{}-{}",
-                frp_label_base(harness_id),
-                frp_hash_suffix(harness_id, hash_len)
-            );
-        } else if hash_len <= 32 {
-            proxy_name = format!(
-                "{}-{}",
-                frp_label_base(harness_id),
-                frp_hash_suffix(harness_id, hash_len)
-            );
-        } else {
-            return Err(TxErr::Domain("FRP proxy name conflict".into()));
-        }
-        hash_len += 4;
-        if proxy_name.len() > 63 {
-            return Err(TxErr::Domain("FRP proxy name conflict".into()));
-        }
-    }
-    let domain = frp_domain_for_label(&proxy_name, &suffix);
-    let endpoint = format!("https://{domain}");
-
-    let (
-        existing_proxy,
-        existing_domain,
-        existing_expires,
-        existing_cipher,
-        existing_challenge,
-        existing_revoked,
-    ) = match existing {
-        Some((name, domain, expires, cipher, challenge, revoked)) => (
-            Some(name),
-            domain,
-            Some(expires),
-            Some(cipher),
-            challenge,
-            revoked,
-        ),
-        None => (None, None, None, None, None, None),
-    };
-    let reusable_credential = existing_proxy.as_deref() == Some(proxy_name.as_str())
-        && existing_revoked.is_none()
-        && existing_cipher.is_some()
-        && existing_expires
-            .as_deref()
-            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-            .is_some_and(|dt| {
-                dt.with_timezone(&chrono::Utc)
-                    > now_dt + chrono::Duration::hours(FRP_RENEW_BEFORE_HOURS)
-            });
-    let (credential, expires_at, ciphertext, digest, rotated) = if reusable_credential {
-        let cipher = existing_cipher.as_deref().unwrap_or_default();
-        let raw = decrypt_server_secret(master_key, b"xgrass-frp-credential-v1", cipher);
-        match raw {
-            Ok(raw) => {
-                let digest = token_digest(&raw);
-                (
-                    raw,
-                    existing_expires.unwrap_or_default(),
-                    cipher.to_string(),
-                    digest,
-                    false,
-                )
-            }
-            Err(_) => {
-                let raw = random_token("xfrp_");
-                let cipher = encrypt_server_secret(master_key, b"xgrass-frp-credential-v1", &raw)
-                    .map_err(|_| TxErr::Domain("encrypt FRP credential failed".into()))?;
-                let digest = token_digest(&raw);
-                let expires = (now_dt + chrono::Duration::hours(FRP_CREDENTIAL_TTL_HOURS))
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string();
-                (raw, expires, cipher, digest, true)
-            }
-        }
-    } else {
-        let raw = random_token("xfrp_");
-        let cipher = encrypt_server_secret(master_key, b"xgrass-frp-credential-v1", &raw)
-            .map_err(|_| TxErr::Domain("encrypt FRP credential failed".into()))?;
-        let digest = token_digest(&raw);
-        let expires = (now_dt + chrono::Duration::hours(FRP_CREDENTIAL_TTL_HOURS))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        (raw, expires, cipher, digest, true)
-    };
-    let challenge = if !rotated
-        && existing_challenge
-            .as_deref()
-            .is_some_and(challenge_is_valid)
-    {
-        existing_challenge.unwrap()
-    } else {
-        random_token("xfc_")
-    };
-    let reset_ready = rotated
-        || existing_proxy.as_deref() != Some(proxy_name.as_str())
-        || existing_domain.as_deref() != Some(domain.as_str())
-        || existing_revoked.is_some();
-    if existing_proxy.is_some() {
-        let result = if reset_ready {
-            sqlx::query(
-                "UPDATE harness_frp SET proxy_name = ?, domain = ?, credential_digest = ?, credential_ciphertext = ?, expires_at = ?, probe_challenge = ?, revoked_at = NULL, ready_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE harness_id = ?",
-            )
-            .bind(&proxy_name)
-            .bind(&domain)
-            .bind(&digest)
-            .bind(&ciphertext)
-            .bind(&expires_at)
-            .bind(&challenge)
-            .bind(now)
-            .bind(harness_id)
-            .execute(&mut **tx)
-            .await
-        } else {
-            sqlx::query(
-                "UPDATE harness_frp SET proxy_name = ?, domain = ?, credential_digest = ?, credential_ciphertext = ?, expires_at = ?, probe_challenge = ?, revoked_at = NULL, updated_at = ? WHERE harness_id = ?",
-            )
-            .bind(&proxy_name)
-            .bind(&domain)
-            .bind(&digest)
-            .bind(&ciphertext)
-            .bind(&expires_at)
-            .bind(&challenge)
-            .bind(now)
-            .bind(harness_id)
-            .execute(&mut **tx)
-            .await
-        };
-        if let Err(error) = result {
-            if is_duplicate_for(&error, "uq_harness_frp_proxy_name")
-                || is_duplicate_for(&error, "uq_harness_frp_domain")
-            {
-                return Err(TxErr::Domain("FRP proxy name conflict".into()));
-            }
-            return Err(TxErr::Db(error));
-        }
-        if reset_ready {
-            sqlx::query("UPDATE harnesses SET frp_endpoint = NULL WHERE id = ?")
-                .bind(harness_id)
-                .execute(&mut **tx)
-                .await?;
-        }
-    } else {
-        let result = sqlx::query(
-            "INSERT INTO harness_frp (harness_id, proxy_name, domain, credential_digest, credential_ciphertext, expires_at, probe_challenge, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(harness_id)
-        .bind(&proxy_name)
-        .bind(&domain)
-        .bind(&digest)
-        .bind(&ciphertext)
-        .bind(&expires_at)
-        .bind(&challenge)
-        .bind(now)
-        .execute(&mut **tx)
-        .await;
-        if let Err(error) = result {
-            if is_duplicate_for(&error, "uq_harness_frp_proxy_name")
-                || is_duplicate_for(&error, "uq_harness_frp_domain")
-            {
-                return Err(TxErr::Domain("FRP proxy name conflict".into()));
-            }
-            return Err(TxErr::Db(error));
-        }
-    }
-    let renew_after = chrono::DateTime::parse_from_rfc3339(&expires_at)
-        .ok()
-        .map(|dt| {
-            (dt.with_timezone(&chrono::Utc) - chrono::Duration::hours(FRP_RENEW_BEFORE_HOURS))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string()
-        });
-    Ok(Some(FrpIssued {
-        protocol: FRP_PROTOCOL.to_string(),
-        frps_addr: addr.to_string(),
-        endpoint,
-        proxy_name,
-        credential,
-        expires_at,
-        probe_challenge: Some(challenge),
-        renew_after,
-    }))
 }
 
 async fn ensure_token_free(
@@ -3643,6 +3001,10 @@ fn mysql_error_code(error: &sqlx::Error) -> Option<u16> {
     }
 }
 
+pub(crate) fn mysql_error_code_pub(error: &sqlx::Error) -> Option<u16> {
+    mysql_error_code(error)
+}
+
 fn mysql_error_mentions(error: &sqlx::Error, needle: &str) -> bool {
     match error {
         sqlx::Error::Database(db) => db.message().contains(needle),
@@ -3788,6 +3150,151 @@ const CREATE_TABLES: &[&str] = &[
         PRIMARY KEY (harness_id, event_id, kind),
         CONSTRAINT fk_harness_notify_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS harness_relay (
+        harness_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        label VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        local_enabled TINYINT NOT NULL DEFAULT 0,
+        owner_revoked TINYINT NOT NULL DEFAULT 0,
+        policy_epoch BIGINT NOT NULL DEFAULT 0,
+        protocol VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+        last_status_at VARCHAR(32) NULL,
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL,
+        PRIMARY KEY (harness_id),
+        UNIQUE KEY uq_harness_relay_label (label),
+        CONSTRAINT fk_harness_relay_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS client_installations (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        user_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        credential_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        client_kind VARCHAR(32) NOT NULL,
+        label VARCHAR(160) NULL,
+        created_at VARCHAR(32) NOT NULL,
+        last_seen_at VARCHAR(32) NOT NULL,
+        revoked_at VARCHAR(32) NULL,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_client_installations_credential (credential_digest),
+        KEY idx_client_installations_user (user_id, revoked_at),
+        CONSTRAINT fk_client_installations_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS policy_templates (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        allow_login TINYINT NOT NULL DEFAULT 1,
+        allow_bind TINYINT NOT NULL DEFAULT 1,
+        allow_host_relay TINYINT NOT NULL DEFAULT 1,
+        allow_remote_access TINYINT NOT NULL DEFAULT 1,
+        allow_shared_access TINYINT NOT NULL DEFAULT 1,
+        max_bound_harnesses BIGINT NULL,
+        max_online_harnesses BIGINT NULL,
+        max_login_clients BIGINT NULL,
+        max_remote_sessions BIGINT NULL,
+        is_builtin TINYINT NOT NULL DEFAULT 0,
+        is_default TINYINT NOT NULL DEFAULT 0,
+        version BIGINT NOT NULL DEFAULT 1,
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL,
+        updated_by VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_policy_templates_name (name),
+        KEY idx_policy_templates_default (is_default)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS account_policies (
+        account_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        template_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        allow_login TINYINT NULL,
+        allow_bind TINYINT NULL,
+        allow_host_relay TINYINT NULL,
+        allow_remote_access TINYINT NULL,
+        allow_shared_access TINYINT NULL,
+        max_bound_harnesses BIGINT NULL,
+        max_online_harnesses BIGINT NULL,
+        max_login_clients BIGINT NULL,
+        max_remote_sessions BIGINT NULL,
+        version BIGINT NOT NULL DEFAULT 1,
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL,
+        updated_by VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        PRIMARY KEY (account_id),
+        KEY idx_account_policies_template (template_id),
+        CONSTRAINT fk_account_policies_account FOREIGN KEY (account_id) REFERENCES users (id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS access_bans (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        subject_type VARCHAR(16) NOT NULL,
+        subject_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        scope VARCHAR(16) NOT NULL DEFAULT 'all',
+        reason VARCHAR(512) NOT NULL,
+        created_by VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        created_at VARCHAR(32) NOT NULL,
+        starts_at VARCHAR(32) NOT NULL,
+        expires_at VARCHAR(32) NULL,
+        lifted_by VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        lifted_at VARCHAR(32) NULL,
+        lift_reason VARCHAR(512) NULL,
+        PRIMARY KEY (id),
+        KEY idx_access_bans_subject (subject_type, subject_id, lifted_at),
+        KEY idx_access_bans_expiry (expires_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS relay_access_sessions (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        access_token_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        user_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        client_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        login_session_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        harness_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        key_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        origin VARCHAR(255) NOT NULL,
+        policy_version BIGINT NOT NULL DEFAULT 0,
+        generation BIGINT NOT NULL DEFAULT 0,
+        status VARCHAR(16) NOT NULL DEFAULT 'active',
+        created_at VARCHAR(32) NOT NULL,
+        expires_at VARCHAR(32) NOT NULL,
+        renew_after VARCHAR(32) NOT NULL,
+        ended_at VARCHAR(32) NULL,
+        end_reason VARCHAR(64) NULL,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_relay_access_token (access_token_digest),
+        KEY idx_relay_access_user_status (user_id, status, expires_at),
+        KEY idx_relay_access_harness (harness_id, status),
+        KEY idx_relay_access_login (login_session_id, status),
+        KEY idx_relay_access_client (client_id, status),
+        KEY idx_relay_access_key (harness_id, key_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS relay_usage_daily (
+        day CHAR(10) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        visitor_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        harness_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        client_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        upload_bytes BIGINT NOT NULL DEFAULT 0,
+        download_bytes BIGINT NOT NULL DEFAULT 0,
+        requests BIGINT NOT NULL DEFAULT 0,
+        updated_at VARCHAR(32) NOT NULL,
+        PRIMARY KEY (day, visitor_id, harness_id, client_id),
+        KEY idx_relay_usage_harness (day, harness_id),
+        KEY idx_relay_usage_visitor (visitor_id, day)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS relay_usage_batches (
+        batch_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        applied_at VARCHAR(32) NOT NULL,
+        PRIMARY KEY (batch_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        actor_user_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        action VARCHAR(64) NOT NULL,
+        target_type VARCHAR(32) NOT NULL,
+        target_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        summary VARCHAR(512) NOT NULL,
+        outcome VARCHAR(32) NOT NULL,
+        correlation_id VARCHAR(64) NOT NULL,
+        created_at VARCHAR(32) NOT NULL,
+        PRIMARY KEY (id),
+        KEY idx_admin_audit_created (created_at, id),
+        KEY idx_admin_audit_actor (actor_user_id, created_at),
+        KEY idx_admin_audit_target (target_type, target_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
 ];
 
 async fn migrate(pool: &MySqlPool) -> Result<(), String> {
@@ -3893,6 +3400,56 @@ async fn migrate(pool: &MySqlPool) -> Result<(), String> {
         .map_err(|_| {
             format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (frp reset)")
         })?;
+    // Seed the built-in default template once. It preserves existing local
+    // capabilities; operators must explicitly confirm/tighten limits before
+    // enabling public relay.
+    let now = now_utc();
+    sqlx::query(
+        "INSERT IGNORE INTO policy_templates (id, name, allow_login, allow_bind, allow_host_relay, allow_remote_access, allow_shared_access, max_bound_harnesses, max_online_harnesses, max_login_clients, max_remote_sessions, is_builtin, is_default, version, created_at, updated_at, updated_by) VALUES (?, 'Default', 1, 1, 1, 1, 1, NULL, NULL, NULL, NULL, 1, 1, 1, ?, ?, NULL)",
+    )
+    .bind(crate::policy::DEFAULT_TEMPLATE_ID)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| {
+        format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (policy default)")
+    })?;
+    sqlx::query(
+        "INSERT IGNORE INTO policy_templates (id, name, allow_login, allow_bind, allow_host_relay, allow_remote_access, allow_shared_access, max_bound_harnesses, max_online_harnesses, max_login_clients, max_remote_sessions, is_builtin, is_default, version, created_at, updated_at, updated_by) VALUES (?, 'Starter', 1, 1, 1, 1, 0, 2, 1, 3, 1, 1, 0, 1, ?, ?, NULL)",
+    )
+    .bind(crate::policy::STARTER_TEMPLATE_ID)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| {
+        format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (policy starter)")
+    })?;
+    ensure_column(
+        pool,
+        "sessions",
+        "client_id",
+        "ALTER TABLE sessions ADD COLUMN client_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL",
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE harness_relay SET local_enabled = 0, owner_revoked = 0, policy_epoch = policy_epoch + 1 WHERE local_enabled <> 0 OR owner_revoked <> 0",
+    )
+    .execute(pool)
+    .await
+    .map_err(|_| {
+        format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (relay reset)")
+    })?;
+    sqlx::query(
+        "UPDATE relay_access_sessions SET status = 'interrupted', ended_at = COALESCE(ended_at, ?), end_reason = COALESCE(end_reason, 'server_restart') WHERE status = 'active'",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| {
+        format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (relay sessions reset)")
+    })?;
     sqlx::query(
         "UPDATE harness_frp SET ready_at = NULL, lease_expires_at = NULL WHERE ready_at IS NOT NULL OR lease_expires_at IS NOT NULL",
     )

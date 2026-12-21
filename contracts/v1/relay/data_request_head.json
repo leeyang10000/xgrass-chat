@@ -1,0 +1,11 @@
+{
+  "type": "request_head",
+  "request_id": "req_0123456789abcdef0123456789abcdef",
+  "method": "GET",
+  "path_and_query": "/api/meta",
+  "headers": [
+    ["authorization", "Bearer xg_FAKE_NODE_KEY"],
+    ["origin", "https://chat.example.com"],
+    ["accept", "application/json"]
+  ]
+}

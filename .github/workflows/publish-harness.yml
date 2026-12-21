@@ -4,7 +4,7 @@ name: Publish harness
 # Pushes the node Harness image (xgrass-harness) to Aliyun ACR under the input
 # tag and the commit SHA7, then publishes GitHub Release harness-<tag> with the
 # node compose/env files and Windows/Linux/macOS harness binaries.
-# It never SSHes, never deploys, and never touches xgrass-server/xgrass-frps.
+# It never SSHes, never deploys, and never touches xgrass-server control plane images.
 on:
   workflow_dispatch:
     inputs:

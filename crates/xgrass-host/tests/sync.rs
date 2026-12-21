@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use xgrass_host::ReadyInfo;
 use xgrass_server::store::ServerStore;
-use xgrass_server::{start_server_with_store, FrpServerConfig, ServerOptions};
+use xgrass_server::{start_server_with_store, ServerOptions};
 
 struct RunningChild {
     child: Child,
@@ -157,7 +157,6 @@ async fn mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart() {
             port: Some(0),
             data_dir: Some(server_data.clone()),
             ui_dir: None,
-            frp: Some(FrpServerConfig::default()),
             ..Default::default()
         },
         store,
@@ -301,7 +300,6 @@ async fn mysql_host_enrolls_syncs_claims_and_converges_after_offline_restart() {
             port: Some(server_port),
             data_dir: Some(server_data),
             ui_dir: None,
-            frp: Some(FrpServerConfig::default()),
             ..Default::default()
         },
         store,
@@ -381,7 +379,6 @@ async fn mysql_host_login_server_auto_claims_without_enroll_code() {
                 port: Some(0),
                 data_dir: Some(server_data.clone()),
                 ui_dir: None,
-                frp: Some(FrpServerConfig::default()),
                 ..Default::default()
             },
             store,

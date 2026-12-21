@@ -10,6 +10,14 @@ use xgrass_core::ChatService;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Trusted relay transport context attached only inside the private relay
+/// listener so handlers create Secure cookies without trusting inbound
+/// forwarding headers.
+#[derive(Debug, Clone)]
+pub struct RelayRequestContext {
+    pub secure: bool,
+}
+
 /// Which credential authenticated one HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credential {
@@ -130,18 +138,20 @@ pub struct HostState {
     pub shutdown: CancellationToken,
     pub data_dir: PathBuf,
     pub port: Arc<Mutex<Option<u16>>>,
-    /// Dedicated loopback HTTP listener forwarded by frpc (`127.0.0.1:0`).
+    /// Dedicated loopback HTTP listener port while relay is enabled
+    /// (`127.0.0.1:0`, only reachable with the per-listener random token).
     pub tunnel_port: Arc<Mutex<Option<u16>>>,
-    /// Current probe challenge delivered via authenticated Server sync.
-    pub frp_probe_challenge: Arc<Mutex<Option<String>>>,
-    /// Current Server-assigned public node origin (from the FRP config).
-    pub frp_public_origin: Arc<Mutex<Option<String>>>,
-    /// Exact Web origin allowed to call the remote node tunnel API.
-    pub frp_web_origin: String,
+    /// Random in-memory token required on the relay listener; regenerated on
+    /// every listener start and never persisted or logged.
+    pub relay_listener_token: Arc<Mutex<Option<String>>>,
+    /// Current Server-assigned exact node public origin (validated locally).
+    pub relay_public_origin: Arc<Mutex<Option<String>>>,
+    /// Exact Web origin allowed to call relayed node API routes.
+    pub relay_web_origin: String,
     pub tls: bool,
     pub lan_enabled: bool,
     pub apps: Arc<crate::apps_proxy::AppSessions>,
-    pub frpc: Arc<crate::frpc::FrpcManager>,
+    pub relay: Arc<crate::relay::RelayManager>,
 }
 
 impl HostState {
@@ -178,39 +188,30 @@ impl HostState {
         let _ = &self.revoked_tx;
     }
 
-    pub fn set_frp_probe_challenge(&self, challenge: Option<String>) {
-        if let Ok(mut slot) = self.frp_probe_challenge.lock() {
-            *slot = challenge;
+    pub fn set_relay_listener_token(&self, token: Option<String>) {
+        if let Ok(mut slot) = self.relay_listener_token.lock() {
+            *slot = token;
         }
     }
 
-    pub fn frp_probe_challenge(&self) -> Option<String> {
-        self.frp_probe_challenge
+    pub fn relay_listener_token(&self) -> Option<String> {
+        self.relay_listener_token
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
     }
 
-    pub fn set_frp_public_origin(&self, origin: Option<String>) {
-        if let Ok(mut slot) = self.frp_public_origin.lock() {
+    pub fn set_relay_public_origin(&self, origin: Option<String>) {
+        if let Ok(mut slot) = self.relay_public_origin.lock() {
             *slot = origin;
         }
     }
 
-    pub fn frp_public_origin(&self) -> Option<String> {
-        self.frp_public_origin
+    pub fn relay_public_origin(&self) -> Option<String> {
+        self.relay_public_origin
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
-    }
-
-    pub fn frp_authorized(&self) -> bool {
-        crate::frpc::env_frp_authorized()
-            || self
-                .store
-                .sync_config()
-                .map(|config| config.frp_authorized)
-                .unwrap_or(false)
     }
 
     pub fn request_shutdown(&self) {
@@ -224,14 +225,8 @@ pub struct HostRuntimeGuard {
     pub lock: Arc<DataDirLock>,
 }
 
-/// Read allowed origins from `XGRASS_ALLOWED_ORIGINS`. Defaults only cover the
-/// Tauri webview and the local Vite dev server.
-pub fn frp_web_origin_from_env() -> String {
-    std::env::var("XGRASS_FRP_WEB_ORIGIN")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "https://chat.example.com".to_string())
+pub fn relay_web_origin_from_env() -> String {
+    crate::relay::RelayManager::env_web_origin()
 }
 
 pub fn allowed_origins_from_env() -> Vec<String> {
@@ -254,7 +249,7 @@ pub fn allowed_origins_from_env() -> Vec<String> {
 }
 
 /// Capabilities the node declares in `GET /api/meta`.
-pub fn node_capabilities(frp_enabled: bool, lan_enabled: bool) -> serde_json::Value {
+pub fn node_capabilities(relay_active: bool, lan_enabled: bool) -> serde_json::Value {
     serde_json::json!({
         "apps": true,
         "apps_remote": true,
@@ -262,8 +257,8 @@ pub fn node_capabilities(frp_enabled: bool, lan_enabled: bool) -> serde_json::Va
         "browser": true,
         "cua": true,
         "events": true,
-        "frp": frp_enabled,
-        "frp_http_v1": true,
+        "relay": relay_active,
+        "xgrass_relay_v1": true,
         "lan": lan_enabled,
         "mcp": true,
         "models": true,

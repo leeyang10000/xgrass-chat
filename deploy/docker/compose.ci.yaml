@@ -1,10 +1,13 @@
 # CI/smoke override for deploy/docker/compose.control.yaml.
 # Requires Docker Compose >= 2.24.4 for !override. Replaces production ports
 # so nothing binds host 3100 / 80 / 443. Smoke Caddy stays on the project
-# `control` network and talks to `server:3100` (not 127.0.0.1).
+# `control` network and talks to `server:3100` / `server:3101`.
 services:
   server:
-    ports: !override []
+    environment:
+      XGRASS_RELAY_INGRESS_BIND: 0.0.0.0:3101
+    ports: !override
+      - "127.0.0.1:${CI_RELAY_INGRESS_PORT:-13101}:3101"
 
   caddy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
@@ -16,25 +19,13 @@ services:
       CHAT_ADMIN_SITE: http://chat-admin.example.com
       CHAT_API_SITE: http://chat-server.example.com
       CHAT_UPSTREAM: server:3100
-      CHAT_FRP_ASK_URL: http://server:3100/internal/caddy/ask
-      CHAT_FRP_VHOST_UPSTREAM: frps:8080
+      CHAT_RELAY_ASK_URL: http://server:3100/internal/caddy/ask
+      CHAT_RELAY_UPSTREAM: server:3101
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./Caddyfile.site:/etc/caddy/Caddyfile.site:ro
       - ./Caddyfile.nodes:/etc/caddy/Caddyfile.nodes:ro
     ports: !override
-      - "127.0.0.1:${CI_CONTROL_HTTP_PORT:-18080}:80"
+      - "127.0.0.1:${CI_CONTROL_HTTP_PORT:-18090}:80"
     networks:
       - control
-
-  frps:
-    environment:
-      XGRASS_FRPS_AUTH_TOKEN: ${XGRASS_FRPS_AUTH_TOKEN:-smoke-only-not-a-real-token}
-      XGRASS_FRPS_TLS_CERT_FILE: /etc/frp/tls/server.crt
-      XGRASS_FRPS_TLS_KEY_FILE: /etc/frp/tls/server.key
-    volumes:
-      - ./frps.toml:/etc/frp/frps.toml:ro
-      - ${XGRASS_FRP_TLS_DIR:-./certs/frps}:/etc/frp/tls:ro
-    ports: !override
-      - "127.0.0.1:${CI_FRP_BIND_PORT:-17000}:7000"
-      - "127.0.0.1:${CI_FRP_HTTP_PORT:-18081}:8080"

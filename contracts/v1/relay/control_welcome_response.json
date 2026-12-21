@@ -1,0 +1,9 @@
+{
+  "type": "welcome",
+  "session_id": "rs_0123456789abcdef0123456789abcdef",
+  "generation": 4,
+  "policy_epoch": 7,
+  "public_origin": "https://xgrass-example.nodes.example.com",
+  "heartbeat_ms": 15000,
+  "timeout_ms": 45000
+}

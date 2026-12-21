@@ -161,7 +161,7 @@ The Android module is a third remote shell over the same two contracts:
   Android-only remembered LAN devices (Android Keystore-encrypted, bound to
   `harness_id + host + port + trust`), manual direct HTTPS nodes, and Server
   accounts whose claimed nodes prefer verified LAN discovery and fall back to
-  trusted `frp_endpoint` hosts.
+  the Server-advertised, strictly validated native relay endpoint (`relay_endpoint`).
 - Settings pages call the existing `/api/settings`, `/api/appearance`,
   `/api/providers*`, `/api/models/list`, `/api/env-status`, `/api/skills*`,
   `/api/mcp*`, `/api/browser-profile/clear`, `/api/cua/*` routes without

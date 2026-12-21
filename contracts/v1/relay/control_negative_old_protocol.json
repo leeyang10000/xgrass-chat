@@ -1,0 +1,8 @@
+{
+  "type": "hello",
+  "protocol": "frp_http_v1",
+  "policy_epoch": 0,
+  "capabilities": {
+    "http": true
+  }
+}

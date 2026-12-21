@@ -106,9 +106,14 @@ pub struct NodeSyncConfig {
     pub last_synced_revision: Option<i64>,
     pub last_sync_at: Option<String>,
     pub last_sync_error: Option<String>,
-    /// Explicit local opt-in for the FRP tunnel (never inferred from being
-    /// enrolled; existing registrations stay private until the owner enables).
-    pub frp_authorized: bool,
+    #[serde(default)]
+    pub relay_enabled: bool,
+    #[serde(default)]
+    pub relay_pending_enabled: Option<bool>,
+    #[serde(default)]
+    pub relay_bound_server_url: Option<String>,
+    #[serde(default)]
+    pub relay_bound_harness_id: Option<String>,
     #[serde(skip)]
     pub device_credential: Option<String>,
 }
@@ -191,30 +196,49 @@ fn migrate_node_tables(
             last_synced_revision INTEGER,
             last_sync_at TEXT,
             last_sync_error TEXT,
-            frp_authorized INTEGER NOT NULL DEFAULT 0
+            relay_enabled INTEGER NOT NULL DEFAULT 0,
+            relay_pending_enabled INTEGER,
+            relay_bound_server_url TEXT,
+            relay_bound_harness_id TEXT
         );
         ",
     )
     .map_err(|error| format!("create node tables: {error}"))?;
-    let has_frp_authorized: bool = tx
-        .prepare("PRAGMA table_info(node_sync_state)")
-        .and_then(|mut stmt| {
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
-            for name in rows {
-                if name? == "frp_authorized" {
-                    found = true;
+    for (column, alter) in [
+        (
+            "relay_enabled",
+            "ALTER TABLE node_sync_state ADD COLUMN relay_enabled INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "relay_pending_enabled",
+            "ALTER TABLE node_sync_state ADD COLUMN relay_pending_enabled INTEGER",
+        ),
+        (
+            "relay_bound_server_url",
+            "ALTER TABLE node_sync_state ADD COLUMN relay_bound_server_url TEXT",
+        ),
+        (
+            "relay_bound_harness_id",
+            "ALTER TABLE node_sync_state ADD COLUMN relay_bound_harness_id TEXT",
+        ),
+    ] {
+        let exists: bool = tx
+            .prepare("PRAGMA table_info(node_sync_state)")
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                let mut found = false;
+                for name in rows {
+                    if name? == column {
+                        found = true;
+                    }
                 }
-            }
-            Ok(found)
-        })
-        .map_err(|error| format!("inspect node sync table: {error}"))?;
-    if !has_frp_authorized {
-        tx.execute(
-            "ALTER TABLE node_sync_state ADD COLUMN frp_authorized INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(|error| format!("add node frp authorization column: {error}"))?;
+                Ok(found)
+            })
+            .map_err(|error| format!("inspect node sync table: {error}"))?;
+        if !exists {
+            tx.execute(alter, [])
+                .map_err(|error| format!("add node relay column {column}: {error}"))?;
+        }
     }
 
     let existing: Option<(String, i64)> = tx
@@ -718,9 +742,12 @@ impl HarnessStore {
             Option<String>,
             Option<String>,
             i64,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
         )> = conn
             .query_row(
-                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, frp_authorized FROM node_sync_state WHERE singleton = 1",
+                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id FROM node_sync_state WHERE singleton = 1",
                 [],
                 |row| {
                     Ok((
@@ -732,6 +759,9 @@ impl HarnessStore {
                         row.get(5)?,
                         row.get(6)?,
                         row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
                     ))
                 },
             )
@@ -745,7 +775,10 @@ impl HarnessStore {
             last_synced_revision,
             last_sync_at,
             last_sync_error,
-            frp_authorized,
+            relay_enabled,
+            relay_pending_enabled,
+            relay_bound_server_url,
+            relay_bound_harness_id,
         )) = row
         else {
             return Ok(NodeSyncConfig::default());
@@ -765,22 +798,55 @@ impl HarnessStore {
             last_synced_revision,
             last_sync_at,
             last_sync_error,
-            frp_authorized: frp_authorized != 0,
+            relay_enabled: relay_enabled != 0,
+            relay_pending_enabled: relay_pending_enabled.map(|value| value != 0),
+            relay_bound_server_url,
+            relay_bound_harness_id,
             device_credential,
         })
     }
 
-    /// Persist the explicit local tunnel opt-in. Does not clear enrollment.
-    pub fn set_frp_authorized(&self, authorized: bool) -> Result<(), String> {
+    /// Persist the local remote-access opt-in bound to the registered Server
+    /// origin and harness id, along with a pending explicit toggle intent.
+    pub fn set_relay_desired(
+        &self,
+        enabled: bool,
+        server_url: &str,
+        harness_id: &str,
+        pending: Option<bool>,
+    ) -> Result<(), String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "node database lock poisoned")?;
         conn.execute(
-            "INSERT INTO node_sync_state (singleton, frp_authorized) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET frp_authorized = excluded.frp_authorized",
-            params![if authorized { 1 } else { 0 }],
+            "INSERT INTO node_sync_state (singleton, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id) VALUES (1, ?1, ?2, ?3, ?4) ON CONFLICT(singleton) DO UPDATE SET relay_enabled = excluded.relay_enabled, relay_pending_enabled = excluded.relay_pending_enabled, relay_bound_server_url = excluded.relay_bound_server_url, relay_bound_harness_id = excluded.relay_bound_harness_id",
+            params![
+                if enabled { 1 } else { 0 },
+                pending.map(|value| if value { 1 } else { 0 }),
+                server_url,
+                harness_id
+            ],
         )
-        .map_err(|error| format!("save frp authorization: {error}"))?;
+        .map_err(|error| format!("save relay desired state: {error}"))?;
+        Ok(())
+    }
+
+    pub fn set_relay_pending(&self, pending: Option<bool>) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        conn.execute(
+            "UPDATE node_sync_state SET relay_pending_enabled = ?1 WHERE singleton = 1",
+            params![pending.map(|value| if value { 1 } else { 0 })],
+        )
+        .map_err(|error| format!("save relay pending intent: {error}"))?;
+        Ok(())
+    }
+
+    /// Legacy FRP flags never authorize the native relay or run old binaries.
+    pub fn clear_legacy_frp_enabled(&self) -> Result<(), String> {
         Ok(())
     }
 
@@ -802,7 +868,7 @@ impl HarnessStore {
             .lock()
             .map_err(|_| "node database lock poisoned")?;
         conn.execute(
-            "INSERT INTO node_sync_state (singleton, server_url, device_credential_ciphertext, device_credential_digest, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error) VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL) ON CONFLICT(singleton) DO UPDATE SET server_url = excluded.server_url, device_credential_ciphertext = excluded.device_credential_ciphertext, device_credential_digest = excluded.device_credential_digest, harness_name = excluded.harness_name, enrolled_at = excluded.enrolled_at, last_synced_revision = NULL, last_sync_at = NULL, last_sync_error = NULL",
+            "INSERT INTO node_sync_state (singleton, server_url, device_credential_ciphertext, device_credential_digest, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id) VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, 0, NULL, NULL, NULL) ON CONFLICT(singleton) DO UPDATE SET server_url = excluded.server_url, device_credential_ciphertext = excluded.device_credential_ciphertext, device_credential_digest = excluded.device_credential_digest, harness_name = excluded.harness_name, enrolled_at = excluded.enrolled_at, last_synced_revision = NULL, last_sync_at = NULL, last_sync_error = NULL, relay_enabled = 0, relay_pending_enabled = NULL, relay_bound_server_url = NULL, relay_bound_harness_id = NULL",
             params![server_url, ciphertext, digest, harness_name, now],
         )
         .map_err(|error| format!("save server enrollment: {error}"))?;
@@ -839,7 +905,10 @@ impl HarnessStore {
             "last_synced_revision": cfg.last_synced_revision,
             "last_sync_at": cfg.last_sync_at,
             "last_sync_error": cfg.last_sync_error,
-            "frp_authorized": cfg.frp_authorized,
+            "relay_enabled": cfg.relay_enabled,
+            "relay_pending_enabled": cfg.relay_pending_enabled,
+            "relay_bound_server_url": cfg.relay_bound_server_url,
+            "relay_bound_harness_id": cfg.relay_bound_harness_id,
             "protocol_version": 1,
         }))
     }

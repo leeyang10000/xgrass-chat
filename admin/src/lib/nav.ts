@@ -1,4 +1,4 @@
-import { Gift, LayoutDashboard, UsersRound } from 'lucide-react'
+import { Ban, Gift, LayoutDashboard, ListChecks, ScrollText, Server, ShieldCheck, UsersRound, Waypoints } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
 export type NavItem = {
@@ -40,6 +40,17 @@ export const navGroups: NavGroup[] = [
         icon: UsersRound,
         keywords: ['user', 'account', '用户', '账号'],
       },
+    ],
+  },
+  {
+    title: '远程访问',
+    items: [
+      { to: '/relay-devices', label: '设备管理', icon: Server, keywords: ['device', 'harness', 'client', '设备'] },
+      { to: '/relay-sessions', label: '远程会话', icon: Waypoints, keywords: ['session', 'relay', '会话'] },
+      { to: '/bans', label: '黑名单', icon: Ban, keywords: ['ban', 'blacklist', '黑名单', '封禁'] },
+      { to: '/policies', label: '权限模板', icon: ShieldCheck, keywords: ['policy', 'quota', '权限', '配额'] },
+      { to: '/usage', label: '流量统计', icon: ListChecks, keywords: ['usage', 'traffic', '流量'] },
+      { to: '/audit', label: '审计日志', icon: ScrollText, keywords: ['audit', 'log', '审计'] },
     ],
   },
 ]

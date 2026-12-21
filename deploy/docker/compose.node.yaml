@@ -6,7 +6,6 @@ services:
     restart: unless-stopped
     environment:
       XGRASS_HOME: /data
-      XGRASS_FRPC_PATH: /usr/local/bin/frpc
       XGRASS_BUILTIN_APPS: /app/built-in-apps
       XGRASS_BUILTIN_SKILLS: /app/built-in-skills
       XGRASS_SERVER_URL: ${XGRASS_SERVER_URL:-}
@@ -15,18 +14,12 @@ services:
       XGRASS_TLS_CERT: ${XGRASS_TLS_CERT:-}
       XGRASS_TLS_KEY: ${XGRASS_TLS_KEY:-}
       XGRASS_ALLOWED_ORIGINS: ${XGRASS_ALLOWED_ORIGINS:?set XGRASS_ALLOWED_ORIGINS}
-      # Explicit local tunnel opt-in (default off); Server switch, pilot
-      # allow-list and Server-side node authorization are also required.
-      XGRASS_FRP_ENABLED: ${XGRASS_FRP_ENABLED:-0}
-      # Local deployment secrets/CA (never sent by Server sync). The token is
-      # read from a read-only file mount; CA and serverName verify the frps
-      # control TLS certificate.
-      # Optional; missing file is reported as missing_config and does not
-      # prevent the container from starting or using local/LAN mode.
-      XGRASS_FRP_TRANSPORT_TOKEN_FILE: /etc/xgrass/certs/frps-token
-      XGRASS_FRP_CA_FILE: ${XGRASS_FRP_CA_FILE:-/etc/xgrass/certs/frps-ca.crt}
-      XGRASS_FRP_SERVER_NAME: ${XGRASS_FRP_SERVER_NAME:-frps.example.com}
-      XGRASS_FRP_WEB_ORIGIN: ${XGRASS_FRP_WEB_ORIGIN:-https://chat.example.com}
+      # Explicit deployment-managed remote-access authorization (default off).
+      # XGRASS_RELAY_ENABLED=1 replaces the UI toggle for Docker nodes.
+      XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-0}
+      XGRASS_RELAY_WEB_ORIGIN: ${XGRASS_RELAY_WEB_ORIGIN:-https://chat.example.com}
+      XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-nodes.example.com}
+      XGRASS_RELAY_CA_FILE: ${XGRASS_RELAY_CA_FILE:-}
     volumes:
       - harness_data:/data
       - ./certs:/etc/xgrass/certs:ro

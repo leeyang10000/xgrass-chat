@@ -17,21 +17,23 @@ use axum::response::Response;
 use cookie::Cookie;
 use serde_json::json;
 
-use crate::frp::FrpServerConfig;
+use crate::relay::{RelayConfig, RelayRegistry, UsageMeter};
 use crate::store::{token_digest, AuthSession, ServerStore};
 
 pub const SESSION_COOKIE: &str = "xg_session";
 pub const CSRF_COOKIE: &str = "xg_csrf";
 pub const CSRF_HEADER: &str = "x-csrf-token";
+/// Long-lived host-only opaque installation identity (server stores digest).
+pub const CLIENT_COOKIE: &str = "xg_client";
+/// Header/body field used by desktop/Android clients to reuse an installation.
+pub const CLIENT_INSTALL_HEADER: &str = "x-xgrass-client-install";
 
 #[derive(Clone)]
 pub struct ServerState {
     pub store: Arc<ServerStore>,
     pub rate: Arc<RateLimiter>,
-    pub frp: FrpServerConfig,
-    /// Wakes the FRP readiness probe loop after a NewProxy event (which only
-    /// triggers a check; it never marks a tunnel ready by itself).
-    pub frp_probe_wake: Arc<tokio::sync::Notify>,
+    /// Single-instance in-memory relay registry (live sessions/grants/access).
+    pub relay: Arc<RelayRegistry>,
     pub cookie_secure: bool,
     pub ui_dir: Option<PathBuf>,
     pub admin_dir: Option<PathBuf>,
@@ -82,15 +84,23 @@ pub fn allowed_origins_from_env() -> Vec<String> {
 }
 
 impl ServerState {
-    pub fn new(store: Arc<ServerStore>, frp: FrpServerConfig, ui_dir: Option<PathBuf>) -> Self {
+    pub fn new(store: Arc<ServerStore>, ui_dir: Option<PathBuf>) -> Self {
+        Self::with_relay(store, ui_dir, RelayConfig::from_env())
+    }
+
+    pub fn with_relay(
+        store: Arc<ServerStore>,
+        ui_dir: Option<PathBuf>,
+        relay_config: RelayConfig,
+    ) -> Self {
         let insecure_http = std::env::var("XGRASS_SERVER_INSECURE_HTTP")
             .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let relay = RelayRegistry::new(relay_config, Arc::new(UsageMeter::new()));
         Self {
             store,
             rate: Arc::new(RateLimiter::default()),
-            frp,
-            frp_probe_wake: Arc::new(tokio::sync::Notify::new()),
+            relay,
             cookie_secure: !insecure_http,
             ui_dir,
             admin_dir: crate::default_admin_dir(),
@@ -358,6 +368,14 @@ pub fn session_cookie_header(state: &ServerState, token: &str, ttl_secs: i64) ->
     let secure = if state.cookie_secure { "; Secure" } else { "" };
     // Host-only cookie: no Domain attribute.
     format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl_secs}{secure}")
+}
+
+pub fn client_cookie_header(state: &ServerState, credential: &str) -> String {
+    let secure = if state.cookie_secure { "; Secure" } else { "" };
+    // Host-only, HttpOnly installation identity: never readable by scripts.
+    format!(
+        "{CLIENT_COOKIE}={credential}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure}"
+    )
 }
 
 pub fn csrf_cookie_header(state: &ServerState, csrf: &str, ttl_secs: i64) -> String {

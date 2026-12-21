@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // Build the xgrass-harness sidecar for this host/target and place it where
 // Tauri `externalBin` expects it: src-tauri/binaries/xgrass-harness-<triple>[.exe].
-// Also fetch/verify the pinned FRP v0.72.1 `frpc` sidecar for the platform and
-// place it at src-tauri/binaries/frpc-<triple>[.exe] for packaging. A missing
-// frpc only disables remote FRP; local desktop/LAN chat still works at runtime.
+// Remote access uses the native Rust application-layer relay (no external
+// tunnel binary is fetched, verified, copied or packaged).
 
 import { spawnSync } from "node:child_process";
 import { chmod, copyFile, mkdir, stat } from "node:fs/promises";
@@ -26,50 +25,15 @@ function hostTriple() {
 }
 
 function parseArgs(argv) {
-  const out = { release: false, profile: null, target: null, skipFrpc: false };
+  const out = { release: false, profile: null, target: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--release") out.release = true;
     else if (arg === "--debug") out.release = false;
-    else if (arg === "--skip-frpc") out.skipFrpc = true;
     else if (arg === "--profile") out.profile = argv[++i];
     else if (arg === "--target") out.target = argv[++i];
   }
   return out;
-}
-
-async function prepareFrpc(host, target) {
-  if (target !== host) {
-    // fetch-frp.mjs only downloads the running host platform asset. Cross
-    // builds must prepare the target-specific binary in a matching runner.
-    const ext = isWindows ? ".exe" : "";
-    const existing = join(OUT_DIR, `frpc-${target}${ext}`);
-    try {
-      await stat(existing);
-      return;
-    } catch {
-      throw new Error(
-        `missing target frpc binary ${existing}; run prepare-sidecar for ${target} on a compatible host`,
-      );
-    }
-  }
-  console.log("[prepare-sidecar] fetching/verifying pinned frpc");
-  const fetched = spawnSync(
-    process.execPath,
-    [join(ROOT, "scripts", "fetch-frp.mjs"), "--only", "frpc"],
-    { cwd: ROOT, stdio: "inherit" },
-  );
-  if (fetched.status !== 0) {
-    throw new Error("fetch-frp.mjs failed; frpc is required for packaging");
-  }
-  const ext = isWindows ? ".exe" : "";
-  const dest = join(OUT_DIR, `frpc-${target}${ext}`);
-  const info = await stat(dest);
-  if (!info.isFile() || info.size === 0) {
-    throw new Error(`frpc binary is missing or empty: ${dest}`);
-  }
-  if (!isWindows) await chmod(dest, 0o755);
-  console.log(`[prepare-sidecar] verified ${dest}`);
 }
 
 async function main() {
@@ -110,10 +74,6 @@ async function main() {
   await copyFile(built, dest);
   if (!isWindows) await chmod(dest, 0o755);
   console.log(`[prepare-sidecar] wrote ${dest}`);
-
-  if (!args.skipFrpc) {
-    await prepareFrpc(host, target);
-  }
 }
 
 main().catch((error) => {

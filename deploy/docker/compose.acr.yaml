@@ -10,6 +10,3 @@ services:
   server:
     # Fixed Chat-specific repository; cannot be overridden by SERVER_IMAGE_NAME.
     image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-chat-server:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}
-
-  frps:
-    image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-frps:${IMAGE_TAG:?set IMAGE_TAG (fixed release version)}

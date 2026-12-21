@@ -349,7 +349,7 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
     val summary = when {
         session != null && session?.source == "lan" -> "${session?.label} · 局域网"
         session != null && session?.source == "manual" -> "${session?.label} · 手填直连"
-        session != null && session?.source == "frp" -> "${session?.label} · FRP"
+        session != null && session?.source == "relay" -> "${session?.label} · 中继"
         session != null -> "${session?.label} · 局域网"
         connection.connectingKey != null -> connection.connectingLabel ?: "正在连接…"
         else -> "未连接"
@@ -516,7 +516,7 @@ private fun ProductScopePanel(container: AppContainer, onClose: (() -> Unit)?) {
             )
             if (serverInfo) {
                 Text(
-                    "登录后可获取账号已认领的节点：同一 Wi-Fi 下优先局域网自动发现，否则通过 Server 发布的可信 FRP 端点连接。局域网独立入口不会自动取用账号 Key。",
+                    "登录后可获取账号已认领的节点：同一 Wi-Fi 下优先局域网自动发现，否则通过 Server 签发的短期访问会话连接节点的受信任域名。局域网独立入口不会自动取用账号 Key。",
                     color = c.muted, style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
@@ -955,7 +955,7 @@ private fun ServerSection(
         Column(Modifier.fillMaxWidth()) {
             for (key in account.keys) {
                 val current = session != null && session.harnessId == key.harnessId &&
-                    (session.source == "frp" || session.source == "account-lan" || session.source == "account-manual")
+                    (session.source == "relay" || session.source == "account-lan" || session.source == "account-manual")
                 val connecting = connection.connectingKey == key.id
                 Row(
                     Modifier
@@ -971,10 +971,10 @@ private fun ServerSection(
                         Text(key.displayName, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             when {
-                                key.frpEndpoint != null -> "FRP · ${key.frpEndpoint.removePrefix("https://")}"
-                                key.frpStatus == "disabled" -> "仅局域网（FRP 未开启）"
-                                key.frpStatus == "connecting" -> "FRP 隧道连接中"
-                                key.frpStatus == "offline" || key.frpStatus == "revoked" -> "FRP 离线"
+                                key.relayEndpoint != null -> "中继 · ${key.relayEndpoint.removePrefix("https://")}"
+                                key.relayStatus == "disabled" || key.relayStatus == "unsupported" -> "仅局域网（远程访问未开启）"
+                                key.relayStatus == "connecting" -> "中继连接中"
+                                key.relayStatus == "offline" || key.relayStatus == "revoked" -> "中继离线"
                                 else -> key.harnessId.takeLast(12)
                             },
                             color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -983,7 +983,7 @@ private fun ServerSection(
                     when {
                         current -> {
                             val source = when (session?.source) {
-                                "frp" -> "FRP"
+                                "relay" -> "中继"
                                 "account-manual" -> "手填"
                                 else -> "局域网"
                             }

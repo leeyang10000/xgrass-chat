@@ -42,6 +42,7 @@ class NodeSession internal constructor(
     val scope: CoroutineScope,
     val tier: String? = null,
     val bindingHarnessId: String? = null,
+    val relayAccess: RelayAccess? = null,
 ) {
     fun info(): SessionInfo = SessionInfo(
         generation = generation,
@@ -93,11 +94,12 @@ class NodeSessionManager(
         trustedCertPem: String? = null,
         tier: String? = null,
         bindingHarnessId: String? = null,
+        relayAccess: RelayAccess? = null,
     ): NodeSession {
         val gen = generation.incrementAndGet()
         disposeCurrent(resetSignal = null)
         val allowHttp = origin.startsWith("http://127.0.0.1") || origin.startsWith("http://localhost")
-        val api = HarnessApi(origin, token, trustedCertPem, allowLoopbackHttp = allowHttp)
+        val api = HarnessApi(origin, token, trustedCertPem, allowLoopbackHttp = allowHttp, relayAccess = relayAccess)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val session = NodeSession(
             generation = gen,
@@ -112,6 +114,7 @@ class NodeSessionManager(
             scope = scope,
             tier = tier,
             bindingHarnessId = bindingHarnessId,
+            relayAccess = relayAccess,
         )
         current = session
         _info.value = session.info()
@@ -126,7 +129,7 @@ class NodeSessionManager(
         val updated = NodeSession(
             session.generation, session.harnessId, session.label, session.origin, session.source,
             session.token, session.trustedCertPem, session.api, meta, session.scope,
-            session.tier, session.bindingHarnessId,
+            session.tier, session.bindingHarnessId, session.relayAccess,
         )
         current = updated
         _info.value = updated.info()
@@ -153,6 +156,7 @@ class NodeSessionManager(
         if (old != null) {
             old.scope.cancel()
             runCatching { old.api.client().dispatcher.cancelAll() }
+            old.relayAccess?.disconnect()
         }
         current = null
         _info.value = null

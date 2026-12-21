@@ -10,9 +10,36 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use support::{with_mysql_database, TestDatabase};
 use tokio::process::Command;
-use xgrass_server::frp::FrpServerConfig;
+use xgrass_server::relay::RelayConfig;
 use xgrass_server::store::ServerStore;
 use xgrass_server::{start_server_with_store, RunningServer, ServerOptions};
+
+fn relay_config(enabled: bool, pilots: &[&str]) -> RelayConfig {
+    RelayConfig {
+        enabled,
+        pilot_nodes: pilots.iter().map(|id| id.to_string()).collect(),
+        node_domain_suffix: "nodes.example.com".to_string(),
+        web_origin: "https://chat.example.com".to_string(),
+        ingress_bind: "127.0.0.1:0".parse().unwrap(),
+        trusted_ingress_cidrs: vec!["127.0.0.1/32".into()],
+        max_active_per_node: 32,
+        max_long_per_node: 16,
+        reserved_short_slots: 4,
+        max_pending_per_node: 16,
+        max_active_global: 256,
+        max_pending_global: 128,
+        open_timeout_ms: 10_000,
+        first_response_ms: 30_000,
+        heartbeat_ms: 15_000,
+        heartbeat_timeout_ms: 45_000,
+        policy_revalidate_secs: 5,
+        access_ttl_secs: 300,
+        access_renew_after_secs: 240,
+        usage_flush_secs: 10,
+        usage_retention_days: 400,
+        audit_retention_days: 365,
+    }
+}
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -40,7 +67,7 @@ async fn start_test_server(
     db: &TestDatabase,
     data_dir: &Path,
     ui_dir: Option<PathBuf>,
-    frp: FrpServerConfig,
+    relay: RelayConfig,
 ) -> RunningServer {
     let store = Arc::new(
         ServerStore::open_url(db.url(), data_dir)
@@ -51,7 +78,7 @@ async fn start_test_server(
         ServerOptions {
             port: Some(0),
             ui_dir,
-            frp: Some(frp),
+            relay: Some(relay),
             ..Default::default()
         },
         store,
@@ -71,17 +98,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             &db,
             &temp.path().join("server-data"),
             Some(ui_dir),
-            FrpServerConfig {
-                enabled: true,
-                frps_addr: Some("frps.example.com:7000".into()),
-                node_domain_suffix: Some("nodes.example.com".into()),
-                public_scheme: "https".into(),
-                pilot_nodes: vec!["h_node_1".into()],
-                control_domain: Some("frps.example.com".into()),
-                probe_addr: Some("http://127.0.0.1:18080".into()),
-                lease_secs: 60,
-                probe_interval_secs: 20,
-            },
+            relay_config(true, &["h_node_1"]),
         )
         .await;
         let base = format!("http://127.0.0.1:{}", server.port);
@@ -488,7 +505,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                     {"id": "key_1", "name": "Default", "token": token_one, "revoked_at": null},
                     {"id": "key_2", "name": "Old", "token": token_two, "revoked_at": null}
                 ],
-                "frp": {"protocol": "frp_http_v1", "local_enabled": true}
+                "relay": {"protocol": "xgrass_relay_v1", "local_enabled": true}
             }))
             .send()
             .await
@@ -496,48 +513,11 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(response.status(), 200);
         let synced = body(response).await;
         assert_eq!(synced["accepted_revision"], 1);
-        assert!(synced["frp"].is_object(), "FRP enabled must issue config");
-        assert_eq!(synced["frp"]["protocol"], "frp_http_v1");
-        assert!(synced["frp"]["frps_addr"]
-            .as_str()
-            .unwrap()
-            .contains("frps.example.com"));
-        assert!(synced["frp"]["credential"]
-            .as_str()
-            .unwrap()
-            .starts_with("xfrp_"));
-        let issued_domain = synced["frp"]["endpoint"]
-            .as_str()
-            .unwrap()
-            .trim_start_matches("https://")
-            .to_string();
-        // NewProxy triggers a probe; readiness is only granted by a matching
-        // authenticated probe challenge.
-        let targets = server
-            .state
-            .store
-            .frp_probe_targets(&server.state.frp)
-            .await
-            .unwrap();
-        let target = targets
-            .iter()
-            .find(|target| target.harness_id == "h_node_1")
-            .unwrap();
-        assert_eq!(target.domain, issued_domain);
-        server
-            .state
-            .store
-            .frp_record_probe(
-                &target.harness_id,
-                &target.proxy_name,
-                &target.domain,
-                &target.probe_challenge,
-                true,
-                None,
-                &server.state.frp,
-            )
-            .await
-            .unwrap();
+        // Enroll-code legacy node has no owner account: relay stays disabled
+        // without allocating any public origin.
+        assert_eq!(synced["relay"]["status"], "disabled");
+        assert!(synced["relay"]["public_origin"].is_null());
+        assert!(synced.get("frp").is_none());
         let response = http
             .post(&sync_url)
             .bearer_auth(&device_credential)
@@ -583,7 +563,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                     {"id": "key_2", "name": "Old", "revoked_at": "2026-01-01T00:00:00Z"},
                     {"id": "key_3", "name": "Laptop", "token": token_three, "revoked_at": null}
                 ],
-                "frp": {"protocol": "frp_http_v1", "local_enabled": true}
+                "relay": {"protocol": "xgrass_relay_v1", "local_enabled": true}
             }))
             .send()
             .await
@@ -609,10 +589,10 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(claimed["key"]["token"], token_one);
         assert_eq!(claimed["key"]["harness_id"], "h_node_1");
         assert_eq!(claimed["key"]["local"], false);
-        assert!(claimed["key"]["frp_endpoint"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://"));
+        assert!(claimed["key"]["frp_endpoint"].is_null());
+        assert!(claimed["key"]["frp_status"].is_null() || claimed["key"]["frp_status"] == "disabled");
+        assert_eq!(claimed["key"]["relay_status"], "disabled");
+        assert!(claimed["key"]["relay_endpoint"].is_null());
         let response = http
             .post(format!("{base}/v1/keys/claim"))
             .bearer_auth(&token_b)
@@ -676,10 +656,9 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             .unwrap()
             .clone();
         assert_eq!(listed_one["token"], token_one);
-        assert!(listed_one["frp_endpoint"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://"));
+        assert!(listed_one["frp_endpoint"].is_null());
+        assert_eq!(listed_one["relay_status"], "disabled");
+        assert!(listed_one["relay_endpoint"].is_null());
         assert!(listed_one["last_seen"].is_string());
         let response = http
             .get(format!("{base}/v1/keys"))
@@ -787,7 +766,7 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
                 "name": "Office PC",
                 "revision": 3,
                 "keys": [],
-                "frp": {"protocol": "frp_http_v1", "local_enabled": true}
+                "relay": {"protocol": "xgrass_relay_v1", "local_enabled": true}
             }))
             .send()
             .await
@@ -825,128 +804,132 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(response.status(), 409);
         assert_eq!(body(response).await["code"], "stale_revision");
 
-        // FRP plugin route uses the exact v0.72.1 Login/NewProxy wire shapes.
-        let frp_credential = synced["frp"]["credential"].as_str().unwrap().to_string();
-        let proxy_name = synced["frp"]["proxy_name"].as_str().unwrap().to_string();
+        // Native relay authorization uses the owner-bound login harness.
+        let login_harness_id = login_enrolled["harness_id"].as_str().unwrap().to_string();
+        let login_device_credential = login_enrolled["device_credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let login_sync = http
+            .post(&sync_url)
+            .bearer_auth(&login_device_credential)
+            .json(&json!({
+                "harness_id": login_harness_id,
+                "name": "Login HTTP",
+                "revision": 1,
+                "keys": [],
+                "relay": {"protocol": "xgrass_relay_v1", "local_enabled": true}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_sync.status(), 200);
+        let login_sync_body = body(login_sync).await;
+        assert_eq!(login_sync_body["relay"]["protocol"], "xgrass_relay_v1");
+        assert_eq!(login_sync_body["relay"]["status"], "offline");
+        let origin = login_sync_body["relay"]["public_origin"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(origin.starts_with("https://xgrass-"));
+        assert!(origin.ends_with(".nodes.example.com"));
+        let assigned_domain = origin.trim_start_matches("https://").to_string();
+        // Caddy ask approves only exact allocated/authorised pilot domains.
         let response = http
-            .post(format!("{base}/internal/frp-plugin"))
-            .json(&json!({
-                "version": "0.1.0",
-                "op": "Login",
-                "content": {
-                    "version": "0.72.1",
-                    "hostname": "node",
-                    "metas": {
-                        "xgrass_proxy": proxy_name,
-                        "xgrass_credential": frp_credential,
-                        "xgrass_protocol": "frp_http_v1"
-                    }
-                }
-            }))
+            .get(format!("{base}/internal/caddy/ask?domain={assigned_domain}"))
             .send()
             .await
             .unwrap();
-        let login = body(response).await;
-        assert_eq!(login["reject"], false);
-        assert_eq!(login["unchange"], false);
-        assert_eq!(login["content"]["user"], proxy_name.as_str());
-        let run_id = login["content"]["run_id"].as_str().unwrap().to_string();
-        let own_proxy = http
-            .post(format!("{base}/internal/frp-plugin"))
-            .json(&json!({
-                "version": "0.1.0",
-                "op": "NewProxy",
-                "content": {
-                    "user": {
-                        "user": proxy_name,
-                        "metas": {
-                            "xgrass_credential": frp_credential,
-                            "xgrass_protocol": "frp_http_v1"
-                        },
-                        "run_id": run_id
-                    },
-                    "proxy_name": proxy_name,
-                    "proxy_type": "http",
-                    "custom_domains": [issued_domain]
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(body(own_proxy).await["reject"], false);
+        assert_eq!(response.status(), 200);
         let response = http
-            .post(format!("{base}/internal/frp-plugin"))
-            .json(&json!({
-                "version": "0.1.0",
-                "op": "NewProxy",
-                "content": {
-                    "user": {
-                        "user": proxy_name,
-                        "metas": {"xgrass_credential": frp_credential},
-                        "run_id": run_id
-                    },
-                    "proxy_name": "someone-else",
-                    "proxy_type": "http",
-                    "custom_domains": [issued_domain]
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(body(response).await["reject"], true);
-        // Edge approve endpoints: cert ask allows the assigned domain, edge
-        // authorize requires SNI=Host and an active readiness lease.
-        let ask = http
-            .get(format!("{base}/internal/caddy/ask?domain={issued_domain}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ask.status(), 200);
-        let ask_unknown = http
             .get(format!("{base}/internal/caddy/ask?domain=evil.nodes.example.com"))
             .send()
             .await
             .unwrap();
-        assert_eq!(ask_unknown.status(), 404);
-        let authorized = http
-            .get(format!("{base}/internal/edge/authorize"))
-            .header("x-xgrass-host", &issued_domain)
-            .header("x-xgrass-sni", &issued_domain)
-            .header("x-xgrass-original-uri", "/api/meta")
+        assert_eq!(response.status(), 404);
+        // Non-owner cannot revoke/re-approve.
+        let response = http
+            .put(format!("{base}/v1/harnesses/{login_harness_id}/relay-policy"))
+            .bearer_auth(&token_b)
+            .json(&json!({"action": "revoke", "expected_epoch": 1}))
             .send()
             .await
             .unwrap();
-        assert_eq!(authorized.status(), 204);
-        let blocked = http
-            .get(format!("{base}/internal/edge/authorize"))
-            .header("x-xgrass-host", &issued_domain)
-            .header("x-xgrass-sni", &issued_domain)
-            .header("x-xgrass-original-uri", "/api/node/keys")
+        assert_eq!(response.status(), 403);
+        // Owner revocation takes effect immediately; device sync cannot clear it.
+        let response = http
+            .put(format!("{base}/v1/harnesses/{login_harness_id}/relay-policy"))
+            .bearer_auth(&token_a)
+            .json(&json!({"action": "revoke", "expected_epoch": 1}))
             .send()
             .await
             .unwrap();
-        assert_eq!(blocked.status(), 403);
-        let mismatch = http
-            .get(format!("{base}/internal/edge/authorize"))
-            .header("x-xgrass-host", &issued_domain)
-            .header("x-xgrass-sni", "other.nodes.example.com")
-            .header("x-xgrass-original-uri", "/api/meta")
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["relay"]["status"], "revoked");
+        let response = http
+            .get(format!("{base}/internal/caddy/ask?domain={assigned_domain}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(mismatch.status(), 403);
-        // Revocation immediately blocks the known domain at the edge.
-        server.state.store.revoke_frp("h_node_1").await.unwrap();
-        let revoked_edge = http
-            .get(format!("{base}/internal/edge/authorize"))
-            .header("x-xgrass-host", &issued_domain)
-            .header("x-xgrass-sni", &issued_domain)
-            .header("x-xgrass-original-uri", "/api/meta")
+        assert_eq!(response.status(), 404);
+        let resync = http
+            .post(&sync_url)
+            .bearer_auth(&login_device_credential)
+            .json(&json!({
+                "harness_id": login_harness_id,
+                "name": "Login HTTP",
+                "revision": 1,
+                "keys": [],
+                "relay": {"protocol": "xgrass_relay_v1", "local_enabled": true}
+            }))
             .send()
             .await
             .unwrap();
-        assert_eq!(revoked_edge.status(), 403);
-
+        assert_eq!(resync.status(), 200);
+        let resync_body = body(resync).await;
+        assert_eq!(resync_body["relay"]["status"], "revoked");
+        assert_eq!(resync_body["relay"]["policy_epoch"], 2);
+        // Explicit device toggle is idempotent and epoch-checked.
+        let response = http
+            .put(format!("{base}/v1/harness/relay"))
+            .bearer_auth(&login_device_credential)
+            .json(&json!({"enabled": true, "expected_epoch": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = http
+            .put(format!("{base}/v1/harness/relay"))
+            .bearer_auth(&login_device_credential)
+            .json(&json!({"enabled": true, "expected_epoch": 99}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        // Owner re-approval clears only owner revocation.
+        let response = http
+            .put(format!("{base}/v1/harnesses/{login_harness_id}/relay-policy"))
+            .bearer_auth(&token_a)
+            .json(&json!({"action": "approve", "expected_epoch": 2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["relay"]["status"], "offline");
+        // Old FRP plugin/edge endpoints are gone.
+        let response = http
+            .post(format!("{base}/internal/frp-plugin"))
+            .json(&json!({"op": "Login", "content": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        let response = http
+            .get(format!("{base}/v1/harness/frp/refresh"))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(response.status(), 200);
         // Logout revokes the session.
         let response = http
             .post(format!("{base}/v1/auth/logout"))
@@ -969,90 +952,6 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated MySQL 8.4"]
-async fn mysql_disabled_or_unconfigured_frp_returns_null_and_local_cannot_be_claimed() {
-    with_mysql_database(|db| async move {
-        let temp = tempfile::tempdir().unwrap();
-        let server = start_test_server(
-            &db,
-            &temp.path().join("server-data"),
-            None,
-            FrpServerConfig::default(),
-        )
-        .await;
-        let base = format!("http://127.0.0.1:{}", server.port);
-        let http = client();
-        let response = http.get(format!("{base}/health")).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(body(response).await, json!({"ok": true}));
-        let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
-        assert_eq!(response.status(), 404);
-        assert_eq!(body(response).await["code"], "not_found");
-        let response = http.get(format!("{base}/v1/auth/me")).send().await.unwrap();
-        assert_eq!(response.status(), 401);
-        let invite = server
-            .state
-            .store
-            .create_invite(None, 1, None, None)
-            .await
-            .unwrap();
-        let response = http
-            .post(format!("{base}/v1/auth/register"))
-            .json(&json!({"email": "frp@example.com", "password": "password-frp-123", "invite_code": invite.code, "client": "desktop"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let user_token = body(response).await["token"].as_str().unwrap().to_string();
-        let (code, _) = server
-            .state
-            .store
-            .issue_enroll_code(120)
-            .await
-            .unwrap();
-        let response = http
-            .post(format!("{base}/v1/harness/enroll"))
-            .json(&json!({"harness_id": "h_frp_off", "name": "Node", "enroll_code": code}))
-            .send()
-            .await
-            .unwrap();
-        let credential = body(response).await["device_credential"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let key_token = "xg_local_key_token_abcdefghijkl";
-        let response = http
-            .post(format!("{base}/v1/harness/sync"))
-            .bearer_auth(&credential)
-            .json(&json!({
-                "harness_id": "h_frp_off",
-                "name": "Node",
-                "revision": 1,
-                "keys": [{"id": "key_1", "name": "Default", "token": key_token, "revoked_at": null}]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let sync_body = body(response).await;
-        assert!(sync_body["frp"].is_null(), "no fake endpoint without FRP");
-        let response = http
-            .post(format!("{base}/v1/keys/claim"))
-            .bearer_auth(&user_token)
-            .json(&json!({"api_key": key_token}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let claimed = body(response).await;
-        assert!(claimed["key"]["frp_endpoint"].is_null());
-        let _ = claimed;
-        server.stop().await;
-    })
-    .await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated MySQL 8.4"]
 async fn mysql_admin_api_invites_stats_users_and_disable() {
@@ -1063,7 +962,7 @@ async fn mysql_admin_api_invites_stats_users_and_disable() {
             &db,
             &temp.path().join("server-data"),
             None,
-            FrpServerConfig::default(),
+            relay_config(false, &[]),
         )
         .await;
         let base = format!("http://127.0.0.1:{}", server.port);
@@ -1353,7 +1252,6 @@ async fn mysql_admin_host_serves_admin_spa_and_chat_host_keeps_ui() {
                 ui_dir: Some(ui_dir),
                 admin_dir: Some(admin_dir),
                 admin_hosts: Some(vec!["chat-admin.example.com".into()]),
-                frp: Some(FrpServerConfig::default()),
                 ..Default::default()
             },
             store,
@@ -1399,7 +1297,7 @@ mod mysql_router_tests {
                     .await
                     .unwrap(),
             );
-            let state = ServerState::new(store, FrpServerConfig::default(), None);
+            let state = ServerState::new(store, None);
             let router = build_router(state);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1446,7 +1344,7 @@ mod mysql_router_tests {
                 &db,
                 &temp.path().join("server-data"),
                 None,
-                FrpServerConfig::default(),
+                relay_config(false, &[]),
             )
             .await;
             let base = format!("http://127.0.0.1:{}", server.port);
@@ -1528,49 +1426,79 @@ fn contract_fixtures_match_server_wire_shapes() {
         serde_json::from_value(load("claim_response.json")["key"].clone()).unwrap();
     assert!(claim.token.starts_with("xg_"));
     assert!(claim.frp_endpoint.is_none());
+    assert!(claim.relay_status.is_some());
+    assert!(claim.relay_endpoint.is_none());
     assert!(!claim.local);
     let conflict = load("claim_conflict.json");
     assert_eq!(conflict["code"], "claim_conflict");
     assert!(conflict["message"].is_string());
     let ready = load("ready.json");
     assert_eq!(ready["protocol_version"], 1);
-    let frp: xgrass_server::frp::FrpIssued =
-        serde_json::from_value(load("frp_control.json")["frp"].clone()).unwrap();
-    assert_eq!(frp.protocol, "frp_http_v1");
-    assert!(frp.credential.starts_with("xfrp_"));
-    assert!(frp.probe_challenge.is_some());
-    let login_req = load("frp_plugin_login_request.json");
-    assert_eq!(login_req["op"], "Login");
+    use xgrass_relay_protocol::{ControlMessage, DataMessage};
+    let hello = load("relay/control_hello_request.json");
+    let parsed_hello: ControlMessage = serde_json::from_value(hello.clone()).unwrap();
     assert_eq!(
-        login_req["content"]["metas"]["xgrass_protocol"],
-        "frp_http_v1"
+        serde_json::from_str::<Value>(&parsed_hello.encode().unwrap()).unwrap(),
+        hello
     );
-    let login_resp = load("frp_plugin_login_response.json");
-    assert_eq!(login_resp["reject"], false);
-    assert_eq!(login_resp["unchange"], false);
-    assert!(login_resp["content"]["user"].is_string());
-    assert!(login_resp["content"]["run_id"].is_string());
-    assert!(login_resp["content"]["metas"].is_object());
-    let new_proxy = load("frp_plugin_new_proxy_request.json");
-    assert!(new_proxy["content"]["user"].is_object());
-    assert_eq!(new_proxy["content"]["proxy_type"], "http");
+    let welcome = load("relay/control_welcome_response.json");
+    let parsed_welcome: ControlMessage = serde_json::from_value(welcome).unwrap();
+    assert!(parsed_welcome.validate().is_ok());
+    let open = load("relay/control_open.json");
+    let parsed_open: ControlMessage = serde_json::from_value(open.clone()).unwrap();
     assert_eq!(
-        new_proxy["content"]["custom_domains"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        serde_json::from_str::<Value>(&parsed_open.encode().unwrap()).unwrap(),
+        open
     );
-    let work_conn = load("frp_plugin_new_work_conn_request.json");
-    assert_eq!(work_conn["op"], "NewWorkConn");
-    assert!(work_conn["content"]["user"].is_object());
-    assert!(work_conn["content"]["run_id"].is_string());
-    let close_proxy = load("frp_plugin_close_proxy_request.json");
-    assert_eq!(close_proxy["op"], "CloseProxy");
-    assert_eq!(close_proxy["content"]["proxy_name"], "xgrass-node1");
-    let status = load("frp_status_response.json");
-    assert_eq!(status["ready"], false);
-    assert_eq!(status["status"], "connecting");
+    let old_protocol = load("relay/control_negative_old_protocol.json");
+    let old_rejected = match serde_json::from_value::<ControlMessage>(old_protocol) {
+        Ok(message) => message.encode().is_err(),
+        Err(_) => true,
+    };
+    assert!(old_rejected);
+    assert!(serde_json::from_value::<ControlMessage>(load(
+        "relay/control_negative_unknown_type.json"
+    ))
+    .is_err());
+    let request_head = load("relay/data_request_head.json");
+    let parsed_head: DataMessage = serde_json::from_value(request_head.clone()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_head.encode().unwrap()).unwrap(),
+        request_head
+    );
+    let response_head = load("relay/data_response_head_duplicate_headers.json");
+    let parsed_response: DataMessage = serde_json::from_value(response_head).unwrap();
+    match parsed_response {
+        DataMessage::ResponseHead { headers, .. } => {
+            assert_eq!(
+                headers.iter().filter(|(name, _)| name == "set-cookie").count(),
+                2
+            );
+        }
+        _ => panic!("expected response head"),
+    }
+    let management = load("relay/data_negative_management_path.json");
+    let management_message: DataMessage = serde_json::from_value(management).unwrap();
+    match management_message {
+        DataMessage::RequestHead {
+            method,
+            path_and_query,
+            ..
+        } => {
+            assert!(!xgrass_relay_protocol::is_allowed_api_request(
+                &method,
+                &path_and_query
+            ));
+        }
+        _ => panic!("expected request head"),
+    }
+    for name in [
+        "relay/data_ws_open.json",
+        "relay/data_ws_accept.json",
+    ] {
+        let message: DataMessage = serde_json::from_value(load(name)).unwrap();
+        assert!(message.validate().is_ok(), "{name}");
+    }
 
     // Mobile devices + harness notify contract fixtures.
     use xgrass_server::api::{
@@ -1645,10 +1573,10 @@ async fn run_cli(label: &str, args: Vec<String>, envs: Vec<(&str, &str)>) -> std
         .env_remove("XGRASS_HOME")
         .env_remove("XGRASS_SERVER_PORT")
         .env_remove("XGRASS_SERVER_BIND")
-        .env_remove("XGRASS_FRP_ENABLED")
-        .env_remove("XGRASS_FRP_ADDR")
-        .env_remove("XGRASS_FRP_NODE_DOMAIN_SUFFIX")
-        .env_remove("XGRASS_FRP_PUBLIC_SCHEME")
+        .env_remove("XGRASS_RELAY_ENABLED")
+        .env_remove("XGRASS_RELAY_PILOT_NODES")
+        .env_remove("XGRASS_RELAY_NODE_DOMAIN_SUFFIX")
+        .env_remove("XGRASS_RELAY_WEB_ORIGIN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1863,7 +1791,6 @@ async fn mysql_android_session_devices_and_harness_notify_flow() {
             ServerOptions {
                 port: Some(0),
                 ui_dir: None,
-                frp: Some(FrpServerConfig::default()),
                 push_sender: Some(Arc::new(FailingTestPushSender)),
                 ..Default::default()
             },
