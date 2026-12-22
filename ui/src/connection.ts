@@ -427,6 +427,45 @@ export function claimedKeyConnectionState(
 }
 
 /**
+ * Friendlier copy for a device connect failure caused by having no usable
+ * remote address; desktop can fall back to the local sidecar row, web cannot.
+ */
+export function deviceConnectErrorCopy(
+  message: string,
+  isTauri: boolean,
+): { zh: string; en: string } | null {
+  if (!message.includes("暂无可用地址")) return null;
+  return isTauri
+    ? {
+        zh: "该设备还没有可用的远程地址；本机请点带本机标记的那一行，或选择其他连接方式。",
+        en: "This device has no usable remote address yet; for this computer, choose the row marked local, or use another connection way.",
+      }
+    : {
+        zh: "该设备远程访问尚未就绪；请确认节点与 Server 已开启远程访问后重试，或选择其他连接方式手动直连。",
+        en: "Remote access for this device is not ready yet; confirm it is enabled on the node and Server, then retry, or use another connection way to connect directly.",
+      };
+}
+
+/** Display copy for a remote account device's relay-derived state. */
+export function claimedKeyStatusCopy(state: ClaimedKeyConnectionState): {
+  zh: string;
+  en: string;
+} {
+  switch (state) {
+    case "ready":
+      return { zh: "可连接", en: "Available" };
+    case "connecting":
+      return { zh: "建立中", en: "Connecting" };
+    case "offline":
+      return { zh: "离线", en: "Offline" };
+    case "disabled":
+      return { zh: "远程未就绪", en: "Remote not ready" };
+    default:
+      return { zh: "暂无可用地址", en: "No usable address" };
+  }
+}
+
+/**
  * Device display name: prefer the Server-reported device name over generic key
  * names ("Default"). Duplicate names are disambiguated by the harness id tail.
  */

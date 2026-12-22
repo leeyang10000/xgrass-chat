@@ -41,6 +41,8 @@ import {
   getSidecarConnectionState,
   localManagementContext,
   refreshSidecarConnection,
+  subscribeSidecarConnectionState,
+  waitForSidecar,
   type SidecarConnectionState,
 } from "./sidecarConnection.ts";
 import {
@@ -274,11 +276,47 @@ export class DesktopSessionController {
   private epoch = 0;
   private token: string | null = null;
   private csrf: string | null = null;
-  private startupSidecar: Promise<SidecarConnectionState> | null = null;
   private localEnrollment: Promise<void> | null = null;
   private initPromise: Promise<void> | null = null;
+  private sidecarUnsubscribe: (() => void) | null = null;
+  private localAutoAttempted = false;
   private disposed = false;
   private diagOp = "session";
+
+  constructor() {
+    if (desktop.isTauri) {
+      this.sidecarUnsubscribe = subscribeSidecarConnectionState((state) => {
+        this.maybeConnectLocalWhenSidecarReady(state);
+      });
+    }
+  }
+
+  /**
+   * A late sidecar `ready` may arrive after account restore already gave up
+   * on local detection and fell back to `choose`. Connect the matching local
+   * claimed key once per login epoch, without stealing an existing chat or
+   * user-driven navigation.
+   */
+  private maybeConnectLocalWhenSidecarReady(state: SidecarConnectionState): void {
+    if (!desktop.isTauri) return;
+    if (state.phase !== "ready") return;
+    const harnessId = state.info?.harness_id?.trim() ?? "";
+    if (!harnessId) return;
+    const current = this.state;
+    if (!current.user) return;
+    if (current.connectingHarnessId !== null || current.busy) return;
+    if (current.status !== "error") return;
+    if (current.errorKind !== "choose" && current.errorKind !== "no-device") return;
+    if (current.showOther) return;
+    if (connectionAllowsChat(getConnection())) return;
+    if (this.localAutoAttempted) return;
+    const localKey = current.keys.find(
+      (key) => (key.harness_id ?? "").trim() === harnessId,
+    );
+    if (!localKey) return;
+    this.localAutoAttempted = true;
+    void this.connectKey(localKey, "这台电脑").catch(() => {});
+  }
 
   private enrollLocalOnce(ctx: { origin: string; manageToken: string }, token: string): Promise<void> {
     if (!this.localEnrollment) {
@@ -318,6 +356,8 @@ export class DesktopSessionController {
   dispose(): void {
     this.disposed = true;
     this.epoch += 1;
+    this.sidecarUnsubscribe?.();
+    this.sidecarUnsubscribe = null;
     this.listeners.clear();
   }
 
@@ -335,6 +375,11 @@ export class DesktopSessionController {
       ...extra,
     });
     diagEvent(this.diagOp, "final", { page: kind });
+    if (desktop.isTauri && (kind === "choose" || kind === "no-device")) {
+      // Cover a `ready` event that landed in the tiny gap between sidecar
+      // timeout and this error state; the per-epoch guard prevents retries.
+      this.maybeConnectLocalWhenSidecarReady(getSidecarConnectionState());
+    }
   }
 
   private timeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -378,7 +423,7 @@ export class DesktopSessionController {
     if (isDesktop) {
       // Start local-service observation in parallel with the session read,
       // but never make a session-less startup wait for it.
-      this.startupSidecar = refreshSidecarConnection().catch(() => getSidecarConnectionState());
+      void refreshSidecarConnection().catch(() => {});
     }
     if (!isDesktop) {
       const op = startRestoreOperation("web");
@@ -398,6 +443,7 @@ export class DesktopSessionController {
 
   /** Unified source resolution + session read used by init and retryRestore. */
   private async restoreDesktopSession(epoch: number, op: string): Promise<void> {
+    this.localAutoAttempted = false;
     const isRelease = releaseFlag();
     let serverUrl = "";
     if (isRelease) {
@@ -666,9 +712,8 @@ export class DesktopSessionController {
   }
 
   private async withSidecar(ms: number): Promise<SidecarConnectionState> {
-    const pending = this.startupSidecar ?? refreshSidecarConnection().catch(() => getSidecarConnectionState());
     try {
-      return await this.timeout(pending, ms, "读取本机服务");
+      return await waitForSidecar(ms);
     } catch {
       return getSidecarConnectionState();
     }
@@ -1074,6 +1119,7 @@ export class DesktopSessionController {
       const epoch = ++this.epoch;
       const op = startRestoreOperation(desktop.isTauri ? "tauri" : "web");
       this.diagOp = op;
+      this.localAutoAttempted = false;
       invalidateConnectionAttempts();
       if (desktop.isTauri) {
         if (!result.token) throw new ServerClientError("登录响应缺少会话凭据", { status: 500 });
@@ -1126,7 +1172,7 @@ export class DesktopSessionController {
       noteSessionReadRetry();
       const op = startRestoreOperation("tauri");
       this.diagOp = op;
-      this.startupSidecar = refreshSidecarConnection().catch(() => getSidecarConnectionState());
+      void refreshSidecarConnection().catch(() => {});
       diagEvent(op, "start", { platform: "tauri", retry: true });
       this.setState({
         status: "checking",
@@ -1152,6 +1198,7 @@ export class DesktopSessionController {
 
   async logout(): Promise<void> {
     this.epoch += 1;
+    this.localAutoAttempted = false;
     invalidateConnectionAttempts();
     this.setState({ busy: true });
     try {
@@ -1252,6 +1299,7 @@ export class DesktopSessionController {
     if (token !== null && this.token !== token) return;
     this.epoch += 1;
     const operationEpoch = this.epoch;
+    this.localAutoAttempted = false;
     invalidateConnectionAttempts();
     this.token = null;
     this.csrf = null;

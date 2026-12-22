@@ -85,6 +85,38 @@ async function runRefresh(): Promise<SidecarConnectionState> {
   return state;
 }
 
+/**
+ * Resolve once the sidecar reaches `ready`/`failed`, or after `ms`. Never
+ * waits for another IPC snapshot: the bridge already pushes phase changes.
+ */
+export function waitForSidecar(ms: number): Promise<SidecarConnectionState> {
+  const current = state;
+  if (current.phase === "ready" || current.phase === "failed") {
+    return Promise.resolve(current);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      unsubscribe?.();
+      resolve(state);
+    };
+    unsubscribe = subscribeSidecarConnectionState((next) => {
+      if (next.phase === "ready" || next.phase === "failed") finish();
+    });
+    if (state.phase === "ready" || state.phase === "failed") {
+      finish();
+      return;
+    }
+    timer = setTimeout(finish, ms);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
+}
+
 /** Read local sidecar readiness/info only; never changes the chat connection. */
 export function refreshSidecarConnection(): Promise<SidecarConnectionState> {
   if (!desktop.isTauri) return Promise.resolve(state);

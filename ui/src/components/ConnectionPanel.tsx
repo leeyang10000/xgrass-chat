@@ -34,6 +34,8 @@ import {
 } from "../serverClient";
 import {
   claimedKeyConnectionState,
+  claimedKeyStatusCopy,
+  deviceConnectErrorCopy,
   deviceDisplayName,
   findLanNode,
   forgetLanNode,
@@ -940,6 +942,11 @@ export function ConnectionPanel({
 
   // -------------------------------------------------------- account actions
 
+  const formatDeviceConnectError = (message: string) => {
+    const copy = deviceConnectErrorCopy(message, isTauri);
+    return copy ? L(copy.zh, copy.en) : message;
+  };
+
   const switchAccountDevice = async (key: ClaimedKey, displayName: string) => {
     if (accountBusy || sessionState.connectingHarnessId) return;
     setAccountError(null);
@@ -947,7 +954,7 @@ export function ConnectionPanel({
     try {
       const result = await session.connectKey(key, displayName);
       if (!result.ok) {
-        setAccountError(result.error ?? L("连接失败", "Connection failed"));
+        setAccountError(formatDeviceConnectError(result.error ?? L("连接失败", "Connection failed")));
       } else if (!blocking) {
         onClose?.();
       }
@@ -1790,13 +1797,21 @@ export function ConnectionPanel({
     const kind = sessionState.errorKind;
     const hasKeys = accountKeys.length > 0;
     const localHarnessId = sidecarInfo?.harness_id?.trim() ?? "";
+    const localRowVisible =
+      isTauri &&
+      (Boolean(localHarnessId) ||
+        sidecarState.phase === "connecting" ||
+        sidecarState.phase === "ready" ||
+        sidecarState.phase === "failed");
     const localKey = localHarnessId
       ? accountKeys.find((key) => key.harness_id?.trim() === localHarnessId)
       : undefined;
     const otherAccountKeys = localHarnessId
       ? accountKeys.filter((key) => key.harness_id?.trim() !== localHarnessId)
-      : accountKeys;
-    const hasDevices = isTauri || accountKeys.length > 0;
+      : localRowVisible
+        ? accountKeys.filter((key) => !key.local)
+        : accountKeys;
+    const hasDevices = localRowVisible || accountKeys.length > 0;
     const showDeviceList = Boolean(user) && hasDevices;
     const canSwitch = kind === "target" || kind === "identity" || kind === "protocol" || kind === "cert";
     const primaryKey =
@@ -1815,7 +1830,12 @@ export function ConnectionPanel({
         connection.tokenKind === "api",
     );
     const localRowActive = localChatReady || localAccountActive;
-    const localBusy = connectingRow === "local:sidecar";
+    const localKeyBusy = Boolean(
+      localKey &&
+        (accountBusy === localKey.harness_id ||
+          sessionState.connectingHarnessId === localKey.harness_id),
+    );
+    const localBusy = connectingRow === "local:sidecar" || localKeyBusy;
     const localStatusLabel =
       localBusy ? null : localRowActive ? (
         L("已连接", "Connected")
@@ -1828,6 +1848,16 @@ export function ConnectionPanel({
       ) : sidecarState.phase === "ready" ? (
         L("可连接", "Available")
       ) : null;
+    const showChooseHint = isError && kind === "choose" && hasKeys;
+    const localErrorCopy = (message: string) => formatDeviceConnectError(message);
+    const sessionErrorText = showChooseHint
+      ? L("点击下方设备以连接", "Select a device below to connect")
+      : sessionState.error
+        ? localErrorCopy(sessionState.error)
+        : null;
+    const accountErrorText = accountError ? localErrorCopy(accountError) : null;
+    const extraAccountError =
+      accountErrorText && accountErrorText !== sessionErrorText ? accountErrorText : null;
     const renderRelayAction = (key: ClaimedKey) =>
       key.relay_status && key.relay_status !== "disabled" ? (
         <button
@@ -1883,8 +1913,11 @@ export function ConnectionPanel({
         </header>
 
         {connectionError ? <div className="connection-error">{connectionError}</div> : null}
-        {sessionState.error || accountError ? (
-          <div className="connection-error">{accountError ?? sessionState.error}</div>
+        {sessionErrorText ? (
+          <div className="connection-error">{sessionErrorText}</div>
+        ) : null}
+        {extraAccountError ? (
+          <div className="connection-error">{extraAccountError}</div>
         ) : null}
         {sessionState.keysError ? <div className="connection-error">{sessionState.keysError}</div> : null}
         {relayPolicyError ? <div className="connection-error">{relayPolicyError}</div> : null}
@@ -1938,7 +1971,15 @@ export function ConnectionPanel({
                 {L("切换设备", "Switch device")}
               </button>
             ) : null}
-            <button type="button" className="connection-primary" onClick={onOpenAuth}>
+            <button
+              type="button"
+              className={
+                (kind === "choose" || kind === "no-device") && !hasKeys
+                  ? "connection-primary"
+                  : "connection-secondary"
+              }
+              onClick={onOpenAuth}
+            >
               <KeyRound size={14} /> {L("前往鉴权", "Open Auth")}
             </button>
             <button type="button" className="connection-secondary" onClick={() => session.showOtherConnections(true)}>
@@ -1979,19 +2020,22 @@ export function ConnectionPanel({
           </div>
           {showDeviceList ? (
             <ul className="connection-device-list">
-              {isTauri ? (
+              {localRowVisible ? (
                 <li>
                   <div className="connection-device-row" data-current={localRowActive || undefined}>
                     <button
                       type="button"
                       className="connection-device-select"
                       disabled={
-                        (connectingRow !== null && connectingRow !== "local:sidecar") ||
+                        connectingRow !== null ||
                         accountBusy !== null ||
                         sessionState.connectingHarnessId !== null
                       }
                       title={`${localDisplayName} · ${L("本机", "local")}`}
-                      onClick={() => void connectLocal()}
+                      onClick={() => {
+                        if (localKey) void switchAccountDevice(localKey, localDisplayName);
+                        else void connectLocal();
+                      }}
                     >
                       <span className="connection-device-main">
                         <span className="connection-device-name">{localDisplayName}</span>
@@ -2018,17 +2062,8 @@ export function ConnectionPanel({
                     connection.tokenKind === "api",
                 );
                 const busy = accountBusy === key.harness_id || sessionState.connectingHarnessId === key.harness_id;
-                const state = claimedKeyConnectionState(key);
-                const statusLabel =
-                  state === "ready"
-                    ? L("可连接", "Available")
-                    : state === "connecting"
-                      ? L("建立中", "Connecting")
-                      : state === "offline"
-                        ? L("离线", "Offline")
-                        : state === "disabled"
-                          ? L("未启用", "Not enabled")
-                          : L("暂无可用地址", "No usable address");
+                const statusCopy = claimedKeyStatusCopy(claimedKeyConnectionState(key));
+                const statusLabel = L(statusCopy.zh, statusCopy.en);
                 return (
                   <li key={`${key.harness_id}:${key.id}`}>
                     <div className="connection-device-row" data-current={active || undefined}>

@@ -23,7 +23,9 @@ let currentInvoke: InvokeHandler = () => null;
 };
 
 const { DesktopSessionController } = await import("./desktopSession.ts");
-const { loadBoundServerSession, parseStoreError, saveBoundServerSession } = await import("./serverSession.ts");
+const { loadBoundServerSession, lastDeviceKey, parseStoreError, saveBoundServerSession } = await import("./serverSession.ts");
+const { refreshSidecarConnection, waitForSidecar } = await import("./sidecarConnection.ts");
+const { getConnection, setNodeConnection } = await import("./connection.ts");
 
 interface RecordedCall {
   url: string;
@@ -205,9 +207,81 @@ test.beforeEach(() => {
   currentInvoke = () => null;
 });
 
-test.afterEach(() => {
+test.afterEach(async () => {
   globalThis.fetch = originalFetch;
+  setNodeConnection(null);
+  currentInvoke = () => null;
+  await refreshSidecarConnection();
 });
+
+const LOCAL_SIDECAR_ORIGIN = "http://127.0.0.1:4555";
+
+function localKeyFixture(harnessId = "h_local") {
+  return {
+    id: "key_local",
+    name: "Default",
+    harness_id: harnessId,
+    token: "xg_local_key",
+    last_seen: null,
+    local: true,
+    harness_name: "这台电脑",
+    relay_status: "disabled",
+    relay_endpoint: null,
+  };
+}
+
+function startingSidecarInfo() {
+  return {
+    origin: "",
+    port: 0,
+    token: "",
+    token_kind: "api",
+    harness_id: "",
+    protocol_version: 1,
+    status: "starting",
+  };
+}
+
+function readySidecarInfo(harnessId = "h_local") {
+  return {
+    origin: LOCAL_SIDECAR_ORIGIN,
+    port: 4555,
+    token: "sidecar-token",
+    token_kind: "api",
+    harness_id: harnessId,
+    protocol_version: 1,
+    manage_token: "sidecar-manage",
+    status: "ready",
+  };
+}
+
+function localAccountFetch(
+  keys: unknown[],
+  metaResponse: () => Response,
+  onMeta?: () => void,
+): FetchHandler {
+  return (call) => {
+    if (call.url.endsWith("/v1/auth/me") && call.method === "GET") return meOk("u1");
+    if (call.url.endsWith("/v1/keys") && call.method === "GET") return jsonResponse({ keys });
+    if (call.url === `${LOCAL_SIDECAR_ORIGIN}/api/meta` && call.method === "GET") {
+      onMeta?.();
+      return metaResponse();
+    }
+    return jsonResponse({ message: "unexpected" }, 500);
+  };
+}
+
+function localMetaOk(): Response {
+  return jsonResponse({ harness_id: "h_local", protocol_version: 1, capabilities: {} });
+}
+
+async function waitForCondition(check: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("condition timeout");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
 
 test("normal restore reads v2 once and does not rewrite identical metadata", async () => {
   const env = resetEnv();
@@ -619,4 +693,197 @@ test("concurrent session reads are coalesced and failures allow a fresh manual r
   assert.equal(env2.getCounts.server_session_v2, 2);
   await saveBoundServerSession("http://127.0.0.1:3100", "tok-next", "u1");
   assert.equal(env2.store.get("server_session_v2")?.includes("tok-next"), true);
+});
+
+test("late sidecar ready after choose auto-connects the matching local claimed key", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = null;
+  await refreshSidecarConnection();
+  seedV2(env);
+  let metaCalls = 0;
+  let metaAuth: string | undefined;
+  env.fetchHandler = (call) => {
+    if (call.url === `${LOCAL_SIDECAR_ORIGIN}/api/meta`) {
+      metaCalls += 1;
+      metaAuth = call.headers.authorization;
+    }
+    return localAccountFetch([localKeyFixture()], localMetaOk)(call);
+  };
+  const controller = new DesktopSessionController();
+  await controller.init();
+  const waiting = controller.getSnapshot();
+  assert.equal(waiting.status, "error");
+  assert.equal(waiting.errorKind, "choose");
+  assert.equal(waiting.keys.length, 1);
+  assert.equal(metaCalls, 0);
+
+  env.sidecarInfo = readySidecarInfo();
+  await refreshSidecarConnection();
+  await waitForCondition(() => controller.getSnapshot().status === "ready");
+  const connected = controller.getSnapshot();
+  assert.equal(connected.errorKind, null);
+  assert.equal(connected.target?.harnessId, "h_local");
+  assert.equal(connected.connectingHarnessId, null);
+  assert.equal(metaCalls, 1);
+  assert.equal(metaAuth, "Bearer xg_local_key");
+  const connection = getConnection();
+  assert.equal(connection?.id, "h_local");
+  assert.equal(connection?.local, true);
+  assert.equal(connection?.accountBound, true);
+  assert.equal(connection?.source, "sidecar");
+  controller.dispose();
+});
+
+test("sidecar ready does not steal an existing chat connection or Other-connections view", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = null;
+  await refreshSidecarConnection();
+  seedV2(env);
+  let metaCalls = 0;
+  env.fetchHandler = localAccountFetch([localKeyFixture()], localMetaOk, () => {
+    metaCalls += 1;
+  });
+  setNodeConnection({
+    id: "h_other",
+    label: "Other",
+    origin: "https://other.example",
+    token: "xg_other",
+    tokenKind: "api",
+    protocolVersion: 1,
+    capabilities: {},
+    local: false,
+    shell: "tauri",
+    source: "relay",
+    accountBound: true,
+  });
+  const controller = new DesktopSessionController();
+  await controller.init();
+  assert.equal(controller.getSnapshot().errorKind, "choose");
+
+  env.sidecarInfo = readySidecarInfo();
+  await refreshSidecarConnection();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(controller.getSnapshot().status, "error");
+  assert.equal(controller.getSnapshot().errorKind, "choose");
+  assert.equal(controller.getSnapshot().connectingHarnessId, null);
+  assert.equal(metaCalls, 0);
+  assert.equal(getConnection()?.id, "h_other");
+
+  setNodeConnection(null);
+  controller.showOtherConnections(true);
+  await refreshSidecarConnection();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(controller.getSnapshot().status, "error");
+  assert.equal(controller.getSnapshot().errorKind, "choose");
+  assert.equal(controller.getSnapshot().connectingHarnessId, null);
+  assert.equal(metaCalls, 0);
+  controller.dispose();
+});
+
+test("history-missing target error is not auto-switched when sidecar becomes ready", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = null;
+  await refreshSidecarConnection();
+  seedV2(env);
+  env.prefs.set(
+    "server_last_devices",
+    JSON.stringify({
+      [lastDeviceKey("http://127.0.0.1:3100", "u1")]: "h_gone",
+    }),
+  );
+  let metaCalls = 0;
+  env.fetchHandler = localAccountFetch([localKeyFixture()], localMetaOk, () => {
+    metaCalls += 1;
+  });
+  const controller = new DesktopSessionController();
+  await controller.init();
+  assert.equal(controller.getSnapshot().errorKind, "target");
+
+  env.sidecarInfo = readySidecarInfo();
+  await refreshSidecarConnection();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(controller.getSnapshot().status, "error");
+  assert.equal(controller.getSnapshot().errorKind, "target");
+  assert.equal(controller.getSnapshot().connectingHarnessId, null);
+  assert.equal(metaCalls, 0);
+  controller.dispose();
+});
+
+test("late sidecar auto-connect attempts only once per login epoch after failure", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = null;
+  await refreshSidecarConnection();
+  seedV2(env);
+  let metaCalls = 0;
+  env.fetchHandler = localAccountFetch(
+    [localKeyFixture()],
+    () => jsonResponse({ message: "boom" }, 500),
+    () => {
+      metaCalls += 1;
+    },
+  );
+  const controller = new DesktopSessionController();
+  await controller.init();
+  assert.equal(controller.getSnapshot().errorKind, "choose");
+
+  env.sidecarInfo = readySidecarInfo();
+  await refreshSidecarConnection();
+  await waitForCondition(() => controller.getSnapshot().errorKind === "target");
+  assert.equal(metaCalls, 1);
+  assert.equal(controller.getSnapshot().connectingHarnessId, null);
+
+  await refreshSidecarConnection();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(metaCalls, 1);
+  assert.equal(controller.getSnapshot().errorKind, "target");
+  controller.dispose();
+});
+
+test("withSidecar waits for a ready push instead of only the first snapshot", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = startingSidecarInfo();
+  await refreshSidecarConnection();
+  seedV2(env);
+  let metaCalls = 0;
+  env.fetchHandler = localAccountFetch([localKeyFixture()], localMetaOk, () => {
+    metaCalls += 1;
+  });
+  const controller = new DesktopSessionController();
+  const startedAt = Date.now();
+  const initPromise = controller.init();
+  setTimeout(() => {
+    env.sidecarInfo = readySidecarInfo();
+    void refreshSidecarConnection();
+  }, 30);
+  await initPromise;
+  assert.ok(Date.now() - startedAt < 2000);
+  assert.equal(controller.getSnapshot().status, "ready");
+  assert.equal(controller.getSnapshot().target?.harnessId, "h_local");
+  assert.equal(metaCalls, 1);
+  controller.dispose();
+});
+
+test("waitForSidecar returns immediately on ready/failed and times out while connecting", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = readySidecarInfo();
+  const ready = await refreshSidecarConnection();
+  assert.equal(ready.phase, "ready");
+  const readyWaitStarted = Date.now();
+  const readyWait = await waitForSidecar(250);
+  assert.equal(readyWait.phase, "ready");
+  assert.ok(Date.now() - readyWaitStarted < 80);
+
+  env.sidecarInfo = null;
+  const failed = await refreshSidecarConnection();
+  assert.equal(failed.phase, "failed");
+  const failedWait = await waitForSidecar(250);
+  assert.equal(failedWait.phase, "failed");
+
+  env.sidecarInfo = startingSidecarInfo();
+  await refreshSidecarConnection();
+  const started = Date.now();
+  const timedOut = await waitForSidecar(40);
+  assert.equal(timedOut.phase, "connecting");
+  assert.ok(Date.now() - started >= 35);
+  assert.ok(Date.now() - started < 400);
 });
