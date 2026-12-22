@@ -563,9 +563,10 @@ async fn sync_once_with_parts(
     }
 }
 
-/// Anonymous liveness probe. Prefers `GET /health` and only on HTTP 404 checks
-/// `GET /v1/auth/me` for the exact 401 `{code:"unauthorized"}` response. Never
-/// sends credentials, never follows redirects, and shares one total timeout.
+/// Anonymous liveness probe. Prefers `GET /health` and only on HTTP 404 or a
+/// non-timeout network failure checks `GET /v1/auth/me` for the exact 401
+/// `{code:"unauthorized"}` response. Never sends credentials, never follows
+/// redirects, and shares one total timeout.
 pub async fn probe_server_health(server_url: &str, timeout: Duration) -> Result<u64, String> {
     let server_url = normalize_server_url(server_url)?;
     let client = http_client(timeout)?;
@@ -582,11 +583,16 @@ pub async fn probe_server_health(server_url: &str, timeout: Duration) -> Result<
     }
 }
 
+struct ProbeRequestError {
+    message: String,
+    timeout: bool,
+}
+
 async fn probe_request(
     client: &reqwest::Client,
     url: &str,
     path: &str,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, ProbeRequestError> {
     client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -594,11 +600,20 @@ async fn probe_request(
         .await
         .map_err(|error| {
             if error.is_timeout() {
-                "server health check timed out".to_string()
+                ProbeRequestError {
+                    message: "server health check timed out".to_string(),
+                    timeout: true,
+                }
             } else if error.is_connect() {
-                format!("cannot reach server ({path}): {error}")
+                ProbeRequestError {
+                    message: format!("cannot reach server ({path}): {error}"),
+                    timeout: false,
+                }
             } else {
-                format!("server health request failed ({path}): {error}")
+                ProbeRequestError {
+                    message: format!("server health request failed ({path}): {error}"),
+                    timeout: false,
+                }
             }
         })
 }
@@ -613,42 +628,75 @@ async fn probe_response_text(response: reqwest::Response, path: &str) -> Result<
     })
 }
 
+async fn probe_auth_fallback(
+    client: &reqwest::Client,
+    server_url: &str,
+    health_description: &str,
+) -> Result<(), String> {
+    let fallback = match probe_request(
+        client,
+        &format!("{server_url}/v1/auth/me"),
+        "/v1/auth/me",
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if error.timeout {
+                return Err(error.message);
+            }
+            return Err(format!(
+                "server health check failed: {health_description}; /v1/auth/me request failed: {}",
+                error.message
+            ));
+        }
+    };
+    let fallback_status = fallback.status();
+    let text = probe_response_text(fallback, "/v1/auth/me").await?;
+    if fallback_status == reqwest::StatusCode::UNAUTHORIZED {
+        let code = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| value.get("code").and_then(serde_json::Value::as_str).map(str::to_string));
+        if code.as_deref() == Some("unauthorized") {
+            return Ok(());
+        }
+        return Err(
+            "server auth probe failed: /v1/auth/me returned HTTP 401 with an invalid payload"
+                .to_string(),
+        );
+    }
+    let reason = if fallback_status == reqwest::StatusCode::NOT_FOUND {
+        "server API endpoints not found"
+    } else {
+        "server health check failed"
+    };
+    Err(format!(
+        "{reason}: {health_description}, /v1/auth/me returned HTTP {}",
+        fallback_status.as_u16()
+    ))
+}
+
 async fn probe_server_health_inner(
     client: &reqwest::Client,
     server_url: &str,
 ) -> Result<(), String> {
-    let response = probe_request(client, &format!("{server_url}/health"), "/health").await?;
+    let response = match probe_request(client, &format!("{server_url}/health"), "/health").await {
+        Ok(response) => response,
+        Err(error) if error.timeout => return Err(error.message),
+        Err(error) => {
+            // /health unreachable (connection refused/reset, proxy failure):
+            // probe the API anonymously, same as a missing /health route.
+            return probe_auth_fallback(client, server_url, &error.message).await;
+        }
+    };
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        let fallback = probe_request(
+        return probe_auth_fallback(
             client,
-            &format!("{server_url}/v1/auth/me"),
-            "/v1/auth/me",
+            server_url,
+            &format!("/health returned HTTP {}", status.as_u16()),
         )
-        .await?;
-        let fallback_status = fallback.status();
-        let text = probe_response_text(fallback, "/v1/auth/me").await?;
-        if fallback_status == reqwest::StatusCode::UNAUTHORIZED {
-            let code = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|value| value.get("code").and_then(serde_json::Value::as_str).map(str::to_string));
-            if code.as_deref() == Some("unauthorized") {
-                return Ok(());
-            }
-            return Err(
-                "server auth probe failed: /v1/auth/me returned HTTP 401 with an invalid payload"
-                    .to_string(),
-            );
-        }
-        let reason = if fallback_status == reqwest::StatusCode::NOT_FOUND {
-            "server API endpoints not found"
-        } else {
-            "server health check failed"
-        };
-        return Err(format!(
-            "{reason}: /health returned HTTP 404, /v1/auth/me returned HTTP {}",
-            fallback_status.as_u16()
-        ));
+        .await;
     }
     if status != reqwest::StatusCode::OK {
         return Err(format!(
@@ -1620,6 +1668,89 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), seen, cancel, task)
     }
 
+    #[derive(Clone)]
+    enum RawProbeAction {
+        Disconnect,
+        Reply(ProbeReply),
+    }
+
+    async fn start_raw_probe_server(
+        health: RawProbeAction,
+        me: RawProbeAction,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw probe server");
+        let port = listener.local_addr().expect("raw probe addr").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let shutdown = cancel.clone();
+        let seen_task = seen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break };
+                        let seen = seen_task.clone();
+                        let health = health.clone();
+                        let me = me.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let Ok(n) = socket.read(&mut buf).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            let request = String::from_utf8_lossy(&buf[..n]);
+                            let path = request
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("")
+                                .to_string();
+                            seen.lock().unwrap().push(path.clone());
+                            let action = if path.ends_with("/health") {
+                                health
+                            } else if path.ends_with("/v1/auth/me") {
+                                me
+                            } else {
+                                return;
+                            };
+                            match action {
+                                RawProbeAction::Disconnect => return,
+                                RawProbeAction::Reply(reply) => {
+                                    if let Some(delay) = reply.delay {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                    let body = reply.body;
+                                    let reason = if reply.status == 401 {
+                                        "Unauthorized"
+                                    } else {
+                                        "OK"
+                                    };
+                                    let response = format!(
+                                        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        reply.status,
+                                        body.len()
+                                    );
+                                    let _ = socket.write_all(response.as_bytes()).await;
+                                    let _ = socket.shutdown().await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen, cancel, task)
+    }
+
     async fn health_test_handler(State(state): State<HealthTestState>) -> Response {
         if let Some(delay) = state.delay {
             tokio::time::sleep(delay).await;
@@ -1841,6 +1972,54 @@ mod tests {
             assert_eq!(seen.lock().unwrap().len(), expected_requests, "{error}");
             stop_health_server(cancel, task).await;
         }
+    }
+
+    #[tokio::test]
+    async fn health_probe_falls_back_to_v1_auth_me_when_health_connection_fails() {
+        let (base, seen, cancel, task) = start_raw_probe_server(
+            RawProbeAction::Disconnect,
+            RawProbeAction::Reply(ProbeReply::new(401, r#"{"code":"unauthorized"}"#)),
+        )
+        .await;
+        let latency = probe_server_health(&base, Duration::from_secs(1))
+            .await
+            .expect("disconnected /health + expected 401 proves API reachability");
+        assert!(latency < 1000);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec!["/health", "/v1/auth/me"]);
+        stop_health_server(cancel, task).await;
+    }
+
+    #[tokio::test]
+    async fn health_probe_rejects_double_connection_failure_and_503_without_fallback() {
+        let (base, seen, cancel, task) =
+            start_raw_probe_server(RawProbeAction::Disconnect, RawProbeAction::Disconnect).await;
+        let error = probe_server_health(&base, Duration::from_secs(1))
+            .await
+            .expect_err("double connection failure must fail");
+        assert!(error.contains("/health"), "{error}");
+        assert!(error.contains("/v1/auth/me"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{error}");
+        stop_health_server(cancel, task).await;
+
+        let (base, seen, cancel, task) = start_probe_server(
+            ProbeReply::new(503, r#"{"ok":false}"#),
+            ProbeReply::new(401, r#"{"code":"unauthorized"}"#),
+        )
+        .await;
+        let error = probe_server_health(&base, Duration::from_secs(1))
+            .await
+            .expect_err("503 must not fall back");
+        assert!(error.contains("/health") && error.contains("503"), "{error}");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|(path, _, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/health"]
+        );
+        stop_health_server(cancel, task).await;
     }
 
     #[tokio::test]

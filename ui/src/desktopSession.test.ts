@@ -22,7 +22,12 @@ let currentInvoke: InvokeHandler = () => null;
   },
 };
 
-const { DesktopSessionController } = await import("./desktopSession.ts");
+const {
+  DesktopSessionController,
+  devEditableFor,
+  setReleaseBuildForTests,
+  showLoginServerTest,
+} = await import("./desktopSession.ts");
 const { loadBoundServerSession, lastDeviceKey, parseStoreError, saveBoundServerSession } = await import("./serverSession.ts");
 const { refreshSidecarConnection, waitForSidecar } = await import("./sidecarConnection.ts");
 const { getConnection, setNodeConnection } = await import("./connection.ts");
@@ -213,6 +218,7 @@ test.beforeEach(() => {
 test.afterEach(async () => {
   globalThis.fetch = originalFetch;
   setNodeConnection(null);
+  setReleaseBuildForTests(null);
   currentInvoke = () => null;
   await refreshSidecarConnection();
 });
@@ -955,6 +961,111 @@ test("tauri session polls health and keys every 30s and stops after logout", asy
   } finally {
     controller.dispose();
     test.mock.timers.reset();
+  }
+});
+
+test("desktop release path disables devEditable and login Server test; dev enables them", async () => {
+  const env = resetEnv();
+  env.fetchHandler = defaultUserFetch;
+  setReleaseBuildForTests(true);
+  try {
+    const controller = new DesktopSessionController();
+    await controller.init();
+    const releaseState = controller.getSnapshot();
+    assert.equal(releaseState.isRelease, true);
+    assert.equal(releaseState.devEditable, false);
+    assert.equal(showLoginServerTest(releaseState), false);
+    controller.dispose();
+  } finally {
+    setReleaseBuildForTests(false);
+  }
+
+  resetEnv();
+  const dev = new DesktopSessionController();
+  await dev.init();
+  const devState = dev.getSnapshot();
+  assert.equal(devState.isRelease, false);
+  assert.equal(devState.devEditable, true);
+  assert.equal(showLoginServerTest(devState), true);
+  dev.dispose();
+
+  assert.equal(devEditableFor(false, false), false);
+  assert.equal(devEditableFor(true, true), false);
+  assert.equal(devEditableFor(true, false), true);
+});
+
+test("tauri ready sidecar health poll uses test-server and skips browser /health", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = readySidecarInfo();
+  await refreshSidecarConnection();
+  seedV2(env);
+  env.fetchHandler = (call) => {
+    if (call.url === `${LOCAL_SIDECAR_ORIGIN}/api/node/test-server` && call.method === "POST") {
+      return jsonResponse({ ok: true, latency_ms: 12 });
+    }
+    return localAccountFetch([localKeyFixture()], localMetaOk)(call);
+  };
+  const flush = async () => {
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    await flush();
+    const state = controller.getSnapshot();
+    assert.equal(state.serverReachable, true);
+    assert.equal(state.serverHealthError, null);
+    assert.equal(state.hasSession, true);
+    assert.equal(state.user?.id, "u1");
+    const sidecarCalls = env.fetchCalls.filter(
+      (call) => call.url === `${LOCAL_SIDECAR_ORIGIN}/api/node/test-server`,
+    );
+    assert.equal(sidecarCalls.length, 1);
+    assert.equal(sidecarCalls[0].method, "POST");
+    assert.equal(sidecarCalls[0].headers.authorization, "Bearer sidecar-manage");
+    assert.equal(env.fetchCalls.filter((call) => call.url.endsWith("/health")).length, 0);
+    assert.equal(env.fetchCalls.filter((call) => call.url.endsWith("/v1/auth/logout")).length, 0);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("tauri ready sidecar health poll surfaces test-server failure without logout", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = readySidecarInfo();
+  await refreshSidecarConnection();
+  seedV2(env);
+  env.fetchHandler = (call) => {
+    if (call.url === `${LOCAL_SIDECAR_ORIGIN}/api/node/test-server` && call.method === "POST") {
+      return jsonResponse({
+        ok: false,
+        latency_ms: 30,
+        error: "server returned HTTP 503 for /health",
+      });
+    }
+    return localAccountFetch([localKeyFixture()], localMetaOk)(call);
+  };
+  const flush = async () => {
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    await flush();
+    const state = controller.getSnapshot();
+    assert.equal(state.serverReachable, false);
+    assert.equal(state.serverHealthError, "server returned HTTP 503 for /health");
+    assert.equal(state.hasSession, true);
+    assert.equal(state.user?.id, "u1");
+    assert.equal(env.fetchCalls.filter((call) => call.url.endsWith("/health")).length, 0);
+    assert.equal(env.fetchCalls.filter((call) => call.url.endsWith("/v1/auth/logout")).length, 0);
+    assert.equal(env.deleteCounts.server_session_v2, undefined);
+  } finally {
+    controller.dispose();
   }
 });
 

@@ -2024,4 +2024,42 @@ mod tests {
         );
         assert_eq!(browser_origin_of_base("not-a-url"), None);
     }
+
+    fn cors_test_state() -> ServerState {
+        let mut config = crate::relay::RelayConfig::from_env();
+        config.web_origin = "https://chat.example.com".to_string();
+        config.node_domain_suffix = "chat-nodes.example.com".to_string();
+        let mut state = ServerState::with_relay(
+            Arc::new(ServerStore::test_lazy_store()),
+            None,
+            config,
+        );
+        state.allowed_origins = Arc::new(vec![
+            "http://tauri.localhost".to_string(),
+            "http://127.0.0.1:1420".to_string(),
+        ]);
+        state
+    }
+
+    #[tokio::test]
+    async fn node_api_cors_allows_web_origin_and_rejects_random_origin() {
+        let state = cors_test_state();
+        assert!(api_origin_allowed(&state, "https://chat.example.com"));
+        assert!(!api_origin_allowed(&state, "https://random.example"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://chat.example.com"),
+        );
+        assert_eq!(
+            pre_auth_cors_origin(&state, &headers).as_deref(),
+            Some("https://chat.example.com")
+        );
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://random.example"),
+        );
+        assert_eq!(pre_auth_cors_origin(&state, &headers), None);
+    }
 }

@@ -130,9 +130,29 @@ function initialState(): DesktopSessionState {
   };
 }
 
+let releaseBuildOverride: boolean | null = null;
+
+/** Test-only seam for exercising the packaged release branch under Node. */
+export function setReleaseBuildForTests(value: boolean | null): void {
+  releaseBuildOverride = value;
+}
+
 function releaseFlag(): boolean {
+  if (releaseBuildOverride !== null) return releaseBuildOverride;
   const env = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
   return Boolean(env?.PROD);
+}
+
+/** Dev-only Server URL editing and login test button (desktop non-release). */
+export function devEditableFor(isDesktop: boolean, isRelease: boolean): boolean {
+  return isDesktop && !isRelease;
+}
+
+/** Login-page "Test connection" is shown only when Server URL is dev-editable. */
+export function showLoginServerTest(
+  state: Pick<DesktopSessionState, "devEditable">,
+): boolean {
+  return state.devEditable;
 }
 
 const POLL_INTERVAL_MS = 30_000;
@@ -422,6 +442,43 @@ export class DesktopSessionController {
     }
     this.healthInFlight = true;
     try {
+      if (desktop.isTauri) {
+        const ctx = localManagementContext(getSidecarConnectionState().info);
+        if (ctx) {
+          let outcome: { ok: boolean; error?: string | null } | null = null;
+          try {
+            outcome = await transport.nodeTestServer(
+              this.state.serverUrl || undefined,
+              ctx,
+            );
+          } catch {
+            // Sidecar unavailable mid-request: fall back to a direct health probe.
+          }
+          if (outcome) {
+            if (epoch !== this.epoch || !this.state.hasSession) return;
+            if (outcome.ok) {
+              this.healthAttempt = 0;
+              this.setState({
+                serverReachable: true,
+                serverHealthAt: Date.now(),
+                serverHealthError: null,
+              });
+              if (this.pollersEpoch === epoch) this.scheduleHealth(POLL_INTERVAL_MS);
+            } else {
+              this.healthAttempt = Math.min(this.healthAttempt + 1, 5);
+              this.setState({
+                serverReachable: false,
+                serverHealthAt: Date.now(),
+                serverHealthError: outcome.error || "无法连接 Server",
+              });
+              if (this.pollersEpoch === epoch) {
+                this.scheduleHealth(pollBackoffMs(this.healthAttempt));
+              }
+            }
+            return;
+          }
+        }
+      }
       const client = new ServerClient({
         baseUrl: desktop.isTauri ? this.state.serverUrl : "",
         useCookies: false,
@@ -697,7 +754,7 @@ export class DesktopSessionController {
       initialized: true,
       isDesktop: true,
       isRelease,
-      devEditable: !isRelease,
+      devEditable: devEditableFor(true, isRelease),
       serverUrl,
     });
 

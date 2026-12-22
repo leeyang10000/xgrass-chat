@@ -2384,4 +2384,71 @@ mod tests {
         let response = html_no_store(response);
         assert!(response.headers().get(header::CACHE_CONTROL).is_none());
     }
+
+    fn cors_test_state() -> ServerState {
+        let mut relay_config = crate::relay::RelayConfig::from_env();
+        relay_config.web_origin = "https://chat.example.com".to_string();
+        let mut state = ServerState::with_relay(
+            std::sync::Arc::new(crate::store::ServerStore::test_lazy_store()),
+            None,
+            relay_config,
+        );
+        state.allowed_origins = std::sync::Arc::new(crate::auth::allowed_origins_from_env());
+        state
+    }
+
+    #[tokio::test]
+    async fn health_cors_allows_configured_origins_and_rejects_unknown_origins() {
+        let app = build_router(cors_test_state());
+        for origin in [
+            "http://127.0.0.1:1420",
+            "http://tauri.localhost",
+            "https://chat.example.com",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header(header::HOST, "chat-server.example.com")
+                        .header(header::ORIGIN, origin)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{origin}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|value| value.to_str().ok()),
+                Some(origin)
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::VARY)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Origin")
+            );
+        }
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, "chat-server.example.com")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
 }

@@ -124,7 +124,7 @@ test("health probes GET /health without credentials and rejects non-ok responses
   }
 });
 
-test("health falls back to anonymous /v1/auth/me only on 404", async () => {
+test("health falls back to anonymous /v1/auth/me on 404 or network failure except timeout", async () => {
   const original = globalThis.fetch;
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const install = (
@@ -234,6 +234,133 @@ test("health falls back to anonymous /v1/auth/me only on 404", async () => {
     );
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+test("health network/CORS failure falls back to /v1/auth/me but 503 does not", async () => {
+  const original = globalThis.fetch;
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const json = (body: unknown, status: number) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const install = (handler: (url: string) => Response | Promise<Response>): void => {
+    calls.length = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      return handler(url);
+    }) as typeof fetch;
+  };
+  const base = "https://chat.example.com";
+  const makeClient = () =>
+    new ServerClient({
+      baseUrl: base,
+      bearer: "secret-token",
+      csrf: "secret-csrf",
+      useCookies: true,
+    });
+  try {
+    install((url) => {
+      if (url === `${base}/health`) throw new TypeError("Failed to fetch");
+      if (url === `${base}/v1/auth/me`) {
+        return json({ code: "unauthorized", message: "missing credential" }, 401);
+      }
+      return json({ message: "unexpected" }, 500);
+    });
+    const result = await makeClient().health();
+    assert.equal(result.ok, true);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [`${base}/health`, `${base}/v1/auth/me`],
+    );
+    for (const call of calls) {
+      assert.equal(call.init?.method, "GET");
+      assert.equal(call.init?.credentials, "omit");
+      assert.equal(call.init?.redirect, "error");
+      const headers = call.init?.headers as Record<string, string>;
+      assert.equal(headers.Authorization, undefined);
+      assert.equal(headers.Cookie, undefined);
+      assert.equal(headers.cookie, undefined);
+      assert.equal(headers["X-CSRF-Token"], undefined);
+    }
+
+    install(() => {
+      throw new TypeError("Failed to fetch");
+    });
+    await assert.rejects(
+      () => makeClient().health(),
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.network === true &&
+        error.message.includes("/v1/auth/me"),
+    );
+    assert.equal(calls.length, 2);
+
+    install((url) =>
+      url === `${base}/health`
+        ? json({ ok: false }, 503)
+        : json({ code: "unauthorized", message: "unexpected fallback" }, 401),
+    );
+    await assert.rejects(
+      () => makeClient().health(),
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.status === 503 &&
+        error.code === "http_503",
+    );
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [`${base}/health`],
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("health timeout on /health does not fall back to /v1/auth/me", async () => {
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  const original = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push(String(input));
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) {
+        reject(new Error("missing abort signal"));
+        return;
+      }
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => reject(new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as typeof fetch;
+  try {
+    const client = new ServerClient({ baseUrl: "https://chat.example.com" });
+    const pending = client.health();
+    const rejection = assert.rejects(
+      pending,
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.code === "timeout" &&
+        error.network === true,
+    );
+    for (let index = 0; index < 4; index += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    test.mock.timers.tick(5000);
+    await rejection;
+    assert.deepEqual(calls, ["https://chat.example.com/health"]);
+  } finally {
+    globalThis.fetch = original;
+    test.mock.timers.reset();
   }
 });
 

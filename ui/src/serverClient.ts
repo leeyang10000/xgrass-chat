@@ -427,9 +427,10 @@ export class ServerClient {
 
   /**
    * Unauthenticated liveness probe. Prefers `GET /health` (HTTP 200 `{ok:true}`)
-   * and only on HTTP 404 checks `GET /v1/auth/me` for the exact anonymous 401
-   * `{code:"unauthorized"}` response. Never sends Authorization or cookies,
-   * never follows redirects, and shares one 5 second timeout across both.
+   * and only on HTTP 404 or a non-timeout network/CORS failure checks
+   * `GET /v1/auth/me` for the exact anonymous 401 `{code:"unauthorized"}`
+   * response. Never sends Authorization or cookies, never follows redirects,
+   * and shares one 5 second timeout across both.
    */
   async health(): Promise<{ ok: true; latencyMs: number }> {
     const controller = new AbortController();
@@ -477,9 +478,28 @@ export class ServerClient {
     };
 
     try {
-      const primary = await requestProbe("/health");
-      if (primary.status === 404) {
+      let primary: { status: number; text: string } | null = null;
+      let primaryNetworkError: ServerClientError | null = null;
+      try {
+        primary = await requestProbe("/health");
+      } catch (failure) {
+        if (
+          failure instanceof ServerClientError &&
+          failure.network &&
+          failure.code !== "timeout"
+        ) {
+          primaryNetworkError = failure;
+        } else {
+          throw failure;
+        }
+      }
+      const needsFallback =
+        primaryNetworkError !== null || primary?.status === 404;
+      if (needsFallback) {
         const fallback = await requestProbe("/v1/auth/me");
+        const primaryDetail = primaryNetworkError
+          ? primaryNetworkError.message
+          : `/health 返回 HTTP ${primary?.status ?? 0}`;
         if (fallback.status === 401) {
           let payload: unknown = null;
           try {
@@ -495,7 +515,7 @@ export class ServerClient {
             return { ok: true, latencyMs: Math.max(0, Date.now() - started) };
           }
           throw new ServerClientError(
-            "Server 可达性检查失败：/health 返回 HTTP 404，/v1/auth/me 返回 HTTP 401 但响应无效",
+            `Server 可达性检查失败：${primaryDetail}，/v1/auth/me 返回 HTTP 401 但响应无效`,
             { status: 401, code: "invalid_probe_response" },
           );
         }
@@ -504,7 +524,7 @@ export class ServerClient {
             fallback.status === 404
               ? "Server API 接口不存在"
               : "Server 可达性检查失败"
-          }：/health 返回 HTTP 404，/v1/auth/me 返回 HTTP ${fallback.status}`,
+          }：${primaryDetail}，/v1/auth/me 返回 HTTP ${fallback.status}`,
           {
             status: fallback.status,
             code:
@@ -513,6 +533,12 @@ export class ServerClient {
                 : `http_${fallback.status}`,
           },
         );
+      }
+      if (!primary) {
+        throw new ServerClientError("Server 健康检查响应无效", {
+          status: 200,
+          code: "invalid_health_response",
+        });
       }
       if (primary.status !== 200) {
         throw new ServerClientError(

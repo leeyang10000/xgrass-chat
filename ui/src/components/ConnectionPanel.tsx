@@ -70,7 +70,7 @@ import {
   restartSidecarAndConnect,
   subscribeSidecarConnectionState,
 } from "../sidecarConnection";
-import type { DesktopSessionController } from "../desktopSession";
+import { showLoginServerTest, type DesktopSessionController } from "../desktopSession";
 import { describeConnectError } from "../connectionErrors";
 import { startLanListScanner } from "../lanScanScheduler";
 import { InfoTip } from "./InfoTip";
@@ -1819,25 +1819,29 @@ export function ConnectionPanel({
               ? L("注册", "Register")
               : L("登录", "Sign in")}
         </button>
-        <button
-          type="button"
-          className="connection-secondary connection-submit"
-          disabled={Boolean(serverTest?.busy) || sessionState.busy}
-          onClick={() =>
-            void runServerTest(
-              isTauri ? sessionState.serverUrl : undefined,
-              setServerTest,
-            )
-          }
-        >
-          {serverTest?.busy ? (
-            <LoaderCircle size={14} className="connection-spin" />
-          ) : (
-            <Globe size={14} />
-          )}
-          {L("测试连接", "Test connection")}
-        </button>
-        {renderTestResult(serverTest)}
+        {showLoginServerTest(sessionState) ? (
+          <>
+            <button
+              type="button"
+              className="connection-secondary connection-submit"
+              disabled={Boolean(serverTest?.busy) || sessionState.busy}
+              onClick={() =>
+                void runServerTest(
+                  isTauri ? sessionState.serverUrl : undefined,
+                  setServerTest,
+                )
+              }
+            >
+              {serverTest?.busy ? (
+                <LoaderCircle size={14} className="connection-spin" />
+              ) : (
+                <Globe size={14} />
+              )}
+              {L("测试连接", "Test connection")}
+            </button>
+            {renderTestResult(serverTest)}
+          </>
+        ) : null}
       </form>
       <button type="button" className="connection-link connection-auth-switch" onClick={switchAuthMode} disabled={sessionState.busy}>
         {authMode === "register"

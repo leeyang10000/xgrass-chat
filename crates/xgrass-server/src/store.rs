@@ -386,6 +386,22 @@ impl ServerStore {
         Self::open_internal(url, key_path).await
     }
 
+    /// Lazy test store that never connects to MySQL; only for unit tests that
+    /// exercise pure routing/CORS behavior without touching the database.
+    #[cfg(test)]
+    pub(crate) fn test_lazy_store() -> Self {
+        let options = parse_database_url("mysql://test:test@127.0.0.1:1/xgrass_test")
+            .expect("parse lazy test database url");
+        let pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        Self {
+            pool,
+            master_key: [0u8; 32],
+            master_key_path: PathBuf::from("test-master.key"),
+        }
+    }
+
     async fn open_internal(raw_url: &str, master_key_path: PathBuf) -> Result<Self, String> {
         let options = parse_database_url(raw_url)?;
         let pool = MySqlPoolOptions::new()
