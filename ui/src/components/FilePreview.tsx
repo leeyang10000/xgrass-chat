@@ -314,10 +314,35 @@ export function FilePreview({
   const [error, setError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
   const headRef = useRef<HTMLElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
+  const closingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const embedded = kind === "text" && content !== undefined && !path && !file && !src;
+
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    const overlay = overlayRef.current;
+    if (overlay) {
+      overlay.style.opacity = "0";
+      overlay.style.pointerEvents = "none";
+      const iframe = overlay.querySelector("iframe.attachment-preview-html");
+      if (iframe instanceof HTMLIFrameElement) {
+        // Stop a running srcDoc page (canvas/rAF/timers) before React unmounts
+        // the frame — tearing that document down on the same tick as the
+        // overlay freezes the UI for seconds in WebView2.
+        iframe.src = "about:blank";
+        iframe.removeAttribute("srcdoc");
+      }
+    }
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        onCloseRef.current();
+      });
+    });
+  }, []);
 
   useEffect(() => {
     restoreRef.current =
@@ -326,7 +351,7 @@ export function FilePreview({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        onCloseRef.current();
+        requestClose();
       }
       if (event.key === "Tab") {
         // Keep focus inside the dialog, cycling through the header controls
@@ -353,9 +378,16 @@ export function FilePreview({
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      restoreRef.current?.focus();
+      const node = restoreRef.current;
+      restoreRef.current = null;
+      if (node === null) return;
+      // preventScroll: focusing the fence "Preview" button would otherwise
+      // layout a huge highlighted document to scroll it into view.
+      window.setTimeout(() => {
+        node.focus({ preventScroll: true });
+      }, 0);
     };
-  }, []);
+  }, [requestClose]);
 
   useEffect(() => {
     const previous = document.body.style.overflow;
@@ -463,9 +495,10 @@ export function FilePreview({
 
   return createPortal(
     <div
+      ref={overlayRef}
       className="attachment-preview-overlay"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <div
@@ -542,7 +575,7 @@ export function FilePreview({
             className="attachment-preview-close"
             aria-label={t("attachment.closePreview")}
             title={t("common.close")}
-            onClick={onClose}
+            onClick={requestClose}
           >
             <X size={15} strokeWidth={1.9} aria-hidden="true" />
           </button>

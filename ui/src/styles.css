@@ -2226,7 +2226,11 @@ html.dialog-open .topbar {
   overflow-x: clip;
   overscroll-behavior-y: none;
   scrollbar-gutter: stable;
-  padding: 26px 24px 10px;
+  /* Top padding lives on `.column` so a sticky code-block banner can pin at
+     `top: 0` flush under the topbar. Padding on this scroller would inset
+     sticky and leave source lines in the gap above the bar. */
+  --transcript-pad-top: 26px;
+  padding: 0 24px 10px;
   container-type: inline-size;
 }
 
@@ -2236,6 +2240,7 @@ html.dialog-open .topbar {
   margin: 0 auto;
   display: flex;
   flex-direction: column;
+  padding-top: var(--transcript-pad-top);
   padding-bottom: 6px;
 }
 
@@ -6763,7 +6768,8 @@ button.attachment-preview-pdf-outline-item:focus-visible {
     padding: 0 8px 0 12px;
   }
   .transcript {
-    padding: 18px 14px 8px;
+    --transcript-pad-top: 18px;
+    padding: 0 14px 8px;
   }
   .composer-wrap {
     padding: 0 12px calc(8px + env(safe-area-inset-bottom));
