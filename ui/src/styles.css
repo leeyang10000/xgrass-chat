@@ -364,19 +364,18 @@ html.dark .app:has(> .connection-gate) {
   background-size: 28px 28px;
 }
 
-/* Let the login grid run through the titlebar on both web and desktop.
-   Tauri only adds window buttons on top of the grid. */
-.app:has(> .connection-gate) .topbar {
+/* Desktop login keeps a real titlebar (drag region + window buttons) over the
+   grid. Web has no window chrome, so never leave an empty 42px strip. */
+html.tauri .app:has(> .connection-gate) .topbar {
   border-bottom: none;
   background: transparent;
   box-shadow: none;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  pointer-events: none;
 }
 
-.app:has(> .connection-gate) .topbar-actions {
-  pointer-events: auto;
+html:not(.tauri) .app:has(> .connection-gate) .topbar {
+  display: none;
 }
 
 /* The desktop shell clips its content to the native window radius so the
