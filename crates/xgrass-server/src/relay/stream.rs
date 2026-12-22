@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use futures::StreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -320,6 +320,7 @@ pub async fn forward_http(
                 out_headers.append(name, value);
             }
         }
+        strip_stream_framing_headers(out_headers);
     }
 
     let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
@@ -425,6 +426,21 @@ pub async fn forward_http(
     );
     *response.body_mut() = Body::from_stream(body_stream);
     Ok(RelayHttpResult { response, usage })
+}
+
+pub(crate) fn strip_stream_framing_headers(headers: &mut HeaderMap) {
+    for name in [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "proxy-connection",
+        "te",
+        "trailer",
+    ] {
+        headers.remove(name);
+    }
 }
 
 fn finish_upload(usage: Arc<UsageAccum>, _id: &str, sent: u64) {
@@ -586,15 +602,44 @@ pub fn path_prefix_from_app_url(url: &str) -> Option<String> {
     }
 }
 
-pub fn pairs_to_headers(pairs: &[(String, String)]) -> axum::http::HeaderMap {
-    let mut map = axum::http::HeaderMap::new();
-    for (name, value) in pairs {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_bytes(value.as_bytes()),
-        ) {
-            map.append(name, value);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_stream_framing_headers_drops_length_and_hop_by_hop() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-length", HeaderValue::from_static("123"));
+        headers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+        headers.insert("connection", HeaderValue::from_static("keep-alive"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("content-range", HeaderValue::from_static("bytes 0-1/2"));
+        headers.insert("cache-control", HeaderValue::from_static("no-store"));
+
+        strip_stream_framing_headers(&mut headers);
+
+        assert!(headers.get("content-length").is_none());
+        assert!(headers.get("transfer-encoding").is_none());
+        assert!(headers.get("connection").is_none());
+        assert!(headers.get("keep-alive").is_none());
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(headers.get("content-range").unwrap(), "bytes 0-1/2");
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert!(
+            !(headers.contains_key("content-length") && headers.contains_key("transfer-encoding"))
+        );
     }
-    map
+
+    #[test]
+    fn strip_stream_framing_headers_is_case_insensitive() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Length", HeaderValue::from_static("123"));
+        headers.insert("CONNECTION", HeaderValue::from_static("keep-alive"));
+
+        strip_stream_framing_headers(&mut headers);
+
+        assert!(headers.get("content-length").is_none());
+        assert!(headers.get("connection").is_none());
+    }
 }

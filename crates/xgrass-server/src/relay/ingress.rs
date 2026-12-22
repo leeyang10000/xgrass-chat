@@ -923,7 +923,6 @@ fn filter_headers_in_place(
     let keep: &[&str] = match mode {
         ResponseMode::Api => &[
             "content-type",
-            "content-length",
             "content-range",
             "accept-ranges",
             "content-disposition",
@@ -937,7 +936,6 @@ fn filter_headers_in_place(
         ],
         ResponseMode::Apps => &[
             "content-type",
-            "content-length",
             "content-range",
             "accept-ranges",
             "content-disposition",
@@ -1948,6 +1946,29 @@ mod tests {
                 .unwrap(),
             "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/demo; HttpOnly; Secure; SameSite=None"
         );
+    }
+
+    #[test]
+    fn filter_headers_in_place_drops_response_content_length() {
+        for mode in [ResponseMode::Api, ResponseMode::Apps] {
+            let mut headers = HeaderMap::new();
+            headers.append(header::CONTENT_LENGTH, HeaderValue::from_static("123"));
+            headers.append(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            headers.append(
+                header::CONTENT_RANGE,
+                HeaderValue::from_static("bytes 0-1/2"),
+            );
+            filter_headers_in_place(&mut headers, mode, None, None, "xgrass-abc");
+            assert!(headers.get(header::CONTENT_LENGTH).is_none());
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+            assert_eq!(headers.get(header::CONTENT_RANGE).unwrap(), "bytes 0-1/2");
+        }
     }
 
     #[test]

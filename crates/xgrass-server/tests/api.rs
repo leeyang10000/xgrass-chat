@@ -2478,27 +2478,28 @@ async fn serve_simulated_data_open(
                         .any(|(name, _)| name == RELAY_ACCESS_HEADER || name == "cookie"),
                     "relay access ticket and cookies must not reach Host"
                 );
+                let payload = json!({
+                    "harness_id": harness_id,
+                    "protocol_version": 1,
+                    "capabilities": {"xgrass_relay_v1": true},
+                });
+                let payload = serde_json::to_vec(&payload).unwrap();
                 let head = DataMessage::ResponseHead {
                     request_id: request_id.clone(),
                     status: 200,
                     headers: vec![
                         ("content-type".to_string(), "application/json".to_string()),
+                        ("content-length".to_string(), payload.len().to_string()),
+                        ("connection".to_string(), "keep-alive".to_string()),
                         ("cache-control".to_string(), "no-store".to_string()),
                     ],
                 };
                 sink.send(WsMessage::Text(head.encode().unwrap().into()))
                     .await
                     .expect("send response head");
-                let payload = json!({
-                    "harness_id": harness_id,
-                    "protocol_version": 1,
-                    "capabilities": {"xgrass_relay_v1": true},
-                });
-                sink.send(WsMessage::Binary(
-                    serde_json::to_vec(&payload).unwrap().into(),
-                ))
-                .await
-                .expect("send response body");
+                sink.send(WsMessage::Binary(payload.into()))
+                    .await
+                    .expect("send response body");
                 let end = DataMessage::ResponseEnd {
                     request_id: request_id.clone(),
                 };
@@ -2731,6 +2732,20 @@ async fn mysql_relay_online_meta() {
             let response =
                 ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
             assert_eq!(response.status(), 200, "request {attempt} failed");
+            if attempt == 0 {
+                assert!(
+                    response.headers().get("content-length").is_none(),
+                    "ingress must not forward Host content-length"
+                );
+                assert!(
+                    response.headers().get("connection").is_none(),
+                    "ingress must not forward Host connection"
+                );
+                assert!(
+                    response.headers().get("transfer-encoding").is_none(),
+                    "ingress must not forward Host transfer-encoding"
+                );
+            }
             let meta = body(response).await;
             assert_eq!(meta["harness_id"], harness_id, "request {attempt}");
             assert_eq!(meta["capabilities"]["xgrass_relay_v1"], true);
