@@ -42,9 +42,34 @@ object PreviewKindClassifier {
 
     fun mimeForExtension(name: String): String = MIME_TYPES[extensionOf(name)] ?: ""
 
+    /** Compound archive suffixes; `notes.tar.gz` is checked before `.tar`. */
+    fun archiveFormat(name: String): String? {
+        val clean = name.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            clean.endsWith(".tar.gz") || clean.endsWith(".tgz") -> "tgz"
+            clean.endsWith(".tar") -> "tar"
+            clean.endsWith(".zip") -> "zip"
+            clean.endsWith(".rar") -> "rar"
+            clean.endsWith(".7z") -> "7z"
+            clean.endsWith(".tar.xz") -> "tar.xz"
+            clean.endsWith(".tar.bz2") -> "tar.bz2"
+            Regex("""\.(?:zip|tar|tgz|tar\.gz)\.\d{3,}$""").containsMatchIn(clean) -> "split"
+            Regex("""\.r\d{2,}$""").containsMatchIn(clean) -> "split"
+            else -> null
+        }
+    }
+
+    fun isSupportedArchive(format: String?): Boolean = format == "zip" || format == "tar" || format == "tgz"
+
+    fun isUnsupportedArchive(name: String): Boolean {
+        val format = archiveFormat(name) ?: return false
+        return !isSupportedArchive(format)
+    }
+
     fun previewKind(name: String, mime: String = ""): String {
         val ext = extensionOf(name)
         val m = mime.lowercase()
+        if (isSupportedArchive(archiveFormat(name))) return "archive"
         if (IMAGE_EXTENSIONS.contains(ext) || m.startsWith("image/")) return "image"
         if (AUDIO_EXTENSIONS.contains(ext) || m.startsWith("audio/")) return "audio"
         if (VIDEO_EXTENSIONS.contains(ext) || m.startsWith("video/")) return "video"

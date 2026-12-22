@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  archiveFormat,
   fencePreviewName,
   hasImageExtension,
   isHtmlPreviewLang,
@@ -19,7 +20,29 @@ test("previewKind keeps the other renderers", () => {
   assert.equal(previewKind("track.mp3"), "audio");
   assert.equal(previewKind("clip.mp4"), "video");
   assert.equal(previewKind("notes.md"), "text");
-  assert.equal(previewKind("archive.zip"), "file");
+  assert.equal(previewKind("archive.zip"), "archive");
+});
+
+test("archiveFormat matches compound suffixes and keeps unsupported formats out of archive preview", () => {
+  assert.equal(archiveFormat("a.tar.gz"), "tgz");
+  assert.equal(archiveFormat("notes.TGZ"), "tgz");
+  assert.equal(archiveFormat("bundle.tar"), "tar");
+  assert.equal(archiveFormat("bundle.zip"), "zip");
+  assert.equal(archiveFormat("bundle.rar"), "rar");
+  assert.equal(archiveFormat("bundle.7z"), "7z");
+  assert.equal(archiveFormat("bundle.tar.xz"), "tar.xz");
+  assert.equal(archiveFormat("bundle.tar.bz2"), "tar.bz2");
+  assert.equal(archiveFormat("bundle.zip.001"), "split");
+  assert.equal(archiveFormat("bundle.r00"), "split");
+  assert.equal(archiveFormat("readme.md"), null);
+
+  assert.equal(previewKind("a.zip"), "archive");
+  assert.equal(previewKind("a.tar"), "archive");
+  assert.equal(previewKind("a.tgz"), "archive");
+  assert.equal(previewKind("a.tar.gz"), "archive");
+  assert.equal(previewKind("a.rar"), "file");
+  assert.equal(previewKind("a.7z"), "file");
+  assert.equal(previewKind("a.tar.xz"), "file");
 });
 
 test("previewKind keeps html and markdown renderable as text", () => {

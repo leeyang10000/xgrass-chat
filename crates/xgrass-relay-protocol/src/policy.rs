@@ -197,6 +197,7 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/history"
         | "/api/kb/page"
         | "/api/attachment"
+        | "/api/attachment/archive"
         | "/api/meta"
         | "/api/schedules"
         | "/api/settings"
@@ -296,6 +297,15 @@ mod tests {
             "GET",
             "/api/attachment?path=%2Ftmp%2Fa%20b.png"
         ));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/attachment/archive?path=C%3A%5CUsers%5CAdministrator%5Cuploads%5Cbundle.zip"
+        ));
+        assert!(is_allowed_api_request(
+            "OPTIONS",
+            "/api/attachment/archive?path=C%3A%5CUsers%5CAdministrator%5Cuploads%5Cbundle.zip"
+        ));
+        assert!(!is_allowed_api_request("POST", "/api/attachment/archive"));
         for name in [
             "file.jpg",
             "file.png",
@@ -374,6 +384,10 @@ mod tests {
         }
         assert!(validate_target(
             "/api/attachment?path=C:\\Users\\Administrator\\uploads\\file.pdf"
+        )
+        .is_ok());
+        assert!(validate_target(
+            "/api/attachment/archive?path=C%3A%5CUsers%5CAdministrator%5Cuploads%5Cbundle.zip"
         )
         .is_ok());
         assert!(validate_target("/api/workspace-entries?q=src%5Cmain.rs&limit=8").is_ok());

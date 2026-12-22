@@ -19,13 +19,37 @@ class PreviewKindTest {
         assertEquals("audio", PreviewKindClassifier.previewKind("track.mp3"))
         assertEquals("video", PreviewKindClassifier.previewKind("clip.mp4"))
         assertEquals("text", PreviewKindClassifier.previewKind("notes.md"))
-        assertEquals("file", PreviewKindClassifier.previewKind("archive.zip"))
+        assertEquals("archive", PreviewKindClassifier.previewKind("archive.zip"))
+        assertEquals("archive", PreviewKindClassifier.previewKind("notes.tar.gz"))
+        assertEquals("archive", PreviewKindClassifier.previewKind("notes.tgz"))
+        assertEquals("archive", PreviewKindClassifier.previewKind("bundle.tar"))
+        assertEquals("file", PreviewKindClassifier.previewKind("archive.rar"))
+        assertEquals("file", PreviewKindClassifier.previewKind("archive.7z"))
+        assertEquals("file", PreviewKindClassifier.previewKind("archive.tar.xz"))
+        assertEquals("file", PreviewKindClassifier.previewKind("archive.zip.001"))
         assertEquals("docx", PreviewKindClassifier.previewKind("report.docx"))
         assertEquals("xlsx", PreviewKindClassifier.previewKind("data.xlsx"))
         assertEquals("pptx", PreviewKindClassifier.previewKind("slides.pptx"))
         assertEquals("file", PreviewKindClassifier.previewKind("legacy.doc"))
         assertEquals("file", PreviewKindClassifier.previewKind("legacy.xls"))
         assertEquals("file", PreviewKindClassifier.previewKind("legacy.ppt"))
+    }
+
+    @Test
+    fun archiveFormatMatchesCompoundSuffixesAndRejectsUnsupportedOnes() {
+        assertEquals("tgz", PreviewKindClassifier.archiveFormat("a.tar.gz"))
+        assertEquals("tgz", PreviewKindClassifier.archiveFormat("A.TGZ"))
+        assertEquals("tar", PreviewKindClassifier.archiveFormat("bundle.tar"))
+        assertEquals("zip", PreviewKindClassifier.archiveFormat("bundle.ZIP?download=1"))
+        assertEquals("rar", PreviewKindClassifier.archiveFormat("bundle.rar"))
+        assertEquals("7z", PreviewKindClassifier.archiveFormat("bundle.7z"))
+        assertEquals("tar.xz", PreviewKindClassifier.archiveFormat("bundle.tar.xz"))
+        assertEquals("tar.bz2", PreviewKindClassifier.archiveFormat("bundle.tar.bz2"))
+        assertEquals("split", PreviewKindClassifier.archiveFormat("bundle.zip.001"))
+        assertEquals("split", PreviewKindClassifier.archiveFormat("bundle.r00"))
+        assertEquals(null, PreviewKindClassifier.archiveFormat("readme.md"))
+        assertTrue(PreviewKindClassifier.isUnsupportedArchive("bundle.rar"))
+        assertFalse(PreviewKindClassifier.isUnsupportedArchive("bundle.zip"))
     }
 
     @Test

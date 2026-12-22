@@ -570,3 +570,140 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
 
     running2.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachment_archive_lists_zip_and_maps_unsupported_invalid_and_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_archive_token_0123456789abcdef0123456789";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    let uploads = home.join("work").join(".xgrass-chat").join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+
+    let zip_path = uploads.join("bundle.zip");
+    {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("src/main.rs", options).unwrap();
+        writer.write_all(b"fn main() {}").unwrap();
+        writer.start_file("../evil.txt", options).unwrap();
+        writer.write_all(b"x").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        std::fs::write(&zip_path, bytes).unwrap();
+    }
+
+    let response = http
+        .get(format!("{base}/api/attachment/archive"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", zip_path.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        content_type.starts_with("application/json"),
+        "{content_type}"
+    );
+    let text = response.text().await.unwrap();
+    assert!(!text.contains("PK\u{3}\u{4}"));
+    assert!(!text.contains("fn main"));
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["format"], "zip");
+    assert_eq!(body["truncated"], false);
+    assert_eq!(body["encrypted"], false);
+    assert_eq!(body["entries"][0]["name"], "src/main.rs");
+    assert_eq!(body["entries"][0]["unsafe"], false);
+    assert!(body["entries"][0].get("content").is_none());
+    assert!(body["entries"][0].get("data").is_none());
+    assert_eq!(body["entries"][1]["name"], "../evil.txt");
+    assert_eq!(body["entries"][1]["unsafe"], true);
+
+    let tar_path = uploads.join("notes.tar.gz");
+    {
+        use std::io::Write;
+        let mut builder = tar::Builder::new(Vec::new());
+        let data = b"hello";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "notes/readme.txt", &data[..])
+            .unwrap();
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&tar).unwrap();
+        std::fs::write(&tar_path, encoder.finish().unwrap()).unwrap();
+    }
+    let response = http
+        .get(format!("{base}/api/attachment/archive"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", tar_path.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let tar_body = json_body(response).await;
+    assert_eq!(tar_body["format"], "tgz");
+    assert_eq!(tar_body["entries"][0]["name"], "notes/readme.txt");
+    assert_eq!(tar_body["entries"][0]["size"], 5);
+    assert!(tar_body["entries"][0].get("content").is_none());
+
+    let rar_path = uploads.join("bundle.rar");
+    std::fs::write(&rar_path, b"Rar!").unwrap();
+    let response = http
+        .get(format!("{base}/api/attachment/archive"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", rar_path.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 415);
+    assert_eq!(json_body(response).await["code"], "unsupported_archive");
+
+    let broken_path = uploads.join("broken.zip");
+    std::fs::write(&broken_path, b"not a zip").unwrap();
+    let response = http
+        .get(format!("{base}/api/attachment/archive"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", broken_path.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(json_body(response).await["code"], "invalid_archive");
+
+    let outside = home.join("outside.zip");
+    std::fs::write(&outside, b"PK").unwrap();
+    let response = http
+        .get(format!("{base}/api/attachment/archive"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", outside.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+
+    let missing = uploads.join("missing.zip");
+    let response = http
+        .get(format!("{base}/api/attachment/archive"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", missing.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+
+    running.stop().await;
+}

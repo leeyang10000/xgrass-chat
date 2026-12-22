@@ -252,11 +252,15 @@ fun PreviewScreen(
                                         },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("另存为") },
-                                    onClick = { menuOpen = false; saveAs() },
-                                )
-                                if (prepared?.file != null || prepared?.contentUri != null) {
+                                if (prepared?.kind != "archive" && (
+                                        prepared?.file != null || prepared?.contentUri != null || prepared?.inlineText != null
+                                    )) {
+                                    DropdownMenuItem(
+                                        text = { Text("另存为") },
+                                        onClick = { menuOpen = false; saveAs() },
+                                    )
+                                }
+                                if (prepared?.kind != "archive" && (prepared?.file != null || prepared?.contentUri != null)) {
                                     DropdownMenuItem(
                                         text = { Text("用其他应用打开") },
                                         onClick = { menuOpen = false; openWithOtherApp() },
@@ -309,6 +313,7 @@ fun PreviewScreen(
                                 "pdf" -> PdfPreview(prepared = item)
                                 "docx", "xlsx", "pptx" -> OfficePreview(prepared = item)
                                 "text" -> TextPreview(prepared = item)
+                                "archive" -> ArchivePreview(prepared = item)
                                 else -> UnsupportedPreview(
                                     prepared = item,
                                     onSave = { saveAs() },
@@ -328,6 +333,9 @@ private fun describePreviewError(e: Throwable): String = when (e) {
         e.status == 404 -> "文件已删除或不存在（404）"
         e.status == 401 -> "节点凭据无效或已撤销（401）"
         e.status == 403 -> "权限不足（403）"
+        e.code == "unsupported_archive" -> "此压缩格式暂不支持列出内容"
+        e.code == "encrypted_archive" -> "压缩包已加密，无法列出目录"
+        e.code == "invalid_archive" -> "压缩包已损坏或格式无效"
         e.code == "too_large" -> "文件过大，超过 64 MiB 预览限制"
         e.certificate -> "节点 TLS 证书不受信任"
         e.network -> "无法下载文件：${e.message ?: "网络错误"}"
@@ -1259,12 +1267,89 @@ private fun highlightCode(content: String, ext: String, colors: XColors): Annota
     }
 }
 
+// ---------------------------------------------------------------- archive
+
+@Composable
+private fun ArchivePreview(prepared: PreparedPreview) {
+    val c = LocalXColors.current
+    val listing = prepared.archive
+    if (listing == null) {
+        Column(
+            Modifier.fillMaxSize().padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text("发送后可查看目录", color = c.muted, style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+    if (listing.entries.isEmpty()) {
+        Column(
+            Modifier.fillMaxSize().padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text("压缩包为空", color = c.muted, style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text("名称", modifier = Modifier.weight(1f), color = c.muted, fontSize = 11.sp)
+            Text(
+                "大小",
+                modifier = Modifier.width(88.dp),
+                color = c.muted,
+                fontSize = 11.sp,
+                textAlign = TextAlign.End,
+            )
+        }
+        DividerLine()
+        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+            itemsIndexed(listing.entries) { _, entry ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = (if (entry.directory) "📁 " else if (entry.symlink) "🔗 " else "📄 ") + entry.name,
+                        modifier = Modifier.weight(1f),
+                        color = if (entry.unsafe) c.danger else c.text,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (entry.directory) "—" else formatSize(entry.size),
+                        modifier = Modifier.width(88.dp),
+                        color = c.muted,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                    )
+                }
+                DividerLine()
+            }
+        }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text("共 ${listing.entries.size} 项", color = c.muted, fontSize = 11.sp)
+            if (listing.truncated) {
+                Text("仅显示前 2048 项", color = c.muted, fontSize = 11.sp)
+            }
+            if (listing.encrypted) {
+                Text("部分条目已加密，列表可能不完整", color = c.muted, fontSize = 11.sp)
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------- unsupported
 
 @Composable
 private fun UnsupportedPreview(prepared: PreparedPreview, onSave: () -> Unit, onOpenOther: () -> Unit) {
     val c = LocalXColors.current
     val ext = PreviewKindClassifier.extensionOf(prepared.displayName).uppercase().ifEmpty { "未知格式" }
+    val unsupportedArchive = PreviewKindClassifier.isUnsupportedArchive(prepared.displayName)
     Column(
         Modifier.fillMaxSize().padding(28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1279,12 +1364,18 @@ private fun UnsupportedPreview(prepared: PreparedPreview, onSave: () -> Unit, on
             color = c.muted, style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(10.dp))
-        Text("暂不支持应用内预览", style = MaterialTheme.typography.bodyMedium, color = c.muted)
-        Spacer(Modifier.height(18.dp))
-        Row {
-            XButton("另存为", onClick = onSave, primary = false)
-            Spacer(Modifier.width(10.dp))
-            XButton("用其他应用打开", onClick = onOpenOther, primary = false)
+        Text(
+            if (unsupportedArchive) "此压缩格式暂不支持列出内容" else "暂不支持应用内预览",
+            style = MaterialTheme.typography.bodyMedium,
+            color = c.muted,
+        )
+        if (prepared.file != null || prepared.contentUri != null) {
+            Spacer(Modifier.height(18.dp))
+            Row {
+                XButton("另存为", onClick = onSave, primary = false)
+                Spacer(Modifier.width(10.dp))
+                XButton("用其他应用打开", onClick = onOpenOther, primary = false)
+            }
         }
         Spacer(Modifier.height(12.dp))
         Text("不会自动打开、安装或执行该文件；仅在你明确操作后通过系统选择器另存或以临时只读副本打开。", color = c.muted, fontSize = 11.sp, textAlign = TextAlign.Center)

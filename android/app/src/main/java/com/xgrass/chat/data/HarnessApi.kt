@@ -45,6 +45,22 @@ import kotlin.coroutines.resumeWithException
 
 data class AttachmentResult(val bytes: ByteArray, val contentType: String, val contentLength: Long = -1)
 
+data class ArchiveEntry(
+    val name: String,
+    val size: Long = 0,
+    val compressedSize: Long? = null,
+    val directory: Boolean = false,
+    val unsafe: Boolean = false,
+    val symlink: Boolean = false,
+)
+
+data class ArchiveList(
+    val format: String,
+    val entries: List<ArchiveEntry>,
+    val truncated: Boolean = false,
+    val encrypted: Boolean = false,
+)
+
 /** Result of the dedicated app launch exchange request (raw Set-Cookie kept). */
 data class ExchangeHttpResult(
     val status: Int,
@@ -326,6 +342,50 @@ class HarnessApi(
         }
 
     fun mediaUrl(path: String): String = "/api/attachment?path=${encodeUrlComponent(path)}"
+
+    /** List an archive's directory metadata without downloading the package. */
+    suspend fun archiveList(path: String): ArchiveList = withContext(Dispatchers.IO) {
+        val ticket = relayTicketFor("/api/attachment/archive", null)
+        val response = try {
+            val builder = Request.Builder()
+                .url(urlFor("/api/attachment/archive?path=${encodeAttachmentPath(path)}"))
+                .header("Accept", "application/json")
+            if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
+            okHttpClient.newCall(builder.build()).execute()
+        } catch (e: IOException) {
+            throw networkError(e)
+        }
+        response.use { resp ->
+            val text = try {
+                resp.body?.string().orEmpty()
+            } catch (e: IOException) {
+                throw networkError(e)
+            }
+            if (!resp.isSuccessful) throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+            val payload = Json.parseObject(text)
+                ?: throw HarnessError("节点返回了无法解析的压缩包列表", status = resp.code, code = "invalid_response")
+            parseArchiveList(payload)
+        }
+    }
+
+    private fun parseArchiveList(payload: JsonObject): ArchiveList = ArchiveList(
+        format = payload.str("format"),
+        entries = payload.arr("entries").objects().map { item ->
+            ArchiveEntry(
+                name = item.str("name"),
+                size = item.long("size"),
+                compressedSize = item.longOrNull("compressedSize"),
+                directory = item.bool("directory"),
+                unsafe = item.bool("unsafe"),
+                symlink = item.bool("symlink"),
+            )
+        },
+        truncated = payload.bool("truncated"),
+        encrypted = payload.bool("encrypted"),
+    )
+
+    private fun encodeAttachmentPath(path: String): String =
+        encodeUrlComponent(path.replace('\\', '/'))
 
     /**
      * Subscribe to /api/events on this node. Reconnects with capped backoff;

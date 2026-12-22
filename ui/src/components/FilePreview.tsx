@@ -21,7 +21,9 @@ import {
 import {
   HTML_PREVIEW_EXTENSIONS,
   SVG_PREVIEW_EXTENSIONS,
+  archiveFormat,
   extensionOf,
+  isSupportedArchive,
   mimeForExtension,
   previewKind,
   type PreviewKind,
@@ -30,6 +32,7 @@ import { transport } from "../transport";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
+import { ArchivePreview } from "./preview/ArchivePreview";
 import { DocxPreview } from "./preview/DocxPreview";
 import { PdfPreview } from "./preview/PdfPreview";
 import { SlidesPreview } from "./preview/SlidesPreview";
@@ -226,7 +229,9 @@ function useMediaSource({
 }): { src: string; onError: () => void } {
   const [fileUrl, setFileUrl] = useState("");
   const [fallback, setFallback] = useState("");
-  const attachmentUrl = useAttachmentUrl(path);
+  // Only media previews need attachment bytes; archives/document previews use
+  // their own metadata routes and must not trigger a 415 byte pre-fetch.
+  const attachmentUrl = useAttachmentUrl(active ? path : undefined);
   const attempted = useRef(false);
   const mounted = useRef(true);
 
@@ -317,6 +322,9 @@ export function FilePreview({
       ? "text"
       : previewKind(name, mime ?? file?.type ?? "");
   const canSwitchView = kind === "text" && isDualModeExtension(extension);
+  const detectedArchive = archiveFormat(name);
+  const unsupportedArchive =
+    detectedArchive !== null && !isSupportedArchive(detectedArchive);
   const [viewMode, setViewMode] = useState<ViewMode>("preview");
   const [viewModeName, setViewModeName] = useState(name);
   // Adjusting during render avoids a frame of the previous file's mode.
@@ -444,6 +452,9 @@ export function FilePreview({
   }, [kind, file, path, src, size, t, embedded]);
 
   const body = (() => {
+    if (kind === "archive") {
+      return <ArchivePreview name={name} file={file} path={path} />;
+    }
     if (needsBytes(kind)) {
       if (kind === "text" && embedded) {
         return <TextPreview name={name} text={content} viewMode={viewMode} />;
@@ -507,6 +518,11 @@ export function FilePreview({
           {extensionOf(name).toUpperCase() || t("common.file")}
           {size ? ` · ${formatBytes(size)}` : ""}
         </span>
+        {unsupportedArchive ? (
+          <span className="attachment-preview-file-note">
+            {t("attachment.archiveUnsupported")}
+          </span>
+        ) : null}
       </div>
     );
   })();

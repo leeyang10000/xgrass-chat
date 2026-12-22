@@ -85,7 +85,38 @@ export type PreviewKind =
   | "pptx"
   | "text"
   | "image"
+  | "archive"
   | "file";
+
+/** Archive suffixes we can list, or recognizable ones we explicitly reject. */
+export type ArchiveFormat =
+  | "zip"
+  | "tar"
+  | "tgz"
+  | "rar"
+  | "7z"
+  | "tar.xz"
+  | "tar.bz2"
+  | "split";
+
+export function archiveFormat(name: string): ArchiveFormat | null {
+  const clean = (name.split(/[?#]/u)[0] ?? "").toLowerCase();
+  if (clean.endsWith(".tar.gz") || clean.endsWith(".tgz")) return "tgz";
+  if (clean.endsWith(".tar")) return "tar";
+  if (clean.endsWith(".zip")) return "zip";
+  if (clean.endsWith(".rar")) return "rar";
+  if (clean.endsWith(".7z")) return "7z";
+  if (clean.endsWith(".tar.xz")) return "tar.xz";
+  if (clean.endsWith(".tar.bz2")) return "tar.bz2";
+  if (/\.(?:zip|tar|tgz|tar\.gz)\.\d{3,}$/u.test(clean) || /\.r\d{2,}$/u.test(clean)) {
+    return "split";
+  }
+  return null;
+}
+
+export function isSupportedArchive(format: ArchiveFormat | null): format is "zip" | "tar" | "tgz" {
+  return format === "zip" || format === "tar" || format === "tgz";
+}
 
 export function extensionOf(name: string): string {
   const index = name.lastIndexOf(".");
@@ -106,6 +137,7 @@ export function isImageFile(file: File): boolean {
 /** Resolve the preview renderer from the extension, falling back to MIME. */
 export function previewKind(name: string, mime = ""): PreviewKind {
   const extension = extensionOf(name);
+  if (isSupportedArchive(archiveFormat(name))) return "archive";
   if (IMAGE_EXTENSIONS.has(extension) || mime.startsWith("image/")) return "image";
   if (AUDIO_EXTENSIONS.has(extension) || mime.startsWith("audio/")) return "audio";
   if (VIDEO_EXTENSIONS.has(extension) || mime.startsWith("video/")) return "video";

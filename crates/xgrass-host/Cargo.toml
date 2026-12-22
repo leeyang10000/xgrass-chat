@@ -40,6 +40,9 @@ rustls-pemfile.workspace = true
 url.workspace = true
 cookie.workspace = true
 subtle.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -351,11 +351,53 @@ test("Windows attachment queries use forward slashes for every previewable type"
     "track.mp3",
     "readme.md",
     "archive.zip",
+    "notes.tar.gz",
   ]) {
     const encoded = encodeAttachmentQuery(`C:\\Users\\Administrator\\uploads\\${name}`);
     assert.equal(encoded, `C%3A%2FUsers%2FAdministrator%2Fuploads%2F${encodeURIComponent(name)}`);
     assert.doesNotMatch(encoded, /%5C/);
   }
+});
+
+test("archiveList requests the archive route with an encoded path and never pre-fetches bytes", async () => {
+  let archiveCall: RecordedCall | null = null;
+  let attachmentBytesCalls = 0;
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) {
+      return jsonResponse(metaFor("h_archive"));
+    }
+    if (call.url.includes("/api/attachment/archive?")) {
+      archiveCall = call;
+      return jsonResponse({
+        format: "zip",
+        entries: [{ name: "src/main.rs", size: 12, compressedSize: 8, directory: false, unsafe: false }],
+        truncated: false,
+        encrypted: false,
+      });
+    }
+    if (call.url.includes("/api/attachment?")) {
+      attachmentBytesCalls += 1;
+      return jsonResponse({ code: "unsupported_media_type", message: "no" }, 415);
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4559",
+    token: "xg_archive",
+  });
+  const path = "C:\\Users\\Administrator\\uploads\\archive.zip";
+  const listing = await transport.archiveList(path);
+  assert.equal(listing.format, "zip");
+  assert.equal(listing.entries[0]?.name, "src/main.rs");
+  assert.ok(archiveCall);
+  const call = archiveCall as RecordedCall;
+  assert.equal(
+    call.url,
+    "http://127.0.0.1:4559/api/attachment/archive?path=C%3A%2FUsers%2FAdministrator%2Fuploads%2Farchive.zip",
+  );
+  assert.doesNotMatch(call.url, /%5C/i);
+  assert.equal(call.headers.authorization, "Bearer xg_archive");
+  assert.equal(attachmentBytesCalls, 0);
 });
 
 test("SSE uses fetch with auth, reconnects on cut, stops on 401 and cancels on switch", async () => {

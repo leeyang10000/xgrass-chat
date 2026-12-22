@@ -134,6 +134,7 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
+        .route("/api/attachment/archive", get(attachment_archive))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings))
@@ -413,6 +414,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
+        .route("/api/attachment/archive", get(attachment_archive))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -1368,6 +1370,73 @@ async fn attachment(
     response
 }
 
+async fn attachment_archive(
+    State(state): State<HostState>,
+    Query(query): Query<AttachmentQuery>,
+) -> Response {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "attachment not found" })),
+        )
+            .into_response()
+    };
+    let Ok(path) = state.service.attachment_path(&query.path) else {
+        return not_found();
+    };
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(kind) = crate::archive::ArchiveKind::from_name(&file_name) else {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_archive",
+            "archive format is not supported for preview",
+        );
+    };
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.len() > crate::archive::MAX_ARCHIVE_BYTES => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "archive is too large to preview",
+            );
+        }
+        Ok(metadata) if !metadata.is_file() => return not_found(),
+        Ok(_) => {}
+        Err(_) => return not_found(),
+    }
+    let result = tokio::task::spawn_blocking(move || crate::archive::list_archive(&path, kind))
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::archive::ArchiveError::Invalid(
+                "archive listing task failed".into(),
+            ))
+        });
+    match result {
+        Ok(listing) => (StatusCode::OK, Json(listing)).into_response(),
+        Err(crate::archive::ArchiveError::Unsupported) => json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_archive",
+            "archive format is not supported for preview",
+        ),
+        Err(crate::archive::ArchiveError::Invalid(message)) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_archive", &message)
+        }
+        Err(crate::archive::ArchiveError::Encrypted) => json_error(
+            StatusCode::BAD_REQUEST,
+            "encrypted_archive",
+            "archive is encrypted and its directory cannot be listed",
+        ),
+        Err(crate::archive::ArchiveError::TooLarge) => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "archive is too large to preview",
+        ),
+    }
+}
+
 fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
@@ -1867,6 +1936,11 @@ mod tests {
         );
         assert!(attachment_mime(std::path::Path::new("a.docx")).is_some());
         assert!(attachment_mime(std::path::Path::new("a.exe")).is_none());
+        assert!(attachment_mime(std::path::Path::new("a.zip")).is_none());
+        assert!(attachment_mime(std::path::Path::new("a.tar")).is_none());
+        assert!(attachment_mime(std::path::Path::new("a.tgz")).is_none());
+        assert!(attachment_mime(std::path::Path::new("a.rar")).is_none());
+        assert!(attachment_mime(std::path::Path::new("a.7z")).is_none());
     }
 
     #[test]

@@ -578,6 +578,15 @@ export const en: Record<LocaleKey, string> = {
   "attachment.slide": "Slide {slide}",
   "attachment.slidesCapped": "Showing the first {shown} slides",
   "attachment.noText": "No text on this slide",
+  "attachment.archiveUnsupported":
+    "This archive format is not supported (zip, tar and tgz can be listed)",
+  "attachment.archiveEncrypted": "Some entries are encrypted; the listing may be incomplete",
+  "attachment.archiveTruncated": "Showing the first 2048 entries",
+  "attachment.archiveEmpty": "This archive is empty",
+  "attachment.archivePendingTar": "Send this file to view its contents",
+  "attachment.archiveCount": "{count} items",
+  "attachment.archiveName": "Name",
+  "attachment.archiveSize": "Size",
 
   "permission.readOnly": "View only",
   "permission.workspaceWrite": "Edit workspace",

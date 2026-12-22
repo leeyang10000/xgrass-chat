@@ -7,6 +7,7 @@ import type {
   AppSummary,
   AppearanceInput,
   AttachmentInput,
+  ArchiveListing,
   ChatEvent,
   EnvStatus,
   HistoryPayload,
@@ -43,6 +44,7 @@ import {
 import {
   HarnessError,
   clearRelayAccess,
+  encodeAttachmentQuery,
   ensureRelayAccess,
   requestJson,
   subscribeHarnessEvents,
@@ -715,6 +717,13 @@ export const transport = {
   /** Read an attachment's bytes with the node Bearer (or legacy same-origin). */
   async attachmentBytes(path: string): Promise<ArrayBuffer> {
     return loadAttachmentBytes(path);
+  },
+
+  /** List an archive's directory metadata without fetching its bytes. */
+  async archiveList(path: string): Promise<ArchiveListing> {
+    return requestJson<ArchiveListing>(
+      `/api/attachment/archive?path=${encodeAttachmentQuery(path)}`,
+    );
   },
 
   async abort(): Promise<void> {

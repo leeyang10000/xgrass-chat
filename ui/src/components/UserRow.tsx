@@ -43,7 +43,9 @@ function AttachmentTile({
   const { t } = useLocale();
   const [failed, setFailed] = useState(false);
   const extension = extensionOf(attachment.name);
-  const resolved = useAttachmentUrl(attachment.path);
+  const resolved = useAttachmentUrl(
+    hasImageExtension(attachment.name) ? attachment.path : undefined,
+  );
   const src = attachment.previewUrl || resolved;
   if (hasImageExtension(attachment.name) && src && !failed) {
     return (

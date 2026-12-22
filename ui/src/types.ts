@@ -456,6 +456,23 @@ export interface AttachmentRef {
   previewUrl?: string;
 }
 
+/** One directory row from `GET /api/attachment/archive` or JSZip. */
+export interface ArchiveEntry {
+  name: string;
+  size: number;
+  compressedSize?: number | null;
+  directory: boolean;
+  unsafe: boolean;
+  symlink?: boolean;
+}
+
+export interface ArchiveListing {
+  format: string;
+  entries: ArchiveEntry[];
+  truncated: boolean;
+  encrypted: boolean;
+}
+
 export interface ScheduleRecord {
   id: string;
   title: string;

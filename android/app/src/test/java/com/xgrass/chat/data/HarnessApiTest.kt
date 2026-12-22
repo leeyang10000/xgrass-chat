@@ -165,6 +165,52 @@ class HarnessApiTest {
     }
 
     @Test
+    fun archiveListRequestsMetadataRouteEncodesWindowsPathAndMapsErrors() {
+        server.enqueue(
+            jsonResponse(
+                """{"format":"zip","entries":[{"name":"src/main.rs","size":12,"compressedSize":8,"directory":false,"unsafe":false}],"truncated":false,"encrypted":false}"""
+            )
+        )
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        val listing = runBlocking { api.archiveList("C:\\Users\\Administrator\\uploads\\bundle.zip") }
+        assertEquals("zip", listing.format)
+        assertEquals(1, listing.entries.size)
+        assertEquals("src/main.rs", listing.entries[0].name)
+        assertEquals(12L, listing.entries[0].size)
+        assertEquals(8L, listing.entries[0].compressedSize)
+        assertFalse(listing.truncated)
+        assertFalse(listing.encrypted)
+        val req = server.takeRequest()
+        assertEquals(
+            "/api/attachment/archive?path=C%3A%2FUsers%2FAdministrator%2Fuploads%2Fbundle.zip",
+            req.path,
+        )
+        assertFalse(req.path!!.contains("%5C"))
+        assertEquals("Bearer xg_key", req.getHeader("Authorization"))
+
+        server.enqueue(
+            jsonResponse("""{"code":"unsupported_archive","message":"unsupported archive format"}""", 415)
+        )
+        try {
+            runBlocking { api.archiveList("C:\\uploads\\bundle.rar") }
+            fail("expected unsupported_archive")
+        } catch (e: HarnessError) {
+            assertEquals(415, e.status)
+            assertEquals("unsupported_archive", e.code)
+        }
+        server.enqueue(
+            jsonResponse("""{"code":"invalid_archive","message":"invalid archive"}""", 400)
+        )
+        try {
+            runBlocking { api.archiveList("C:\\uploads\\broken.zip") }
+            fail("expected invalid_archive")
+        } catch (e: HarnessError) {
+            assertEquals(400, e.status)
+            assertEquals("invalid_archive", e.code)
+        }
+    }
+
+    @Test
     fun invalidUrlsAndCleartextNonLoopbackAreRejected() {
         try {
             HarnessApi("http://192.168.1.2:3443", "xg", null, allowLoopbackHttp = false)

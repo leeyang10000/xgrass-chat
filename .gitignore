@@ -18,3 +18,4 @@
 /deploy/docker/.env.release
 /deploy/docker/certs/
 /deploy/docker/data/
+/target-agent/

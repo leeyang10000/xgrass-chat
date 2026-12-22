@@ -5044,6 +5044,15 @@ html.dialog-open .topbar {
   text-transform: uppercase;
 }
 
+.attachment-preview-file-note {
+  max-width: 360px;
+  margin-top: 4px;
+  color: var(--tertiary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: center;
+}
+
 .attachment-preview-body[data-kind="audio"],
 .attachment-preview-body[data-kind="video"],
 .attachment-preview-body[data-kind="file"],
@@ -5072,9 +5081,109 @@ audio.attachment-preview-media {
 .attachment-preview-body[data-kind="docx"],
 .attachment-preview-body[data-kind="xlsx"],
 .attachment-preview-body[data-kind="pptx"],
+.attachment-preview-body[data-kind="archive"],
 .attachment-preview-body[data-kind="text"] {
   flex-direction: column;
   align-items: stretch;
+}
+
+.attachment-preview-archive {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  align-self: stretch;
+}
+
+.attachment-preview-archive-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.attachment-preview-archive-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+.attachment-preview-archive-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 7px 14px;
+  border-bottom: 0.5px solid var(--border);
+  background: var(--surface);
+  color: var(--tertiary);
+  font-size: 11px;
+  font-weight: 560;
+  text-align: left;
+}
+
+.attachment-preview-archive-table td {
+  padding: 6px 14px;
+  border-bottom: 0.5px solid var(--border);
+  color: var(--text);
+  vertical-align: middle;
+}
+
+.attachment-preview-archive-table tr[data-unsafe="true"] .attachment-preview-archive-label {
+  color: var(--danger, #c2410c);
+}
+
+.attachment-preview-archive-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.attachment-preview-archive-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--tertiary);
+}
+
+.attachment-preview-archive-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-preview-archive-unsafe {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--danger, #c2410c) 16%, transparent);
+  color: var(--danger, #c2410c);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.attachment-preview-archive-size {
+  width: 104px;
+  color: var(--tertiary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.attachment-preview-archive-foot {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 14px;
+  border-top: 0.5px solid var(--border);
+  color: var(--tertiary);
+  font-size: 11px;
 }
 
 .attachment-preview-body[data-view="html"] {
