@@ -369,7 +369,10 @@ export default function App() {
     setSettingsSection(section);
     setSettingsOpen(true);
   }, []);
-  const openAuthSettings = useCallback(() => openSettings("auth"), [openSettings]);
+  const openAuthSettings = useCallback(() => {
+    setConnectionsOpen(false);
+    openSettings("auth");
+  }, [openSettings]);
   const [appPlatform, dispatchApps] = useReducer(
     appPlatformReducer,
     EMPTY_APP_PLATFORM_STATE,
@@ -2334,8 +2337,10 @@ export default function App() {
           ) : null}
           <ConnectionPanel
             open
-            blocking
+            blocking={!connectionsOpen}
+            overSettings={settingsOpen && connectionsOpen}
             connectionError={connectionError}
+            onClose={() => setConnectionsOpen(false)}
             lanReauth={lanReauth}
             onLanReauthConsumed={() => setLanReauth(null)}
             session={desktopSession}
@@ -2347,6 +2352,10 @@ export default function App() {
           initialSection={settingsSection}
           session={desktopSession}
           onOpenChange={(nextOpen) => setSettingsOpen(nextOpen)}
+          onOpenLogin={() => {
+            desktopSession.showOtherConnections(false);
+            setConnectionsOpen(true);
+          }}
         />
       </TranscriptPreferencesProvider>
     );
@@ -2537,6 +2546,7 @@ export default function App() {
 
       <ConnectionPanel
         open={connectionsOpen}
+        overSettings={settingsOpen && connectionsOpen}
         connectionError={connectionError}
         onClose={() => setConnectionsOpen(false)}
         lanReauth={lanReauth}
@@ -2553,6 +2563,10 @@ export default function App() {
         onOpenChange={(open) => {
           setSettingsOpen(open);
           if (!open) void loadComposerMeta();
+        }}
+        onOpenLogin={() => {
+          desktopSession.showOtherConnections(false);
+          setConnectionsOpen(true);
         }}
       />
 

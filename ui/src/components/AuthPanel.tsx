@@ -48,9 +48,11 @@ type AuthDialog =
 export function AuthPanel({
   session,
   onClose,
+  onOpenLogin,
 }: {
   session: DesktopSessionController;
   onClose?: () => void;
+  onOpenLogin?: () => void;
 }) {
   const { locale } = useLocale();
   const zh = locale !== "en";
@@ -1034,7 +1036,7 @@ export function AuthPanel({
                   className="connection-primary"
                   onClick={() => {
                     session.showOtherConnections(false);
-                    onClose?.();
+                    onOpenLogin?.();
                   }}
                 >
                   <LogIn size={14} /> {L("前往登录", "Go to sign in")}

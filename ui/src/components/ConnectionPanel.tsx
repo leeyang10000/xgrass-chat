@@ -76,6 +76,8 @@ export interface LanReauthRequest {
 export interface ConnectionPanelProps {
   open: boolean;
   blocking?: boolean;
+  /** Paint the non-blocking overlay above an open Settings dialog. */
+  overSettings?: boolean;
   connectionError?: string | null;
   onClose?: () => void;
   /** A LAN connection just got a 401 (e.g. SSE): reopen its key dialog. */
@@ -170,6 +172,7 @@ function dedupeAccountKeys(keys: ClaimedKey[]): ClaimedKey[] {
 export function ConnectionPanel({
   open,
   blocking = false,
+  overSettings = false,
   connectionError = null,
   onClose,
   lanReauth = null,
@@ -1612,16 +1615,6 @@ export function ConnectionPanel({
 
   const renderLogin = () => (
     <div className="connection-panel connection-panel-login" role="dialog" aria-modal={blocking || undefined} aria-label={L("登录 Server", "Sign in to Server")}>
-      {!blocking ? (
-        <button
-          type="button"
-          className="dialog-close connection-login-close"
-          onClick={() => onClose?.()}
-          aria-label={L("关闭", "Close")}
-        >
-          <X size={16} />
-        </button>
-      ) : null}
       {brandHead("Xgrass")}
       {sessionState.notice ? <div className="connection-notice">{sessionState.notice}</div> : null}
       {restoreReadError && restoreErrorMessage ? (
@@ -1758,14 +1751,18 @@ export function ConnectionPanel({
           </div>
         </details>
       ) : null}
-      <div className="connection-login-divider" />
-      <button
-        type="button"
-        className="connection-secondary connection-submit"
-        onClick={() => session.showOtherConnections(true)}
-      >
-        {L("选择其他连接方式", "Choose another connection")}
-      </button>
+      {blocking ? (
+        <>
+          <div className="connection-login-divider" />
+          <button
+            type="button"
+            className="connection-secondary connection-submit"
+            onClick={() => session.showOtherConnections(true)}
+          >
+            {L("选择其他连接方式", "Choose another connection")}
+          </button>
+        </>
+      ) : null}
     </div>
   );
 
@@ -2113,7 +2110,7 @@ export function ConnectionPanel({
   return (
     <>
       <div
-        className="connection-overlay"
+        className={`connection-overlay${overSettings ? " connection-overlay-over-settings" : ""}`}
         role="presentation"
         onMouseDown={(event) => {
           if (event.target === event.currentTarget) onClose?.();

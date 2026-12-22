@@ -9602,6 +9602,11 @@ html.dark .connection-gate {
   background: var(--dialog-mask, rgba(0, 0, 0, 0.45));
 }
 
+/* Auth → Go to sign in opens the connection overlay without closing Settings. */
+.connection-overlay-over-settings {
+  z-index: 1260;
+}
+
 .connection-panel {
   width: min(420px, 100%);
   max-height: min(86vh, 820px);
@@ -10682,12 +10687,6 @@ html.dark .connection-gate {
 
 .connection-panel-account {
   width: min(560px, 100%);
-}
-
-.connection-login-close {
-  position: absolute;
-  top: 12px;
-  right: 12px;
 }
 
 .connection-panel-login {

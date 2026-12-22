@@ -76,6 +76,7 @@ export function SettingsDialog({
   session,
   onOpenChange,
   onSettingsSaved,
+  onOpenLogin,
 }: {
   open: boolean;
   /** Requested section when opened (e.g. "auth" from login/auth links). */
@@ -83,6 +84,7 @@ export function SettingsDialog({
   session: DesktopSessionController;
   onOpenChange: (open: boolean) => void;
   onSettingsSaved?: (settings: SettingsView) => void;
+  onOpenLogin?: () => void;
 }) {
   const { t } = useLocale();
   const [section, setSection] = useState<SettingsSection>("appearance");
@@ -265,7 +267,7 @@ export function SettingsDialog({
           </nav>
 
           <div className="dialog-panel">
-            {keepMounted("auth", <AuthPanel session={session} onClose={close} />)}
+            {keepMounted("auth", <AuthPanel session={session} onClose={close} onOpenLogin={onOpenLogin} />)}
             {visited.has("appearance") ? (
               <div className="settings-pane" hidden={!showPane("appearance")}>
                 <AppearancePane />
