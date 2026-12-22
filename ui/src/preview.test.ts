@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  fencePreviewName,
   hasImageExtension,
   isHtmlPreviewLang,
   isImageFile,
@@ -35,6 +36,18 @@ test("isHtmlPreviewLang recognizes html and htm fence info strings", () => {
   assert.equal(isHtmlPreviewLang("js"), false);
   assert.equal(isHtmlPreviewLang(undefined), false);
   assert.equal(isHtmlPreviewLang("markdown"), false);
+});
+
+test("fencePreviewName maps fence labels to FilePreview text names", () => {
+  assert.equal(fencePreviewName("html"), "preview.html");
+  assert.equal(fencePreviewName("javascript"), "preview.js");
+  assert.equal(fencePreviewName("TS"), "preview.ts");
+  assert.equal(fencePreviewName("python"), "preview.py");
+  assert.equal(fencePreviewName("md"), "preview.md");
+  assert.equal(fencePreviewName("svg"), "preview.svg");
+  assert.equal(fencePreviewName("json"), "preview.json");
+  assert.equal(fencePreviewName(undefined), "preview.txt");
+  assert.equal(fencePreviewName("not-a-lang"), "preview.txt");
 });
 
 test("image detection is shared across names and File objects", () => {

@@ -9,6 +9,7 @@
 import { memo, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import clsx from "clsx";
+import { fencePreviewName } from "../preview";
 import { copyMarkdownSelection } from "./copy-tex";
 import { sanitizeStreamingCitations } from "../citations";
 import { transport } from "../transport";
@@ -218,11 +219,11 @@ export const MarkdownText = memo(function MarkdownText({
           const preview = target.closest("[data-code-preview]");
           if (preview !== null && event.currentTarget.contains(preview)) {
             const block = preview.closest(".md-code-block");
-            const lang = block?.getAttribute("data-code-lang") || "html";
+            const lang = block?.getAttribute("data-code-lang") ?? undefined;
             const content = block?.querySelector("pre")?.textContent ?? "";
             if (content.length > 0) {
               event.preventDefault();
-              onCodePreview(`preview.${lang}`, content);
+              onCodePreview(fencePreviewName(lang), content);
               return;
             }
           }

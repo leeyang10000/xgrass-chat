@@ -20,6 +20,7 @@ import {
 } from "../markdown/highlight";
 import {
   HTML_PREVIEW_EXTENSIONS,
+  SVG_PREVIEW_EXTENSIONS,
   extensionOf,
   mimeForExtension,
   previewKind,
@@ -106,7 +107,11 @@ type ViewMode = "preview" | "code";
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown"]);
 
 function isDualModeExtension(extension: string): boolean {
-  return HTML_PREVIEW_EXTENSIONS.has(extension) || MARKDOWN_EXTENSIONS.has(extension);
+  return (
+    HTML_PREVIEW_EXTENSIONS.has(extension) ||
+    MARKDOWN_EXTENSIONS.has(extension) ||
+    SVG_PREVIEW_EXTENSIONS.has(extension)
+  );
 }
 
 function TextPreview({
@@ -139,12 +144,13 @@ function TextPreview({
   const extension = extensionOf(name);
   const markdown = MARKDOWN_EXTENSIONS.has(extension);
   const html = HTML_PREVIEW_EXTENSIONS.has(extension);
+  const svg = SVG_PREVIEW_EXTENSIONS.has(extension);
   const showSource = viewMode === "code";
   // `loaded` re-runs this once a lazy grammar registers.
   const highlighted = useMemo(() => {
-    const source = !(markdown || html) || showSource;
+    const source = !(markdown || html || svg) || showSource;
     return source ? highlightToHtml(text, extension) : undefined;
-  }, [text, extension, markdown, html, showSource, loaded]);
+  }, [text, extension, markdown, html, svg, showSource, loaded]);
 
   if (text.length === 0) {
     return <div className="attachment-preview-note">{t("attachment.empty")}</div>;
@@ -157,6 +163,16 @@ function TextPreview({
         className="attachment-preview-html"
         sandbox="allow-scripts"
         srcDoc={withStorageShim(fullText)}
+        title={name}
+      />
+    );
+  }
+  if (svg && !showSource) {
+    return (
+      <iframe
+        className="attachment-preview-html"
+        sandbox=""
+        srcDoc={fullText}
         title={name}
       />
     );
@@ -292,8 +308,14 @@ export function FilePreview({
   const { t } = useLocale();
   useDialogChrome(true);
   const { copied, onCopy } = useClipboardCopy(path ?? "");
-  const kind = previewKind(name, mime ?? file?.type ?? "");
   const extension = extensionOf(name);
+  const embedded =
+    content !== undefined && !path && !file && !src;
+  // Attachment SVGs are images; a fence preview is source text we render.
+  const kind =
+    embedded && SVG_PREVIEW_EXTENSIONS.has(extension)
+      ? "text"
+      : previewKind(name, mime ?? file?.type ?? "");
   const canSwitchView = kind === "text" && isDualModeExtension(extension);
   const [viewMode, setViewMode] = useState<ViewMode>("preview");
   const [viewModeName, setViewModeName] = useState(name);
@@ -319,7 +341,6 @@ export function FilePreview({
   const closingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const embedded = kind === "text" && content !== undefined && !path && !file && !src;
 
   const requestClose = useCallback(() => {
     if (closingRef.current) return;
@@ -491,7 +512,9 @@ export function FilePreview({
   })();
 
   const htmlView =
-    canSwitchView && HTML_PREVIEW_EXTENSIONS.has(extension) && viewMode === "preview";
+    canSwitchView &&
+    viewMode === "preview" &&
+    (HTML_PREVIEW_EXTENSIONS.has(extension) || SVG_PREVIEW_EXTENSIONS.has(extension));
 
   return createPortal(
     <div

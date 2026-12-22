@@ -14,11 +14,7 @@ export const VIDEO_EXTENSIONS = new Set([
   "mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "3gp",
 ]);
 export const HTML_PREVIEW_EXTENSIONS = new Set(["html", "htm"]);
-
-/** Whether a fence info string denotes an HTML page that can be previewed. */
-export function isHtmlPreviewLang(lang: string | undefined): boolean {
-  return lang !== undefined && HTML_PREVIEW_EXTENSIONS.has(lang.trim().toLowerCase());
-}
+export const SVG_PREVIEW_EXTENSIONS = new Set(["svg"]);
 const TEXT_EXTENSIONS = new Set([
   "txt", "text", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "xml",
   "csv", "tsv", "log", "ini", "conf", "cfg", "env", "html", "htm", "css",
@@ -28,6 +24,57 @@ const TEXT_EXTENSIONS = new Set([
   "r", "lua", "pl", "pm", "dart", "scala", "clj", "ex", "exs", "hs", "fs",
   "vb", "graphql", "gql", "proto", "hcl", "tf", "nix", "gradle", "makefile", "mk",
 ]);
+
+/** Whether a fence info string denotes an HTML page that can be previewed. */
+export function isHtmlPreviewLang(lang: string | undefined): boolean {
+  return lang !== undefined && HTML_PREVIEW_EXTENSIONS.has(lang.trim().toLowerCase());
+}
+
+/**
+ * Fence labels that are not themselves a {@link TEXT_EXTENSIONS} / SVG
+ * extension FilePreview can open. Unmapped labels fall through to the
+ * extension set, then `txt`.
+ */
+const FENCE_LANG_TO_EXT: Record<string, string> = {
+  javascript: "js",
+  typescript: "ts",
+  python: "py",
+  ruby: "rb",
+  rust: "rs",
+  csharp: "cs",
+  "c++": "cpp",
+  markdown: "md",
+  shell: "sh",
+  shellscript: "sh",
+  bash: "sh",
+  zsh: "sh",
+  powershell: "ps1",
+  ps: "ps1",
+  batch: "bat",
+  make: "makefile",
+  makefile: "makefile",
+  kotlin: "kt",
+  plaintext: "txt",
+  text: "txt",
+  console: "txt",
+  output: "txt",
+  svg: "svg",
+};
+
+/**
+ * Filename FilePreview should open for a markdown fence. Always a text (or
+ * SVG) extension so embedded `content` is not classified as a binary file.
+ */
+export function fencePreviewName(lang: string | undefined): string {
+  const key = lang?.trim().toLowerCase() ?? "";
+  if (key === "") return "preview.txt";
+  const mapped = FENCE_LANG_TO_EXT[key];
+  if (mapped !== undefined) return `preview.${mapped}`;
+  if (TEXT_EXTENSIONS.has(key) || SVG_PREVIEW_EXTENSIONS.has(key) || HTML_PREVIEW_EXTENSIONS.has(key)) {
+    return `preview.${key}`;
+  }
+  return "preview.txt";
+}
 
 export type PreviewKind =
   | "audio"
