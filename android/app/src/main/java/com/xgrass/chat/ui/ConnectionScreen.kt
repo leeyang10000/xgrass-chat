@@ -824,8 +824,8 @@ private fun AccountDevicesView(
                     textDecoration = TextDecoration.Underline,
                     modifier = Modifier.clickable(onClick = onOther).padding(vertical = 8.dp, horizontal = 4.dp),
                 )
-                Text(
-                    "设置 → 鉴权",
+                InfixGlyph(
+                    "设置", "→", "鉴权",
                     color = c.muted,
                     fontSize = 13.sp,
                     textDecoration = TextDecoration.Underline,
@@ -1170,8 +1170,9 @@ private fun OtherConnectionsScreen(
                 Modifier.fillMaxWidth().statusBarsPadding().height(52.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "‹ $backLabel",
+                GlyphLabel(
+                    leading = "‹",
+                    label = backLabel,
                     color = c.blue,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
@@ -1299,7 +1300,9 @@ private fun OtherConnectionsScreen(
                 }
             }
             Spacer(Modifier.height(16.dp))
-            XButton("设置 → 鉴权", onClick = onOpenAuth, primary = false, modifier = Modifier.fillMaxWidth())
+            XButton(onClick = onOpenAuth, primary = false, modifier = Modifier.fillMaxWidth()) { fg ->
+                InfixGlyph("设置", "→", "鉴权", color = fg, fontSize = MaterialTheme.typography.bodyMedium.fontSize, fontWeight = FontWeight.Medium)
+            }
             Spacer(Modifier.height(28.dp))
         }
     }
@@ -1482,7 +1485,7 @@ private fun SectionHeader(
             Modifier.size(34.dp).clickable { onInfo() },
             contentAlignment = Alignment.Center,
         ) {
-            Text("ⓘ", color = if (infoOpen) c.blue else c.muted, fontSize = 15.sp)
+            CenteredGlyph("ⓘ", color = if (infoOpen) c.blue else c.muted, fontSize = 15.sp)
         }
         Spacer(Modifier.weight(1f))
         trailing()
@@ -1751,7 +1754,7 @@ fun XDialog(title: String, onDismiss: () -> Unit, content: @Composable ColumnSco
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Box(Modifier.size(36.dp).clickable { onDismiss() }, contentAlignment = Alignment.Center) {
-                        Text("×", color = c.muted, fontSize = 18.sp)
+                        CenteredGlyph("×", color = c.muted, fontSize = 18.sp)
                     }
                 }
                 Spacer(Modifier.height(6.dp))

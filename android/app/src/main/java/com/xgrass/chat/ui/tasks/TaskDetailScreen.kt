@@ -48,6 +48,7 @@ import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.CompactEntry
 import com.xgrass.chat.domain.ReminderEntry
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.ui.CenteredGlyph
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.Pill
 import com.xgrass.chat.ui.PreviewRequest
@@ -304,7 +305,7 @@ private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> U
                         Modifier.fillMaxWidth().clickable { toggled = !expanded }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(if (expanded) "⌄" else "›", color = c.muted, modifier = Modifier.width(18.dp), fontSize = 13.sp)
+                        CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 13.sp, modifier = Modifier.width(18.dp))
                         Text(summary, color = c.muted, fontSize = 12.sp)
                     }
                     if (expanded) {

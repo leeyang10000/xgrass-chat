@@ -700,7 +700,7 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("MCP 服务器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Text("＋ 添加服务器", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) {
+                GlyphLabel(leading = "＋", label = "添加服务器", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) {
                     editing = McpDraft(null, "", "stdio", true, "", "", "", "", "", "")
                 }.padding(6.dp))
             }

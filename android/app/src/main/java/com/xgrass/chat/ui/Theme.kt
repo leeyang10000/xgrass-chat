@@ -45,15 +45,19 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xgrass.chat.data.AppearanceState
@@ -208,13 +212,13 @@ private fun rememberPath(data: String): Path =
     remember(data) { PathParser().parsePathString(data).toPath() }
 
 @Composable
-fun XButton(
-    text: String,
+private fun XButtonShell(
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    primary: Boolean = true,
-    danger: Boolean = false,
+    modifier: Modifier,
+    enabled: Boolean,
+    primary: Boolean,
+    danger: Boolean,
+    content: @Composable (Color) -> Unit,
 ) {
     val c = LocalXColors.current
     val bg = when {
@@ -238,8 +242,34 @@ fun XButton(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
+        content(fg)
+    }
+}
+
+@Composable
+fun XButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    primary: Boolean = true,
+    danger: Boolean = false,
+) {
+    XButtonShell(onClick, modifier, enabled, primary, danger) { fg ->
         Text(text, color = fg, fontWeight = FontWeight.Medium, fontSize = MaterialTheme.typography.bodyMedium.fontSize)
     }
+}
+
+@Composable
+fun XButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    primary: Boolean = true,
+    danger: Boolean = false,
+    content: @Composable (Color) -> Unit,
+) {
+    XButtonShell(onClick, modifier, enabled, primary, danger, content)
 }
 
 @Composable
@@ -323,6 +353,72 @@ fun TopBar(
     }
 }
 
+fun symbolTextStyle(fontSize: TextUnit, color: Color) = TextStyle(
+    color = color,
+    fontSize = fontSize,
+    lineHeight = fontSize,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both,
+    ),
+)
+
+@Composable
+fun CenteredGlyph(
+    glyph: String,
+    color: Color,
+    fontSize: TextUnit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Text(glyph, style = symbolTextStyle(fontSize, color), maxLines = 1)
+    }
+}
+
+@Composable
+fun GlyphLabel(
+    leading: String? = null,
+    label: String,
+    trailing: String? = null,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight? = null,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        if (leading != null) {
+            CenteredGlyph(leading, color, fontSize)
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(label, color = color, fontSize = fontSize, fontWeight = fontWeight)
+        if (trailing != null) {
+            Spacer(Modifier.width(4.dp))
+            CenteredGlyph(trailing, color, fontSize)
+        }
+    }
+}
+
+@Composable
+fun InfixGlyph(
+    before: String,
+    glyph: String,
+    after: String,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight? = null,
+    modifier: Modifier = Modifier,
+    textDecoration: TextDecoration? = null,
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Text(before, color = color, fontSize = fontSize, fontWeight = fontWeight, textDecoration = textDecoration)
+        Spacer(Modifier.width(4.dp))
+        CenteredGlyph(glyph, color, fontSize)
+        Spacer(Modifier.width(4.dp))
+        Text(after, color = color, fontSize = fontSize, fontWeight = fontWeight, textDecoration = textDecoration)
+    }
+}
+
 @Composable
 fun IconAction(text: String, onClick: () -> Unit, contentDescription: String, enabled: Boolean = true, size: Int = 44) {
     val c = LocalXColors.current
@@ -332,7 +428,7 @@ fun IconAction(text: String, onClick: () -> Unit, contentDescription: String, en
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, color = if (enabled) c.text else c.muted, fontSize = 22.sp)
+        CenteredGlyph(text, color = if (enabled) c.text else c.muted, fontSize = 22.sp)
     }
 }
 
@@ -410,7 +506,7 @@ fun SettingsRow(
         }
         if (onClick != null) {
             Spacer(Modifier.width(6.dp))
-            Text("›", color = c.muted, fontSize = 20.sp)
+            CenteredGlyph("›", color = c.muted, fontSize = 20.sp)
         }
     }
 }

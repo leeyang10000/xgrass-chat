@@ -483,11 +483,11 @@ private fun ImagePreview(prepared: PreparedPreview, onToggleChrome: () -> Unit) 
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("−", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable {
+                CenteredGlyph("−", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable {
                     scale = (scale - 0.25f).coerceAtLeast(1f); if (scale <= 1f) offset = Offset.Zero
                 }.padding(horizontal = 10.dp, vertical = 6.dp))
                 Text("${(scale * 100).toInt()}%", color = Color.White, fontSize = 13.sp, modifier = Modifier.width(52.dp), textAlign = TextAlign.Center)
-                Text("＋", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable {
+                CenteredGlyph("＋", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable {
                     scale = (scale + 0.25f).coerceAtMost(6f)
                 }.padding(horizontal = 10.dp, vertical = 6.dp))
                 Spacer(Modifier.width(8.dp))
@@ -873,14 +873,14 @@ private fun PdfPreview(prepared: PreparedPreview) {
                 modifier = Modifier.clickable { panelOpen = true; panelTab = "outline" }.padding(horizontal = 8.dp, vertical = 8.dp),
             )
             Spacer(Modifier.weight(1f))
-            Text("−", color = c.text, fontSize = 16.sp, modifier = Modifier.clickable {
+            CenteredGlyph("−", color = c.text, fontSize = 16.sp, modifier = Modifier.clickable {
                 zoom = (zoom - 0.15f).coerceAtLeast(0.75f)
             }.padding(8.dp))
             Text("${(zoom * 100).toInt()}%", color = c.muted, fontSize = 12.sp)
-            Text("＋", color = c.text, fontSize = 16.sp, modifier = Modifier.clickable {
+            CenteredGlyph("＋", color = c.text, fontSize = 16.sp, modifier = Modifier.clickable {
                 zoom = (zoom + 0.15f).coerceAtMost(2.5f)
             }.padding(8.dp))
-            Text("‹", color = c.text, fontSize = 20.sp, modifier = Modifier.clickable(enabled = currentPage > 1) {
+            CenteredGlyph("‹", color = c.text, fontSize = 20.sp, modifier = Modifier.clickable(enabled = currentPage > 1) {
                 val target = (currentPage - 2).coerceAtLeast(0)
                 kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(target) }
             }.padding(horizontal = 10.dp, vertical = 4.dp))
@@ -889,7 +889,7 @@ private fun PdfPreview(prepared: PreparedPreview) {
                 color = c.text, fontSize = 12.sp,
                 modifier = Modifier.clickable { jumpText = currentPage.toString(); jumpOpen = true }.padding(horizontal = 4.dp, vertical = 8.dp),
             )
-            Text("›", color = c.text, fontSize = 20.sp, modifier = Modifier.clickable(enabled = currentPage < holder.shownPages) {
+            CenteredGlyph("›", color = c.text, fontSize = 20.sp, modifier = Modifier.clickable(enabled = currentPage < holder.shownPages) {
                 val target = (currentPage).coerceAtMost(holder.shownPages - 1)
                 kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(target) }
             }.padding(horizontal = 10.dp, vertical = 4.dp))

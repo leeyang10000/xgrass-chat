@@ -60,6 +60,7 @@ import com.xgrass.chat.data.int
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.domain.ToolUi
+import com.xgrass.chat.ui.CenteredGlyph
 import com.xgrass.chat.ui.DividerLine
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.Pill
@@ -210,7 +211,7 @@ fun ToolRow(tool: ToolUi) {
             .padding(vertical = 3.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (expanded) "⌄" else "›", color = c.muted, modifier = Modifier.width(16.dp), fontSize = 13.sp)
+            CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 13.sp, modifier = Modifier.width(16.dp))
             Text(
                 toolDisplayName(tool.name),
                 color = if (tool.isError) c.danger else c.muted,
@@ -356,7 +357,7 @@ fun TaskCardView(card: TaskCard, onClick: (Int) -> Unit) {
                     listOf(card.subAgentName, card.className).filter { it.isNotBlank() }.joinToString(" · "),
                     color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
-                Text("›", color = c.muted, fontSize = 18.sp)
+                CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
             }
         }
     }
@@ -385,7 +386,7 @@ fun TaskListPanelView(
             Text("任务列表", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
             Text("$runningCount 个运行中", color = c.muted, fontSize = 12.sp)
             Spacer(Modifier.width(6.dp))
-            Text(if (expanded) "⌄" else "›", color = c.muted, fontSize = 14.sp)
+            CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 14.sp)
         }
         if (expanded) {
             DividerLine()
@@ -409,7 +410,7 @@ fun TaskListPanelView(
                             color = c.muted, fontSize = 11.sp,
                         )
                     }
-                    Text("›", color = c.muted, fontSize = 18.sp)
+                    CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
                 }
             }
         }
@@ -460,7 +461,7 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(report.task, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                Text("›", color = c.muted, fontSize = 18.sp)
+                CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
             }
         }
     }
@@ -478,7 +479,7 @@ fun PlanCardView(card: PlanCard, onOpen: (PlanCard) -> Unit) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("计划 · Markdown", color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            Text("×", color = c.muted, fontSize = 16.sp)
+            CenteredGlyph("×", color = c.muted, fontSize = 16.sp)
         }
         Spacer(Modifier.height(4.dp))
         Text(card.title.ifEmpty { "计划" }, style = MaterialTheme.typography.titleMedium)
@@ -517,7 +518,7 @@ fun PresentedFiles(list: List<PresentedFile>, onOpen: (PresentedFile) -> Unit) {
                     Text(file.path.substringAfterLast('/').substringAfterLast('\\'), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (!file.description.isNullOrBlank()) Text(file.description, color = c.muted, fontSize = 12.sp)
                 }
-                Text("›", color = c.muted, fontSize = 18.sp)
+                CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
             }
         }
     }
@@ -663,7 +664,7 @@ fun PlanReviewCardView(ask: PlanReviewAsk, onOpen: () -> Unit, onAnswer: (Boolea
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("计划 · Markdown", color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            Text("×", color = c.muted)
+            CenteredGlyph("×", color = c.muted, fontSize = MaterialTheme.typography.bodyLarge.fontSize)
         }
         Spacer(Modifier.height(4.dp))
         Text(ask.title.ifEmpty { "计划" }, style = MaterialTheme.typography.titleMedium)
@@ -718,7 +719,7 @@ fun AttachmentWrap(namesAndSizes: List<Pair<String, Long?>>, onRemove: ((Int) ->
                 }
                 if (onRemove != null) {
                     Spacer(Modifier.width(6.dp))
-                    Text("×", fontSize = 14.sp, color = c.muted, modifier = Modifier.clickable { onRemove(index) })
+                    CenteredGlyph("×", color = c.muted, fontSize = 14.sp, modifier = Modifier.clickable { onRemove(index) })
                 }
             }
         }

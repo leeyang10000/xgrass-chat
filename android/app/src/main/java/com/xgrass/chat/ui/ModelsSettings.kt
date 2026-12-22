@@ -276,7 +276,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             DividerLine()
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("提供商管理", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Text("＋ 添加提供商", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { openEditor(null) }.padding(6.dp))
+                GlyphLabel(leading = "＋", label = "添加提供商", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { openEditor(null) }.padding(6.dp))
             }
             if (data.providers.isEmpty()) {
                 Text(
@@ -586,13 +586,14 @@ private fun ProviderEditorPage(
                     )
                     Box(Modifier.size(36.dp).clickable(enabled = !form.saving) {
                         onChange(form.copy(models = form.models.toMutableList().also { it.removeAt(index) }))
-                    }, contentAlignment = Alignment.Center) { Text("×", color = c.muted) }
+                    }, contentAlignment = Alignment.Center) { CenteredGlyph("×", color = c.muted, fontSize = MaterialTheme.typography.bodyLarge.fontSize) }
                 }
                 val detected = model.detectedContextWindow
                 if (detected != null) Text("上次探测窗口：$detected tokens", color = c.muted, fontSize = 11.sp)
             }
-            Text(
-                "＋ 添加模型",
+            GlyphLabel(
+                leading = "＋",
+                label = "添加模型",
                 color = if (form.saving) c.muted else c.blue, fontSize = 13.sp,
                 modifier = Modifier.clickable(enabled = !form.saving) {
                     onChange(form.copy(models = form.models + ProviderModel(id = "", name = ""), error = null))

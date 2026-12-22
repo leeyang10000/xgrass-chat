@@ -575,7 +575,7 @@ private fun AssistantMessage(
                     .padding(vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(if (expanded) "⌄" else "›", color = c.muted, fontSize = 13.sp, modifier = Modifier.width(18.dp))
+                CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 13.sp, modifier = Modifier.width(18.dp))
                 Text(summary.ifEmpty { "工作步骤" }, color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
                 if (entry.thinkingRunning) Text("…", color = c.blue)
             }
@@ -686,7 +686,7 @@ private fun QueuePanel(queued: List<QueuedMessage>, busySend: String, onRemove: 
                     modifier = Modifier.weight(1f),
                 )
                 Box(Modifier.size(34.dp).clickable { onRemove(item.id) }, contentAlignment = Alignment.Center) {
-                    Text("×", color = c.muted, fontSize = 16.sp)
+                    CenteredGlyph("×", color = c.muted, fontSize = 16.sp)
                 }
             }
         }
@@ -754,7 +754,7 @@ private fun Composer(
             Box(
                 Modifier.size(38.dp).clip(CircleShape).clickable { onPickFiles() },
                 contentAlignment = Alignment.Center,
-            ) { Text("＋", color = c.text, fontSize = 22.sp) }
+            ) { CenteredGlyph("＋", color = c.text, fontSize = 22.sp) }
             Box(
                 Modifier
                     .clip(RoundedCornerShape(8.dp))

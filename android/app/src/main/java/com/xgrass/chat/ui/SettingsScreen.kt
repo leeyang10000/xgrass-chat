@@ -383,11 +383,19 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("字号", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.width(90.dp))
-                XButton("−", onClick = { set("fontSize", (appearance.fontSize - 1).coerceAtLeast(12), null) }, primary = false, enabled = !busy && appearance.fontSize > 12)
+                XButton(
+                    onClick = { set("fontSize", (appearance.fontSize - 1).coerceAtLeast(12), null) },
+                    primary = false,
+                    enabled = !busy && appearance.fontSize > 12,
+                ) { fg -> CenteredGlyph("−", color = fg, fontSize = 18.sp) }
                 Spacer(Modifier.width(12.dp))
                 Text("${appearance.fontSize}", style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.width(12.dp))
-                XButton("＋", onClick = { set("fontSize", (appearance.fontSize + 1).coerceAtMost(20), null) }, primary = false, enabled = !busy && appearance.fontSize < 20)
+                XButton(
+                    onClick = { set("fontSize", (appearance.fontSize + 1).coerceAtMost(20), null) },
+                    primary = false,
+                    enabled = !busy && appearance.fontSize < 20,
+                ) { fg -> CenteredGlyph("＋", color = fg, fontSize = 18.sp) }
             }
             Spacer(Modifier.height(8.dp))
             DividerLine()
