@@ -2,6 +2,9 @@ package com.xgrass.chat
 
 import android.app.Application
 import android.content.Intent
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.xgrass.chat.data.AndroidSecureStore
 import com.xgrass.chat.data.AppearanceController
 import com.xgrass.chat.data.AppsController
@@ -89,6 +92,15 @@ class AppContainer(private val application: Application) {
                 }
             }
         }
+        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) {
+                connections.onAppForeground()
+            }
+
+            override fun onStop(owner: LifecycleOwner) {
+                connections.onAppBackground()
+            }
+        })
     }
 
     fun syncForegroundService() {

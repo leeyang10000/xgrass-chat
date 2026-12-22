@@ -343,6 +343,7 @@ async fn start_host_with_default_key(
 
     apps_proxy::spawn_revocation_listener(state.clone());
     sync::spawn_sync_loop(state.clone());
+    sync::spawn_health_loop(state.clone());
     notify::spawn_notify_loop(state.clone());
     relay.attach_state(state.clone());
 

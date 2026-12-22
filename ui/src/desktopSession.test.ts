@@ -32,6 +32,7 @@ interface RecordedCall {
   method: string;
   headers: Record<string, string>;
   body: unknown;
+  credentials?: RequestCredentials;
 }
 
 type FetchHandler = (call: RecordedCall) => Response | Promise<Response>;
@@ -164,6 +165,7 @@ function resetEnv(): FakeEnv {
       method: init?.method ?? "GET",
       headers: headersRecord(init),
       body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body ?? null,
+      credentials: init?.credentials,
     };
     env.fetchCalls.push(call);
     return env.fetchHandler(call);
@@ -861,6 +863,59 @@ test("withSidecar waits for a ready push instead of only the first snapshot", as
   assert.equal(controller.getSnapshot().target?.harnessId, "h_local");
   assert.equal(metaCalls, 1);
   controller.dispose();
+});
+
+test("tauri session polls health and keys every 30s and stops after logout", async () => {
+  const env = resetEnv();
+  env.sidecarInfo = null;
+  await refreshSidecarConnection();
+  seedV2(env);
+  env.fetchHandler = (call) => {
+    if (call.url.endsWith("/v1/auth/me") && call.method === "GET") return meOk("u1");
+    if (call.url.endsWith("/v1/keys") && call.method === "GET") return jsonResponse({ keys: [] });
+    if (call.url.endsWith("/health") && call.method === "GET") return jsonResponse({ ok: true });
+    if (call.url.endsWith("/v1/auth/logout") && call.method === "POST") {
+      return jsonResponse({ ok: true });
+    }
+    return jsonResponse({ message: "unexpected" }, 500);
+  };
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const count = (suffix: string) =>
+    env.fetchCalls.filter((call) => call.url.endsWith(suffix)).length;
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    await flush();
+    assert.equal(count("/health"), 1);
+    assert.equal(count("/v1/keys"), 1);
+    const healthCall = env.fetchCalls.find((call) => call.url.endsWith("/health"));
+    assert.equal(healthCall?.credentials, "omit");
+    assert.equal(healthCall?.headers.authorization, undefined);
+    assert.equal(controller.getSnapshot().serverReachable, true);
+    assert.equal(controller.getSnapshot().serverHealthError, null);
+
+    test.mock.timers.tick(30_000);
+    await flush();
+    assert.ok(count("/v1/keys") >= 2);
+    assert.ok(count("/health") >= 2);
+
+    await controller.logout();
+    await flush();
+    const keysAfter = count("/v1/keys");
+    const healthAfter = count("/health");
+    test.mock.timers.tick(90_000);
+    await flush();
+    assert.equal(count("/v1/keys"), keysAfter);
+    assert.equal(count("/health"), healthAfter);
+  } finally {
+    controller.dispose();
+    test.mock.timers.reset();
+  }
 });
 
 test("waitForSidecar returns immediately on ready/failed and times out while connecting", async () => {

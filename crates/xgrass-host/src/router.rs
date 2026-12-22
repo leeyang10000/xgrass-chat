@@ -456,6 +456,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/node/enroll", post(node_enroll))
         .route("/api/node/login-server", post(node_login_server))
         .route("/api/node/sync-now", post(node_sync_now))
+        .route("/api/node/test-server", post(node_test_server))
         .route(
             "/api/node/relay",
             get(node_relay_status).put(node_relay_toggle),
@@ -701,6 +702,30 @@ async fn node_sync_now(State(state): State<HostState>) -> Response {
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     no_store_headers(response.headers_mut());
     response
+}
+
+#[derive(Debug, Deserialize)]
+struct TestServerRequest {
+    #[serde(default)]
+    server_url: Option<String>,
+}
+
+async fn node_test_server(
+    State(state): State<HostState>,
+    Json(request): Json<TestServerRequest>,
+) -> Response {
+    match crate::sync::test_server(&state.store, request.server_url.as_deref()).await {
+        Ok(result) => {
+            let mut response = (StatusCode::OK, Json(result.to_json())).into_response();
+            no_store_headers(response.headers_mut());
+            response
+        }
+        Err(error) => {
+            let mut response = json_error(StatusCode::BAD_REQUEST, "test_server_failed", &error);
+            no_store_headers(response.headers_mut());
+            response
+        }
+    }
 }
 
 async fn node_relay_status(State(state): State<HostState>) -> Response {

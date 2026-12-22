@@ -28,6 +28,7 @@ import type { LanVerifyResult, SidecarInfo } from "../desktopBridge";
 import {
   DEV_DEFAULT_SERVER_URL,
   RELEASE_SERVER_URL,
+  ServerClient,
   ServerClientError,
   type ClaimedKey,
   type NodeRelayStatus,
@@ -62,6 +63,7 @@ import { HarnessError } from "../harnessClient";
 import {
   activateSidecarConnection,
   getSidecarConnectionState,
+  localManagementContext,
   restartSidecarAndConnect,
   subscribeSidecarConnectionState,
 } from "../sidecarConnection";
@@ -204,6 +206,16 @@ export function ConnectionPanel({
   const [formError, setFormError] = useState<string | null>(null);
   const [serverDraft, setServerDraft] = useState(sessionState.serverUrl);
   const [serverEditError, setServerEditError] = useState<string | null>(null);
+  const [serverTest, setServerTest] = useState<{
+    busy: boolean;
+    ok?: boolean;
+    message?: string;
+  } | null>(null);
+  const [draftTest, setDraftTest] = useState<{
+    busy: boolean;
+    ok?: boolean;
+    message?: string;
+  } | null>(null);
 
   // Manual direct devices (independent of the Server account).
   const [manualNodes, setManualNodes] = useState<ManualNode[]>([]);
@@ -502,6 +514,76 @@ export function ConnectionPanel({
     }
     setServerDraft(session.getSnapshot().serverUrl);
     setFormError(null);
+  };
+
+  const runServerTest = async (
+    draftUrl: string | undefined,
+    setResult: (value: { busy: boolean; ok?: boolean; message?: string } | null) => void,
+  ) => {
+    setResult({ busy: true });
+    const target = (draftUrl ?? "").trim();
+    if (isTauri) {
+      const ctx = localManagementContext(sidecarInfoRef.current);
+      if (ctx) {
+        try {
+          const result = await transport.nodeTestServer(target || undefined, ctx);
+          if (result.ok) {
+            setResult({
+              busy: false,
+              ok: true,
+              message: L(`可达（${result.latency_ms} ms）`, `Reachable (${result.latency_ms} ms)`),
+            });
+          } else {
+            setResult({
+              busy: false,
+              ok: false,
+              message: result.error || L("无法连接 Server", "Cannot reach Server"),
+            });
+          }
+          return;
+        } catch {
+          // Sidecar unavailable mid-request: fall back to a direct health probe.
+        }
+      }
+    }
+    try {
+      const client = new ServerClient({
+        baseUrl: isTauri ? target || sessionState.serverUrl : "",
+        useCookies: false,
+      });
+      const result = await client.health();
+      setResult({
+        busy: false,
+        ok: true,
+        message: L(`可达（${result.latencyMs} ms）`, `Reachable (${result.latencyMs} ms)`),
+      });
+    } catch (error) {
+      const message = error instanceof ServerClientError ? error.message : errText(error);
+      setResult({
+        busy: false,
+        ok: false,
+        message: message || L("无法连接 Server", "Cannot reach Server"),
+      });
+    }
+  };
+
+  const renderTestResult = (
+    result: { busy: boolean; ok?: boolean; message?: string } | null,
+  ) => {
+    if (!result || result.busy) return null;
+    if (result.ok) {
+      return (
+        <div className="connection-key-meta" role="status">
+          {L("Server 可达", "Server reachable")} · {result.message}
+        </div>
+      );
+    }
+    return (
+      <div className="connection-error" role="status">
+        {L("无法连接 Server", "Cannot reach Server")}
+        {result.message ? `：${result.message}` : ""}
+      </div>
+    );
   };
 
   // ------------------------------------------------------- direct connect
@@ -1723,6 +1805,25 @@ export function ConnectionPanel({
               ? L("注册", "Register")
               : L("登录", "Sign in")}
         </button>
+        <button
+          type="button"
+          className="connection-secondary connection-submit"
+          disabled={Boolean(serverTest?.busy) || sessionState.busy}
+          onClick={() =>
+            void runServerTest(
+              isTauri ? sessionState.serverUrl : undefined,
+              setServerTest,
+            )
+          }
+        >
+          {serverTest?.busy ? (
+            <LoaderCircle size={14} className="connection-spin" />
+          ) : (
+            <Globe size={14} />
+          )}
+          {L("测试连接", "Test connection")}
+        </button>
+        {renderTestResult(serverTest)}
       </form>
       <button type="button" className="connection-link connection-auth-switch" onClick={switchAuthMode} disabled={sessionState.busy}>
         {authMode === "register"
@@ -1750,9 +1851,25 @@ export function ConnectionPanel({
                 type="button"
                 className="connection-secondary"
                 disabled={sessionState.busy}
-                onClick={() => void saveDevServerUrl()}
+                onClick={() => {
+                  setServerEditError(null);
+                  void saveDevServerUrl();
+                }}
               >
                 {L("保存地址", "Save URL")}
+              </button>
+              <button
+                type="button"
+                className="connection-secondary"
+                disabled={Boolean(draftTest?.busy) || sessionState.busy}
+                onClick={() => void runServerTest(serverDraft, setDraftTest)}
+              >
+                {draftTest?.busy ? (
+                  <LoaderCircle size={14} className="connection-spin" />
+                ) : (
+                  <Globe size={14} />
+                )}
+                {L("测试地址", "Test URL")}
               </button>
               <span className="connection-key-meta">
                 {L(
@@ -1761,6 +1878,7 @@ export function ConnectionPanel({
                 )}
               </span>
             </div>
+            {renderTestResult(draftTest)}
             {serverEditError ? <div className="connection-error">{serverEditError}</div> : null}
           </div>
         </details>

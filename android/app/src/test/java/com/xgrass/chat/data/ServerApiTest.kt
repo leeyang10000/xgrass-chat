@@ -234,6 +234,32 @@ class ServerApiTest {
     }
 
     @Test
+    fun healthProbesGetHealthWithoutAuthorizationAndReportsErrors() {
+        server.enqueue(jsonResponse("""{"ok":true}"""))
+        val api = ServerApi("http://127.0.0.1:${server.port}", bearer = "xs_secret", allowHttp = true)
+        val healthy = kotlinx.coroutines.runBlocking { api.health() }
+        assertTrue(healthy.ok)
+        assertNull(healthy.error)
+        assertTrue(healthy.latencyMs >= 0)
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/health", request.path)
+        assertNull(request.getHeader("Authorization"))
+        assertNull(request.getHeader("Cookie"))
+
+        server.enqueue(jsonResponse("""{"ok":false}""", 503))
+        val unavailable = kotlinx.coroutines.runBlocking { api.health() }
+        assertFalse(unavailable.ok)
+        assertTrue(unavailable.error!!.contains("503"))
+        assertFalse(unavailable.error!!.contains("登录"))
+
+        server.enqueue(jsonResponse("""{"ok":false}"""))
+        val invalid = kotlinx.coroutines.runBlocking { api.health() }
+        assertFalse(invalid.ok)
+        assertTrue(invalid.error!!.contains("无效"))
+    }
+
+    @Test
     fun serverUrlNormalizationRequiresHttpsExceptDebugLoopback() {
         assertEquals("https://chat-server.example.com", ServerApi.normalizeBaseUrl("https://chat-server.example.com/"))
         try {

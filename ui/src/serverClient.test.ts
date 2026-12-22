@@ -51,6 +51,66 @@ test("login calls fetch with Window/globalThis as this", async () => {
   }
 });
 
+test("health probes GET /health without credentials and rejects non-ok responses", async () => {
+  const original = globalThis.fetch;
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    const client = new ServerClient({
+      baseUrl: "https://chat.example.com",
+      bearer: "should-not-be-sent",
+      useCookies: true,
+    });
+    const result = await client.health();
+    assert.equal(result.ok, true);
+    assert.equal(typeof result.latencyMs, "number");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://chat.example.com/health");
+    assert.equal(calls[0].init?.method, "GET");
+    assert.equal(calls[0].init?.credentials, "omit");
+    assert.equal(calls[0].init?.redirect, "error");
+    const headers = calls[0].init?.headers as Record<string, string>;
+    assert.equal(headers.Authorization, undefined);
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ ok: false }), { status: 503 })) as typeof fetch;
+  try {
+    const client = new ServerClient({ baseUrl: "https://chat.example.com" });
+    await assert.rejects(
+      () => client.health(),
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.status === 503 &&
+        error.message.includes("503") &&
+        !error.message.includes("登录"),
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ ok: false }), { status: 200 })) as typeof fetch;
+  try {
+    const client = new ServerClient({ baseUrl: "https://chat.example.com" });
+    await assert.rejects(
+      () => client.health(),
+      (error: unknown) =>
+        error instanceof ServerClientError && error.code === "invalid_health_response",
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("register sends the required invite_code field", async () => {
   const original = globalThis.fetch;
   let seenBody: unknown = null;

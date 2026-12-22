@@ -78,6 +78,9 @@ fn strip_default_port(scheme: &str, authority: &str) -> String {
 }
 
 fn origin_allowed(state: &ServerState, headers: &axum::http::HeaderMap, origin: &str) -> bool {
+    if origin == state.relay.config.web_origin {
+        return true;
+    }
     if state.allowed_origins.iter().any(|item| item == origin) {
         return true;
     }

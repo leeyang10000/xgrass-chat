@@ -172,6 +172,40 @@ export function AuthPanel({
     };
   }, [isTauri, contextKey, loadLocal]);
 
+  // While the Auth panel is open on desktop, keep local node/relay status
+  // fresh so the local account row converges without reopening the panel.
+  useEffect(() => {
+    if (!isTauri || !context) return;
+    let disposed = false;
+    let inFlight = false;
+    const startIdentity = identityRef.current;
+    const poll = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const status = await transport.nodeStatus(context);
+        if (disposed || !sameIdentity(startIdentity)) return;
+        setNodeStatus(status);
+        try {
+          const relay = await transport.nodeRelayStatus(context);
+          if (disposed || !sameIdentity(startIdentity)) return;
+          setRelayStatus(relay);
+        } catch {
+          if (!disposed && sameIdentity(startIdentity)) setRelayStatus(null);
+        }
+      } catch {
+        // Keep the last known local status; the account polling still runs.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 12_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [isTauri, contextKey, context]);
+
   const copyText = async (
     text: string,
     id: string,
@@ -964,6 +998,23 @@ export function AuthPanel({
                   {sessionState.user.email}
                 </span>
               </div>
+              {sessionState.serverReachable !== null ? (
+                <div
+                  className={
+                    sessionState.serverReachable ? "connection-key-meta" : "connection-error"
+                  }
+                  role="status"
+                  title={
+                    !sessionState.serverReachable
+                      ? sessionState.serverHealthError ?? undefined
+                      : undefined
+                  }
+                >
+                  {sessionState.serverReachable
+                    ? L("Server 可达", "Server reachable")
+                    : L("无法连接 Server", "Cannot reach Server")}
+                </div>
+              ) : null}
               {sessionState.keysError ? (
                 <div className="connection-error">{sessionState.keysError}</div>
               ) : null}

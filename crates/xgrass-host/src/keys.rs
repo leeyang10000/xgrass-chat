@@ -107,6 +107,12 @@ pub struct NodeSyncConfig {
     pub last_sync_at: Option<String>,
     pub last_sync_error: Option<String>,
     #[serde(default)]
+    pub last_health_ok: Option<bool>,
+    #[serde(default)]
+    pub last_health_at: Option<String>,
+    #[serde(default)]
+    pub last_health_error: Option<String>,
+    #[serde(default)]
     pub relay_enabled: bool,
     #[serde(default)]
     pub relay_pending_enabled: Option<bool>,
@@ -200,6 +206,9 @@ fn migrate_node_tables(
             last_synced_revision INTEGER,
             last_sync_at TEXT,
             last_sync_error TEXT,
+            last_health_ok INTEGER,
+            last_health_at TEXT,
+            last_health_error TEXT,
             relay_enabled INTEGER NOT NULL DEFAULT 0,
             relay_pending_enabled INTEGER,
             relay_bound_server_url TEXT,
@@ -209,6 +218,18 @@ fn migrate_node_tables(
     )
     .map_err(|error| format!("create node tables: {error}"))?;
     for (column, alter) in [
+        (
+            "last_health_ok",
+            "ALTER TABLE node_sync_state ADD COLUMN last_health_ok INTEGER",
+        ),
+        (
+            "last_health_at",
+            "ALTER TABLE node_sync_state ADD COLUMN last_health_at TEXT",
+        ),
+        (
+            "last_health_error",
+            "ALTER TABLE node_sync_state ADD COLUMN last_health_error TEXT",
+        ),
         (
             "relay_enabled",
             "ALTER TABLE node_sync_state ADD COLUMN relay_enabled INTEGER NOT NULL DEFAULT 0",
@@ -791,13 +812,16 @@ impl HarnessStore {
             Option<i64>,
             Option<String>,
             Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
             i64,
             Option<i64>,
             Option<String>,
             Option<String>,
         )> = conn
             .query_row(
-                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id FROM node_sync_state WHERE singleton = 1",
+                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, last_health_ok, last_health_at, last_health_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id FROM node_sync_state WHERE singleton = 1",
                 [],
                 |row| {
                     Ok((
@@ -812,6 +836,9 @@ impl HarnessStore {
                         row.get(8)?,
                         row.get(9)?,
                         row.get(10)?,
+                        row.get(11)?,
+                        row.get(12)?,
+                        row.get(13)?,
                     ))
                 },
             )
@@ -825,6 +852,9 @@ impl HarnessStore {
             last_synced_revision,
             last_sync_at,
             last_sync_error,
+            last_health_ok,
+            last_health_at,
+            last_health_error,
             relay_enabled,
             relay_pending_enabled,
             relay_bound_server_url,
@@ -848,6 +878,9 @@ impl HarnessStore {
             last_synced_revision,
             last_sync_at,
             last_sync_error,
+            last_health_ok: last_health_ok.map(|value| value != 0),
+            last_health_at,
+            last_health_error,
             relay_enabled: relay_enabled != 0,
             relay_pending_enabled: relay_pending_enabled.map(|value| value != 0),
             relay_bound_server_url,
@@ -918,7 +951,7 @@ impl HarnessStore {
             .lock()
             .map_err(|_| "node database lock poisoned")?;
         conn.execute(
-            "INSERT INTO node_sync_state (singleton, server_url, device_credential_ciphertext, device_credential_digest, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id) VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, 0, NULL, NULL, NULL) ON CONFLICT(singleton) DO UPDATE SET server_url = excluded.server_url, device_credential_ciphertext = excluded.device_credential_ciphertext, device_credential_digest = excluded.device_credential_digest, harness_name = excluded.harness_name, enrolled_at = excluded.enrolled_at, last_synced_revision = NULL, last_sync_at = NULL, last_sync_error = NULL, relay_enabled = 0, relay_pending_enabled = NULL, relay_bound_server_url = NULL, relay_bound_harness_id = NULL",
+            "INSERT INTO node_sync_state (singleton, server_url, device_credential_ciphertext, device_credential_digest, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, last_health_ok, last_health_at, last_health_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id) VALUES (1, ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL) ON CONFLICT(singleton) DO UPDATE SET server_url = excluded.server_url, device_credential_ciphertext = excluded.device_credential_ciphertext, device_credential_digest = excluded.device_credential_digest, harness_name = excluded.harness_name, enrolled_at = excluded.enrolled_at, last_synced_revision = NULL, last_sync_at = NULL, last_sync_error = NULL, last_health_ok = NULL, last_health_at = NULL, last_health_error = NULL, relay_enabled = 0, relay_pending_enabled = NULL, relay_bound_server_url = NULL, relay_bound_harness_id = NULL",
             params![server_url, ciphertext, digest, harness_name, now],
         )
         .map_err(|error| format!("save server enrollment: {error}"))?;
@@ -998,6 +1031,20 @@ impl HarnessStore {
         Ok(())
     }
 
+    pub fn set_health_result(&self, ok: bool, error: Option<&str>) -> Result<(), String> {
+        let now = now_utc();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        conn.execute(
+            "UPDATE node_sync_state SET last_health_ok = ?1, last_health_at = ?2, last_health_error = ?3 WHERE singleton = 1",
+            params![if ok { 1 } else { 0 }, &now, error],
+        )
+        .map_err(|error| format!("save health result: {error}"))?;
+        Ok(())
+    }
+
     pub fn sync_status_view(&self) -> Result<serde_json::Value, String> {
         let cfg = self.sync_config()?;
         Ok(serde_json::json!({
@@ -1010,6 +1057,9 @@ impl HarnessStore {
             "last_synced_revision": cfg.last_synced_revision,
             "last_sync_at": cfg.last_sync_at,
             "last_sync_error": cfg.last_sync_error,
+            "last_health_ok": cfg.last_health_ok,
+            "last_health_at": cfg.last_health_at,
+            "last_health_error": cfg.last_health_error,
             "relay_enabled": cfg.relay_enabled,
             "relay_pending_enabled": cfg.relay_pending_enabled,
             "relay_bound_server_url": cfg.relay_bound_server_url,

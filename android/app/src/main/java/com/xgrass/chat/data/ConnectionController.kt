@@ -30,6 +30,9 @@ data class AccountState(
     val keys: List<ClaimedKey> = emptyList(),
     val keysLoading: Boolean = false,
     val keysError: String? = null,
+    val serverReachable: Boolean? = null,
+    val serverHealthAt: Long? = null,
+    val serverHealthError: String? = null,
     val devices: List<DeviceInfo> = emptyList(),
     val lastDeviceId: String? = null,
     val targetHarnessId: String? = null,
@@ -84,7 +87,7 @@ class ConnectionController(
     private val store: SecureStore,
     private val nodeManager: NodeSessionManager,
     private val previewRepository: PreviewRepository,
-    private val lanDiscovery: LanDiscoveryManager,
+    private val lanDiscovery: LanDiscoveryManager? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _account = MutableStateFlow(AccountState(serverUrl = effectiveServerUrl(), restoring = true))
@@ -106,6 +109,10 @@ class ConnectionController(
     private val selectionGeneration = AtomicLong(0)
     private var restoreJob: Job? = null
     private var keysJob: Job? = null
+    private var healthJob: Job? = null
+    private var keysLoopJob: Job? = null
+    @Volatile private var appInBackground = false
+    @Volatile internal var pollIntervalMs: Long = 30_000L
     private val connectJobs = ConcurrentHashMap<String, Job>()
 
     init {
@@ -172,6 +179,113 @@ class ConnectionController(
     private fun cancelScheduledJobs() {
         restoreJob?.cancel(); restoreJob = null
         keysJob?.cancel(); keysJob = null
+        healthJob?.cancel(); healthJob = null
+        keysLoopJob?.cancel(); keysLoopJob = null
+    }
+
+    private fun pollBackoffMs(attempt: Int): Long =
+        minOf(pollIntervalMs, 2_000L shl (attempt - 1).coerceIn(0, 4))
+
+    /** Pause UI polling while the app is in the background. */
+    fun onAppBackground() {
+        appInBackground = true
+    }
+
+    /** Foreground resumes health/keys polling immediately for an active session. */
+    fun onAppForeground() {
+        if (!appInBackground) return
+        appInBackground = false
+        if (!_account.value.hasSession || store.getAccountToken().isNullOrBlank()) return
+        healthJob?.cancel(); healthJob = null
+        keysLoopJob?.cancel(); keysLoopJob = null
+        val epoch = sessionEpoch.get()
+        val url = _account.value.serverUrl.ifBlank { effectiveServerUrl() }
+        startPollers(epoch, url, immediateKeys = true)
+    }
+
+    /** Probe an explicit draft URL or the effective Server URL. Never uses credentials. */
+    suspend fun testServer(rawUrl: String? = null): HealthResult = withContext(Dispatchers.IO) {
+        val target = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: effectiveServerUrl()
+        val normalized = try {
+            ServerApi.normalizeBaseUrl(target, allowHttp = serverAllowHttp(target))
+        } catch (e: Throwable) {
+            return@withContext HealthResult(ok = false, error = e.message ?: "Server 地址无效")
+        }
+        ServerApi(normalized, null, allowHttp = serverAllowHttp(normalized)).health()
+    }
+
+    private fun startPollers(epoch: Long, url: String, immediateKeys: Boolean = false) {
+        if (appInBackground) return
+        if (!_account.value.hasSession || store.getAccountToken().isNullOrBlank()) return
+        if (healthJob?.isActive != true) {
+            healthJob = scope.launch { healthPollLoop(epoch, url) }
+        }
+        if (keysLoopJob?.isActive != true) {
+            keysLoopJob = scope.launch { keysPollLoop(epoch, url, immediateKeys) }
+        }
+    }
+
+    private suspend fun healthPollLoop(epoch: Long, url: String) {
+        var attempt = 0
+        while (isEpoch(epoch) && _account.value.hasSession && !store.getAccountToken().isNullOrBlank()) {
+            var delayMs = pollIntervalMs
+            if (!appInBackground) {
+                val result = try {
+                    ServerApi(url, null, allowHttp = serverAllowHttp(url)).health()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    HealthResult(ok = false, error = e.message ?: "无法连接 Server")
+                }
+                if (!isEpoch(epoch)) return
+                if (result.ok) {
+                    attempt = 0
+                    _account.value = _account.value.copy(
+                        serverReachable = true,
+                        serverHealthAt = System.currentTimeMillis(),
+                        serverHealthError = null,
+                    )
+                    delayMs = pollIntervalMs
+                } else {
+                    attempt = (attempt + 1).coerceAtMost(5)
+                    _account.value = _account.value.copy(
+                        serverReachable = false,
+                        serverHealthAt = System.currentTimeMillis(),
+                        serverHealthError = result.error ?: "无法连接 Server",
+                    )
+                    delayMs = pollBackoffMs(attempt)
+                }
+            }
+            delay(delayMs)
+        }
+    }
+
+    private suspend fun keysPollLoop(epoch: Long, url: String, immediate: Boolean) {
+        var attempt = 0
+        var delayMs = if (immediate) 0L else pollIntervalMs
+        while (isEpoch(epoch) && _account.value.hasSession && !store.getAccountToken().isNullOrBlank()) {
+            if (delayMs > 0) delay(delayMs)
+            if (!isEpoch(epoch) || !_account.value.hasSession) return
+            if (appInBackground) {
+                delayMs = pollIntervalMs
+                continue
+            }
+            if (_account.value.keysLoading) {
+                delayMs = pollIntervalMs
+                continue
+            }
+            val token = store.getAccountToken() ?: return
+            _account.value = _account.value.copy(keysLoading = true, keysError = null)
+            val ok = refreshKeysSuspend(epoch, url, token)
+            if (!isEpoch(epoch)) return
+            if (ok) {
+                attempt = 0
+                delayMs = pollIntervalMs
+            } else {
+                attempt = (attempt + 1).coerceAtMost(5)
+                delayMs = pollBackoffMs(attempt)
+            }
+        }
     }
 
     private fun cancelConnectJobs() {
@@ -238,6 +352,7 @@ class ConnectionController(
                     keysError = null,
                 )
                 registerDeviceBestEffort(epoch, api)
+                startPollers(epoch, url)
                 val keys = withTimeout(15_000) { api.listKeys() }
                 if (!isEpoch(epoch)) return@launch
                 _account.value = _account.value.copy(
@@ -321,6 +436,7 @@ class ConnectionController(
                 }
                 if (!isEpoch(epoch)) return@launch
                 registerDeviceBestEffort(epoch, api)
+                startPollers(epoch, url)
                 val keys = withTimeout(15_000) { api.listKeys() }
                 if (!isEpoch(epoch)) return@launch
                 _account.value = _account.value.copy(
@@ -428,6 +544,7 @@ class ConnectionController(
             _connection.value = ConnectionUiState()
             val authedApi = ServerApi(url, auth.token, allowHttp = serverAllowHttp(url))
             registerDeviceBestEffort(epoch, authedApi)
+            startPollers(epoch, url)
             keysJob = scope.launch {
                 resolveKeysAfterAuth(epoch, selection, url, auth.token, auth.user)
             }
@@ -466,6 +583,7 @@ class ConnectionController(
             _connection.value = ConnectionUiState()
             val authedApi = ServerApi(url, auth.token, allowHttp = serverAllowHttp(url))
             registerDeviceBestEffort(epoch, authedApi)
+            startPollers(epoch, url)
             keysJob = scope.launch {
                 resolveKeysAfterAuth(epoch, selection, url, auth.token, auth.user)
             }
@@ -634,6 +752,13 @@ class ConnectionController(
         }
     }
 
+    /** Test-only: stop restore/health/keys jobs without touching stored credentials. */
+    internal fun shutdownForTest() {
+        sessionEpoch.incrementAndGet()
+        cancelScheduledJobs()
+        invalidateActiveConnectionAttempts()
+    }
+
     private fun expireAccount(message: String, epoch: Long = sessionEpoch.get()) {
         if (!isEpoch(epoch)) return
         sessionEpoch.incrementAndGet()
@@ -659,31 +784,42 @@ class ConnectionController(
         keysJob?.cancel()
         _account.value = _account.value.copy(keysLoading = true, keysError = null)
         keysJob = scope.launch {
-            try {
-                val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
-                val keys = withTimeout(15_000) { api.listKeys() }
-                if (!isEpoch(epoch)) return@launch
-                _account.value = _account.value.copy(
-                    keys = keys,
-                    keysLoading = false,
-                    keysError = null,
-                )
-                fetchDevicesBestEffort(epoch, api)
-            } catch (e: TimeoutCancellationException) {
-                if (isEpoch(epoch)) {
-                    _account.value = _account.value.copy(keysLoading = false, keysError = "刷新节点超时，请重试")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ServerError) {
-                if (!isEpoch(epoch)) return@launch
-                if (e.status == 401) expireAccount("登录已过期，请重新登录", epoch)
-                else _account.value = _account.value.copy(keysLoading = false, keysError = describeServerError(e))
-            } catch (e: Throwable) {
-                if (isEpoch(epoch)) {
-                    _account.value = _account.value.copy(keysLoading = false, keysError = e.message ?: "获取节点失败")
-                }
+            refreshKeysSuspend(epoch, url, token)
+        }
+    }
+
+    private suspend fun refreshKeysSuspend(epoch: Long, url: String, token: String): Boolean {
+        try {
+            val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
+            val keys = withTimeout(15_000) { api.listKeys() }
+            if (!isEpoch(epoch)) return false
+            _account.value = _account.value.copy(
+                keys = keys,
+                keysLoading = false,
+                keysError = null,
+            )
+            fetchDevicesBestEffort(epoch, api)
+            return true
+        } catch (e: TimeoutCancellationException) {
+            if (isEpoch(epoch)) {
+                _account.value = _account.value.copy(keysLoading = false, keysError = "刷新节点超时，请重试")
             }
+            return false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ServerError) {
+            if (!isEpoch(epoch)) return false
+            if (e.status == 401) {
+                expireAccount("登录已过期，请重新登录", epoch)
+            } else {
+                _account.value = _account.value.copy(keysLoading = false, keysError = describeServerError(e))
+            }
+            return false
+        } catch (e: Throwable) {
+            if (isEpoch(epoch)) {
+                _account.value = _account.value.copy(keysLoading = false, keysError = e.message ?: "获取节点失败")
+            }
+            return false
         }
     }
 
@@ -834,13 +970,13 @@ class ConnectionController(
 
     private suspend fun connectClaimedAuto(key: ClaimedKey, attempt: Long, epoch: Long): ConnectOutcome {
         // Account selection shares the same discovery session (LAN priority).
-        lanDiscovery.start("account", foreground = false)
+        lanDiscovery?.start("account", foreground = false)
         try {
             val deadline = System.currentTimeMillis() + 2600
             var candidate: LanRow? = null
             while (System.currentTimeMillis() < deadline) {
                 if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
-                val state = lanDiscovery.state.value
+                val state = lanDiscovery?.state?.value ?: LanDiscoveryState()
                 val rows = state.rows
                 val row = rows.firstOrNull { it.harnessId == key.harnessId && it.present && !it.conflict }
                 if (row != null) {
@@ -870,8 +1006,8 @@ class ConnectionController(
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
             if (key.relayEndpoint.isNullOrBlank()) {
-                val permissionDenied = lanDiscovery.state.value.permissionDenied &&
-                    !lanDiscovery.state.value.emulatorNetwork
+                val permissionDenied = lanDiscovery?.state?.value?.permissionDenied == true &&
+                    lanDiscovery?.state?.value?.emulatorNetwork != true
                 val reason = when {
                     permissionDenied -> "未授权局域网发现且该节点没有可用的远程访问端点；请授予附近设备权限、手填直连或选择其他连接方式"
                     key.relayStatus == "disabled" || key.relayStatus == "unsupported" -> "节点未开启远程访问，且未在局域网发现该节点"
@@ -889,7 +1025,7 @@ class ConnectionController(
                 expectedHarnessId = key.harnessId, pinnedCertPem = null, trustedRelay = true,
             )
         } finally {
-            lanDiscovery.stop("account")
+            lanDiscovery?.stop("account")
         }
     }
 
@@ -1100,14 +1236,14 @@ class ConnectionController(
     // -------------------------------------------------------------- LAN group
 
     fun startLanScan(owner: String, foreground: Boolean) {
-        if (foreground) lanDiscovery.setForeground(owner, true) else lanDiscovery.start(owner)
+        if (foreground) lanDiscovery?.setForeground(owner, true) else lanDiscovery?.start(owner)
     }
 
     fun stopLanScan(owner: String, foreground: Boolean) {
-        if (foreground) lanDiscovery.setForeground(owner, false) else lanDiscovery.stop(owner)
+        if (foreground) lanDiscovery?.setForeground(owner, false) else lanDiscovery?.stop(owner)
     }
 
-    fun refreshLanScan() = lanDiscovery.requestRefresh()
+    fun refreshLanScan() = lanDiscovery?.requestRefresh()
 
     /**
      * Row click: remembered trusted devices verify and connect without input;

@@ -35,6 +35,17 @@ class ServerApi(
     /** Read client may retry stale pooled connections; write client is single-shot. */
     private val client by lazy { buildClient(true) }
     private val writeClient by lazy { buildClient(false) }
+    private val healthClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun withBaseUrl(url: String): ServerApi = ServerApi(url, bearer, allowHttp)
 
@@ -63,6 +74,55 @@ class ServerApi(
             auth = false,
         ) ?: throw ServerError("登录响应为空", code = "invalid_response")
         return parseAuth(payload)
+    }
+
+    /**
+     * Unauthenticated liveness probe (`GET /health`). Never sends Bearer or
+     * cookies, never follows redirects, and times out after 5 seconds.
+     */
+    suspend fun health(): HealthResult {
+        val url = (base + "/health").toHttpUrlOrNull()
+            ?: return HealthResult(ok = false, error = "Server 地址无效")
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("X-Xgrass-Client", "android")
+            .get()
+            .build()
+        val started = System.nanoTime()
+        fun elapsed(): Long = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
+        val response = try {
+            awaitCall(healthClient.newCall(request))
+        } catch (e: IOException) {
+            val message = if (e is java.io.InterruptedIOException) {
+                "连接 Server 超时"
+            } else {
+                "无法连接 Server：${e.message ?: e.javaClass.simpleName}"
+            }
+            return HealthResult(ok = false, latencyMs = elapsed(), error = message)
+        }
+        response.use { resp ->
+            val text = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+            if (resp.code != 200) {
+                return HealthResult(
+                    ok = false,
+                    latencyMs = elapsed(),
+                    error = "Server 健康检查返回 HTTP ${resp.code}",
+                )
+            }
+            val payload = runCatching { Json.parseObject(text) }.getOrNull()
+            val okFlag = payload?.get("ok")?.let { element ->
+                runCatching { element.asBoolean }.getOrNull()
+            } == true
+            if (!okFlag) {
+                return HealthResult(
+                    ok = false,
+                    latencyMs = elapsed(),
+                    error = "Server 健康检查响应无效",
+                )
+            }
+            return HealthResult(ok = true, latencyMs = elapsed())
+        }
     }
 
     suspend fun me(): ServerMe {

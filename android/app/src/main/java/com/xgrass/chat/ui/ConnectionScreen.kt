@@ -338,6 +338,12 @@ private fun LoginView(
     var showServerEdit by rememberSaveable { mutableStateOf(false) }
     var serverDraft by rememberSaveable(account.serverUrl) { mutableStateOf(account.serverUrl) }
     var serverError by remember { mutableStateOf<String?>(null) }
+    var testBusy by remember { mutableStateOf(false) }
+    var testOk by remember { mutableStateOf<Boolean?>(null) }
+    var testMessage by remember { mutableStateOf<String?>(null) }
+    var draftTestBusy by remember { mutableStateOf(false) }
+    var draftTestOk by remember { mutableStateOf<Boolean?>(null) }
+    var draftTestMessage by remember { mutableStateOf<String?>(null) }
     val busy = account.busy
     val shownError = error ?: account.error
 
@@ -490,6 +496,37 @@ private fun LoginView(
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
+            XButton(
+                text = if (testBusy) "正在测试…" else "测试连接",
+                onClick = {
+                    if (testBusy || busy) return@XButton
+                    testBusy = true
+                    testMessage = null
+                    scope.launch {
+                        val result = container.connections.testServer()
+                        testBusy = false
+                        testOk = result.ok
+                        testMessage = if (result.ok) {
+                            "Server 可达（${result.latencyMs} ms）"
+                        } else {
+                            "无法连接 Server：${result.error ?: "未知错误"}"
+                        }
+                    }
+                },
+                primary = false,
+                enabled = !busy && !testBusy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (testMessage != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    testMessage!!,
+                    color = if (testOk == true) c.muted else c.danger,
+                    fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
             Text(
                 if (mode == "register") "已有账号？返回登录" else "没有账号？注册",
                 color = c.blue,
@@ -514,6 +551,36 @@ private fun LoginView(
                             modifier = Modifier.fillMaxWidth(),
                             keyboardType = KeyboardType.Uri,
                         )
+                        Spacer(Modifier.height(6.dp))
+                        XButton(
+                            text = if (draftTestBusy) "正在测试…" else "测试草稿地址",
+                            onClick = {
+                                if (draftTestBusy || busy) return@XButton
+                                draftTestBusy = true
+                                draftTestMessage = null
+                                scope.launch {
+                                    val result = container.connections.testServer(serverDraft)
+                                    draftTestBusy = false
+                                    draftTestOk = result.ok
+                                    draftTestMessage = if (result.ok) {
+                                        "草稿地址可达（${result.latencyMs} ms）"
+                                    } else {
+                                        "草稿地址无法连接：${result.error ?: "未知错误"}"
+                                    }
+                                }
+                            },
+                            primary = false,
+                            enabled = !busy && !draftTestBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (draftTestMessage != null) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                draftTestMessage!!,
+                                color = if (draftTestOk == true) c.muted else c.danger,
+                                fontSize = 12.sp,
+                            )
+                        }
                         Spacer(Modifier.height(6.dp))
                         XButton(
                             text = "保存 Server 地址",
@@ -605,6 +672,14 @@ private fun AccountDevicesView(
                     color = c.muted, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(6.dp))
+            }
+            if (account.serverReachable != null) {
+                Text(
+                    if (account.serverReachable == true) "Server 可达" else "无法连接 Server",
+                    color = if (account.serverReachable == true) c.muted else c.danger,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
             }
             if (account.targetLabel != null && (account.error != null || checking)) {
                 Text(

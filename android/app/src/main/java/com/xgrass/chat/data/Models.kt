@@ -25,6 +25,13 @@ class ServerError(
     val network: Boolean = false,
 ) : Exception(message)
 
+/** Unauthenticated Server `/health` probe result. */
+data class HealthResult(
+    val ok: Boolean,
+    val latencyMs: Long = 0,
+    val error: String? = null,
+)
+
 data class ServerUser(
     val id: String,
     val email: String,

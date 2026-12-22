@@ -65,6 +65,7 @@ import type {
   NodeKeyResponse,
   NodeRelayStatus,
   NodeStatusResponse,
+  NodeTestServerResponse,
   RelayPolicyView,
   RelaySession,
   RelaySessionRenewal,
@@ -1234,6 +1235,27 @@ export const transport = {
       });
     }
     return requestJson<Record<string, unknown>>("/api/node/login-server", {
+      method: "POST",
+      body,
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeTestServer(
+    url?: string,
+    context?: LocalNodeContext,
+  ): Promise<NodeTestServerResponse> {
+    const body = url && url.trim() ? { server_url: url.trim() } : {};
+    if (context) {
+      return localNodeRequest<NodeTestServerResponse>(context, "/api/node/test-server", {
+        method: "POST",
+        body,
+      });
+    }
+    if (!isTauri) {
+      throw new HarnessError("仅桌面端本机服务支持测试连接", { code: "not_supported" });
+    }
+    return requestJson<NodeTestServerResponse>("/api/node/test-server", {
       method: "POST",
       body,
       tokenOverride: this.managementToken(),

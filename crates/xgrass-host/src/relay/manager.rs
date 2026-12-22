@@ -68,6 +68,7 @@ struct Inner {
 pub struct RelayManager {
     inner: Mutex<Inner>,
     notify: Arc<Notify>,
+    sync_notify: Mutex<Option<Arc<Notify>>>,
     current_cancel: Mutex<Option<CancellationToken>>,
     current_listener: Mutex<Option<ListenerRuntime>>,
 }
@@ -91,6 +92,7 @@ impl RelayManager {
                 ..Default::default()
             }),
             notify: Arc::new(Notify::new()),
+            sync_notify: Mutex::new(None),
             current_cancel: Mutex::new(None),
             current_listener: Mutex::new(None),
         }
@@ -98,6 +100,24 @@ impl RelayManager {
 
     pub fn notify(&self) {
         self.notify.notify_one();
+    }
+
+    /// Bind the host sync wake-up used on relay ready/offline transitions.
+    pub fn bind_sync_notify(&self, notify: Arc<Notify>) {
+        if let Ok(mut slot) = self.sync_notify.lock() {
+            *slot = Some(notify);
+        }
+    }
+
+    fn wake_sync(&self) {
+        let notify = self
+            .sync_notify
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 
     pub fn env_relay_enabled() -> bool {
@@ -129,6 +149,7 @@ impl RelayManager {
 
     /// Attach the live host state and start the single coordinator loop.
     pub fn attach_state(self: &Arc<Self>, state: HostState) {
+        self.bind_sync_notify(state.sync_notify.clone());
         {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
@@ -232,8 +253,10 @@ impl RelayManager {
         state
             .store
             .set_relay_desired(enabled, &server_url, &state.harness_id, Some(enabled))?;
+        let previous_status;
         {
             let mut inner = self.inner.lock().map_err(|_| "relay locked")?;
+            previous_status = inner.status.clone();
             inner.enabled = enabled;
             inner.bound_server_url = Some(server_url);
             inner.bound_harness_id = Some(state.harness_id.clone());
@@ -249,6 +272,9 @@ impl RelayManager {
                 inner.reason_code = None;
                 inner.effective = false;
             }
+        }
+        if previous_status == "ready" && (!enabled || self.status_view().status != "ready") {
+            self.wake_sync();
         }
         if !enabled {
             self.cancel_current();
@@ -288,13 +314,20 @@ impl RelayManager {
         effective: bool,
         public_origin: Option<String>,
     ) {
-        if let Ok(mut inner) = self.inner.lock() {
+        let left_ready = if let Ok(mut inner) = self.inner.lock() {
+            let was_ready = inner.status == "ready";
             inner.status = status.to_string();
             inner.reason_code = reason;
             inner.effective = effective;
             if public_origin.is_some() {
                 inner.public_origin = public_origin;
             }
+            was_ready && inner.status != "ready"
+        } else {
+            false
+        };
+        if left_ready {
+            self.wake_sync();
         }
     }
 
@@ -310,6 +343,7 @@ impl RelayManager {
                 inner.public_origin = public_origin;
             }
         }
+        self.wake_sync();
     }
 
     pub fn set_retry_at(&self, retry_at: Option<String>) {
@@ -946,5 +980,33 @@ mod tests {
         ] {
             assert!(!validate_public_origin(&bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn relay_ready_and_offline_transitions_wake_sync_notify() {
+        let manager = RelayManager::new();
+        let notify = Arc::new(Notify::new());
+        manager.bind_sync_notify(notify.clone());
+        manager.mark_connected(Some("https://nodes.example.com/n/test".to_string()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), notify.notified())
+                .await
+                .is_ok(),
+            "ready must wake sync"
+        );
+        manager.set_state("offline", None, false, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), notify.notified())
+                .await
+                .is_ok(),
+            "leaving ready must wake sync"
+        );
+        manager.set_state("offline", None, false, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notify.notified())
+                .await
+                .is_err(),
+            "non-transition must not wake sync"
+        );
     }
 }

@@ -18,6 +18,8 @@ const FULL_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncTrigger {
@@ -558,6 +560,171 @@ async fn sync_once_with_parts(
     match run_sync_with_parts(store, relay, timeout, SyncTrigger::Background).await? {
         Some(_) => Ok(Outcome::Synced),
         None => Ok(Outcome::Idle),
+    }
+}
+
+/// Lightweight unauthenticated `GET /health` probe. Never sends credentials,
+/// never follows redirects, and treats anything except HTTP 200 `{ok:true}`
+/// as a failed health check.
+pub async fn probe_server_health(server_url: &str, timeout: Duration) -> Result<u64, String> {
+    let server_url = normalize_server_url(server_url)?;
+    let client = http_client(timeout)?;
+    let started = Instant::now();
+    let response = client
+        .get(format!("{server_url}/health"))
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "server health check timed out".to_string()
+            } else if error.is_connect() {
+                format!("cannot reach server: {error}")
+            } else {
+                format!("server health request failed: {error}")
+            }
+        })?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        return Err(format!("server returned HTTP {}", status.as_u16()));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("invalid health response: {error}"))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| "invalid health response: expected JSON".to_string())?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("server health response is not ok".to_string());
+    }
+    Ok(started.elapsed().as_millis() as u64)
+}
+
+#[derive(Debug, Clone)]
+pub struct TestServerResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+impl TestServerResult {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut value = json!({
+            "ok": self.ok,
+            "latency_ms": self.latency_ms,
+        });
+        if let Some(error) = &self.error {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("error".into(), json!(error));
+            }
+        }
+        value
+    }
+}
+
+/// Probe an explicit draft Server URL or the enrolled Server URL.
+pub async fn test_server(
+    store: &HarnessStore,
+    server_url: Option<&str>,
+) -> Result<TestServerResult, String> {
+    let target = match server_url.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => normalize_server_url(raw)?,
+        None => {
+            let config = store.sync_config()?;
+            let stored = config
+                .server_url
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| "no server URL is configured".to_string())?;
+            normalize_server_url(stored)?
+        }
+    };
+    let started = Instant::now();
+    match probe_server_health(&target, HEALTH_TIMEOUT).await {
+        Ok(latency_ms) => Ok(TestServerResult {
+            ok: true,
+            latency_ms,
+            error: None,
+        }),
+        Err(error) => Ok(TestServerResult {
+            ok: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+            error: Some(error),
+        }),
+    }
+}
+
+fn health_backoff(attempt: u32) -> Duration {
+    let secs = 2u64.saturating_pow(attempt.min(5)).min(30);
+    Duration::from_secs(secs.max(1))
+}
+
+/// Spawn the independent node-side health loop. Failure never affects chat or
+/// sync; it only records `last_health_*` for local status inspection.
+pub fn spawn_health_loop(state: HostState) {
+    let _ = spawn_health_loop_parts(
+        state.store,
+        state.shutdown,
+        HEALTH_INTERVAL,
+        HEALTH_TIMEOUT,
+    );
+}
+
+fn spawn_health_loop_parts(
+    store: Arc<HarnessStore>,
+    shutdown: CancellationToken,
+    health_interval: Duration,
+    health_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut attempt: u32 = 0;
+        loop {
+            let delay = match health_once_with_store_with_timeout(&store, health_timeout).await {
+                Ok(Some(true)) => {
+                    attempt = 0;
+                    health_interval
+                }
+                Ok(Some(false)) => {
+                    attempt = attempt.saturating_add(1);
+                    health_backoff(attempt).min(health_interval)
+                }
+                Ok(None) => {
+                    attempt = 0;
+                    Duration::from_secs(5)
+                }
+                Err(error) => {
+                    tracing::warn!("server health check failed: {error}");
+                    attempt = attempt.saturating_add(1);
+                    health_backoff(attempt).min(health_interval)
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.cancelled() => break,
+            }
+        }
+    })
+}
+
+async fn health_once_with_store_with_timeout(
+    store: &HarnessStore,
+    health_timeout: Duration,
+) -> Result<Option<bool>, String> {
+    let config = store.sync_config()?;
+    if config.device_credential.is_none() {
+        return Ok(None);
+    }
+    let Some(server_url) = effective_server_url(store).await? else {
+        return Ok(None);
+    };
+    match probe_server_health(&server_url, health_timeout).await {
+        Ok(_) => {
+            store.set_health_result(true, None)?;
+            Ok(Some(true))
+        }
+        Err(error) => {
+            store.set_health_result(false, Some(&error))?;
+            Ok(Some(false))
+        }
     }
 }
 
@@ -1284,5 +1451,181 @@ mod tests {
         let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("test server port released");
+    }
+
+    #[derive(Clone)]
+    struct HealthTestState {
+        status: u16,
+        body: String,
+        delay: Option<Duration>,
+    }
+
+    async fn health_test_handler(State(state): State<HealthTestState>) -> Response {
+        if let Some(delay) = state.delay {
+            tokio::time::sleep(delay).await;
+        }
+        test_sync_response(state.status, state.body.clone())
+    }
+
+    async fn start_health_server(
+        status: u16,
+        body: &str,
+        delay: Option<Duration>,
+    ) -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind health server");
+        let port = listener.local_addr().expect("health addr").port();
+        let router = Router::new()
+            .route("/health", axum::routing::get(health_test_handler))
+            .with_state(HealthTestState {
+                status,
+                body: body.to_string(),
+                delay,
+            });
+        let cancel = CancellationToken::new();
+        let shutdown = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    shutdown.cancelled().await;
+                })
+                .await;
+        });
+        (format!("http://127.0.0.1:{port}"), cancel, task)
+    }
+
+    async fn stop_health_server(cancel: CancellationToken, task: tokio::task::JoinHandle<()>) {
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("health server shutdown")
+            .expect("health server join");
+    }
+
+    #[tokio::test]
+    async fn health_probe_accepts_ok_and_persists_status_fields() {
+        let (url, cancel, task) =
+            start_health_server(200, r#"{"ok":true}"#, None).await;
+        let latency = probe_server_health(&url, Duration::from_secs(1))
+            .await
+            .expect("healthy server");
+        assert!(latency < 1000);
+        let (_dir, store) = enrolled_test_store(&url, "health-ok");
+        let result = health_once_with_store_with_timeout(&store, Duration::from_secs(1))
+            .await
+            .expect("health check");
+        assert_eq!(result, Some(true));
+        let config = store.sync_config().unwrap();
+        assert_eq!(config.last_health_ok, Some(true));
+        assert!(config.last_health_at.is_some());
+        assert_eq!(config.last_health_error, None);
+        assert_eq!(config.last_synced_revision, None);
+        assert_eq!(config.last_sync_at, None);
+        let view = store.sync_status_view().unwrap();
+        assert_eq!(view["last_health_ok"], json!(true));
+        assert!(view["last_health_at"].is_string());
+        assert_eq!(view["last_health_error"], serde_json::Value::Null);
+        stop_health_server(cancel, task).await;
+    }
+
+    #[tokio::test]
+    async fn health_probe_rejects_timeout_and_non_ok_responses() {
+        let (slow_url, slow_cancel, slow_task) = start_health_server(
+            200,
+            r#"{"ok":true}"#,
+            Some(Duration::from_millis(500)),
+        )
+        .await;
+        let error = probe_server_health(&slow_url, Duration::from_millis(100))
+            .await
+            .expect_err("timeout must fail");
+        assert!(error.contains("timed out"), "{error}");
+        stop_health_server(slow_cancel, slow_task).await;
+
+        for (status, body) in [
+            (503, r#"{"ok":true}"#),
+            (200, r#"{"ok":false}"#),
+            (200, r#"{"ok":"yes"}"#),
+            (200, r#"not-json"#),
+        ] {
+            let (url, cancel, task) = start_health_server(status, body, None).await;
+            let (_dir, store) = enrolled_test_store(&url, "health-fail");
+            let result = health_once_with_store_with_timeout(&store, Duration::from_secs(1))
+                .await
+                .expect("health check");
+            assert_eq!(result, Some(false));
+            let config = store.sync_config().unwrap();
+            assert_eq!(config.last_health_ok, Some(false));
+            assert!(config.last_health_error.is_some());
+            assert!(config.last_health_at.is_some());
+            stop_health_server(cancel, task).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn health_probe_rejects_non_loopback_http_and_supports_test_server_draft() {
+        let error = probe_server_health("http://chat.example.com", Duration::from_secs(1))
+            .await
+            .expect_err("remote plaintext must be rejected");
+        assert!(error.contains("https"), "{error}");
+
+        let (url, cancel, task) = start_health_server(200, r#"{"ok":true}"#, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let result = test_server(&store, Some(&format!("{url}/")))
+            .await
+            .expect("draft test");
+        assert!(result.ok);
+        assert!(result.error.is_none());
+        let missing = test_server(&store, None).await.expect_err("not enrolled");
+        assert!(missing.contains("server URL"), "{missing}");
+        let invalid = test_server(&store, Some("http://chat.example.com"))
+            .await
+            .expect_err("invalid draft");
+        assert!(invalid.contains("https"), "{invalid}");
+        stop_health_server(cancel, task).await;
+
+        let (url, cancel, task) = start_health_server(503, r#"{"ok":false}"#, None).await;
+        let result = test_server(&store, Some(&url)).await.expect("draft test");
+        assert!(!result.ok);
+        assert!(result.error.unwrap_or_default().contains("503"));
+        stop_health_server(cancel, task).await;
+    }
+
+    #[tokio::test]
+    async fn health_probe_keeps_encoded_path_prefix_on_server_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind path health server");
+        let port = listener.local_addr().expect("health addr").port();
+        let router = Router::new()
+            .route(
+                "/n/xgrass-abc/health",
+                axum::routing::get(health_test_handler),
+            )
+            .with_state(HealthTestState {
+                status: 200,
+                body: r#"{"ok":true}"#.to_string(),
+                delay: None,
+            });
+        let cancel = CancellationToken::new();
+        let shutdown = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    shutdown.cancelled().await;
+                })
+                .await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let prefixed = format!("http://127.0.0.1:{port}/n/xgrass-abc");
+        let result = test_server(&store, Some(&prefixed))
+            .await
+            .expect("path-prefixed test");
+        assert!(result.ok, "{:?}", result.error);
+        assert!(result.error.is_none());
+        stop_health_server(cancel, task).await;
     }
 }

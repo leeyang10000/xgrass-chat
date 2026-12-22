@@ -124,6 +124,22 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             .is_some_and(|v| v.contains("application/json")));
         assert_eq!(body(response).await, json!({"ok": true}));
 
+        let response = http
+            .get(format!("{base}/health"))
+            .header("Origin", "https://chat.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://chat.example.com")
+        );
+        assert_eq!(body(response).await, json!({"ok": true}));
+
         // SPA refresh works, unknown APIs stay JSON 404.
         let response = http
             .get(format!("{base}/some/spa/route"))
@@ -1517,6 +1533,23 @@ mod mysql_router_tests {
             assert_eq!(response.status(), 200);
             let body: Value = response.json().await.unwrap();
             assert_eq!(body, json!({"ok": true}));
+
+            let response = http
+                .get(format!("{base}/health"))
+                .header("Origin", "https://chat.example.com")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|value| value.to_str().ok()),
+                Some("https://chat.example.com")
+            );
+            let cors_body: Value = response.json().await.unwrap();
+            assert_eq!(cors_body, json!({"ok": true}));
 
             let response = http.get(format!("{base}/v1/unknown")).send().await.unwrap();
             assert_eq!(response.status(), 404);

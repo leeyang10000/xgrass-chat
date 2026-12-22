@@ -100,6 +100,12 @@ function installFetch(getKey: () => ClaimedKey, calls: RecordedCall[]): void {
     };
     calls.push(call);
     if (call.url === "/v1/auth/me" && call.method === "GET") return meOk();
+    if (call.url === "/health" && call.method === "GET") {
+      return jsonResponse({ ok: true });
+    }
+    if (call.url === "/v1/auth/logout" && call.method === "POST") {
+      return jsonResponse({ ok: true });
+    }
     if (call.url === "/v1/keys" && call.method === "GET") {
       return jsonResponse({ keys: [getKey()] });
     }
@@ -213,5 +219,97 @@ test("web restore auto-connects a ready trusted relay last device", async () => 
     assert.equal(getConnection()?.source, "relay");
   } finally {
     controller.dispose();
+  }
+});
+
+test("web session pauses polling while hidden and catches up when visible", async () => {
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  const listeners = new Set<() => void>();
+  const fakeDocument = {
+    hidden: false,
+    addEventListener(type: string, fn: () => void) {
+      if (type === "visibilitychange") listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      if (type === "visibilitychange") listeners.delete(fn);
+    },
+  };
+  (globalThis as unknown as { document: unknown }).document = fakeDocument;
+  storage.set("xgrass.server_last_devices", JSON.stringify({ [lastDeviceKey("", "u1")]: "h_remote" }));
+  const readyKey = claimedKey({ relay_status: "ready", relay_endpoint: TRUSTED_ORIGIN });
+  const calls: RecordedCall[] = [];
+  installFetch(() => readyKey, calls);
+  const flush = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const count = (url: string) => calls.filter((call) => call.url === url).length;
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    await flush();
+    assert.equal(count("/health"), 1);
+    assert.equal(count("/v1/keys"), 1);
+
+    fakeDocument.hidden = true;
+    for (const fn of listeners) fn();
+    test.mock.timers.tick(90_000);
+    await flush();
+    assert.equal(count("/health"), 1);
+    assert.equal(count("/v1/keys"), 1);
+
+    fakeDocument.hidden = false;
+    for (const fn of listeners) fn();
+    await flush();
+    assert.equal(count("/health"), 2);
+    assert.equal(count("/v1/keys"), 2);
+  } finally {
+    controller.dispose();
+    delete (globalThis as unknown as { document?: unknown }).document;
+    test.mock.timers.reset();
+  }
+});
+
+test("web session polls health and keys every 30s and stops after logout", async () => {
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  storage.set("xgrass.server_last_devices", JSON.stringify({ [lastDeviceKey("", "u1")]: "h_remote" }));
+  const readyKey = claimedKey({ relay_status: "ready", relay_endpoint: TRUSTED_ORIGIN });
+  const calls: RecordedCall[] = [];
+  installFetch(() => readyKey, calls);
+  const flush = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const count = (url: string) => calls.filter((call) => call.url === url).length;
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    await flush();
+    assert.equal(count("/health"), 1);
+    assert.equal(count("/v1/keys"), 1);
+    const healthCall = calls.find((call) => call.url === "/health");
+    assert.equal(healthCall?.credentials, "omit");
+    assert.equal(healthCall?.headers.authorization, undefined);
+    assert.equal(controller.getSnapshot().serverReachable, true);
+
+    test.mock.timers.tick(30_000);
+    await flush();
+    assert.ok(count("/v1/keys") >= 2);
+    assert.ok(count("/health") >= 2);
+
+    await controller.logout();
+    await flush();
+    const keysAfterLogout = count("/v1/keys");
+    const healthAfterLogout = count("/health");
+    test.mock.timers.tick(90_000);
+    await flush();
+    assert.equal(count("/v1/keys"), keysAfterLogout);
+    assert.equal(count("/health"), healthAfterLogout);
+    assert.equal(controller.getSnapshot().serverReachable, null);
+  } finally {
+    controller.dispose();
+    test.mock.timers.reset();
   }
 });

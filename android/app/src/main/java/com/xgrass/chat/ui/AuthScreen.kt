@@ -101,6 +101,14 @@ fun AuthContent(
             }
         } else {
             Text(account.user!!.email, color = c.muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (account.serverReachable != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (account.serverReachable == true) "Server 可达" else "无法连接 Server",
+                    color = if (account.serverReachable == true) c.muted else c.danger,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Text("节点 API Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
             Spacer(Modifier.height(4.dp))

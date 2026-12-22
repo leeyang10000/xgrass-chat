@@ -88,6 +88,9 @@ export interface DesktopSessionState {
   keys: ClaimedKey[];
   keysLoading: boolean;
   keysError: string | null;
+  serverReachable: boolean | null;
+  serverHealthAt: number | null;
+  serverHealthError: string | null;
   lastDeviceId: string | null;
   target: SessionTarget | null;
   error: string | null;
@@ -112,6 +115,9 @@ function initialState(): DesktopSessionState {
     keys: [],
     keysLoading: false,
     keysError: null,
+    serverReachable: null,
+    serverHealthAt: null,
+    serverHealthError: null,
     lastDeviceId: null,
     target: null,
     error: null,
@@ -127,6 +133,21 @@ function initialState(): DesktopSessionState {
 function releaseFlag(): boolean {
   const env = (import.meta as unknown as { env?: { PROD?: boolean } }).env;
   return Boolean(env?.PROD);
+}
+
+const POLL_INTERVAL_MS = 30_000;
+
+function pollBackoffMs(attempt: number): number {
+  return Math.min(POLL_INTERVAL_MS, 2_000 * 2 ** Math.max(0, Math.min(attempt - 1, 4)));
+}
+
+function documentHidden(): boolean {
+  return typeof document !== "undefined" && Boolean(document.hidden);
+}
+
+function healthErrorText(error: unknown): string {
+  if (error instanceof ServerClientError) return error.message;
+  return describeServerError(error);
 }
 
 function diagFailure(error: unknown): {
@@ -283,12 +304,174 @@ export class DesktopSessionController {
   private localAutoAttempted = false;
   private disposed = false;
   private diagOp = "session";
+  private pollersEpoch: number | null = null;
+  private healthTimer: ReturnType<typeof setTimeout> | null = null;
+  private keysTimer: ReturnType<typeof setTimeout> | null = null;
+  private healthInFlight = false;
+  private healthAttempt = 0;
+  private keysAttempt = 0;
+  private visibilityHandler: (() => void) | null = null;
 
   constructor() {
     if (desktop.isTauri) {
       this.sidecarUnsubscribe = subscribeSidecarConnectionState((state) => {
         this.maybeConnectLocalWhenSidecarReady(state);
       });
+    }
+    if (
+      typeof document !== "undefined" &&
+      typeof document.addEventListener === "function"
+    ) {
+      this.visibilityHandler = () => {
+        if (this.disposed) return;
+        if (documentHidden()) {
+          this.clearPollTimers();
+          return;
+        }
+        if (!this.state.hasSession) return;
+        if (this.pollersEpoch !== this.epoch) {
+          this.ensurePollers();
+          return;
+        }
+        this.triggerImmediatePolls();
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
+    }
+  }
+
+  private clearPollTimers(): void {
+    if (this.healthTimer !== null) {
+      clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
+    if (this.keysTimer !== null) {
+      clearTimeout(this.keysTimer);
+      this.keysTimer = null;
+    }
+  }
+
+  private stopPollers(): void {
+    this.clearPollTimers();
+    this.pollersEpoch = null;
+    this.healthAttempt = 0;
+    this.keysAttempt = 0;
+  }
+
+  private ensurePollers(): void {
+    if (this.disposed || !this.state.hasSession || !this.state.user) {
+      this.stopPollers();
+      return;
+    }
+    if (
+      this.pollersEpoch === this.epoch &&
+      (this.healthTimer !== null || this.keysTimer !== null)
+    ) {
+      return;
+    }
+    if (this.pollersEpoch === this.epoch && documentHidden()) return;
+    this.stopPollers();
+    this.pollersEpoch = this.epoch;
+    if (documentHidden()) return;
+    void this.runHealthPoll();
+    this.scheduleHealth(POLL_INTERVAL_MS);
+    this.scheduleKeys(POLL_INTERVAL_MS);
+  }
+
+  private scheduleHealth(delayMs: number): void {
+    if (this.healthTimer !== null) clearTimeout(this.healthTimer);
+    this.healthTimer = setTimeout(() => {
+      this.healthTimer = null;
+      void this.runHealthPoll();
+    }, delayMs);
+    (this.healthTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private scheduleKeys(delayMs: number): void {
+    if (this.keysTimer !== null) clearTimeout(this.keysTimer);
+    this.keysTimer = setTimeout(() => {
+      this.keysTimer = null;
+      void this.runKeysPoll();
+    }, delayMs);
+    (this.keysTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private triggerImmediatePolls(): void {
+    if (this.healthTimer !== null) {
+      clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
+    if (this.keysTimer !== null) {
+      clearTimeout(this.keysTimer);
+      this.keysTimer = null;
+    }
+    void this.runHealthPoll();
+    void this.runKeysPoll();
+  }
+
+  private async runHealthPoll(): Promise<void> {
+    const epoch = this.pollersEpoch;
+    if (epoch === null || epoch !== this.epoch || !this.state.hasSession || this.disposed) {
+      return;
+    }
+    if (documentHidden()) {
+      return;
+    }
+    if (this.healthInFlight) {
+      this.scheduleHealth(POLL_INTERVAL_MS);
+      return;
+    }
+    this.healthInFlight = true;
+    try {
+      const client = new ServerClient({
+        baseUrl: desktop.isTauri ? this.state.serverUrl : "",
+        useCookies: false,
+      });
+      const result = await client.health();
+      if (epoch !== this.epoch || !this.state.hasSession) return;
+      this.healthAttempt = 0;
+      this.setState({
+        serverReachable: true,
+        serverHealthAt: Date.now(),
+        serverHealthError: null,
+      });
+      void result;
+      if (this.pollersEpoch === epoch) this.scheduleHealth(POLL_INTERVAL_MS);
+    } catch (error) {
+      if (epoch !== this.epoch || !this.state.hasSession) return;
+      this.healthAttempt = Math.min(this.healthAttempt + 1, 5);
+      this.setState({
+        serverReachable: false,
+        serverHealthAt: Date.now(),
+        serverHealthError: healthErrorText(error),
+      });
+      if (this.pollersEpoch === epoch) {
+        this.scheduleHealth(pollBackoffMs(this.healthAttempt));
+      }
+    } finally {
+      this.healthInFlight = false;
+    }
+  }
+
+  private async runKeysPoll(): Promise<void> {
+    const epoch = this.pollersEpoch;
+    if (epoch === null || epoch !== this.epoch || !this.state.hasSession || this.disposed) {
+      return;
+    }
+    if (documentHidden()) {
+      return;
+    }
+    if (this.state.keysLoading || !this.state.user) {
+      if (this.pollersEpoch === epoch) this.scheduleKeys(POLL_INTERVAL_MS);
+      return;
+    }
+    await this.refreshKeys();
+    if (epoch !== this.epoch || !this.state.hasSession) return;
+    if (this.state.keysError) {
+      this.keysAttempt = Math.min(this.keysAttempt + 1, 5);
+      if (this.pollersEpoch === epoch) this.scheduleKeys(pollBackoffMs(this.keysAttempt));
+    } else {
+      this.keysAttempt = 0;
+      if (this.pollersEpoch === epoch) this.scheduleKeys(POLL_INTERVAL_MS);
     }
   }
 
@@ -344,6 +527,7 @@ export class DesktopSessionController {
 
   private setState(patch: Partial<DesktopSessionState>): void {
     this.state = { ...this.state, ...patch };
+    this.ensurePollers();
     if (this.disposed) return;
     for (const listener of Array.from(this.listeners)) {
       try {
@@ -357,6 +541,11 @@ export class DesktopSessionController {
   dispose(): void {
     this.disposed = true;
     this.epoch += 1;
+    this.stopPollers();
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+    }
+    this.visibilityHandler = null;
     this.sidecarUnsubscribe?.();
     this.sidecarUnsubscribe = null;
     this.listeners.clear();
@@ -1155,6 +1344,9 @@ export class DesktopSessionController {
         keys: [],
         keysLoading: false,
         keysError: null,
+        serverReachable: null,
+        serverHealthAt: null,
+        serverHealthError: null,
         lastDeviceId: null,
         target: null,
         error: null,
@@ -1212,6 +1404,7 @@ export class DesktopSessionController {
     this.localAutoAttempted = false;
     invalidateConnectionAttempts();
     this.setState({ busy: true });
+    this.stopPollers();
     try {
       await this.timeout(this.serverClient().logout(), 5000, "退出登录").catch(() => {});
     } finally {
@@ -1232,6 +1425,9 @@ export class DesktopSessionController {
         keys: [],
         keysLoading: false,
         keysError: null,
+        serverReachable: null,
+        serverHealthAt: null,
+        serverHealthError: null,
         lastDeviceId: null,
         target: null,
         error: null,
@@ -1336,6 +1532,9 @@ export class DesktopSessionController {
       keys: [],
       keysLoading: false,
       keysError: null,
+      serverReachable: null,
+      serverHealthAt: null,
+      serverHealthError: null,
       lastDeviceId: null,
       target: null,
       error: null,
@@ -1628,6 +1827,9 @@ export class DesktopSessionController {
       keys: [],
       keysLoading: false,
       keysError: null,
+      serverReachable: null,
+      serverHealthAt: null,
+      serverHealthError: null,
       lastDeviceId: null,
       target: null,
       error: null,

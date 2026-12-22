@@ -423,6 +423,70 @@ export class ServerClient {
     return this.request<ServerMeResponse>("/v1/auth/me");
   }
 
+  /**
+   * Unauthenticated liveness probe (`GET /health`). Never sends Authorization
+   * or cookies, never follows redirects, and times out after 5 seconds.
+   */
+  async health(): Promise<{ ok: true; latencyMs: number }> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    (timeout as unknown as { unref?: () => void }).unref?.();
+    const started = Date.now();
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}/health`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "omit",
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch (failure) {
+      if (controller.signal.aborted) {
+        throw new ServerClientError("连接 Server 超时", {
+          code: "timeout",
+          network: true,
+        });
+      }
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      throw new ServerClientError(`无法连接到 Server：${detail}`, {
+        code: "network_error",
+        network: true,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+    let text = "";
+    try {
+      text = await response.text();
+    } catch {
+      text = "";
+    }
+    if (response.status !== 200) {
+      throw new ServerClientError(`Server 健康检查返回 HTTP ${response.status}`, {
+        status: response.status,
+        code: `http_${response.status}`,
+      });
+    }
+    let payload: unknown = null;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = null;
+    }
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      (payload as Record<string, unknown>).ok !== true
+    ) {
+      throw new ServerClientError("Server 健康检查响应无效", {
+        status: 200,
+        code: "invalid_health_response",
+      });
+    }
+    return { ok: true, latencyMs: Math.max(0, Date.now() - started) };
+  }
+
   async listTokens(): Promise<TokenListResponse> {
     return this.request<TokenListResponse>("/v1/auth/tokens");
   }
@@ -524,6 +588,9 @@ export interface NodeStatusResponse {
   last_synced_revision: number | null;
   last_sync_at: string | null;
   last_sync_error: string | null;
+  last_health_ok?: boolean | null;
+  last_health_at?: string | null;
+  last_health_error?: string | null;
   lan_enabled: boolean;
   tls: boolean;
   relay: NodeRelayStatus;
@@ -538,4 +605,10 @@ export interface NodeRelayStatus {
   last_connected_at?: string | null;
   retry_at?: string | null;
   managed_by_env: boolean;
+}
+
+export interface NodeTestServerResponse {
+  ok: boolean;
+  latency_ms: number;
+  error?: string | null;
 }
