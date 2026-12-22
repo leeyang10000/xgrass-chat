@@ -61,7 +61,7 @@ class AppContainer(private val application: Application) {
         }
         previewRepository = PreviewRepository(application, store, nodeManager)
         chatController = ChatController(nodeManager, store)
-        lanDiscovery = LanDiscoveryManager(application, store)
+        lanDiscovery = LanDiscoveryManager(application)
         connections = ConnectionController(store, nodeManager, previewRepository, lanDiscovery)
         settingsRepository = SettingsRepository(nodeManager)
         taskRepository = TaskRepository(nodeManager)

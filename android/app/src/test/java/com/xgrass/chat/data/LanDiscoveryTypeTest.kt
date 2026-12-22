@@ -26,6 +26,25 @@ class LanDiscoveryTypeTest {
     }
 
     @Test
+    fun matchesOneLeadingDotAndOptionalTrailingDots() {
+        assertTrue(matchesNsdServiceType("._xgrass-harness._tcp."))
+        assertTrue(matchesNsdServiceType("._xgrass-harness._tcp.local."))
+        assertTrue(matchesNsdServiceType("_xgrass-harness._tcp.."))
+        assertTrue(matchesNsdServiceType("_xgrass-harness._tcp.local", expected = "._xgrass-harness._tcp.local."))
+        assertFalse(matchesNsdServiceType(".._xgrass-harness._tcp."))
+    }
+
+    @Test
+    fun rejectsExtraDomainsAndOtherProtocols() {
+        assertFalse(matchesNsdServiceType("_xgrass-harness._tcp.example.local."))
+        assertFalse(matchesNsdServiceType("_xgrass-harness._tcp.local.local"))
+        assertFalse(matchesNsdServiceType("_xgrass-harness._tcp.example."))
+        assertFalse(matchesNsdServiceType("_xgrass-harness._tcp.local.evil"))
+        assertFalse(matchesNsdServiceType("local"))
+        assertFalse(matchesNsdServiceType("."))
+    }
+
+    @Test
     fun matchesCaseInsensitively() {
         assertTrue(matchesNsdServiceType("_XGRASS-HARNESS._TCP.LOCAL."))
         assertTrue(matchesNsdServiceType("_Xgrass-Harness._Tcp."))

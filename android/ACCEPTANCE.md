@@ -70,3 +70,37 @@
 - 未搭建真实局域网 Wi-Fi mDNS 与隔离证书环境；JVM 测试仅覆盖严格 Origin 校验、契约解析与本地逻辑。
 - 真实跨网络 Android → 原生中继 → Host 的聊天/SSE/附件/Apps 与撤销断流需在具备两台节点与隔离 CA 的环境按 `docs/release-acceptance.md` 第 5 节执行；当前客户端已实现 Access 票据链路但未做真机端到端验收。
 - 未收集/打印任何真实账号密码、节点 key、会话票据或 Cookie；测试样例全部为虚构值。
+
+## 2026-12-22 Android 局域网发现修复
+
+工作树实现：统一 NSD 启动入口、按 `Network` 身份识别切网、解析队列 4s 超时 + 1 次 500ms 重试、服务类型兼容前导点、Debug `XgrassLan` 分阶段日志、模拟器本机探测结果经 `mergeLanDiscoveryRows` 保留、连接页 8s 后按证据提示且不停止监听。未改 Host 发布端（本机无正在运行的 `xgrass-harness`，未证实 mDNS 地址错误）。
+
+### 构建
+
+环境：Windows，`JAVA_HOME=C:\Program Files\Android\Android Studio\jbr`。
+
+| 命令 | 结果 |
+|---|---|
+| `cd android && .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | 通过：149 个单元测试，0 failed；lint `0 errors, 53 warnings, 8 hints`；Debug APK `app/build/outputs/apk/debug/app-debug.apk` |
+| 局域网发现纯逻辑 | `LanDiscoveryCoreTest` 14 passed（启动门闩、切网身份、解析超时/去重/丢失/会话作废、8s 提示、模拟器行合并）；`LanDiscoveryTypeTest` 含前导点；`EmulatorHostProbeTest` 含映射/服务/响应分类；`LanRegistryTest` 含 5s 宽限与冲突 |
+
+### 设备与场景
+
+adb 可见：真机 `R87HPB6PEUHIMJDU`（Redmi 22041211AC，Android 14 / API 34）；模拟器 `emulator-5554`（sdk_gphone64_x86_64）。两台均已安装 `com.xgrass.chat`。本机 **无** `xgrass-harness` 进程，模拟器 **无** `adb reverse` 映射。
+
+| 场景 | 结果 |
+|---|---|
+| JVM：类型匹配、解析队列、切网、空状态、模拟器探测分类 | 通过 |
+| 真机：同一局域网发现并连接已发布的 LAN+TLS 节点（冷启动/刷新/退后台） | **未验证**：节点未在本机发布 |
+| 真机：拒权、断网恢复、Wi-Fi A→B、迟到节点、关闭节点宽限 | **未验证** |
+| 模拟器：无映射 / 有效映射 / 桌面重启后重新映射 / NSD 与本机探测顺序 | **未验证**：无 Harness、无 reverse |
+| Debug `XgrassLan` 首个失败阶段对照 | **未采集**（未安装本轮 APK 到前台扫描） |
+| Host mDNS 实际通告地址 | **未验证**；仍依赖 `enable_addr_auto`，通配绑定时传入 `127.0.0.1` |
+
+### 最小复测步骤
+
+1. 桌面端以 LAN + TLS 启动节点，确认日志无 `mDNS publication skipped`。
+2. 安装本轮 Debug APK。真机与节点同一 Wi-Fi，授予「附近设备」，打开「其他连接方式 → 局域网」；`adb -s <真机> logcat -s XgrassLan` 应出现 `discovery_started`，随后 `resolve_accepted` 且列表可连接。
+3. 连续刷新、退后台再返回、切换 Wi-Fi 后旧节点不得复活。
+4. 关闭节点后约 5s 宽限，页面不得永久显示「正在扫描」；无节点时 8s 后应说明未收到广播或解析失败。
+5. 模拟器：`npm run android:reverse` 后刷新应出现「本机 Harness（模拟器）」；去掉映射后提示运行 reverse。Release 包不得走明文本机探测。

@@ -56,7 +56,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 
 ### 独立「局域网」分组（仅 Android）
 
-- 进入连接面板即启动 Android NSD / mDNS 持续发现 Host 广播的 `_xgrass-harness._tcp.local.`；Android NSD 只能浏览 `_xgrass-harness._tcp.`（不能带 `.local.`，系统会补 `.local`），回调里的 `_xgrass-harness._tcp.local.` 等大小写/末尾点/可选 `.local` 变体由类型归一化匹配；监听发现/解析/丢失，按设备增量更新，不清空整表。
+- 进入连接面板即启动 Android NSD / mDNS 持续发现 Host 广播的 `_xgrass-harness._tcp.local.`；Android NSD 只能浏览 `_xgrass-harness._tcp.`（不能带 `.local.`，系统会补 `.local`），回调里的 `._xgrass-harness._tcp.` / `_xgrass-harness._tcp.local.` 等大小写、前导点、末尾点、可选 `.local` 变体由类型归一化匹配；监听发现/解析/丢失，按设备增量更新，不清空整表。系统确认启动前界面显示「正在启动」；约 8 秒仍无在线节点时改为说明未收到广播、类型不匹配或解析失败，并继续监听。
 - Android 13+ 需要「附近设备」权限（`NEARBY_WIFI_DEVICES`，声明 `usesPermissionFlags="neverForLocation"`，不用于位置）：打开连接面板先请求权限，授权后才启动 NSD；拒绝显示 `permissionDenied` 提示且不启动 NSD、不按错误 0 空转重试。点刷新时若未授权则重新请求权限，仅在已授权后重启 browse。
 - 停止旧 discovery 后等待其 `onDiscoveryStopped` / `onStartDiscoveryFailed` 再开始下一轮；`FAILURE_ALREADY_ACTIVE`（3）会停掉旧会话后短延迟重试，不当作致命错误。
 - 节点丢失后保留 5 秒宽限；期间重新发现会取消移除。已记住设备在 5 秒后显示「未发现 · 已记住」但不删除 Key；当前已连接节点以实际通信状态为准。

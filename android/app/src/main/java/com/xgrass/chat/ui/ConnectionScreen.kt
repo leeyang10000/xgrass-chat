@@ -3,6 +3,7 @@ package com.xgrass.chat.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -70,18 +71,22 @@ import com.xgrass.chat.data.AccountDeviceSelector
 import com.xgrass.chat.data.ClaimedKey
 import com.xgrass.chat.data.ConnectOutcome
 import com.xgrass.chat.data.ConnectionUiState
+import com.xgrass.chat.data.LAN_NOTICE_WAIT_MS
 import com.xgrass.chat.data.LanBinding
 import com.xgrass.chat.data.LanConnectTarget
-import com.xgrass.chat.data.LanDiscoveryState
+import com.xgrass.chat.data.LanDiscoveryNotice
 import com.xgrass.chat.data.LanRow
+import com.xgrass.chat.data.LanNoticeKind
 import com.xgrass.chat.data.ManualNode
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.isEmulatorDevice
 import com.xgrass.chat.data.lanOrigin
+import com.xgrass.chat.data.resolveLanDiscoveryNotice
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private data class LanDialogState(
@@ -892,6 +897,29 @@ private fun OtherConnectionsScreen(
     var panelStarted by remember {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
+    var noticeNowMs by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+
+    LaunchedEffect(
+        discovery.started,
+        discovery.waitingSinceMs,
+        discovery.discoveryConfirmed,
+        discovery.permissionDenied,
+        discovery.networkAvailable,
+        discovery.emulatorNetwork,
+    ) {
+        noticeNowMs = SystemClock.elapsedRealtime()
+        val since = discovery.waitingSinceMs
+        if (discovery.started && since != null && !discovery.emulatorNetwork &&
+            discovery.networkAvailable && !discovery.permissionDenied &&
+            noticeNowMs - since < LAN_NOTICE_WAIT_MS
+        ) {
+            while (true) {
+                delay(500)
+                noticeNowMs = SystemClock.elapsedRealtime()
+                if (noticeNowMs - since >= LAN_NOTICE_WAIT_MS) break
+            }
+        }
+    }
 
     LaunchedEffect(connection.error) {
         val message = connection.error ?: return@LaunchedEffect
@@ -1162,6 +1190,15 @@ private fun OtherConnectionsScreen(
         }
     }
 
+    val hasOnlineRows = rows.any { it.present }
+    val hasRememberedRows = rows.any { !it.present && it.binding != null }
+    val lanNotice = resolveLanDiscoveryNotice(
+        state = discovery,
+        nowMs = noticeNowMs,
+        hasOnlineRows = hasOnlineRows,
+        hasRememberedRows = hasRememberedRows,
+    )
+
     Box(Modifier.fillMaxSize().background(c.bg)) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding().padding(horizontal = 16.dp),
@@ -1219,13 +1256,15 @@ private fun OtherConnectionsScreen(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }
-            DiscoveryNotice(discovery, onRefresh = { refreshLanScanOrRequestPermission() })
+            DiscoveryNotice(lanNotice, onRefresh = { refreshLanScanOrRequestPermission() })
             if (rows.isEmpty()) {
-                Text(
-                    if (discovery.started && discovery.scanning) "正在扫描局域网设备…" else "暂无设备",
-                    color = c.muted, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                )
+                if (lanNotice == null) {
+                    Text(
+                        "暂无设备",
+                        color = c.muted, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                    )
+                }
             } else {
                 Column(Modifier.fillMaxWidth()) {
                     for (row in rows) {
@@ -1493,31 +1532,27 @@ private fun SectionHeader(
 }
 
 @Composable
-private fun DiscoveryNotice(state: LanDiscoveryState, onRefresh: () -> Unit) {
+private fun DiscoveryNotice(notice: LanDiscoveryNotice?, onRefresh: () -> Unit) {
     val c = LocalXColors.current
-    when {
-        state.started && state.permissionDenied && !state.emulatorNetwork -> ErrorBanner("缺少「附近设备」权限，无法扫描附近节点。请授予附近设备权限后点刷新。")
-        state.started && state.error != null -> Text(
-            "${state.error}。将自动重试（退避最长 30 秒）。",
-            color = c.danger, style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).clickable { onRefresh() },
-        )
-        state.started && !state.networkAvailable && !state.emulatorNetwork -> Text(
-            "当前没有可用的局域网（${state.networkLabel.ifEmpty { "未连接 Wi-Fi / 以太网" }}）。连接 Wi-Fi 后会自动重新发现。",
-            color = c.muted, style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        state.started && state.emulatorNetwork && state.rows.none { it.present } -> Text(
-            "模拟器无法通过 mDNS 发现电脑。桌面端使用动态端口，Windows 请在项目根目录运行 npm run android:reverse 后刷新。也可手填 http://10.0.2.2:实际端口。",
-            color = c.muted, style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        state.started && state.everResolved && state.rows.none { it.present } -> Text(
-            "暂无设备（保留已记住设备）。",
-            color = c.muted, style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+    if (notice == null) return
+    if (notice.kind == LanNoticeKind.PERMISSION_DENIED) {
+        ErrorBanner(notice.text)
+        return
     }
+    Text(
+        notice.text,
+        color = if (notice.isError) c.danger else c.muted,
+        style = MaterialTheme.typography.bodySmall,
+        modifier = Modifier
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .then(
+                if (notice.kind == LanNoticeKind.DISCOVERY_ERROR) {
+                    Modifier.clickable { onRefresh() }
+                } else {
+                    Modifier
+                },
+            ),
+    )
 }
 
 @Composable

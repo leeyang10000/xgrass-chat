@@ -81,4 +81,23 @@ class LanRegistryTest {
         registry.onResolved("h_3", "新网络节点", "1.0", "10.0.0.4", 3443)
         assertEquals(listOf("h_3"), registry.snapshot().map { it.harnessId })
     }
+
+    @Test
+    fun sameTargetRefreshKeepsSingleRowAndRevivesLostRow() {
+        val registry = LanRegistry()
+        registry.onResolved("h_1", "书房电脑", "1.0", "192.168.1.8", 3443)
+        registry.onResolved("h_1", "书房电脑-新名", "1.1", "192.168.1.8", 3443)
+        assertEquals(1, registry.snapshot().size)
+        val updated = registry.snapshot().single()
+        assertEquals("书房电脑-新名", updated.name)
+        assertEquals("1.1", updated.version)
+        assertEquals(true, updated.present)
+
+        registry.onLost("h_1", now = 1000)
+        assertEquals(false, registry.snapshot().single().present)
+        registry.onResolved("h_1", "书房电脑", "1.1", "192.168.1.8", 3443)
+        val revived = registry.snapshot().single()
+        assertEquals(true, revived.present)
+        assertNull(revived.lostAt)
+    }
 }

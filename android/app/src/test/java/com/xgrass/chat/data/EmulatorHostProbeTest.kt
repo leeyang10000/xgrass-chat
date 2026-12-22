@@ -82,4 +82,65 @@ class EmulatorHostProbeTest {
         assertNull(emulatorHostLanRow("https://10.0.2.2:3000"))
         assertNull(emulatorHostLanRow("http://192.168.1.8:3000"))
     }
+
+    @Test
+    fun probeResponseRequiresHarnessChallengeForUnauthorized() {
+        assertTrue(looksLikeHarnessProbeResponse(401, "Bearer realm=\"xgrass-harness\""))
+        assertTrue(looksLikeHarnessProbeResponse(401, "bearer realm=\"XGRASS-HARNESS\""))
+        assertFalse(looksLikeHarnessProbeResponse(401, null))
+        assertFalse(looksLikeHarnessProbeResponse(401, "Basic realm=\"other\""))
+        assertFalse(looksLikeHarnessProbeResponse(200, null))
+        assertFalse(looksLikeHarnessProbeResponse(404, null))
+        assertTrue(looksLikeHarnessProbeResponse(403, null))
+    }
+
+    @Test
+    fun probeClassificationDistinguishesMappingServiceAndResponse() {
+        val adb = emulatorHostProbeOrigins()[0]
+        val alias = emulatorHostProbeOrigins()[1]
+        assertEquals("adb_reverse", emulatorProbeOriginKind(adb))
+        assertEquals("host_alias", emulatorProbeOriginKind(alias))
+
+        assertEquals(
+            EmulatorProbeStatus.CONNECTED,
+            classifyEmulatorProbe(listOf(EmulatorProbeAttempt(adb, EmulatorAttemptKind.SUCCESS, 401))).status,
+        )
+        val fallback = classifyEmulatorProbe(
+            listOf(
+                EmulatorProbeAttempt(adb, EmulatorAttemptKind.CONNECTION_REFUSED),
+                EmulatorProbeAttempt(alias, EmulatorAttemptKind.SUCCESS, 401),
+            ),
+        )
+        assertEquals(EmulatorProbeStatus.CONNECTED, fallback.status)
+        assertEquals(alias, fallback.origin)
+
+        assertEquals(
+            EmulatorProbeStatus.MAPPING_MISSING,
+            classifyEmulatorProbe(
+                listOf(
+                    EmulatorProbeAttempt(adb, EmulatorAttemptKind.CONNECTION_REFUSED),
+                    EmulatorProbeAttempt(alias, EmulatorAttemptKind.CONNECTION_REFUSED),
+                ),
+            ).status,
+        )
+        assertEquals(
+            EmulatorProbeStatus.SERVICE_UNAVAILABLE,
+            classifyEmulatorProbe(
+                listOf(
+                    EmulatorProbeAttempt(adb, EmulatorAttemptKind.IO_ERROR),
+                    EmulatorProbeAttempt(alias, EmulatorAttemptKind.CONNECTION_REFUSED),
+                ),
+            ).status,
+        )
+        assertEquals(
+            EmulatorProbeStatus.RESPONSE_MISMATCH,
+            classifyEmulatorProbe(
+                listOf(EmulatorProbeAttempt(adb, EmulatorAttemptKind.RESPONSE_MISMATCH, 200)),
+            ).status,
+        )
+        assertEquals(
+            EmulatorProbeStatus.UNKNOWN,
+            classifyEmulatorProbe(emptyList()).status,
+        )
+    }
 }
