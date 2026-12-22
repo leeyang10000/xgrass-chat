@@ -928,6 +928,17 @@ impl HarnessStore {
     /// Update only the friendly machine name reported during sync. Enrollment
     /// credentials and relay state are left untouched. The snapshot digest on
     /// the server includes this name, so a real change must bump `revision`.
+    /// Fill an empty or legacy placeholder machine name with the computer name.
+    /// Custom names are left untouched.
+    pub fn ensure_default_harness_name(&self) -> Result<String, String> {
+        let current = self.sync_config()?.harness_name;
+        let effective = effective_harness_name(current.as_deref());
+        if current.as_deref() == Some(effective.as_str()) {
+            return Ok(effective);
+        }
+        self.set_harness_name(&effective)
+    }
+
     pub fn set_harness_name(&self, name: &str) -> Result<String, String> {
         let name = normalize_harness_name(name)?;
         let mut conn = self
@@ -993,7 +1004,7 @@ impl HarnessStore {
             "harness_id": self.harness_id()?,
             "revision": self.revision()?,
             "server_url": cfg.server_url,
-            "harness_name": cfg.harness_name,
+            "harness_name": effective_harness_name(cfg.harness_name.as_deref()),
             "enrolled_at": cfg.enrolled_at,
             "enrolled": cfg.device_credential.is_some(),
             "last_synced_revision": cfg.last_synced_revision,
@@ -1020,6 +1031,78 @@ fn bump_revision_tx(conn: &Connection) -> Result<i64, String> {
         |row| row.get(0),
     )
     .map_err(|error| format!("read harness revision: {error}"))
+}
+
+const LEGACY_DEFAULT_HARNESS_NAME: &str = "Xgrass Node";
+
+/// Computer name used when the user has not set a machine name.
+pub fn default_harness_name() -> String {
+    match normalize_harness_name(&os_hostname()) {
+        Ok(name) => name,
+        Err(_) => LEGACY_DEFAULT_HARNESS_NAME.to_string(),
+    }
+}
+
+pub fn is_placeholder_harness_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case(LEGACY_DEFAULT_HARNESS_NAME)
+}
+
+pub fn effective_harness_name(stored: Option<&str>) -> String {
+    stored
+        .map(str::trim)
+        .filter(|value| !is_placeholder_harness_name(value))
+        .map(str::to_string)
+        .unwrap_or_else(default_harness_name)
+}
+
+fn os_hostname() -> String {
+    sanitize_os_hostname(&read_os_hostname().unwrap_or_default())
+}
+
+fn sanitize_os_hostname(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    let without_local = trimmed
+        .strip_suffix(".local")
+        .or_else(|| trimmed.strip_suffix(".LOCAL"))
+        .unwrap_or(trimmed);
+    without_local.trim().to_string()
+}
+
+fn read_os_hostname() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+    #[cfg(unix)]
+    {
+        std::env::var("HOSTNAME")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(unix_gethostname)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn unix_gethostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..len].to_vec())
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn normalize_harness_name(name: &str) -> Result<String, String> {
@@ -1309,7 +1392,9 @@ mod tests {
         store
             .save_enrollment("http://127.0.0.1:3100", "xgd_test_credential", "Old Name")
             .unwrap();
-        store.set_relay_desired(true, "http://127.0.0.1:3100", "h_test", Some(true)).unwrap();
+        store
+            .set_relay_desired(true, "http://127.0.0.1:3100", "h_test", Some(true))
+            .unwrap();
 
         for invalid in ["", "   ", "bad\nname"] {
             assert!(store
@@ -1326,12 +1411,54 @@ mod tests {
         let config = store.sync_config().unwrap();
         assert_eq!(config.harness_name.as_deref(), Some("New Name"));
         assert_eq!(config.server_url.as_deref(), Some("http://127.0.0.1:3100"));
-        assert_eq!(config.device_credential.as_deref(), Some("xgd_test_credential"));
+        assert_eq!(
+            config.device_credential.as_deref(),
+            Some("xgd_test_credential")
+        );
         assert!(config.relay_enabled);
         assert_eq!(config.relay_pending_enabled, Some(true));
         assert_eq!(
             store.sync_status_view().unwrap()["harness_name"],
             "New Name"
+        );
+    }
+
+    #[test]
+    fn default_harness_name_uses_computer_name() {
+        let name = default_harness_name();
+        assert!(!name.is_empty());
+        assert!(name.chars().count() <= 80);
+        assert!(!is_placeholder_harness_name("Office"));
+        assert!(is_placeholder_harness_name(""));
+        assert!(is_placeholder_harness_name("  Xgrass Node  "));
+        assert_eq!(effective_harness_name(Some("Office")), "Office");
+        assert_eq!(effective_harness_name(Some("Xgrass Node")), name);
+        assert_eq!(sanitize_os_hostname(" MacBook-Pro.local. "), "MacBook-Pro");
+    }
+
+    #[test]
+    fn ensure_default_harness_name_fills_placeholder_and_keeps_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let hostname = default_harness_name();
+        assert_eq!(store.ensure_default_harness_name().unwrap(), hostname);
+        assert_eq!(
+            store.sync_config().unwrap().harness_name.as_deref(),
+            Some(hostname.as_str())
+        );
+
+        store.set_harness_name("Xgrass Node").unwrap();
+        assert_eq!(store.ensure_default_harness_name().unwrap(), hostname);
+        assert_eq!(
+            store.sync_config().unwrap().harness_name.as_deref(),
+            Some(hostname.as_str())
+        );
+
+        assert_eq!(store.set_harness_name("Office").unwrap(), "Office");
+        assert_eq!(store.ensure_default_harness_name().unwrap(), "Office");
+        assert_eq!(
+            store.sync_config().unwrap().harness_name.as_deref(),
+            Some("Office")
         );
     }
 

@@ -30,6 +30,7 @@ import {
   isMultiInstanceApp,
   localizedAppText,
   mergeAppMessages,
+  normalizeAppListPayload,
   normalizeAppMessages,
   normalizeAppSplitRatio,
   parseTasksOpenPreviewPayload,
@@ -152,7 +153,25 @@ test("launchpad fixture lists release and dev apps with DEV badge, search and ca
   assert.equal(appEmojiIcon("ui/icon.png"), null);
   assert.equal(appEmojiIcon("https://example"), null);
 
+  assert.deepEqual(normalizeAppListPayload(null), { apps: [], diagnostics: [] });
+  assert.deepEqual(normalizeAppListPayload(undefined), {
+    apps: [],
+    diagnostics: [],
+  });
+  assert.deepEqual(normalizeAppListPayload({}), { apps: [], diagnostics: [] });
+  assert.deepEqual(normalizeAppListPayload({ apps: null, diagnostics: null }), {
+    apps: [],
+    diagnostics: [],
+  });
+
   let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: null as never,
+  });
+  assert.deepEqual(state.apps, []);
+  assert.deepEqual(state.diagnostics, []);
+
+  state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
     type: "list",
     payload: fixture,
   });

@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use xgrass_relay_protocol::PROTOCOL;
 
-use crate::keys::HarnessStore;
+use crate::keys::{effective_harness_name, HarnessStore};
 use crate::relay::manager::{RelayManager, ServerRelayInfo};
 use crate::state::HostState;
 
@@ -198,9 +198,7 @@ fn response_error_message(text: &str, status: reqwest::StatusCode) -> String {
 }
 
 fn resolve_harness_name(name: Option<String>) -> String {
-    name.map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "Xgrass Node".to_string())
+    effective_harness_name(name.as_deref())
 }
 
 async fn harness_login_and_sync(
@@ -282,10 +280,7 @@ pub async fn login_with_store_inner(
         }
         let _ =
             sync_with_store_triggered(store, &server_url, SYNC_TIMEOUT, SyncTrigger::Login).await?;
-        let harness_name = config
-            .harness_name
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "Xgrass Node".to_string());
+        let harness_name = effective_harness_name(config.harness_name.as_deref());
         let _ = std::env::remove_var("XGRASS_LOGIN_PASSWORD");
         return Ok(json!({
             "harness_id": harness_id,
@@ -383,10 +378,7 @@ pub async fn login_with_session_token(
         }
         let _ =
             sync_with_store_triggered(store, &server_url, SYNC_TIMEOUT, SyncTrigger::Login).await?;
-        let harness_name = config
-            .harness_name
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "Xgrass Node".to_string());
+        let harness_name = effective_harness_name(config.harness_name.as_deref());
         return Ok(json!({
             "harness_id": harness_id,
             "harness_name": harness_name,
@@ -425,10 +417,7 @@ pub async fn enroll_with_store(
         return Err("enrollment code is required".into());
     }
     let harness_id = store.harness_id()?;
-    let harness_name = name
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "Xgrass Node".to_string());
+    let harness_name = resolve_harness_name(name);
     let client = http_client(ENROLL_TIMEOUT)?;
     let url = format!("{server_url}/v1/harness/enroll");
     let response = client
@@ -660,11 +649,7 @@ async fn sync_with_store_triggered(
     };
     let (mut revision, keys) = store.sync_snapshot()?;
     let harness_id = store.harness_id()?;
-    let name = config
-        .harness_name
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "Xgrass Node".to_string());
+    let name = effective_harness_name(config.harness_name.as_deref());
     let local_enabled = config.relay_enabled || crate::relay::RelayManager::env_relay_enabled();
     let client =
         http_client(timeout).map_err(|_| diagnostic.failure("prepare", None, false, false))?;

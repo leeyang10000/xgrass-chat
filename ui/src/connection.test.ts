@@ -125,11 +125,11 @@ test("claimed key relay states stay honest without server status", () => {
   assert.equal(deviceDisplayName(keys[1], keys), "Home");
   assert.equal(deviceDisplayName({ harness_id: "h_old_999999", name: "Default" }, []), "Default");
   assert.equal(claimedKeyConnectionState({ relay_endpoint: null, relay_status: "ready" }), "connecting");
-  assert.equal(claimedKeyStatusCopy("disabled").zh, "远程未就绪");
-  assert.equal(claimedKeyStatusCopy("disabled").en, "Remote not ready");
+  assert.equal(claimedKeyStatusCopy("disabled").zh, "不在线");
+  assert.equal(claimedKeyStatusCopy("disabled").en, "Offline");
   assert.equal(claimedKeyStatusCopy("ready").zh, "可连接");
-  assert.equal(claimedKeyStatusCopy("connecting").zh, "建立中");
-  assert.equal(claimedKeyStatusCopy("offline").zh, "离线");
+  assert.equal(claimedKeyStatusCopy("connecting").zh, "连接中");
+  assert.equal(claimedKeyStatusCopy("offline").zh, "不在线");
   assert.equal(claimedKeyStatusCopy("unknown").zh, "暂无可用地址");
   assert.equal(deviceConnectErrorCopy("ok", false), null);
   assert.match(deviceConnectErrorCopy("暂无可用地址", true)?.zh ?? "", /本机请点带本机标记/);

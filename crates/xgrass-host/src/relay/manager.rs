@@ -859,9 +859,7 @@ fn should_ack_local_enable(info: &ServerRelayInfo) -> bool {
     if info.local_enabled == Some(false) {
         return true;
     }
-    info.status == "disabled"
-        && info.local_enabled != Some(true)
-        && info.reason_code.is_none()
+    info.status == "disabled" && info.local_enabled != Some(true) && info.reason_code.is_none()
 }
 
 /// Validate the Server-provided candidate node base against the locally
@@ -878,11 +876,7 @@ pub fn relay_status_json(view: &RelayStatusView) -> Value {
 mod tests {
     use super::*;
 
-    fn info(
-        status: &str,
-        reason: Option<&str>,
-        local_enabled: Option<bool>,
-    ) -> ServerRelayInfo {
+    fn info(status: &str, reason: Option<&str>, local_enabled: Option<bool>) -> ServerRelayInfo {
         ServerRelayInfo {
             protocol: Some(PROTOCOL.to_string()),
             status: status.to_string(),
@@ -895,14 +889,22 @@ mod tests {
 
     #[test]
     fn desktop_retries_put_when_server_has_label_but_local_disabled() {
-        assert!(should_ack_local_enable(&info("disabled", None, Some(false))));
+        assert!(should_ack_local_enable(&info(
+            "disabled",
+            None,
+            Some(false)
+        )));
         assert!(should_ack_local_enable(&info(
             "disabled",
             Some("remote_denied"),
             Some(false)
         )));
         assert!(should_ack_local_enable(&info("disabled", None, None)));
-        assert!(!should_ack_local_enable(&info("disabled", None, Some(true))));
+        assert!(!should_ack_local_enable(&info(
+            "disabled",
+            None,
+            Some(true)
+        )));
         assert!(!should_ack_local_enable(&info(
             "disabled",
             Some("remote_denied"),

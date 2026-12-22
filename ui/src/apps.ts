@@ -157,6 +157,16 @@ export function emptyAppList(): AppListPayload {
   return { apps: [], diagnostics: [] };
 }
 
+/** Host/relay may return 200 with an empty body (`null`) or a partial object. */
+export function normalizeAppListPayload(value: unknown): AppListPayload {
+  if (!value || typeof value !== "object") return emptyAppList();
+  const record = value as { apps?: unknown; diagnostics?: unknown };
+  return {
+    apps: Array.isArray(record.apps) ? record.apps : [],
+    diagnostics: Array.isArray(record.diagnostics) ? record.diagnostics : [],
+  };
+}
+
 export function upsertApps(
   apps: readonly AppSummary[],
   summary: AppSummary,
@@ -401,12 +411,12 @@ export function appPlatformReducer(
     case "reset":
       return { ...EMPTY_APP_PLATFORM_STATE, splitRatio: state.splitRatio };
     case "list": {
-      const apps = action.payload.apps ?? [];
-      const reconciled = reconcileOpen(state.open, state.selectedKey, apps);
+      const payload = normalizeAppListPayload(action.payload);
+      const reconciled = reconcileOpen(state.open, state.selectedKey, payload.apps);
       return {
         ...state,
-        apps,
-        diagnostics: action.payload.diagnostics ?? [],
+        apps: payload.apps,
+        diagnostics: payload.diagnostics,
         ...reconciled,
       };
     }

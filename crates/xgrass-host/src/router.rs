@@ -598,7 +598,10 @@ async fn node_name_update(
     match state.store.set_harness_name(&request.name) {
         Ok(harness_name) => {
             state.sync_notify.notify_one();
-            let mut response = (StatusCode::OK, Json(json!({ "harness_name": harness_name })))
+            let mut response = (
+                StatusCode::OK,
+                Json(json!({ "harness_name": harness_name })),
+            )
                 .into_response();
             no_store_headers(response.headers_mut());
             response

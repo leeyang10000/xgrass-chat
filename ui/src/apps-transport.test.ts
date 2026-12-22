@@ -220,3 +220,39 @@ test("configured node transport sends node bearer only, omits cookies and reject
     globalThis.fetch = original;
   }
 });
+
+test("appsList treats null or empty JSON as an empty catalog", async () => {
+  const original = globalThis.fetch;
+  const appsBodies: Array<null | ""> = [null, ""];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/api/meta")) {
+      return new Response(
+        JSON.stringify({
+          harness_id: "h_apps_empty",
+          protocol_version: 1,
+          capabilities: { apps: true, apps_remote: true },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    const body = appsBodies.shift() ?? "";
+    return new Response(body === "" ? "" : JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    await transport.configureNode({
+      origin: "http://127.0.0.1:4778",
+      token: "xg_apps_empty",
+      harnessId: "h_apps_empty",
+      local: true,
+    });
+    assert.deepEqual(await transport.appsList(), { apps: [], diagnostics: [] });
+    assert.deepEqual(await transport.appsList(), { apps: [], diagnostics: [] });
+  } finally {
+    transport.disconnectNode("test-cleanup");
+    globalThis.fetch = original;
+  }
+});

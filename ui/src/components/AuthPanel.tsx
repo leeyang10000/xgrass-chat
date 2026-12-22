@@ -37,7 +37,7 @@ import type {
 import type { NodeConnection } from "../connection";
 import { SettingsSwitch } from "./SettingsSwitch";
 
-const DEFAULT_HARNESS_NAME = "Xgrass Node";
+const FALLBACK_HARNESS_NAME = "Xgrass Node";
 
 type AuthDialog =
   | { kind: "add-key" }
@@ -89,7 +89,7 @@ export function AuthPanel({
   const [relayBusy, setRelayBusy] = useState(false);
 
   // Machine name state.
-  const [nameDraft, setNameDraft] = useState(DEFAULT_HARNESS_NAME);
+  const [nameDraft, setNameDraft] = useState("");
   const [nameBusy, setNameBusy] = useState(false);
   const nameBusyRef = useRef(false);
 
@@ -104,8 +104,8 @@ export function AuthPanel({
   identityRef.current = identityKey;
   const sameIdentity = (start: string) => identityRef.current === start;
 
-  const effectiveHarnessName = nodeStatus?.harness_name?.trim() || DEFAULT_HARNESS_NAME;
-  const nameDraftEffective = nameDraft.trim() || DEFAULT_HARNESS_NAME;
+  const effectiveHarnessName = nodeStatus?.harness_name?.trim() || FALLBACK_HARNESS_NAME;
+  const nameDraftEffective = nameDraft.trim() || effectiveHarnessName;
   const activeNodeKeys = nodeKeys.filter((key) => !key.revoked_at);
 
   useEffect(() => {
@@ -129,7 +129,7 @@ export function AuthPanel({
     setClaimBusy(false);
     setKeyBusy(false);
     setRelayBusy(false);
-    setNameDraft(DEFAULT_HARNESS_NAME);
+    setNameDraft("");
     setNameBusy(false);
     nameBusyRef.current = false;
   }, []);
@@ -470,23 +470,26 @@ export function AuthPanel({
     );
   };
 
-  const relayStatusText = (status: string | null | undefined, desired?: boolean) => {
+  const relayStatusText = (
+    status: string | null | undefined,
+    desired?: boolean,
+    connected?: boolean,
+  ) => {
+    if (connected) return L("已连接", "Connected");
     switch (status) {
       case "ready":
-        return L("可远程访问", "Ready");
+        return L("可连接", "Available");
       case "connecting":
         return L("连接中", "Connecting");
       case "offline":
-        return L("离线（等待重连）", "Offline (retrying)");
+      case "disabled":
+        return L("不在线", "Offline");
       case "revoked":
         return L("已撤销", "Revoked");
       case "unsupported":
         return L("协议不兼容", "Unsupported");
       default:
-        // Local toggle on ≠ tunnel live. Don't call that "not enabled".
-        return desired
-          ? L("尚未就绪", "Not ready yet")
-          : L("未启用", "Not enabled");
+        return desired ? L("连接中", "Connecting") : L("不在线", "Offline");
     }
   };
 
@@ -851,7 +854,9 @@ export function AuthPanel({
                       setNameDraft(effectiveHarnessName);
                     }
                   }}
-                  placeholder={DEFAULT_HARNESS_NAME}
+                  placeholder={
+                    nodeStatus ? effectiveHarnessName : L("电脑名称", "Computer name")
+                  }
                   maxLength={80}
                   autoComplete="off"
                   spellCheck={false}
@@ -1098,10 +1103,16 @@ export function AuthPanel({
                     const remoteStatus =
                       isLocalRow && relayStatus ? relayStatus.status : key.relay_status;
                     const remoteDesired = isLocalRow ? Boolean(relayStatus?.enabled) : undefined;
+                    const connected = Boolean(
+                      connection &&
+                        connection.tokenKind === "api" &&
+                        key.harness_id &&
+                        (connection.id === key.harness_id || connection.harnessId === key.harness_id),
+                    );
                     return (
                       <tr key={`${key.harness_id}:${key.id}`}>
                         <td>{deviceDisplayName(key, sessionState.keys)}</td>
-                        <td>{relayStatusText(remoteStatus, remoteDesired)}</td>
+                        <td>{relayStatusText(remoteStatus, remoteDesired, connected)}</td>
                         <td title={key.last_seen ?? undefined}>{formatStamp(key.last_seen)}</td>
                       </tr>
                     );

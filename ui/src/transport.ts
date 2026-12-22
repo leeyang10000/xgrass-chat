@@ -55,6 +55,7 @@ import {
   getAttachmentUrl,
   legacyAttachmentUrl,
 } from "./attachments.ts";
+import { normalizeAppListPayload } from "./apps.ts";
 import * as desktop from "./desktopBridge.ts";
 import type {
   NodeKeyCreateResponse,
@@ -973,7 +974,7 @@ export const transport = {
   },
 
   async appsList(): Promise<AppListPayload> {
-    return requestJson<AppListPayload>("/api/apps");
+    return normalizeAppListPayload(await requestJson<unknown>("/api/apps"));
   },
 
   async appsGet(key: string): Promise<AppSummary> {

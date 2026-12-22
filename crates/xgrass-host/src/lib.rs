@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use xgrass_core::{ChatService, Config};
 
 use crate::apps_proxy::AppSessions;
-use crate::keys::{DataDirLock, HarnessStore};
+use crate::keys::{effective_harness_name, DataDirLock, HarnessStore};
 use crate::relay::RelayManager;
 use crate::state::{allowed_origins_from_env, HostState, PROTOCOL_VERSION};
 
@@ -226,6 +226,7 @@ async fn start_host_with_default_key(
         default_key.as_deref(),
     )?);
     drop(default_key);
+    store.ensure_default_harness_name()?;
     let harness_id = store.harness_id()?;
 
     match sync::configured_login_env()? {
@@ -349,8 +350,8 @@ async fn start_host_with_default_key(
             .store
             .sync_config()
             .ok()
-            .and_then(|config| config.harness_name)
-            .unwrap_or_else(|| "Xgrass Node".to_string());
+            .map(|config| effective_harness_name(config.harness_name.as_deref()))
+            .unwrap_or_else(crate::keys::default_harness_name);
         let advertise_ip = if local_addr.ip().is_unspecified() {
             IpAddr::from([127, 0, 0, 1])
         } else {

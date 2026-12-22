@@ -473,7 +473,7 @@ export function deviceConnectErrorCopy(
         en: "This device has no usable remote address yet; for this computer, choose the row marked local, or use another connection way.",
       }
     : {
-        zh: "Web 只能走公网中继。请在那台电脑打开「允许远程访问」，并等到「可远程访问」；若桌面端显示「服务器未授权」，需要管理员打开 Server 中继。手填仅当浏览器能直连该 HTTPS 地址时可用。",
+        zh: "Web 只能走公网中继。请在那台电脑打开「允许远程访问」，并等到「可连接」；若桌面端显示「服务器未授权」，需要管理员打开 Server 中继。手填仅当浏览器能直连该 HTTPS 地址时可用。",
         en: 'Web can only use the public relay. Turn on "Allow remote access" on that computer and wait until it is ready; if the desktop shows "Server denied", an admin must enable Server relay. Manual entry works only if the browser can reach that HTTPS origin.',
       };
 }
@@ -487,11 +487,11 @@ export function claimedKeyStatusCopy(state: ClaimedKeyConnectionState): {
     case "ready":
       return { zh: "可连接", en: "Available" };
     case "connecting":
-      return { zh: "建立中", en: "Connecting" };
+      return { zh: "连接中", en: "Connecting" };
     case "offline":
-      return { zh: "离线", en: "Offline" };
+      return { zh: "不在线", en: "Offline" };
     case "disabled":
-      return { zh: "远程未就绪", en: "Remote not ready" };
+      return { zh: "不在线", en: "Offline" };
     default:
       return { zh: "暂无可用地址", en: "No usable address" };
   }
