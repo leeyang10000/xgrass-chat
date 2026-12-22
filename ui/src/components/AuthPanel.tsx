@@ -23,7 +23,12 @@ import {
 } from "../sidecarConnection";
 import type { DesktopSessionController } from "../desktopSession";
 import { describeConnectError } from "../connectionErrors";
-import { deviceDisplayName } from "../connection";
+import {
+  accountKeyIsConnectable,
+  dedupeAccountKeys,
+  deviceDisplayName,
+  orderAccountKeys,
+} from "../connection";
 import { formatDateTime } from "../format";
 import { HarnessError } from "../harnessClient";
 import type {
@@ -101,6 +106,23 @@ export function AuthPanel({
   const effectiveHarnessName = nodeStatus?.harness_name?.trim() || FALLBACK_HARNESS_NAME;
   const nameDraftEffective = nameDraft.trim() || effectiveHarnessName;
   const activeNodeKeys = nodeKeys.filter((key) => !key.revoked_at);
+  const accountKeys = useMemo(() => {
+    const deduped = dedupeAccountKeys(sessionState.keys);
+    return orderAccountKeys(deduped, {
+      isConnectable: (key) =>
+        accountKeyIsConnectable(key, {
+          isTauri,
+          localHarnessId: nodeStatus?.harness_id ?? sidecarState.info?.harness_id,
+          sidecarReady: sidecarState.phase === "ready",
+        }),
+    });
+  }, [
+    sessionState.keys,
+    isTauri,
+    nodeStatus?.harness_id,
+    sidecarState.info?.harness_id,
+    sidecarState.phase,
+  ]);
 
   useEffect(() => {
     setNameDraft(effectiveHarnessName);
@@ -262,6 +284,7 @@ export function AuthPanel({
   };
 
   const openRenameDialog = (key: NodeKeyMeta) => {
+    if (key.default) return;
     setRenameValue(key.name);
     setDialogError(null);
     setDialog({ kind: "rename-key", key });
@@ -384,6 +407,10 @@ export function AuthPanel({
 
   const commitRename = async (key: NodeKeyMeta) => {
     if (!context || keyBusy) return;
+    if (key.default) {
+      setDialogError(L("默认 Key 不能改名", "The default key cannot be renamed"));
+      return;
+    }
     const next = renameValue.trim();
     if (!next) {
       setDialogError(L("名称不能为空", "Name must not be empty"));
@@ -670,7 +697,7 @@ export function AuthPanel({
       : null;
 
   const renameDialog = (() => {
-    if (dialog?.kind !== "rename-key") return null;
+    if (dialog?.kind !== "rename-key" || dialog.key.default) return null;
     const key = dialog.key;
     return renderDialog(
       L("编辑 API Key", "Edit API key"),
@@ -898,12 +925,6 @@ export function AuthPanel({
                   onChange={(next) => void toggleLan(next)}
                 />
               </div>
-              <p className="settings-hint">
-                {L(
-                  "同一 Wi‑Fi 的设备可发现此节点；使用自签证书，连接时需确认信任；系统可能提示防火墙入站。",
-                  "Devices on the same Wi‑Fi can discover this node; it uses a self-signed certificate that must be trusted on first connect; the OS may prompt for inbound firewall access.",
-                )}
-              </p>
             </>
           )}
         </section>
@@ -953,7 +974,7 @@ export function AuthPanel({
                           {key.default && !revoked ? (
                             <em className="auth-key-badge">
                               {" "}
-                              {L("默认 · 不可删除", "Default · protected")}
+                              {L("默认 · 只读", "Default · read-only")}
                             </em>
                           ) : null}
                           {revoked ? (
@@ -982,14 +1003,16 @@ export function AuthPanel({
                                 <Copy size={13} />{" "}
                                 {copiedId === key.id ? L("已复制", "Copied") : L("复制", "Copy")}
                               </button>
-                              <button
-                                type="button"
-                                title={L("编辑名称", "Edit name")}
-                                disabled={keyBusy}
-                                onClick={() => openRenameDialog(key)}
-                              >
-                                <Pencil size={13} /> {L("编辑", "Edit")}
-                              </button>
+                              {!key.default ? (
+                                <button
+                                  type="button"
+                                  title={L("编辑名称", "Edit name")}
+                                  disabled={keyBusy}
+                                  onClick={() => openRenameDialog(key)}
+                                >
+                                  <Pencil size={13} /> {L("编辑", "Edit")}
+                                </button>
+                              ) : null}
                               {!key.default ? (
                                 <button
                                   type="button"
@@ -1101,7 +1124,7 @@ export function AuthPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {sessionState.keys.map((key) => {
+                  {accountKeys.map((key) => {
                     const isLocalRow = Boolean(
                       nodeStatus?.harness_id && key.harness_id === nodeStatus.harness_id,
                     );
@@ -1116,13 +1139,13 @@ export function AuthPanel({
                     );
                     return (
                       <tr key={`${key.harness_id}:${key.id}`}>
-                        <td>{deviceDisplayName(key, sessionState.keys)}</td>
+                        <td>{deviceDisplayName(key, accountKeys)}</td>
                         <td>{relayStatusText(remoteStatus, remoteDesired, connected)}</td>
                         <td title={key.last_seen ?? undefined}>{formatStamp(key.last_seen)}</td>
                       </tr>
                     );
                   })}
-                  {sessionState.keys.length === 0 ? (
+                  {accountKeys.length === 0 ? (
                     <tr>
                       <td colSpan={3} className="connection-empty">
                         {sessionState.keysLoading

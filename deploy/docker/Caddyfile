@@ -15,9 +15,11 @@ import Caddyfile.nodes
 http://localhost {
 	@bare_api path /v1 /v1/
 	@api path /v1/*
+	@health path /health
 
 	route {
 		respond @bare_api 404
+		reverse_proxy @health {$CHAT_UPSTREAM:xgrass-chat-server:3100}
 		reverse_proxy @api {$CHAT_UPSTREAM:xgrass-chat-server:3100}
 		respond 404
 	}

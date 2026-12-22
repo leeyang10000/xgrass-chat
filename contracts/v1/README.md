@@ -33,7 +33,7 @@ Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
 | `node_keys_list.json` | `GET /api/node/keys` | Key metadata only (never token values) |
 | `node_key_create_request.json` / `node_key_create_response.json` | `POST /api/node/keys` | Raw token returned exactly once |
 | `node_key_patch_request.json` / `node_key_response.json` | `PATCH /api/node/keys/{id}` | Rename only |
-| `claim_request.json` / `claim_response.json` | `POST /v1/keys/claim` | Account claims a node key; `ClaimedKey` adds `relay_status`/`relay_endpoint`/`relay_policy_epoch`; legacy `frp_*` fields are null/`disabled` |
+| `claim_request.json` / `claim_response.json` | `POST /v1/keys/claim` | Account claims a node key; `ClaimedKey` adds `harness_name`, optional `added_at` (first device join time), `relay_status`/`relay_endpoint`/`relay_policy_epoch`; legacy `frp_*` fields are null/`disabled` |
 | `claim_conflict.json` | `POST /v1/keys/claim` 409 | Other account already owns the key (no owner leak) |
 | `sync_request.json` / `sync_response.json` | `POST /v1/harness/sync` | Full key snapshot plus optional `relay: {protocol, local_enabled}`; response adds `relay: {protocol, status, public_origin, policy_epoch}` (never a forwarding target) |
 | `harness_notify_request.json` / `harness_notify_response.json` | `POST /v1/harness/notify` | Closed `{kind, harness_id, event_id}` envelope (no chat content); `xgd_` credential only |

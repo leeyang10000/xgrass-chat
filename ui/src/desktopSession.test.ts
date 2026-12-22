@@ -200,6 +200,7 @@ function meOk(id = "u1") {
 }
 
 function defaultUserFetch(call: RecordedCall): Response {
+  if (call.url.endsWith("/health") && call.method === "GET") return jsonResponse({ ok: true });
   if (call.url.endsWith("/v1/auth/me") && call.method === "GET") return meOk();
   if (call.url.endsWith("/v1/keys") && call.method === "GET") return jsonResponse({ keys: [] });
   return jsonResponse({ code: "not_found", message: "not found" }, 404);
@@ -263,6 +264,7 @@ function localAccountFetch(
   onMeta?: () => void,
 ): FetchHandler {
   return (call) => {
+    if (call.url.endsWith("/health") && call.method === "GET") return jsonResponse({ ok: true });
     if (call.url.endsWith("/v1/auth/me") && call.method === "GET") return meOk("u1");
     if (call.url.endsWith("/v1/keys") && call.method === "GET") return jsonResponse({ keys });
     if (call.url === `${LOCAL_SIDECAR_ORIGIN}/api/meta` && call.method === "GET") {

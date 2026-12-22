@@ -8,6 +8,7 @@
     "last_seen": "2026-01-04T05:06:07Z",
     "local": false,
     "harness_name": "Office PC",
+    "added_at": "2026-01-03T00:00:00Z",
     "frp_status": "disabled",
     "relay_status": "disabled",
     "relay_endpoint": null,

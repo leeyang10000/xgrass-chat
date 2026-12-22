@@ -523,11 +523,132 @@ export function deviceDisplayName(
  * A LAN node remembered by `harness_id` (Wi-Fi-password semantics): the key is
  * reused for the same node even if its mDNS port/origin changed.
  */
+export interface AccountKeyLike {
+  id?: string;
+  harness_id?: string | null;
+  harness_name?: string | null;
+  name?: string | null;
+  relay_endpoint?: string | null;
+  relay_status?: string | null;
+  frp_endpoint?: string | null;
+  frp_status?: string | null;
+  added_at?: string | null;
+}
+
+/**
+ * One row per device (`harness_id`): prefer the most connectable key while
+ * keeping server key order for ties. Key-management lists must stay raw.
+ */
+export function dedupeAccountKeys<T extends AccountKeyLike>(
+  keys: readonly T[],
+  suffix?: string | null,
+): T[] {
+  const byId = new Map<string, T>();
+  const rank = (key: T): number => {
+    const state = claimedKeyConnectionState(key, suffix);
+    return state === "ready"
+      ? 0
+      : state === "connecting"
+        ? 1
+        : state === "unknown"
+          ? 2
+          : state === "offline"
+            ? 3
+            : 4;
+  };
+  for (const key of keys) {
+    const id = (key.harness_id ?? "").trim();
+    if (!id) continue;
+    const existing = byId.get(id);
+    if (!existing || rank(key) < rank(existing)) byId.set(id, key);
+  }
+  return Array.from(byId.values());
+}
+
+export interface AccountKeyConnectableOptions {
+  isTauri?: boolean;
+  localHarnessId?: string | null;
+  sidecarReady?: boolean;
+  lanHarnessIds?: Iterable<string>;
+  suffix?: string | null;
+}
+
+/** Actual account-device reachability: ready relay, or desktop local/LAN. */
+export function accountKeyIsConnectable(
+  key: AccountKeyLike,
+  options: AccountKeyConnectableOptions = {},
+): boolean {
+  if (claimedKeyIsRelayReady(key, options.suffix)) return true;
+  if (!options.isTauri) return false;
+  const id = (key.harness_id ?? "").trim();
+  if (!id) return false;
+  if (
+    options.sidecarReady &&
+    id === (options.localHarnessId ?? "").trim()
+  ) {
+    return true;
+  }
+  if (options.lanHarnessIds) {
+    for (const candidate of options.lanHarnessIds) {
+      if (candidate.trim() === id) return true;
+    }
+  }
+  return false;
+}
+
+function parseAddedAt(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function compareDeviceOrder(
+  a: { id: string; addedAt?: string | null; connectable: boolean },
+  b: { id: string; addedAt?: string | null; connectable: boolean },
+): number {
+  if (a.connectable !== b.connectable) return a.connectable ? -1 : 1;
+  const left = parseAddedAt(a.addedAt);
+  const right = parseAddedAt(b.addedAt);
+  if (left !== null && right !== null && left !== right) return right - left;
+  if (left !== null && right === null) return -1;
+  if (left === null && right !== null) return 1;
+  if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  return 0;
+}
+
+/**
+ * Display-only order: connectable devices first, then newest `added_at`;
+ * missing/invalid time goes last within its group, ties use device id.
+ */
+export function orderAccountKeys<T extends AccountKeyLike>(
+  keys: readonly T[],
+  options: {
+    isConnectable?: (key: T) => boolean;
+    suffix?: string | null;
+  } = {},
+): T[] {
+  const isConnectable =
+    options.isConnectable ??
+    ((key: T) => claimedKeyIsRelayReady(key, options.suffix));
+  return keys
+    .map((key, index) => ({
+      id: (key.harness_id ?? "").trim(),
+      addedAt: key.added_at,
+      connectable: isConnectable(key),
+      index,
+      key,
+    }))
+    .sort((a, b) => compareDeviceOrder(a, b) || a.index - b.index)
+    .map((entry) => entry.key);
+}
+
 export interface SavedLanNode {
   harnessId: string;
   name: string;
   origin: string;
   token: string;
+  /** First-saved time; absent on legacy records and unsaved discoveries. */
+  addedAt?: string;
 }
 
 export const LAN_NODES_PREFIX = "xgrass.lan_nodes";
@@ -554,9 +675,22 @@ export function parseLanNodes(raw: string | null | undefined): SavedLanNode[] {
       const name = typeof record.name === "string" ? record.name.trim() : "";
       const origin = typeof record.origin === "string" ? record.origin.trim() : "";
       const token = typeof record.token === "string" ? record.token.trim() : "";
+      const rawAddedAt =
+        typeof record.addedAt === "string"
+          ? record.addedAt
+          : typeof record.added_at === "string"
+            ? record.added_at
+            : "";
+      const addedAt = rawAddedAt.trim();
       if (!harnessId || !origin || !token || seen.has(harnessId)) continue;
       seen.add(harnessId);
-      result.push({ harnessId, name: name || origin, origin, token });
+      result.push({
+        harnessId,
+        name: name || origin,
+        origin,
+        token,
+        ...(addedAt ? { addedAt } : {}),
+      });
     }
     return result;
   } catch {
@@ -573,13 +707,18 @@ export function upsertLanNode(
   const origin = entry.origin.trim();
   const token = entry.token.trim();
   if (!harnessId || !origin || !token) return nodes;
+  const index = nodes.findIndex((node) => node.harnessId === harnessId);
+  const existing = index === -1 ? undefined : nodes[index];
+  const addedAt = existing
+    ? existing.addedAt
+    : entry.addedAt?.trim() || new Date().toISOString();
   const next: SavedLanNode = {
     harnessId,
     name: entry.name.trim() || origin,
     origin,
     token,
+    ...(addedAt ? { addedAt } : {}),
   };
-  const index = nodes.findIndex((node) => node.harnessId === harnessId);
   if (index === -1) return [...nodes, next];
   const copy = nodes.slice();
   copy[index] = next;
@@ -634,6 +773,8 @@ export interface LanCandidateState {
   origin: string;
   /** Consecutive mDNS rounds where this node did not appear. */
   misses: number;
+  /** First-saved time when this node has a remembered LAN key. */
+  addedAt?: string;
 }
 
 export interface LanScanRule {
@@ -700,12 +841,14 @@ export function lanCandidateFromSaved(node: SavedLanNode): LanCandidateState {
     version: "",
     origin: node.origin,
     misses: 0,
+    ...(node.addedAt ? { addedAt: node.addedAt } : {}),
   };
 }
 
 /**
- * LAN group rows: the live connection first, then this scan, then remembered
- * nodes that mDNS has not advertised yet.
+ * LAN group rows: the live connection, then this scan, then remembered nodes
+ * not advertised right now. Ordering stays inside this group: connected or
+ * currently discovered rows first, then newest first-saved time.
  */
 export function visibleLanRows(input: {
   candidates: LanCandidateState[];
@@ -715,19 +858,38 @@ export function visibleLanRows(input: {
   sidecarOrigin?: string | null;
 }): LanCandidateState[] {
   const seen = new Set<string>();
-  const rows: LanCandidateState[] = [];
-  const take = (row: LanCandidateState) => {
+  const savedById = new Map<string, SavedLanNode>();
+  for (const saved of input.saved ?? []) savedById.set(saved.harnessId, saved);
+  const ranked: Array<{
+    row: LanCandidateState;
+    index: number;
+    connectable: boolean;
+  }> = [];
+  const take = (row: LanCandidateState, connectable: boolean) => {
     if (!row.id || !row.origin) return;
     if (row.id === input.sidecarId || row.origin === input.sidecarOrigin) return;
     if (seen.has(row.id)) return;
     seen.add(row.id);
-    rows.push(row);
+    const saved = savedById.get(row.id);
+    const addedAt = row.addedAt ?? saved?.addedAt;
+    ranked.push({
+      row: addedAt ? { ...row, addedAt } : row,
+      index: ranked.length,
+      connectable,
+    });
   };
   const connected = lanCandidateFromConnection(input.connection ?? null);
-  if (connected) take(connected);
-  for (const candidate of input.candidates) take(candidate);
-  for (const saved of input.saved ?? []) take(lanCandidateFromSaved(saved));
-  return rows;
+  if (connected) take(connected, true);
+  for (const candidate of input.candidates) take(candidate, candidate.misses === 0);
+  for (const saved of input.saved ?? []) take(lanCandidateFromSaved(saved), false);
+  ranked.sort(
+    (a, b) =>
+      compareDeviceOrder(
+        { id: a.row.id, addedAt: a.row.addedAt, connectable: a.connectable },
+        { id: b.row.id, addedAt: b.row.addedAt, connectable: b.connectable },
+      ) || a.index - b.index,
+  );
+  return ranked.map((entry) => entry.row);
 }
 
 export function mergeLanScan(

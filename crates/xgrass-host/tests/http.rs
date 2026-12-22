@@ -308,23 +308,47 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let keys_list = json_body(response).await;
-    assert_eq!(keys_list["revision"], 1);
+    let base_revision = keys_list["revision"]
+        .as_i64()
+        .expect("key list revision");
+    assert!(base_revision >= 1);
     assert_eq!(keys_list["keys"].as_array().unwrap().len(), 1);
     assert!(keys_list["keys"][0].get("token").is_none());
     let default_id = keys_list["keys"][0]["id"].as_str().unwrap().to_string();
+    let default_name = keys_list["keys"][0]["name"].as_str().unwrap().to_string();
 
-    // Create returns raw token exactly once.
+    // The default key cannot be renamed even to its current name; no write.
+    for next_name in ["Renamed default", default_name.as_str()] {
+        let response = http
+            .patch(format!("{base}/api/node/keys/{default_id}"))
+            .bearer_auth(manage_token)
+            .json(&json!({"name": next_name}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(json_body(response).await["code"], "default_key_protected");
+    }
+    let keys_after_rejected_rename =
+        json_body(http.get(format!("{base}/api/node/keys")).bearer_auth(manage_token).send().await.unwrap())
+            .await;
+    assert_eq!(keys_after_rejected_rename["revision"], base_revision);
+    assert_eq!(keys_after_rejected_rename["keys"][0]["name"], default_name);
+
+    // Create returns raw token exactly once. The ordinary key is named
+    // "Default" on purpose: protection follows is_default, never the name.
     let response = http
         .post(format!("{base}/api/node/keys"))
         .bearer_auth(manage_token)
-        .json(&json!({"name": "Laptop"}))
+        .json(&json!({"name": "Default"}))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
     let created = json_body(response).await;
-    assert_eq!(created["revision"], 2);
+    assert_eq!(created["revision"], base_revision + 1);
     assert_eq!(created["token_once"], true);
+    assert_eq!(created["key"]["default"], false);
     let laptop_token = created["token"].as_str().unwrap().to_string();
     let laptop_id = created["key"]["id"].as_str().unwrap().to_string();
     assert!(laptop_token.starts_with("xg_"));
@@ -348,7 +372,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert_eq!(response.status(), 200);
     let renamed = json_body(response).await;
     assert_eq!(renamed["key"]["name"], "Office desktop");
-    assert_eq!(renamed["revision"], 3);
+    assert_eq!(renamed["revision"], base_revision + 2);
 
     let response = http
         .delete(format!("{base}/api/node/keys/{laptop_id}"))
@@ -359,7 +383,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert_eq!(response.status(), 200);
     let revoked = json_body(response).await;
     assert!(revoked["key"]["revoked_at"].is_string());
-    assert_eq!(revoked["revision"], 4);
+    assert_eq!(revoked["revision"], base_revision + 3);
     let response = http
         .delete(format!("{base}/api/node/keys/{laptop_id}"))
         .bearer_auth(manage_token)
@@ -367,7 +391,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(json_body(response).await["revision"], 4);
+    assert_eq!(json_body(response).await["revision"], base_revision + 3);
 
     // Revoked key is rejected immediately for new requests.
     let response = http

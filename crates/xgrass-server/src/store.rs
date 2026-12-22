@@ -130,6 +130,9 @@ pub struct ClaimedKey {
     /// Optional human-readable device name (new servers; absent on old ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_name: Option<String>,
+    /// When this device first joined the account (optional for old servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<String>,
     /// Legacy status: omitted or `disabled`; never carries relay addresses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frp_status: Option<String>,
@@ -1260,6 +1263,7 @@ impl ServerStore {
         let mut attempt = 0;
         let (harness_id, key_id) = loop {
             attempt += 1;
+            let now = now_utc();
             let mut tx = match self.pool.begin().await {
                 Ok(tx) => tx,
                 Err(error) if is_retryable_db_error(&error) && attempt < TX_MAX_ATTEMPTS => {
@@ -1268,7 +1272,7 @@ impl ServerStore {
                 }
                 Err(_) => return Err(ClaimError::Store("begin claim transaction failed".into())),
             };
-            match claim_key_tx(&mut tx, user_id, &digest).await {
+            match claim_key_tx(&mut tx, user_id, &digest, &now).await {
                 Ok(ids) => match tx.commit().await {
                     Ok(()) => break ids,
                     Err(_) => return Err(ClaimError::Store("commit claim failed".into())),
@@ -1312,8 +1316,9 @@ impl ServerStore {
             Option<i8>,
             Option<String>,
             Option<i64>,
+            String,
         )> = sqlx::query_as(
-            "SELECT CONVERT(k.harness_id USING utf8mb4), CONVERT(k.key_id USING utf8mb4), k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.name, CONVERT(r.label USING utf8mb4), CONVERT(r.protocol USING utf8mb4), r.local_enabled, r.owner_revoked, r.updated_at, r.policy_epoch FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN harness_relay r ON r.harness_id = h.id WHERE k.account_id = ? AND k.revoked_at IS NULL ORDER BY k.name COLLATE utf8mb4_0900_ai_ci, k.key_id",
+            "SELECT CONVERT(k.harness_id USING utf8mb4), CONVERT(k.key_id USING utf8mb4), k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.name, CONVERT(r.label USING utf8mb4), CONVERT(r.protocol USING utf8mb4), r.local_enabled, r.owner_revoked, r.updated_at, r.policy_epoch, COALESCE(b.added_at, h.created_at) FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN account_harness_bindings b ON b.harness_id = h.id AND b.account_id = k.account_id LEFT JOIN harness_relay r ON r.harness_id = h.id WHERE k.account_id = ? AND k.revoked_at IS NULL ORDER BY k.name COLLATE utf8mb4_0900_ai_ci, k.key_id",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -1335,6 +1340,7 @@ impl ServerStore {
             owner_revoked,
             updated_at,
             policy_epoch,
+            added_at,
         ) in rows
         {
             let Some(ciphertext) = ciphertext else {
@@ -1370,6 +1376,7 @@ impl ServerStore {
                 last_seen,
                 local: false,
                 harness_name: Some(harness_name),
+                added_at: Some(added_at),
                 frp_status: Some("disabled".to_string()),
                 relay_status: Some(relay_status),
                 relay_endpoint: None,
@@ -1398,8 +1405,9 @@ impl ServerStore {
             Option<i8>,
             Option<String>,
             Option<i64>,
+            String,
         )> = sqlx::query_as(
-            "SELECT k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.name, CONVERT(r.label USING utf8mb4), CONVERT(r.protocol USING utf8mb4), r.local_enabled, r.owner_revoked, r.updated_at, r.policy_epoch FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN harness_relay r ON r.harness_id = h.id WHERE k.harness_id = ? AND k.key_id = ?",
+            "SELECT k.name, k.token_ciphertext, k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.last_seen, h.name, CONVERT(r.label USING utf8mb4), CONVERT(r.protocol USING utf8mb4), r.local_enabled, r.owner_revoked, r.updated_at, r.policy_epoch, COALESCE(b.added_at, h.created_at) FROM api_keys k JOIN harnesses h ON h.id = k.harness_id LEFT JOIN account_harness_bindings b ON b.harness_id = h.id AND b.account_id = k.account_id LEFT JOIN harness_relay r ON r.harness_id = h.id WHERE k.harness_id = ? AND k.key_id = ?",
         )
         .bind(harness_id)
         .bind(key_id)
@@ -1419,6 +1427,7 @@ impl ServerStore {
             owner_revoked,
             updated_at,
             policy_epoch,
+            added_at,
         )) = row
         else {
             return Ok(None);
@@ -1455,6 +1464,7 @@ impl ServerStore {
             last_seen,
             local: false,
             harness_name: Some(harness_name),
+            added_at: Some(added_at),
             frp_status: Some("disabled".to_string()),
             relay_status: Some(relay_status),
             relay_endpoint: None,
@@ -2402,14 +2412,22 @@ async fn login_harness_tx(
         i64,
         Option<String>,
         Option<String>,
+        String,
     )> = sqlx::query_as(
-        "SELECT CONVERT(id USING utf8mb4), CONVERT(owner_account_id USING utf8mb4), name, last_revision, last_seen, frp_endpoint FROM harnesses WHERE id = ? FOR UPDATE",
+        "SELECT CONVERT(id USING utf8mb4), CONVERT(owner_account_id USING utf8mb4), name, last_revision, last_seen, frp_endpoint, created_at FROM harnesses WHERE id = ? FOR UPDATE",
     )
     .bind(harness_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((id, owner_account_id, existing_name, last_revision, last_seen, frp_endpoint)) =
-        existing
+    if let Some((
+        id,
+        owner_account_id,
+        existing_name,
+        last_revision,
+        last_seen,
+        frp_endpoint,
+        created_at,
+    )) = existing
     {
         if owner_account_id.as_deref() != Some(user_id) {
             return Err(TxErr::Domain(LoginHarnessError::AlreadyEnrolled));
@@ -2419,6 +2437,14 @@ async fn login_harness_tx(
             .bind(harness_id)
             .execute(&mut **tx)
             .await?;
+        sqlx::query(
+            "INSERT IGNORE INTO account_harness_bindings (account_id, harness_id, added_at) VALUES (?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(harness_id)
+        .bind(&created_at)
+        .execute(&mut **tx)
+        .await?;
         return Ok(HarnessRecord {
             id,
             name: existing_name,
@@ -2461,6 +2487,14 @@ async fn login_harness_tx(
         }
         return Err(TxErr::Db(error));
     }
+    sqlx::query(
+        "INSERT IGNORE INTO account_harness_bindings (account_id, harness_id, added_at) VALUES (?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(harness_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
     Ok(HarnessRecord {
         id: harness_id.to_string(),
         name: name.to_string(),
@@ -2480,13 +2514,13 @@ async fn sync_harness_tx(
     snapshot_digest: &str,
     now: &str,
 ) -> Result<SyncOutcome, TxErr<SyncError>> {
-    let current: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT last_revision, CONVERT(last_snapshot_digest USING utf8mb4), CONVERT(owner_account_id USING utf8mb4) FROM harnesses WHERE id = ? FOR UPDATE",
+    let current: Option<(i64, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT last_revision, CONVERT(last_snapshot_digest USING utf8mb4), CONVERT(owner_account_id USING utf8mb4), created_at FROM harnesses WHERE id = ? FOR UPDATE",
     )
     .bind(harness_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((current_revision, current_digest, owner_account_id)) = current else {
+    let Some((current_revision, current_digest, owner_account_id, created_at)) = current else {
         return Err(TxErr::Domain(SyncError::Forbidden));
     };
     if revision < current_revision {
@@ -2646,6 +2680,16 @@ async fn sync_harness_tx(
     .bind(harness_id)
     .execute(&mut **tx)
     .await?;
+    if let Some(owner) = owner_account_id.as_deref() {
+        sqlx::query(
+            "INSERT IGNORE INTO account_harness_bindings (account_id, harness_id, added_at) VALUES (?, ?, ?)",
+        )
+        .bind(owner)
+        .bind(harness_id)
+        .bind(&created_at)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(SyncOutcome {
         accepted_revision: revision,
         idempotent: false,
@@ -2656,25 +2700,33 @@ async fn claim_key_tx(
     tx: &mut Transaction<'_, MySql>,
     user_id: &str,
     digest: &str,
+    now: &str,
 ) -> Result<(String, String), TxErr<ClaimError>> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT CONVERT(harness_id USING utf8mb4), CONVERT(key_id USING utf8mb4), revoked_at, CONVERT(account_id USING utf8mb4) FROM api_keys WHERE token_digest = ? FOR UPDATE",
+    let row: Option<(String, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT CONVERT(k.harness_id USING utf8mb4), CONVERT(k.key_id USING utf8mb4), k.revoked_at, CONVERT(k.account_id USING utf8mb4), h.created_at FROM api_keys k JOIN harnesses h ON h.id = k.harness_id WHERE k.token_digest = ? FOR UPDATE",
     )
     .bind(digest)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((harness_id, key_id, revoked_at, account_id)) = row else {
+    let Some((harness_id, key_id, revoked_at, account_id, harness_created_at)) = row else {
         return Err(TxErr::Domain(ClaimError::NotFound));
     };
     if revoked_at.is_some() {
         return Err(TxErr::Domain(ClaimError::NotFound));
     }
-    match account_id.as_deref() {
+    let already_bound = match account_id.as_deref() {
         Some(owner) if owner != user_id => {
             return Err(TxErr::Domain(ClaimError::Conflict));
         }
-        Some(_) => {}
+        Some(_) => true,
         None => {
+            let held: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM api_keys WHERE harness_id = ? AND account_id = ? AND revoked_at IS NULL",
+            )
+            .bind(&harness_id)
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await?;
             let changed = sqlx::query(
                 "UPDATE api_keys SET account_id = ? WHERE harness_id = ? AND key_id = ? AND revoked_at IS NULL AND account_id IS NULL",
             )
@@ -2687,8 +2739,20 @@ async fn claim_key_tx(
             if changed == 0 {
                 return Err(TxErr::Domain(ClaimError::Conflict));
             }
+            held.0 > 0
         }
-    }
+    };
+    // First time this device joins the account: record now. Historical rows
+    // without a binding fall back to registration time.
+    let added_at = if already_bound { &harness_created_at } else { now };
+    sqlx::query(
+        "INSERT IGNORE INTO account_harness_bindings (account_id, harness_id, added_at) VALUES (?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(&harness_id)
+    .bind(added_at)
+    .execute(&mut **tx)
+    .await?;
     Ok((harness_id, key_id))
 }
 
@@ -3097,6 +3161,15 @@ const CREATE_TABLES: &[&str] = &[
         KEY idx_api_keys_account_revoked (account_id, revoked_at),
         CONSTRAINT fk_api_keys_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE,
         CONSTRAINT fk_api_keys_account FOREIGN KEY (account_id) REFERENCES users (id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS account_harness_bindings (
+        account_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        harness_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+        added_at VARCHAR(32) NOT NULL,
+        PRIMARY KEY (account_id, harness_id),
+        KEY idx_account_harness_bindings_harness (harness_id),
+        CONSTRAINT fk_account_harness_bindings_account FOREIGN KEY (account_id) REFERENCES users (id) ON DELETE CASCADE,
+        CONSTRAINT fk_account_harness_bindings_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
     "CREATE TABLE IF NOT EXISTS enroll_codes (
         id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
@@ -3587,6 +3660,17 @@ mod tests {
             assert_eq!(keys_a.len(), 1);
             assert_eq!(keys_a[0].token, "xg_login_node_default_token");
             assert_eq!(keys_a[0].harness_id, "h_login_node");
+            let login_created_at: (String,) =
+                sqlx::query_as("SELECT created_at FROM harnesses WHERE id = ?")
+                    .bind("h_login_node")
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                keys_a[0].added_at.as_deref(),
+                Some(login_created_at.0.as_str())
+            );
+            let login_added_at = keys_a[0].added_at.clone();
 
             // Another account cannot claim the same harness id.
             assert!(matches!(
@@ -3626,16 +3710,40 @@ mod tests {
                     .await,
                 Err(LoginHarnessError::AlreadyEnrolled)
             ));
+            // Make registration time old so the later claim time is distinct.
+            sqlx::query("UPDATE harnesses SET created_at = ? WHERE id = ?")
+                .bind("2001-01-01T00:00:00Z")
+                .bind("h_enroll_code_node")
+                .execute(store.pool())
+                .await
+                .unwrap();
             let claimed = store
                 .claim_key(&user_a.id, "xg_enroll_code_default_token")
                 .await
                 .unwrap();
             assert_eq!(claimed.token, "xg_enroll_code_default_token");
+            let claimed_added_at = claimed.added_at.clone().expect("claim added_at");
+            assert_ne!(claimed_added_at, "2001-01-01T00:00:00Z");
             let keys_a = store.list_user_keys(&user_a.id).await.unwrap();
             assert_eq!(keys_a.len(), 2);
             assert!(keys_a
                 .iter()
                 .any(|key| key.token == "xg_enroll_code_default_token"));
+            // Historical rows without a binding fall back to registration time.
+            sqlx::query(
+                "DELETE FROM account_harness_bindings WHERE account_id = ? AND harness_id = ?",
+            )
+            .bind(&user_a.id)
+            .bind("h_enroll_code_node")
+            .execute(store.pool())
+            .await
+            .unwrap();
+            let history = store.list_user_keys(&user_a.id).await.unwrap();
+            let historical = history
+                .iter()
+                .find(|key| key.token == "xg_enroll_code_default_token")
+                .unwrap();
+            assert_eq!(historical.added_at.as_deref(), Some("2001-01-01T00:00:00Z"));
 
             // Same-account login rotates the device credential and invalidates
             // the previous one immediately.
@@ -3657,6 +3765,14 @@ mod tests {
                 .unwrap()
                 .is_some());
             assert_eq!(store.list_user_keys(&user_a.id).await.unwrap().len(), 2);
+            let relogin_keys = store.list_user_keys(&user_a.id).await.unwrap();
+            assert_eq!(
+                relogin_keys
+                    .iter()
+                    .find(|key| key.harness_id == "h_login_node")
+                    .and_then(|key| key.added_at.clone()),
+                login_added_at
+            );
         })
         .await;
     }

@@ -74,4 +74,5 @@ test("contract fixtures parse for UI meta, error and app open shapes", () => {
   assert.equal(claim.key.relay_status, "disabled");
   assert.equal(claim.key.relay_endpoint, null);
   assert.equal(typeof claim.key.relay_policy_epoch, "number");
+  assert.equal(typeof claim.key.added_at, "string");
 });

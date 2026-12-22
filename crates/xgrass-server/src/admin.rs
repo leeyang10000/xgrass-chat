@@ -1130,6 +1130,24 @@ async fn set_harness_owner(
             "update harness owner failed",
         );
     }
+    if let Some(new_owner) = request.owner_account_id.as_deref() {
+        let bind_result = sqlx::query(
+            "INSERT IGNORE INTO account_harness_bindings (account_id, harness_id, added_at) VALUES (?, ?, ?)",
+        )
+        .bind(new_owner)
+        .bind(&id)
+        .bind(crate::store::now_utc())
+        .execute(&mut *tx)
+        .await;
+        if bind_result.is_err() {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "record harness account binding failed",
+            );
+        }
+    }
     if tx.commit().await.is_err() {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

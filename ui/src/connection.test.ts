@@ -1,13 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  accountKeyIsConnectable,
   claimedKeyConnectionState,
   claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
   connectionAllowsChat,
   connectionIdentityEqual,
+  dedupeAccountKeys,
   deriveCapabilities,
   deviceConnectErrorCopy,
+  orderAccountKeys,
   planAccountDeviceSelection,
   deviceDisplayName,
   isTrustedNodeOrigin,
@@ -183,6 +186,145 @@ test("claimedKeyIsRelayReady is true only for a trusted ready relay endpoint", (
   assert.equal(claimedKeyIsRelayReady({ relay_endpoint: null, relay_status: "offline" }), false);
 });
 
+test("account device rows dedupe by full harness id and keep distinct devices", () => {
+  const officeKeys = [
+    {
+      id: "key_default",
+      harness_id: "h_office_abcdef",
+      harness_name: "Office",
+      name: "Default",
+      relay_endpoint: null,
+      relay_status: "offline",
+      added_at: "2026-02-01T00:00:00Z",
+    },
+    {
+      id: "key_test",
+      harness_id: "h_office_abcdef",
+      harness_name: "Office",
+      name: "test",
+      relay_endpoint: "https://chat-nodes.example.com/n/xgrass-office",
+      relay_status: "ready",
+      added_at: "2026-02-01T00:00:00Z",
+    },
+  ];
+  const deduped = dedupeAccountKeys(officeKeys);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].id, "key_test");
+  // Raw key management rows remain separate; only the device view dedupes.
+  assert.equal(officeKeys.length, 2);
+  assert.equal(deviceDisplayName(deduped[0], deduped), "Office");
+
+  // Same display name but strictly different full IDs both stay, with suffixes.
+  const distinct = dedupeAccountKeys([
+    {
+      id: "a",
+      harness_id: "h_prefix_a_123456",
+      harness_name: "Office",
+      name: "Default",
+      relay_status: "offline",
+    },
+    {
+      id: "b",
+      harness_id: "h_prefix_b_123456",
+      harness_name: "Office",
+      name: "Default",
+      relay_status: "offline",
+    },
+  ]);
+  assert.equal(distinct.length, 2);
+  assert.deepEqual(
+    distinct.map((key) => deviceDisplayName(key, distinct)).sort(),
+    ["Office · 123456", "Office · 123456"],
+  );
+  const distinctTails = dedupeAccountKeys([
+    { id: "a", harness_id: "h_a_111111", harness_name: "Office" },
+    { id: "b", harness_id: "h_b_222222", harness_name: "Office" },
+  ]);
+  assert.deepEqual(
+    distinctTails.map((key) => deviceDisplayName(key, distinctTails)).sort(),
+    ["Office · 111111", "Office · 222222"],
+  );
+});
+
+test("account device order groups connectable first and sorts newest added_at", () => {
+  const ready = (id: string, added_at?: string) => ({
+    harness_id: id,
+    added_at,
+    relay_endpoint: "https://chat-nodes.example.com/n/xgrass-node",
+    relay_status: "ready",
+  });
+  const offline = (id: string, added_at?: string) => ({
+    harness_id: id,
+    added_at,
+    relay_endpoint: null,
+    relay_status: "offline",
+  });
+  const keys = [
+    offline("h_offline_new", "2026-03-01T00:00:00Z"),
+    // Old connectable device must stay ahead of a newer offline one.
+    ready("h_ready_old", "2026-01-01T00:00:00Z"),
+    ready("h_ready_new", "2026-03-15T00:00:00Z"),
+    offline("h_offline_old", "2025-12-01T00:00:00Z"),
+    offline("h_offline_none"),
+    ready("h_tie_b", "2026-02-01T00:00:00Z"),
+    ready("h_tie_a", "2026-02-01T00:00:00Z"),
+    ready("h_ready_none"),
+  ];
+  const expected = [
+    "h_ready_new",
+    "h_tie_a",
+    "h_tie_b",
+    "h_ready_old",
+    "h_ready_none",
+    "h_offline_new",
+    "h_offline_old",
+    "h_offline_none",
+  ];
+  const original = keys.map((key) => key.harness_id);
+  assert.deepEqual(orderAccountKeys(keys).map((key) => key.harness_id), expected);
+  // Only the display copy is sorted; raw refresh order stays untouched.
+  assert.deepEqual(keys.map((key) => key.harness_id), original);
+  const refreshed = [...keys].reverse();
+  assert.deepEqual(orderAccountKeys(refreshed).map((key) => key.harness_id), expected);
+});
+
+test("account connectability uses relay readiness plus desktop local/LAN reach", () => {
+  const readyKey = {
+    harness_id: "h_ready",
+    relay_endpoint: "https://chat-nodes.example.com/n/xgrass-node",
+    relay_status: "ready",
+  };
+  const offlineKey = { harness_id: "h_other", relay_endpoint: null, relay_status: "offline" };
+  assert.equal(accountKeyIsConnectable(readyKey), true);
+  assert.equal(accountKeyIsConnectable(offlineKey), false);
+  // Web has no sidecar/LAN fallback even for local rows.
+  assert.equal(
+    accountKeyIsConnectable(offlineKey, {
+      isTauri: false,
+      localHarnessId: "h_other",
+      sidecarReady: true,
+    }),
+    false,
+  );
+  assert.equal(
+    accountKeyIsConnectable(offlineKey, {
+      isTauri: true,
+      localHarnessId: "h_other",
+      sidecarReady: true,
+    }),
+    true,
+  );
+  assert.equal(
+    accountKeyIsConnectable(offlineKey, {
+      isTauri: true,
+      localHarnessId: "h_different",
+      sidecarReady: true,
+      lanHarnessIds: ["h_other"],
+    }),
+    true,
+  );
+});
+
 test("candidate planning prefers own sidecar, then verified LAN, then trusted relay on Tauri", () => {
   const selected = {
     id: "h_local",
@@ -355,15 +497,19 @@ test("LAN keys are remembered by harness_id, survive origin changes and are forg
     token: "xg_first",
   });
   assert.equal(remembered.length, 1);
-  assert.deepEqual(findLanNode(remembered, "h_lan"), {
+  assert.equal(typeof remembered[0].addedAt, "string");
+  assert.equal(Number.isFinite(Date.parse(remembered[0].addedAt ?? "")), true);
+  const originalAddedAt = remembered[0].addedAt;
+  assert.deepEqual({ ...findLanNode(remembered, "h_lan"), addedAt: undefined }, {
     harnessId: "h_lan",
     name: "Living room",
     origin: "https://xgrass-abc.local:4000",
     token: "xg_first",
+    addedAt: undefined,
   });
 
   // The node restarts on a new port: same harness_id updates origin instead of
-  // adding a second entry, keeping the remembered key.
+  // adding a second entry, keeping the remembered key and original addedAt.
   const moved = upsertLanNode(remembered, {
     harnessId: "h_lan",
     name: "Living room",
@@ -373,8 +519,9 @@ test("LAN keys are remembered by harness_id, survive origin changes and are forg
   assert.equal(moved.length, 1);
   assert.equal(moved[0].origin, "https://xgrass-abc.local:4123");
   assert.equal(moved[0].token, "xg_first");
+  assert.equal(moved[0].addedAt, originalAddedAt);
 
-  // A successful key change replaces the token for the same node.
+  // A successful key change replaces the token for the same node, keeping addedAt.
   const rotated = upsertLanNode(moved, {
     harnessId: "h_lan",
     name: "Living room",
@@ -383,6 +530,7 @@ test("LAN keys are remembered by harness_id, survive origin changes and are forg
   });
   assert.equal(rotated.length, 1);
   assert.equal(rotated[0].token, "xg_second");
+  assert.equal(rotated[0].addedAt, originalAddedAt);
 
   // Another node with a different id is kept separately even on another origin.
   const both = upsertLanNode(rotated, {
@@ -404,10 +552,19 @@ test("LAN keys are remembered by harness_id, survive origin changes and are forg
       ...both,
       { harness_id: "h_legacy", name: "", origin: "https://x.local:1", token: "xg_legacy" },
       { harnessId: "bad", origin: "https://x.local:1", token: "" },
+      {
+        harnessId: "h_old_with_time",
+        name: "Old",
+        origin: "https://y.local:1",
+        token: "xg_old",
+        addedAt: "2025-05-06T07:08:09Z",
+      },
     ]),
   );
-  assert.equal(parsed.length, 3);
+  assert.equal(parsed.length, 4);
   assert.equal(findLanNode(parsed, "h_legacy")?.name, "https://x.local:1");
+  assert.equal(findLanNode(parsed, "h_legacy")?.addedAt, undefined);
+  assert.equal(findLanNode(parsed, "h_old_with_time")?.addedAt, "2025-05-06T07:08:09Z");
   assert.deepEqual(parseLanNodes("not json"), []);
 
   // Pinned per-origin certificates are independent from keys.
@@ -493,6 +650,95 @@ test("LAN group keeps the connected node and saved nodes when mDNS is empty", ()
     ["h_lan", "h_other"],
   );
   assert.equal(rows[0].origin, "https://192.168.1.2:3443");
+});
+
+test("LAN group orders discovered/connected rows first and preserves saved addedAt", () => {
+  const connection: NodeConnection = {
+    id: "h_connected",
+    label: "Connected",
+    origin: "https://192.168.1.2:3443",
+    token: "xg_connected",
+    tokenKind: "api",
+    protocolVersion: 1,
+    capabilities: {},
+    local: false,
+    shell: "tauri",
+    manageToken: null,
+    source: "lan",
+  };
+  const saved: SavedLanNode[] = [
+    {
+      harnessId: "h_fresh_old",
+      name: "Fresh old",
+      origin: "https://192.168.1.3:3443",
+      token: "xg_1",
+      addedAt: "2026-01-01T00:00:00Z",
+    },
+    {
+      harnessId: "h_fresh_new",
+      name: "Fresh new",
+      origin: "https://192.168.1.4:3443",
+      token: "xg_2",
+      addedAt: "2026-03-01T00:00:00Z",
+    },
+    {
+      harnessId: "h_connected",
+      name: "Connected",
+      origin: "https://192.168.1.2:3443",
+      token: "xg_connected",
+      addedAt: "2026-02-01T00:00:00Z",
+    },
+    {
+      harnessId: "h_online_missing_time",
+      name: "Online missing time",
+      origin: "https://192.168.1.5:3443",
+      token: "xg_3",
+    },
+    {
+      harnessId: "h_stale",
+      name: "Stale",
+      origin: "https://192.168.1.6:3443",
+      token: "xg_4",
+      addedAt: "2026-04-01T00:00:00Z",
+    },
+    {
+      harnessId: "h_saved_offline",
+      name: "Saved offline",
+      origin: "https://192.168.1.7:3443",
+      token: "xg_5",
+      addedAt: "2026-05-01T00:00:00Z",
+    },
+    {
+      harnessId: "h_legacy_offline",
+      name: "Legacy",
+      origin: "https://192.168.1.8:3443",
+      token: "xg_6",
+    },
+  ];
+  const rows = visibleLanRows({
+    candidates: [
+      { id: "h_fresh_old", name: "Fresh old", version: "1", origin: "https://192.168.1.3:3443", misses: 0 },
+      { id: "h_fresh_new", name: "Fresh new", version: "1", origin: "https://192.168.1.4:3443", misses: 0 },
+      { id: "h_online_missing_time", name: "Online missing time", version: "1", origin: "https://192.168.1.5:3443", misses: 0 },
+      { id: "h_stale", name: "Stale", version: "1", origin: "https://192.168.1.6:3443", misses: 1 },
+    ],
+    connection,
+    saved,
+  });
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    [
+      "h_fresh_new",
+      "h_connected",
+      "h_fresh_old",
+      "h_online_missing_time",
+      "h_saved_offline",
+      "h_stale",
+      "h_legacy_offline",
+    ],
+  );
+  assert.equal(rows.find((row) => row.id === "h_fresh_new")?.addedAt, "2026-03-01T00:00:00Z");
+  assert.equal(rows.find((row) => row.id === "h_legacy_offline")?.addedAt, undefined);
 });
 
 test("re-applying the same connection identity keeps the generation", () => {

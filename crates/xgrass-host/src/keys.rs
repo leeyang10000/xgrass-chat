@@ -532,6 +532,9 @@ impl HarnessStore {
         if revoked_at.is_some() {
             return Err("key_revoked: a revoked node key cannot be renamed".into());
         }
+        if is_default != 0 {
+            return Err("default_key_protected: the default node key cannot be renamed".into());
+        }
         if old_name == name {
             let revision: i64 = tx
                 .query_row(
@@ -1416,6 +1419,32 @@ mod tests {
         assert!(dir.path().join("harness-master.key").exists());
         let id = store.harness_id().unwrap();
         assert!(id.starts_with("h_"));
+    }
+
+    #[test]
+    fn default_key_rename_is_protected_by_flag_not_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let token = store.token_for_ensure_key().unwrap();
+        let (default_id, is_default) = store.authenticate_api_token(&token).unwrap().unwrap();
+        assert!(is_default);
+        let revision = store.revision().unwrap();
+        assert!(store
+            .rename_key(&default_id, "Renamed default")
+            .unwrap_err()
+            .starts_with("default_key_protected"));
+        assert_eq!(store.revision().unwrap(), revision);
+        let (_, keys) = store.list_keys().unwrap();
+        let default_key = keys.iter().find(|key| key.id == default_id).unwrap();
+        assert_ne!(default_key.name, "Renamed default");
+
+        // An ordinary key called "Default" is unaffected by the protection.
+        let ordinary = store.create_key("Default").unwrap();
+        assert!(!ordinary.meta.is_default);
+        let renamed = store.rename_key(&ordinary.meta.id, "Office").unwrap();
+        assert!(renamed.changed);
+        assert_eq!(renamed.meta.name, "Office");
+        assert!(!renamed.meta.is_default);
     }
 
     #[test]

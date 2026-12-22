@@ -34,9 +34,11 @@ import {
   type NodeRelayStatus,
 } from "../serverClient";
 import {
+  accountKeyIsConnectable,
   claimedKeyConnectionState,
   claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
+  dedupeAccountKeys,
   deviceConnectErrorCopy,
   deviceDisplayName,
   findLanNode,
@@ -45,6 +47,7 @@ import {
   lanCandidateFromConnection,
   mergeLanScan,
   normalizeNodeOrigin,
+  orderAccountKeys,
   upsertLanNode,
   visibleLanRows,
   withLanTrusted,
@@ -157,21 +160,6 @@ function newManualId(): string {
 
 function compactOrigin(origin: string): string {
   return origin.replace(/^https?:\/\//, "");
-}
-
-function dedupeAccountKeys(keys: ClaimedKey[]): ClaimedKey[] {
-  const byId = new Map<string, ClaimedKey>();
-  const rank = (key: ClaimedKey): number => {
-    const state = claimedKeyConnectionState(key);
-    return state === "ready" ? 0 : state === "connecting" ? 1 : state === "unknown" ? 2 : state === "offline" ? 3 : 4;
-  };
-  for (const key of keys) {
-    const id = key.harness_id?.trim();
-    if (!id) continue;
-    const existing = byId.get(id);
-    if (!existing || rank(key) < rank(existing)) byId.set(id, key);
-  }
-  return Array.from(byId.values());
 }
 
 export function ConnectionPanel({
@@ -471,7 +459,27 @@ export function ConnectionPanel({
     });
   }, [isTauri, lanCandidates, connection, lanNodes, sidecarInfo?.harness_id, sidecarInfo?.origin]);
 
-  const accountKeys = useMemo(() => dedupeAccountKeys(sessionState.keys), [sessionState.keys]);
+  const accountKeys = useMemo(() => {
+    const deduped = dedupeAccountKeys(sessionState.keys);
+    const lanIds = isTauri
+      ? lanCandidates.filter((candidate) => candidate.misses === 0).map((candidate) => candidate.id)
+      : [];
+    return orderAccountKeys(deduped, {
+      isConnectable: (key) =>
+        accountKeyIsConnectable(key, {
+          isTauri,
+          localHarnessId: sidecarInfo?.harness_id,
+          sidecarReady: sidecarInfo?.status === "ready",
+          lanHarnessIds: lanIds,
+        }),
+    });
+  }, [
+    sessionState.keys,
+    isTauri,
+    sidecarInfo?.harness_id,
+    sidecarInfo?.status,
+    lanCandidates,
+  ]);
 
   // ------------------------------------------------------------ auth form
 
@@ -781,8 +789,14 @@ export function ConnectionPanel({
   };
 
   const rememberSavedLan = async (entry: SavedLanNode) => {
-    updateLanNodes((current) => upsertLanNode(current, entry));
-    await rememberLanNode(entry).catch(() => {});
+    const existing = findLanNode(lanNodesRef.current, entry.harnessId);
+    const savedEntry: SavedLanNode = existing
+      ? { ...entry, ...(existing.addedAt ? { addedAt: existing.addedAt } : {}) }
+      : entry.addedAt
+        ? entry
+        : { ...entry, addedAt: new Date().toISOString() };
+    updateLanNodes((current) => upsertLanNode(current, savedEntry));
+    await rememberLanNode(savedEntry).catch(() => {});
   };
 
   const forgetSavedLan = async (harnessId: string) => {
@@ -1057,10 +1071,10 @@ export function ConnectionPanel({
     try {
       const targetId = sessionState.target?.harnessId;
       const targetKey = targetId
-        ? sessionState.keys.find((key) => key.harness_id === targetId)
+        ? accountKeys.find((key) => key.harness_id === targetId)
         : undefined;
       if (sessionState.user && targetKey && sessionState.lastDeviceId !== targetId) {
-        const result = await session.connectKey(targetKey, targetKey && deviceDisplayName(targetKey, sessionState.keys));
+        const result = await session.connectKey(targetKey, deviceDisplayName(targetKey, accountKeys));
         if (!result.ok) {
           setAccountError(formatDeviceConnectError(result.error ?? L("连接失败", "Connection failed")));
         }

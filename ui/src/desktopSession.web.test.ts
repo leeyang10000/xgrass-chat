@@ -89,7 +89,11 @@ function claimedKey(overrides: Partial<ClaimedKey> = {}): ClaimedKey {
 
 const originalFetch = globalThis.fetch;
 
-function installFetch(getKey: () => ClaimedKey, calls: RecordedCall[]): void {
+function installFetch(
+  getKey: () => ClaimedKey,
+  calls: RecordedCall[],
+  options: { health404Fallback?: boolean } = {},
+): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const call: RecordedCall = {
       url: String(input),
@@ -99,9 +103,16 @@ function installFetch(getKey: () => ClaimedKey, calls: RecordedCall[]): void {
       credentials: init?.credentials,
     };
     calls.push(call);
-    if (call.url === "/v1/auth/me" && call.method === "GET") return meOk();
+    if (call.url === "/v1/auth/me" && call.method === "GET") {
+      if (options.health404Fallback && call.credentials === "omit") {
+        return jsonResponse({ code: "unauthorized", message: "missing credential" }, 401);
+      }
+      return meOk();
+    }
     if (call.url === "/health" && call.method === "GET") {
-      return jsonResponse({ ok: true });
+      return options.health404Fallback
+        ? jsonResponse({ code: "not_found", message: "no route" }, 404)
+        : jsonResponse({ ok: true });
     }
     if (call.url === "/v1/auth/logout" && call.method === "POST") {
       return jsonResponse({ ok: true });
@@ -267,6 +278,43 @@ test("web session pauses polling while hidden and catches up when visible", asyn
   } finally {
     controller.dispose();
     delete (globalThis as unknown as { document?: unknown }).document;
+    test.mock.timers.reset();
+  }
+});
+
+test("web health 404 fallback stays signed in and marks Server reachable", async () => {
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  storage.set("xgrass.server_last_devices", JSON.stringify({ [lastDeviceKey("", "u1")]: "h_remote" }));
+  const readyKey = claimedKey({ relay_status: "ready", relay_endpoint: TRUSTED_ORIGIN });
+  const calls: RecordedCall[] = [];
+  installFetch(() => readyKey, calls, { health404Fallback: true });
+  const flush = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    await flush();
+    const state = controller.getSnapshot();
+    assert.equal(state.user?.id, "u1");
+    assert.equal(state.status, "ready");
+    assert.equal(state.serverReachable, true);
+    assert.equal(state.serverHealthError, null);
+    assert.equal(calls.filter((call) => call.url === "/v1/auth/logout").length, 0);
+    const probes = calls.filter(
+      (call) =>
+        call.url === "/health" ||
+        (call.url === "/v1/auth/me" && call.credentials === "omit"),
+    );
+    assert.deepEqual(probes.map((call) => call.url), ["/health", "/v1/auth/me"]);
+    for (const probe of probes) {
+      assert.equal(probe.credentials, "omit");
+      assert.equal(probe.headers.authorization, undefined);
+    }
+  } finally {
+    controller.dispose();
     test.mock.timers.reset();
   }
 });

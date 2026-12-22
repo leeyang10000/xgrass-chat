@@ -109,6 +109,205 @@ test("health probes GET /health without credentials and rejects non-ok responses
   } finally {
     globalThis.fetch = original;
   }
+
+  globalThis.fetch = (async () =>
+    new Response("not-json", { status: 200 })) as typeof fetch;
+  try {
+    const client = new ServerClient({ baseUrl: "https://chat.example.com" });
+    await assert.rejects(
+      () => client.health(),
+      (error: unknown) =>
+        error instanceof ServerClientError && error.code === "invalid_health_response",
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("health falls back to anonymous /v1/auth/me only on 404", async () => {
+  const original = globalThis.fetch;
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const install = (
+    handler: (url: string) => Response | Promise<Response>,
+  ): void => {
+    calls.length = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      return handler(url);
+    }) as typeof fetch;
+  };
+  const json = (body: unknown, status: number) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const base = "https://chat.example.com";
+  try {
+    // 404 from /health + exact anonymous 401 from /v1/auth/me means reachable.
+    install((url) =>
+      url === `${base}/health`
+        ? json({ code: "not_found" }, 404)
+        : url === `${base}/v1/auth/me`
+          ? json({ code: "unauthorized", message: "missing credential" }, 401)
+          : json({ message: "unexpected" }, 500),
+    );
+    const makeClient = () =>
+      new ServerClient({
+        baseUrl: base,
+        bearer: "secret-token",
+        csrf: "secret-csrf",
+        useCookies: true,
+      });
+    const result = await makeClient().health();
+    assert.equal(result.ok, true);
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [`${base}/health`, `${base}/v1/auth/me`],
+    );
+    for (const call of calls) {
+      assert.equal(call.init?.method, "GET");
+      assert.equal(call.init?.credentials, "omit");
+      assert.equal(call.init?.redirect, "error");
+      const headers = call.init?.headers as Record<string, string>;
+      assert.equal(headers.Authorization, undefined);
+      assert.equal(headers.Cookie, undefined);
+      assert.equal(headers.cookie, undefined);
+      assert.equal(headers["X-CSRF-Token"], undefined);
+      assert.ok(call.init?.signal, "probe must carry the shared abort signal");
+    }
+
+    // Double 404 distinguishes missing API routes from network failure.
+    install(() => json({ code: "not_found" }, 404));
+    await assert.rejects(
+      () => makeClient().health(),
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.status === 404 &&
+        error.code === "api_not_found" &&
+        error.network === false &&
+        error.message.includes("/health") &&
+        error.message.includes("404") &&
+        error.message.includes("/v1/auth/me") &&
+        error.message.includes("接口不存在"),
+    );
+    assert.equal(calls.length, 2);
+
+    // Unrelated 401 / invalid payload / 503 on the fallback are not reachable.
+    for (const [body, status, content] of [
+      [{ code: "expired" }, 401, "json"],
+      ["not-json", 401, "text"],
+      [{ ok: true }, 503, "json"],
+    ] as const) {
+      install((url) =>
+        url === `${base}/health`
+          ? json({ code: "not_found" }, 404)
+          : content === "text"
+            ? new Response(body as string, { status })
+            : json(body, status),
+      );
+      await assert.rejects(
+        () => makeClient().health(),
+        (error: unknown) =>
+          error instanceof ServerClientError &&
+          error.status === status &&
+          error.network === false &&
+          error.message.includes("/v1/auth/me") &&
+          error.message.includes(String(status)),
+      );
+      assert.equal(calls.length, 2);
+    }
+
+    // Network failure on the fallback keeps network=true and names the path.
+    install((url) => {
+      if (url === `${base}/health`) return json({ code: "not_found" }, 404);
+      throw new TypeError("connection refused");
+    });
+    await assert.rejects(
+      () => makeClient().health(),
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.network === true &&
+        error.status === null &&
+        error.message.includes("/v1/auth/me") &&
+        !error.message.includes("接口不存在"),
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("health shares one timeout across /health and the 404 fallback", async () => {
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  const original = globalThis.fetch;
+  const calls: string[] = [];
+  const flush = async () => {
+    for (let index = 0; index < 6; index += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.endsWith("/health")) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ code: "not_found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) {
+        reject(new Error("missing abort signal"));
+        return;
+      }
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => reject(new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as typeof fetch;
+  try {
+    const client = new ServerClient({ baseUrl: "https://chat.example.com" });
+    const pending = client.health();
+    let settled = false;
+    pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    const rejection = assert.rejects(
+      pending,
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.code === "timeout" &&
+        error.network === true,
+    );
+    await flush();
+    assert.deepEqual(calls, [
+      "https://chat.example.com/health",
+      "https://chat.example.com/v1/auth/me",
+    ]);
+    test.mock.timers.tick(4999);
+    await flush();
+    assert.equal(settled, false);
+    test.mock.timers.tick(1);
+    await rejection;
+    assert.equal(settled, true);
+  } finally {
+    globalThis.fetch = original;
+    test.mock.timers.reset();
+  }
 });
 
 test("register sends the required invite_code field", async () => {

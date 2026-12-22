@@ -142,6 +142,8 @@ export interface ClaimedKey {
   local: boolean;
   /** Optional new fields; absent on older Servers. */
   harness_name?: string | null;
+  /** When the device first joined this account; absent on older Servers. */
+  added_at?: string | null;
   /** Legacy status: omitted or disabled; never used for relay. */
   frp_status?: RelayStatus | string | null;
   relay_status?: RelayStatus | string | null;
@@ -424,67 +426,123 @@ export class ServerClient {
   }
 
   /**
-   * Unauthenticated liveness probe (`GET /health`). Never sends Authorization
-   * or cookies, never follows redirects, and times out after 5 seconds.
+   * Unauthenticated liveness probe. Prefers `GET /health` (HTTP 200 `{ok:true}`)
+   * and only on HTTP 404 checks `GET /v1/auth/me` for the exact anonymous 401
+   * `{code:"unauthorized"}` response. Never sends Authorization or cookies,
+   * never follows redirects, and shares one 5 second timeout across both.
    */
   async health(): Promise<{ ok: true; latencyMs: number }> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
     (timeout as unknown as { unref?: () => void }).unref?.();
     const started = Date.now();
-    let response: Response;
-    try {
-      response = await this.fetchImpl(`${this.baseUrl}/health`, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        credentials: "omit",
-        redirect: "error",
-        signal: controller.signal,
+    const timeoutError = () =>
+      new ServerClientError("连接 Server 超时", {
+        code: "timeout",
+        network: true,
       });
-    } catch (failure) {
-      if (controller.signal.aborted) {
-        throw new ServerClientError("连接 Server 超时", {
-          code: "timeout",
+    const requestProbe = async (
+      path: string,
+    ): Promise<{ status: number; text: string }> => {
+      try {
+        const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          credentials: "omit",
+          redirect: "error",
+          signal: controller.signal,
+        });
+        let text = "";
+        try {
+          text = await response.text();
+        } catch (failure) {
+          if (controller.signal.aborted) throw timeoutError();
+          const detail =
+            failure instanceof Error ? failure.message : String(failure);
+          throw new ServerClientError(`无法连接到 Server（${path}）：${detail}`, {
+            code: "network_error",
+            network: true,
+          });
+        }
+        return { status: response.status, text };
+      } catch (failure) {
+        if (failure instanceof ServerClientError) throw failure;
+        if (controller.signal.aborted) throw timeoutError();
+        const detail = failure instanceof Error ? failure.message : String(failure);
+        throw new ServerClientError(`无法连接到 Server（${path}）：${detail}`, {
+          code: "network_error",
           network: true,
         });
       }
-      const detail = failure instanceof Error ? failure.message : String(failure);
-      throw new ServerClientError(`无法连接到 Server：${detail}`, {
-        code: "network_error",
-        network: true,
-      });
+    };
+
+    try {
+      const primary = await requestProbe("/health");
+      if (primary.status === 404) {
+        const fallback = await requestProbe("/v1/auth/me");
+        if (fallback.status === 401) {
+          let payload: unknown = null;
+          try {
+            payload = fallback.text ? JSON.parse(fallback.text) : null;
+          } catch {
+            payload = null;
+          }
+          if (
+            payload &&
+            typeof payload === "object" &&
+            (payload as Record<string, unknown>).code === "unauthorized"
+          ) {
+            return { ok: true, latencyMs: Math.max(0, Date.now() - started) };
+          }
+          throw new ServerClientError(
+            "Server 可达性检查失败：/health 返回 HTTP 404，/v1/auth/me 返回 HTTP 401 但响应无效",
+            { status: 401, code: "invalid_probe_response" },
+          );
+        }
+        throw new ServerClientError(
+          `${
+            fallback.status === 404
+              ? "Server API 接口不存在"
+              : "Server 可达性检查失败"
+          }：/health 返回 HTTP 404，/v1/auth/me 返回 HTTP ${fallback.status}`,
+          {
+            status: fallback.status,
+            code:
+              fallback.status === 404
+                ? "api_not_found"
+                : `http_${fallback.status}`,
+          },
+        );
+      }
+      if (primary.status !== 200) {
+        throw new ServerClientError(
+          `Server 健康检查返回 HTTP ${primary.status}（/health）`,
+          {
+            status: primary.status,
+            code: `http_${primary.status}`,
+          },
+        );
+      }
+      let payload: unknown = null;
+      try {
+        payload = primary.text ? JSON.parse(primary.text) : null;
+      } catch {
+        payload = null;
+      }
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        (payload as Record<string, unknown>).ok !== true
+      ) {
+        throw new ServerClientError("Server 健康检查响应无效", {
+          status: 200,
+          code: "invalid_health_response",
+        });
+      }
+      return { ok: true, latencyMs: Math.max(0, Date.now() - started) };
     } finally {
       clearTimeout(timeout);
     }
-    let text = "";
-    try {
-      text = await response.text();
-    } catch {
-      text = "";
-    }
-    if (response.status !== 200) {
-      throw new ServerClientError(`Server 健康检查返回 HTTP ${response.status}`, {
-        status: response.status,
-        code: `http_${response.status}`,
-      });
-    }
-    let payload: unknown = null;
-    try {
-      payload = text ? JSON.parse(text) : null;
-    } catch {
-      payload = null;
-    }
-    if (
-      !payload ||
-      typeof payload !== "object" ||
-      (payload as Record<string, unknown>).ok !== true
-    ) {
-      throw new ServerClientError("Server 健康检查响应无效", {
-        status: 200,
-        code: "invalid_health_response",
-      });
-    }
-    return { ok: true, latencyMs: Math.max(0, Date.now() - started) };
   }
 
   async listTokens(): Promise<TokenListResponse> {

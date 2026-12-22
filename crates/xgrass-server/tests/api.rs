@@ -1664,6 +1664,7 @@ fn contract_fixtures_match_server_wire_shapes() {
     let claim: xgrass_server::store::ClaimedKey =
         serde_json::from_value(load("claim_response.json")["key"].clone()).unwrap();
     assert!(claim.token.starts_with("xg_"));
+    assert!(claim.added_at.is_some());
     assert!(claim.frp_endpoint.is_none());
     assert!(claim.relay_status.is_some());
     assert!(claim.relay_endpoint.is_none());

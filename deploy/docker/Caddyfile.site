@@ -42,7 +42,8 @@
 }
 
 {$CHAT_API_SITE:chat-server.example.com} {
-	@blocked path /internal /internal/* /health /health/*
+	@blocked path /internal /internal/* /health/*
+	@health path /health
 	@bare_api path /v1 /v1/
 	@relay_channel path /v1/relay/control /v1/relay/data
 	@relay_no_ws {
@@ -59,6 +60,8 @@
 
 	route {
 		respond @blocked 404
+		# Public liveness probe for API/node clients.
+		reverse_proxy @health {$CHAT_UPSTREAM:127.0.0.1:3100}
 		respond @bare_api 404
 		# Device relay channels: exact two paths, WSS upgrade only, never
 		# browser cookies, never buffered, credentials not logged.
@@ -66,7 +69,7 @@
 		reverse_proxy @relay_ws {$CHAT_UPSTREAM:127.0.0.1:3100}
 		# Account/device HTTP API remains available on the API domain.
 		reverse_proxy @api {$CHAT_UPSTREAM:127.0.0.1:3100}
-		# API domain serves /v1/* only; never fall back to the SPA.
+		# API domain serves /v1/* and exact /health only; never fall back to the SPA.
 		respond 404
 	}
 }
