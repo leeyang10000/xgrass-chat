@@ -7,7 +7,7 @@
 - **共享边缘**：同一云主机、同一公网 IP，由共享 Caddy 独占 HTTPS/WSS 443。`chat.example.com`（SPA+账号 API）、`chat-admin.example.com`（管理站）保持不变；API 域 `chat-server.example.com` 同时承载设备通道：
   - `wss://chat-server.example.com/v1/relay/control`（每个启用节点 1 条控制 WSS）
   - `wss://chat-server.example.com/v1/relay/data`（每个活跃请求/SSE/Apps WS 按需 1 条独立数据 WSS，使用一次性 grant）
-- **节点域**：`https://nodes.example.com/n/<label>`。所有节点共用同一主机与一张普通证书（无需通配符 DNS 或 on-demand TLS），由 Caddy 按 `/n/<label>` 路径前缀分流并剥离前缀；`label` 由 Server 随机/确定性分配为单个小写 DNS label，唯一且删除后不可复用。不继承旧 `frp_endpoint`，旧子域名形式一律拒绝。
+- **节点域**：`https://chat-nodes.example.com/n/<label>`。所有节点共用同一主机与一张普通证书（无需通配符 DNS 或 on-demand TLS），由 Caddy 按 `/n/<label>` 路径前缀分流并剥离前缀；`label` 由 Server 随机/确定性分配为单个小写 DNS label，唯一且删除后不可复用。不继承旧 `frp_endpoint`，旧子域名形式一律拒绝。
 - **私网业务入口**：`xgrass-server` 额外监听私网业务端口（Compose 中容器 `0.0.0.0:3101`，宿主仅映射 `127.0.0.1:3101:3101`；宿主网络模式 Caddy 直接访问 `127.0.0.1:3101`）。业务入口不挂 SPA、`/v1`、管理、诊断或签证接口。仅信任配置的私网来源 CIDR，要求 Caddy 覆盖写入 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` / `X-Xgrass-Relay-Label`，前两者与 Host 三者精确等于配置节点主机，label 只取自证明头。
 - **单实例**：首版只支持一个 `xgrass-server` 实例；在线连接、待配对 grant、访问会话和流量增量都在进程内，不写 MySQL 在线状态，不做多副本/Redis。Server 重启不恢复旧连接/凭证/grant。
 - **隐私边界**：Caddy 与 Server 是受信任的数据处理方，可见请求内容与节点 API Key；**不是端到端加密**。中继不持久化请求体、对话、附件或 Apps 内容，不记录密钥、Cookie、完整 URL/查询串或原始消息。指标只包含低基数计数。业务数据仍由 Harness 本机工作区和数据库持有。
@@ -41,7 +41,7 @@
 |---|---|---|
 | `XGRASS_RELAY_ENABLED` | `1` | 首次启动种子；为 0 时种子为关闭。正式开关在 Admin 设备管理，关闭后不分配/公开地址 |
 | `XGRASS_RELAY_PILOT_NODES` | 空 | 逗号分隔的可选试点 `harness_id` allowlist；留空放行所有已授权合格节点，非空仅放行名单内节点 |
-| `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` | `nodes.example.com` | 精确共享节点主机名（变量名保留历史；不再作域名后缀/通配符匹配）；节点 base 为 `https://<该主机>/n/<label>`，浏览器共用 Origin 为 `https://<该主机>` |
+| `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` | `chat-nodes.example.com` | 精确共享节点主机名（变量名保留历史；不再作域名后缀/通配符匹配）；节点 base 为 `https://<该主机>/n/<label>`，浏览器共用 Origin 为 `https://<该主机>` |
 | `XGRASS_RELAY_WEB_ORIGIN` | `https://chat.example.com` | 精确 Web Origin（无路径/端口） |
 | `XGRASS_RELAY_INGRESS_BIND` | `127.0.0.1:3101` | 私有业务监听；Compose 内为 `0.0.0.0:3101` 且只映射宿主 `127.0.0.1:3101` |
 | `XGRASS_RELAY_INGRESS_TRUSTED_CIDRS` | `127.0.0.1/32,::1/128,172.16.0.0/12` | 私网 Caddy 来源白名单 |
@@ -65,7 +65,7 @@
 | `XGRASS_SERVER_URL` | 空 | 已登记/登录的可信 Server API Origin |
 | `XGRASS_RELAY_ENABLED` | `0` | Docker 管理员显式授权；未设置/0 不改写本机设置；`1` 时 UI 只读并标记环境管理 |
 | `XGRASS_RELAY_WEB_ORIGIN` | `https://chat.example.com` | 精确 Web Origin |
-| `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` | `nodes.example.com` | 本地可信节点精确主机名；Server Welcome/访问票据/keys 返回的节点 base 必须严格匹配 `https://<该主机>/n/<单标签>`（无尾斜杠/查询/端口/用户信息），旧 `<label>.<主机>` 子域名一律拒绝 |
+| `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` | `chat-nodes.example.com` | 本地可信节点精确主机名；Server Welcome/访问票据/keys 返回的节点 base 必须严格匹配 `https://<该主机>/n/<单标签>`（无尾斜杠/查询/端口/用户信息），旧 `<label>.<主机>` 子域名一律拒绝 |
 | `XGRASS_RELAY_CA_FILE` | 空 | 自托管自定义 CA PEM（默认使用 WebPKI 公共根，严格 TLS 链与主机名校验，不跟随 3xx） |
 
 ## 4. 数据面与协议要点

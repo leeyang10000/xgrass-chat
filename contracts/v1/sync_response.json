@@ -3,7 +3,7 @@
   "relay": {
     "protocol": "xgrass_relay_v1",
     "status": "offline",
-    "public_origin": "https://nodes.example.com/n/xgrass-example",
+    "public_origin": "https://chat-nodes.example.com/n/xgrass-example",
     "policy_epoch": 1
   }
 }

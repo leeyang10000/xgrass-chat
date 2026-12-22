@@ -5,7 +5,7 @@
 # the Server private business ingress (127.0.0.1:3101) which re-checks
 # SNI/Host proof headers, the edge-set label, route policy and live access
 # sessions.
-{$CHAT_NODES_SITE:nodes.example.com} {
+{$CHAT_NODES_SITE:chat-nodes.example.com} {
 	@blocked path /internal /internal/* /health /health/* /v1 /v1/* /api /api/* /apps /apps/* /_xgrass /_xgrass/*
 	@api path_regexp api ^/n/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)/api((?:/.*)?)
 	@apps path_regexp apps ^/n/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)/apps((?:/.*)?)

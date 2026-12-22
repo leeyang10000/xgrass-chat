@@ -144,7 +144,7 @@ impl RelayManager {
             .ok()
             .map(|value| value.trim().trim_matches('.').to_ascii_lowercase())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "nodes.example.com".to_string())
+            .unwrap_or_else(|| "chat-nodes.example.com".to_string())
     }
 
     /// Attach the live host state and start the single coordinator loop.
@@ -976,7 +976,7 @@ mod tests {
             format!("https://{host}/n/-bad"),
             format!("https://{host}/n/Bad"),
             format!("https://{host}/n/"),
-            "https://nodes.example.com".to_string(),
+            "https://nodes.example.com/n/xgrass-abc".to_string(),
         ] {
             assert!(!validate_public_origin(&bad), "{bad}");
         }
@@ -987,7 +987,7 @@ mod tests {
         let manager = RelayManager::new();
         let notify = Arc::new(Notify::new());
         manager.bind_sync_notify(notify.clone());
-        manager.mark_connected(Some("https://nodes.example.com/n/test".to_string()));
+        manager.mark_connected(Some("https://chat-nodes.example.com/n/test".to_string()));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), notify.notified())
                 .await

@@ -215,29 +215,29 @@ mod public_url_tests {
     #[test]
     fn public_node_base_and_browser_origin_are_path_based() {
         assert_eq!(
-            public_node_base("nodes.example.com", "xgrass-abc"),
-            "https://nodes.example.com/n/xgrass-abc"
+            public_node_base("chat-nodes.example.com", "xgrass-abc"),
+            "https://chat-nodes.example.com/n/xgrass-abc"
         );
         assert_eq!(
-            public_browser_origin("nodes.example.com"),
-            "https://nodes.example.com"
+            public_browser_origin("chat-nodes.example.com"),
+            "https://chat-nodes.example.com"
         );
     }
 
     #[test]
     fn parse_public_node_base_accepts_exact_host_and_label_path() {
         assert_eq!(
-            parse_public_node_base("https://nodes.example.com/n/xgrass-abc", "nodes.example.com")
+            parse_public_node_base("https://chat-nodes.example.com/n/xgrass-abc", "chat-nodes.example.com")
                 .as_deref(),
             Some("xgrass-abc")
         );
         assert_eq!(
-            parse_public_node_base("https://nodes.example.com/n/xgrass-abc/", "nodes.example.com")
+            parse_public_node_base("https://chat-nodes.example.com/n/xgrass-abc/", "chat-nodes.example.com")
                 .as_deref(),
             Some("xgrass-abc")
         );
         assert_eq!(
-            parse_public_node_base("https://NODES.example.com/n/a1", "nodes.example.com").as_deref(),
+            parse_public_node_base("https://CHAT-NODES.example.com/n/a1", "chat-nodes.example.com").as_deref(),
             Some("a1")
         );
     }
@@ -245,27 +245,28 @@ mod public_url_tests {
     #[test]
     fn parse_public_node_base_rejects_legacy_and_malformed_urls() {
         for bad in [
-            "https://xgrass-abc.nodes.example.com",
-            "https://nodes.example.com",
-            "https://nodes.example.com/",
-            "https://nodes.example.com/n/xgrass-abc/api",
-            "https://nodes.example.com/n/../x",
-            "https://nodes.example.com/n/x/../y",
-            "https://nodes.example.com/n/%2e%2e/y",
-            "https://nodes.example.com/n/xgrass-abc?x=1",
-            "https://nodes.example.com/n/xgrass-abc#frag",
-            "http://nodes.example.com/n/xgrass-abc",
-            "https://nodes.example.com:8443/n/xgrass-abc",
-            "https://user:pass@nodes.example.com/n/xgrass-abc",
-            "https://nodes.example.com.evil.com/n/xgrass-abc",
-            "https://nodes.example.com/n/a.b",
-            "https://nodes.example.com/n/-bad",
-            "https://nodes.example.com/n/Bad",
-            "https://nodes.example.com/n/",
+            "https://xgrass-abc.chat-nodes.example.com",
+            "https://nodes.example.com/n/xgrass-abc",
+            "https://chat-nodes.example.com",
+            "https://chat-nodes.example.com/",
+            "https://chat-nodes.example.com/n/xgrass-abc/api",
+            "https://chat-nodes.example.com/n/../x",
+            "https://chat-nodes.example.com/n/x/../y",
+            "https://chat-nodes.example.com/n/%2e%2e/y",
+            "https://chat-nodes.example.com/n/xgrass-abc?x=1",
+            "https://chat-nodes.example.com/n/xgrass-abc#frag",
+            "http://chat-nodes.example.com/n/xgrass-abc",
+            "https://chat-nodes.example.com:8443/n/xgrass-abc",
+            "https://user:pass@chat-nodes.example.com/n/xgrass-abc",
+            "https://chat-nodes.example.com.evil.com/n/xgrass-abc",
+            "https://chat-nodes.example.com/n/a.b",
+            "https://chat-nodes.example.com/n/-bad",
+            "https://chat-nodes.example.com/n/Bad",
+            "https://chat-nodes.example.com/n/",
             "not-a-url",
         ] {
             assert_eq!(
-                parse_public_node_base(bad, "nodes.example.com"),
+                parse_public_node_base(bad, "chat-nodes.example.com"),
                 None,
                 "{bad}"
             );

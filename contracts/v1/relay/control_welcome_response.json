@@ -3,7 +3,7 @@
   "session_id": "rs_0123456789abcdef0123456789abcdef",
   "generation": 4,
   "policy_epoch": 7,
-  "public_origin": "https://nodes.example.com/n/xgrass-example",
+  "public_origin": "https://chat-nodes.example.com/n/xgrass-example",
   "heartbeat_ms": 15000,
   "timeout_ms": 45000
 }

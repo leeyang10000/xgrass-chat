@@ -1095,7 +1095,7 @@ class ConnectionController(
     companion object {
         private val RELAY_LABEL = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-        /** Accept only `https://nodes.example.com/n/<label>` on default 443. */
+        /** Accept only `https://chat-nodes.example.com/n/<label>` on default 443. */
         fun trustedRelayOrigin(raw: String): String? {
             val trimmed = raw.trim()
             val rawNoQuery = trimmed.substringBefore('?').substringBefore('#')
@@ -1111,7 +1111,7 @@ class ConnectionController(
             if (parsed.query != null || parsed.fragment != null) return null
             if (parsed.port != 443) return null
             val host = parsed.host.lowercase()
-            if (host != "nodes.example.com") return null
+            if (host != "chat-nodes.example.com") return null
             var path = parsed.encodedPath
             if (path.endsWith("/")) path = path.trimEnd('/')
             if (!path.startsWith("/n/")) return null

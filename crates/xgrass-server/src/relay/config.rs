@@ -143,7 +143,7 @@ impl RelayConfig {
             enabled: env_bool_or("XGRASS_RELAY_ENABLED", true),
             pilot_nodes,
             node_domain_suffix: env_trimmed("XGRASS_RELAY_NODE_DOMAIN_SUFFIX")
-                .unwrap_or_else(|| "nodes.example.com".to_string())
+                .unwrap_or_else(|| "chat-nodes.example.com".to_string())
                 .trim_matches('.')
                 .to_ascii_lowercase(),
             web_origin: env_trimmed("XGRASS_RELAY_WEB_ORIGIN")

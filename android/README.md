@@ -70,7 +70,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 ### 手填直连与 Server 已认领节点
 
 - 手填直连：名称、HTTPS 节点地址、Key；仅连接信任节点，成功后保存到加密存储，支持删除（不影响 LAN/Server）。
-- 账号认领：`GET /v1/keys`、`POST /v1/keys/claim`；点击已认领节点自动选址：先共享同一发现会话等待局域网候选并先用无凭据 TLS 校验，再发送账号节点 Key 校验 `/api/meta`；局域网不可达时回退到 `/v1/keys` 返回的 `relay_endpoint`（仅接受 `https://nodes.example.com/n/<label>` 路径式 HTTPS base，Host 必须精确为 `nodes.example.com`、默认 443、单标签路径且无 query/fragment/userinfo，无需手机运行任何隧道程序）。访问前通过 `POST /v1/relay/sessions` 获取短期内存票据并随节点请求附带 `X-Xgrass-Relay-Access`（单飞续期、仅发往已验证 base、不写日志/URL/持久化）；证书、身份、协议或鉴权失败立即停止，不会静默尝试其他来源。界面显示「扫描中」「正在通过中继连接」「重新连接中」「无可用地址」等原因。
+- 账号认领：`GET /v1/keys`、`POST /v1/keys/claim`；点击已认领节点自动选址：先共享同一发现会话等待局域网候选并先用无凭据 TLS 校验，再发送账号节点 Key 校验 `/api/meta`；局域网不可达时回退到 `/v1/keys` 返回的 `relay_endpoint`（仅接受 `https://chat-nodes.example.com/n/<label>` 路径式 HTTPS base，Host 必须精确为 `chat-nodes.example.com`、默认 443、单标签路径且无 query/fragment/userinfo，无需手机运行任何隧道程序）。访问前通过 `POST /v1/relay/sessions` 获取短期内存票据并随节点请求附带 `X-Xgrass-Relay-Access`（单飞续期、仅发往已验证 base、不写日志/URL/持久化）；证书、身份、协议或鉴权失败立即停止，不会静默尝试其他来源。界面显示「扫描中」「正在通过中继连接」「重新连接中」「无可用地址」等原因。
 - 中继前提：Server 已为该节点发布有效 `relay_endpoint`（默认关闭，且需 Server 总开关/试点名单、节点本机或环境授权、所有者绑定、权限/配额与有效访问会话）；节点需开启 LAN + TLS 才会通过 mDNS 广播。
 - 退出账号：注销当前会话并尽力解绑本设备通知；正在使用的账号节点连接会断开，独立 LAN 与手填连接不受影响。Server 会话 401 同样清理账号状态。
 

@@ -624,7 +624,7 @@ test("rapid switch aborts the old in-flight request and rejects stale responses"
 });
 
 test("relay connections attach a short-lived access ticket to the exact node origin only", async () => {
-  const origin = "https://nodes.example.com/n/xgrass-a";
+  const origin = "https://chat-nodes.example.com/n/xgrass-a";
   const calls = installFetch((call) => {
     if (call.url === "/v1/relay/sessions" && call.method === "POST") {
       return jsonResponse({

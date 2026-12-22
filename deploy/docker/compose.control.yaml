@@ -49,7 +49,7 @@ services:
       # eligible authorised nodes) and exact trusted origins/suffix.
       XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-1}
       XGRASS_RELAY_PILOT_NODES: ${XGRASS_RELAY_PILOT_NODES:-}
-      XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-nodes.example.com}
+      XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-chat-nodes.example.com}
       XGRASS_RELAY_WEB_ORIGIN: ${XGRASS_RELAY_WEB_ORIGIN:-https://chat.example.com}
       # Private business ingress: only published to host loopback for the
       # host-network Caddy; never expose publicly.

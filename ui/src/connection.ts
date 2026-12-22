@@ -84,7 +84,7 @@ export function normalizeNodeOrigin(raw: string): string {
 }
 
 /** Default trusted deployment host for public node bases (`https://<host>/n/<label>`). */
-export const DEFAULT_NODE_DOMAIN_SUFFIX = "nodes.example.com";
+export const DEFAULT_NODE_DOMAIN_SUFFIX = "chat-nodes.example.com";
 
 function configuredNodeSuffix(explicit?: string | null): string {
   if (explicit && explicit.trim()) return explicit.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
@@ -101,7 +101,7 @@ const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 /**
  * Trusted deployment policy for public relay node bases:
  * - HTTPS only, default port, no userinfo/query/fragment;
- * - exact configured host (default `nodes.example.com`, env
+ * - exact configured host (default `chat-nodes.example.com`, env
  *   `VITE_XGRASS_NODE_DOMAIN_SUFFIX` is the exact host now);
  * - path exactly `/n/<single-lowercase-dns-label>` (optional trailing slash).
  * Returns the normalized base without a trailing slash, or null.

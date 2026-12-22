@@ -218,11 +218,11 @@ class AppsModelsTest {
 
     @Test
     fun relayBasePathScopesAppUrlsAndCookies() {
-        val origin = "https://nodes.example.com/n/xgrass-abc"
+        val origin = "https://chat-nodes.example.com/n/xgrass-abc"
         val prefix = "/apps/release/terminal"
         assertTrue(AppUrlPolicy.isAllowedAbsoluteUrl("$origin/apps/release/terminal/ui/index.html?x=1", origin, prefix))
-        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("https://nodes.example.com/apps/release/terminal/ui/index.html", origin, prefix))
-        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("https://nodes.example.com/n/xgrass-other/apps/release/terminal/ui/index.html", origin, prefix))
+        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("https://chat-nodes.example.com/apps/release/terminal/ui/index.html", origin, prefix))
+        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("https://chat-nodes.example.com/n/xgrass-other/apps/release/terminal/ui/index.html", origin, prefix))
         assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("$origin/api/meta", origin, prefix))
 
         val entry = AppEntry("/apps/release/terminal/ui/index.html?ptyAccess=abc#tasksAccess=xyz", prefix)
@@ -245,7 +245,7 @@ class AppsModelsTest {
         val foreign = "xg_app_s=as_abc; Path=/n/other/apps/release/terminal; HttpOnly; Secure"
         val wrongNode = runCatching { AppLaunchPolicy.validateCookies(listOf(foreign), prefix, origin) }.exceptionOrNull() as AppFailure
         assertEquals("invalid_app_cookie", wrongNode.code)
-        val withDomain = "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/terminal; Domain=nodes.example.com"
+        val withDomain = "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/terminal; Domain=chat-nodes.example.com"
         val domainFailure = runCatching { AppLaunchPolicy.validateCookies(listOf(withDomain), prefix, origin) }.exceptionOrNull() as AppFailure
         assertEquals("invalid_app_cookie", domainFailure.code)
     }

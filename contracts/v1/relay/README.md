@@ -19,9 +19,9 @@ Status vocabulary: `disabled`, `connecting`, `offline`, `ready`, `revoked`,
 `unsupported`. Missing fields on old Servers mean unknown, never enabled.
 
 Public node base: `public_origin` (Welcome/sync), access session `endpoint` and
-`relay_endpoint` are all `https://nodes.example.com/n/<label>` (no trailing
+`relay_endpoint` are all `https://chat-nodes.example.com/n/<label>` (no trailing
 slash, exact shared host). Browser-facing Origins (Apps WS `origin`, iframe
-`postMessage`, CORS allow-list) are the shared `https://nodes.example.com`; the
+`postMessage`, CORS allow-list) are the shared `https://chat-nodes.example.com`; the
 Host still sees stripped loopback paths such as `/api/meta` and `/apps/...`.
 
 ## WebSocket transport

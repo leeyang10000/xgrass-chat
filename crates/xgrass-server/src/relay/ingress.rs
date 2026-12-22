@@ -1929,7 +1929,7 @@ mod tests {
             )
         );
         assert!(sanitize_set_cookie(
-            "xg_app_s=as_abc; Path=/apps/release/demo; Domain=nodes.example.com; Secure",
+            "xg_app_s=as_abc; Path=/apps/release/demo; Domain=chat-nodes.example.com; Secure",
             None,
             "xgrass-abc",
         )
@@ -2019,8 +2019,8 @@ mod tests {
     #[test]
     fn app_origin_matches_shared_browser_origin_not_base_path() {
         assert_eq!(
-            browser_origin_of_base("https://nodes.example.com/n/xgrass-abc").as_deref(),
-            Some("https://nodes.example.com")
+            browser_origin_of_base("https://chat-nodes.example.com/n/xgrass-abc").as_deref(),
+            Some("https://chat-nodes.example.com")
         );
         assert_eq!(browser_origin_of_base("not-a-url"), None);
     }

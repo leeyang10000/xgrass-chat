@@ -22,7 +22,7 @@ const { getConnection, setNodeConnection } = await import("./connection.ts");
 const { lastDeviceKey } = await import("./serverSession.ts");
 type ClaimedKey = import("./serverClient.ts").ClaimedKey;
 
-const TRUSTED_ORIGIN = "https://nodes.example.com/n/xgrass-remote";
+const TRUSTED_ORIGIN = "https://chat-nodes.example.com/n/xgrass-remote";
 
 function futureIso(ms = 300_000): string {
   return new Date(Date.now() + ms).toISOString();

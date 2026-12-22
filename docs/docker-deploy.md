@@ -13,7 +13,7 @@
 | 生产 ACR 覆盖 | `deploy/docker/compose.acr.yaml` | 必须与 `compose.control.yaml` 同时加载；固定 `xgrass-chat-server`（不可被 `SERVER_IMAGE_NAME` 覆盖）与 `${IMAGE_PREFIX}/mysql:8.4`（不跟随 Server tag）；**不得加载 `compose.ci.yaml`** |
 | CI/冒烟覆盖 | `deploy/docker/compose.ci.yaml` | 仅 CI/本地测试：`ports: !override` 取消生产 3100/3101 宿主映射，改为仅 `127.0.0.1:${CI_RELAY_INGRESS_PORT:-13101}:3101`；追加固定 digest 的 `caddy` 服务与仅 `127.0.0.1:${CI_CONTROL_HTTP_PORT:-18080}:80` 映射；Caddy 指向 `server:3100`/`server:3101` |
 | 节点 Compose | `deploy/docker/compose.node.yaml` / `compose.node.lan.yaml` | 项目名 `xgrass-node`；命名卷 `harness_data`、只读 `./certs`、无端口、仅出站网络；LAN overlay 不改端口、保持 `--lan` TLS 语义 |
-| Caddy 片段 | `deploy/docker/Caddyfile`（smoke）、`Caddyfile.site`（Web/Admin/API 三域）、`Caddyfile.nodes`（共享节点主机 `nodes.example.com`，按 `/n/<label>/api\|apps/*` 路径分流） | 仅站点片段；节点站点使用精确主机与普通证书，无 `on_demand` / 通配符，并剥离 `/n/<label>` 前缀、写入 `X-Xgrass-Relay-Label`；共享边缘如保留全局 `on_demand_tls` 由部署方单独评审；Web/Admin 拒绝 `/v1/relay/control\|data`，API 域仅精确两条 WSS 路径且要求 Upgrade；节点站点转发到私网 `127.0.0.1:3101` |
+| Caddy 片段 | `deploy/docker/Caddyfile`（smoke）、`Caddyfile.site`（Web/Admin/API 三域）、`Caddyfile.nodes`（共享节点主机 `chat-nodes.example.com`，按 `/n/<label>/api\|apps/*` 路径分流） | 仅站点片段；节点站点使用精确主机与普通证书，无 `on_demand` / 通配符，并剥离 `/n/<label>` 前缀、写入 `X-Xgrass-Relay-Label`；共享边缘如保留全局 `on_demand_tls` 由部署方单独评审；Web/Admin 拒绝 `/v1/relay/control\|data`，API 域仅精确两条 WSS 路径且要求 Upgrade；节点站点转发到私网 `127.0.0.1:3101` |
 | 环境模板 | `deploy/docker/env.control.example`、`env.node.example` | 复制为 `.env.control` / `.env.node`（gitignore，权限 `600`），不提交真实密码/密钥 |
 
 旧 `compose.frp.yaml`、`frps.toml`、`Dockerfile.frps`、`frps-entrypoint.sh`、`frps` profile/镜像/端口已删除，不得恢复。生产边缘只使用共享 Caddy 占用的 443（及站点所需 80/443 UDP），不暴露 3100/3101 到公网。
@@ -32,7 +32,7 @@
 
 - 镜像/数据库：`IMAGE_PREFIX`（无尾斜杠 ACR 前缀）、固定 7 位已发布 `IMAGE_TAG`（生产禁用 `latest` 等浮动 tag）、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`（`MYSQL_PASSWORD` 直接拼入 URL，仅使用 URL 安全字符；两项分别在模板留空并随机生成）。
 - 站点：`XGRASS_ALLOWED_ORIGINS`（精确逗号分隔 Web/Admin 来源，如 `https://chat.example.com,https://chat-admin.example.com`）、`XGRASS_ADMIN_HOSTS=chat-admin.example.com`。
-- 中继：`XGRASS_RELAY_ENABLED`、`XGRASS_RELAY_PILOT_NODES`（可选，逗号分隔精确 `harness_id` allowlist；留空放行全部合格节点）、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX=nodes.example.com`、`XGRASS_RELAY_WEB_ORIGIN=https://chat.example.com`、`XGRASS_RELAY_INGRESS_TRUSTED_CIDRS`、资源/超时/票据/保留期参数（默认值见 `env.control.example` 与 `docs/deploy-relay.md`）。
+- 中继：`XGRASS_RELAY_ENABLED`、`XGRASS_RELAY_PILOT_NODES`（可选，逗号分隔精确 `harness_id` allowlist；留空放行全部合格节点）、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX=chat-nodes.example.com`、`XGRASS_RELAY_WEB_ORIGIN=https://chat.example.com`、`XGRASS_RELAY_INGRESS_TRUSTED_CIDRS`、资源/超时/票据/保留期参数（默认值见 `env.control.example` 与 `docs/deploy-relay.md`）。
 
 `.env.node`：
 

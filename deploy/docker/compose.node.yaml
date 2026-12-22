@@ -19,7 +19,7 @@ services:
       # XGRASS_RELAY_ENABLED=1 replaces the UI toggle for Docker nodes.
       XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-0}
       XGRASS_RELAY_WEB_ORIGIN: ${XGRASS_RELAY_WEB_ORIGIN:-https://chat.example.com}
-      XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-nodes.example.com}
+      XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-chat-nodes.example.com}
       XGRASS_RELAY_CA_FILE: ${XGRASS_RELAY_CA_FILE:-}
     volumes:
       - harness_data:/data

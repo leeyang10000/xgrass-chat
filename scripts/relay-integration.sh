@@ -41,7 +41,7 @@ CN=chat-server.example.com
 subjectAltName=@alt
 [alt]
 DNS.1=chat-server.example.com
-DNS.2=nodes.example.com
+DNS.2=chat-nodes.example.com
 DNS.3=chat.example.com
 EOF
 openssl req -newkey rsa:2048 -nodes -keyout "$tmp/server.key" -out "$tmp/server.csr" -config "$tmp/san.cnf" >/dev/null 2>&1
@@ -58,7 +58,7 @@ XGRASS_ALLOWED_ORIGINS=https://chat.example.com,https://chat-admin.example.com
 XGRASS_ADMIN_HOSTS=chat-admin.example.com
 XGRASS_RELAY_ENABLED=0
 XGRASS_RELAY_PILOT_NODES=
-XGRASS_RELAY_NODE_DOMAIN_SUFFIX=nodes.example.com
+XGRASS_RELAY_NODE_DOMAIN_SUFFIX=chat-nodes.example.com
 XGRASS_RELAY_WEB_ORIGIN=https://chat.example.com
 XGRASS_CONTROL_DATA_DIR=${tmp}/data
 CI_RELAY_INGRESS_PORT=13101
