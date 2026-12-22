@@ -145,7 +145,7 @@ function RelayDevicesPage() {
             <div>
               <Label htmlFor="relay-master-switch">允许公网远程访问</Label>
               <p className="mt-1 text-xs text-muted-foreground">
-                打开后，已本机授权的节点可以分配 <code>*.nodes.example.com</code> 地址，Web / 外网才能连上。关闭立即断开全部中继会话。
+                打开后，已本机授权的节点可以分配 <code>https://nodes.example.com/n/&lt;label&gt;</code> 地址，Web / 外网才能连上。关闭立即断开全部中继会话。
               </p>
             </div>
             <Switch

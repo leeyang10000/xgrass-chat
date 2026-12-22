@@ -214,10 +214,10 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_SERVER_MASTER_KEY_FILE` | `<data_dir>/server-master.key` | Server 文件主密钥路径；保持 32 字节 Base64、Unix `0600`，已有密文缺密钥时拒绝启动并提示恢复 |
 | `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
 | `XGRASS_TEST_MYSQL_ADMIN_URL` | 未设置 | **仅测试工具**读取：指向一次性临时 MySQL 8.4 的管理员 URL（需建删测试库权限），与生产 `XGRASS_SERVER_DATABASE_URL` 分开；禁止指向线上库或传给 Harness 子进程 |
-| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_PILOT_NODES` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_WEB_ORIGIN` | `1` / 空 / `nodes.example.com` / `https://chat.example.com` | 原生应用层中继总开关，默认开启；首次启动写入数据库后由管理后台「设备管理」控制，启用仍需节点本机授权、所有者绑定与远程访问会话；`XGRASS_RELAY_PILOT_NODES` 是可选 allowlist（留空放行所有已授权合格节点）。详见 `docs/deploy-relay.md` |
+| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_PILOT_NODES` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_WEB_ORIGIN` | `1` / 空 / `nodes.example.com` / `https://chat.example.com` | 原生应用层中继总开关，默认开启；首次启动写入数据库后由管理后台「设备管理」控制，启用仍需节点本机授权、所有者绑定与远程访问会话；节点公网 base 为 `https://nodes.example.com/n/<label>`（精确主机，非通配符后缀）；`XGRASS_RELAY_PILOT_NODES` 是可选 allowlist（留空放行所有已授权合格节点）。详见 `docs/deploy-relay.md` |
 | `XGRASS_RELAY_INGRESS_BIND` / `XGRASS_RELAY_INGRESS_TRUSTED_CIDRS` | `127.0.0.1:3101` / `127.0.0.1/32,::1/128,172.16.0.0/12` | 私有业务监听与可信 Caddy 来源 CIDR；Compose 内监听 `0.0.0.0:3101` 但只映射宿主回环 |
 | `XGRASS_RELAY_MAX_*` / `XGRASS_RELAY_*_TIMEOUT_MS` / `XGRASS_RELAY_ACCESS_*` | 见 `deploy/docker/env.control.example` | 每节点/全局活跃流、长流、短操作预留、待配对、心跳/开流/首响应超时、访问票据 TTL/续期、策略 5 秒复核与流量批次保留期 |
-| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_WEB_ORIGIN` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_CA_FILE`（节点 Host） | `0` / `https://chat.example.com` / `nodes.example.com` / — | 节点远程访问授权（Docker 环境变量为管理员显式授权，UI 只读显示 `managed_by_env`）、精确来源、后缀与可选自托管 CA PEM；不读取旧 FRP 配置/路径 |
+| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_WEB_ORIGIN` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_CA_FILE`（节点 Host） | `0` / `https://chat.example.com` / `nodes.example.com` / — | 节点远程访问授权（Docker 环境变量为管理员显式授权，UI 只读显示 `managed_by_env`）、精确来源、精确节点主机（仅接受 `https://<主机>/n/<label>` base）与可选自托管 CA PEM；不读取旧 FRP 配置/路径 |
 | `XGRASS_UI_DIR` | `ui/dist` | Server 聊天 Web 静态文件目录覆盖（Harness 仅 `--ui-dir` 显式兼容托管） |
 | `XGRASS_ADMIN_DIR` | `admin/dist` | Server 管理后台 SPA 静态文件目录覆盖；容器内为 `/app/admin` |
 | `XGRASS_ADMIN_HOSTS` | `chat-admin.example.com` | 逗号分隔的 Host 列表；命中时 Server 提供管理后台 SPA，其余 Host 仍提供聊天 UI / API |

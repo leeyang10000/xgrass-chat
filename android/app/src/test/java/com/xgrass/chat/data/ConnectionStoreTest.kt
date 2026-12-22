@@ -77,7 +77,7 @@ class ConnectionStoreTest {
 
     @Test
     fun accountDeviceSelectionCoversZeroOneMultipleAndHistoryBranches() {
-        fun key(id: String, harness: String, endpoint: String? = "https://x.nodes.example.com") =
+        fun key(id: String, harness: String, endpoint: String? = "https://nodes.example.com/n/x") =
             ClaimedKey(id = id, name = "Default", harnessId = harness, token = "xg_secret", relayEndpoint = endpoint)
 
         assertTrue(AccountDeviceSelector.decide(emptyList(), null) is AccountDeviceDecision.ZeroDevices)
@@ -200,16 +200,31 @@ class ConnectionStoreTest {
     }
 
     @Test
-    fun trustedRelayOriginAcceptsOnlyHttpsSingleLabelNodes() {
-        assertEquals("https://xgrass-abc.nodes.example.com", ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com/"))
-        assertNull(ConnectionController.trustedRelayOrigin("http://xgrass-abc.nodes.example.com"))
-        assertNull(ConnectionController.trustedRelayOrigin("https://evil.example.com"))
+    fun trustedRelayOriginAcceptsOnlyPathBasedNodeBase() {
+        assertEquals(
+            "https://nodes.example.com/n/xgrass-abc",
+            ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/xgrass-abc/"),
+        )
+        assertEquals(
+            "https://nodes.example.com/n/xgrass-abc",
+            ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/xgrass-abc"),
+        )
+        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com"))
         assertNull(ConnectionController.trustedRelayOrigin("https://a.b.nodes.example.com"))
         assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com"))
-        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com:8443"))
-        assertNull(ConnectionController.trustedRelayOrigin("https://user:pass@xgrass-abc.nodes.example.com"))
-        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com/api"))
-        assertNull(ConnectionController.trustedRelayOrigin("https://xgrass-abc.nodes.example.com/?q=1"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/"))
+        assertNull(ConnectionController.trustedRelayOrigin("http://nodes.example.com/n/xgrass-abc"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://evil.example.com"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com:8443/n/xgrass-abc"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://user:pass@nodes.example.com/n/xgrass-abc"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/xgrass-abc/api"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/xgrass-abc?q=1"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/../x"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/x/../y"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/xgrass-abc#f"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/a.b"))
+        assertNull(ConnectionController.trustedRelayOrigin("https://nodes.example.com/n/Bad"))
     }
 }
 

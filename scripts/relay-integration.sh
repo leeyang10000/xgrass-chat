@@ -25,8 +25,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Temporary CA + server certificate for the API domain; clients trust only
-# this CA through CURL_CA_BUNDLE / REQUESTS_CA_BUNDLE.
+# Temporary CA + server certificate for the API and shared node domains (no
+# wildcard SAN); clients trust only this CA through CURL_CA_BUNDLE /
+# REQUESTS_CA_BUNDLE.
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
   -keyout "$tmp/ca.key" -out "$tmp/ca.crt" -subj "/CN=Xgrass Relay Test CA" >/dev/null 2>&1
 cat >"$tmp/san.cnf" <<'EOF'
@@ -40,7 +41,7 @@ CN=chat-server.example.com
 subjectAltName=@alt
 [alt]
 DNS.1=chat-server.example.com
-DNS.2=*.nodes.example.com
+DNS.2=nodes.example.com
 DNS.3=chat.example.com
 EOF
 openssl req -newkey rsa:2048 -nodes -keyout "$tmp/server.key" -out "$tmp/server.csr" -config "$tmp/san.cnf" >/dev/null 2>&1

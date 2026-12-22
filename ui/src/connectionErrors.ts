@@ -23,7 +23,10 @@ export function describeConnectError(error: unknown): string {
     }
     if (error.code === "timeout") return "连接节点超时，请检查网络后重试";
     if (error.network) {
-      return `无法连接节点（地址不可达或 TLS 证书不受信任）：${error.message}`;
+      if (/failed to fetch/i.test(error.message)) {
+        return `无法连接节点（公网域名未解析、证书未签发或跨域被拦截）：${error.message}`;
+      }
+      return `无法连接节点（地址不可达或网络被拦截）：${error.message}`;
     }
     return error.message || "连接失败";
   }

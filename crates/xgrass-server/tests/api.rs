@@ -832,22 +832,85 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(origin.starts_with("https://xgrass-"));
-        assert!(origin.ends_with(".nodes.example.com"));
-        let assigned_domain = origin.trim_start_matches("https://").to_string();
-        // Caddy ask approves only exact allocated/authorised pilot domains.
+        let node_prefix = "https://nodes.example.com/n/";
+        let label = origin
+            .strip_prefix(node_prefix)
+            .expect("relay public_origin must be a path-based node base");
+        assert!(label.starts_with("xgrass-"));
+        assert!(!label.contains('.') && !label.contains('/'));
+        // Caddy ask approves only the exact shared node host.
         let response = http
-            .get(format!("{base}/internal/caddy/ask?domain={assigned_domain}"))
+            .get(format!("{base}/internal/caddy/ask?domain=nodes.example.com"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
+        let response = http
+            .get(format!(
+                "{base}/internal/caddy/ask?domain={label}.nodes.example.com"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
         let response = http
             .get(format!("{base}/internal/caddy/ask?domain=evil.nodes.example.com"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 404);
+
+        // Private ingress trusts only the exact node host + edge-set label.
+        let ingress = format!(
+            "http://127.0.0.1:{}",
+            server.ingress_port.expect("ingress listener")
+        );
+        let ingress_request = |host: &str, label: Option<&str>| {
+            let mut builder = http
+                .get(format!("{ingress}/api/meta"))
+                .header("host", host)
+                .header("x-xgrass-relay-host", host)
+                .header("x-xgrass-relay-sni", host)
+                .header("origin", "https://chat.example.com");
+            if let Some(label) = label {
+                builder = builder.header("x-xgrass-relay-label", label);
+            }
+            builder.send()
+        };
+        // Missing label -> 404, with error CORS for the trusted Web origin.
+        let response = ingress_request("nodes.example.com", None).await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://chat.example.com")
+        );
+        // Unknown/mismatched label -> 404.
+        let response = ingress_request("nodes.example.com", Some("xgrass-unknown"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        // Legacy subdomain host is rejected even with a valid label.
+        let response = ingress_request(&format!("{label}.nodes.example.com"), Some(label))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        // Valid node host + label, but no live harness session -> 503 with CORS.
+        let response = ingress_request("nodes.example.com", Some(label))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://chat.example.com")
+        );
+        assert_eq!(body(response).await["code"], "offline");
+
         // Non-owner cannot revoke/re-approve.
         let response = http
             .put(format!("{base}/v1/harnesses/{login_harness_id}/relay-policy"))
@@ -868,7 +931,9 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         assert_eq!(response.status(), 200);
         assert_eq!(body(response).await["relay"]["status"], "revoked");
         let response = http
-            .get(format!("{base}/internal/caddy/ask?domain={assigned_domain}"))
+            .get(format!(
+                "{base}/internal/caddy/ask?domain={label}.nodes.example.com"
+            ))
             .send()
             .await
             .unwrap();
@@ -1016,8 +1081,11 @@ async fn relay_overlay_status_for(pilots: Vec<String>, expect_allowed: bool) {
         if expect_allowed {
             assert_eq!(sync_body["relay"]["status"], "offline");
             let origin = sync_body["relay"]["public_origin"].as_str().unwrap();
-            assert!(origin.starts_with("https://xgrass-"));
-            assert!(origin.ends_with(".nodes.example.com"));
+            let label = origin
+                .strip_prefix("https://nodes.example.com/n/")
+                .expect("relay public_origin must be a path-based node base");
+            assert!(label.starts_with("xgrass-"));
+            assert!(!label.contains('.') && !label.contains('/'));
         } else {
             assert_eq!(sync_body["relay"]["status"], "disabled");
             assert_eq!(sync_body["relay"]["reason_code"], "remote_denied");
@@ -1056,8 +1124,11 @@ async fn relay_overlay_status_for(pilots: Vec<String>, expect_allowed: bool) {
             );
             if status == "ready" {
                 let endpoint = key["relay_endpoint"].as_str().expect("ready key endpoint");
-                assert!(endpoint.starts_with("https://xgrass-"));
-                assert!(endpoint.ends_with(".nodes.example.com"));
+                let label = endpoint
+                    .strip_prefix("https://nodes.example.com/n/")
+                    .expect("relay endpoint must be a path-based node base");
+                assert!(label.starts_with("xgrass-"));
+                assert!(!label.contains('.') && !label.contains('/'));
             } else {
                 assert!(key["relay_endpoint"].is_null());
             }

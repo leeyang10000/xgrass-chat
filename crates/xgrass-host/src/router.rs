@@ -317,8 +317,16 @@ async fn relay_app_origin_middleware(
     }
     let mut allowed = vec![state.relay_web_origin.clone()];
     if let Some(public) = state.relay_public_origin() {
-        if !allowed.contains(&public) {
-            allowed.push(public);
+        // Node bases carry `/n/<label>`; browser Origins and iframe
+        // postMessage targets use only the shared origin.
+        if let Some(browser_origin) = url::Url::parse(&public)
+            .ok()
+            .map(|parsed| parsed.origin().ascii_serialization())
+            .filter(|origin| origin != "null")
+        {
+            if !allowed.contains(&browser_origin) {
+                allowed.push(browser_origin);
+            }
         }
     }
     for origin in state.allowed_origins.iter() {

@@ -957,19 +957,31 @@ class ConnectionController(
     fun trustedRelayOrigin(raw: String): String? = Companion.trustedRelayOrigin(raw)
 
     companion object {
-        /** Accept only HTTPS single-label hosts under nodes.example.com on 443. */
+        private val RELAY_LABEL = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+        /** Accept only `https://nodes.example.com/n/<label>` on default 443. */
         fun trustedRelayOrigin(raw: String): String? {
-            val parsed = raw.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
+            val trimmed = raw.trim()
+            val rawNoQuery = trimmed.substringBefore('?').substringBefore('#')
+            if (rawNoQuery.contains("/../") || rawNoQuery.endsWith("/..") ||
+                rawNoQuery.contains("/./") || rawNoQuery.endsWith("/.") ||
+                rawNoQuery.contains("%2e", ignoreCase = true)
+            ) {
+                return null
+            }
+            val parsed = trimmed.toHttpUrlOrNull() ?: return null
             if (parsed.scheme != "https") return null
             if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
-            if (parsed.encodedPath != "/" || parsed.query != null || parsed.fragment != null) return null
+            if (parsed.query != null || parsed.fragment != null) return null
             if (parsed.port != 443) return null
             val host = parsed.host.lowercase()
-            val suffix = "nodes.example.com"
-            if (!host.endsWith(".$suffix")) return null
-            val label = host.removeSuffix(".$suffix")
-            if (label.isEmpty() || label.contains('.')) return null
-            return "https://$host"
+            if (host != "nodes.example.com") return null
+            var path = parsed.encodedPath
+            if (path.endsWith("/")) path = path.trimEnd('/')
+            if (!path.startsWith("/n/")) return null
+            val label = path.substring("/n/".length)
+            if (!RELAY_LABEL.matches(label)) return null
+            return "https://$host/n/$label"
         }
     }
 

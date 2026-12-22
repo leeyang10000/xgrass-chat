@@ -44,7 +44,12 @@ test("Caddy site allows relay WSS only on API domain and nodes use private ingre
   assert.ok(site.includes("header Upgrade websocket"));
   assert.ok(site.includes("{$CHAT_API_SITE:chat-server.example.com}"));
   const nodes = read("deploy/docker/Caddyfile.nodes");
+  assert.ok(nodes.includes("{$CHAT_NODES_SITE:nodes.example.com}"));
   assert.ok(nodes.includes("{$CHAT_RELAY_UPSTREAM:127.0.0.1:3101}"));
   assert.ok(nodes.includes("X-Xgrass-Relay-Sni {http.request.tls.server_name}"));
+  assert.ok(nodes.includes("X-Xgrass-Relay-Label {re.api.1}"));
+  assert.ok(nodes.includes("X-Xgrass-Relay-Label {re.apps.1}"));
+  assert.ok(!/on_demand/i.test(nodes), "nodes site must use an ordinary certificate");
+  assert.ok(!/\*\.nodes/.test(nodes), "nodes site must not use wildcard hosts");
   assert.ok(!/forward_auth|CHAT_FRP/i.test(nodes));
 });

@@ -13,7 +13,7 @@
 | 生产 ACR 覆盖 | `deploy/docker/compose.acr.yaml` | 必须与 `compose.control.yaml` 同时加载；固定 `xgrass-chat-server`（不可被 `SERVER_IMAGE_NAME` 覆盖）与 `${IMAGE_PREFIX}/mysql:8.4`（不跟随 Server tag）；**不得加载 `compose.ci.yaml`** |
 | CI/冒烟覆盖 | `deploy/docker/compose.ci.yaml` | 仅 CI/本地测试：`ports: !override` 取消生产 3100/3101 宿主映射，改为仅 `127.0.0.1:${CI_RELAY_INGRESS_PORT:-13101}:3101`；追加固定 digest 的 `caddy` 服务与仅 `127.0.0.1:${CI_CONTROL_HTTP_PORT:-18080}:80` 映射；Caddy 指向 `server:3100`/`server:3101` |
 | 节点 Compose | `deploy/docker/compose.node.yaml` / `compose.node.lan.yaml` | 项目名 `xgrass-node`；命名卷 `harness_data`、只读 `./certs`、无端口、仅出站网络；LAN overlay 不改端口、保持 `--lan` TLS 语义 |
-| Caddy 片段 | `deploy/docker/Caddyfile`（smoke）、`Caddyfile.site`（Web/Admin/API 三域）、`Caddyfile.nodes`（`*.nodes.example.com`） | 仅站点片段；共享边缘的全局 `on_demand_tls` 由部署方单独评审；Web/Admin 拒绝 `/v1/relay/control|data`，API 域仅精确两条 WSS 路径且要求 Upgrade；节点域转发到私网 `127.0.0.1:3101` |
+| Caddy 片段 | `deploy/docker/Caddyfile`（smoke）、`Caddyfile.site`（Web/Admin/API 三域）、`Caddyfile.nodes`（共享节点主机 `nodes.example.com`，按 `/n/<label>/api\|apps/*` 路径分流） | 仅站点片段；节点站点使用精确主机与普通证书，无 `on_demand` / 通配符，并剥离 `/n/<label>` 前缀、写入 `X-Xgrass-Relay-Label`；共享边缘如保留全局 `on_demand_tls` 由部署方单独评审；Web/Admin 拒绝 `/v1/relay/control\|data`，API 域仅精确两条 WSS 路径且要求 Upgrade；节点站点转发到私网 `127.0.0.1:3101` |
 | 环境模板 | `deploy/docker/env.control.example`、`env.node.example` | 复制为 `.env.control` / `.env.node`（gitignore，权限 `600`），不提交真实密码/密钥 |
 
 旧 `compose.frp.yaml`、`frps.toml`、`Dockerfile.frps`、`frps-entrypoint.sh`、`frps` profile/镜像/端口已删除，不得恢复。生产边缘只使用共享 Caddy 占用的 443（及站点所需 80/443 UDP），不暴露 3100/3101 到公网。
@@ -24,7 +24,7 @@
 - `server`：容器内 `0.0.0.0:3100` 给控制面/SPA/API/内部 `ask`，`0.0.0.0:3101` 仅作为私有中继业务入口（`XGRASS_RELAY_INGRESS_BIND`）。宿主只映射 `127.0.0.1:3100:3100` 与 `127.0.0.1:3101:3101`，供 host 网络模式的共享 Caddy 访问；不要把任一端口绑定到 `0.0.0.0` / 公网。
 - `server` 依赖 `mysql` healthy；只注入指向 `xgrass_chat` 的 `XGRASS_SERVER_DATABASE_URL`，不注入 root 密码。主密钥位于 `/data/server-master.key`。
 - 健康检查：`docker exec <server-cid> curl -fsS http://127.0.0.1:3100/health` 应为 `{"ok":true}`。
-- 中继默认 `XGRASS_RELAY_ENABLED=1`，正式总开关在管理后台「设备管理」；即使打开总开关，还必须提供精确 Web Origin、合法节点后缀，并满足节点授权/所有者绑定/访问会话等条件；`XGRASS_RELAY_PILOT_NODES` 留空放行所有已授权合格节点，非空则作为 allowlist。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` 证明头。
+- 中继默认 `XGRASS_RELAY_ENABLED=1`，正式总开关在管理后台「设备管理」；即使打开总开关，还必须提供精确 Web Origin、合法精确节点主机，并满足节点授权/所有者绑定/访问会话等条件；`XGRASS_RELAY_PILOT_NODES` 留空放行所有已授权合格节点，非空则作为 allowlist。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` / `X-Xgrass-Relay-Label` 证明头。
 
 ## 3. 环境模板要点
 
@@ -80,6 +80,6 @@ IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ## 7. 排查
 
 - Compose 插值校验：`docker compose --env-file .env.control --env-file .env.release -f compose.control.yaml -f compose.acr.yaml config -q`（错误输出可能含变量值，对外粘贴前先脱敏，不直接贴完整 `compose config`）。
-- Caddy 校验：`caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`（在共享边缘容器内执行，先确认加载了站点片段与全局 `on_demand_tls`）。
+- Caddy 校验：`caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`（在共享边缘容器内执行，先确认 `chat.caddy` 与 `nodes.caddy` 站点片段已加载；节点站点使用精确主机普通证书，不依赖全局 `on_demand_tls`）。
 - 若 shell 环境变量（如 `IMAGE_PREFIX`、`IMAGE_TAG`、`MYSQL_*`、`COMPOSE_PROFILES`）抢占 env 文件，在子 shell 中先 `unset` 这些变量再操作。
 - 中继返回 404/503/429/502/504、撤销与审计、资源上限、日志脱敏说明见 `docs/deploy-relay.md`。

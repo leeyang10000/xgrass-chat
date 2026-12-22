@@ -22,7 +22,7 @@ use xgrass_relay_protocol::WsFrame;
 use xgrass_relay_protocol::{
     classify_target, is_allowed_api_request, is_allowed_app_request, validate_target, DataMessage,
     ErrorCode, HeaderPairs, RequestKind, RouteClass, TargetError, HEADER_PROOF_HOST,
-    HEADER_PROOF_SNI, RELAY_ACCESS_HEADER,
+    HEADER_PROOF_LABEL, HEADER_PROOF_SNI, RELAY_ACCESS_HEADER,
 };
 
 use crate::relay::access::{AccessContext, AccessError};
@@ -80,10 +80,49 @@ fn api_origin_allowed(state: &ServerState, origin: &str) -> bool {
         || state.allowed_origins.iter().any(|item| item == origin)
 }
 
+fn browser_origin_of_base(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
+}
+
 fn app_origin_allowed(state: &ServerState, auth: &IngressAuth, origin: &str) -> bool {
     origin == state.relay.config.web_origin
-        || origin == auth.public_origin
+        || browser_origin_of_base(&auth.public_origin).is_some_and(|value| value == origin)
         || state.allowed_origins.iter().any(|item| item == origin)
+}
+
+/// Pre-authentication CORS origin: only trusted browser origins receive
+/// error CORS headers, and routing/authentication is never waived.
+fn pre_auth_cors_origin(state: &ServerState, headers: &HeaderMap) -> Option<String> {
+    let origin = origin_of(headers)?;
+    let browser_origin =
+        xgrass_relay_protocol::public_browser_origin(&state.relay.config.node_domain_suffix);
+    if origin == state.relay.config.web_origin
+        || origin == browser_origin
+        || state.allowed_origins.iter().any(|item| *item == origin)
+    {
+        Some(origin)
+    } else {
+        None
+    }
+}
+
+fn attach_cors_origin(response: &mut Response, origin: &str) {
+    if response
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
 }
 
 fn is_websocket_request(headers: &HeaderMap) -> bool {
@@ -269,17 +308,7 @@ async fn authenticate_ingress(
             None,
         ));
     }
-    let suffix = format!(".{}", config.node_domain_suffix);
-    let Some(label) = proof_host.strip_suffix(&suffix) else {
-        return Err(error_response(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "unknown node domain",
-            None,
-            None,
-        ));
-    };
-    if label.contains('.') || !label_valid(label) {
+    if proof_host != config.node_domain_suffix {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -288,6 +317,22 @@ async fn authenticate_ingress(
             None,
         ));
     }
+    // The label comes exclusively from the edge-overwritten path proof header.
+    let proof_label = headers
+        .get(HEADER_PROOF_LABEL)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim())
+        .unwrap_or("");
+    if !label_valid(proof_label) {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "unknown node domain",
+            None,
+            None,
+        ));
+    }
+    let label = proof_label;
     let row = match relay_row_by_label(&state.store, label).await {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -513,9 +558,15 @@ async fn ingress_handler(State(state): State<ServerState>, request: Request) -> 
             None,
         );
     };
+    let cors_origin = pre_auth_cors_origin(&state, request.headers());
     let auth = match authenticate_ingress(&state, request.headers(), peer).await {
         Ok(auth) => auth,
-        Err(response) => return response,
+        Err(mut response) => {
+            if let Some(origin) = cors_origin.as_deref() {
+                attach_cors_origin(&mut response, origin);
+            }
+            return response;
+        }
     };
     let method = request.method().clone();
     let raw_target = request
@@ -523,34 +574,46 @@ async fn ingress_handler(State(state): State<ServerState>, request: Request) -> 
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
-    if let Err(error) = validate_target(&raw_target) {
-        return error_response(
+    if validate_target(&raw_target).is_err() {
+        let mut response = error_response(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "invalid request target",
             None,
             None,
         );
+        if let Some(origin) = cors_origin.as_deref() {
+            attach_cors_origin(&mut response, origin);
+        }
+        return response;
     }
     let route = match classify_target(&raw_target) {
         Ok((route, _)) => route,
         Err(TargetError::Forbidden) => {
-            return error_response(
+            let mut response = error_response(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "unknown route",
                 None,
                 None,
-            )
+            );
+            if let Some(origin) = cors_origin.as_deref() {
+                attach_cors_origin(&mut response, origin);
+            }
+            return response;
         }
         Err(TargetError::BadRequest) => {
-            return error_response(
+            let mut response = error_response(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
                 "invalid request target",
                 None,
                 None,
-            )
+            );
+            if let Some(origin) = cors_origin.as_deref() {
+                attach_cors_origin(&mut response, origin);
+            }
+            return response;
         }
     };
     let origin = origin_of(request.headers());
@@ -830,6 +893,7 @@ async fn handle_api(
                 ResponseMode::Api,
                 allow_origin.as_deref(),
                 None,
+                &auth.label,
             );
             result.response
         }
@@ -854,6 +918,7 @@ fn filter_headers_in_place(
     mode: ResponseMode,
     origin: Option<&str>,
     app_prefix: Option<&str>,
+    node_label: &str,
 ) {
     let keep: &[&str] = match mode {
         ResponseMode::Api => &[
@@ -899,7 +964,14 @@ fn filter_headers_in_place(
             if lower == "location" {
                 if let Ok(raw) = value.to_str() {
                     if raw.starts_with('/') && !raw.starts_with("//") && !raw.contains('\\') {
-                        filtered.append(name.clone(), value.clone());
+                        let prefixed = if raw.starts_with("/apps/") || raw.starts_with("/api/") {
+                            format!("/n/{node_label}{raw}")
+                        } else {
+                            raw.to_string()
+                        };
+                        if let Ok(rewritten) = HeaderValue::from_str(&prefixed) {
+                            filtered.append(name.clone(), rewritten);
+                        }
                     }
                 }
                 continue;
@@ -907,7 +979,7 @@ fn filter_headers_in_place(
             filtered.append(name.clone(), value.clone());
         } else if mode == ResponseMode::Apps && lower == "set-cookie" {
             if let Ok(raw) = value.to_str() {
-                if let Some(sanitized) = sanitize_set_cookie(raw, app_prefix) {
+                if let Some(sanitized) = sanitize_set_cookie(raw, app_prefix, node_label) {
                     if let Ok(value) = HeaderValue::from_str(&sanitized) {
                         filtered.append(header::SET_COOKIE, value);
                     }
@@ -932,7 +1004,7 @@ fn filter_headers_in_place(
     *headers = filtered;
 }
 
-fn sanitize_set_cookie(raw: &str, prefix: Option<&str>) -> Option<String> {
+fn sanitize_set_cookie(raw: &str, prefix: Option<&str>, node_label: &str) -> Option<String> {
     let mut parts = raw.split(';');
     let first = parts.next()?.trim();
     let (name, value) = first.split_once('=')?;
@@ -961,6 +1033,7 @@ fn sanitize_set_cookie(raw: &str, prefix: Option<&str>) -> Option<String> {
                         return None;
                     }
                 }
+                "domain" => return None,
                 "samesite" => {
                     if matches!(val.to_ascii_lowercase().as_str(), "none" | "lax" | "strict") {
                         same_site = Some(val.to_string());
@@ -981,7 +1054,7 @@ fn sanitize_set_cookie(raw: &str, prefix: Option<&str>) -> Option<String> {
             return None;
         }
     }
-    let mut out = format!("{name}={value}; Path={path}; HttpOnly; Secure");
+    let mut out = format!("{name}={value}; Path=/n/{node_label}{path}; HttpOnly; Secure");
     if let Some(same_site) = same_site {
         out.push_str("; SameSite=");
         out.push_str(&same_site);
@@ -1240,6 +1313,7 @@ async fn handle_apps(
                 ResponseMode::Apps,
                 allow_origin.as_deref(),
                 None,
+                &auth.label,
             );
             result.response
         }
@@ -1305,14 +1379,7 @@ async fn handle_apps_exchange(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if parent_origin.is_empty()
-        || !(parent_origin == state.relay.config.web_origin
-            || parent_origin == auth.public_origin
-            || state
-                .allowed_origins
-                .iter()
-                .any(|item| item == parent_origin))
-    {
+    if parent_origin.is_empty() || !app_origin_allowed(state, auth, parent_origin) {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden_launch_origin",
@@ -1443,6 +1510,7 @@ async fn handle_apps_exchange(
                 ResponseMode::Apps,
                 allow_origin.as_deref(),
                 Some(&binding.path_prefix),
+                &auth.label,
             );
             result.response
         }
@@ -1798,4 +1866,96 @@ async fn app_ws_bridge(
             1,
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_set_cookie_prefixes_node_path_and_rejects_domain() {
+        assert_eq!(
+            sanitize_set_cookie(
+                "xg_app_s=as_abc; Path=/apps/release/demo; HttpOnly; Secure; SameSite=None",
+                Some("/apps/release/demo"),
+                "xgrass-abc",
+            )
+            .as_deref(),
+            Some(
+                "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/demo; HttpOnly; Secure; SameSite=None"
+            )
+        );
+        assert!(sanitize_set_cookie(
+            "xg_app_s=as_abc; Path=/apps/release/demo; Domain=nodes.example.com; Secure",
+            None,
+            "xgrass-abc",
+        )
+        .is_none());
+        assert!(sanitize_set_cookie(
+            "xg_app_s=as_abc; Path=/other/release/demo; Secure",
+            None,
+            "xgrass-abc",
+        )
+        .is_none());
+        assert!(sanitize_set_cookie(
+            "xg_app_s=as_abc; Path=/apps/release/demo; Secure",
+            Some("/apps/release/other"),
+            "xgrass-abc",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn filter_headers_prefixes_relative_locations_and_app_cookie_paths() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::LOCATION,
+            HeaderValue::from_static("/apps/release/demo/ui/index.html"),
+        );
+        headers.append(header::LOCATION, HeaderValue::from_static("/api/meta"));
+        headers.append(
+            header::LOCATION,
+            HeaderValue::from_static("https://example.com/absolute"),
+        );
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("xg_app_s=as_abc; Path=/apps/release/demo; HttpOnly; Secure"),
+        );
+        filter_headers_in_place(
+            &mut headers,
+            ResponseMode::Apps,
+            None,
+            Some("/apps/release/demo"),
+            "xgrass-abc",
+        );
+        let locations: Vec<_> = headers
+            .get_all(header::LOCATION)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            locations,
+            vec![
+                "/n/xgrass-abc/apps/release/demo/ui/index.html".to_string(),
+                "/n/xgrass-abc/api/meta".to_string(),
+            ]
+        );
+        assert_eq!(
+            headers
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/demo; HttpOnly; Secure; SameSite=None"
+        );
+    }
+
+    #[test]
+    fn app_origin_matches_shared_browser_origin_not_base_path() {
+        assert_eq!(
+            browser_origin_of_base("https://nodes.example.com/n/xgrass-abc").as_deref(),
+            Some("https://nodes.example.com")
+        );
+        assert_eq!(browser_origin_of_base("not-a-url"), None);
+    }
 }

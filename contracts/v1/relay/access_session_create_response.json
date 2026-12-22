@@ -1,6 +1,6 @@
 {
   "id": "rls_example_session_01",
-  "endpoint": "https://abcd1234.nodes.example.com",
+  "endpoint": "https://nodes.example.com/n/abcd1234",
   "access_token": "xra_FAKE_SHORT_LIVED_TICKET_PLACEHOLDER",
   "expires_at": "2026-12-21T12:05:00Z",
   "renew_after": "2026-12-21T12:04:00Z",

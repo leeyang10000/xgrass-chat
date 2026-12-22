@@ -53,6 +53,19 @@ class HarnessApiTest {
     }
 
     @Test
+    fun pathBasedRelayBasePrefixesApiPathsAndAuth() {
+        server.enqueue(jsonResponse(resource("meta.json")))
+        val base = "${origin()}/n/xgrass-abc"
+        val meta = runBlocking {
+            HarnessApi.probeNodeMeta(base, "xg_test_key", allowLoopbackHttp = true)
+        }
+        assertEquals("h_01J00000000000000000000000", meta.harnessId)
+        val req = server.takeRequest()
+        assertEquals("/n/xgrass-abc/api/meta", req.path)
+        assertEquals("Bearer xg_test_key", req.getHeader("Authorization"))
+    }
+
+    @Test
     fun probeNodeMetaRejectsIdentityAndProtocolMismatch() {
         server.enqueue(jsonResponse(resource("meta.json")))
         try {

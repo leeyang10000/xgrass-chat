@@ -1,6 +1,7 @@
 # Smoke-only Caddy entrypoint (NOT used in production; production copies only
-# Caddyfile.site/Caddyfile.nodes to the shared edge sites directory and adds
-# the global on_demand_tls option in the shared-host review).
+# Caddyfile.site/Caddyfile.nodes to the shared edge sites directory). The node
+# site uses the exact node host with an ordinary certificate and no on-demand
+# TLS; the global option below is kept only for backward-compatible smoke runs.
 
 {
 	on_demand_tls {

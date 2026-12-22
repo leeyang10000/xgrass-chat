@@ -83,7 +83,7 @@ export function normalizeNodeOrigin(raw: string): string {
   return parsed.origin;
 }
 
-/** Default trusted deployment suffix for public node origins (<label>.nodes.example.com). */
+/** Default trusted deployment host for public node bases (`https://<host>/n/<label>`). */
 export const DEFAULT_NODE_DOMAIN_SUFFIX = "nodes.example.com";
 
 function configuredNodeSuffix(explicit?: string | null): string {
@@ -99,11 +99,12 @@ function configuredNodeSuffix(explicit?: string | null): string {
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /**
- * Trusted deployment policy for public relay node origins:
- * - HTTPS only, default port, exact origin without path/query/fragment/userinfo;
- * - a single valid DNS label directly under the configured node suffix
- *   (default `nodes.example.com`), never an arbitrary host/IP/port.
- * Returns the normalized origin or null.
+ * Trusted deployment policy for public relay node bases:
+ * - HTTPS only, default port, no userinfo/query/fragment;
+ * - exact configured host (default `nodes.example.com`, env
+ *   `VITE_XGRASS_NODE_DOMAIN_SUFFIX` is the exact host now);
+ * - path exactly `/n/<single-lowercase-dns-label>` (optional trailing slash).
+ * Returns the normalized base without a trailing slash, or null.
  */
 export function normalizeTrustedNodeOrigin(
   raw: string,
@@ -120,15 +121,34 @@ export function normalizeTrustedNodeOrigin(
   if (parsed.protocol !== "https:") return null;
   if (parsed.username || parsed.password) return null;
   if (parsed.search || parsed.hash) return null;
-  if (parsed.pathname && parsed.pathname !== "/") return null;
   if (parsed.port) return null;
   const host = parsed.hostname.toLowerCase();
-  const domainSuffix = configuredNodeSuffix(suffix);
-  const ending = `.${domainSuffix}`;
-  if (!host.endsWith(ending)) return null;
-  const label = host.slice(0, -ending.length);
-  if (!label || label.includes(".") || !DNS_LABEL.test(label)) return null;
-  return `https://${host}`;
+  const expectedHost = configuredNodeSuffix(suffix);
+  if (!expectedHost || host !== expectedHost) return null;
+  const withoutScheme = trimmed.includes("://")
+    ? trimmed.slice(trimmed.indexOf("://") + 3)
+    : "";
+  const slash = withoutScheme.indexOf("/");
+  const rawPath = slash >= 0 ? withoutScheme.slice(slash) : "";
+  if (
+    rawPath
+      .split("/")
+      .some(
+        (segment) =>
+          segment === "." ||
+          segment === ".." ||
+          segment.toLowerCase() === "%2e" ||
+          segment.toLowerCase() === "%2e%2e",
+      )
+  ) {
+    return null;
+  }
+  const path = parsed.pathname;
+  if (!path.startsWith("/n/")) return null;
+  let label = path.slice("/n/".length);
+  if (label.endsWith("/")) label = label.slice(0, -1);
+  if (!label || label.includes("/") || !DNS_LABEL.test(label)) return null;
+  return `https://${host}/n/${label}`;
 }
 
 export function isTrustedNodeOrigin(raw: string, suffix?: string | null): boolean {

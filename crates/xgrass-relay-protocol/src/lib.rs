@@ -31,6 +31,8 @@ pub const DATA_PATH: &str = "/v1/relay/data";
 /// Internal node header proofs set (overwritten) by the Caddy edge.
 pub const HEADER_PROOF_SNI: &str = "x-xgrass-relay-sni";
 pub const HEADER_PROOF_HOST: &str = "x-xgrass-relay-host";
+/// Single node label extracted from the path prefix and set by the edge.
+pub const HEADER_PROOF_LABEL: &str = "x-xgrass-relay-label";
 /// Internal host-to-listener per-process random credential header.
 pub const HEADER_INTERNAL_TOKEN: &str = "x-xgrass-relay-internal";
 /// Short-lived visitor access ticket header for `/api/*` data-plane requests.
@@ -38,6 +40,72 @@ pub const HEADER_RELAY_ACCESS: &str = "x-xgrass-relay-access";
 
 /// Request header carrying a visitor relay access ticket.
 pub const RELAY_ACCESS_HEADER: &str = "x-xgrass-relay-access";
+
+/// Valid single lowercase DNS label (the node label path segment).
+pub fn node_label_valid(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    bytes.iter().all(|b| allowed(*b)) && bytes[0] != b'-' && bytes[bytes.len() - 1] != b'-'
+}
+
+/// Public node base URL: `https://{host}/n/{label}` (no trailing slash).
+pub fn public_node_base(host: &str, label: &str) -> String {
+    format!("https://{host}/n/{label}")
+}
+
+/// Browser-facing origin shared by all nodes: `https://{host}`.
+pub fn public_browser_origin(host: &str) -> String {
+    format!("https://{host}")
+}
+
+/// Parse a public node base URL, requiring exact host equality, HTTPS on the
+/// default port, no userinfo/query/fragment and path `/n/<label>` (optional
+/// trailing slash). Returns the node label.
+pub fn parse_public_node_base(raw: &str, expected_host: &str) -> Option<String> {
+    let expected = expected_host.trim().trim_matches('.').to_ascii_lowercase();
+    if expected.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    if parsed.host_str()?.to_ascii_lowercase() != expected {
+        return None;
+    }
+    let after_scheme = raw
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let raw_path = after_scheme
+        .find('/')
+        .map(|index| &after_scheme[index..])
+        .unwrap_or("");
+    if raw_path.split('/').any(|segment| {
+        segment == "."
+            || segment == ".."
+            || segment.eq_ignore_ascii_case("%2e")
+            || segment.eq_ignore_ascii_case("%2e%2e")
+    }) {
+        return None;
+    }
+    let rest = parsed.path().strip_prefix("/n/")?;
+    let label = rest.strip_suffix('/').unwrap_or(rest);
+    if label.contains('/') || !node_label_valid(label) {
+        return None;
+    }
+    Some(label.to_string())
+}
 
 #[cfg(test)]
 mod fixture_tests {
@@ -137,5 +205,70 @@ mod fixture_tests {
             serde_json::from_str(&read("admin_ban_create_request.json")).unwrap();
         assert_eq!(ban["subject_type"], "user");
         assert_eq!(ban["scope"], "remote");
+    }
+}
+
+#[cfg(test)]
+mod public_url_tests {
+    use super::*;
+
+    #[test]
+    fn public_node_base_and_browser_origin_are_path_based() {
+        assert_eq!(
+            public_node_base("nodes.example.com", "xgrass-abc"),
+            "https://nodes.example.com/n/xgrass-abc"
+        );
+        assert_eq!(
+            public_browser_origin("nodes.example.com"),
+            "https://nodes.example.com"
+        );
+    }
+
+    #[test]
+    fn parse_public_node_base_accepts_exact_host_and_label_path() {
+        assert_eq!(
+            parse_public_node_base("https://nodes.example.com/n/xgrass-abc", "nodes.example.com")
+                .as_deref(),
+            Some("xgrass-abc")
+        );
+        assert_eq!(
+            parse_public_node_base("https://nodes.example.com/n/xgrass-abc/", "nodes.example.com")
+                .as_deref(),
+            Some("xgrass-abc")
+        );
+        assert_eq!(
+            parse_public_node_base("https://NODES.example.com/n/a1", "nodes.example.com").as_deref(),
+            Some("a1")
+        );
+    }
+
+    #[test]
+    fn parse_public_node_base_rejects_legacy_and_malformed_urls() {
+        for bad in [
+            "https://xgrass-abc.nodes.example.com",
+            "https://nodes.example.com",
+            "https://nodes.example.com/",
+            "https://nodes.example.com/n/xgrass-abc/api",
+            "https://nodes.example.com/n/../x",
+            "https://nodes.example.com/n/x/../y",
+            "https://nodes.example.com/n/%2e%2e/y",
+            "https://nodes.example.com/n/xgrass-abc?x=1",
+            "https://nodes.example.com/n/xgrass-abc#frag",
+            "http://nodes.example.com/n/xgrass-abc",
+            "https://nodes.example.com:8443/n/xgrass-abc",
+            "https://user:pass@nodes.example.com/n/xgrass-abc",
+            "https://nodes.example.com.evil.com/n/xgrass-abc",
+            "https://nodes.example.com/n/a.b",
+            "https://nodes.example.com/n/-bad",
+            "https://nodes.example.com/n/Bad",
+            "https://nodes.example.com/n/",
+            "not-a-url",
+        ] {
+            assert_eq!(
+                parse_public_node_base(bad, "nodes.example.com"),
+                None,
+                "{bad}"
+            );
+        }
     }
 }

@@ -32,6 +32,8 @@ import {
   type SavedLanNode,
 } from "./connection.ts";
 import { startLanListScanner } from "./lanScanScheduler.ts";
+import { describeConnectError } from "./connectionErrors.ts";
+import { HarnessError } from "./harnessClient.ts";
 
 test("node origins normalize to http(s) origins and reject paths/credentials", () => {
   assert.equal(normalizeNodeOrigin(" http://127.0.0.1:3000/ "), "http://127.0.0.1:3000");
@@ -46,35 +48,47 @@ test("node origins normalize to http(s) origins and reject paths/credentials", (
   assert.throws(() => normalizeNodeOrigin("not a url"));
 });
 
-test("trusted node origin accepts only HTTPS single-label nodes under the deployment suffix", () => {
-  assert.equal(isTrustedNodeOrigin("https://xgrass-abc.nodes.example.com"), true);
-  assert.equal(normalizeTrustedNodeOrigin("https://xgrass-abc.nodes.example.com/"), "https://xgrass-abc.nodes.example.com");
+test("trusted node base accepts only exact shared host with /n/<label> on HTTPS", () => {
+  assert.equal(isTrustedNodeOrigin("https://nodes.example.com/n/xgrass-abc"), true);
+  assert.equal(
+    normalizeTrustedNodeOrigin("https://nodes.example.com/n/xgrass-abc/"),
+    "https://nodes.example.com/n/xgrass-abc",
+  );
   for (const bad of [
-    "http://xgrass-abc.nodes.example.com",
-    "https://xgrass-abc.nodes.example.com:8443",
-    "https://xgrass-abc.nodes.example.com/path",
-    "https://xgrass-abc.nodes.example.com?x=1",
-    "https://user:pass@xgrass-abc.nodes.example.com",
-    "https://a.b.nodes.example.com",
+    "https://xgrass-abc.nodes.example.com",
+    "http://nodes.example.com/n/xgrass-abc",
+    "https://nodes.example.com:8443/n/xgrass-abc",
     "https://nodes.example.com",
+    "https://nodes.example.com/",
+    "https://nodes.example.com/n/xgrass-abc/api",
+    "https://nodes.example.com/n/xgrass-abc?x=1",
+    "https://nodes.example.com/n/../x",
+    "https://nodes.example.com/n/x/../y",
+    "https://nodes.example.com/n/%2e%2e/y",
+    "https://nodes.example.com/path",
+    "https://nodes.example.com/n/",
+    "https://nodes.example.com/n/a.b",
+    "https://nodes.example.com/n/Bad",
+    "https://user:pass@nodes.example.com/n/xgrass-abc",
+    "https://nodes.example.com.evil.com/n/xgrass-abc",
     "https://evil.example.com",
-    "https://xgrass-abc.nodes.example.com.evil.com",
     "https://127.0.0.1",
     "not-a-url",
   ]) {
     assert.equal(isTrustedNodeOrigin(bad), false, bad);
   }
   assert.equal(
-    normalizeTrustedNodeOrigin("https://node1.test.example", "test.example"),
-    "https://node1.test.example",
+    normalizeTrustedNodeOrigin("https://test.example/n/node1", "test.example"),
+    "https://test.example/n/node1",
   );
-  assert.equal(isTrustedNodeOrigin("https://node1.test.example"), false);
+  assert.equal(isTrustedNodeOrigin("https://nodes.example.com/n/node1", "test.example"), false);
+  assert.equal(isTrustedNodeOrigin("https://node1.test.example", "test.example"), false);
 });
 
 test("claimed key relay states stay honest without server status", () => {
   assert.equal(
     claimedKeyConnectionState({
-      relay_endpoint: "https://xgrass-a.nodes.example.com",
+      relay_endpoint: "https://nodes.example.com/n/xgrass-a",
       relay_status: "ready",
     }),
     "ready",
@@ -128,14 +142,14 @@ test("claimed key relay states stay honest without server status", () => {
 test("claimedKeyIsRelayReady is true only for a trusted ready relay endpoint", () => {
   assert.equal(
     claimedKeyIsRelayReady({
-      relay_endpoint: "https://xgrass-a.nodes.example.com",
+      relay_endpoint: "https://nodes.example.com/n/xgrass-a",
       relay_status: "ready",
     }),
     true,
   );
   assert.equal(
     claimedKeyIsRelayReady({
-      relay_endpoint: "https://xgrass-a.nodes.example.com",
+      relay_endpoint: "https://nodes.example.com/n/xgrass-a",
       relay_status: null,
     }),
     true,
@@ -143,7 +157,7 @@ test("claimedKeyIsRelayReady is true only for a trusted ready relay endpoint", (
   for (const status of ["disabled", "connecting", "offline", "revoked", "unsupported"]) {
     assert.equal(
       claimedKeyIsRelayReady({
-        relay_endpoint: "https://xgrass-a.nodes.example.com",
+        relay_endpoint: "https://nodes.example.com/n/xgrass-a",
         relay_status: status,
       }),
       false,
@@ -159,7 +173,7 @@ test("claimedKeyIsRelayReady is true only for a trusted ready relay endpoint", (
   );
   assert.equal(
     claimedKeyIsRelayReady({
-      relay_endpoint: "http://xgrass-a.nodes.example.com",
+      relay_endpoint: "http://nodes.example.com/n/xgrass-a",
       relay_status: "ready",
     }),
     false,
@@ -172,7 +186,7 @@ test("candidate planning prefers own sidecar, then verified LAN, then trusted re
   const selected = {
     id: "h_local",
     name: "Desk",
-    relayEndpoint: "https://xgrass-node.nodes.example.com",
+    relayEndpoint: "https://nodes.example.com/n/xgrass-node",
     localHint: true,
   };
   const tauri = planCandidates({
@@ -190,7 +204,7 @@ test("candidate planning prefers own sidecar, then verified LAN, then trusted re
     [
       ["sidecar", "http://127.0.0.1:4000"],
       ["lan", "https://lan1.local:4000"],
-      ["relay", "https://xgrass-node.nodes.example.com"],
+      ["relay", "https://nodes.example.com/n/xgrass-node"],
     ],
   );
 
@@ -226,7 +240,7 @@ test("candidate planning prefers own sidecar, then verified LAN, then trusted re
   });
   assert.deepEqual(
     web.map((candidate) => [candidate.kind, candidate.origin]),
-    [["relay", "https://xgrass-node.nodes.example.com"]],
+    [["relay", "https://nodes.example.com/n/xgrass-node"]],
   );
   // Untrusted relay origins and wrong paths are ignored for Web too.
   assert.deepEqual(
@@ -241,7 +255,7 @@ test("candidate planning prefers own sidecar, then verified LAN, then trusted re
   assert.deepEqual(
     planCandidates({
       shell: "web",
-      selectedNode: { ...selected, relayEndpoint: "http://xgrass-node.nodes.example.com" },
+      selectedNode: { ...selected, relayEndpoint: "http://nodes.example.com/n/xgrass-node" },
       sidecar: null,
       lanCandidates: [],
     }),
@@ -274,7 +288,7 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   const remote: NodeConnection = {
     id: "h_remote",
     label: "Remote",
-    origin: "https://xgrass-node.nodes.example.com",
+    origin: "https://nodes.example.com/n/xgrass-node",
     token: "xg_test",
     tokenKind: "api",
     protocolVersion: 1,
@@ -652,4 +666,18 @@ test("LAN list scanner scans immediately, every 30s, manually without overlap, a
   // A stale interval callback cannot start another scan after stop.
   scanner.refresh();
   assert.equal(runs.length, 3);
+});
+
+test("relay Failed to fetch is described as a public-host reachability problem", () => {
+  const fetchError = new HarnessError("无法连接到节点：Failed to fetch", {
+    code: "network_error",
+    network: true,
+  });
+  assert.match(describeConnectError(fetchError), /公网域名未解析|证书未签发|跨域/);
+  assert.doesNotMatch(describeConnectError(fetchError), /TLS 证书不受信任/);
+  const other = new HarnessError("无法连接到节点：ECONNREFUSED", {
+    code: "network_error",
+    network: true,
+  });
+  assert.match(describeConnectError(other), /地址不可达或网络被拦截/);
 });

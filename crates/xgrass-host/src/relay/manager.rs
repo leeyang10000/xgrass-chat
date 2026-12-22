@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use xgrass_relay_protocol::PROTOCOL;
+use xgrass_relay_protocol::{parse_public_node_base, PROTOCOL};
 
 use crate::state::HostState;
 use crate::sync::normalize_server_url;
@@ -844,37 +844,10 @@ fn should_ack_local_enable(info: &ServerRelayInfo) -> bool {
         && info.reason_code.is_none()
 }
 
-/// Validate the Server-provided candidate origin against the locally trusted
-/// node suffix: exact `https://<single-dns-label>.<trusted suffix>`.
+/// Validate the Server-provided candidate node base against the locally
+/// trusted node host: exact `https://<host>/n/<single-dns-label>`.
 pub fn validate_public_origin(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.port().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let suffix = format!(".{}", RelayManager::trusted_node_suffix());
-    let Some(label) = host.strip_suffix(&suffix) else {
-        return false;
-    };
-    !label.is_empty()
-        && !label.contains('.')
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    parse_public_node_base(raw, &RelayManager::trusted_node_suffix()).is_some()
 }
 
 pub fn relay_status_json(view: &RelayStatusView) -> Value {
@@ -921,5 +894,35 @@ mod tests {
             Some("revoked"),
             Some(true)
         )));
+    }
+
+    #[test]
+    fn validate_public_origin_accepts_only_path_based_node_base() {
+        let host = RelayManager::trusted_node_suffix();
+        assert!(validate_public_origin(&format!(
+            "https://{host}/n/xgrass-abc"
+        )));
+        assert!(validate_public_origin(&format!(
+            "https://{host}/n/xgrass-abc/"
+        )));
+        for bad in [
+            format!("https://xgrass-abc.{host}"),
+            format!("https://{host}"),
+            format!("https://{host}/"),
+            format!("https://{host}/n/xgrass-abc/api"),
+            format!("https://{host}/n/../x"),
+            format!("http://{host}/n/xgrass-abc"),
+            format!("https://{host}:8443/n/xgrass-abc"),
+            format!("https://user:pass@{host}/n/xgrass-abc"),
+            format!("https://{host}?x=1/n/xgrass-abc"),
+            format!("https://{host}.evil.com/n/xgrass-abc"),
+            format!("https://{host}/n/a.b"),
+            format!("https://{host}/n/-bad"),
+            format!("https://{host}/n/Bad"),
+            format!("https://{host}/n/"),
+            "https://nodes.example.com".to_string(),
+        ] {
+            assert!(!validate_public_origin(&bad), "{bad}");
+        }
     }
 }

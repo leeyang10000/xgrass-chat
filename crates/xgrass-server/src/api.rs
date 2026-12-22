@@ -2134,79 +2134,11 @@ async fn caddy_ask(
         )
             .into_response();
     }
-    // Only exact assigned, authorised and in-pilot node domains are approved
-    // for on-demand certificate issuance. Issuance itself never authorises
-    // routing; ingress revalidates every request.
-    let suffix = format!(".{}", state.relay.config.node_domain_suffix);
-    let Some(label) = domain
-        .to_ascii_lowercase()
-        .strip_suffix(&suffix)
-        .map(str::to_string)
-    else {
-        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
-    };
-    if label.contains('.') || !crate::relay::config::label_valid(&label) {
-        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
-    }
-    let row: Option<(
-        String,
-        Option<String>,
-        i8,
-        i8,
-        Option<String>,
-    )> = match sqlx::query_as(
-        "SELECT CONVERT(r.harness_id USING utf8mb4), CONVERT(h.owner_account_id USING utf8mb4), r.local_enabled, r.owner_revoked, CONVERT(r.protocol USING utf8mb4) FROM harness_relay r JOIN harnesses h ON h.id = r.harness_id WHERE r.label = ?",
-    )
-    .bind(&label)
-    .fetch_optional(state.store.pool())
-    .await
-    {
-        Ok(row) => row,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::CACHE_CONTROL, "no-store")],
-            )
-                .into_response()
-        }
-    };
-    let Some((harness_id, owner_id, local_enabled, owner_revoked, protocol)) = row else {
-        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
-    };
-    let mut allowed = state.relay.is_enabled() && state.relay.pilot_allows(&harness_id)
-        && local_enabled != 0
-        && owner_revoked == 0
-        && protocol.as_deref() == Some(xgrass_relay_protocol::PROTOCOL);
-    if allowed {
-        if let Some(owner_id) = owner_id.as_deref() {
-            if state
-                .store
-                .active_ban("harness", &harness_id, "remote")
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-                || state
-                    .store
-                    .active_ban("user", owner_id, "remote")
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                allowed = false;
-            } else if let Ok(policy) = state.store.effective_policy(owner_id).await {
-                allowed = policy.source != "denied"
-                    && policy.permissions.allow_host_relay
-                    && policy.permissions.allow_remote_access;
-            } else {
-                allowed = false;
-            }
-        } else {
-            allowed = false;
-        }
-    }
-    if allowed {
+    // Only the single shared node host is approved for certificate issuance
+    // (whenever relay is enabled). Per-node routing and authorisation are
+    // enforced on every request by the private ingress.
+    let expected_host = state.relay.config.node_domain_suffix.trim_matches('.');
+    if domain.eq_ignore_ascii_case(expected_host) && state.relay.is_enabled() {
         (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")]).into_response()
     } else {
         (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()

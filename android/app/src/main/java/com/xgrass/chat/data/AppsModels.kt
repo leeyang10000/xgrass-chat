@@ -246,9 +246,11 @@ object AppUrlPolicy {
         }
         if (url.username.isNotEmpty() || url.password.isNotEmpty()) return false
         val path = url.encodedPath
-        if (!path.startsWith("$pathPrefix/")) return false
+        val basePath = expected.encodedPath.trimEnd('/')
+        val fullPrefix = "$basePath$pathPrefix"
+        if (!path.startsWith("$fullPrefix/")) return false
         if (path.contains('\\')) return false
-        val rest = path.substring(pathPrefix.length + 1)
+        val rest = path.substring(fullPrefix.length + 1)
         if (rest.isEmpty()) return false
         val segments = rest.split('/')
         if (segments.any { it.isEmpty() }) return false
@@ -407,13 +409,16 @@ object AppLaunchPolicy {
 
     /**
      * Verify every Set-Cookie is an `xg_app_*` cookie scoped to the app's own
-     * path prefix and carries no explicit Domain override. Raw values are
-     * returned unchanged for the WebView CookieManager.
+     * path prefix under the current node base path and carries no explicit
+     * Domain override. Raw values are returned unchanged for the WebView
+     * CookieManager.
      */
-    fun validateCookies(setCookies: List<String>, pathPrefix: String): List<String> {
+    fun validateCookies(setCookies: List<String>, pathPrefix: String, origin: String): List<String> {
         if (setCookies.isEmpty()) {
             throw AppFailure("应用未返回会话 Cookie", "missing_app_cookie")
         }
+        val originPath = (origin.trim().toHttpUrlOrNull()?.encodedPath ?: "/").trimEnd('/')
+        val expectedPath = "$originPath$pathPrefix"
         for (raw in setCookies) {
             if (raw.isBlank() || !raw.contains('=')) {
                 throw AppFailure("应用会话 Cookie 无效", "invalid_app_cookie")
@@ -434,7 +439,7 @@ object AppLaunchPolicy {
                     pathValue = attr.substringAfter('=')
                 }
             }
-            if (pathValue != pathPrefix) {
+            if (pathValue != expectedPath) {
                 throw AppFailure("应用会话 Cookie 路径不匹配", "invalid_app_cookie")
             }
         }

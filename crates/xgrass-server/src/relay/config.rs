@@ -227,7 +227,7 @@ impl RelayConfig {
     }
 
     pub fn public_origin_for_label(&self, label: &str) -> String {
-        format!("https://{label}.{}", self.node_domain_suffix)
+        xgrass_relay_protocol::public_node_base(&self.node_domain_suffix, label)
     }
 }
 
@@ -269,13 +269,7 @@ pub fn dns_suffix_valid(raw: &str) -> bool {
 }
 
 pub fn label_valid(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    xgrass_relay_protocol::node_label_valid(label)
 }
 
 pub fn parse_cidr(raw: &str) -> Option<(u32, u8)> {
@@ -382,5 +376,18 @@ mod tests {
         };
         assert!(policy.allows("h_any"));
         assert!(policy.enabled);
+    }
+
+    #[test]
+    fn public_origin_for_label_is_the_shared_host_path_base() {
+        let config = test_config(true, &[]);
+        assert_eq!(
+            config.public_origin_for_label("xgrass-abc"),
+            "https://nodes.example.com/n/xgrass-abc"
+        );
+        assert_eq!(
+            xgrass_relay_protocol::public_browser_origin(&config.node_domain_suffix),
+            "https://nodes.example.com"
+        );
     }
 }

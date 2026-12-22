@@ -33,9 +33,9 @@ import {
   getConnection,
   getConnectionGeneration,
   isNodeConfigured,
-  isTrustedNodeOrigin,
   managementTokenForActive,
   normalizeNodeOrigin,
+  normalizeTrustedNodeOrigin,
   setNodeConnection,
   type NodeConnection,
   type ShellCapabilities,
@@ -265,7 +265,18 @@ export async function probeNodeMeta(
   trustedCa?: string | null,
   relayBinding?: RelayAccessBinding | null,
 ): Promise<{ meta: NodeMetaResult; metaUrl: string }> {
-  const normalized = normalizeNodeOrigin(origin);
+  let normalized: string;
+  const trusted = normalizeTrustedNodeOrigin(origin);
+  if (relayBinding || trusted) {
+    if (!trusted) {
+      throw new HarnessError("节点地址不在受信任的部署范围内", {
+        code: "untrusted_origin",
+      });
+    }
+    normalized = trusted;
+  } else {
+    normalized = normalizeNodeOrigin(origin);
+  }
   const url = `${normalized}/api/meta`;
   let relayAccess: string | null = null;
   if (relayBinding) {
@@ -479,11 +490,17 @@ export const transport = {
    * it the selected node. Switching bumps the generation and cancels old work.
    */
   async configureNode(input: ConfigureNodeInput): Promise<NodeConnection> {
-    const origin = normalizeNodeOrigin(input.origin);
-    if (input.source === "relay" && !isTrustedNodeOrigin(origin)) {
-      throw new HarnessError("节点地址不在受信任的部署范围内", {
-        code: "untrusted_origin",
-      });
+    let origin: string;
+    if (input.source === "relay") {
+      const trusted = normalizeTrustedNodeOrigin(input.origin);
+      if (!trusted) {
+        throw new HarnessError("节点地址不在受信任的部署范围内", {
+          code: "untrusted_origin",
+        });
+      }
+      origin = trusted;
+    } else {
+      origin = normalizeNodeOrigin(input.origin);
     }
     const token = input.token.trim();
     if (!token) {

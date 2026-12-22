@@ -62,7 +62,9 @@ class HarnessApi(
     private val relayAccess: RelayAccess? = null,
 ) {
     private val httpUrl: HttpUrl = normalizeOrigin(origin, allowLoopbackHttp)
-    private val baseOrigin = httpUrl.newBuilder().encodedPath("/").build().toString().trimEnd('/')
+    private val baseOrigin = httpUrl.toString().trimEnd('/')
+    private val basePath = httpUrl.encodedPath.trimEnd('/')
+    private val apiPathPrefix = "$basePath/api/"
 
     /** Read client (GET/SSE/streaming); safe to retry stale pooled connections. */
     val okHttpClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = true, withAuth = true) }
@@ -130,7 +132,7 @@ class HarnessApi(
                 val request = chain.request()
                 val sameOrigin = request.url.scheme == httpUrl.scheme &&
                     request.url.host == httpUrl.host && request.url.port == httpUrl.port
-                val isApi = request.url.encodedPath.startsWith("/api/")
+                val isApi = request.url.encodedPath.startsWith(apiPathPrefix)
                 val authed = if (token != null && sameOrigin && isApi && request.header("Authorization") == null) {
                     request.newBuilder().header("Authorization", "Bearer $token").build()
                 } else request
@@ -493,7 +495,8 @@ class HarnessApi(
                     return@withContext Result.failure(e)
                 }
                 if (base.scheme == "http") return@withContext Result.success(null)
-                val url = base.newBuilder().encodedPath("/api/meta").build()
+                val url = (base.toString().trimEnd('/') + "/api/meta").toHttpUrlOrNull()
+                    ?: return@withContext Result.failure(HarnessError("节点地址无效", code = "invalid_origin"))
                 val client = OkHttpClient.Builder()
                     .followRedirects(false).followSslRedirects(false)
                     .retryOnConnectionFailure(false)

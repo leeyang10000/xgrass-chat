@@ -215,4 +215,38 @@ class AppsModelsTest {
         assertTrue(AppUrlPolicy.isAllowedAbsoluteUrl("https://node.example:443/apps/release/terminal/ui/index.html", "https://node.example", prefix))
         assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("http://node.example:80/apps/release/terminal/ui/index.html", "https://node.example", prefix))
     }
+
+    @Test
+    fun relayBasePathScopesAppUrlsAndCookies() {
+        val origin = "https://nodes.example.com/n/xgrass-abc"
+        val prefix = "/apps/release/terminal"
+        assertTrue(AppUrlPolicy.isAllowedAbsoluteUrl("$origin/apps/release/terminal/ui/index.html?x=1", origin, prefix))
+        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("https://nodes.example.com/apps/release/terminal/ui/index.html", origin, prefix))
+        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("https://nodes.example.com/n/xgrass-other/apps/release/terminal/ui/index.html", origin, prefix))
+        assertTrue(!AppUrlPolicy.isAllowedAbsoluteUrl("$origin/api/meta", origin, prefix))
+
+        val entry = AppEntry("/apps/release/terminal/ui/index.html?ptyAccess=abc#tasksAccess=xyz", prefix)
+        assertEquals("$origin/apps/release/terminal/ui/index.html", AppLaunchPolicy.cookieContextUrl(origin, entry))
+        assertEquals(
+            "https://192.168.1.50:8443/apps/release/terminal/ui/index.html",
+            AppLaunchPolicy.cookieContextUrl("https://192.168.1.50:8443", entry),
+        )
+
+        val relayCookie = "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/terminal; HttpOnly; Secure"
+        assertEquals(listOf(relayCookie), AppLaunchPolicy.validateCookies(listOf(relayCookie), prefix, origin))
+        val lanCookie = "xg_app_s=as_abc; Path=/apps/release/terminal; HttpOnly; Secure"
+        assertEquals(
+            listOf(lanCookie),
+            AppLaunchPolicy.validateCookies(listOf(lanCookie), prefix, "https://192.168.1.50:8443"),
+        )
+        val unprefixed = "xg_app_s=as_abc; Path=/apps/release/terminal; HttpOnly; Secure"
+        val noBasePath = runCatching { AppLaunchPolicy.validateCookies(listOf(unprefixed), prefix, origin) }.exceptionOrNull() as AppFailure
+        assertEquals("invalid_app_cookie", noBasePath.code)
+        val foreign = "xg_app_s=as_abc; Path=/n/other/apps/release/terminal; HttpOnly; Secure"
+        val wrongNode = runCatching { AppLaunchPolicy.validateCookies(listOf(foreign), prefix, origin) }.exceptionOrNull() as AppFailure
+        assertEquals("invalid_app_cookie", wrongNode.code)
+        val withDomain = "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/terminal; Domain=nodes.example.com"
+        val domainFailure = runCatching { AppLaunchPolicy.validateCookies(listOf(withDomain), prefix, origin) }.exceptionOrNull() as AppFailure
+        assertEquals("invalid_app_cookie", domainFailure.code)
+    }
 }

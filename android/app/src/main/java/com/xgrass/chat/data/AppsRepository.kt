@@ -113,7 +113,7 @@ class AppsRepository(
         val redirect = payload.strOrNull("redirect_url")
             ?: throw AppFailure("应用启动响应缺少跳转地址", "invalid_redirect")
         val entry = AppUrlPolicy.validateEntryUrl(redirect, prepared.record.app.key)
-        val cookies = AppLaunchPolicy.validateCookies(result.setCookies, entry.pathPrefix)
+        val cookies = AppLaunchPolicy.validateCookies(result.setCookies, entry.pathPrefix, session.origin)
         return AppLaunchExchange(
             appKey = prepared.record.app.key,
             entry = entry,

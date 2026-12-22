@@ -73,15 +73,41 @@ jobs:
               latest="$(ls -1t "$host_sites/.backup"/chat.caddy.* 2>/dev/null | head -n1 || true)"
               test -n "$latest" || { echo "no chat.caddy backup found" >&2; exit 1; }
               cp "$latest" "$host_sites/chat.caddy"
+              latest_nodes="$(ls -1t "$host_sites/.backup"/nodes.caddy.* 2>/dev/null | head -n1 || true)"
+              if [ -n "$latest_nodes" ]; then
+                cp "$latest_nodes" "$host_sites/nodes.caddy"
+              else
+                rm -f "$host_sites/nodes.caddy"
+              fi
             else
-              cp "$host_sites/chat.caddy" "$host_sites/.backup/chat.caddy.${ts}" 2>/dev/null || true
               test -f /tmp/xgrass-relay-edge/Caddyfile.site || { echo "Caddyfile.site must be staged by an operator before enabling" >&2; exit 1; }
+              test -f /tmp/xgrass-relay-edge/Caddyfile.nodes || { echo "Caddyfile.nodes must be staged by an operator before enabling" >&2; exit 1; }
+              if [ -f "$host_sites/chat.caddy" ]; then
+                cp "$host_sites/chat.caddy" "$host_sites/.backup/chat.caddy.${ts}"
+              fi
+              if [ -f "$host_sites/nodes.caddy" ]; then
+                cp "$host_sites/nodes.caddy" "$host_sites/.backup/nodes.caddy.${ts}"
+              fi
               cp /tmp/xgrass-relay-edge/Caddyfile.site "$host_sites/chat.caddy"
+              cp /tmp/xgrass-relay-edge/Caddyfile.nodes "$host_sites/nodes.caddy"
             fi
             if ! docker exec "$edge" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
-              test -f "$host_sites/.backup/chat.caddy.${ts}" && cp "$host_sites/.backup/chat.caddy.${ts}" "$host_sites/chat.caddy"
+              if [ "$ACTION" = "rollback" ]; then
+                echo "caddy validate failed after rollback; inspect backups manually" >&2
+                exit 1
+              fi
+              if [ -f "$host_sites/.backup/chat.caddy.${ts}" ]; then
+                cp "$host_sites/.backup/chat.caddy.${ts}" "$host_sites/chat.caddy"
+              else
+                rm -f "$host_sites/chat.caddy"
+              fi
+              if [ -f "$host_sites/.backup/nodes.caddy.${ts}" ]; then
+                cp "$host_sites/.backup/nodes.caddy.${ts}" "$host_sites/nodes.caddy"
+              else
+                rm -f "$host_sites/nodes.caddy"
+              fi
               docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
-              echo "caddy validate failed; previous site fragment restored" >&2
+              echo "caddy validate failed; previous site fragments restored" >&2
               exit 1
             fi
             docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
