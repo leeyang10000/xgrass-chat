@@ -49,7 +49,10 @@ impl RelayView {
             serde_json::json!(self.public_origin),
         );
         map.insert("policy_epoch".into(), serde_json::json!(self.policy_epoch));
-        map.insert("local_enabled".into(), serde_json::json!(self.local_enabled));
+        map.insert(
+            "local_enabled".into(),
+            serde_json::json!(self.local_enabled),
+        );
         if let Some(reason) = &self.reason_code {
             map.insert("reason_code".into(), serde_json::json!(reason));
         }
@@ -569,7 +572,8 @@ pub fn overlay_claimed_key(state: &crate::ServerState, key: &mut crate::store::C
         .relay_status
         .clone()
         .unwrap_or_else(|| "disabled".to_string());
-    let (status, endpoint) = if !state.relay.is_enabled() || !state.relay.pilot_allows(&key.harness_id)
+    let (status, endpoint) = if !state.relay.is_enabled()
+        || !state.relay.pilot_allows(&key.harness_id)
     {
         ("disabled".to_string(), None)
     } else if base != "offline" {
@@ -627,14 +631,14 @@ pub async fn load_runtime_settings(
     .fetch_optional(store.pool())
     .await
     .map_err(|_| "lookup relay runtime settings failed".to_string())?;
-    Ok(row.map(|(enabled, pilot_nodes, updated_at, updated_by)| {
-        RelayRuntimeSettings {
+    Ok(row.map(
+        |(enabled, pilot_nodes, updated_at, updated_by)| RelayRuntimeSettings {
             enabled: enabled != 0,
             pilot_nodes: parse_pilot_nodes_json(&pilot_nodes),
             updated_at,
             updated_by,
-        }
-    }))
+        },
+    ))
 }
 
 pub async fn save_runtime_settings(
@@ -674,13 +678,8 @@ pub async fn hydrate_runtime_policy(state: &crate::ServerState) -> Result<(), St
         }
         None => {
             let policy = state.relay.runtime_policy();
-            let _ = save_runtime_settings(
-                &state.store,
-                policy.enabled,
-                &policy.pilot_nodes,
-                None,
-            )
-            .await?;
+            let _ = save_runtime_settings(&state.store, policy.enabled, &policy.pilot_nodes, None)
+                .await?;
         }
     }
     Ok(())

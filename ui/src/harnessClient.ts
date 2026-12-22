@@ -646,12 +646,17 @@ export interface AttachmentFetchResult {
   contentDisposition: string | null;
 }
 
+/** Windows hosts store `\` paths; relay query validation and Host both accept `/`. */
+export function encodeAttachmentQuery(path: string): string {
+  return encodeURIComponent(path.replace(/\\/g, "/"));
+}
+
 export async function fetchAttachment(
   path: string,
   signal?: AbortSignal,
 ): Promise<AttachmentFetchResult> {
   const response = await nodeFetch(
-    `/api/attachment?path=${encodeURIComponent(path)}`,
+    `/api/attachment?path=${encodeAttachmentQuery(path)}`,
     { accept: "*/*", signal },
   );
   const contentType = response.headers.get("content-type") ?? "application/octet-stream";

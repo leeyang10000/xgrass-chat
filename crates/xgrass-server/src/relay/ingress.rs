@@ -574,6 +574,71 @@ async fn ingress_handler(State(state): State<ServerState>, request: Request) -> 
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
+    let origin = origin_of(request.headers());
+    let headers_snapshot = request.headers().clone();
+    let is_preflight = method == Method::OPTIONS
+        && headers_snapshot.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    // Browsers treat any non-2xx OPTIONS as a CORS failure. Classify the path
+    // without the query so a Windows attachment path cannot fail preflight.
+    if is_preflight {
+        let path_only = raw_target
+            .split_once('?')
+            .map(|(path, _)| path)
+            .unwrap_or(raw_target.as_str());
+        let route = match classify_target(path_only) {
+            Ok((route, _)) => route,
+            Err(TargetError::Forbidden) => {
+                let mut response = error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "unknown route",
+                    None,
+                    None,
+                );
+                if let Some(origin) = cors_origin.as_deref() {
+                    attach_cors_origin(&mut response, origin);
+                }
+                return response;
+            }
+            Err(TargetError::BadRequest) => {
+                let mut response = error_response(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "invalid request target",
+                    None,
+                    None,
+                );
+                if let Some(origin) = cors_origin.as_deref() {
+                    attach_cors_origin(&mut response, origin);
+                }
+                return response;
+            }
+        };
+        let allow_origin = match route {
+            RouteClass::Api => origin
+                .as_deref()
+                .filter(|origin| api_origin_allowed(&state, origin))
+                .map(str::to_string),
+            RouteClass::Apps => origin
+                .as_deref()
+                .filter(|origin| app_origin_allowed(&state, &auth, origin))
+                .map(str::to_string),
+        };
+        let allowed = match route {
+            RouteClass::Api => is_allowed_api_request("OPTIONS", path_only),
+            RouteClass::Apps => is_allowed_app_request("OPTIONS", path_only),
+        };
+        return match allow_origin.as_deref() {
+            Some(origin) if allowed => preflight_response(origin, route == RouteClass::Api),
+            _ => error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "preflight origin or route is not allowed",
+                allow_origin.as_deref(),
+                None,
+            ),
+        };
+    }
     if validate_target(&raw_target).is_err() {
         let mut response = error_response(
             StatusCode::BAD_REQUEST,
@@ -616,8 +681,6 @@ async fn ingress_handler(State(state): State<ServerState>, request: Request) -> 
             return response;
         }
     };
-    let origin = origin_of(request.headers());
-    let headers_snapshot = request.headers().clone();
     let allow_origin = match route {
         RouteClass::Api => origin
             .as_deref()
@@ -642,24 +705,6 @@ async fn ingress_handler(State(state): State<ServerState>, request: Request) -> 
                 None,
             );
         }
-    }
-    let is_preflight = method == Method::OPTIONS
-        && headers_snapshot.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-    if is_preflight {
-        let allowed = match route {
-            RouteClass::Api => is_allowed_api_request("OPTIONS", &raw_target),
-            RouteClass::Apps => is_allowed_app_request("OPTIONS", &raw_target),
-        };
-        return match allow_origin.as_deref() {
-            Some(origin) if allowed => preflight_response(origin, route == RouteClass::Api),
-            _ => error_response(
-                StatusCode::FORBIDDEN,
-                "forbidden_origin",
-                "preflight origin or route is not allowed",
-                allow_origin.as_deref(),
-                None,
-            ),
-        };
     }
     match route {
         RouteClass::Api => {

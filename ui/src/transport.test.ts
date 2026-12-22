@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { transport } from "./transport.ts";
-import { HarnessError, isAuthError, isNetworkError, requestJson } from "./harnessClient.ts";
+import {
+  encodeAttachmentQuery,
+  HarnessError,
+  isAuthError,
+  isNetworkError,
+  requestJson,
+} from "./harnessClient.ts";
 import { getConnectionGeneration, type NodeConnection } from "./connection.ts";
 import {
   attachmentCacheSize,
@@ -295,6 +301,11 @@ test("attachment bytes are fetched with auth and Blob URLs are revoked on switch
 
   // Legacy/unconfigured remains the relative route for old tests.
   assert.match(transport.attachmentSrc("C:\\work\\a.png"), /^\/api\/attachment\?path=/);
+  assert.match(
+    transport.legacyAttachmentSrc("C:\\work\\notes.pdf"),
+    /path=C%3A%2Fwork%2Fnotes\.pdf/,
+  );
+  assert.doesNotMatch(transport.legacyAttachmentSrc("C:\\work\\notes.pdf"), /%5C/);
 
   await transport.configureNode({
     origin: "http://127.0.0.1:4556",
@@ -326,6 +337,25 @@ test("attachment bytes are fetched with auth and Blob URLs are revoked on switch
   assert.deepEqual(revokedUrls, ["blob:test-1"]);
   assert.equal(attachmentCacheSize(), 0);
   assert.equal(transport.attachmentSrc(path), "");
+});
+
+test("Windows attachment queries use forward slashes for every previewable type", () => {
+  for (const name of [
+    "photo.jpg",
+    "photo.png",
+    "notes.pdf",
+    "report.docx",
+    "sheet.xlsx",
+    "deck.pptx",
+    "clip.mp4",
+    "track.mp3",
+    "readme.md",
+    "archive.zip",
+  ]) {
+    const encoded = encodeAttachmentQuery(`C:\\Users\\Administrator\\uploads\\${name}`);
+    assert.equal(encoded, `C%3A%2FUsers%2FAdministrator%2Fuploads%2F${encodeURIComponent(name)}`);
+    assert.doesNotMatch(encoded, /%5C/);
+  }
 });
 
 test("SSE uses fetch with auth, reconnects on cut, stops on 401 and cancels on switch", async () => {

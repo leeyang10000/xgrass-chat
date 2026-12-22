@@ -10,7 +10,7 @@ import {
   getConnectionGeneration,
   isNodeConfigured,
 } from "./connection.ts";
-import { fetchAttachment } from "./harnessClient.ts";
+import { encodeAttachmentQuery, fetchAttachment } from "./harnessClient.ts";
 
 interface CachedAttachment {
   url: string;
@@ -36,7 +36,7 @@ function notify(): void {
 }
 
 export function legacyAttachmentUrl(path: string): string {
-  return `/api/attachment?path=${encodeURIComponent(path)}`;
+  return `/api/attachment?path=${encodeAttachmentQuery(path)}`;
 }
 
 /** Synchronous URL for rendering: cached blob URL, legacy route, or empty. */

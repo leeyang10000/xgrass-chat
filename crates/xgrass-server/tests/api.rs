@@ -1677,7 +1677,10 @@ fn contract_fixtures_match_server_wire_shapes() {
     match parsed_response {
         DataMessage::ResponseHead { headers, .. } => {
             assert_eq!(
-                headers.iter().filter(|(name, _)| name == "set-cookie").count(),
+                headers
+                    .iter()
+                    .filter(|(name, _)| name == "set-cookie")
+                    .count(),
                 2
             );
         }
@@ -1698,10 +1701,7 @@ fn contract_fixtures_match_server_wire_shapes() {
         }
         _ => panic!("expected request head"),
     }
-    for name in [
-        "relay/data_ws_open.json",
-        "relay/data_ws_accept.json",
-    ] {
+    for name in ["relay/data_ws_open.json", "relay/data_ws_accept.json"] {
         let message: DataMessage = serde_json::from_value(load(name)).unwrap();
         assert!(message.validate().is_ok(), "{name}");
     }

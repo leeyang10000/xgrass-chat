@@ -29,7 +29,7 @@ pub fn validate_target(raw: &str) -> Result<(), TargetError> {
     }
     if raw
         .bytes()
-        .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\' || byte == b'#')
+        .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'#')
     {
         return Err(TargetError::BadRequest);
     }
@@ -37,6 +37,9 @@ pub fn validate_target(raw: &str) -> Result<(), TargetError> {
         Some((path, query)) => (path, Some(query)),
         None => (raw, None),
     };
+    if path.as_bytes().contains(&b'\\') {
+        return Err(TargetError::BadRequest);
+    }
     validate_path(path)?;
     if let Some(query) = query {
         validate_query(query)?;
@@ -73,11 +76,13 @@ fn validate_path(path: &str) -> Result<(), TargetError> {
 }
 
 fn validate_query(query: &str) -> Result<(), TargetError> {
-    // Query parameters such as attachment paths legitimately percent-encode
-    // `/`. Only reject malformed escapes, control characters and double
-    // encoding (`%25`) which could smuggle a second decoding round.
+    // Query values are opaque: Windows attachment paths, @-mention searches
+    // and similar may contain `\` (`%5C`, or already decoded by an edge).
+    // `/` is percent-encoded in Unix paths. Malformed escapes, controls and
+    // double encoding (`%25`) remain rejected. Backslashes in the URL *path*
+    // are still forbidden.
     let decoded = decode_once_strict_query(query)?;
-    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(TargetError::BadRequest);
     }
     if decoded.contains('%') {
@@ -291,6 +296,27 @@ mod tests {
             "GET",
             "/api/attachment?path=%2Ftmp%2Fa%20b.png"
         ));
+        for name in [
+            "file.jpg",
+            "file.png",
+            "file.pdf",
+            "file.docx",
+            "file.xlsx",
+            "file.pptx",
+            "file.mp4",
+            "file.mp3",
+            "file.md",
+            "file.zip",
+        ] {
+            let target =
+                format!("/api/attachment?path=C%3A%5CUsers%5CAdministrator%5Cuploads%5C{name}");
+            assert!(is_allowed_api_request("GET", &target), "{target}");
+            assert!(is_allowed_api_request("OPTIONS", &target), "{target}");
+        }
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/workspace-entries?q=C%3A%5CUsers%5Cfoo&limit=20"
+        ));
         assert!(is_allowed_api_request("GET", "/api/tasks/42/preview"));
         assert!(!is_allowed_api_request("GET", "/api/tasks/abc/preview"));
         assert!(is_allowed_api_request(
@@ -340,6 +366,18 @@ mod tests {
             assert!(validate_target(bad).is_err(), "{bad:?}");
         }
         assert!(validate_target("/api/attachment?path=%2Ftmp%2Fa%20b.png").is_ok());
+        for name in ["file.jpg", "notes.pdf", "deck.pptx", "clip.mp4"] {
+            let encoded = format!(
+                "/api/attachment?path=C%3A%5CUsers%5CAdministrator%5C.xgrass-chat%5Cuploads%5C{name}"
+            );
+            assert!(validate_target(&encoded).is_ok(), "{encoded}");
+        }
+        assert!(validate_target(
+            "/api/attachment?path=C:\\Users\\Administrator\\uploads\\file.pdf"
+        )
+        .is_ok());
+        assert!(validate_target("/api/workspace-entries?q=src%5Cmain.rs&limit=8").is_ok());
+        assert!(validate_target("/api/meta?x=a%5cb").is_ok());
         assert!(validate_target("/apps/release/demo/index.html?access=abc%20def").is_ok());
         assert!(classify_target("/apps/release/").is_err());
         assert!(classify_target("/apps/other/x").is_err());
