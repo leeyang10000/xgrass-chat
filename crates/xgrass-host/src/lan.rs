@@ -258,7 +258,7 @@ impl LanController {
             &state.harness_id,
             &name,
             port,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         ) {
             Ok(publisher) => publisher,
             Err(error) => {

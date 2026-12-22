@@ -397,11 +397,7 @@ async fn start_host_with_default_key(
             .ok()
             .map(|config| effective_harness_name(config.harness_name.as_deref()))
             .unwrap_or_else(crate::keys::default_harness_name);
-        let advertise_ip = if local_addr.ip().is_unspecified() {
-            IpAddr::from([127, 0, 0, 1])
-        } else {
-            local_addr.ip()
-        };
+        let advertise_ip = local_addr.ip();
         match discovery::publish(&harness_id, &name, port, advertise_ip) {
             Ok(publisher) => Some(publisher),
             Err(error) => {
