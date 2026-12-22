@@ -34,6 +34,7 @@ import {
 } from "../serverClient";
 import {
   claimedKeyConnectionState,
+  claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
   deviceConnectErrorCopy,
   deviceDisplayName,
@@ -950,6 +951,10 @@ export function ConnectionPanel({
   const switchAccountDevice = async (key: ClaimedKey, displayName: string) => {
     if (accountBusy || sessionState.connectingHarnessId) return;
     setAccountError(null);
+    if (!isTauri && !claimedKeyIsRelayReady(key)) {
+      setAccountError(formatDeviceConnectError("暂无可用地址"));
+      return;
+    }
     setAccountBusy(key.harness_id);
     try {
       const result = await session.connectKey(key, displayName);
@@ -974,7 +979,9 @@ export function ConnectionPanel({
         : undefined;
       if (sessionState.user && targetKey && sessionState.lastDeviceId !== targetId) {
         const result = await session.connectKey(targetKey, targetKey && deviceDisplayName(targetKey, sessionState.keys));
-        if (!result.ok) setAccountError(result.error ?? L("连接失败", "Connection failed"));
+        if (!result.ok) {
+          setAccountError(formatDeviceConnectError(result.error ?? L("连接失败", "Connection failed")));
+        }
       } else {
         await session.retryRestore();
       }
@@ -1988,7 +1995,7 @@ export function ConnectionPanel({
           </div>
         ) : null}
 
-        {primaryKey && isError ? (
+        {primaryKey && isError && kind !== "choose" ? (
           <div className="connection-row">
             <button
               type="button"

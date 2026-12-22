@@ -18,7 +18,13 @@ import {
   highlightToHtml,
   subscribeGrammarLoaded,
 } from "../markdown/highlight";
-import { extensionOf, mimeForExtension, previewKind, type PreviewKind } from "../preview";
+import {
+  HTML_PREVIEW_EXTENSIONS,
+  extensionOf,
+  mimeForExtension,
+  previewKind,
+  type PreviewKind,
+} from "../preview";
 import { transport } from "../transport";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
@@ -98,10 +104,9 @@ function SourceGlyph({ kind }: { kind: PreviewKind }) {
 type ViewMode = "preview" | "code";
 
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown"]);
-const HTML_EXTENSIONS = new Set(["html", "htm"]);
 
 function isDualModeExtension(extension: string): boolean {
-  return HTML_EXTENSIONS.has(extension) || MARKDOWN_EXTENSIONS.has(extension);
+  return HTML_PREVIEW_EXTENSIONS.has(extension) || MARKDOWN_EXTENSIONS.has(extension);
 }
 
 function TextPreview({
@@ -133,7 +138,7 @@ function TextPreview({
   );
   const extension = extensionOf(name);
   const markdown = MARKDOWN_EXTENSIONS.has(extension);
-  const html = HTML_EXTENSIONS.has(extension);
+  const html = HTML_PREVIEW_EXTENSIONS.has(extension);
   const showSource = viewMode === "code";
   // `loaded` re-runs this once a lazy grammar registers.
   const highlighted = useMemo(() => {
@@ -453,7 +458,8 @@ export function FilePreview({
     );
   })();
 
-  const htmlView = canSwitchView && HTML_EXTENSIONS.has(extension) && viewMode === "preview";
+  const htmlView =
+    canSwitchView && HTML_PREVIEW_EXTENSIONS.has(extension) && viewMode === "preview";
 
   return createPortal(
     <div

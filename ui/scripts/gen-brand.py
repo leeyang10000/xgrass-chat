@@ -36,8 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 # ---- geometry (viewBox 0 0 32 32) -------------------------------------------
-GREEN = "#16A34A"          # unchanged brand colour
-GREEN_RGB = (0x16, 0xA3, 0x4A)
+GREEN = "#07C160"          # WeChat-like bright green
+GREEN_RGB = (0x07, 0xC1, 0x60)
 VIEW = 32.0
 HALF = 16.0                # full-bleed superellipse, no inner margin
 N = 5.0                    # superellipse exponent (iOS / Xiaomi-like squircle)
@@ -239,7 +239,7 @@ ANDROID_FOREGROUND_XML = android_vector_xml(
     ADAPTIVE_VIEW,
     ADAPTIVE_VIEW,
     ADAPTIVE_SPROUT_DS,
-    "Adaptive foreground: white sprout on the #16A34A background; safe-zone inset.",
+    "Adaptive foreground: white sprout on the #07C160 background; safe-zone inset.",
 )
 ANDROID_STAT_XML = android_vector_xml(
     STAT_SIZE,

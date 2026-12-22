@@ -13,6 +13,12 @@ export const AUDIO_EXTENSIONS = new Set([
 export const VIDEO_EXTENSIONS = new Set([
   "mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "3gp",
 ]);
+export const HTML_PREVIEW_EXTENSIONS = new Set(["html", "htm"]);
+
+/** Whether a fence info string denotes an HTML page that can be previewed. */
+export function isHtmlPreviewLang(lang: string | undefined): boolean {
+  return lang !== undefined && HTML_PREVIEW_EXTENSIONS.has(lang.trim().toLowerCase());
+}
 const TEXT_EXTENSIONS = new Set([
   "txt", "text", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "xml",
   "csv", "tsv", "log", "ini", "conf", "cfg", "env", "html", "htm", "css",

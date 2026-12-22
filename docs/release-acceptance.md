@@ -85,7 +85,7 @@
    覆盖空库/历史 FRP 表升级、重复迁移、同步/认领、策略/封禁/配额、usage 批次去重与跨日汇总、Admin API 权限/CSRF。
 2. 构建/渲染/验证：`docker buildx build ... Dockerfile.server`、`docker compose ... config -q`（control+acr、control+ci+acr 负例、node、node+lan）、在 Caddy 容器执行 `caddy validate`、`IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`；检查最终镜像无 frpc/frps 文件。
 3. 双节点矩阵（脚本或人工按 `docs/deploy-relay.md` 第 6 节）：
-   - 关闭/空名单/仅一端授权不发布 endpoint，本机与 LAN 正常；双端授权且所有者批准后 `ready` 才发布。
+   - 关闭/仅一端授权不发布 endpoint，本机与 LAN 正常；开启且名单为空时，已授权且会话 ready 的合格节点才发布；非空 allowlist 漏列仍不发布。
    - 仅有效访问票据 + 对应节点 key 可访问 `/api/meta`（返回目标 `harness_id`）；无 key/错 key/错会话/PAT/跨节点/未知域/错误 SNI 全部拒绝；验证 Web OPTIONS、Android 无 Origin、错误 Origin、管理/健康路径。
    - 真实聊天、SSE 首末帧与长心跳、停止/审批/问题/历史；大附件摘要与 Range 206/416；并发下载时停止事件仍达。
    - Apps ticket 一次兑换、跨节点 Cookie 隔离、iframe 与文本/二进制 WS 双向及关闭；确认账号 Cookie/CSRF/内部头未到 Host。
@@ -97,5 +97,5 @@
 
 1. **预发布**：在受控隔离域部署真实证书与共享 Caddy 兼容片段，运行 Windows 安装版与独立 Docker 节点；另一网络 Web 与 Android 分别点击两台设备，验证聊天/SSE/附件/审批/Apps，确认局域网优先、关闭后恢复本机。未获权限时本项保持“未验证”。
 2. **生产前盘点**：确认旧 FRP 是否仍部署、旧端口/服务归属、现有站点与共享 Caddy 全局 `on_demand_tls` 策略；备份镜像摘要、配置、MySQL、主密钥；通知停用窗口。不得全栈 `down -v` 或重置卷。
-3. **发布顺序**：先兼容迁移并部署关闭中继的 Server；再部署无 FRP 的 Host/Web/Android，验证本机/LAN；经单独批准（`relay-edge.yml`）应用 Caddy 片段/DNS/私网入口；仅把试点 `harness_id` 加入 `XGRASS_RELAY_PILOT_NODES` 并保持 `XGRASS_RELAY_ENABLED=0`，逐节点取得本机/环境授权后再打开总开关，外网复验后扩大。
+3. **发布顺序**：先兼容迁移并部署关闭中继的 Server；再部署无 FRP 的 Host/Web/Android，验证本机/LAN；经单独批准（`relay-edge.yml`）应用 Caddy 片段/DNS/私网入口；`XGRASS_RELAY_PILOT_NODES` 为可选 allowlist（可留空放行所有合格节点），逐节点取得本机/环境授权后打开 `XGRASS_RELAY_ENABLED=1`，外网复验后再扩大。
 4. **回滚**：先撤销节点授权、关闭 Server relay，确认列表无地址、已知 URL 与已建流不可用；再还原已验证的 Caddy 片段与无 FRP 安全镜像/安装包；保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置；复验三个原站点及其他共享站点。若没有旧无 FRP 包，则保持本版关闭远程，绝不恢复 FRP 下载/执行。

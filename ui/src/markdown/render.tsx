@@ -38,6 +38,8 @@ export interface MarkdownCodeLabels {
   copyLabel: string;
   /** Copy-button label during the post-copy confirmation window. */
   copiedLabel: string;
+  /** HTML preview-button label, shown on `html`/`htm` fences. */
+  previewLabel: string;
   /** Wrap-toggle label while wrapping is on. */
   wrapLabel: string;
   /** Wrap-toggle label while wrapping is off. */

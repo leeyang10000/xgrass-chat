@@ -24,7 +24,7 @@
 - `server`：容器内 `0.0.0.0:3100` 给控制面/SPA/API/内部 `ask`，`0.0.0.0:3101` 仅作为私有中继业务入口（`XGRASS_RELAY_INGRESS_BIND`）。宿主只映射 `127.0.0.1:3100:3100` 与 `127.0.0.1:3101:3101`，供 host 网络模式的共享 Caddy 访问；不要把任一端口绑定到 `0.0.0.0` / 公网。
 - `server` 依赖 `mysql` healthy；只注入指向 `xgrass_chat` 的 `XGRASS_SERVER_DATABASE_URL`，不注入 root 密码。主密钥位于 `/data/server-master.key`。
 - 健康检查：`docker exec <server-cid> curl -fsS http://127.0.0.1:3100/health` 应为 `{"ok":true}`。
-- 中继默认 `XGRASS_RELAY_ENABLED=0`；即使打开总开关，还必须提供非空 `XGRASS_RELAY_PILOT_NODES`、精确 Web Origin、合法节点后缀，并满足节点授权/所有者绑定/访问会话等条件。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` 证明头。
+- 中继默认 `XGRASS_RELAY_ENABLED=0`；即使打开总开关，还必须提供精确 Web Origin、合法节点后缀，并满足节点授权/所有者绑定/访问会话等条件；`XGRASS_RELAY_PILOT_NODES` 留空放行所有已授权合格节点，非空则作为 allowlist。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` 证明头。
 
 ## 3. 环境模板要点
 
@@ -32,14 +32,14 @@
 
 - 镜像/数据库：`IMAGE_PREFIX`（无尾斜杠 ACR 前缀）、固定 7 位已发布 `IMAGE_TAG`（生产禁用 `latest` 等浮动 tag）、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`（`MYSQL_PASSWORD` 直接拼入 URL，仅使用 URL 安全字符；两项分别在模板留空并随机生成）。
 - 站点：`XGRASS_ALLOWED_ORIGINS`（精确逗号分隔 Web/Admin 来源，如 `https://chat.example.com,https://chat-admin.example.com`）、`XGRASS_ADMIN_HOSTS=chat-admin.example.com`。
-- 中继：`XGRASS_RELAY_ENABLED`、`XGRASS_RELAY_PILOT_NODES`（逗号分隔精确 `harness_id`，空名单在开启时拒绝）、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX=nodes.example.com`、`XGRASS_RELAY_WEB_ORIGIN=https://chat.example.com`、`XGRASS_RELAY_INGRESS_TRUSTED_CIDRS`、资源/超时/票据/保留期参数（默认值见 `env.control.example` 与 `docs/deploy-relay.md`）。
+- 中继：`XGRASS_RELAY_ENABLED`、`XGRASS_RELAY_PILOT_NODES`（可选，逗号分隔精确 `harness_id` allowlist；留空放行全部合格节点）、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX=nodes.example.com`、`XGRASS_RELAY_WEB_ORIGIN=https://chat.example.com`、`XGRASS_RELAY_INGRESS_TRUSTED_CIDRS`、资源/超时/票据/保留期参数（默认值见 `env.control.example` 与 `docs/deploy-relay.md`）。
 
 `.env.node`：
 
 - `XGRASS_DEFAULT_API_KEY`（可选）：首次设置时给新节点或已有节点额外添加一把节点访问密钥（`Configured Default`），不是模型提供商密钥。系统仍会随机生成 `Default`，两把均可鉴权、不可撤销。`--ensure-key` 和不带 `--id` 的 `keys copy` 始终使用系统生成的密钥。用 `printf 'xg_%s\n' "$(openssl rand -hex 32)"` 生成，格式为 `xg_` 后接 32–128 个字母、数字、`_` 或 `-`。留空不添加第二把密钥，首次添加时格式错误会导致启动失败。只放在权限为 `600` 的 `.env.node`，不要写进镜像。Docker 容器配置中可见环境变量，初始化后应移除此项并保留原数据卷重建容器；已有节点不会因变量变化而重置密钥。
 - `IMAGE_PREFIX`、`IMAGE_TAG`（对应 `publish-harness.yml` 发布版本）；推荐填写 `XGRASS_SERVER_URL=https://chat-server.example.com`、`XGRASS_LOGIN_EMAIL`、`XGRASS_LOGIN_PASSWORD` 让首次 `up` 自动登录入网并绑定账号（密码只在本地 `600` 环境文件，后续复用卷内加密 `xgd_`）。三项必须同时提供或有/无一致，否则启动报错。
 - `XGRASS_ALLOWED_ORIGINS=https://chat.example.com`；LAN TLS 使用只读挂载的 `XGRASS_TLS_CERT` / `XGRASS_TLS_KEY`（文件对 UID/GID 10001 可读）。
-- 远程访问：`XGRASS_RELAY_ENABLED=0` 默认关闭；Docker 中设为 `1` 表示管理员显式授权，UI 只读显示 `managed_by_env`，不能在本机 UI 关闭；还需 Server 总开关、试点名单、所有者策略/配额、绑定与访问会话全部允许。`XGRASS_RELAY_WEB_ORIGIN`、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX` 用于本地信任校验，自托管自定义 CA 使用 `XGRASS_RELAY_CA_FILE`。
+- 远程访问：`XGRASS_RELAY_ENABLED=0` 默认关闭；Docker 中设为 `1` 表示管理员显式授权，UI 只读显示 `managed_by_env`，不能在本机 UI 关闭；还需 Server 总开关、所有者策略/配额、绑定与访问会话全部允许，可选试点 allowlist 非空时须包含该节点。`XGRASS_RELAY_WEB_ORIGIN`、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX` 用于本地信任校验，自托管自定义 CA 使用 `XGRASS_RELAY_CA_FILE`。
 
 Compose 只把显式列出的变量传入服务，不把宿主全部环境注入容器。不要把 `.env.control`/`.env.node`、私钥、真实密码提交仓库或放入镜像。
 

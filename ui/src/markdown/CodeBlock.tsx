@@ -2,6 +2,7 @@ import { Fragment, useCallback, useMemo, useRef, useState, useSyncExternalStore 
 import type { ReactNode, Ref } from "react";
 import clsx from "clsx";
 import { copyText } from "../clipboard";
+import { isHtmlPreviewLang } from "../preview";
 import type { MarkdownCodeLabels } from "./render";
 import {
   StreamingHighlightSession,
@@ -90,6 +91,11 @@ function CodeBanner({
             onClick={onWrap}
           >
             {wrapped ? labels.unwrapLabel : labels.wrapLabel}
+          </button>
+        ) : null}
+        {isHtmlPreviewLang(lang) ? (
+          <button type="button" className={css.copyButton} data-code-preview="">
+            {labels.previewLabel}
           </button>
         ) : null}
         <button type="button" className={css.copyButton} onClick={onCopy}>
@@ -243,6 +249,7 @@ export function CodeBlock({
     <div
       ref={rootRef}
       className={clsx(css.block, "md-code-block", className)}
+      data-code-lang={lang === undefined ? undefined : lang.toLowerCase()}
       data-code-wrap={wrapped}
     >
       <div className={css.bannerWrap}>

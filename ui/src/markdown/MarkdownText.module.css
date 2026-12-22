@@ -431,11 +431,6 @@
   color: inherit;
 }
 
-.compact :global(.md-code-block) > div:has(> [data-code-block-banner]) {
-  position: static;
-  z-index: auto;
-}
-
 /* Shiki writes token colors inline; compact code uses the surrounding text color. */
 .compact pre,
 .compact pre :is(code, span) {

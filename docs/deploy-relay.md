@@ -18,7 +18,7 @@
 
 启用中继需要同时满足：
 
-1. Server 总开关：`XGRASS_RELAY_ENABLED=1`，且 `XGRASS_RELAY_PILOT_NODES` 非空并精确包含目标 `harness_id`。
+1. Server 总开关：`XGRASS_RELAY_ENABLED=1`；`XGRASS_RELAY_PILOT_NODES` 可选，留空放行所有已授权合格节点，非空时仅放行名单内的精确 `harness_id`。
 2. 节点本机明确授权：桌面/本机管理 API `PUT /api/node/relay {enabled:true}`（默认关，永不沿用旧 FRP 开关），或 Docker `XGRASS_RELAY_ENABLED=1`（管理员显式授权，UI 只读显示 `managed_by_env:true`）。
 3. 节点已被所有者账号绑定（`harnesses.owner_account_id`，通过 `/v1/harness/login` 或管理员分配）。旧登记码创建的无主节点仅保留本机/LAN，不分配公网 label。
 4. 协议兼容（`xgrass_relay_v1`），所有者未被封禁且模板允许 `allow_host_relay` / `allow_remote_access`。
@@ -40,7 +40,7 @@
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `XGRASS_RELAY_ENABLED` | `0` | 总开关；为 0 时入口不提供服务且不分配/公开地址 |
-| `XGRASS_RELAY_PILOT_NODES` | 空 | 必须显式列出的试点 `harness_id`，逗号分隔；空名单拒绝 |
+| `XGRASS_RELAY_PILOT_NODES` | 空 | 逗号分隔的可选试点 `harness_id` allowlist；留空放行所有已授权合格节点，非空仅放行名单内节点 |
 | `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` | `nodes.example.com` | 节点域后缀，小写 DNS 后缀 |
 | `XGRASS_RELAY_WEB_ORIGIN` | `https://chat.example.com` | 精确 Web Origin（无路径/端口） |
 | `XGRASS_RELAY_INGRESS_BIND` | `127.0.0.1:3101` | 私有业务监听；Compose 内为 `0.0.0.0:3101` 且只映射宿主 `127.0.0.1:3101` |
@@ -88,5 +88,5 @@
 2. **隔离验证**：使用独立 Compose 项目、临时 CA、真实 Caddy + Server + MySQL + 两台登记 Harness（其中一台 `--lan` TLS），验证 `scripts/relay-integration.sh` 矩阵（未启用不发布地址、双端授权后 ready、跨节点隔离、SSE/停止/审批/问题/历史、Range 206/416、Apps ticket/WS、撤销 2 秒内断流、负载与日志脱敏）。本仓库当前环境 Docker/MySQL/Android SDK 条件见 `docs/release-acceptance.md`。
 3. **预发布**：在受控隔离域验证真实证书、共享 Caddy 兼容、Windows 安装包与独立 Docker 节点，另一网络 Web 与 Android 点击两台设备；关闭后回退本机/LAN。
 4. **生产前盘点**：确认旧 FRP 是否仍部署、旧端口/服务归属、共享 Caddy 全局 `on_demand_tls` 是否已有其他站点策略；备份镜像、配置、MySQL 与主密钥；通知停用窗口。不得全栈 `down -v`。
-5. **逐级启用**：仅在 `XGRASS_RELAY_PILOT_NODES` 加入试点 `harness_id`，配置 `XGRASS_RELAY_ENABLED=1`，节点逐个重新本机授权；外网复验后再扩大。
+5. **逐级启用**：先配置 `XGRASS_RELAY_ENABLED=1`（`XGRASS_RELAY_PILOT_NODES` 可留空放行全部合格节点，也可填入试点 allowlist），再逐节点重新本机授权；外网复验后再扩大。总开关默认仍为 0。
 6. **回滚**：先撤销节点授权并关闭 Server relay，确认列表无地址、已知 URL 与数据流不可用；再还原已验证的 Caddy 片段与无 FRP 安全版本。若没有旧无 FRP 包，保持本版关闭远程；绝不自动恢复 FRP 下载/执行。保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置，复验三个原站点及其他共享站点。

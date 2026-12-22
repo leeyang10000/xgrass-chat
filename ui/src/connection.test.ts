@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   claimedKeyConnectionState,
+  claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
   connectionAllowsChat,
   connectionIdentityEqual,
@@ -119,7 +120,51 @@ test("claimed key relay states stay honest without server status", () => {
   assert.equal(deviceConnectErrorCopy("ok", false), null);
   assert.match(deviceConnectErrorCopy("暂无可用地址", true)?.zh ?? "", /本机请点带本机标记/);
   assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /远程访问尚未就绪/);
+  assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /允许远程访问/);
   assert.doesNotMatch(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /本机标记/);
+});
+
+test("claimedKeyIsRelayReady is true only for a trusted ready relay endpoint", () => {
+  assert.equal(
+    claimedKeyIsRelayReady({
+      relay_endpoint: "https://xgrass-a.nodes.example.com",
+      relay_status: "ready",
+    }),
+    true,
+  );
+  assert.equal(
+    claimedKeyIsRelayReady({
+      relay_endpoint: "https://xgrass-a.nodes.example.com",
+      relay_status: null,
+    }),
+    true,
+  );
+  for (const status of ["disabled", "connecting", "offline", "revoked", "unsupported"]) {
+    assert.equal(
+      claimedKeyIsRelayReady({
+        relay_endpoint: "https://xgrass-a.nodes.example.com",
+        relay_status: status,
+      }),
+      false,
+      status,
+    );
+  }
+  assert.equal(
+    claimedKeyIsRelayReady({
+      relay_endpoint: "https://evil.example.com",
+      relay_status: "ready",
+    }),
+    false,
+  );
+  assert.equal(
+    claimedKeyIsRelayReady({
+      relay_endpoint: "http://xgrass-a.nodes.example.com",
+      relay_status: "ready",
+    }),
+    false,
+  );
+  assert.equal(claimedKeyIsRelayReady({ relay_endpoint: null, relay_status: "ready" }), false);
+  assert.equal(claimedKeyIsRelayReady({ relay_endpoint: null, relay_status: "offline" }), false);
 });
 
 test("candidate planning prefers own sidecar, then verified LAN, then trusted relay on Tauri", () => {

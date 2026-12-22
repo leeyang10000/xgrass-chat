@@ -60,8 +60,9 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
   `wss://<api-origin>/v1/relay/data`, negotiated with
   `Sec-WebSocket-Protocol: xgrass-relay.v1` over verified TLS (no redirects,
   no browser `Origin`, no query token).
-- Authorization: Server global switch `XGRASS_RELAY_ENABLED=1` with non-empty
-  `XGRASS_RELAY_PILOT_NODES`, node local/env opt-in (`PUT /api/node/relay` or
+- Authorization: Server global switch `XGRASS_RELAY_ENABLED=1` with an optional
+  `XGRASS_RELAY_PILOT_NODES` allow-list (empty allows all eligible authorised
+  nodes), node local/env opt-in (`PUT /api/node/relay` or
   Docker `XGRASS_RELAY_ENABLED=1`), bound owner, compatible protocol, policy
   template `allow_host_relay`/`allow_remote_access`, no active bans and no
   owner revocation. Explicit state changes use idempotent

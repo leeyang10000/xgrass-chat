@@ -98,7 +98,8 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
             &db,
             &temp.path().join("server-data"),
             Some(ui_dir),
-            relay_config(true, &["h_node_1"]),
+            // Empty pilot list allows every eligible owner-authorised node.
+            relay_config(true, &[]),
         )
         .await;
         let base = format!("http://127.0.0.1:{}", server.port);
@@ -950,6 +951,131 @@ async fn mysql_accounts_sync_claim_pat_frp_and_spa_separation() {
         server.stop().await;
     })
     .await;
+}
+
+async fn relay_overlay_status_for(pilots: Vec<String>, expect_allowed: bool) {
+    with_mysql_database(move |db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let mut relay = relay_config(true, &[]);
+        relay.pilot_nodes = pilots;
+        let server = start_test_server(&db, &temp.path().join("server-data"), None, relay).await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let http = client();
+
+        let invite = server
+            .state
+            .store
+            .create_invite(None, 1, None, Some("relay-overlay"))
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({
+                "email": "relay@example.com",
+                "password": "password-one-123",
+                "invite_code": invite.code,
+                "client": "desktop"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let registered = body(response).await;
+        let token = registered["token"].as_str().unwrap().to_string();
+
+        let harness_id = "h_relay_bound";
+        let response = http
+            .post(format!("{base}/v1/harness/login"))
+            .bearer_auth(&token)
+            .json(&json!({"harness_id": harness_id, "name": "Bound Node"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let login = body(response).await;
+        let device_credential = login["device_credential"].as_str().unwrap().to_string();
+
+        let node_key = "xg_relay_overlay_test_abcdefghijklmnop";
+        let sync = http
+            .post(format!("{base}/v1/harness/sync"))
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": harness_id,
+                "name": "Bound Node",
+                "revision": 1,
+                "keys": [
+                    {"id": "key_relay", "name": "Default", "token": node_key, "revoked_at": null}
+                ],
+                "relay": {"protocol": "xgrass_relay_v1", "local_enabled": true}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync.status(), 200);
+        let sync_body = body(sync).await;
+        if expect_allowed {
+            assert_eq!(sync_body["relay"]["status"], "offline");
+            let origin = sync_body["relay"]["public_origin"].as_str().unwrap();
+            assert!(origin.starts_with("https://xgrass-"));
+            assert!(origin.ends_with(".nodes.example.com"));
+        } else {
+            assert_eq!(sync_body["relay"]["status"], "disabled");
+            assert_eq!(sync_body["relay"]["reason_code"], "remote_denied");
+        }
+
+        let claim = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&token)
+            .json(&json!({"api_key": node_key}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(claim.status(), 200);
+
+        let listed = http
+            .get(format!("{base}/v1/keys"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), 200);
+        let payload = body(listed).await;
+        let key = payload["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "key_relay")
+            .unwrap()
+            .clone();
+        if expect_allowed {
+            let status = key["relay_status"].as_str().unwrap();
+            assert_ne!(status, "disabled");
+            assert!(
+                matches!(status, "offline" | "connecting" | "ready"),
+                "{status}"
+            );
+            if status == "ready" {
+                let endpoint = key["relay_endpoint"].as_str().expect("ready key endpoint");
+                assert!(endpoint.starts_with("https://xgrass-"));
+                assert!(endpoint.ends_with(".nodes.example.com"));
+            } else {
+                assert!(key["relay_endpoint"].is_null());
+            }
+        } else {
+            assert_eq!(key["relay_status"], "disabled");
+            assert!(key["relay_endpoint"].is_null());
+        }
+
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_relay_empty_pilot_allows_eligible_keys_while_allowlist_omission_disables() {
+    relay_overlay_status_for(Vec::new(), true).await;
+    relay_overlay_status_for(vec!["h_someone_else".to_string()], false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

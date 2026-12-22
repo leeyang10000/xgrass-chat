@@ -2,7 +2,7 @@
 # Requires the shared Caddy global option:
 #   { on_demand_tls { ask {$CHAT_RELAY_ASK_URL:http://127.0.0.1:3100/internal/caddy/ask} } }
 # The ask endpoint only approves certificate issuance for exact assigned,
-# authorised and in-pilot node domains. Every proxied request is validated by
+# authorised and allow-listed node domains. Every proxied request is validated by
 # the Server private business ingress (127.0.0.1:3101) which re-checks SNI/Host
 # proof headers, route policy and live access sessions.
 *.nodes.example.com {

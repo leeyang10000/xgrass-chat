@@ -102,7 +102,7 @@ fun buildColors(dark: Boolean, palette: PaletteId): XColors {
             bubble = Color(0xFF2A2B2F),
             border = Color(0xFF303035),
             inputBg = Color(0xFF202124),
-            brand = Color(0xFF16A34A),
+            brand = colorOf(BrandPaths.GREEN),
             blue = Color(0xFF7AAAFF),
             blueSoft = Color(0xFF243247),
             danger = Color(0xFFF87171),
@@ -121,7 +121,7 @@ fun buildColors(dark: Boolean, palette: PaletteId): XColors {
         bubble = Color(0xFFF1F3F5),
         border = Color(0xFFE9ECF2),
         inputBg = Color.White,
-        brand = Color(0xFF16A34A),
+        brand = colorOf(BrandPaths.GREEN),
         blue = Color(0xFF4176E6),
         blueSoft = Color(0xFFEAF1FF),
         danger = Color(0xFFDC2626),
@@ -197,7 +197,7 @@ fun BrandMark(size: Dp, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension / 32f
         scale(s, s, pivot = Offset.Zero) {
-            drawPath(squircle, color = Color(0xFF16A34A))
+            drawPath(squircle, color = colorOf(BrandPaths.GREEN))
             for (path in sprouts) drawPath(path, color = Color.White)
         }
     }

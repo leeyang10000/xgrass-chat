@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { MarkdownText, type MarkdownLabels } from "../markdown/MarkdownText";
 import { useLocale } from "../lib/locale";
 import type { Citation } from "../types";
+import { FilePreview } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
 
 /**
@@ -24,8 +25,12 @@ export const Markdown = memo(function Markdown({
 }) {
   const { t } = useLocale();
   const [preview, setPreview] = useState<{ src: string; alt: string } | null>(null);
+  const [codePreview, setCodePreview] = useState<{ name: string; content: string } | null>(null);
   const openImage = useCallback((src: string, alt: string) => {
     setPreview({ src, alt });
+  }, []);
+  const openCodePreview = useCallback((name: string, content: string) => {
+    setCodePreview({ name, content });
   }, []);
   // The streaming renderer keys off label identity; a fresh object every token
   // would reset its frozen prefix, so rebuild only when the locale changes.
@@ -35,6 +40,7 @@ export const Markdown = memo(function Markdown({
         codeLabel: t("markdown.code"),
         copyLabel: t("markdown.copy"),
         copiedLabel: t("markdown.copied"),
+        previewLabel: t("common.preview"),
         wrapLabel: t("markdown.wrap"),
         unwrapLabel: t("markdown.unwrap"),
       },
@@ -51,6 +57,7 @@ export const Markdown = memo(function Markdown({
         variant={variant === "compact" ? "compact" : "body"}
         citations={citations}
         onImageClick={openImage}
+        onCodePreview={openCodePreview}
         textInteractionSource={textInteractionSource}
       />
       {preview ? (
@@ -58,6 +65,13 @@ export const Markdown = memo(function Markdown({
           src={preview.src}
           alt={preview.alt}
           onClose={() => setPreview(null)}
+        />
+      ) : null}
+      {codePreview ? (
+        <FilePreview
+          name={codePreview.name}
+          content={codePreview.content}
+          onClose={() => setCodePreview(null)}
         />
       ) : null}
     </>

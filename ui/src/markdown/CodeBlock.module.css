@@ -22,10 +22,7 @@
 }
 
 .bannerWrap {
-  position: sticky;
-  top: 0;
-  z-index: 6;
-  background-color: var(--dsw-alias-bg-base);
+  background-color: var(--dsl-code-block-banner-background-color);
   border-top-left-radius: var(--dsl-code-block-border-radius);
   border-top-right-radius: var(--dsl-code-block-border-radius);
 }
@@ -38,6 +35,7 @@
   align-items: center;
   gap: 12px;
   font: var(--dsl-code-block-banner-font);
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
   border-top-left-radius: var(--dsl-code-block-border-radius);
   border-top-right-radius: var(--dsl-code-block-border-radius);
 }

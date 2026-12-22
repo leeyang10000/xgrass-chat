@@ -75,12 +75,13 @@ health="$(docker exec "$server_cid" curl -fsS http://127.0.0.1:3100/health)"
 [[ "$health" == *'"ok":true'* ]] || die "server health check failed"
 
 say "checking disabled-by-default authorization (keys endpoint never fabricates endpoints)"
-# The full authenticated two-Harness flow requires an operator-approved pilot
-# allow-list and real clients trusting the temporary CA. This scaffold keeps
-# relay disabled unless XGRASS_RELAY_ENABLED=1 and a non-empty pilot list are
-# explicitly provided by the test operator.
-if [ "${XGRASS_RELAY_ENABLED:-0}" != "1" ] || [ -z "${XGRASS_RELAY_PILOT_NODES:-}" ]; then
-  say "relay disabled config verified; set XGRASS_RELAY_ENABLED=1 and XGRASS_RELAY_PILOT_NODES in an isolated test environment for the full matrix"
+# The full authenticated two-Harness flow requires an isolated test
+# environment and real clients trusting the temporary CA. This scaffold keeps
+# relay disabled unless XGRASS_RELAY_ENABLED=1 is explicitly provided by the
+# test operator; XGRASS_RELAY_PILOT_NODES is optional and non-empty restricts
+# the allow-list.
+if [ "${XGRASS_RELAY_ENABLED:-0}" != "1" ]; then
+  say "relay disabled config verified; set XGRASS_RELAY_ENABLED=1 (optionally XGRASS_RELAY_PILOT_NODES) in an isolated test environment for the full matrix"
   exit 0
 fi
 

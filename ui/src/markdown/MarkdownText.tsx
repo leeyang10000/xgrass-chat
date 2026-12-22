@@ -171,6 +171,7 @@ export const MarkdownText = memo(function MarkdownText({
   omitHtml = false,
   citations,
   onImageClick,
+  onCodePreview,
   textInteractionSource = false,
 }: {
   text: string;
@@ -180,6 +181,7 @@ export const MarkdownText = memo(function MarkdownText({
   omitHtml?: boolean;
   citations?: readonly Citation[];
   onImageClick?: (src: string, alt: string) => void;
+  onCodePreview?: (name: string, content: string) => void;
   textInteractionSource?: boolean;
 }) {
   const streamRef = useRef<StreamingRenderer | null>(null);
@@ -212,6 +214,19 @@ export const MarkdownText = memo(function MarkdownText({
       }}
       onClick={(event) => {
         const target = event.target;
+        if (onCodePreview && target instanceof Element) {
+          const preview = target.closest("[data-code-preview]");
+          if (preview !== null && event.currentTarget.contains(preview)) {
+            const block = preview.closest(".md-code-block");
+            const lang = block?.getAttribute("data-code-lang") || "html";
+            const content = block?.querySelector("pre")?.textContent ?? "";
+            if (content.length > 0) {
+              event.preventDefault();
+              onCodePreview(`preview.${lang}`, content);
+              return;
+            }
+          }
+        }
         const anchor =
           target instanceof Element ? target.closest("a[href]") : null;
         const href =

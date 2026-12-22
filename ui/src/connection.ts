@@ -427,6 +427,18 @@ export function claimedKeyConnectionState(
 }
 
 /**
+ * True only when a claimed key has a trusted relay endpoint with status ready
+ * (or absent legacy status). Connecting/offline/disabled and untrusted origins
+ * are all false; Web has no sidecar/LAN fallback so it must not try them.
+ */
+export function claimedKeyIsRelayReady(
+  key: { relay_endpoint?: string | null; relay_status?: string | null },
+  suffix?: string | null,
+): boolean {
+  return claimedKeyConnectionState(key, suffix) === "ready";
+}
+
+/**
  * Friendlier copy for a device connect failure caused by having no usable
  * remote address; desktop can fall back to the local sidecar row, web cannot.
  */
@@ -441,8 +453,8 @@ export function deviceConnectErrorCopy(
         en: "This device has no usable remote address yet; for this computer, choose the row marked local, or use another connection way.",
       }
     : {
-        zh: "该设备远程访问尚未就绪；请确认节点与 Server 已开启远程访问后重试，或选择其他连接方式手动直连。",
-        en: "Remote access for this device is not ready yet; confirm it is enabled on the node and Server, then retry, or use another connection way to connect directly.",
+        zh: "该设备远程访问尚未就绪。请在那台电脑的桌面端鉴权打开「允许远程访问」，或用手填直连。",
+        en: 'Remote access for this device is not ready yet. Turn on "Allow remote access" in Auth on that computer\'s desktop app, or connect directly with manual entry.',
       };
 }
 

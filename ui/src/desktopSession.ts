@@ -46,6 +46,7 @@ import {
   type SidecarConnectionState,
 } from "./sidecarConnection.ts";
 import {
+  claimedKeyIsRelayReady,
   connectionAllowsChat,
   deviceDisplayName,
   getConnection,
@@ -785,6 +786,16 @@ export class DesktopSessionController {
       if (historyDecision.kind === "connect") {
         const targetKey = keys.find((key) => key.harness_id === historyDecision.harnessId);
         if (!targetKey) return;
+        if (!desktop.isTauri && !claimedKeyIsRelayReady(targetKey)) {
+          this.setError("choose", "请选择要连接的设备", {
+            keys,
+            target: {
+              harnessId: targetKey.harness_id,
+              label: this.keyLabel(targetKey, keys),
+            },
+          });
+          return;
+        }
         let sidecarInfo: SidecarInfo | null = getSidecarConnectionState().info;
         if (targetKey.local) {
           const sidecarState = await this.withSidecar(2500);
@@ -1482,6 +1493,9 @@ export class DesktopSessionController {
     const user = this.state.user;
     if (!user) return { ok: false, error: "请先登录账号" };
     if (this.state.connectingHarnessId) return { ok: false, error: "正在连接，请稍候" };
+    if (!desktop.isTauri && !claimedKeyIsRelayReady(key)) {
+      return { ok: false, error: "暂无可用地址" };
+    }
     const epoch = ++this.epoch;
     invalidateConnectionAttempts();
     const keys = this.state.keys.some((item) => item.id === key.id)

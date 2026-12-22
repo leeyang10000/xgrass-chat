@@ -1,6 +1,7 @@
 //! Relay server configuration resolved from explicit environment variables.
-//! Disabled by default; enabling requires explicit pilot allow-list and exact
-//! trusted origins/suffix so public relay never opens implicitly.
+//! Disabled by default; enabling requires explicit opt-in (with an optional
+//! pilot allow-list) and exact trusted origins/suffix so public relay never
+//! opens implicitly.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -163,11 +164,6 @@ impl RelayConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.pilot_nodes.is_empty() {
-            return Err(
-                "XGRASS_RELAY_ENABLED requires a non-empty XGRASS_RELAY_PILOT_NODES".into(),
-            );
-        }
         for id in &self.pilot_nodes {
             if id.len() < 3
                 || id.len() > 128
@@ -203,6 +199,9 @@ impl RelayConfig {
     }
 
     pub fn pilot_allows(&self, harness_id: &str) -> bool {
+        if self.pilot_nodes.is_empty() {
+            return true;
+        }
         self.pilot_nodes.iter().any(|item| item == harness_id)
     }
 
@@ -286,5 +285,71 @@ pub fn ip_in_cidrs(ip: IpAddr, cidrs: &[String]) -> bool {
         IpAddr::V6(v6) => cidrs
             .iter()
             .any(|raw| raw == "::1/128" && v6 == std::net::Ipv6Addr::LOCALHOST),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(enabled: bool, pilots: &[&str]) -> RelayConfig {
+        RelayConfig {
+            enabled,
+            pilot_nodes: pilots.iter().map(|id| id.to_string()).collect(),
+            node_domain_suffix: "nodes.example.com".to_string(),
+            web_origin: "https://chat.example.com".to_string(),
+            ingress_bind: "127.0.0.1:3101".parse().unwrap(),
+            trusted_ingress_cidrs: vec!["127.0.0.1/32".into()],
+            max_active_per_node: 32,
+            max_long_per_node: 16,
+            reserved_short_slots: 4,
+            max_pending_per_node: 16,
+            max_active_global: 256,
+            max_pending_global: 128,
+            open_timeout_ms: 10_000,
+            first_response_ms: 30_000,
+            heartbeat_ms: 15_000,
+            heartbeat_timeout_ms: 45_000,
+            policy_revalidate_secs: 5,
+            access_ttl_secs: 300,
+            access_renew_after_secs: 240,
+            usage_flush_secs: 10,
+            usage_retention_days: 400,
+            audit_retention_days: 365,
+        }
+    }
+
+    #[test]
+    fn enabled_with_empty_pilot_allows_every_harness() {
+        let config = test_config(true, &[]);
+        assert!(config.validate().is_ok());
+        assert!(config.pilot_allows("h_any"));
+        assert!(config.pilot_allows("h_other"));
+    }
+
+    #[test]
+    fn non_empty_pilot_is_an_exact_allowlist() {
+        let config = test_config(true, &["h_a"]);
+        assert!(config.validate().is_ok());
+        assert!(config.pilot_allows("h_a"));
+        assert!(!config.pilot_allows("h_b"));
+        assert!(!config.pilot_allows(""));
+    }
+
+    #[test]
+    fn invalid_pilot_ids_still_fail_validation() {
+        for invalid in ["ab", "h bad", "h/bad", "h.bad"] {
+            let config = test_config(true, &[invalid]);
+            assert!(config.validate().is_err(), "{invalid}");
+        }
+        let too_long = "h".repeat(129);
+        let config = test_config(true, &[&too_long]);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn disabled_relay_accepts_empty_pilot() {
+        let config = test_config(false, &[]);
+        assert!(config.validate().is_ok());
     }
 }

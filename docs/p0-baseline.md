@@ -79,7 +79,7 @@ in `xgrass-host`, `xgrass-server` and `ui` (`transport-contract.test.ts`).
 | Allowed Web/Tauri origins | `XGRASS_ALLOWED_ORIGINS` | Only built-in Tauri/Vite loopback origins |
 | `XGRASS_SERVER_DATA_DIR` / `XGRASS_SERVER_MASTER_KEY_FILE` | `<data>/server` / `<data>/server-master.key` | Server data directory and file master key; missing key with existing ciphertext refuses to start |
 | Master key files | `<harness data>/harness-master.key`, `<server data>/server-master.key` | Created on first initialization with owner-only permissions |
-| Native relay | `XGRASS_RELAY_ENABLED=0` default, `XGRASS_RELAY_PILOT_NODES` empty, plus node-side local/env authorization | Remote relay not advertised; local/offline/LAN still work (see `docs/deploy-relay.md`) |
+| Native relay | `XGRASS_RELAY_ENABLED=0` default; optional `XGRASS_RELAY_PILOT_NODES` allow-list (empty allows all eligible nodes when enabled); node-side local/env authorization | Remote relay not advertised while disabled; advertising still requires global enable, node local authorization, bound owner and a live session. Local/offline/LAN still work (see `docs/deploy-relay.md`) |
 
 These gaps block real remote-relay and LAN acceptance on machines without certificates,
 domains or a second host; offline desktop, local HTTP and Server integration
