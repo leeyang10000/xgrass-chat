@@ -1883,18 +1883,14 @@ export function ConnectionPanel({
           </div>
         </details>
       ) : null}
-      {blocking ? (
-        <>
-          <div className="connection-login-divider" />
-          <button
-            type="button"
-            className="connection-secondary connection-submit"
-            onClick={() => session.showOtherConnections(true)}
-          >
-            {L("选择其他连接方式", "Choose another connection")}
-          </button>
-        </>
-      ) : null}
+      <div className="connection-login-divider" />
+      <button
+        type="button"
+        className="connection-secondary connection-submit"
+        onClick={() => session.showOtherConnections(true)}
+      >
+        {L("选择其他连接方式", "Choose another connection")}
+      </button>
     </div>
   );
 
