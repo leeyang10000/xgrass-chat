@@ -515,7 +515,11 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
                         let _ = state.store.set_relay_pending(None);
                     }
                     Err(PutRelayError::Conflict) => {
-                        let _ = crate::sync::run_sync(&state).await;
+                        let _ = crate::sync::run_sync_triggered(
+                            &state,
+                            crate::sync::SyncTrigger::RelayCoordinator,
+                        )
+                        .await;
                         put_ok = false;
                     }
                     Err(PutRelayError::Denied(_)) | Err(PutRelayError::Network) => {
@@ -589,7 +593,9 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
                 .server_info()
                 .is_some_and(|info| !status_connectable(&info))
         {
-            let _ = crate::sync::run_sync(&state).await;
+            let _ =
+                crate::sync::run_sync_triggered(&state, crate::sync::SyncTrigger::RelayCoordinator)
+                    .await;
         }
         // Desktop UI toggle and Docker env both need an acknowledged PUT when
         // Server still has local_enabled=0. Previously only managed-by-env
@@ -607,7 +613,11 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
         // Explicit toggle acknowledgement is required before any connection.
         if let Some(pending_value) = effective_pending {
             if !manager.server_info().is_some() {
-                let _ = crate::sync::run_sync(&state).await;
+                let _ = crate::sync::run_sync_triggered(
+                    &state,
+                    crate::sync::SyncTrigger::RelayCoordinator,
+                )
+                .await;
             }
             let epoch = manager
                 .server_info()
@@ -626,7 +636,11 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
                     continue;
                 }
                 Err(PutRelayError::Conflict) => {
-                    let _ = crate::sync::run_sync(&state).await;
+                    let _ = crate::sync::run_sync_triggered(
+                        &state,
+                        crate::sync::SyncTrigger::RelayCoordinator,
+                    )
+                    .await;
                     let matches = state
                         .store
                         .sync_config()
@@ -669,7 +683,9 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
         }
         // Refresh server authorization info before connecting if missing.
         if manager.server_info().is_none() {
-            let _ = crate::sync::run_sync(&state).await;
+            let _ =
+                crate::sync::run_sync_triggered(&state, crate::sync::SyncTrigger::RelayCoordinator)
+                    .await;
         }
         let server = manager.server_info();
         let allowed = match &server {
@@ -761,6 +777,10 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
             cancel.clone(),
         )
         .await;
+        tracing::warn!(
+            reason = exit.reason_code.as_deref().unwrap_or("closed"),
+            "relay control session ended"
+        );
         listener_cancel.cancel();
         manager.stop_listener(&state).await;
         if let Ok(mut slot) = manager.current_cancel.lock() {

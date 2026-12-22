@@ -1,6 +1,6 @@
 //! `/v1/*` control-plane HTTP API and static SPA hosting.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{self, HeaderValue};
@@ -1004,7 +1004,24 @@ async fn sync_harness(
     headers: axum::http::HeaderMap,
     Json(request): Json<SyncRequest>,
 ) -> Response {
-    let Some(token) = harness_bearer(&headers) else {
+    let started = Instant::now();
+    tracing::debug!("harness sync handler entered");
+    let response = sync_harness_inner(&state, &headers, request, started).await;
+    tracing::debug!(
+        response_ms = started.elapsed().as_millis() as u64,
+        status = response.status().as_u16(),
+        "harness sync response ready"
+    );
+    response
+}
+
+async fn sync_harness_inner(
+    state: &ServerState,
+    headers: &axum::http::HeaderMap,
+    request: SyncRequest,
+    started: Instant,
+) -> Response {
+    let Some(token) = harness_bearer(headers) else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -1024,11 +1041,16 @@ async fn sync_harness(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error)
         }
     };
+    tracing::debug!(
+        auth_ms = started.elapsed().as_millis() as u64,
+        "harness sync authenticated"
+    );
     let (relay_protocol, relay_local_enabled) = match request.relay.as_ref() {
         Some(relay) => (relay.protocol.as_deref(), relay.local_enabled),
         None => (None, false),
     };
-    let outcome = match state
+    let store_started = Instant::now();
+    let store_result = state
         .store
         .sync_harness_with_relay(
             &harness,
@@ -1039,8 +1061,13 @@ async fn sync_harness(
             relay_protocol,
             relay_local_enabled,
         )
-        .await
-    {
+        .await;
+    tracing::debug!(
+        store_ms = store_started.elapsed().as_millis() as u64,
+        ok = store_result.is_ok(),
+        "harness sync store finished"
+    );
+    let outcome = match store_result {
         Ok(outcome) => outcome,
         Err(SyncError::Forbidden) => {
             return error_response(

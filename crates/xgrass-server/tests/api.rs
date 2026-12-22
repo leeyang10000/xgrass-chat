@@ -7,9 +7,18 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use support::{with_mysql_database, TestDatabase};
 use tokio::process::Command;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue as WsHeaderValue;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use xgrass_relay_protocol::{
+    ControlMessage, DataMessage, ErrorCode, HelloCapabilities, RequestKind, CONTROL_PATH,
+    DATA_PATH, HEADER_PROOF_HOST, HEADER_PROOF_LABEL, HEADER_PROOF_SNI, PROTOCOL,
+    RELAY_ACCESS_HEADER, WS_SUBPROTOCOL,
+};
 use xgrass_server::relay::RelayConfig;
 use xgrass_server::store::ServerStore;
 use xgrass_server::{start_server_with_store, RunningServer, ServerOptions};
@@ -2318,6 +2327,456 @@ async fn mysql_android_session_devices_and_harness_notify_flow() {
         assert_eq!(duplicate["duplicate"], true);
         assert_eq!(duplicate["recipients"], 0);
 
+        server.stop().await;
+    })
+    .await;
+}
+
+type TestRelayWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+const SIM_HOST_NORMAL: u8 = 0;
+const SIM_HOST_BUSY: u8 = 1;
+const SIM_HOST_IGNORE: u8 = 2;
+
+async fn relay_test_ws_connect(port: u16, path: &str, bearer: &str) -> TestRelayWs {
+    let mut request = format!("ws://127.0.0.1:{port}{path}")
+        .into_client_request()
+        .expect("build websocket request");
+    request.headers_mut().insert(
+        "authorization",
+        WsHeaderValue::from_str(&format!("Bearer {bearer}")).expect("authorization header"),
+    );
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        WsHeaderValue::from_static(WS_SUBPROTOCOL),
+    );
+    request.headers_mut().remove("origin");
+    let (ws, response) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .expect("websocket connect timed out")
+    .expect("websocket connect failed");
+    assert_eq!(
+        response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok()),
+        Some(WS_SUBPROTOCOL)
+    );
+    ws
+}
+
+async fn relay_test_ws_send(
+    sink: &mut futures::stream::SplitSink<TestRelayWs, WsMessage>,
+    message: &ControlMessage,
+) {
+    let text = message.encode().expect("encode control message");
+    sink.send(WsMessage::Text(text.into()))
+        .await
+        .expect("send control message");
+}
+
+async fn relay_test_ws_next_control(
+    sink: &mut futures::stream::SplitSink<TestRelayWs, WsMessage>,
+    stream: &mut futures::stream::SplitStream<TestRelayWs>,
+) -> ControlMessage {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("control message timed out")
+            .expect("control stream closed")
+            .expect("control stream error");
+        match message {
+            WsMessage::Text(text) => {
+                return ControlMessage::decode(text.as_str()).expect("decode control message");
+            }
+            WsMessage::Ping(payload) => {
+                let _ = sink.send(WsMessage::Pong(payload)).await;
+            }
+            WsMessage::Pong(_) | WsMessage::Frame(_) => {}
+            WsMessage::Close(frame) => panic!("control stream closed: {frame:?}"),
+            WsMessage::Binary(_) => panic!("unexpected binary control frame"),
+        }
+    }
+}
+
+async fn connect_ready_control(
+    port: u16,
+    device_credential: &str,
+) -> (
+    futures::stream::SplitSink<TestRelayWs, WsMessage>,
+    futures::stream::SplitStream<TestRelayWs>,
+) {
+    let ws = relay_test_ws_connect(port, CONTROL_PATH, device_credential).await;
+    let (mut sink, mut stream) = ws.split();
+    relay_test_ws_send(
+        &mut sink,
+        &ControlMessage::Hello {
+            protocol: PROTOCOL.to_string(),
+            policy_epoch: 0,
+            capabilities: HelloCapabilities {
+                http: true,
+                sse: true,
+                apps: true,
+                apps_ws: true,
+                attachments: true,
+            },
+        },
+    )
+    .await;
+    match relay_test_ws_next_control(&mut sink, &mut stream).await {
+        ControlMessage::Welcome { .. } => {}
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+    relay_test_ws_send(&mut sink, &ControlMessage::Ready {}).await;
+    let nonce = match relay_test_ws_next_control(&mut sink, &mut stream).await {
+        ControlMessage::Check { nonce } => nonce,
+        other => panic!("expected Check, got {other:?}"),
+    };
+    relay_test_ws_send(&mut sink, &ControlMessage::Checked { nonce }).await;
+    match relay_test_ws_next_control(&mut sink, &mut stream).await {
+        ControlMessage::Active {} => {}
+        other => panic!("expected Active, got {other:?}"),
+    }
+    (sink, stream)
+}
+
+async fn serve_simulated_data_open(
+    port: u16,
+    request_id: String,
+    grant: String,
+    harness_id: String,
+) {
+    let ws = relay_test_ws_connect(port, DATA_PATH, &grant).await;
+    let (mut sink, mut stream) = ws.split();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("data message timed out")
+            .expect("data stream closed")
+            .expect("data stream error");
+        let WsMessage::Text(text) = message else {
+            panic!("expected text data message, got {message:?}");
+        };
+        let parsed = DataMessage::decode(text.as_str()).expect("decode data message");
+        match parsed {
+            DataMessage::RequestHead {
+                request_id: got,
+                method,
+                path_and_query,
+                headers,
+            } => {
+                assert_eq!(got, request_id);
+                assert_eq!(method, "GET");
+                assert_eq!(path_and_query, "/api/meta");
+                assert!(
+                    !headers
+                        .iter()
+                        .any(|(name, _)| name == RELAY_ACCESS_HEADER || name == "cookie"),
+                    "relay access ticket and cookies must not reach Host"
+                );
+                let head = DataMessage::ResponseHead {
+                    request_id: request_id.clone(),
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_string(), "application/json".to_string()),
+                        ("cache-control".to_string(), "no-store".to_string()),
+                    ],
+                };
+                sink.send(WsMessage::Text(head.encode().unwrap().into()))
+                    .await
+                    .expect("send response head");
+                let payload = json!({
+                    "harness_id": harness_id,
+                    "protocol_version": 1,
+                    "capabilities": {"xgrass_relay_v1": true},
+                });
+                sink.send(WsMessage::Binary(
+                    serde_json::to_vec(&payload).unwrap().into(),
+                ))
+                .await
+                .expect("send response body");
+                let end = DataMessage::ResponseEnd {
+                    request_id: request_id.clone(),
+                };
+                sink.send(WsMessage::Text(end.encode().unwrap().into()))
+                    .await
+                    .expect("send response end");
+                break;
+            }
+            DataMessage::RequestEnd { .. } => {}
+            other => panic!("unexpected data message before request head: {other:?}"),
+        }
+    }
+    let _ = sink.close().await;
+}
+
+struct SimulatedRelayHost {
+    mode: Arc<std::sync::atomic::AtomicU8>,
+    cancel: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SimulatedRelayHost {
+    fn set_mode(&self, mode: u8) {
+        self.mode.store(mode, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn disconnect(self) {
+        self.cancel.cancel();
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+async fn start_simulated_relay_host(
+    port: u16,
+    device_credential: &str,
+    harness_id: &str,
+) -> SimulatedRelayHost {
+    let (mut sink, mut stream) = connect_ready_control(port, device_credential).await;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(SIM_HOST_NORMAL));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task_mode = mode.clone();
+    let task_cancel = cancel.clone();
+    let task_harness = harness_id.to_string();
+    let task = tokio::spawn(async move {
+        let mut opens = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => break,
+                message = stream.next() => {
+                    let Some(Ok(message)) = message else { break };
+                    match message {
+                        WsMessage::Text(text) => {
+                            let Ok(parsed) = ControlMessage::decode(text.as_str()) else {
+                                break;
+                            };
+                            if let ControlMessage::Open {
+                                request_id,
+                                kind,
+                                grant,
+                                ..
+                            } = parsed
+                            {
+                                match task_mode.load(std::sync::atomic::Ordering::SeqCst) {
+                                    SIM_HOST_BUSY => {
+                                        relay_test_ws_send(
+                                            &mut sink,
+                                            &ControlMessage::Reject {
+                                                request_id,
+                                                code: ErrorCode::Busy,
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                    SIM_HOST_IGNORE => {}
+                                    _ => {
+                                        assert_eq!(kind, RequestKind::Http);
+                                        let harness = task_harness.clone();
+                                        opens.spawn(serve_simulated_data_open(
+                                            port, request_id, grant, harness,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        WsMessage::Ping(payload) => {
+                            let _ = sink.send(WsMessage::Pong(payload)).await;
+                        }
+                        WsMessage::Pong(_) | WsMessage::Frame(_) => {}
+                        WsMessage::Close(_) | WsMessage::Binary(_) => break,
+                    }
+                }
+            }
+        }
+        opens.abort_all();
+        while opens.join_next().await.is_some() {}
+    });
+    SimulatedRelayHost { mode, cancel, task }
+}
+
+async fn issue_relay_access(
+    http: &reqwest::Client,
+    base: &str,
+    user_token: &str,
+    harness_id: &str,
+    key_id: &str,
+) -> String {
+    let response = http
+        .post(format!("{base}/v1/relay/sessions"))
+        .bearer_auth(user_token)
+        .header("origin", "https://chat.example.com")
+        .json(&json!({"harness_id": harness_id, "key_id": key_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "issue relay session failed");
+    body(response).await["access_token"]
+        .as_str()
+        .expect("relay access token")
+        .to_string()
+}
+
+async fn ingress_meta_request(
+    http: &reqwest::Client,
+    ingress: &str,
+    label: &str,
+    node_token: &str,
+    access_token: &str,
+) -> reqwest::Response {
+    http.get(format!("{ingress}/api/meta"))
+        .header("host", "nodes.example.com")
+        .header(HEADER_PROOF_HOST, "nodes.example.com")
+        .header(HEADER_PROOF_SNI, "nodes.example.com")
+        .header(HEADER_PROOF_LABEL, label)
+        .header("origin", "https://chat.example.com")
+        .bearer_auth(node_token)
+        .header(RELAY_ACCESS_HEADER, access_token)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MySQL 8.4"]
+async fn mysql_relay_online_meta() {
+    with_mysql_database(|db| async move {
+        let temp = tempfile::tempdir().unwrap();
+        let mut relay = relay_config(true, &[]);
+        relay.open_timeout_ms = 1_000;
+        let server =
+            start_test_server(&db, &temp.path().join("server-data"), None, relay).await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let ingress = format!(
+            "http://127.0.0.1:{}",
+            server.ingress_port.expect("ingress listener")
+        );
+        let http = client();
+        let email = "relay-online@example.com";
+        let password = "password-relay-123";
+        server
+            .state
+            .store
+            .create_user(email, &xgrass_server::auth::hash_password(password).unwrap())
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("{base}/v1/auth/login"))
+            .json(&json!({"email": email, "password": password, "client": "desktop"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let login = body(response).await;
+        let user_token = login["token"].as_str().unwrap().to_string();
+        let harness_id = "h_relay_online";
+        let response = http
+            .post(format!("{base}/v1/harness/login"))
+            .bearer_auth(&user_token)
+            .json(&json!({"harness_id": harness_id, "name": "Relay Online"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let device_credential = body(response).await["device_credential"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let node_token = "xg_node_key_relay_online_abcdefghijklmnop";
+        let response = http
+            .post(format!("{base}/v1/harness/sync"))
+            .bearer_auth(&device_credential)
+            .json(&json!({
+                "harness_id": harness_id,
+                "name": "Relay Online",
+                "revision": 1,
+                "keys": [{"id": "key_online", "name": "Default", "token": node_token, "revoked_at": null}],
+                "relay": {"protocol": PROTOCOL, "local_enabled": true}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let synced = body(response).await;
+        let origin = synced["relay"]["public_origin"]
+            .as_str()
+            .expect("relay public origin")
+            .to_string();
+        let label = origin
+            .strip_prefix("https://nodes.example.com/n/")
+            .expect("path-based node base")
+            .to_string();
+        let response = http
+            .post(format!("{base}/v1/keys/claim"))
+            .bearer_auth(&user_token)
+            .json(&json!({"api_key": node_token}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let key_id = body(response).await["key"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let host = start_simulated_relay_host(server.port, &device_credential, harness_id).await;
+        let access_token = issue_relay_access(&http, &base, &user_token, harness_id, &key_id).await;
+
+        for attempt in 0..10 {
+            let response =
+                ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
+            assert_eq!(response.status(), 200, "request {attempt} failed");
+            let meta = body(response).await;
+            assert_eq!(meta["harness_id"], harness_id, "request {attempt}");
+            assert_eq!(meta["capabilities"]["xgrass_relay_v1"], true);
+        }
+
+        host.set_mode(SIM_HOST_BUSY);
+        let response =
+            ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
+        assert_eq!(response.status(), 429);
+        assert_eq!(body(response).await["code"], "busy");
+        host.set_mode(SIM_HOST_NORMAL);
+
+        host.set_mode(SIM_HOST_IGNORE);
+        let response =
+            ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
+        assert_eq!(response.status(), 504);
+        assert_eq!(body(response).await["code"], "open_timeout");
+        host.set_mode(SIM_HOST_NORMAL);
+
+        let response =
+            ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["harness_id"], harness_id);
+
+        host.disconnect().await;
+        let wait_started = std::time::Instant::now();
+        while server.state.relay.current_session(harness_id).is_some() {
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(5),
+                "control session did not disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let response =
+            ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(body(response).await["code"], "offline");
+
+        let host = start_simulated_relay_host(server.port, &device_credential, harness_id).await;
+        let access_token = issue_relay_access(&http, &base, &user_token, harness_id, &key_id).await;
+        let response =
+            ingress_meta_request(&http, &ingress, &label, node_token, &access_token).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(body(response).await["harness_id"], harness_id);
+
+        host.disconnect().await;
         server.stop().await;
     })
     .await;

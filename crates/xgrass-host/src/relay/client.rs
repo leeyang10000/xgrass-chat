@@ -119,7 +119,7 @@ pub async fn connect_ws(
     let (ws, response) =
         tokio_tungstenite::connect_async_tls_with_config(request, config, true, connector)
             .await
-            .map_err(|_| "websocket connect failed".to_string())?;
+            .map_err(|error| format!("websocket connect failed: {error}"))?;
     let selected = response
         .headers()
         .get("sec-websocket-protocol")
@@ -295,6 +295,7 @@ async fn control_session(
     let result = control_handshake_and_loop(
         state,
         manager,
+        server_url,
         &mut stream,
         &out_tx,
         listener_port,
@@ -311,6 +312,7 @@ async fn control_session(
 async fn control_handshake_and_loop(
     state: &HostState,
     manager: &Arc<RelayManager>,
+    server_url: &str,
     stream: &mut futures::stream::SplitStream<RelayWs>,
     out_tx: &tokio::sync::mpsc::Sender<WsMessage>,
     listener_port: u16,
@@ -365,7 +367,8 @@ async fn control_handshake_and_loop(
         ControlMessage::Close { code } => return Err(map_close_code(code).into()),
         _ => return Err("protocol_error".into()),
     }
-    manager.mark_connected(Some(public_origin));
+    manager.mark_connected(Some(public_origin.clone()));
+    tracing::info!(origin = %public_origin, "relay control session ready");
     let heartbeat = Duration::from_millis(heartbeat_ms.max(1000));
     let timeout = Duration::from_millis(timeout_ms.max(3000));
     let mut ticker = tokio::time::interval(heartbeat);
@@ -423,14 +426,14 @@ async fn control_handshake_and_loop(
                                 }
                                 let dispatch_state = state.clone();
                                 let dispatch_out = out_tx.clone();
-                                let dispatch_server = server_url_from_state(state);
+                                let dispatch_server = server_url.to_string();
                                 let pending_map = pending_tokens.clone();
                                 let request_id_task = request_id.clone();
                                 let internal = internal_token.to_string();
                                 tasks.spawn(async move {
                                     let result = crate::relay::dispatch::handle_open(
                                         &dispatch_state,
-                                        dispatch_server.as_deref(),
+                                        &dispatch_server,
                                         listener_port,
                                         &internal,
                                         &request_id_task,
@@ -440,6 +443,11 @@ async fn control_handshake_and_loop(
                                         request_cancel,
                                     ).await;
                                     if let Err(code) = result {
+                                        tracing::warn!(
+                                            request_id = %request_id_task,
+                                            code = code.as_str(),
+                                            "relay data open rejected"
+                                        );
                                         let _ = send_control(
                                             &dispatch_out,
                                             &ControlMessage::Reject {
@@ -481,15 +489,6 @@ async fn control_handshake_and_loop(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     exit
-}
-
-fn server_url_from_state(state: &HostState) -> Option<String> {
-    state
-        .store
-        .sync_config()
-        .ok()
-        .and_then(|config| config.server_url)
-        .and_then(|url| crate::sync::normalize_server_url(&url).ok())
 }
 
 /// Helper used by tests/diagnostics to render safe status (no secrets).

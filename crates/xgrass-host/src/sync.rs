@@ -1,20 +1,82 @@
 //! Optional outbound sync from a node to a self-hosted Server. Nothing leaves
 //! the machine unless this node is enrolled with a device credential.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use xgrass_relay_protocol::PROTOCOL;
 
 use crate::keys::HarnessStore;
-use crate::relay::manager::ServerRelayInfo;
+use crate::relay::manager::{RelayManager, ServerRelayInfo};
 use crate::state::HostState;
 
 const FULL_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncTrigger {
+    Background,
+    RelayCoordinator,
+    Login,
+    Enrollment,
+    Direct,
+}
+
+impl SyncTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::RelayCoordinator => "relay_coordinator",
+            Self::Login => "login",
+            Self::Enrollment => "enrollment",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+struct SyncDiagnostic {
+    trigger: SyncTrigger,
+    started: Instant,
+}
+
+impl SyncDiagnostic {
+    fn failure(
+        &self,
+        stage: &'static str,
+        status: Option<u16>,
+        timeout: bool,
+        connect: bool,
+    ) -> String {
+        let duration_ms = self.started.elapsed().as_millis();
+        let status_field = status
+            .map(|status| format!(" status={status}"))
+            .unwrap_or_default();
+        let message = format!(
+            "sync failed stage={} trigger={}{} timeout={} connect={} duration_ms={duration_ms}",
+            stage,
+            self.trigger.as_str(),
+            status_field,
+            timeout,
+            connect
+        );
+        tracing::warn!(
+            stage,
+            trigger = self.trigger.as_str(),
+            status,
+            timeout,
+            connect,
+            duration_ms = duration_ms as u64,
+            "harness sync request failed"
+        );
+        message
+    }
+}
 
 pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -177,7 +239,9 @@ async fn harness_login_and_sync(
         return Err("harness login response returned an invalid device credential".into());
     }
     store.save_enrollment(server_url, credential, harness_name)?;
-    sync_with_store(store, server_url).await.map(|_| ())
+    sync_with_store_triggered(store, server_url, SYNC_TIMEOUT, SyncTrigger::Login)
+        .await
+        .map(|_| ())
 }
 
 pub async fn login_with_store(
@@ -216,7 +280,8 @@ pub async fn login_with_store_inner(
                     .into(),
             );
         }
-        let _ = sync_with_store(store, &server_url).await?;
+        let _ =
+            sync_with_store_triggered(store, &server_url, SYNC_TIMEOUT, SyncTrigger::Login).await?;
         let harness_name = config
             .harness_name
             .filter(|value| !value.trim().is_empty())
@@ -316,7 +381,8 @@ pub async fn login_with_session_token(
                     .into(),
             );
         }
-        let _ = sync_with_store(store, &server_url).await?;
+        let _ =
+            sync_with_store_triggered(store, &server_url, SYNC_TIMEOUT, SyncTrigger::Login).await?;
         let harness_name = config
             .harness_name
             .filter(|value| !value.trim().is_empty())
@@ -399,7 +465,9 @@ pub async fn enroll_with_store(
         return Err("enrollment response missing device credential".into());
     }
     store.save_enrollment(&server_url, parsed.device_credential.trim(), &harness_name)?;
-    if let Err(error) = sync_with_store(store, &server_url).await {
+    if let Err(error) =
+        sync_with_store_triggered(store, &server_url, SYNC_TIMEOUT, SyncTrigger::Enrollment).await
+    {
         tracing::warn!("initial post-enrollment sync failed (will retry): {error}");
     }
     Ok(json!({
@@ -439,8 +507,8 @@ enum Outcome {
     Idle,
 }
 
-async fn effective_server_url(state: &HostState) -> Result<Option<String>, String> {
-    let config = state.store.sync_config()?;
+async fn effective_server_url(store: &HarnessStore) -> Result<Option<String>, String> {
+    let config = store.sync_config()?;
     let Some(stored_url) = config.server_url.as_deref() else {
         return Ok(None);
     };
@@ -456,23 +524,49 @@ async fn effective_server_url(state: &HostState) -> Result<Option<String>, Strin
     Ok(Some(stored))
 }
 
-/// Run one authenticated sync. Returns the Server relay authorization view
-/// (including old Server responses, which report unsupported/disabled).
-pub async fn run_sync(state: &HostState) -> Result<Option<ServerRelayInfo>, String> {
-    let Some(stored_url) = effective_server_url(state).await? else {
+async fn run_sync_with_parts(
+    store: &HarnessStore,
+    relay: &RelayManager,
+    timeout: Duration,
+    trigger: SyncTrigger,
+) -> Result<Option<ServerRelayInfo>, String> {
+    let Some(stored_url) = effective_server_url(store).await? else {
         return Ok(None);
     };
-    let config = state.store.sync_config()?;
+    let config = store.sync_config()?;
     if config.device_credential.is_none() {
         return Ok(None);
     }
-    let relay = sync_with_store(&state.store, &stored_url).await?;
-    state.relay.set_server_info(relay.clone());
-    Ok(Some(relay))
+    let relay_info = sync_with_store_triggered(store, &stored_url, timeout, trigger).await?;
+    relay.set_server_info(relay_info.clone());
+    Ok(Some(relay_info))
 }
 
-async fn sync_once(state: &HostState) -> Result<Outcome, String> {
-    match run_sync(state).await? {
+/// Run one authenticated sync. Returns the Server relay authorization view
+/// (including old Server responses, which report unsupported/disabled).
+pub async fn run_sync(state: &HostState) -> Result<Option<ServerRelayInfo>, String> {
+    run_sync_with_parts(
+        &state.store,
+        &state.relay,
+        SYNC_TIMEOUT,
+        SyncTrigger::Direct,
+    )
+    .await
+}
+
+pub(crate) async fn run_sync_triggered(
+    state: &HostState,
+    trigger: SyncTrigger,
+) -> Result<Option<ServerRelayInfo>, String> {
+    run_sync_with_parts(&state.store, &state.relay, SYNC_TIMEOUT, trigger).await
+}
+
+async fn sync_once_with_parts(
+    store: &HarnessStore,
+    relay: &RelayManager,
+    timeout: Duration,
+) -> Result<Outcome, String> {
+    match run_sync_with_parts(store, relay, timeout, SyncTrigger::Background).await? {
         Some(_) => Ok(Outcome::Synced),
         None => Ok(Outcome::Idle),
     }
@@ -480,10 +574,26 @@ async fn sync_once(state: &HostState) -> Result<Outcome, String> {
 
 /// Spawn the background sync loop. Never blocks local chat on Server outage.
 pub fn spawn_sync_loop(state: HostState) {
+    let _ = spawn_sync_loop_parts(
+        state.store,
+        state.relay,
+        state.sync_notify,
+        state.shutdown,
+        SYNC_TIMEOUT,
+    );
+}
+
+fn spawn_sync_loop_parts(
+    store: Arc<HarnessStore>,
+    relay: Arc<RelayManager>,
+    sync_notify: Arc<Notify>,
+    shutdown: CancellationToken,
+    sync_timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut attempt: u32 = 0;
         loop {
-            match sync_once(&state).await {
+            match sync_once_with_parts(&store, &relay, sync_timeout).await {
                 Ok(Outcome::Synced) => {
                     attempt = 0;
                     let jitter = rand::random::<u64>() % 60_000;
@@ -492,20 +602,20 @@ pub fn spawn_sync_loop(state: HostState) {
                     tokio::pin!(sleep);
                     tokio::select! {
                         _ = sleep => {}
-                        _ = state.sync_notify.notified() => {}
-                        _ = state.shutdown.cancelled() => break,
+                        _ = sync_notify.notified() => {}
+                        _ = shutdown.cancelled() => break,
                     }
                 }
                 Ok(Outcome::Idle) => {
                     tokio::select! {
-                        _ = state.sync_notify.notified() => {}
+                        _ = sync_notify.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                        _ = state.shutdown.cancelled() => break,
+                        _ = shutdown.cancelled() => break,
                     }
                 }
                 Err(error) => {
                     tracing::warn!("server sync failed: {error}");
-                    let _ = state.store.set_sync_result(None, Some(&error));
+                    let _ = store.set_sync_result(None, Some(&error));
                     attempt = attempt.saturating_add(1);
                     let base = 2u64.saturating_pow(attempt.min(6)).min(60);
                     let jitter = rand::random::<u64>() % 1000;
@@ -515,19 +625,25 @@ pub fn spawn_sync_loop(state: HostState) {
                     tokio::pin!(sleep);
                     tokio::select! {
                         _ = sleep => {}
-                        _ = state.sync_notify.notified() => {}
-                        _ = state.shutdown.cancelled() => break,
+                        _ = sync_notify.notified() => {}
+                        _ = shutdown.cancelled() => break,
                     }
                 }
             }
         }
-    });
+    })
 }
 
-async fn sync_with_store(
+async fn sync_with_store_triggered(
     store: &HarnessStore,
     server_url: &str,
+    timeout: Duration,
+    trigger: SyncTrigger,
 ) -> Result<ServerRelayInfo, String> {
+    let diagnostic = SyncDiagnostic {
+        trigger,
+        started: Instant::now(),
+    };
     let server_url = normalize_server_url(server_url)?;
     let config = store.sync_config()?;
     let Some(stored_url) = config.server_url.as_deref() else {
@@ -550,10 +666,11 @@ async fn sync_with_store(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Xgrass Node".to_string());
     let local_enabled = config.relay_enabled || crate::relay::RelayManager::env_relay_enabled();
-    let client = http_client(SYNC_TIMEOUT)?;
+    let client =
+        http_client(timeout).map_err(|_| diagnostic.failure("prepare", None, false, false))?;
     let mut retried_conflict = false;
     let (status, text) = loop {
-        let response = client
+        let response = match client
             .post(format!("{server_url}/v1/harness/sync"))
             .bearer_auth(device_credential)
             .json(&json!({
@@ -568,9 +685,29 @@ async fn sync_with_store(
             }))
             .send()
             .await
-            .map_err(|error| format!("sync request failed: {error}"))?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(diagnostic.failure(
+                    "send",
+                    None,
+                    error.is_timeout(),
+                    error.is_connect(),
+                ));
+            }
+        };
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(error) => {
+                return Err(diagnostic.failure(
+                    "read_body",
+                    Some(status.as_u16()),
+                    error.is_timeout(),
+                    error.is_connect(),
+                ));
+            }
+        };
         if status == reqwest::StatusCode::CONFLICT
             && !retried_conflict
             && sync_error_code(&text).as_deref() == Some("revision_conflict")
@@ -584,27 +721,31 @@ async fn sync_with_store(
         break (status, text);
     };
     if !status.is_success() {
-        let message = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("message")
-                    .or_else(|| value.get("error"))
-                    .and_then(|item| item.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Err(format!("sync rejected ({status}): {message}"));
+        return Err(diagnostic.failure("http_status", Some(status.as_u16()), false, false));
     }
-    let parsed: SyncResponse =
-        serde_json::from_str(&text).map_err(|error| format!("invalid sync response: {error}"))?;
+    let parsed: SyncResponse = match serde_json::from_str(&text) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return Err(diagnostic.failure("parse", Some(status.as_u16()), false, false));
+        }
+    };
     if parsed.accepted_revision < revision {
         return Err(format!(
-            "server accepted a lower revision {} than local {}; re-enroll may be required",
-            parsed.accepted_revision, revision
+            "{}: server accepted a lower revision {} than local {}; re-enroll may be required",
+            diagnostic.failure("validate", Some(status.as_u16()), false, false),
+            parsed.accepted_revision,
+            revision
         ));
     }
     store.set_sync_result(Some(parsed.accepted_revision), None)?;
+    tracing::debug!(
+        stage = "success",
+        trigger = trigger.as_str(),
+        status = status.as_u16(),
+        duration_ms = diagnostic.started.elapsed().as_millis() as u64,
+        accepted_revision = parsed.accepted_revision,
+        "harness sync request completed"
+    );
     Ok(parsed.relay.unwrap_or(ServerRelayInfo {
         protocol: None,
         status: "disabled".to_string(),
@@ -706,5 +847,457 @@ mod tests {
             error.contains("session token"),
             "expected empty-token error, got {error}"
         );
+    }
+
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::header;
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::Router;
+
+    #[derive(Clone)]
+    enum TestAction {
+        DelayHeaders {
+            delay: Duration,
+            body: String,
+        },
+        DelayBody {
+            delay: Duration,
+            body: String,
+        },
+        Respond {
+            status: u16,
+            body: String,
+        },
+        Accept {
+            revision: i64,
+            relay: serde_json::Value,
+        },
+    }
+
+    #[derive(Clone)]
+    struct TestSyncState {
+        actions: Arc<Mutex<VecDeque<TestAction>>>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    fn test_sync_response(status: u16, body: String) -> Response {
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("build test response")
+    }
+
+    async fn test_sync_handler(
+        State(state): State<TestSyncState>,
+        _body: axum::body::Bytes,
+    ) -> Response {
+        state.requests.fetch_add(1, Ordering::SeqCst);
+        let action = state.actions.lock().unwrap().pop_front();
+        let Some(action) = action else {
+            return test_sync_response(500, r#"{"code":"script_exhausted"}"#.to_string());
+        };
+        match action {
+            TestAction::DelayHeaders { delay, body } => {
+                tokio::time::sleep(delay).await;
+                test_sync_response(200, body)
+            }
+            TestAction::DelayBody { delay, body } => {
+                let stream = futures::stream::once(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(body))
+                });
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(stream))
+                    .expect("build delayed body response")
+            }
+            TestAction::Respond { status, body } => test_sync_response(status, body),
+            TestAction::Accept { revision, relay } => test_sync_response(
+                200,
+                json!({"accepted_revision": revision, "relay": relay}).to_string(),
+            ),
+        }
+    }
+
+    struct TestSyncServer {
+        base_url: String,
+        port: u16,
+        requests: Arc<AtomicUsize>,
+        cancel: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestSyncServer {
+        async fn stop(self) -> u16 {
+            self.cancel.cancel();
+            let mut task = self.task;
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+            self.port
+        }
+    }
+
+    async fn start_test_sync_server(actions: Vec<TestAction>) -> TestSyncServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test sync server");
+        let port = listener.local_addr().expect("test server addr").port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let state = TestSyncState {
+            actions: Arc::new(Mutex::new(actions.into())),
+            requests: requests.clone(),
+        };
+        let router = Router::new()
+            .route("/v1/harness/sync", post(test_sync_handler))
+            .with_state(state);
+        let cancel = CancellationToken::new();
+        let shutdown = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    shutdown.cancelled().await;
+                })
+                .await;
+        });
+        TestSyncServer {
+            base_url: format!("http://127.0.0.1:{port}"),
+            port,
+            requests,
+            cancel,
+            task,
+        }
+    }
+
+    fn enrolled_test_store(
+        server_url: &str,
+        marker: &str,
+    ) -> (tempfile::TempDir, Arc<HarnessStore>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HarnessStore::open(dir.path()).expect("open test store");
+        store
+            .save_enrollment(
+                server_url,
+                &format!("xgd_synthetic_{marker}"),
+                "Sync Transport Test",
+            )
+            .expect("save synthetic enrollment");
+        (dir, Arc::new(store))
+    }
+
+    async fn wait_for_sync(label: &str, timeout: Duration, mut condition: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !condition() {
+            assert!(started.elapsed() < timeout, "timed out waiting for {label}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_transport_delayed_headers_classified_and_safe() {
+        let marker = "SYNC_TRANSPORT_MARKER_HEADERS_7f3a";
+        let server = start_test_sync_server(vec![TestAction::DelayHeaders {
+            delay: Duration::from_millis(800),
+            body: format!(r#"{{"accepted_revision":1,"marker":"{marker}"}}"#),
+        }])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, marker);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_with_store_triggered(
+                &store,
+                &server.base_url,
+                Duration::from_millis(150),
+                SyncTrigger::Direct,
+            ),
+        )
+        .await
+        .expect("outer timeout");
+        let error = result.expect_err("delayed headers must fail");
+        assert!(error.contains("stage=send"), "{error}");
+        assert!(error.contains("timeout=true"), "{error}");
+        assert!(error.contains("connect=false"), "{error}");
+        assert!(error.contains("trigger=direct"), "{error}");
+        assert!(!error.contains(marker), "{error}");
+        let config = store.sync_config().unwrap();
+        assert_eq!(config.last_synced_revision, None);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
+    }
+
+    #[tokio::test]
+    async fn sync_transport_delayed_body_classified_and_safe() {
+        let marker = "SYNC_TRANSPORT_MARKER_BODY_5c1e";
+        let server = start_test_sync_server(vec![TestAction::DelayBody {
+            delay: Duration::from_millis(800),
+            body: format!(r#"{{"accepted_revision":2,"marker":"{marker}"}}"#),
+        }])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, marker);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_with_store_triggered(
+                &store,
+                &server.base_url,
+                Duration::from_millis(150),
+                SyncTrigger::Direct,
+            ),
+        )
+        .await
+        .expect("outer timeout");
+        let error = result.expect_err("delayed body must fail");
+        assert!(error.contains("stage=read_body"), "{error}");
+        assert!(error.contains("status=200"), "{error}");
+        assert!(error.contains("timeout=true"), "{error}");
+        assert!(error.contains("connect=false"), "{error}");
+        assert!(!error.contains(marker), "{error}");
+        let config = store.sync_config().unwrap();
+        assert_eq!(config.last_synced_revision, None);
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
+    }
+
+    #[tokio::test]
+    async fn sync_transport_http_rejection_classified_and_safe() {
+        let marker = "SYNC_TRANSPORT_MARKER_REJECT_a42d";
+        let server = start_test_sync_server(vec![TestAction::Respond {
+            status: 401,
+            body: format!(r#"{{"code":"unauthorized","message":"{marker}","marker":"{marker}"}}"#),
+        }])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, marker);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_with_store_triggered(
+                &store,
+                &server.base_url,
+                Duration::from_millis(500),
+                SyncTrigger::Direct,
+            ),
+        )
+        .await
+        .expect("outer timeout");
+        let error = result.expect_err("HTTP rejection must fail");
+        assert!(error.contains("stage=http_status"), "{error}");
+        assert!(error.contains("status=401"), "{error}");
+        assert!(error.contains("timeout=false"), "{error}");
+        assert!(error.contains("connect=false"), "{error}");
+        assert!(!error.contains(marker), "{error}");
+        assert_eq!(store.sync_config().unwrap().last_synced_revision, None);
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
+    }
+
+    #[tokio::test]
+    async fn sync_transport_invalid_json_classified_and_safe() {
+        let marker = "SYNC_TRANSPORT_MARKER_PARSE_b78c";
+        let server = start_test_sync_server(vec![TestAction::Respond {
+            status: 200,
+            body: format!(r#"{{"accepted_revision":"{marker}""#),
+        }])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, marker);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_with_store_triggered(
+                &store,
+                &server.base_url,
+                Duration::from_millis(500),
+                SyncTrigger::Direct,
+            ),
+        )
+        .await
+        .expect("outer timeout");
+        let error = result.expect_err("invalid JSON must fail");
+        assert!(error.contains("stage=parse"), "{error}");
+        assert!(error.contains("status=200"), "{error}");
+        assert!(error.contains("timeout=false"), "{error}");
+        assert!(error.contains("connect=false"), "{error}");
+        assert!(!error.contains(marker), "{error}");
+        assert_eq!(store.sync_config().unwrap().last_synced_revision, None);
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
+    }
+
+    #[tokio::test]
+    async fn sync_transport_revision_conflict_retried_once() {
+        let server = start_test_sync_server(vec![
+            TestAction::Respond {
+                status: 409,
+                body: r#"{"code":"revision_conflict","message":"same revision"}"#.to_string(),
+            },
+            TestAction::Respond {
+                status: 200,
+                body: r#"{"accepted_revision":2}"#.to_string(),
+            },
+        ])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, "conflict-marker");
+        let before = store.revision().unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_with_store_triggered(
+                &store,
+                &server.base_url,
+                Duration::from_millis(500),
+                SyncTrigger::Direct,
+            ),
+        )
+        .await
+        .expect("outer timeout")
+        .expect("revision conflict should recover");
+        assert_eq!(result.status, "disabled");
+        assert_eq!(store.revision().unwrap(), before + 1);
+        assert_eq!(store.sync_config().unwrap().last_synced_revision, Some(2));
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
+    }
+
+    #[tokio::test]
+    async fn sync_transport_lower_revision_rejected() {
+        let server = start_test_sync_server(vec![TestAction::Respond {
+            status: 200,
+            body: r#"{"accepted_revision":0}"#.to_string(),
+        }])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, "lower-revision-marker");
+        let local_revision = store.revision().unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            sync_with_store_triggered(
+                &store,
+                &server.base_url,
+                Duration::from_millis(500),
+                SyncTrigger::Direct,
+            ),
+        )
+        .await
+        .expect("outer timeout");
+        let error = result.expect_err("lower revision must be rejected");
+        assert!(error.contains("stage=validate"), "{error}");
+        assert!(
+            error.contains(&format!("lower revision 0 than local {local_revision}")),
+            "{error}"
+        );
+        assert_eq!(store.sync_config().unwrap().last_synced_revision, None);
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_transport_loop_recovers_after_timeout() {
+        let marker = "SYNC_TRANSPORT_MARKER_LOOP_9d2b";
+        let relay_payload = json!({
+            "protocol": PROTOCOL,
+            "status": "ready",
+            "public_origin": "https://nodes.example.com/n/xgrass-sync-test",
+            "policy_epoch": 3,
+            "local_enabled": true
+        });
+        let server = start_test_sync_server(vec![
+            TestAction::DelayHeaders {
+                delay: Duration::from_millis(800),
+                body: format!(r#"{{"accepted_revision":99,"marker":"{marker}"}}"#),
+            },
+            TestAction::Accept {
+                revision: 7,
+                relay: relay_payload,
+            },
+        ])
+        .await;
+        let (_dir, store) = enrolled_test_store(&server.base_url, marker);
+        let relay = Arc::new(RelayManager::new());
+        relay.set_server_info(ServerRelayInfo {
+            protocol: Some(PROTOCOL.to_string()),
+            status: "offline".to_string(),
+            public_origin: None,
+            policy_epoch: 1,
+            reason_code: None,
+            local_enabled: Some(true),
+        });
+        let sync_notify = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let task = spawn_sync_loop_parts(
+            store.clone(),
+            relay.clone(),
+            sync_notify.clone(),
+            shutdown.clone(),
+            Duration::from_millis(150),
+        );
+
+        wait_for_sync("first sync failure", Duration::from_secs(3), || {
+            store
+                .sync_config()
+                .ok()
+                .and_then(|config| config.last_sync_error)
+                .is_some()
+        })
+        .await;
+        let failed = store.sync_config().unwrap();
+        let error = failed.last_sync_error.expect("persisted error");
+        assert!(error.contains("stage=send"), "{error}");
+        assert!(error.contains("timeout=true"), "{error}");
+        assert!(!error.contains(marker), "{error}");
+        assert_eq!(failed.last_synced_revision, None);
+        assert_eq!(
+            relay.server_info().and_then(|info| info.public_origin),
+            None
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+
+        sync_notify.notify_one();
+        wait_for_sync("recovered sync", Duration::from_secs(3), || {
+            store.sync_config().ok().is_some_and(|config| {
+                config.last_sync_error.is_none() && config.last_synced_revision == Some(7)
+            })
+        })
+        .await;
+        let recovered = store.sync_config().unwrap();
+        assert_eq!(recovered.last_synced_revision, Some(7));
+        assert_eq!(recovered.last_sync_error, None);
+        let info = relay.server_info().expect("refreshed relay server info");
+        assert_eq!(info.status, "ready");
+        assert_eq!(info.policy_epoch, 3);
+        assert_eq!(
+            info.public_origin.as_deref(),
+            Some("https://nodes.example.com/n/xgrass-sync-test")
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert!(!task.is_finished(), "sync loop must stay running");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("sync loop shutdown")
+            .expect("sync loop join");
+        let port = server.stop().await;
+        let _ = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("test server port released");
     }
 }

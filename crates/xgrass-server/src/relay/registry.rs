@@ -90,8 +90,7 @@ pub struct GrantEntry {
     pub request_id: String,
     pub kind: RequestKind,
     pub expires_at: Instant,
-    pub link_tx: Option<oneshot::Sender<DataLink>>,
-    pub reject_tx: Option<oneshot::Sender<ErrorCode>>,
+    pub result_tx: Option<oneshot::Sender<Result<DataLink, ErrorCode>>>,
 }
 
 pub(crate) struct PermitCounts {
@@ -528,8 +527,7 @@ impl RelayRegistry {
             crate::store::random_id("")
         );
         let grant_digest = crate::store::token_digest(&grant);
-        let (link_tx, link_rx) = oneshot::channel();
-        let (reject_tx, reject_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
         let entry = GrantEntry {
             harness_id: session.harness_id.clone(),
             session_id: session.session_id.clone(),
@@ -537,8 +535,7 @@ impl RelayRegistry {
             request_id: request_id.clone(),
             kind,
             expires_at: Instant::now() + Duration::from_millis(deadline_ms.max(1000)),
-            link_tx: Some(link_tx),
-            reject_tx: Some(reject_tx),
+            result_tx: Some(result_tx),
         };
         {
             let mut grants = self.grants.lock().map_err(|_| ErrorCode::Internal)?;
@@ -563,8 +560,7 @@ impl RelayRegistry {
             request_id,
             grant_digest,
             deadline_ms,
-            link_rx,
-            reject_rx,
+            result_rx,
             registry: Some(self.clone()),
             permit: Some(permit),
             active_permit: Some(active_permit),
@@ -588,37 +584,46 @@ impl RelayRegistry {
         removed
     }
 
+    fn send_grant_results_locked(
+        &self,
+        grants: &mut HashMap<String, GrantEntry>,
+        keys: Vec<String>,
+        code: ErrorCode,
+    ) {
+        for key in keys {
+            if let Some(mut entry) = grants.remove(&key) {
+                if let Some(tx) = entry.result_tx.take() {
+                    let _ = tx.send(Err(code));
+                }
+            }
+        }
+        self.metrics
+            .pending_grants
+            .store(grants.len(), Ordering::Relaxed);
+    }
+
     pub fn on_host_reject(&self, session_id: &str, request_id: &str, code: ErrorCode) {
-        let grants = self.grants.lock();
-        let Ok(mut grants) = grants else { return };
+        let Ok(mut grants) = self.grants.lock() else {
+            return;
+        };
         let keys: Vec<String> = grants
             .iter()
             .filter(|(_, entry)| entry.session_id == session_id && entry.request_id == request_id)
             .map(|(key, _)| key.clone())
             .collect();
-        for key in keys {
-            if let Some(mut entry) = grants.remove(&key) {
-                if let Some(tx) = entry.reject_tx.take() {
-                    let _ = tx.send(code);
-                }
-            }
-        }
+        self.send_grant_results_locked(&mut grants, keys, code);
     }
 
     pub fn cancel_pending_request(&self, harness_id: &str, request_id: &str) {
-        let grants = self.grants.lock();
-        let Ok(mut grants) = grants else { return };
-        let keys: Vec<String> = grants
-            .iter()
-            .filter(|(_, entry)| entry.harness_id == harness_id && entry.request_id == request_id)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            if let Some(mut entry) = grants.remove(&key) {
-                if let Some(tx) = entry.reject_tx.take() {
-                    let _ = tx.send(ErrorCode::Cancelled);
-                }
-            }
+        if let Ok(mut grants) = self.grants.lock() {
+            let keys: Vec<String> = grants
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.harness_id == harness_id && entry.request_id == request_id
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            self.send_grant_results_locked(&mut grants, keys, ErrorCode::Cancelled);
         }
         self.metrics
             .cancelled_requests
@@ -626,24 +631,15 @@ impl RelayRegistry {
     }
 
     pub fn fail_grants_for_session(&self, session_id: &str, code: ErrorCode) {
-        let grants = self.grants.lock();
-        let Ok(mut grants) = grants else { return };
+        let Ok(mut grants) = self.grants.lock() else {
+            return;
+        };
         let keys: Vec<String> = grants
             .iter()
             .filter(|(_, entry)| entry.session_id == session_id)
             .map(|(key, _)| key.clone())
             .collect();
-        for key in keys {
-            if let Some(mut entry) = grants.remove(&key) {
-                if let Some(tx) = entry.reject_tx.take() {
-                    let _ = tx.send(code);
-                }
-            }
-        }
-        self.metrics.pending_grants.store(
-            self.grants.lock().map(|g| g.len()).unwrap_or(0),
-            Ordering::Relaxed,
-        );
+        self.send_grant_results_locked(&mut grants, keys, code);
     }
 
     /// Consume a one-time grant for the data WSS handshake. Returns the
@@ -658,6 +654,9 @@ impl RelayRegistry {
         };
         if entry.expires_at <= Instant::now() {
             grants.remove(&digest);
+            self.metrics
+                .pending_grants
+                .store(grants.len(), Ordering::Relaxed);
             self.metrics.grant_rejected.fetch_add(1, Ordering::Relaxed);
             return Err(ErrorCode::Forbidden);
         }
@@ -668,6 +667,9 @@ impl RelayRegistry {
         });
         if session.is_none() {
             grants.remove(&digest);
+            self.metrics
+                .pending_grants
+                .store(grants.len(), Ordering::Relaxed);
             self.metrics.grant_rejected.fetch_add(1, Ordering::Relaxed);
             return Err(ErrorCode::Revoked);
         }
@@ -682,7 +684,10 @@ impl RelayRegistry {
     /// Complete pairing: deliver the established data link to the pending
     /// request. Returns false if the request was already cancelled/timed out.
     pub fn pair_grant(mut entry: GrantEntry, link: DataLink) -> bool {
-        entry.link_tx.take().is_some_and(|tx| tx.send(link).is_ok())
+        entry
+            .result_tx
+            .take()
+            .is_some_and(|tx| tx.send(Ok(link)).is_ok())
     }
 
     pub fn sweep_expired_grants(&self) {
@@ -696,16 +701,7 @@ impl RelayRegistry {
             .filter(|(_, entry)| entry.expires_at <= now)
             .map(|(key, _)| key.clone())
             .collect();
-        for key in expired {
-            if let Some(mut entry) = grants.remove(&key) {
-                if let Some(tx) = entry.reject_tx.take() {
-                    let _ = tx.send(ErrorCode::OpenTimeout);
-                }
-            }
-        }
-        self.metrics
-            .pending_grants
-            .store(grants.len(), Ordering::Relaxed);
+        self.send_grant_results_locked(&mut grants, expired, ErrorCode::OpenTimeout);
     }
 
     pub fn snapshot_metrics(&self) -> serde_json::Value {
@@ -740,8 +736,7 @@ pub struct PendingOpen {
     pub request_id: String,
     pub grant_digest: String,
     pub deadline_ms: u64,
-    pub link_rx: oneshot::Receiver<DataLink>,
-    pub reject_rx: oneshot::Receiver<ErrorCode>,
+    pub result_rx: oneshot::Receiver<Result<DataLink, ErrorCode>>,
     registry: Option<Arc<RelayRegistry>>,
     permit: Option<PendingPermit>,
     active_permit: Option<ActivePermit>,
@@ -758,14 +753,9 @@ impl PendingOpen {
     pub async fn wait(mut self) -> Result<(DataLink, ActiveStream), ErrorCode> {
         let timeout = Duration::from_millis(self.deadline_ms.max(1000));
         let result = tokio::time::timeout(timeout, async {
-            tokio::select! {
-                biased;
-                rejected = &mut self.reject_rx => {
-                    Err(rejected.unwrap_or(ErrorCode::Offline))
-                }
-                link = &mut self.link_rx => {
-                    link.map_err(|_| ErrorCode::Offline)
-                }
+            match (&mut self.result_rx).await {
+                Ok(result) => result,
+                Err(_) => Err(ErrorCode::Offline),
             }
         })
         .await;
@@ -836,4 +826,331 @@ pub fn unix_millis() -> u64 {
 /// Small helper used by tests: collect session ids for a harness.
 pub fn session_ids(sessions: &HashMap<String, Arc<ControlSession>>) -> HashSet<String> {
     sessions.values().map(|s| s.session_id.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use tokio::sync::mpsc;
+
+    fn test_config() -> RelayConfig {
+        RelayConfig {
+            enabled: true,
+            pilot_nodes: Vec::new(),
+            node_domain_suffix: "nodes.example.com".to_string(),
+            web_origin: "https://chat.example.com".to_string(),
+            ingress_bind: "127.0.0.1:0".parse().unwrap(),
+            trusted_ingress_cidrs: vec!["127.0.0.1/32".into()],
+            max_active_per_node: 32,
+            max_long_per_node: 16,
+            reserved_short_slots: 4,
+            max_pending_per_node: 16,
+            max_active_global: 256,
+            max_pending_global: 128,
+            open_timeout_ms: 1_000,
+            first_response_ms: 30_000,
+            heartbeat_ms: 15_000,
+            heartbeat_timeout_ms: 45_000,
+            policy_revalidate_secs: 5,
+            access_ttl_secs: 300,
+            access_renew_after_secs: 240,
+            usage_flush_secs: 10,
+            usage_retention_days: 400,
+            audit_retention_days: 365,
+        }
+    }
+
+    fn install_ready_session(
+        registry: &Arc<RelayRegistry>,
+    ) -> (Arc<ControlSession>, mpsc::Receiver<ControlWire>) {
+        let (tx, rx) = mpsc::channel(16);
+        let session = Arc::new(ControlSession {
+            session_id: "rs_test".to_string(),
+            harness_id: "h_test".to_string(),
+            label: "xgrass-test".to_string(),
+            public_origin: "https://nodes.example.com/n/xgrass-test".to_string(),
+            generation: registry.next_generation(),
+            policy_epoch: 1,
+            owner_account_id: Some("acct_test".to_string()),
+            tx,
+            cancel: CancellationToken::new(),
+            last_activity_ms: AtomicU64::new(unix_millis()),
+            ready: AtomicBool::new(true),
+            limits: Mutex::new(default_session_limits()),
+            active_requests: Mutex::new(HashMap::new()),
+        });
+        registry
+            .install_session(session.clone())
+            .expect("install test session");
+        (session, rx)
+    }
+
+    fn memory_link(
+        cancel: &CancellationToken,
+    ) -> (DataLink, mpsc::Receiver<DataWire>, mpsc::Sender<DataEvent>) {
+        let (link_tx, peer_rx) = mpsc::channel(4);
+        let (peer_tx, link_rx) = mpsc::channel(4);
+        (
+            DataLink {
+                tx: link_tx,
+                rx: link_rx,
+                cancel: cancel.clone(),
+            },
+            peer_rx,
+            peer_tx,
+        )
+    }
+
+    async fn expect_open_grant(control_rx: &mut mpsc::Receiver<ControlWire>) -> (String, String) {
+        let wire = tokio::time::timeout(Duration::from_secs(1), control_rx.recv())
+            .await
+            .expect("open control message")
+            .expect("control channel closed");
+        match wire {
+            ControlWire::Message(ControlMessage::Open {
+                request_id, grant, ..
+            }) => (request_id, grant),
+            other => panic!("expected Open control message, got {other:?}"),
+        }
+    }
+
+    async fn open_with_grant(
+        registry: &Arc<RelayRegistry>,
+        session: &Arc<ControlSession>,
+        control_rx: &mut mpsc::Receiver<ControlWire>,
+        deadline_ms: u64,
+    ) -> (PendingOpen, String, String) {
+        let pending = registry
+            .open_request(
+                session,
+                RequestKind::Http,
+                deadline_ms,
+                false,
+                CancellationToken::new(),
+            )
+            .expect("open request");
+        let (request_id, grant) = expect_open_grant(control_rx).await;
+        (pending, request_id, grant)
+    }
+
+    fn assert_idle_metrics(registry: &Arc<RelayRegistry>) {
+        let metrics = registry.snapshot_metrics();
+        assert_eq!(metrics["pending_streams"], 0);
+        assert_eq!(metrics["active_streams"], 0);
+        assert!(
+            registry.grants.lock().unwrap().is_empty(),
+            "grant table must be empty"
+        );
+        assert_eq!(registry.metrics.pending_grants.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_open_pair_before_wait() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        let entry = registry.consume_grant(&grant).expect("consume grant");
+        let (link, mut peer_rx, _peer_tx) = memory_link(&CancellationToken::new());
+        assert!(RelayRegistry::pair_grant(entry, link));
+
+        let result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+            .await
+            .expect("pending wait timed out");
+        let (link, active) = result.expect("paired open must succeed");
+        let metrics = registry.snapshot_metrics();
+        assert_eq!(metrics["pending_streams"], 0);
+        assert_eq!(metrics["active_streams"], 1);
+        link.send_message(&DataMessage::ResponseEnd {
+            request_id: "req_test".to_string(),
+        })
+        .await
+        .expect("send test message");
+        match tokio::time::timeout(Duration::from_secs(1), peer_rx.recv())
+            .await
+            .expect("peer receive timed out")
+            .expect("peer channel closed")
+        {
+            DataWire::Text(text) => {
+                assert_eq!(
+                    DataMessage::decode(&text).unwrap(),
+                    DataMessage::ResponseEnd {
+                        request_id: "req_test".to_string()
+                    }
+                );
+            }
+            other => panic!("expected text data message, got {other:?}"),
+        }
+        drop(active);
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_wait_before_pair() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        let entry = registry.consume_grant(&grant).expect("consume grant");
+        let mut wait = Box::pin(pending.wait());
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "wait must block before pairing"
+        );
+        let (link, mut peer_rx, _peer_tx) = memory_link(&CancellationToken::new());
+        assert!(RelayRegistry::pair_grant(entry, link));
+        let (link, active) = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("pending wait timed out")
+            .expect("paired open must succeed");
+        link.send_message(&DataMessage::ResponseEnd {
+            request_id: "req_test".to_string(),
+        })
+        .await
+        .expect("send test message");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), peer_rx.recv())
+                .await
+                .expect("peer receive timed out"),
+            Some(DataWire::Text(_))
+        ));
+        drop(active);
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_reject_busy_preserved() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, request_id, _grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        registry.on_host_reject(&session.session_id, &request_id, ErrorCode::Busy);
+        let result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+            .await
+            .expect("pending wait timed out");
+        assert_eq!(result.err(), Some(ErrorCode::Busy));
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_cancel_pending_is_cancelled() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, request_id, _grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        registry.cancel_pending_request(&session.harness_id, &request_id);
+        let result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+            .await
+            .expect("pending wait timed out");
+        assert_eq!(result.err(), Some(ErrorCode::Cancelled));
+        assert_eq!(
+            registry.metrics.cancelled_requests.load(Ordering::Relaxed),
+            1
+        );
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_session_disconnect_is_offline() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, _grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        assert!(registry.remove_session_if_current(&session));
+        let result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+            .await
+            .expect("pending wait timed out");
+        assert_eq!(result.err(), Some(ErrorCode::Offline));
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_timeout_sends_cancel_and_releases_quota() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, request_id, _grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        let result = tokio::time::timeout(Duration::from_secs(3), pending.wait())
+            .await
+            .expect("pending wait outer timeout");
+        assert_eq!(result.err(), Some(ErrorCode::OpenTimeout));
+        assert_eq!(registry.metrics.open_timeouts.load(Ordering::Relaxed), 1);
+        match tokio::time::timeout(Duration::from_secs(1), control_rx.recv())
+            .await
+            .expect("cancel control message")
+            .expect("control channel closed")
+        {
+            ControlWire::Message(ControlMessage::Cancel { request_id: got }) => {
+                assert_eq!(got, request_id);
+            }
+            other => panic!("expected Cancel control message, got {other:?}"),
+        }
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_sweep_expired_sends_open_timeout() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, _grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        {
+            let mut grants = registry.grants.lock().unwrap();
+            let entry = grants.values_mut().next().expect("pending grant");
+            entry.expires_at = Instant::now() - Duration::from_millis(1);
+        }
+        registry.sweep_expired_grants();
+        let result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+            .await
+            .expect("pending wait timed out");
+        assert_eq!(result.err(), Some(ErrorCode::OpenTimeout));
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_late_pair_after_waiter_dropped_returns_false() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        let entry = registry.consume_grant(&grant).expect("consume grant");
+        drop(pending);
+        let (link, _peer_rx, _peer_tx) = memory_link(&CancellationToken::new());
+        assert!(!RelayRegistry::pair_grant(entry, link));
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_repeat_consume_rejected() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        let entry = registry.consume_grant(&grant).expect("consume grant");
+        assert_eq!(
+            registry.consume_grant(&grant).err(),
+            Some(ErrorCode::Forbidden)
+        );
+        let (link, _peer_rx, _peer_tx) = memory_link(&CancellationToken::new());
+        assert!(RelayRegistry::pair_grant(entry, link));
+        let result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+            .await
+            .expect("pending wait timed out");
+        let (_link, active) = result.expect("first pairing must succeed");
+        drop(active);
+        assert_eq!(registry.metrics.grant_consumed.load(Ordering::Relaxed), 1);
+        assert_eq!(registry.metrics.grant_rejected.load(Ordering::Relaxed), 1);
+        assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn relay_open_drop_releases_grant_and_quota() {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (session, mut control_rx) = install_ready_session(&registry);
+        let (pending, _request_id, _grant) =
+            open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
+        drop(pending);
+        assert_idle_metrics(&registry);
+    }
 }

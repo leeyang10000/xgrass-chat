@@ -37,7 +37,7 @@ fn loopback_client() -> &'static reqwest::Client {
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_open(
     state: &HostState,
-    server_url: Option<&str>,
+    server_url: &str,
     listener_port: u16,
     internal_token: &str,
     request_id: &str,
@@ -46,9 +46,6 @@ pub async fn handle_open(
     deadline_ms: u64,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(), ErrorCode> {
-    let Some(server_url) = server_url else {
-        return Err(ErrorCode::Offline);
-    };
     let connect_deadline = Duration::from_millis(deadline_ms.clamp(1000, 30_000));
     let connect = tokio::time::timeout(
         connect_deadline,
@@ -59,8 +56,14 @@ pub async fn handle_open(
         _ = cancel.cancelled() => return Err(ErrorCode::Cancelled),
         result = connect => match result {
             Ok(Ok(pair)) => pair,
-            Ok(Err(_)) => return Err(ErrorCode::UpstreamFailed),
-            Err(_) => return Err(ErrorCode::OpenTimeout),
+            Ok(Err(error)) => {
+                tracing::warn!(request_id, error, "relay data websocket failed");
+                return Err(ErrorCode::UpstreamFailed);
+            }
+            Err(_) => {
+                tracing::warn!(request_id, "relay data websocket open timed out");
+                return Err(ErrorCode::OpenTimeout);
+            }
         }
     };
     let (mut sink, mut stream) = ws.split();
