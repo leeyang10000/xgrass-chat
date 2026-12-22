@@ -50,6 +50,8 @@ fn apply_env(command: &mut Command, home: &std::path::Path) {
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .env_remove("XGRASS_SERVER_URL")
+        .env_remove("XGRASS_TLS_CERT")
+        .env_remove("XGRASS_TLS_KEY")
         .env_remove("XGRASS_LAN_BIND")
         .env_remove("XGRASS_BIND")
         .env_remove("PORT")
@@ -63,6 +65,15 @@ fn apply_env(command: &mut Command, home: &std::path::Path) {
 }
 
 async fn spawn_harness(home: &std::path::Path, manage_token: &str) -> (RunningChild, ReadyInfo) {
+    spawn_harness_with(home, manage_token, &[], &[]).await
+}
+
+async fn spawn_harness_with(
+    home: &std::path::Path,
+    manage_token: &str,
+    extra_args: &[&str],
+    extra_env: &[(&str, String)],
+) -> (RunningChild, ReadyInfo) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xgrass-harness"));
     command
         .arg("--port")
@@ -70,6 +81,12 @@ async fn spawn_harness(home: &std::path::Path, manage_token: &str) -> (RunningCh
         .arg("--ensure-key")
         .env("XGRASS_MANAGE_TOKEN", manage_token);
     apply_env(&mut command, home);
+    for arg in extra_args {
+        command.arg(arg);
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     let mut child = command.spawn().expect("spawn xgrass-harness");
     let stdout = child.stdout.take().expect("stdout");
     let stderr = child.stderr.take().expect("stderr");
@@ -706,4 +723,274 @@ async fn attachment_archive_lists_zip_and_maps_unsupported_invalid_and_boundarie
     assert_eq!(response.status(), 404);
 
     running.stop().await;
+}
+
+fn write_test_tls(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let cert_path = dir.join("lan-cert.pem");
+    let key_path = dir.join("lan-key.pem");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+async fn lan_status(http: &reqwest::Client, base: &str, manage_token: &str) -> Value {
+    let response = http
+        .get(format!("{base}/api/node/lan"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    json_body(response).await
+}
+
+async fn set_lan(
+    http: &reqwest::Client,
+    base: &str,
+    manage_token: &str,
+    enabled: bool,
+) -> reqwest::Response {
+    http.put(format!("{base}/api/node/lan"))
+        .bearer_auth(manage_token)
+        .json(&json!({ "enabled": enabled }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_api_requires_manage_token_and_missing_tls_is_409() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_lan_test_0123456789abcdef0123456789";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    // Management route requires a management credential.
+    let response = http
+        .get(format!("{base}/api/node/lan"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let response = http
+        .get(format!("{base}/api/node/lan"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+
+    let status = lan_status(&http, &base, manage_token).await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["listening"], false);
+    assert_eq!(status["port"], Value::Null);
+    assert_eq!(status["managed_by_cli"], false);
+    assert_eq!(status["tls_ready"], false);
+
+    // No TLS: refuse without binding plaintext, keep main HTTP working.
+    let response = set_lan(&http, &base, manage_token, true).await;
+    assert_eq!(response.status(), 409);
+    assert_eq!(json_body(response).await["code"], "lan_requires_tls");
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let meta = json_body(response).await;
+    assert_eq!(meta["capabilities"]["lan"], false);
+
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_toggle_starts_https_side_listener_persists_and_restores() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let cert_dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_test_tls(cert_dir.path());
+    let tls_env = [
+        ("XGRASS_TLS_CERT", cert.to_string_lossy().to_string()),
+        ("XGRASS_TLS_KEY", key.to_string_lossy().to_string()),
+    ];
+    let manage_token = "manage_lan_tls_0123456789abcdef0123456789";
+    let (running, ready) = spawn_harness_with(&home, manage_token, &[], &tls_env).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    let status = lan_status(&http, &base, manage_token).await;
+    assert_eq!(status["tls_ready"], true);
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["listening"], false);
+    assert_eq!(status["port"], Value::Null);
+
+    let response = set_lan(&http, &base, manage_token, true).await;
+    assert_eq!(response.status(), 200);
+    let status = json_body(response).await;
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["listening"], true);
+    let lan_port = status["port"].as_u64().expect("LAN port") as u16;
+    assert!(lan_port > 0);
+    assert_ne!(lan_port, ready.port);
+
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["capabilities"]["lan"], true);
+
+    // LAN HTTPS endpoint requires auth (401) and serves meta with a valid key.
+    let tls_http = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let lan_base = format!("https://127.0.0.1:{lan_port}");
+    let response = tls_http
+        .get(format!("{lan_base}/api/meta"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let response = tls_http
+        .get(format!("{lan_base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["harness_id"], ready.harness_id);
+
+    // Disable: port stops accepting, persistence is 0, main HTTP stays up.
+    let response = set_lan(&http, &base, manage_token, false).await;
+    assert_eq!(response.status(), 200);
+    let status = json_body(response).await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["listening"], false);
+    assert_eq!(status["port"], Value::Null);
+    let failure = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(format!("{lan_base}/api/meta"))
+        .send()
+        .await;
+    assert!(failure.is_err(), "LAN port must stop accepting after disable");
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = http
+        .get(format!("{base}/api/node/status"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let node_status = json_body(response).await;
+    assert_eq!(node_status["lan_enabled"], false);
+
+    // Enable again, then restart: persisted 1 restores listening on boot.
+    let response = set_lan(&http, &base, manage_token, true).await;
+    assert_eq!(response.status(), 200);
+    running.stop().await;
+
+    let (running, ready) = spawn_harness_with(&home, manage_token, &[], &tls_env).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let status = lan_status(&http, &base, manage_token).await;
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["listening"], true);
+    assert!(status["port"].as_u64().unwrap() > 0);
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["capabilities"]["lan"], true);
+    let _ = set_lan(&http, &base, manage_token, false).await;
+
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_lan_flag_forces_managed_lan_side_port_on_loopback_http() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let cert_dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_test_tls(cert_dir.path());
+    let tls_env = [
+        ("XGRASS_TLS_CERT", cert.to_string_lossy().to_string()),
+        ("XGRASS_TLS_KEY", key.to_string_lossy().to_string()),
+    ];
+    let manage_token = "manage_lan_cli_0123456789abcdef0123456789";
+    let (running, ready) =
+        spawn_harness_with(&home, manage_token, &["--lan"], &tls_env).await;
+    // Main listener is still plain loopback HTTP for the desktop WebView.
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let status = lan_status(&http, &base, manage_token).await;
+    assert_eq!(status["managed_by_cli"], true);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["listening"], true);
+    let lan_port = status["port"].as_u64().expect("LAN port") as u16;
+    assert_ne!(lan_port, ready.port);
+
+    let response = set_lan(&http, &base, manage_token, false).await;
+    assert_eq!(response.status(), 409);
+    assert_eq!(json_body(response).await["code"], "managed_by_cli");
+
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_lan_flag_without_tls_fails_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xgrass-harness"));
+    command
+        .arg("--port")
+        .arg("0")
+        .arg("--ensure-key")
+        .arg("--lan")
+        .env("XGRASS_MANAGE_TOKEN", "manage_lan_fail_token");
+    apply_env(&mut command, &home);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .expect("process exits")
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("lan_requires_tls"),
+        "expected lan_requires_tls in stderr: {stderr}"
+    );
 }

@@ -43,6 +43,7 @@ subtle.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1"
+if-addrs = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -51,3 +52,4 @@ libc.workspace = true
 tempfile = "3"
 xgrass-server.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "mysql", "tls-rustls"] }
+rcgen = "0.13"

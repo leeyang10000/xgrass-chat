@@ -120,6 +120,8 @@ pub struct NodeSyncConfig {
     pub relay_bound_server_url: Option<String>,
     #[serde(default)]
     pub relay_bound_harness_id: Option<String>,
+    #[serde(default)]
+    pub lan_enabled: bool,
     #[serde(skip)]
     pub device_credential: Option<String>,
 }
@@ -212,7 +214,8 @@ fn migrate_node_tables(
             relay_enabled INTEGER NOT NULL DEFAULT 0,
             relay_pending_enabled INTEGER,
             relay_bound_server_url TEXT,
-            relay_bound_harness_id TEXT
+            relay_bound_harness_id TEXT,
+            lan_enabled INTEGER NOT NULL DEFAULT 0
         );
         ",
     )
@@ -245,6 +248,10 @@ fn migrate_node_tables(
         (
             "relay_bound_harness_id",
             "ALTER TABLE node_sync_state ADD COLUMN relay_bound_harness_id TEXT",
+        ),
+        (
+            "lan_enabled",
+            "ALTER TABLE node_sync_state ADD COLUMN lan_enabled INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         let exists: bool = tx
@@ -819,9 +826,10 @@ impl HarnessStore {
             Option<i64>,
             Option<String>,
             Option<String>,
+            i64,
         )> = conn
             .query_row(
-                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, last_health_ok, last_health_at, last_health_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id FROM node_sync_state WHERE singleton = 1",
+                "SELECT server_url, device_credential_ciphertext, harness_name, enrolled_at, last_synced_revision, last_sync_at, last_sync_error, last_health_ok, last_health_at, last_health_error, relay_enabled, relay_pending_enabled, relay_bound_server_url, relay_bound_harness_id, lan_enabled FROM node_sync_state WHERE singleton = 1",
                 [],
                 |row| {
                     Ok((
@@ -839,6 +847,7 @@ impl HarnessStore {
                         row.get(11)?,
                         row.get(12)?,
                         row.get(13)?,
+                        row.get(14)?,
                     ))
                 },
             )
@@ -859,6 +868,7 @@ impl HarnessStore {
             relay_pending_enabled,
             relay_bound_server_url,
             relay_bound_harness_id,
+            lan_enabled,
         )) = row
         else {
             return Ok(NodeSyncConfig::default());
@@ -885,6 +895,7 @@ impl HarnessStore {
             relay_pending_enabled: relay_pending_enabled.map(|value| value != 0),
             relay_bound_server_url,
             relay_bound_harness_id,
+            lan_enabled: lan_enabled != 0,
             device_credential,
         })
     }
@@ -912,6 +923,21 @@ impl HarnessStore {
             ],
         )
         .map_err(|error| format!("save relay desired state: {error}"))?;
+        Ok(())
+    }
+
+    /// Persist only the local LAN discovery opt-in. Not synced with the
+    /// Server account; survives restart.
+    pub fn set_lan_enabled(&self, enabled: bool) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        conn.execute(
+            "INSERT INTO node_sync_state (singleton, lan_enabled) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET lan_enabled = excluded.lan_enabled",
+            params![if enabled { 1 } else { 0 }],
+        )
+        .map_err(|error| format!("save lan enabled state: {error}"))?;
         Ok(())
     }
 
@@ -1064,6 +1090,7 @@ impl HarnessStore {
             "relay_pending_enabled": cfg.relay_pending_enabled,
             "relay_bound_server_url": cfg.relay_bound_server_url,
             "relay_bound_harness_id": cfg.relay_bound_harness_id,
+            "lan_enabled": cfg.lan_enabled,
             "protocol_version": 1,
         }))
     }
@@ -1471,6 +1498,26 @@ mod tests {
             store.sync_status_view().unwrap()["harness_name"],
             "New Name"
         );
+    }
+
+    #[test]
+    fn lan_enabled_persists_independently_of_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        assert!(!store.sync_config().unwrap().lan_enabled);
+
+        store.set_lan_enabled(true).unwrap();
+        assert!(store.sync_config().unwrap().lan_enabled);
+
+        store
+            .save_enrollment("http://127.0.0.1:3100", "xgd_test_credential", "Office")
+            .unwrap();
+        let after_enroll = store.sync_config().unwrap();
+        assert!(after_enroll.lan_enabled);
+        assert_eq!(after_enroll.harness_name.as_deref(), Some("Office"));
+
+        store.set_lan_enabled(false).unwrap();
+        assert!(!store.sync_config().unwrap().lan_enabled);
     }
 
     #[test]

@@ -149,7 +149,7 @@ pub struct HostState {
     /// Exact Web origin allowed to call relayed node API routes.
     pub relay_web_origin: String,
     pub tls: bool,
-    pub lan_enabled: bool,
+    pub lan: Arc<crate::lan::LanController>,
     pub apps: Arc<crate::apps_proxy::AppSessions>,
     pub relay: Arc<crate::relay::RelayManager>,
 }
@@ -249,7 +249,7 @@ pub fn allowed_origins_from_env() -> Vec<String> {
 }
 
 /// Capabilities the node declares in `GET /api/meta`.
-pub fn node_capabilities(relay_active: bool, lan_enabled: bool) -> serde_json::Value {
+pub fn node_capabilities(relay_active: bool, lan_listening: bool) -> serde_json::Value {
     serde_json::json!({
         "apps": true,
         "apps_remote": true,
@@ -259,7 +259,7 @@ pub fn node_capabilities(relay_active: bool, lan_enabled: bool) -> serde_json::V
         "events": true,
         "relay": relay_active,
         "xgrass_relay_v1": true,
-        "lan": lan_enabled,
+        "lan": lan_listening,
         "mcp": true,
         "models": true,
         "node_keys": true,

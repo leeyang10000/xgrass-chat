@@ -619,6 +619,44 @@ test("late old me() 401 cannot clear a newer login", async () => {
   controller.dispose();
 });
 
+test("desktop login writes server_url pref and health checks the bound origin", async () => {
+  const env = resetEnv();
+  const origin = "https://prod.example";
+  env.serverUrlPref = { status: "found", value: origin, errorCode: null };
+  env.fetchHandler = (call) => {
+    if (call.url === `${origin}/v1/auth/login` && call.method === "POST") {
+      return jsonResponse({
+        user: { id: "u1", email: "fake@example.test", created_at: "2026-01-01T00:00:00Z" },
+        token: "tok-prod",
+        token_kind: "session",
+      });
+    }
+    if (call.url === `${origin}/v1/auth/me`) return meOk("u1");
+    if (call.url === `${origin}/v1/keys`) return jsonResponse({ keys: [] });
+    if (call.url === `${origin}/health`) return jsonResponse({ ok: true });
+    return jsonResponse({ message: "unexpected" }, 500);
+  };
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const controller = new DesktopSessionController();
+  await controller.init();
+  assert.equal(controller.getSnapshot().status, "login");
+  const error = await controller.login("fake@example.test", "password123");
+  assert.equal(error, null);
+  assert.equal(env.prefs.get("server_url"), origin);
+  await flush();
+  const healthCall = env.fetchCalls.find((call) => call.url.endsWith("/health"));
+  assert.equal(healthCall?.url, `${origin}/health`);
+  assert.equal(
+    env.fetchCalls.some((call) => call.url.includes("127.0.0.1:3100")),
+    false,
+  );
+  controller.dispose();
+});
+
 test("corrupt strict server_url pref surfaces error without default fallback", async () => {
   const env = resetEnv();
   env.serverUrlPref = { status: "corrupt", value: null, errorCode: null };

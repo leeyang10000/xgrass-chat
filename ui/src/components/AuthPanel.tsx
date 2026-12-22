@@ -28,10 +28,12 @@ import { formatDateTime } from "../format";
 import { HarnessError } from "../harnessClient";
 import type {
   NodeKeyMeta,
+  NodeLanStatus,
   NodeRelayStatus,
   NodeStatusResponse,
 } from "../serverClient";
 import type { NodeConnection } from "../connection";
+import { nodeLanSummary, nodeLanSummaryLabel } from "../nodeLan";
 import { SettingsSwitch } from "./SettingsSwitch";
 
 const FALLBACK_HARNESS_NAME = "Xgrass Node";
@@ -69,6 +71,7 @@ export function AuthPanel({
   const [nodeKeys, setNodeKeys] = useState<NodeKeyMeta[]>([]);
   const [nodeStatus, setNodeStatus] = useState<NodeStatusResponse | null>(null);
   const [relayStatus, setRelayStatus] = useState<NodeRelayStatus | null>(null);
+  const [lanStatus, setLanStatus] = useState<NodeLanStatus | null>(null);
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [keyBusy, setKeyBusy] = useState(false);
@@ -83,6 +86,7 @@ export function AuthPanel({
   const [dialog, setDialog] = useState<AuthDialog | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [relayBusy, setRelayBusy] = useState(false);
+  const [lanBusy, setLanBusy] = useState(false);
 
   // Machine name state.
   const [nameDraft, setNameDraft] = useState("");
@@ -106,6 +110,7 @@ export function AuthPanel({
     setNodeKeys([]);
     setNodeStatus(null);
     setRelayStatus(null);
+    setLanStatus(null);
     setLocalError(null);
     setNewKeyName("");
     setCreatedToken(null);
@@ -115,6 +120,7 @@ export function AuthPanel({
     setDialogError(null);
     setKeyBusy(false);
     setRelayBusy(false);
+    setLanBusy(false);
     setNameDraft("");
     setNameBusy(false);
     nameBusyRef.current = false;
@@ -149,6 +155,14 @@ export function AuthPanel({
           } catch {
             if (generation !== loadGeneration.current || !sameIdentity(startIdentity)) return;
             setRelayStatus(null);
+          }
+          try {
+            const lan = await transport.nodeLanStatus(ctx);
+            if (generation !== loadGeneration.current || !sameIdentity(startIdentity)) return;
+            setLanStatus(lan);
+          } catch {
+            if (generation !== loadGeneration.current || !sameIdentity(startIdentity)) return;
+            setLanStatus(null);
           }
         } catch {
           if (generation !== loadGeneration.current || !sameIdentity(startIdentity)) return;
@@ -192,6 +206,13 @@ export function AuthPanel({
           setRelayStatus(relay);
         } catch {
           if (!disposed && sameIdentity(startIdentity)) setRelayStatus(null);
+        }
+        try {
+          const lan = await transport.nodeLanStatus(context);
+          if (disposed || !sameIdentity(startIdentity)) return;
+          setLanStatus(lan);
+        } catch {
+          if (!disposed && sameIdentity(startIdentity)) setLanStatus(null);
         }
       } catch {
         // Keep the last known local status; the account polling still runs.
@@ -452,6 +473,19 @@ export function AuthPanel({
       toast.error(describeConnectError(error));
     } finally {
       setRelayBusy(false);
+    }
+  };
+
+  const toggleLan = async (enabled: boolean) => {
+    if (!context || !lanStatus || lanBusy || lanStatus.managed_by_cli) return;
+    setLanBusy(true);
+    try {
+      const next = await transport.nodeSetLanEnabled(enabled, context);
+      setLanStatus(next);
+    } catch (error) {
+      toast.error(describeConnectError(error));
+    } finally {
+      setLanBusy(false);
     }
   };
 
@@ -721,6 +755,12 @@ export function AuthPanel({
     );
   })();
 
+  const lanSummaryKind = nodeLanSummary(lanStatus);
+  const lanSummary = [
+    nodeLanSummaryLabel(lanSummaryKind, zh),
+    ...(lanSummaryKind === "error" && lanStatus?.error ? [lanStatus.error] : []),
+  ].join(" · ");
+
   const relaySummary = relayStatus
     ? [
         relayStatus.enabled ? L("已开启", "On") : L("已关闭", "Off"),
@@ -830,6 +870,40 @@ export function AuthPanel({
                   onChange={(next) => void toggleRelay(next)}
                 />
               </div>
+            </>
+          )}
+        </section>
+
+        <section className="settings-section">
+          <h3 className="settings-section-title">{L("局域网", "LAN")}</h3>
+          {!isTauri ? (
+            <p className="settings-hint">
+              {L("局域网连接仅桌面可用。", "LAN connections are desktop-only.")}
+            </p>
+          ) : (
+            <>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {L("允许局域网连接", "Allow LAN connections")}
+                  </h3>
+                  <p className="settings-hint">{lanSummary}</p>
+                </div>
+                <SettingsSwitch
+                  checked={Boolean(lanStatus?.enabled)}
+                  disabled={
+                    !lanStatus || !context || lanBusy || Boolean(lanStatus.managed_by_cli)
+                  }
+                  label={L("允许局域网连接", "Allow LAN connections")}
+                  onChange={(next) => void toggleLan(next)}
+                />
+              </div>
+              <p className="settings-hint">
+                {L(
+                  "同一 Wi‑Fi 的设备可发现此节点；使用自签证书，连接时需确认信任；系统可能提示防火墙入站。",
+                  "Devices on the same Wi‑Fi can discover this node; it uses a self-signed certificate that must be trusted on first connect; the OS may prompt for inbound firewall access.",
+                )}
+              </p>
             </>
           )}
         </section>

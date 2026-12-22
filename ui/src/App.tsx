@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { transport } from "./transport";
+import { connectionsOpenAfterReadyChange } from "./connectionLayer";
 import {
   addGenerationListener,
   connectionAllowsChat,
@@ -335,6 +336,12 @@ export default function App() {
     ? `${connection.id}|${connection.origin}|${connection.tokenKind}|${connection.token ?? ""}`
     : "none";
   const connectionReady = connectionAllowsChat(connection);
+  // Entering the unconnected login gate always closes any overlay layer
+  // (logout or an account device disconnect) so only one full-screen login
+  // is shown. While ready, overlay open/close behavior is unchanged.
+  useEffect(() => {
+    setConnectionsOpen((open) => connectionsOpenAfterReadyChange(connectionReady, open));
+  }, [connectionReady]);
   const capabilities = useMemo(
     () => transport.capabilities(),
     [connection],
@@ -2337,8 +2344,7 @@ export default function App() {
           ) : null}
           <ConnectionPanel
             open
-            blocking={!connectionsOpen}
-            overSettings={settingsOpen && connectionsOpen}
+            blocking={true}
             connectionError={connectionError}
             onClose={() => setConnectionsOpen(false)}
             lanReauth={lanReauth}
@@ -2353,8 +2359,10 @@ export default function App() {
           session={desktopSession}
           onOpenChange={(nextOpen) => setSettingsOpen(nextOpen)}
           onOpenLogin={() => {
+            // Already on the full-screen login gate: only close Settings and
+            // reset the "Other ways" subpage; never open an overlay layer.
             desktopSession.showOtherConnections(false);
-            setConnectionsOpen(true);
+            setSettingsOpen(false);
           }}
         />
       </TranscriptPreferencesProvider>

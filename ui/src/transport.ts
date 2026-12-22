@@ -63,6 +63,7 @@ import type {
   NodeKeyCreateResponse,
   NodeKeyListResponse,
   NodeKeyResponse,
+  NodeLanStatus,
   NodeRelayStatus,
   NodeStatusResponse,
   NodeTestServerResponse,
@@ -1292,6 +1293,27 @@ export const transport = {
       });
     }
     return requestJson<NodeRelayStatus>("/api/node/relay", {
+      method: "PUT",
+      body: { enabled },
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeLanStatus(context?: LocalNodeContext): Promise<NodeLanStatus> {
+    if (context) return localNodeRequest<NodeLanStatus>(context, "/api/node/lan");
+    return requestJson<NodeLanStatus>("/api/node/lan", {
+      tokenOverride: this.managementToken(),
+    });
+  },
+
+  async nodeSetLanEnabled(enabled: boolean, context?: LocalNodeContext): Promise<NodeLanStatus> {
+    if (context) {
+      return localNodeRequest<NodeLanStatus>(context, "/api/node/lan", {
+        method: "PUT",
+        body: { enabled },
+      });
+    }
+    return requestJson<NodeLanStatus>("/api/node/lan", {
       method: "PUT",
       body: { enabled },
       tokenOverride: this.managementToken(),

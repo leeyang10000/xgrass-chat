@@ -32,6 +32,8 @@ url.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 axum.workspace = true
+if-addrs = "0.13"
+rcgen = { version = "0.13", features = ["x509-parser"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

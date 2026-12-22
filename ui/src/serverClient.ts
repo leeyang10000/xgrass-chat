@@ -596,6 +596,15 @@ export interface NodeStatusResponse {
   relay: NodeRelayStatus;
 }
 
+export interface NodeLanStatus {
+  enabled: boolean;
+  listening: boolean;
+  port: number | null;
+  error: string | null;
+  managed_by_cli: boolean;
+  tls_ready: boolean;
+}
+
 export interface NodeRelayStatus {
   enabled: boolean;
   effective: boolean;

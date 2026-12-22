@@ -19,6 +19,7 @@ use tauri_plugin_notification::NotificationExt;
 mod desktop_prefs;
 mod diagnostics;
 mod lan;
+mod lan_cert;
 mod screenshot;
 mod secure_store;
 mod sidecar;

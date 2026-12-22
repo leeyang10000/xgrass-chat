@@ -461,6 +461,10 @@ fn api_routes() -> Router<HostState> {
             "/api/node/relay",
             get(node_relay_status).put(node_relay_toggle),
         )
+        .route(
+            "/api/node/lan",
+            get(node_lan_status).put(node_lan_toggle),
+        )
         .route("/api/node/shutdown", post(node_shutdown))
 }
 
@@ -619,7 +623,9 @@ async fn node_status(State(state): State<HostState>) -> Response {
         Err(error) => return node_store_error(error),
     };
     if let Some(object) = value.as_object_mut() {
-        object.insert("lan_enabled".into(), json!(state.lan_enabled));
+        let lan = state.lan.status_view();
+        object.insert("lan_enabled".into(), json!(lan.enabled));
+        object.insert("lan".into(), json!(lan));
         object.insert("tls".into(), json!(state.tls));
         object.insert("relay".into(), json!(state.relay.status_view()));
         object.insert(
@@ -757,6 +763,44 @@ async fn node_relay_toggle(
             let status = if code == "enrollment_required" {
                 StatusCode::CONFLICT
             } else if code == "managed_by_env" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let mut response = json_error(status, code, &error);
+            no_store_headers(response.headers_mut());
+            response
+        }
+    }
+}
+
+async fn node_lan_status(State(state): State<HostState>) -> Response {
+    let mut response = (StatusCode::OK, Json(json!(state.lan.status_view()))).into_response();
+    no_store_headers(response.headers_mut());
+    response
+}
+
+#[derive(Debug, Deserialize)]
+struct LanToggleRequest {
+    enabled: bool,
+}
+
+async fn node_lan_toggle(
+    State(state): State<HostState>,
+    Json(request): Json<LanToggleRequest>,
+) -> Response {
+    match state.lan.set_enabled(&state, request.enabled).await {
+        Ok(view) => {
+            let mut response = (StatusCode::OK, Json(json!(view))).into_response();
+            no_store_headers(response.headers_mut());
+            response
+        }
+        Err(error) => {
+            let code = error
+                .split_once(':')
+                .map(|(code, _)| code)
+                .unwrap_or("lan_error");
+            let status = if code == "managed_by_cli" || code == "lan_requires_tls" {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
@@ -1548,7 +1592,7 @@ async fn meta(State(state): State<HostState>) -> Json<Value> {
         object.insert("protocol_version".into(), json!(PROTOCOL_VERSION));
         object.insert(
             "capabilities".into(),
-            node_capabilities(state.relay.is_active(), state.lan_enabled),
+            node_capabilities(state.relay.is_active(), state.lan.is_listening()),
         );
     }
     Json(value)

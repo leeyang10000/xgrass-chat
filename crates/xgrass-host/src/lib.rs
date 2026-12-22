@@ -7,6 +7,7 @@ pub mod archive;
 pub mod auth;
 pub mod discovery;
 pub mod keys;
+pub mod lan;
 pub mod notify;
 pub mod relay;
 pub mod router;
@@ -24,6 +25,7 @@ use xgrass_core::{ChatService, Config};
 
 use crate::apps_proxy::AppSessions;
 use crate::keys::{effective_harness_name, DataDirLock, HarnessStore};
+use crate::lan::LanController;
 use crate::relay::RelayManager;
 use crate::state::{allowed_origins_from_env, HostState, PROTOCOL_VERSION};
 
@@ -52,7 +54,12 @@ pub struct ResolvedOptions {
     pub config: Config,
     pub port: u16,
     pub bind: SocketAddr,
+    /// CLI/deployment requests LAN discovery (`--lan` or non-loopback bind).
     pub lan_enabled: bool,
+    /// LAN is forced by startup flags and cannot be toggled from the UI.
+    pub lan_managed_by_cli: bool,
+    /// The main listener itself must speak TLS (non-loopback bind).
+    pub main_tls: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
@@ -113,7 +120,6 @@ pub fn resolve_options(options: HostOptions) -> Result<ResolvedOptions, String> 
                 SocketAddr::new(ip, port)
             }
         }
-        None if options.lan => SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port),
         None => SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port),
     };
     let loopback = match bind.ip() {
@@ -121,6 +127,8 @@ pub fn resolve_options(options: HostOptions) -> Result<ResolvedOptions, String> 
         IpAddr::V6(ip) => ip.is_loopback(),
     };
     let lan_enabled = options.lan || !loopback;
+    let main_tls = !loopback;
+    let lan_managed_by_cli = options.lan || !loopback;
     let tls_cert = options
         .tls_cert
         .clone()
@@ -158,6 +166,8 @@ pub fn resolve_options(options: HostOptions) -> Result<ResolvedOptions, String> 
         port,
         bind,
         lan_enabled,
+        lan_managed_by_cli,
+        main_tls,
         tls_cert,
         tls_key,
         ui_dir: options.ui_dir,
@@ -194,6 +204,7 @@ impl RunningHost {
         self.state.relay.cancel_current();
         self.state.cancels.cancel_all();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.serve_task).await;
+        self.state.lan.shutdown(&self.state).await;
         self.state.set_relay_public_origin(None);
         self.state.set_relay_listener_token(None);
         if let Ok(mut slot) = self.state.tunnel_port.lock() {
@@ -255,6 +266,21 @@ async fn start_host_with_default_key(
     let (revoked_tx, _) = broadcast::channel::<String>(64);
     let apps = Arc::new(AppSessions::new());
     let relay = Arc::new(RelayManager::new());
+    let persisted_lan_enabled = if resolved.main_tls {
+        false
+    } else {
+        store
+            .sync_config()
+            .map(|config| config.lan_enabled)
+            .unwrap_or(false)
+    };
+    let lan = Arc::new(LanController::new(
+        resolved.tls_cert.clone(),
+        resolved.tls_key.clone(),
+        resolved.ui_dir.clone(),
+        resolved.lan_managed_by_cli,
+        resolved.lan_managed_by_cli || persisted_lan_enabled,
+    ));
     let state = HostState {
         service,
         store,
@@ -273,8 +299,8 @@ async fn start_host_with_default_key(
         relay_listener_token: Arc::new(Mutex::new(None)),
         relay_public_origin: Arc::new(Mutex::new(None)),
         relay_web_origin: state::relay_web_origin_from_env(),
-        tls: resolved.tls_cert.is_some(),
-        lan_enabled: resolved.lan_enabled,
+        tls: resolved.main_tls,
+        lan: lan.clone(),
         apps,
         relay: relay.clone(),
     };
@@ -299,18 +325,35 @@ async fn start_host_with_default_key(
         state.add_own_origin(format!("{scheme}://{}:{port}", local_addr.ip()));
     }
 
+    // Loopback main listener is always plain HTTP for the desktop WebView.
+    // TLS files only feed the optional LAN HTTPS listener; a non-loopback main
+    // bind keeps the single-port HTTPS behavior (`--bind 0.0.0.0`).
+    if resolved.main_tls {
+        lan.mark_external_main(port, true);
+    } else if resolved.lan_managed_by_cli {
+        lan.start(&state).await?;
+    } else if persisted_lan_enabled && lan.tls_ready() {
+        if let Err(error) = lan.start(&state).await {
+            tracing::warn!("LAN restore failed: {error}");
+        }
+    }
+
     let router = router::build_router(state.clone(), resolved.ui_dir.clone());
     let shutdown_token = state.shutdown.clone();
 
-    let tls_config = if let (Some(cert), Some(key)) = (&resolved.tls_cert, &resolved.tls_key) {
-        // Workspace features enable both rustls providers (axum-server pulls in
-        // aws-lc-rs, reqwest pulls in ring); install one explicitly so TLS
-        // listeners do not panic on the process-level provider lookup.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
-            .await
-            .map_err(|error| format!("load TLS certificate/key: {error}"))?;
-        Some(config)
+    let tls_config = if resolved.main_tls {
+        if let (Some(cert), Some(key)) = (&resolved.tls_cert, &resolved.tls_key) {
+            // Workspace features enable both rustls providers (axum-server pulls in
+            // aws-lc-rs, reqwest pulls in ring); install one explicitly so TLS
+            // listeners do not panic on the process-level provider lookup.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                .await
+                .map_err(|error| format!("load TLS certificate/key: {error}"))?;
+            Some(config)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -347,7 +390,7 @@ async fn start_host_with_default_key(
     notify::spawn_notify_loop(state.clone());
     relay.attach_state(state.clone());
 
-    let mdns_publisher = if resolved.lan_enabled && state.tls {
+    let mdns_publisher = if resolved.main_tls {
         let name = state
             .store
             .sync_config()
@@ -366,9 +409,6 @@ async fn start_host_with_default_key(
                 None
             }
         }
-    } else if resolved.lan_enabled {
-        tracing::warn!("LAN binding without TLS is not published");
-        None
     } else {
         None
     };
@@ -391,7 +431,7 @@ async fn start_host_with_default_key(
     Ok(RunningHost {
         state,
         port,
-        tls: resolved.tls_cert.is_some(),
+        tls: resolved.main_tls,
         ready,
         serve_task,
         lock,
@@ -435,3 +475,86 @@ pub fn install_shutdown_signals(state: &HostState, pipe_shutdown: bool) {
 }
 
 pub mod cli;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls_files(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, "cert").unwrap();
+        std::fs::write(&key, "key").unwrap();
+        (cert, key)
+    }
+
+    #[test]
+    fn loopback_bind_with_tls_files_keeps_main_listener_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = tls_files(dir.path());
+        let resolved = resolve_options(HostOptions {
+            port: Some(0),
+            bind: Some("127.0.0.1".into()),
+            tls_cert: Some(cert.clone()),
+            tls_key: Some(key.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(resolved.bind.ip().is_loopback());
+        assert!(!resolved.main_tls);
+        assert!(!resolved.lan_enabled);
+        assert!(!resolved.lan_managed_by_cli);
+        assert_eq!(resolved.tls_cert, Some(cert));
+        assert_eq!(resolved.tls_key, Some(key));
+    }
+
+    #[test]
+    fn cli_lan_with_tls_keeps_loopback_main_and_manages_lan_side_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = tls_files(dir.path());
+        let resolved = resolve_options(HostOptions {
+            port: Some(0),
+            lan: true,
+            tls_cert: Some(cert),
+            tls_key: Some(key),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(resolved.bind.ip(), IpAddr::from([127, 0, 0, 1]));
+        assert!(!resolved.main_tls);
+        assert!(resolved.lan_enabled);
+        assert!(resolved.lan_managed_by_cli);
+    }
+
+    #[test]
+    fn cli_lan_without_tls_fails_with_lan_requires_tls() {
+        // Explicit options avoid ambient TLS env; no files are supplied.
+        let error = resolve_options(HostOptions {
+            port: Some(0),
+            bind: Some("127.0.0.1".into()),
+            lan: true,
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert!(error.starts_with("lan_requires_tls"), "{error}");
+    }
+
+    #[test]
+    fn non_loopback_bind_keeps_single_port_main_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = tls_files(dir.path());
+        let resolved = resolve_options(HostOptions {
+            port: Some(0),
+            bind: Some("0.0.0.0".into()),
+            tls_cert: Some(cert),
+            tls_key: Some(key),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(resolved.main_tls);
+        assert!(resolved.lan_enabled);
+        assert!(resolved.lan_managed_by_cli);
+        assert!(resolved.bind.ip().is_unspecified());
+    }
+}

@@ -166,6 +166,20 @@ impl SidecarManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+        // TLS files only feed the optional LAN HTTPS side listener; the main
+        // loopback listener stays plain HTTP for the WebView. Never pass --lan
+        // here: the user toggles LAN discovery from Settings / Auth.
+        match crate::lan_cert::app_lan_tls_dir(&self.app).and_then(|dir| {
+            crate::lan_cert::ensure_lan_tls(&dir, &crate::lan_cert::current_lan_ipv4s())
+        }) {
+            Ok((cert, key)) => {
+                command.env("XGRASS_TLS_CERT", cert);
+                command.env("XGRASS_TLS_KEY", key);
+            }
+            Err(error) => {
+                eprintln!("LAN TLS certificate unavailable; LAN toggle disabled: {error}");
+            }
+        }
         apply_resource_env(&self.app, &mut command);
         #[cfg(windows)]
         {

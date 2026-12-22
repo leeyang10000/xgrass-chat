@@ -1325,6 +1325,10 @@ export class DesktopSessionController {
         if (!result.token) throw new ServerClientError("登录响应缺少会话凭据", { status: 500 });
         try {
           await saveBoundServerSession(this.state.serverUrl, result.token, result.user.id);
+          // Keep the resolved Server origin preference aligned with the bound
+          // session so a restart never falls back to the dev default 3100
+          // while the stored session lives on another origin.
+          await desktop.prefSet(SERVER_URL_PREF_KEY, this.state.serverUrl);
         } catch (error) {
           throw new Error(`无法保存登录信息：${errText(error)}`);
         }
