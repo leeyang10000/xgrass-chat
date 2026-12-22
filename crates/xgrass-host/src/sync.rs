@@ -542,7 +542,7 @@ async fn sync_with_store(
     let Some(device_credential) = config.device_credential.as_deref() else {
         return Err("node is not enrolled; run enroll or login first".into());
     };
-    let (revision, keys) = store.sync_snapshot()?;
+    let (mut revision, keys) = store.sync_snapshot()?;
     let harness_id = store.harness_id()?;
     let name = config
         .harness_name
@@ -551,24 +551,38 @@ async fn sync_with_store(
         .unwrap_or_else(|| "Xgrass Node".to_string());
     let local_enabled = config.relay_enabled || crate::relay::RelayManager::env_relay_enabled();
     let client = http_client(SYNC_TIMEOUT)?;
-    let response = client
-        .post(format!("{server_url}/v1/harness/sync"))
-        .bearer_auth(device_credential)
-        .json(&json!({
-            "harness_id": harness_id,
-            "name": name,
-            "revision": revision,
-            "keys": keys,
-            "relay": {
-                "protocol": PROTOCOL,
-                "local_enabled": local_enabled,
-            },
-        }))
-        .send()
-        .await
-        .map_err(|error| format!("sync request failed: {error}"))?;
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let mut retried_conflict = false;
+    let (status, text) = loop {
+        let response = client
+            .post(format!("{server_url}/v1/harness/sync"))
+            .bearer_auth(device_credential)
+            .json(&json!({
+                "harness_id": harness_id,
+                "name": name,
+                "revision": revision,
+                "keys": keys,
+                "relay": {
+                    "protocol": PROTOCOL,
+                    "local_enabled": local_enabled,
+                },
+            }))
+            .send()
+            .await
+            .map_err(|error| format!("sync request failed: {error}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::CONFLICT
+            && !retried_conflict
+            && sync_error_code(&text).as_deref() == Some("revision_conflict")
+        {
+            // Local snapshot changed without a revision bump (historically the
+            // machine name). The node is source of truth: publish a newer rev.
+            retried_conflict = true;
+            revision = store.bump_revision()?;
+            continue;
+        }
+        break (status, text);
+    };
     if !status.is_success() {
         let message = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
@@ -598,6 +612,14 @@ async fn sync_with_store(
         policy_epoch: 0,
         reason_code: Some("unsupported_protocol".to_string()),
     }))
+}
+
+fn sync_error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("code")?
+        .as_str()
+        .map(str::to_string)
 }
 
 #[cfg(test)]

@@ -926,19 +926,47 @@ impl HarnessStore {
     }
 
     /// Update only the friendly machine name reported during sync. Enrollment
-    /// credentials and relay state are left untouched.
+    /// credentials and relay state are left untouched. The snapshot digest on
+    /// the server includes this name, so a real change must bump `revision`.
     pub fn set_harness_name(&self, name: &str) -> Result<String, String> {
         let name = normalize_harness_name(name)?;
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| "node database lock poisoned")?;
-        conn.execute(
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT harness_name FROM node_sync_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("read harness name: {error}"))?;
+        if current.as_deref() == Some(name.as_str()) {
+            return Ok(name);
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|error| format!("begin rename harness: {error}"))?;
+        tx.execute(
             "INSERT INTO node_sync_state (singleton, harness_name) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET harness_name = excluded.harness_name",
             params![&name],
         )
         .map_err(|error| format!("save harness name: {error}"))?;
+        bump_revision_tx(&tx)?;
+        tx.commit()
+            .map_err(|error| format!("commit rename harness: {error}"))?;
         Ok(name)
+    }
+
+    /// Advance the local snapshot revision so a later sync can overwrite a
+    /// same-revision conflict on the server (the node is source of truth).
+    pub fn bump_revision(&self) -> Result<i64, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        bump_revision_tx(&conn)
     }
 
     pub fn set_sync_result(
@@ -978,6 +1006,20 @@ impl HarnessStore {
             "protocol_version": 1,
         }))
     }
+}
+
+fn bump_revision_tx(conn: &Connection) -> Result<i64, String> {
+    conn.execute(
+        "UPDATE harness_identity SET revision = revision + 1 WHERE singleton = 1",
+        [],
+    )
+    .map_err(|error| format!("bump harness revision: {error}"))?;
+    conn.query_row(
+        "SELECT revision FROM harness_identity WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| format!("read harness revision: {error}"))
 }
 
 fn normalize_harness_name(name: &str) -> Result<String, String> {
@@ -1275,7 +1317,11 @@ mod tests {
                 .unwrap_err()
                 .starts_with("invalid_name"));
         }
+        let revision_before = store.revision().unwrap();
         assert_eq!(store.set_harness_name("  New Name  ").unwrap(), "New Name");
+        assert_eq!(store.revision().unwrap(), revision_before + 1);
+        assert_eq!(store.set_harness_name("New Name").unwrap(), "New Name");
+        assert_eq!(store.revision().unwrap(), revision_before + 1);
 
         let config = store.sync_config().unwrap();
         assert_eq!(config.harness_name.as_deref(), Some("New Name"));
