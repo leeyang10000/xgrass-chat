@@ -36,6 +36,7 @@ pub struct RelayView {
     pub public_origin: Option<String>,
     pub policy_epoch: u64,
     pub reason_code: Option<String>,
+    pub local_enabled: bool,
 }
 
 impl RelayView {
@@ -48,6 +49,7 @@ impl RelayView {
             serde_json::json!(self.public_origin),
         );
         map.insert("policy_epoch".into(), serde_json::json!(self.policy_epoch));
+        map.insert("local_enabled".into(), serde_json::json!(self.local_enabled));
         if let Some(reason) = &self.reason_code {
             map.insert("reason_code".into(), serde_json::json!(reason));
         }
@@ -489,6 +491,7 @@ pub fn relay_view(
             } else {
                 None
             },
+            local_enabled: false,
         };
     };
     let candidate_origin = Some(config.public_origin_for_label(&record.label));
@@ -499,6 +502,7 @@ pub fn relay_view(
             public_origin: candidate_origin,
             policy_epoch: record.policy_epoch,
             reason_code: Some("remote_denied".to_string()),
+            local_enabled: record.local_enabled,
         };
     }
     if record.owner_revoked {
@@ -508,6 +512,7 @@ pub fn relay_view(
             public_origin: candidate_origin,
             policy_epoch: record.policy_epoch,
             reason_code: Some("revoked".to_string()),
+            local_enabled: record.local_enabled,
         };
     }
     if record.protocol.as_deref() != Some(PROTOCOL) {
@@ -517,6 +522,7 @@ pub fn relay_view(
             public_origin: candidate_origin,
             policy_epoch: record.policy_epoch,
             reason_code: Some("unsupported_protocol".to_string()),
+            local_enabled: record.local_enabled,
         };
     }
     if !record.local_enabled {
@@ -526,6 +532,7 @@ pub fn relay_view(
             public_origin: candidate_origin,
             policy_epoch: record.policy_epoch,
             reason_code: None,
+            local_enabled: false,
         };
     }
     let session = registry.current_session(harness_id).filter(|session| {
@@ -539,6 +546,7 @@ pub fn relay_view(
             public_origin: Some(session.public_origin.clone()),
             policy_epoch: record.policy_epoch,
             reason_code: None,
+            local_enabled: true,
         },
         None => RelayView {
             protocol: record.protocol.clone(),
@@ -550,6 +558,7 @@ pub fn relay_view(
             public_origin: candidate_origin,
             policy_epoch: record.policy_epoch,
             reason_code: None,
+            local_enabled: true,
         },
     }
 }

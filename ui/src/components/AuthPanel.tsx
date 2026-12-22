@@ -501,6 +501,8 @@ export function AuthPanel({
       case "sync_failed":
       case "sync_required":
         return L("等待同步", "Waiting to sync");
+      case "awaiting_ack":
+        return L("等待服务器确认", "Waiting for server ack");
       default:
         return null;
     }

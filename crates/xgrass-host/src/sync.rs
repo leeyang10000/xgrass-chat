@@ -611,6 +611,7 @@ async fn sync_with_store(
         public_origin: None,
         policy_epoch: 0,
         reason_code: Some("unsupported_protocol".to_string()),
+        local_enabled: None,
     }))
 }
 

@@ -29,6 +29,8 @@ pub struct ServerRelayInfo {
     pub policy_epoch: u64,
     #[serde(default)]
     pub reason_code: Option<String>,
+    #[serde(default)]
+    pub local_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -580,15 +582,24 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
             continue;
         }
         let (server_url, device_credential) = enrollment.as_ref().unwrap();
-        // XGRASS_RELAY_ENABLED=1 is explicit administrator authorization for
-        // Docker nodes: perform one acknowledged Server toggle if disabled.
+        // Stale Server snapshots (e.g. remote_denied before Admin enabled the
+        // master switch) must be refreshed before deciding to PUT or give up.
+        if manager.server_info().is_none()
+            || manager
+                .server_info()
+                .is_some_and(|info| !status_connectable(&info))
+        {
+            let _ = crate::sync::run_sync(&state).await;
+        }
+        // Desktop UI toggle and Docker env both need an acknowledged PUT when
+        // Server still has local_enabled=0. Previously only managed-by-env
+        // retried, so a cleared pending flag left the node stuck.
         let effective_pending = if pending.is_none()
-            && managed
-            && manager.server_info().is_some_and(|info| {
-                info.protocol.as_deref() == Some(PROTOCOL)
-                    && info.status == "disabled"
-                    && info.reason_code.as_deref() != Some("remote_denied")
-            }) {
+            && manager
+                .server_info()
+                .as_ref()
+                .is_some_and(should_ack_local_enable)
+        {
             Some(true)
         } else {
             pending
@@ -683,21 +694,31 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
                     sleep_or_notify(&manager, &state, Some(Duration::from_secs(60))).await;
                     false
                 } else if !status_ok {
-                    manager.cancel_current();
-                    manager.stop_listener(&state).await;
-                    let reason = info
-                        .reason_code
-                        .clone()
-                        .unwrap_or_else(|| "remote_denied".to_string());
-                    let status = if reason == "unsupported_protocol" {
-                        "unsupported"
+                    if should_ack_local_enable(info) {
+                        let _ = state.store.set_relay_pending(Some(true));
+                        manager.set_state("connecting", Some("awaiting_ack".into()), false, None);
+                        sleep_or_notify(&manager, &state, Some(Duration::from_secs(1))).await;
+                        false
                     } else {
-                        "disabled"
-                    };
-                    manager.set_state(status, Some(reason), false, None);
-                    state.set_relay_public_origin(None);
-                    sleep_or_notify(&manager, &state, Some(Duration::from_secs(30))).await;
-                    false
+                        manager.cancel_current();
+                        manager.stop_listener(&state).await;
+                        let reason = info.reason_code.clone().unwrap_or_else(|| {
+                            if info.status == "disabled" {
+                                "awaiting_ack".to_string()
+                            } else {
+                                "remote_denied".to_string()
+                            }
+                        });
+                        let status = if reason == "unsupported_protocol" {
+                            "unsupported"
+                        } else {
+                            "disabled"
+                        };
+                        manager.set_state(status, Some(reason), false, None);
+                        state.set_relay_public_origin(None);
+                        sleep_or_notify(&manager, &state, Some(Duration::from_secs(30))).await;
+                        false
+                    }
                 } else {
                     true
                 }
@@ -802,6 +823,27 @@ async fn coordinator(manager: Arc<RelayManager>, state: HostState) {
     }
 }
 
+fn status_connectable(info: &ServerRelayInfo) -> bool {
+    matches!(info.status.as_str(), "offline" | "connecting" | "ready")
+}
+
+/// True when this node has local intent enabled but Server has not yet
+/// recorded `local_enabled` via PUT /v1/harness/relay.
+fn should_ack_local_enable(info: &ServerRelayInfo) -> bool {
+    if info.protocol.as_deref() != Some(PROTOCOL) {
+        return false;
+    }
+    if info.status == "revoked" || info.reason_code.as_deref() == Some("revoked") {
+        return false;
+    }
+    if info.local_enabled == Some(false) {
+        return true;
+    }
+    info.status == "disabled"
+        && info.local_enabled != Some(true)
+        && info.reason_code.is_none()
+}
+
 /// Validate the Server-provided candidate origin against the locally trusted
 /// node suffix: exact `https://<single-dns-label>.<trusted suffix>`.
 pub fn validate_public_origin(raw: &str) -> bool {
@@ -837,4 +879,47 @@ pub fn validate_public_origin(raw: &str) -> bool {
 
 pub fn relay_status_json(view: &RelayStatusView) -> Value {
     serde_json::to_value(view).unwrap_or_else(|_| json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(
+        status: &str,
+        reason: Option<&str>,
+        local_enabled: Option<bool>,
+    ) -> ServerRelayInfo {
+        ServerRelayInfo {
+            protocol: Some(PROTOCOL.to_string()),
+            status: status.to_string(),
+            public_origin: None,
+            policy_epoch: 6,
+            reason_code: reason.map(str::to_string),
+            local_enabled,
+        }
+    }
+
+    #[test]
+    fn desktop_retries_put_when_server_has_label_but_local_disabled() {
+        assert!(should_ack_local_enable(&info("disabled", None, Some(false))));
+        assert!(should_ack_local_enable(&info(
+            "disabled",
+            Some("remote_denied"),
+            Some(false)
+        )));
+        assert!(should_ack_local_enable(&info("disabled", None, None)));
+        assert!(!should_ack_local_enable(&info("disabled", None, Some(true))));
+        assert!(!should_ack_local_enable(&info(
+            "disabled",
+            Some("remote_denied"),
+            Some(true)
+        )));
+        assert!(!should_ack_local_enable(&info("offline", None, Some(true))));
+        assert!(!should_ack_local_enable(&info(
+            "revoked",
+            Some("revoked"),
+            Some(true)
+        )));
+    }
 }
