@@ -43,7 +43,7 @@ node_stack up -d
 
 节点首次 `up` 由 Harness 同进程用邮箱密码登录 Server、完成入网并立即同步默认 `xg_` key；该 key **自动归属该账号**并出现在账号 key 列表，无需手动粘贴 claim。成功后卷内保存加密的 `xgd_`，重启复用凭据、不再用密码请求登录。可选管理员 enroll-code 流程仍保留：先 `node_stack stop harness`，再由 `control exec -T server xgrass-server enroll-code` 签码并在节点本地交互输入 `node_stack run --rm --no-deps harness enroll --server-url https://chat-server.example.com --code "$CODE"`（`unset CODE` 后 `node_stack up -d`）；该节点不绑定账号，仍需登录后在 UI 粘贴 `xg_` key 认领。一次性码仅本地交互输入，不写入日志/镜像/env/历史。
 
-共享边缘 Caddy 使用 `network_mode: host`，Chat `server` 把 `127.0.0.1:3100:3100` 映射给控制面，并只在宿主回环 `127.0.0.1:3101:3101` 暴露私有节点业务入口给 Caddy；不要对公网暴露 3100/3101。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.example.com`，不承诺跨域共享会话。原生应用层中继默认关闭（`XGRASS_RELAY_ENABLED=0`，空试点名单拒绝启用），不使用 FRP/frps；开启需按 [`docs/deploy-relay.md`](docs/deploy-relay.md) 单独审批。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
+共享边缘 Caddy 使用 `network_mode: host`，Chat `server` 把 `127.0.0.1:3100:3100` 映射给控制面，并只在宿主回环 `127.0.0.1:3101:3101` 暴露私有节点业务入口给 Caddy；不要对公网暴露 3100/3101。Web 保持同源 `/v1`、Cookie/CSRF；桌面/节点使用 API 域名 `https://chat-server.example.com`，不承诺跨域共享会话。原生应用层中继默认开启（`XGRASS_RELAY_ENABLED=1`，空试点名单放行全部合格节点），不使用 FRP/frps；总开关与试点名单可在管理后台「设备管理」随时改，详见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。容器 Harness 不含桌面 CUA、浏览器引擎及 Python/Node 应用运行时，详见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
 
 ### 首次连接（Harness / 桌面 / Server）
 
@@ -214,7 +214,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | `XGRASS_SERVER_MASTER_KEY_FILE` | `<data_dir>/server-master.key` | Server 文件主密钥路径；保持 32 字节 Base64、Unix `0600`，已有密文缺密钥时拒绝启动并提示恢复 |
 | `XGRASS_SERVER_INSECURE_HTTP=1` | 未设置 | 仅本地 HTTP 开发时允许非 Secure Cookie；生产 HTTPS 保持 Secure |
 | `XGRASS_TEST_MYSQL_ADMIN_URL` | 未设置 | **仅测试工具**读取：指向一次性临时 MySQL 8.4 的管理员 URL（需建删测试库权限），与生产 `XGRASS_SERVER_DATABASE_URL` 分开；禁止指向线上库或传给 Harness 子进程 |
-| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_PILOT_NODES` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_WEB_ORIGIN` | `0` / 空 / `nodes.example.com` / `https://chat.example.com` | 原生应用层中继总开关，默认关闭；启用仍需节点本机/环境授权、所有者绑定与远程访问会话；`XGRASS_RELAY_PILOT_NODES` 是可选 allowlist（留空放行所有已授权合格节点，非空仅放行名单内 `harness_id`）。详见 `docs/deploy-relay.md` |
+| `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_PILOT_NODES` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_WEB_ORIGIN` | `1` / 空 / `nodes.example.com` / `https://chat.example.com` | 原生应用层中继总开关，默认开启；首次启动写入数据库后由管理后台「设备管理」控制，启用仍需节点本机授权、所有者绑定与远程访问会话；`XGRASS_RELAY_PILOT_NODES` 是可选 allowlist（留空放行所有已授权合格节点）。详见 `docs/deploy-relay.md` |
 | `XGRASS_RELAY_INGRESS_BIND` / `XGRASS_RELAY_INGRESS_TRUSTED_CIDRS` | `127.0.0.1:3101` / `127.0.0.1/32,::1/128,172.16.0.0/12` | 私有业务监听与可信 Caddy 来源 CIDR；Compose 内监听 `0.0.0.0:3101` 但只映射宿主回环 |
 | `XGRASS_RELAY_MAX_*` / `XGRASS_RELAY_*_TIMEOUT_MS` / `XGRASS_RELAY_ACCESS_*` | 见 `deploy/docker/env.control.example` | 每节点/全局活跃流、长流、短操作预留、待配对、心跳/开流/首响应超时、访问票据 TTL/续期、策略 5 秒复核与流量批次保留期 |
 | `XGRASS_RELAY_ENABLED` / `XGRASS_RELAY_WEB_ORIGIN` / `XGRASS_RELAY_NODE_DOMAIN_SUFFIX` / `XGRASS_RELAY_CA_FILE`（节点 Host） | `0` / `https://chat.example.com` / `nodes.example.com` / — | 节点远程访问授权（Docker 环境变量为管理员显式授权，UI 只读显示 `managed_by_env`）、精确来源、后缀与可选自托管 CA PEM；不读取旧 FRP 配置/路径 |

@@ -2173,8 +2173,7 @@ async fn caddy_ask(
     let Some((harness_id, owner_id, local_enabled, owner_revoked, protocol)) = row else {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
     };
-    let mut allowed = state.relay.config.enabled
-        && state.relay.config.pilot_allows(&harness_id)
+    let mut allowed = state.relay.is_enabled() && state.relay.pilot_allows(&harness_id)
         && local_enabled != 0
         && owner_revoked == 0
         && protocol.as_deref() == Some(xgrass_relay_protocol::PROTOCOL);

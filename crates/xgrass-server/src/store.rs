@@ -3164,6 +3164,14 @@ const CREATE_TABLES: &[&str] = &[
         UNIQUE KEY uq_harness_relay_label (label),
         CONSTRAINT fk_harness_relay_harness FOREIGN KEY (harness_id) REFERENCES harnesses (id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE IF NOT EXISTS relay_runtime_settings (
+        singleton TINYINT NOT NULL,
+        enabled TINYINT NOT NULL DEFAULT 1,
+        pilot_nodes TEXT NOT NULL,
+        updated_at VARCHAR(32) NOT NULL,
+        updated_by VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NULL,
+        PRIMARY KEY (singleton)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
     "CREATE TABLE IF NOT EXISTS client_installations (
         id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
         user_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,

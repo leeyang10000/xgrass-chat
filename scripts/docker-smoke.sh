@@ -54,7 +54,7 @@ node - "$json" <<'NODE'
 const cfg = JSON.parse(process.argv[2]);
 const services = cfg.services || {};
 if (services.frps) throw new Error('legacy frps service must not exist');
-if (services.server.environment.XGRASS_RELAY_ENABLED !== '0') throw new Error('relay must default off');
+if (services.server.environment.XGRASS_RELAY_ENABLED !== '0') throw new Error('smoke env must keep relay off');
 const ports = [];
 for (const [name, svc] of Object.entries(services)) {
   for (const p of svc.ports || []) ports.push({ name, target: String(p.target), host: String(p.host_ip || ''), published: String(p.published) });

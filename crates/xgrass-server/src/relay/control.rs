@@ -83,14 +83,14 @@ pub(crate) async fn authorize_control(
     harness_id: &str,
 ) -> Result<ControlAuth, (StatusCode, &'static str, String)> {
     let config = &state.relay.config;
-    if !config.enabled {
+    if !state.relay.is_enabled() {
         return Err((
             StatusCode::FORBIDDEN,
             "remote_denied",
             "relay is disabled".into(),
         ));
     }
-    if !config.pilot_allows(harness_id) {
+    if !state.relay.pilot_allows(harness_id) {
         return Err((
             StatusCode::FORBIDDEN,
             "remote_denied",

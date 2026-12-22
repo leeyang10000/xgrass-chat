@@ -470,7 +470,7 @@ export function AuthPanel({
     );
   };
 
-  const relayStatusText = (status: string | null | undefined) => {
+  const relayStatusText = (status: string | null | undefined, desired?: boolean) => {
     switch (status) {
       case "ready":
         return L("可远程访问", "Ready");
@@ -483,7 +483,26 @@ export function AuthPanel({
       case "unsupported":
         return L("协议不兼容", "Unsupported");
       default:
-        return L("未启用", "Not enabled");
+        // Local toggle on ≠ tunnel live. Don't call that "not enabled".
+        return desired
+          ? L("尚未就绪", "Not ready yet")
+          : L("未启用", "Not enabled");
+    }
+  };
+
+  const relayReasonText = (code: string | null | undefined) => {
+    switch (code) {
+      case "remote_denied":
+        return L("服务器未授权", "Server denied");
+      case "enrollment_required":
+        return L("尚未绑定账号", "Not enrolled");
+      case "policy_conflict":
+        return L("同步冲突", "Sync conflict");
+      case "sync_failed":
+      case "sync_required":
+        return L("等待同步", "Waiting to sync");
+      default:
+        return null;
     }
   };
 
@@ -771,8 +790,15 @@ export function AuthPanel({
 
   const relaySummary = relayStatus
     ? [
-        relayStatus.enabled ? L("已开启", "Enabled") : L("已关闭", "Disabled"),
-        relayStatusText(relayStatus.status),
+        relayStatus.enabled ? L("已开启", "On") : L("已关闭", "Off"),
+        ...(relayStatus.enabled
+          ? [
+              relayStatusText(relayStatus.status, true),
+              ...(relayReasonText(relayStatus.reason_code)
+                ? [relayReasonText(relayStatus.reason_code)]
+                : []),
+            ]
+          : []),
         ...(relayStatus.managed_by_env ? [L("环境管理", "Managed by env")] : []),
         ...(relayStatus.public_origin ? [relayStatus.public_origin] : []),
       ].join(" · ")
@@ -1069,10 +1095,11 @@ export function AuthPanel({
                     );
                     const remoteStatus =
                       isLocalRow && relayStatus ? relayStatus.status : key.relay_status;
+                    const remoteDesired = isLocalRow ? Boolean(relayStatus?.enabled) : undefined;
                     return (
                       <tr key={`${key.harness_id}:${key.id}`}>
                         <td>{deviceDisplayName(key, sessionState.keys)}</td>
-                        <td>{relayStatusText(remoteStatus)}</td>
+                        <td>{relayStatusText(remoteStatus, remoteDesired)}</td>
                         <td title={key.last_seen ?? undefined}>{formatStamp(key.last_seen)}</td>
                       </tr>
                     );

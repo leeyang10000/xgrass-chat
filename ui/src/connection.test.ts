@@ -119,8 +119,9 @@ test("claimed key relay states stay honest without server status", () => {
   assert.equal(claimedKeyStatusCopy("unknown").zh, "暂无可用地址");
   assert.equal(deviceConnectErrorCopy("ok", false), null);
   assert.match(deviceConnectErrorCopy("暂无可用地址", true)?.zh ?? "", /本机请点带本机标记/);
-  assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /远程访问尚未就绪/);
+  assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /Web 只能走公网中继/);
   assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /允许远程访问/);
+  assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /服务器未授权/);
   assert.doesNotMatch(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /本机标记/);
 });
 

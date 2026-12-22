@@ -432,7 +432,7 @@ impl AccessRegistry {
         harness_id: &str,
         key_id: &str,
     ) -> Result<Authorized, AccessError> {
-        if !config.enabled {
+        if !registry.is_enabled() {
             return Err(AccessError::new(
                 StatusCode::FORBIDDEN,
                 "remote_denied",
@@ -580,7 +580,7 @@ impl AccessRegistry {
                 "harness has no relay allocation",
             ));
         };
-        if !config.pilot_allows(harness_id) || !crate::relay::config::label_valid(&label) {
+        if !registry.pilot_allows(harness_id) || !crate::relay::config::label_valid(&label) {
             return Err(AccessError::new(
                 StatusCode::FORBIDDEN,
                 "remote_denied",

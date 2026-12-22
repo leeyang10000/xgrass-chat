@@ -24,7 +24,7 @@
 - `server`：容器内 `0.0.0.0:3100` 给控制面/SPA/API/内部 `ask`，`0.0.0.0:3101` 仅作为私有中继业务入口（`XGRASS_RELAY_INGRESS_BIND`）。宿主只映射 `127.0.0.1:3100:3100` 与 `127.0.0.1:3101:3101`，供 host 网络模式的共享 Caddy 访问；不要把任一端口绑定到 `0.0.0.0` / 公网。
 - `server` 依赖 `mysql` healthy；只注入指向 `xgrass_chat` 的 `XGRASS_SERVER_DATABASE_URL`，不注入 root 密码。主密钥位于 `/data/server-master.key`。
 - 健康检查：`docker exec <server-cid> curl -fsS http://127.0.0.1:3100/health` 应为 `{"ok":true}`。
-- 中继默认 `XGRASS_RELAY_ENABLED=0`；即使打开总开关，还必须提供精确 Web Origin、合法节点后缀，并满足节点授权/所有者绑定/访问会话等条件；`XGRASS_RELAY_PILOT_NODES` 留空放行所有已授权合格节点，非空则作为 allowlist。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` 证明头。
+- 中继默认 `XGRASS_RELAY_ENABLED=1`，正式总开关在管理后台「设备管理」；即使打开总开关，还必须提供精确 Web Origin、合法节点后缀，并满足节点授权/所有者绑定/访问会话等条件；`XGRASS_RELAY_PILOT_NODES` 留空放行所有已授权合格节点，非空则作为 allowlist。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` 证明头。
 
 ## 3. 环境模板要点
 

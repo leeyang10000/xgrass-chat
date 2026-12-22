@@ -10,7 +10,7 @@ pub mod store;
 pub mod stream;
 pub mod usage;
 
-pub use config::RelayConfig;
+pub use config::{RelayConfig, RelayRuntimePolicy};
 pub use registry::RelayRegistry;
 pub use usage::UsageMeter;
 

@@ -1,7 +1,6 @@
-//! Relay server configuration resolved from explicit environment variables.
-//! Disabled by default; enabling requires explicit opt-in (with an optional
-//! pilot allow-list) and exact trusted origins/suffix so public relay never
-//! opens implicitly.
+//! Relay server configuration resolved from environment variables for
+//! infrastructure (bind, origins, budgets). The live master switch and
+//! optional pilot allow-list are admin-controlled at runtime and default on.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -33,6 +32,43 @@ pub struct RelayConfig {
     pub audit_retention_days: i64,
 }
 
+/// Live authorization overlay: admin can change this without restarting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRuntimePolicy {
+    pub enabled: bool,
+    pub pilot_nodes: Vec<String>,
+}
+
+impl RelayRuntimePolicy {
+    pub fn from_config(config: &RelayConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            pilot_nodes: config.pilot_nodes.clone(),
+        }
+    }
+
+    pub fn allows(&self, harness_id: &str) -> bool {
+        if self.pilot_nodes.is_empty() {
+            return true;
+        }
+        self.pilot_nodes.iter().any(|item| item == harness_id)
+    }
+}
+
+pub fn validate_pilot_nodes(nodes: &[String]) -> Result<(), String> {
+    for id in nodes {
+        if id.len() < 3
+            || id.len() > 128
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("pilot_nodes contains an invalid harness id".into());
+        }
+    }
+    Ok(())
+}
+
 fn env_trimmed(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -40,7 +76,7 @@ fn env_trimmed(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn env_bool(name: &str) -> bool {
+fn env_bool_or(name: &str, default: bool) -> bool {
     env_trimmed(name)
         .map(|value| {
             matches!(
@@ -48,7 +84,7 @@ fn env_bool(name: &str) -> bool {
                 "1" | "true" | "yes" | "on"
             )
         })
-        .unwrap_or(false)
+        .unwrap_or(default)
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -104,7 +140,7 @@ impl RelayConfig {
                 ]
             });
         Self {
-            enabled: env_bool("XGRASS_RELAY_ENABLED"),
+            enabled: env_bool_or("XGRASS_RELAY_ENABLED", true),
             pilot_nodes,
             node_domain_suffix: env_trimmed("XGRASS_RELAY_NODE_DOMAIN_SUFFIX")
                 .unwrap_or_else(|| "nodes.example.com".to_string())
@@ -161,19 +197,7 @@ impl RelayConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !self.enabled {
-            return Ok(());
-        }
-        for id in &self.pilot_nodes {
-            if id.len() < 3
-                || id.len() > 128
-                || !id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                return Err("XGRASS_RELAY_PILOT_NODES contains an invalid harness id".into());
-            }
-        }
+        validate_pilot_nodes(&self.pilot_nodes)?;
         if !dns_suffix_valid(&self.node_domain_suffix) {
             return Err(
                 "XGRASS_RELAY_NODE_DOMAIN_SUFFIX must be a valid lowercase DNS suffix without scheme, port or wildcard"
@@ -199,10 +223,7 @@ impl RelayConfig {
     }
 
     pub fn pilot_allows(&self, harness_id: &str) -> bool {
-        if self.pilot_nodes.is_empty() {
-            return true;
-        }
-        self.pilot_nodes.iter().any(|item| item == harness_id)
+        RelayRuntimePolicy::from_config(self).allows(harness_id)
     }
 
     pub fn public_origin_for_label(&self, label: &str) -> String {
@@ -351,5 +372,15 @@ mod tests {
     fn disabled_relay_accepts_empty_pilot() {
         let config = test_config(false, &[]);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn runtime_policy_empty_pilot_allows_every_harness() {
+        let policy = RelayRuntimePolicy {
+            enabled: true,
+            pilot_nodes: Vec::new(),
+        };
+        assert!(policy.allows("h_any"));
+        assert!(policy.enabled);
     }
 }

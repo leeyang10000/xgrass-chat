@@ -21,6 +21,10 @@ use crate::store::{now_utc, random_id, ServerStore};
 pub fn admin_routes() -> Router<ServerState> {
     Router::new()
         .route("/v1/admin/relay/overview", get(overview))
+        .route(
+            "/v1/admin/relay/settings",
+            get(relay_settings).put(put_relay_settings),
+        )
         .route("/v1/admin/policies", get(list_policies).post(create_policy))
         .route("/v1/admin/policies/preview", post(preview_policy))
         .route("/v1/admin/policies/{id}", patch(update_policy))
@@ -136,9 +140,11 @@ async fn overview(State(state): State<ServerState>, _admin: AdminUser) -> Respon
             .fetch_one(state.store.pool())
             .await
             .unwrap_or((0,));
+    let policy = state.relay.runtime_policy();
     ok(json!({
-        "relay_enabled": state.relay.config.enabled,
-        "pilot_node_count": state.relay.config.pilot_nodes.len(),
+        "relay_enabled": policy.enabled,
+        "pilot_nodes": policy.pilot_nodes,
+        "pilot_node_count": policy.pilot_nodes.len(),
         "online_harnesses": online,
         "active_streams": state.relay.snapshot_metrics()["active_streams"],
         "pending_streams": state.relay.snapshot_metrics()["pending_streams"],
@@ -148,6 +154,109 @@ async fn overview(State(state): State<ServerState>, _admin: AdminUser) -> Respon
         "usage": usage,
         "usage_meter": state.relay.usage.health_snapshot().await,
     }))
+}
+
+fn settings_json(settings: &crate::relay::store::RelayRuntimeSettings) -> Value {
+    json!({
+        "enabled": settings.enabled,
+        "pilot_nodes": settings.pilot_nodes,
+        "updated_at": settings.updated_at,
+        "updated_by": settings.updated_by,
+    })
+}
+
+async fn relay_settings(State(state): State<ServerState>, _admin: AdminUser) -> Response {
+    let stored = match crate::relay::store::load_runtime_settings(&state.store).await {
+        Ok(value) => value,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "lookup relay settings failed",
+            )
+        }
+    };
+    let policy = state.relay.runtime_policy();
+    let settings = stored.unwrap_or(crate::relay::store::RelayRuntimeSettings {
+        enabled: policy.enabled,
+        pilot_nodes: policy.pilot_nodes.clone(),
+        updated_at: String::new(),
+        updated_by: None,
+    });
+    ok(json!({
+        "enabled": policy.enabled,
+        "pilot_nodes": policy.pilot_nodes,
+        "updated_at": settings.updated_at,
+        "updated_by": settings.updated_by,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PutRelaySettingsRequest {
+    enabled: bool,
+    #[serde(default)]
+    pilot_nodes: Vec<String>,
+    reason: String,
+}
+
+async fn put_relay_settings(
+    State(state): State<ServerState>,
+    admin: AdminUser,
+    Json(request): Json<PutRelaySettingsRequest>,
+) -> Response {
+    let reason = match require_reason(&request.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    let pilot_nodes: Vec<String> = request
+        .pilot_nodes
+        .iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if let Err(message) = crate::relay::config::validate_pilot_nodes(&pilot_nodes) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_input", &message);
+    }
+    let settings = match crate::relay::store::save_runtime_settings(
+        &state.store,
+        request.enabled,
+        &pilot_nodes,
+        Some(&admin.0.session.user_id),
+    )
+    .await
+    {
+        Ok(settings) => settings,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "save relay settings failed",
+            )
+        }
+    };
+    state
+        .relay
+        .apply_runtime_policy(crate::relay::RelayRuntimePolicy {
+            enabled: settings.enabled,
+            pilot_nodes: settings.pilot_nodes.clone(),
+        });
+    crate::relay::revalidate_all(&state).await;
+    record_audit(
+        &state.store,
+        &admin,
+        "relay.settings.update",
+        "relay",
+        None,
+        &format!(
+            "enabled={} pilots={} reason={}",
+            settings.enabled,
+            settings.pilot_nodes.len(),
+            reason
+        ),
+        "ok",
+    )
+    .await;
+    ok(settings_json(&settings))
 }
 
 // -------------------------------------------------------------- policies

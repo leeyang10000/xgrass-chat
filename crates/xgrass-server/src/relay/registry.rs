@@ -13,7 +13,7 @@ use xgrass_relay_protocol::{
     ControlMessage, DataMessage, ErrorCode, RequestKind, DEFAULT_GRANT_TTL_MS,
 };
 
-use crate::relay::config::RelayConfig;
+use crate::relay::config::{RelayConfig, RelayRuntimePolicy};
 use crate::relay::usage::UsageMeter;
 
 #[derive(Debug, Clone)]
@@ -285,6 +285,7 @@ pub struct Metrics {
 
 pub struct RelayRegistry {
     pub config: RelayConfig,
+    policy: RwLock<RelayRuntimePolicy>,
     sessions: RwLock<HashMap<String, Arc<ControlSession>>>,
     by_session: RwLock<HashMap<String, Arc<ControlSession>>>,
     by_label: RwLock<HashMap<String, String>>,
@@ -299,8 +300,10 @@ pub struct RelayRegistry {
 
 impl RelayRegistry {
     pub fn new(config: RelayConfig, usage: Arc<UsageMeter>) -> Arc<Self> {
+        let policy = RelayRuntimePolicy::from_config(&config);
         Arc::new(Self {
             config,
+            policy: RwLock::new(policy),
             sessions: RwLock::new(HashMap::new()),
             by_session: RwLock::new(HashMap::new()),
             by_label: RwLock::new(HashMap::new()),
@@ -319,6 +322,33 @@ impl RelayRegistry {
 
     pub fn next_generation(&self) -> u64 {
         self.next_generation.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.policy
+            .read()
+            .map(|policy| policy.enabled)
+            .unwrap_or(false)
+    }
+
+    pub fn pilot_allows(&self, harness_id: &str) -> bool {
+        self.policy
+            .read()
+            .map(|policy| policy.allows(harness_id))
+            .unwrap_or(false)
+    }
+
+    pub fn runtime_policy(&self) -> RelayRuntimePolicy {
+        self.policy
+            .read()
+            .map(|policy| policy.clone())
+            .unwrap_or_else(|_| RelayRuntimePolicy::from_config(&self.config))
+    }
+
+    pub fn apply_runtime_policy(&self, policy: RelayRuntimePolicy) {
+        if let Ok(mut slot) = self.policy.write() {
+            *slot = policy;
+        }
     }
 
     pub fn mark_connecting(&self, harness_id: &str) {

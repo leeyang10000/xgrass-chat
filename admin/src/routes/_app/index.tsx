@@ -135,7 +135,7 @@ function OverviewPage() {
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard label="在线节点" value={relay.data?.online_harnesses} hint={`试点名单 ${relay.data?.pilot_node_count ?? 0} 个节点`} icon={Server} tone="blue" loading={relay.isLoading} to="/relay-devices" />
         <StatCard label="活跃数据流" value={relay.data?.active_streams} hint={`待配对 ${relay.data?.pending_streams ?? 0}`} icon={Activity} tone="violet" loading={relay.isLoading} to="/relay-sessions" />
-        <StatCard label="远程访问会话" value={relay.data?.active_access_sessions} hint={`中继总开关：${relay.data?.relay_enabled ? '开启' : '关闭'}`} icon={KeyRound} tone="amber" loading={relay.isLoading} to="/relay-sessions" />
+        <StatCard label="远程访问会话" value={relay.data?.active_access_sessions} hint={`中继总开关：${relay.data?.relay_enabled ? '开启' : '关闭'}`} icon={KeyRound} tone="amber" loading={relay.isLoading} to="/relay-devices" />
         <StatCard label="今日请求数" value={relay.data?.usage.today_totals.requests} hint={`今日上传/下载 ${(relay.data?.usage.today_totals.upload_bytes ?? 0).toLocaleString()} / ${(relay.data?.usage.today_totals.download_bytes ?? 0).toLocaleString()} 字节`} icon={Ticket} tone="leaf" loading={relay.isLoading} to="/usage" />
       </div>
 

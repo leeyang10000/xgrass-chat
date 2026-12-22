@@ -182,6 +182,7 @@ export interface AdminAuditLog {
 
 export interface RelayOverview {
   relay_enabled: boolean
+  pilot_nodes?: string[]
   pilot_node_count: number
   online_harnesses: number
   active_streams: number
@@ -190,4 +191,11 @@ export interface RelayOverview {
   metrics: Record<string, number>
   usage: UsageSummary
   usage_meter: Record<string, unknown>
+}
+
+export interface RelaySettings {
+  enabled: boolean
+  pilot_nodes: string[]
+  updated_at: string
+  updated_by: string | null
 }

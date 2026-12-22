@@ -15,6 +15,7 @@ import type {
   RelayAccessSession,
   RelayOverview,
   RelayPolicyView,
+  RelaySettings,
   UsageSummary,
 } from './types'
 
@@ -157,6 +158,11 @@ export const api = {
     }).then((data) => data.user),
 
   relayOverview: () => request<RelayOverview>('/admin/relay/overview'),
+
+  relaySettings: () => request<RelaySettings>('/admin/relay/settings'),
+
+  setRelaySettings: (body: { enabled: boolean; pilot_nodes: string[]; reason: string }) =>
+    request<RelaySettings>('/admin/relay/settings', { method: 'PUT', body }),
 
   policies: () =>
     request<{ templates: PolicyTemplate[]; default_template_id: string | null }>(

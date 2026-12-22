@@ -190,6 +190,7 @@ pub async fn start_server_with_store(
         .map_err(|error| format!("invalid relay configuration: {error}"))?;
     let ui_dir = options.ui_dir.clone().or_else(default_ui_dir);
     let mut state = ServerState::with_relay(store, ui_dir, relay_config);
+    relay::store::hydrate_runtime_policy(&state).await?;
     if let Some(push_sender) = options.push_sender.clone() {
         state.push = push_sender;
     }
@@ -230,9 +231,10 @@ pub async fn start_server_with_store(
     let router = api::build_router(state.clone());
     let shutdown = CancellationToken::new();
 
-    // Private business ingress (Caddy -> 127.0.0.1:3101 by default). Never
-    // created when relay is disabled.
-    let (ingress_task, ingress_port) = if state.relay.config.enabled {
+    // Private business ingress (Caddy -> 127.0.0.1:3101 by default). Always
+    // bound so admin can enable relay without restarting; per-request auth
+    // still consults the live master switch.
+    let (ingress_task, ingress_port) = {
         let bind = state.relay.config.ingress_bind;
         let listener = tokio::net::TcpListener::bind(bind)
             .await
@@ -256,8 +258,6 @@ pub async fn start_server_with_store(
             }
         });
         (Some(task), Some(local.port()))
-    } else {
-        (None, None)
     };
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();

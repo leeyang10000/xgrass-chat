@@ -5,9 +5,17 @@ use std::sync::Arc;
 
 use xgrass_relay_protocol::PROTOCOL;
 
-use crate::relay::config::RelayConfig;
+use crate::relay::config::{RelayConfig, RelayRuntimePolicy};
 use crate::relay::registry::RelayRegistry;
 use crate::store::{now_utc, token_digest, ServerStore};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRuntimeSettings {
+    pub enabled: bool,
+    pub pilot_nodes: Vec<String>,
+    pub updated_at: String,
+    pub updated_by: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayRecord {
@@ -476,7 +484,7 @@ pub fn relay_view(
             status: "disabled".to_string(),
             public_origin: None,
             policy_epoch: 0,
-            reason_code: if !config.enabled || !config.pilot_allows(harness_id) {
+            reason_code: if !registry.is_enabled() || !registry.pilot_allows(harness_id) {
                 Some("remote_denied".to_string())
             } else {
                 None
@@ -484,7 +492,7 @@ pub fn relay_view(
         };
     };
     let candidate_origin = Some(config.public_origin_for_label(&record.label));
-    if !config.enabled || !config.pilot_allows(harness_id) {
+    if !registry.is_enabled() || !registry.pilot_allows(harness_id) {
         return RelayView {
             protocol: record.protocol.clone(),
             status: "disabled".to_string(),
@@ -548,12 +556,12 @@ pub fn relay_view(
 
 /// Overlay live online state onto a claimed key before API serialization.
 pub fn overlay_claimed_key(state: &crate::ServerState, key: &mut crate::store::ClaimedKey) {
-    let config = &state.relay.config;
     let base = key
         .relay_status
         .clone()
         .unwrap_or_else(|| "disabled".to_string());
-    let (status, endpoint) = if !config.enabled || !config.pilot_allows(&key.harness_id) {
+    let (status, endpoint) = if !state.relay.is_enabled() || !state.relay.pilot_allows(&key.harness_id)
+    {
         ("disabled".to_string(), None)
     } else if base != "offline" {
         (base, None)
@@ -586,6 +594,87 @@ pub fn claimed_key_base_status(record: Option<&RelayRecord>) -> String {
         Some(record) if !record.local_enabled => "disabled".to_string(),
         Some(_) => "offline".to_string(),
     }
+}
+
+fn parse_pilot_nodes_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .ok()
+        .map(|nodes| {
+            nodes
+                .into_iter()
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn load_runtime_settings(
+    store: &ServerStore,
+) -> Result<Option<RelayRuntimeSettings>, String> {
+    let row: Option<(i8, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT enabled, CONVERT(pilot_nodes USING utf8mb4), updated_at, CONVERT(updated_by USING utf8mb4) FROM relay_runtime_settings WHERE singleton = 1",
+    )
+    .fetch_optional(store.pool())
+    .await
+    .map_err(|_| "lookup relay runtime settings failed".to_string())?;
+    Ok(row.map(|(enabled, pilot_nodes, updated_at, updated_by)| {
+        RelayRuntimeSettings {
+            enabled: enabled != 0,
+            pilot_nodes: parse_pilot_nodes_json(&pilot_nodes),
+            updated_at,
+            updated_by,
+        }
+    }))
+}
+
+pub async fn save_runtime_settings(
+    store: &ServerStore,
+    enabled: bool,
+    pilot_nodes: &[String],
+    updated_by: Option<&str>,
+) -> Result<RelayRuntimeSettings, String> {
+    let now = now_utc();
+    let encoded = serde_json::to_string(pilot_nodes).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query(
+        "INSERT INTO relay_runtime_settings (singleton, enabled, pilot_nodes, updated_at, updated_by) VALUES (1, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), pilot_nodes = VALUES(pilot_nodes), updated_at = VALUES(updated_at), updated_by = VALUES(updated_by)",
+    )
+    .bind(if enabled { 1 } else { 0 })
+    .bind(&encoded)
+    .bind(&now)
+    .bind(updated_by)
+    .execute(store.pool())
+    .await
+    .map_err(|_| "save relay runtime settings failed".to_string())?;
+    Ok(RelayRuntimeSettings {
+        enabled,
+        pilot_nodes: pilot_nodes.to_vec(),
+        updated_at: now,
+        updated_by: updated_by.map(str::to_string),
+    })
+}
+
+pub async fn hydrate_runtime_policy(state: &crate::ServerState) -> Result<(), String> {
+    match load_runtime_settings(&state.store).await? {
+        Some(settings) => {
+            crate::relay::config::validate_pilot_nodes(&settings.pilot_nodes)?;
+            state.relay.apply_runtime_policy(RelayRuntimePolicy {
+                enabled: settings.enabled,
+                pilot_nodes: settings.pilot_nodes,
+            });
+        }
+        None => {
+            let policy = state.relay.runtime_policy();
+            let _ = save_runtime_settings(
+                &state.store,
+                policy.enabled,
+                &policy.pilot_nodes,
+                None,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_sync_protocol(protocol: Option<&str>) -> Result<(), String> {

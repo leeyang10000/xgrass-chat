@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { createFileRoute } from '@tanstack/react-router'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
 import { PageHeader } from '@/components/page-header'
@@ -8,6 +8,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
 import { api } from '@/lib/api'
 
 export const Route = createFileRoute('/_app/relay-devices')({
@@ -18,7 +21,13 @@ function RelayDevicesPage() {
   const [tab, setTab] = useState<'harnesses' | 'clients'>('harnesses')
   const [search, setSearch] = useState('')
   const [userId, setUserId] = useState('')
+  const [pilotDraft, setPilotDraft] = useState('')
+  const [settingsBusy, setSettingsBusy] = useState(false)
   const queryClient = useQueryClient()
+  const settings = useQuery({
+    queryKey: ['admin-relay-settings'],
+    queryFn: api.relaySettings,
+  })
 
   const harnesses = useQuery({
     queryKey: ['admin-harnesses', search],
@@ -29,11 +38,44 @@ function RelayDevicesPage() {
     queryFn: () => api.clients({ user_id: userId || undefined }),
   })
 
+  useEffect(() => {
+    if (settings.data) {
+      setPilotDraft(settings.data.pilot_nodes.join('\n'))
+    }
+  }, [settings.data])
+
   const refresh = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['admin-harnesses'] }),
       queryClient.invalidateQueries({ queryKey: ['admin-clients'] }),
+      queryClient.invalidateQueries({ queryKey: ['admin-relay-settings'] }),
+      queryClient.invalidateQueries({ queryKey: ['relay-overview'] }),
     ])
+  }
+
+  const parsePilotDraft = () =>
+    pilotDraft
+      .split(/[\n,]/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+
+  const saveSettings = async (enabled: boolean, pilot_nodes: string[], reasonPrompt: string) => {
+    const reason = window.prompt(reasonPrompt)
+    if (!reason?.trim()) return
+    setSettingsBusy(true)
+    try {
+      await api.setRelaySettings({
+        enabled,
+        pilot_nodes,
+        reason: reason.trim(),
+      })
+      toast.success('中继设置已更新')
+      await refresh()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败')
+    } finally {
+      setSettingsBusy(false)
+    }
   }
 
   const relayPolicy = async (
@@ -93,6 +135,60 @@ function RelayDevicesPage() {
   return (
     <div className="flex flex-col gap-5">
       <PageHeader title="设备管理" description="Harness 节点远程访问、归属与登录客户端安装管理。" />
+
+      <Card>
+        <CardHeader>
+          <CardTitle>中继总开关</CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <Label htmlFor="relay-master-switch">允许公网远程访问</Label>
+              <p className="mt-1 text-xs text-muted-foreground">
+                打开后，已本机授权的节点可以分配 <code>*.nodes.example.com</code> 地址，Web / 外网才能连上。关闭立即断开全部中继会话。
+              </p>
+            </div>
+            <Switch
+              id="relay-master-switch"
+              checked={Boolean(settings.data?.enabled)}
+              disabled={!settings.data || settingsBusy}
+              onCheckedChange={(next) =>
+                void saveSettings(
+                  next,
+                  parsePilotDraft(),
+                  next ? '请输入开启中继的原因' : '请输入关闭中继的原因',
+                )
+              }
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="relay-pilot-nodes">试点节点（可选）</Label>
+            <Textarea
+              id="relay-pilot-nodes"
+              value={pilotDraft}
+              disabled={settingsBusy}
+              onChange={(event) => setPilotDraft(event.target.value)}
+              placeholder="留空表示放行全部已授权节点。一行一个 harness_id。"
+            />
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!settings.data || settingsBusy}
+                onClick={() =>
+                  void saveSettings(
+                    Boolean(settings.data?.enabled),
+                    parsePilotDraft(),
+                    '请输入更新试点名单的原因',
+                  )
+                }
+              >
+                保存试点名单
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       <div className="flex flex-wrap items-center gap-2">
         <Button variant={tab === 'harnesses' ? 'default' : 'outline'} size="sm" onClick={() => setTab('harnesses')}>

@@ -453,8 +453,8 @@ export function deviceConnectErrorCopy(
         en: "This device has no usable remote address yet; for this computer, choose the row marked local, or use another connection way.",
       }
     : {
-        zh: "该设备远程访问尚未就绪。请在那台电脑的桌面端鉴权打开「允许远程访问」，或用手填直连。",
-        en: 'Remote access for this device is not ready yet. Turn on "Allow remote access" in Auth on that computer\'s desktop app, or connect directly with manual entry.',
+        zh: "Web 只能走公网中继。请在那台电脑打开「允许远程访问」，并等到「可远程访问」；若桌面端显示「服务器未授权」，需要管理员打开 Server 中继。手填仅当浏览器能直连该 HTTPS 地址时可用。",
+        en: 'Web can only use the public relay. Turn on "Allow remote access" on that computer and wait until it is ready; if the desktop shows "Server denied", an admin must enable Server relay. Manual entry works only if the browser can reach that HTTPS origin.',
       };
 }
 

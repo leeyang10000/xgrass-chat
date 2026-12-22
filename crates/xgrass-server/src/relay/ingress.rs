@@ -216,7 +216,7 @@ async fn authenticate_ingress(
     peer: SocketAddr,
 ) -> Result<IngressAuth, Response> {
     let config = &state.relay.config;
-    if !config.enabled {
+    if !state.relay.is_enabled() {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -313,7 +313,7 @@ async fn authenticate_ingress(
         || !row.local_enabled
         || row.owner_revoked
         || row.protocol.as_deref() != Some(xgrass_relay_protocol::PROTOCOL)
-        || !config.pilot_allows(&row.harness_id)
+        || !state.relay.pilot_allows(&row.harness_id)
     {
         return Err(error_response(
             StatusCode::NOT_FOUND,

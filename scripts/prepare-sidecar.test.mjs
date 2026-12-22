@@ -24,10 +24,10 @@ test("packaging config and build scripts contain no FRP download/distribution ch
   assert.ok(!/fatedier\/frp/i.test(notices), "third-party notices must reflect actual shipped artifacts");
 });
 
-test("compose control defaults relay off and only maps private loopback ingress", () => {
+test("compose control defaults relay on and only maps private loopback ingress", () => {
   const control = read("deploy/docker/compose.control.yaml");
   assert.ok(!/frps|frp/i.test(control), "compose must not define legacy FRP services or ports");
-  assert.ok(control.includes("XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-0}"));
+  assert.ok(control.includes("XGRASS_RELAY_ENABLED: ${XGRASS_RELAY_ENABLED:-1}"));
   assert.ok(control.includes('127.0.0.1:3101:3101'));
   assert.ok(control.includes('127.0.0.1:3100:3100'));
   const node = read("deploy/docker/compose.node.yaml");
