@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -31,6 +33,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.data.AppViewerState
 import com.xgrass.chat.ui.ChatScreen
 import com.xgrass.chat.ui.ConnectionScreen
+import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.PreviewScreen
@@ -76,7 +79,13 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     var connectPanelOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<Int?>(null) }
-    var previewRequest by remember { mutableStateOf<PreviewRequest?>(null) }
+    val previewStack = remember { mutableStateOf<List<PreviewRequest>>(emptyList()) }
+    val openPreview: (PreviewRequest) -> Unit = remember {
+        { request -> previewStack.value = previewStack.value + request }
+    }
+    val closePreview: () -> Unit = remember {
+        { previewStack.value = previewStack.value.dropLast(1) }
+    }
     var appsLaunchpadOpen by rememberSaveable { mutableStateOf(false) }
     var appReturnTarget by rememberSaveable { mutableStateOf("chat") }
     var appReturnGeneration by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -131,7 +140,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             connectPanelOpen = false
             settingsOpen = false
             taskId = null
-            previewRequest = null
+            previewStack.value = emptyList()
             appsLaunchpadOpen = false
             appReturnTarget = "chat"
             appReturnGeneration = null
@@ -145,7 +154,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             connectPanelOpen = false
             settingsOpen = false
             taskId = null
-            previewRequest = null
+            previewStack.value = emptyList()
             appsLaunchpadOpen = false
             appReturnTarget = "chat"
             appReturnGeneration = null
@@ -153,21 +162,22 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     }
 
     val appsUiVisible = lifecycleResumed && session != null &&
-        !connectPanelOpen && !settingsOpen && taskId == null && previewRequest == null && !appsLaunchpadOpen
+        !connectPanelOpen && !settingsOpen && taskId == null && previewStack.value.isEmpty() && !appsLaunchpadOpen
     LaunchedEffect(appsUiVisible) {
         container.appsController.setUiVisible(appsUiVisible)
     }
     val tasksActive = lifecycleResumed && appViewerOpen && !connectPanelOpen && !settingsOpen &&
-        taskId == null && previewRequest == null && !appsLaunchpadOpen
+        taskId == null && previewStack.value.isEmpty() && !appsLaunchpadOpen
 
     XgrassTheme(appearance) {
         val c = LocalXColors.current
+        CompositionLocalProvider(LocalOpenPreview provides openPreview) {
         Box(Modifier.fillMaxSize().background(c.bg)) {
             if (session == null) {
                 ConnectionScreen(container, onClose = null)
             } else {
                 val overlaysActive = connectPanelOpen || settingsOpen || taskId != null ||
-                    previewRequest != null || appsLaunchpadOpen || appViewerOpen
+                    previewStack.value.isNotEmpty() || appsLaunchpadOpen || appViewerOpen
                 ChatScreen(
                     container = container,
                     focused = !overlaysActive,
@@ -179,7 +189,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                         appsLaunchpadOpen = true
                     },
                     onOpenTask = { id -> taskId = id },
-                    onOpenPreview = { request -> previewRequest = request },
+                    onOpenPreview = openPreview,
                 )
                 if (appsLaunchpadOpen) {
                     FullScreenOverlay {
@@ -227,18 +237,20 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                             taskId = id,
                             session = session,
                             onBack = { taskId = null },
-                            onOpenPreview = { request -> previewRequest = request },
+                            onOpenPreview = openPreview,
                         )
                     }
                 }
-                previewRequest?.let { request ->
-                    FullScreenOverlay {
-                        PreviewScreen(
-                            container = container,
-                            request = request,
-                            session = session,
-                            onBack = { previewRequest = null },
-                        )
+                previewStack.value.forEachIndexed { index, request ->
+                    key(index) {
+                        FullScreenOverlay {
+                            PreviewScreen(
+                                container = container,
+                                request = request,
+                                session = session,
+                                onBack = closePreview,
+                            )
+                        }
                     }
                 }
             }
@@ -251,7 +263,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                         connectPanelOpen = false
                         settingsOpen = false
                         taskId = null
-                        previewRequest = null
+                        previewStack.value = emptyList()
                         appsLaunchpadOpen = false
                         appReturnTarget = "chat"
                         appReturnGeneration = null
@@ -274,7 +286,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                                     container.consumeNotificationTarget()
                                     settingsOpen = false
                                     taskId = null
-                                    previewRequest = null
+                                    previewStack.value = emptyList()
                                     appsLaunchpadOpen = false
                                     appReturnTarget = "chat"
                                     appReturnGeneration = null
@@ -292,6 +304,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                     )
                 }
             }
+        }
         }
     }
 }

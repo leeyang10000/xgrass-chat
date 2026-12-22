@@ -1,5 +1,6 @@
 package com.xgrass.chat.ui
 
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -14,12 +15,18 @@ import android.graphics.drawable.Drawable
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
+import android.os.Message
 import android.os.ParcelFileDescriptor
-import android.text.Html
-import android.text.Spanned
 import android.util.Base64
+import android.webkit.GeolocationPermissions
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.ImageView
-import android.widget.TextView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,7 +83,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -95,7 +101,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
-import androidx.core.text.HtmlCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -112,6 +117,7 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.HarnessError
 import com.xgrass.chat.data.Json
 import com.xgrass.chat.data.PreparedPreview
+import com.xgrass.chat.data.PreviewRepository
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.arr
@@ -124,6 +130,7 @@ import com.xgrass.chat.domain.ParsedDocx
 import com.xgrass.chat.domain.ParsedPptx
 import com.xgrass.chat.domain.ParsedXlsx
 import com.xgrass.chat.domain.PreviewKindClassifier
+import com.xgrass.chat.domain.PreviewSandbox
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.MarkdownText
 import com.xgrass.chat.ui.components.NoticeBanner
@@ -135,6 +142,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
@@ -1088,13 +1096,20 @@ private fun renderPdfPage(holder: PdfHolder, index: Int, targetWidth: Int, lowRa
 private fun TextPreview(prepared: PreparedPreview) {
     val c = LocalXColors.current
     val name = prepared.displayName
-    val content = prepared.inlineText.orEmpty()
+    val fullContent = prepared.inlineText.orEmpty()
     val markdown = PreviewKindClassifier.isMarkdown(name)
     val html = PreviewKindClassifier.isHtml(name)
-    val dualMode = markdown || html
+    val svg = PreviewKindClassifier.isSvg(name)
+    val dualMode = markdown || html || svg
     var mode by remember(prepared) { mutableStateOf(if (dualMode) "preview" else "source") }
+    // HTML/SVG previews get the whole document; the source tab stays capped.
+    val sourceContent = if (fullContent.length > PreviewRepository.MAX_TEXT_CHARS) {
+        fullContent.substring(0, PreviewRepository.MAX_TEXT_CHARS)
+    } else {
+        fullContent
+    }
     Column(Modifier.fillMaxSize()) {
-        if (prepared.truncatedText) {
+        if (prepared.truncatedText && (mode == "source" || !(html || svg))) {
             NoticeBanner("内容过长，仅展示前 40,000 个字符；另存会保留原始文件。", Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         }
         if (dualMode) {
@@ -1107,19 +1122,21 @@ private fun TextPreview(prepared: PreparedPreview) {
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (dualMode && mode == "preview") {
-                val vScroll = rememberScrollState()
-                Column(Modifier.fillMaxSize().verticalScroll(vScroll).padding(12.dp)) {
-                    if (markdown) {
-                        MarkdownText(content)
-                    } else {
-                        HtmlStaticPreview(content)
+                when {
+                    markdown -> {
+                        val vScroll = rememberScrollState()
+                        Column(Modifier.fillMaxSize().verticalScroll(vScroll).padding(12.dp)) {
+                            MarkdownText(PreviewSandbox.stripFrontmatter(fullContent))
+                        }
                     }
+                    html -> SandboxHtmlPreview(fullContent, allowScripts = true)
+                    svg -> SandboxHtmlPreview(fullContent, allowScripts = false)
                 }
             } else {
                 val hScroll = rememberScrollState()
                 val vScroll = rememberScrollState()
-                val highlighted = remember(content, name, c.dark) {
-                    highlightCode(content, PreviewKindClassifier.extensionOf(name), c)
+                val highlighted = remember(sourceContent, name, c.dark) {
+                    highlightCode(sourceContent, PreviewKindClassifier.extensionOf(name), c)
                 }
                 SelectionContainer {
                     Box(Modifier.fillMaxSize().verticalScroll(vScroll).horizontalScroll(hScroll).padding(12.dp)) {
@@ -1138,45 +1155,124 @@ private fun TextPreview(prepared: PreparedPreview) {
     }
 }
 
+/**
+ * Isolated WebView used for HTML documents (scripts on) and embedded SVG
+ * fences (scripts off). It is never attached to AndroidAppViewHost, uses the
+ * fixed invalid origin, blocks all network navigation/requests, and clears
+ * the document with `about:blank` before destruction.
+ */
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun HtmlStaticPreview(html: String) {
-    val c = LocalXColors.current
-    val scale = MaterialTheme.typography.bodyMedium.fontSize.value / 14f
-    val sanitized = remember(html) { sanitizeHtml(html) }
-    val spanned: Spanned = remember(sanitized) {
-        HtmlCompat.fromHtml(sanitized, HtmlCompat.FROM_HTML_MODE_LEGACY)
+private fun SandboxHtmlPreview(html: String, allowScripts: Boolean) {
+    val holder = remember { SandboxWebViewHolder() }
+    DisposableEffect(holder) {
+        onDispose { holder.destroy() }
     }
     AndroidView(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
-            TextView(ctx).apply {
-                setTextIsSelectable(true)
-                setTextColor(c.text.toArgb())
-                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f * scale)
-                setLineSpacing(0f, 1.25f)
-                text = spanned
+            val webView = SandboxWebView(ctx).apply {
+                settings.javaScriptEnabled = allowScripts
+                settings.domStorageEnabled = false
+                @Suppress("DEPRECATION")
+                settings.databaseEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.javaScriptCanOpenWindowsAutomatically = false
+                settings.setSupportMultipleWindows(true)
+                settings.setGeolocationEnabled(false)
+                settings.blockNetworkLoads = true
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.mediaPlaybackRequiresUserGesture = true
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView,
+                        request: WebResourceRequest,
+                    ): WebResourceResponse? {
+                        val url = request.url?.toString().orEmpty()
+                        return if (PreviewSandbox.isAllowedUrl(url)) null else blockedResourceResponse()
+                    }
+
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView,
+                        request: WebResourceRequest,
+                    ): Boolean = PreviewSandbox.isBlockedUrl(request.url?.toString())
+                }
+                webChromeClient = object : WebChromeClient() {
+                    override fun onCreateWindow(
+                        view: WebView,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message,
+                    ): Boolean = false
+
+                    override fun onGeolocationPermissionsShowPrompt(
+                        origin: String,
+                        callback: GeolocationPermissions.Callback,
+                    ) {
+                        callback.invoke(origin, false, false)
+                    }
+
+                    override fun onShowFileChooser(
+                        webView: WebView,
+                        filePathCallback: ValueCallback<Array<Uri>>,
+                        fileChooserParams: FileChooserParams,
+                    ): Boolean {
+                        filePathCallback.onReceiveValue(null)
+                        return true
+                    }
+                }
+                setDownloadListener { _, _, _, _, _ -> }
             }
+            holder.view = webView
+            webView
         },
-        update = { tv ->
-            tv.setTextColor(c.text.toArgb())
-            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f * scale)
-            tv.text = spanned
+        update = { webView ->
+            webView.settings.javaScriptEnabled = allowScripts
+            val processed = if (allowScripts) PreviewSandbox.withStorageShim(html) else html
+            val key = "${if (allowScripts) "html" else "svg"}:$processed"
+            if (webView.loadedKey != key) {
+                webView.loadedKey = key
+                webView.loadDataWithBaseURL(
+                    PreviewSandbox.BASE_URL,
+                    processed,
+                    "text/html",
+                    "utf-8",
+                    null,
+                )
+            }
         },
     )
 }
 
-private fun sanitizeHtml(html: String): String {
-    var text = html
-    val blockedTags = listOf("script", "style", "noscript", "iframe", "object", "embed", "form", "input", "textarea", "button", "select", "link", "meta", "base")
-    for (tag in blockedTags) {
-        text = text.replace(Regex("(?is)<$tag\\b[^>]*>.*?</$tag>"), "")
-        text = text.replace(Regex("(?is)<$tag\\b[^>]*/?>"), "")
-    }
-    text = text.replace(Regex("(?is)<!--.*?-->"), "")
-    text = text.replace(Regex("(?i)\\son\\w+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)"), "")
-    text = text.replace(Regex("(?i)(href|src)\\s*=\\s*(\"[^\"]*\"|'[^']*')"), "")
-    return text
+private class SandboxWebView(context: Context) : WebView(context) {
+    var loadedKey: String? = null
 }
+
+private class SandboxWebViewHolder {
+    var view: WebView? = null
+
+    fun destroy() {
+        val webView = view ?: return
+        view = null
+        runCatching { webView.stopLoading() }
+        runCatching { webView.loadUrl("about:blank") }
+        runCatching { webView.removeAllViews() }
+        runCatching { (webView.parent as? android.view.ViewGroup)?.removeView(webView) }
+        runCatching { webView.destroy() }
+    }
+}
+
+private fun blockedResourceResponse(): WebResourceResponse =
+    WebResourceResponse(
+        "text/plain",
+        "utf-8",
+        403,
+        "Blocked",
+        emptyMap<String, String>(),
+        ByteArrayInputStream(ByteArray(0)),
+    )
 
 private val KEYWORDS = mapOf(
     "kotlin" to setOf("package", "import", "fun", "val", "var", "class", "object", "interface", "data", "sealed", "enum", "when", "if", "else", "for", "while", "return", "null", "true", "false", "is", "in", "as", "override", "private", "public", "internal", "suspend", "try", "catch", "finally", "throw", "this", "super", "companion"),

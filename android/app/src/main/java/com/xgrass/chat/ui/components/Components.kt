@@ -62,8 +62,10 @@ import com.xgrass.chat.data.str
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.ui.CenteredGlyph
 import com.xgrass.chat.ui.DividerLine
+import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.Pill
+import com.xgrass.chat.XgrassApplication
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.XSwitch
 import com.xgrass.chat.ui.XTextField
@@ -75,12 +77,24 @@ import io.noties.markwon.ext.tasklist.TaskListPlugin
 @Composable
 fun rememberMarkwon(): Markwon {
     val context = LocalContext.current
-    return remember {
-        Markwon.builder(context)
+    val nodeManager = remember {
+        (context.applicationContext as? XgrassApplication)?.container?.nodeManager
+    }
+    val openPreview = LocalOpenPreview.current
+    return remember(nodeManager, openPreview) {
+        val builder = Markwon.builder(context)
             .usePlugin(StrikethroughPlugin.create())
             .usePlugin(TablePlugin.create(context))
             .usePlugin(TaskListPlugin.create(context))
-            .build()
+        if (nodeManager != null) {
+            for (plugin in MarkdownImages.plugins(nodeManager)) {
+                builder.usePlugin(plugin)
+            }
+        }
+        // After ImagesPlugin so the Image visitor keeps the drawable spans
+        // and wraps them with the click-to-preview handler.
+        builder.usePlugin(MarkdownPreviewPlugin(openPreview))
+        builder.build()
     }
 }
 

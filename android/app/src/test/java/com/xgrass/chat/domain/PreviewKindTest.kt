@@ -70,6 +70,24 @@ class PreviewKindTest {
     }
 
     @Test
+    fun fencePreviewNameMapsFenceLabelsToPreviewFileNames() {
+        assertEquals("preview.html", PreviewKindClassifier.fencePreviewName("html"))
+        assertEquals("preview.js", PreviewKindClassifier.fencePreviewName("javascript"))
+        assertEquals("preview.ts", PreviewKindClassifier.fencePreviewName("TS"))
+        assertEquals("preview.py", PreviewKindClassifier.fencePreviewName("python"))
+        assertEquals("preview.md", PreviewKindClassifier.fencePreviewName("md"))
+        assertEquals("preview.svg", PreviewKindClassifier.fencePreviewName("svg"))
+        assertEquals("preview.json", PreviewKindClassifier.fencePreviewName("json"))
+        assertEquals("preview.txt", PreviewKindClassifier.fencePreviewName(null))
+        assertEquals("preview.txt", PreviewKindClassifier.fencePreviewName(""))
+        assertEquals("preview.txt", PreviewKindClassifier.fencePreviewName("not-a-lang"))
+        assertTrue(PreviewKindClassifier.isHtmlPreviewLang("html"))
+        assertTrue(PreviewKindClassifier.isHtmlPreviewLang("HTM"))
+        assertFalse(PreviewKindClassifier.isHtmlPreviewLang("markdown"))
+        assertFalse(PreviewKindClassifier.isHtmlPreviewLang(null))
+    }
+
+    @Test
     fun imageExtensionIgnoresQueryAndFragments() {
         assertTrue(PreviewKindClassifier.hasImageExtension("/Users/me/photo.webp?size=2"))
         assertTrue(PreviewKindClassifier.hasImageExtension("/Users/me/shot.png#frag"))

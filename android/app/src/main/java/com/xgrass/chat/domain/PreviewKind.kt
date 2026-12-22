@@ -5,6 +5,8 @@ object PreviewKindClassifier {
     val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico")
     val AUDIO_EXTENSIONS = setOf("mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "weba", "mid", "midi")
     val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "3gp")
+    val HTML_PREVIEW_EXTENSIONS = setOf("html", "htm")
+    val SVG_PREVIEW_EXTENSIONS = setOf("svg")
     val TEXT_EXTENSIONS = setOf(
         "txt", "text", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "xml",
         "csv", "tsv", "log", "ini", "conf", "cfg", "env", "html", "htm", "css",
@@ -84,4 +86,49 @@ object PreviewKindClassifier {
     fun isMarkdown(name: String): Boolean = extensionOf(name).let { it == "md" || it == "markdown" }
     fun isHtml(name: String): Boolean = extensionOf(name).let { it == "html" || it == "htm" }
     fun isSvg(name: String): Boolean = extensionOf(name) == "svg"
+
+    /** Fence labels that are not themselves a text / SVG / HTML extension. */
+    val FENCE_LANG_TO_EXT: Map<String, String> = mapOf(
+        "javascript" to "js",
+        "typescript" to "ts",
+        "python" to "py",
+        "ruby" to "rb",
+        "rust" to "rs",
+        "csharp" to "cs",
+        "c++" to "cpp",
+        "markdown" to "md",
+        "shell" to "sh",
+        "shellscript" to "sh",
+        "bash" to "sh",
+        "zsh" to "sh",
+        "powershell" to "ps1",
+        "ps" to "ps1",
+        "batch" to "bat",
+        "make" to "makefile",
+        "makefile" to "makefile",
+        "kotlin" to "kt",
+        "plaintext" to "txt",
+        "text" to "txt",
+        "console" to "txt",
+        "output" to "txt",
+        "svg" to "svg",
+    )
+
+    /** Whether a fence info string denotes an HTML page that can be previewed. */
+    fun isHtmlPreviewLang(lang: String?): Boolean =
+        lang != null && HTML_PREVIEW_EXTENSIONS.contains(lang.trim().lowercase())
+
+    /**
+     * Filename shown by the code-block preview for a markdown fence. Always a
+     * text (or SVG) extension so embedded content is not classified as binary.
+     */
+    fun fencePreviewName(lang: String?): String {
+        val key = lang?.trim()?.lowercase().orEmpty()
+        if (key.isEmpty()) return "preview.txt"
+        FENCE_LANG_TO_EXT[key]?.let { return "preview.$it" }
+        if (TEXT_EXTENSIONS.contains(key) || SVG_PREVIEW_EXTENSIONS.contains(key) || HTML_PREVIEW_EXTENSIONS.contains(key)) {
+            return "preview.$key"
+        }
+        return "preview.txt"
+    }
 }

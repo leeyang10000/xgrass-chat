@@ -19,8 +19,12 @@ import kotlin.coroutines.resume
  * Android implementation of the controller's WebView/cookie port. The WebView
  * itself is created and owned by Compose; this class only tracks the current
  * instance for ordered destruction and performs CookieManager/storage work on
- * the main thread. Apps are the only WebView consumer in the process, so
- * clearing all cookies/site storage on close is safe.
+ * the main thread.
+ *
+ * File-preview HTML/SVG uses a separate isolated WebView that is never
+ * attached here. Cookie/storage wipe on app close is process-wide; preview
+ * pages load from a non-resolvable origin with network blocked, so they do
+ * not share node cookies.
  */
 class AndroidAppViewHost(private val appContext: Context) : AppViewHost {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -77,7 +81,7 @@ class AndroidAppViewHost(private val appContext: Context) : AppViewHost {
                 db.clearHttpAuthUsernamePassword()
             }
             runCatching { WebView.clearClientCertPreferences(null) }
-            // Clear WebView HTTP cache as well (Apps exclusively own WebView).
+            // Clear WebView HTTP cache (Apps viewer; preview WebViews never network).
             runCatching {
                 val probe = WebView(appContext)
                 try {

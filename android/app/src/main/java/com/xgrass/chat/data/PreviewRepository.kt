@@ -151,13 +151,16 @@ class PreviewRepository private constructor(
     }
 
     private fun prepareInline(name: String, text: String, mime: String): PreparedPreview {
-        val limit = MAX_TEXT_CHARS
-        val truncated = text.length > limit
+        // A Markdown fence named `preview.svg` is source text rendered in the
+        // sandboxed SVG viewer, never an attachment image.
+        val kind = if (PreviewKindClassifier.isSvg(name)) "text" else PreviewKindClassifier.previewKind(name, mime)
+        val truncated = text.length > MAX_TEXT_CHARS
+        val keepFull = PreviewKindClassifier.isHtml(name) || PreviewKindClassifier.isSvg(name)
         return PreparedPreview(
             displayName = name,
-            kind = PreviewKindClassifier.previewKind(name, mime),
+            kind = kind,
             mime = mime,
-            inlineText = if (truncated) text.substring(0, limit) else text,
+            inlineText = if (keepFull || !truncated) text else text.substring(0, MAX_TEXT_CHARS),
             size = text.toByteArray().size.toLong(),
             truncatedText = truncated,
         )
@@ -404,6 +407,16 @@ class PreviewRepository private constructor(
         sourcePath: String?,
     ): PreparedPreview {
         if (kind == "text") {
+            // HTML/SVG previews need the whole document (a cut inside <script>
+            // aborts rendering); only the source/save limit is 40k chars.
+            val keepFull = PreviewKindClassifier.isHtml(name) || PreviewKindClassifier.isSvg(name)
+            if (keepFull) {
+                val raw = file.readText(Charsets.UTF_8)
+                return PreparedPreview(
+                    displayName = name, kind = kind, mime = mime, file = file, inlineText = raw,
+                    size = size, truncatedText = raw.length > MAX_TEXT_CHARS, sourcePath = sourcePath,
+                )
+            }
             val raw = readTextLimited(file, MAX_TEXT_CHARS * 4)
             val text = if (raw.length > MAX_TEXT_CHARS) raw.substring(0, MAX_TEXT_CHARS) else raw
             return PreparedPreview(

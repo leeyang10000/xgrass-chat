@@ -117,4 +117,73 @@ class PreviewRepositoryTest {
             manager.disconnect()
         }
     }
+
+    @Test
+    fun prepareInlineSvgIsTextAndHtmlKeepsFullPreviewText() = runBlocking {
+        val (repository, manager) = repository()
+        try {
+            val svg = repository.prepare(
+                PreviewSource.InlineText("preview.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>", "image/svg+xml")
+            )
+            assertEquals("text", svg.kind)
+            assertTrue(svg.inlineText!!.startsWith("<svg"))
+
+            val marker = "<!--tail-marker-->"
+            val bigHtml = "<!doctype html><html><body>" + "x".repeat(PreviewRepository.MAX_TEXT_CHARS + 1000) + marker + "</body></html>"
+            val html = repository.prepare(
+                PreviewSource.InlineText("preview.html", bigHtml, "text/plain")
+            )
+            assertEquals("text", html.kind)
+            assertTrue(html.truncatedText)
+            assertEquals(bigHtml.length, html.inlineText!!.length)
+            assertTrue(html.inlineText!!.endsWith("</body></html>"))
+
+            val md = repository.prepare(
+                PreviewSource.InlineText("preview.md", "y".repeat(PreviewRepository.MAX_TEXT_CHARS + 100), "text/markdown")
+            )
+            assertEquals("text", md.kind)
+            assertTrue(md.truncatedText)
+            assertEquals(PreviewRepository.MAX_TEXT_CHARS, md.inlineText!!.length)
+        } finally {
+            manager.disconnect()
+        }
+    }
+
+    @Test
+    fun attachmentSvgStaysImageWhileNodeHtmlPreviewIsFull() = runBlocking {
+        val (repository, manager) = repository()
+        try {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "image/svg+xml")
+                    .setBody("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            )
+            val svg = repository.prepare(
+                PreviewSource.NodeFile(path = "C:\\uploads\\icon.svg", name = "icon.svg")
+            )
+            assertEquals("image", svg.kind)
+            assertNotNull(svg.file)
+            assertNull(svg.inlineText)
+            server.takeRequest()
+
+            val marker = "tail-marker"
+            val bigHtml = "<html><body>" + "z".repeat(PreviewRepository.MAX_TEXT_CHARS + 500) + marker + "</body></html>"
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/html")
+                    .setBody(bigHtml)
+            )
+            val html = repository.prepare(
+                PreviewSource.NodeFile(path = "C:\\uploads\\page.html", name = "page.html")
+            )
+            assertEquals("text", html.kind)
+            assertTrue(html.truncatedText)
+            assertEquals(bigHtml.length, html.inlineText!!.length)
+            assertTrue(html.inlineText!!.contains(marker))
+        } finally {
+            manager.disconnect()
+        }
+    }
 }
