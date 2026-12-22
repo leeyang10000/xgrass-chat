@@ -34,6 +34,22 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
+fn html_no_store(response: Response) -> Response {
+    let html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let media = value.split(';').next().unwrap_or(value).trim();
+            media.eq_ignore_ascii_case("text/html")
+        });
+    if html {
+        no_store(response)
+    } else {
+        response
+    }
+}
+
 fn json_no_store(value: Value) -> Response {
     no_store((StatusCode::OK, Json(value)).into_response())
 }
@@ -225,7 +241,7 @@ async fn serve_spa(State(state): State<ServerState>, request: Request) -> Respon
         let index = admin_dir.join("index.html");
         let service = ServeDir::new(&admin_dir).fallback(ServeFile::new(index));
         return match service.oneshot(request).await {
-            Ok(response) => response.into_response(),
+            Ok(response) => html_no_store(response.into_response()),
             Err(error) => error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "static_error",
@@ -246,7 +262,7 @@ async fn serve_spa(State(state): State<ServerState>, request: Request) -> Respon
     let index = ui_dir.join("index.html");
     let service = ServeDir::new(&ui_dir).fallback(ServeFile::new(index));
     match service.oneshot(request).await {
-        Ok(response) => response.into_response(),
+        Ok(response) => html_no_store(response.into_response()),
         Err(error) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "static_error",
@@ -2383,5 +2399,28 @@ mod tests {
         );
         let too_large = vec![b' '; MAX_NOTIFY_BODY_BYTES + 1];
         assert!(parse_strict_body::<NotifyRequest>(&too_large, MAX_NOTIFY_BODY_BYTES).is_err());
+    }
+
+    #[test]
+    fn html_spa_responses_are_not_stored() {
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = html_no_store(response);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+    }
+
+    #[test]
+    fn hashed_js_assets_keep_existing_cache_headers() {
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "text/javascript")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = html_no_store(response);
+        assert!(response.headers().get(header::CACHE_CONTROL).is_none());
     }
 }

@@ -43,6 +43,7 @@ jobs:
       server_digest: ${{ steps.build_server.outputs.digest }}
       server_ref: ${{ steps.validate.outputs.server_ref }}
       image_tag: ${{ steps.validate.outputs.tag }}
+      sha7: ${{ steps.validate.outputs.sha7 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,6 +60,7 @@ jobs:
           [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid tag" >&2; exit 1; }
           sha7="${GITHUB_SHA:0:7}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha7=$sha7" >> "$GITHUB_OUTPUT"
           echo "server_ref=${IMAGE_PREFIX}/xgrass-chat-server:${tag}" >> "$GITHUB_OUTPUT"
           echo "server_sha_ref=${IMAGE_PREFIX}/xgrass-chat-server:sha-${sha7}" >> "$GITHUB_OUTPUT"
 
@@ -127,17 +129,20 @@ jobs:
         env:
           SERVER_TAG: ${{ needs.publish.outputs.image_tag }}
           SERVER_DIGEST: ${{ needs.publish.outputs.server_digest }}
+          SERVER_SHA7: ${{ needs.publish.outputs.sha7 }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           password: ${{ secrets.DEPLOY_PASSWORD }}
           fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
-          envs: SERVER_TAG,SERVER_DIGEST
+          envs: SERVER_TAG,SERVER_DIGEST,SERVER_SHA7
           script: |
             set -euo pipefail
             cd /root/xgrass-chat
             test -f .env.control
             test -f .env.release
+            test -n "${SERVER_DIGEST:-}" && [[ "$SERVER_DIGEST" == sha256:* ]]
+            test -n "${SERVER_SHA7:-}" && [[ "$SERVER_SHA7" =~ ^[a-f0-9]{7}$ ]]
             # Stage templates without overwriting tracked live env/caddy files.
             mkdir -p .backup
             ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -147,16 +152,42 @@ jobs:
             install -m 0644 .deploy-staging/compose.acr.yaml compose.acr.yaml
             install -m 0644 .deploy-staging/env.control.example env.control.example
             install -m 0644 .deploy-staging/env.node.example env.node.example
+            # Compose pulls ${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}. The
+            # previous pin stayed on the host, so publish of :latest or a new
+            # sha-* never replaced the running SPA. Pin to the image just built.
+            pin_tag="sha-${SERVER_SHA7}"
+            awk -v tag="$pin_tag" '
+              BEGIN { done=0 }
+              $0 ~ /^IMAGE_TAG=/ {
+                print "IMAGE_TAG=" tag
+                done=1
+                next
+              }
+              { print }
+              END { if (!done) print "IMAGE_TAG=" tag }
+            ' .env.release > ".backup/env.release.${ts}.pin"
+            chmod --reference=.env.release ".backup/env.release.${ts}.pin"
+            cp .env.release ".backup/env.release.${ts}"
+            mv ".backup/env.release.${ts}.pin" .env.release
             set -a; . ./.env.release; set +a
-            test -n "${IMAGE_PREFIX:-}" && test -n "${IMAGE_TAG:-}"
+            test -n "${IMAGE_PREFIX:-}" && test "$IMAGE_TAG" = "$pin_tag"
             docker compose --env-file .env.control --env-file .env.release \
               -f compose.control.yaml -f compose.acr.yaml config -q
-            # Pull only server; MySQL and shared Caddy are never recreated here.
+            # Pull the digest just published, then name it for compose.
+            docker pull "${IMAGE_PREFIX}/xgrass-chat-server@${SERVER_DIGEST}"
+            docker tag "${IMAGE_PREFIX}/xgrass-chat-server@${SERVER_DIGEST}" \
+              "${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}"
+            if [ -n "${SERVER_TAG:-}" ] && [ "$SERVER_TAG" != "$IMAGE_TAG" ]; then
+              docker tag "${IMAGE_PREFIX}/xgrass-chat-server@${SERVER_DIGEST}" \
+                "${IMAGE_PREFIX}/xgrass-chat-server:${SERVER_TAG}"
+            fi
             docker compose --env-file .env.control --env-file .env.release \
-              -f compose.control.yaml -f compose.acr.yaml pull server
-            docker compose --env-file .env.control --env-file .env.release \
-              -f compose.control.yaml -f compose.acr.yaml up -d --no-deps --wait --wait-timeout 120 server
+              -f compose.control.yaml -f compose.acr.yaml up -d --no-deps --force-recreate --wait --wait-timeout 120 server
             cid="$(docker compose --env-file .env.control --env-file .env.release -f compose.control.yaml -f compose.acr.yaml ps -q server)"
             test -n "$cid"
             docker exec "$cid" curl -fsS http://127.0.0.1:3100/health | grep -q '"ok":true'
-            echo "deployed server tag=$SERVER_TAG digest=$SERVER_DIGEST (relay authorization unchanged)"
+            image_id="$(docker inspect -f '{{.Image}}' "$cid")"
+            docker inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" \
+              | grep -F "@${SERVER_DIGEST}" >/dev/null
+            docker exec "$cid" sh -c 'grep -q "选择其他连接方式" /app/ui/assets/*.js'
+            echo "deployed server tag=$IMAGE_TAG digest=$SERVER_DIGEST (relay authorization unchanged)"
