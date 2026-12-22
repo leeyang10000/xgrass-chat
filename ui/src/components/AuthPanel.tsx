@@ -4,9 +4,6 @@ import { createPortal } from "react-dom";
 import {
   Check,
   Copy,
-  Eye,
-  EyeOff,
-  KeyRound,
   LoaderCircle,
   LogIn,
   Pencil,
@@ -42,8 +39,7 @@ const FALLBACK_HARNESS_NAME = "Xgrass Node";
 type AuthDialog =
   | { kind: "add-key" }
   | { kind: "rename-key"; key: NodeKeyMeta }
-  | { kind: "delete-key"; key: NodeKeyMeta }
-  | { kind: "claim" };
+  | { kind: "delete-key"; key: NodeKeyMeta };
 
 export function AuthPanel({
   session,
@@ -93,12 +89,6 @@ export function AuthPanel({
   const [nameBusy, setNameBusy] = useState(false);
   const nameBusyRef = useRef(false);
 
-  // Server claim state.
-  const [claimInput, setClaimInput] = useState("");
-  const [showClaim, setShowClaim] = useState(false);
-  const [claimBusy, setClaimBusy] = useState(false);
-  const [claimError, setClaimError] = useState<string | null>(null);
-
   const loadGeneration = useRef(0);
   const identityRef = useRef(identityKey);
   identityRef.current = identityKey;
@@ -123,10 +113,6 @@ export function AuthPanel({
     setCopiedId(null);
     setDialog(null);
     setDialogError(null);
-    setClaimInput("");
-    setShowClaim(false);
-    setClaimError(null);
-    setClaimBusy(false);
     setKeyBusy(false);
     setRelayBusy(false);
     setNameDraft("");
@@ -205,15 +191,12 @@ export function AuthPanel({
   };
 
   const closeDialog = () => {
-    if (keyBusy || claimBusy) return;
+    if (keyBusy) return;
     setDialog(null);
     setDialogError(null);
     setCreatedToken(null);
     setNewKeyName("");
     setRenameValue("");
-    setClaimInput("");
-    setShowClaim(false);
-    setClaimError(null);
   };
 
   const openAddDialog = () => {
@@ -232,14 +215,6 @@ export function AuthPanel({
   const openDeleteDialog = (key: NodeKeyMeta) => {
     setDialogError(null);
     setDialog({ kind: "delete-key", key });
-  };
-
-  const openClaimDialog = () => {
-    setClaimInput("");
-    setShowClaim(false);
-    setClaimError(null);
-    setDialogError(null);
-    setDialog({ kind: "claim" });
   };
 
   const commitName = async () => {
@@ -444,30 +419,6 @@ export function AuthPanel({
     } finally {
       setRelayBusy(false);
     }
-  };
-
-  const submitClaim = async () => {
-    if (claimBusy) return;
-    const startIdentity = identityRef.current;
-    setClaimBusy(true);
-    setClaimError(null);
-    const error = await session.claimKey(claimInput);
-    if (!sameIdentity(startIdentity)) return;
-    setClaimBusy(false);
-    if (error) {
-      setClaimError(error);
-      return;
-    }
-    setClaimInput("");
-    setShowClaim(false);
-    setDialog(null);
-    setDialogError(null);
-    toast.success(
-      L(
-        "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。",
-        "Key claimed and the account device list refreshed; the current chat connection was not switched.",
-      ),
-    );
   };
 
   const relayStatusText = (
@@ -736,63 +687,6 @@ export function AuthPanel({
     );
   })();
 
-  const claimDialog =
-    dialog?.kind === "claim"
-      ? renderDialog(
-          L("认领节点 API Key", "Claim node API key"),
-          <>
-            <label className="connection-field">
-              <span>{L("节点 key（xg_…）", "Node key (xg_…)")}</span>
-              <div className="connection-input-wrap">
-                <KeyRound className="connection-input-icon" size={16} />
-                <input
-                  className="connection-input"
-                  aria-label={L("认领节点 key", "Claim node key")}
-                  type={showClaim ? "text" : "password"}
-                  value={claimInput}
-                  onChange={(event) => setClaimInput(event.target.value)}
-                  placeholder={L("粘贴节点 key（xg_…）", "Paste node key (xg_…)")}
-                  autoComplete="off"
-                  autoFocus
-                  disabled={claimBusy}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void submitClaim();
-                  }}
-                />
-                <button
-                  type="button"
-                  className="connection-reveal"
-                  onClick={() => setShowClaim((value) => !value)}
-                  aria-label={showClaim ? L("隐藏 key", "Hide key") : L("显示 key", "Show key")}
-                >
-                  {showClaim ? <EyeOff size={16} /> : <Eye size={16} />}
-                </button>
-              </div>
-            </label>
-            {claimError ? <div className="connection-error">{claimError}</div> : null}
-          </>,
-          <>
-            <button
-              type="button"
-              className="connection-secondary"
-              disabled={claimBusy}
-              onClick={() => closeDialog()}
-            >
-              {L("取消", "Cancel")}
-            </button>
-            <button
-              type="button"
-              className="connection-primary"
-              disabled={claimBusy || !claimInput.trim()}
-              onClick={() => void submitClaim()}
-            >
-              {claimBusy ? <LoaderCircle size={14} className="connection-spin" /> : null}
-              {L("认领", "Claim")}
-            </button>
-          </>,
-        )
-      : null;
-
   const relaySummary = relayStatus
     ? [
         relayStatus.enabled ? L("已开启", "On") : L("已关闭", "Off"),
@@ -805,7 +699,6 @@ export function AuthPanel({
             ]
           : []),
         ...(relayStatus.managed_by_env ? [L("环境管理", "Managed by env")] : []),
-        ...(relayStatus.public_origin ? [relayStatus.public_origin] : []),
       ].join(" · ")
     : L("暂无法获取远程访问状态", "Remote access status unavailable");
 
@@ -877,12 +770,6 @@ export function AuthPanel({
                   {L("保存", "Save")}
                 </button>
               </div>
-              <p className="settings-hint">
-                {L(
-                  "绑定设备时用来确认这台电脑",
-                  "Used to confirm this computer when binding a device",
-                )}
-              </p>
             </>
           )}
         </section>
@@ -1045,13 +932,6 @@ export function AuthPanel({
                     className={sessionState.keysLoading ? "connection-spin" : undefined}
                   />
                 </button>
-                <button
-                  type="button"
-                  className="settings-cancel auth-add-button"
-                  onClick={openClaimDialog}
-                >
-                  <Plus size={13} /> {L("添加", "Add")}
-                </button>
               </div>
             ) : null}
           </div>
@@ -1059,8 +939,8 @@ export function AuthPanel({
             <>
               <p className="settings-hint">
                 {L(
-                  "登录 Server 账号后可在此认领节点 Key。",
-                  "Sign in to a Server account to claim a node key here.",
+                  "登录 Server 账号后可查看账号设备。",
+                  "Sign in to a Server account to see account devices.",
                 )}
               </p>
               <div>
@@ -1128,12 +1008,6 @@ export function AuthPanel({
                   ) : null}
                 </tbody>
               </table>
-              <p className="settings-hint">
-                {L(
-                  "连接设备或撤销远程访问请前往连接面板。",
-                  "Switch devices or revoke remote access from the connection panel.",
-                )}
-              </p>
             </>
           )}
         </section>
@@ -1141,7 +1015,6 @@ export function AuthPanel({
       {addKeyDialog}
       {renameDialog}
       {deleteDialog}
-      {claimDialog}
     </>
   );
 }
