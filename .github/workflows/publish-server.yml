@@ -105,28 +105,19 @@ jobs:
   deploy:
     needs: publish
     if: ${{ inputs.deploy }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, windows]
     environment: production
     timeout-minutes: 30
     steps:
+      - name: Prefer Git Bash over WSL
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Upload non-secret compose templates and env examples
-        uses: appleboy/scp-action@v1
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          password: ${{ secrets.DEPLOY_PASSWORD }}
-          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
-          source: "deploy/docker/compose.control.yaml,deploy/docker/compose.acr.yaml,deploy/docker/env.control.example,deploy/docker/env.node.example,deploy/docker/compose.node.yaml,deploy/docker/compose.node.lan.yaml"
-          target: /root/xgrass-chat/.deploy-staging
-          strip_components: 2
-          overwrite: true
-
-      - name: Deploy server container only
-        uses: appleboy/ssh-action@v1
+      - name: Stage templates and deploy server container only
+        uses: ./.github/actions/deploy-ssh
         env:
           SERVER_TAG: ${{ needs.publish.outputs.image_tag }}
           SERVER_DIGEST: ${{ needs.publish.outputs.server_digest }}
@@ -136,6 +127,7 @@ jobs:
           username: ${{ secrets.DEPLOY_USER }}
           password: ${{ secrets.DEPLOY_PASSWORD }}
           fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          stage_templates: 'true'
           envs: SERVER_TAG,SERVER_DIGEST,SERVER_SHA7
           script: |
             set -euo pipefail

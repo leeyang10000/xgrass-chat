@@ -1,0 +1,37 @@
+name: Deploy over SSH
+description: Run a Bash deployment on a fingerprint-pinned host from Git for Windows
+inputs:
+  host:
+    description: SSH host
+    required: true
+  username:
+    description: SSH username
+    required: true
+  password:
+    description: SSH password
+    required: true
+  fingerprint:
+    description: SHA256 host key fingerprint
+    required: true
+  stage_templates:
+    description: Upload the non-secret Compose templates before deployment
+    default: 'false'
+  envs:
+    description: Comma-separated names to export on the server
+    required: true
+  script:
+    description: Remote Bash script
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DEPLOY_HOST: ${{ inputs.host }}
+        DEPLOY_USER: ${{ inputs.username }}
+        DEPLOY_PASSWORD: ${{ inputs.password }}
+        DEPLOY_FINGERPRINT: ${{ inputs.fingerprint }}
+        STAGE_TEMPLATES: ${{ inputs.stage_templates }}
+        REMOTE_VARS: ${{ inputs.envs }}
+        REMOTE_SCRIPT: ${{ inputs.script }}
+      run: bash "$GITHUB_ACTION_PATH/deploy.sh"
