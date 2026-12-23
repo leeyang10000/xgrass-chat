@@ -13,12 +13,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,9 +52,9 @@ import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.CompactEntry
 import com.xgrass.chat.domain.ReminderEntry
 import com.xgrass.chat.domain.UserEntry
-import com.xgrass.chat.ui.CenteredGlyph
 import com.xgrass.chat.ui.LocalXColors
-import com.xgrass.chat.ui.Pill
+import com.xgrass.chat.ui.UiRadius
+import com.xgrass.chat.ui.XType
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.XButton
@@ -110,7 +114,7 @@ fun TaskDetailScreen(
         when {
             state.loading && state.payload == null -> {
                 Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    Text("正在加载任务详情…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
+                    Text("正在加载任务详情…", color = c.tertiary, style = XType.body())
                 }
             }
             state.error != null && state.payload == null -> {
@@ -138,8 +142,8 @@ fun TaskDetailScreen(
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .background(c.surface, RoundedCornerShape(14.dp))
-                            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+                            .background(c.surface, RoundedCornerShape(UiRadius.md))
+                            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
                             .padding(14.dp),
                     ) {
                         MetaRow("子智能体", payload.subAgentName.ifBlank { "子智能体" })
@@ -147,16 +151,17 @@ fun TaskDetailScreen(
                         MetaRow("创建", formatTime(payload.createdAt) + "    更新 " + formatTime(payload.updatedAt))
                     }
                     Spacer(Modifier.height(12.dp))
-                    Text("任务", style = MaterialTheme.typography.bodySmall, color = c.muted)
+                    Text("任务", style = XType.caption(), color = c.tertiary)
                     Spacer(Modifier.height(4.dp))
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .background(c.bubble, RoundedCornerShape(12.dp))
-                            .padding(12.dp),
+                            .background(c.surface, RoundedCornerShape(UiRadius.md))
+                            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+                            .padding(14.dp),
                     ) {
                         SelectionContainer {
-                            Text(payload.taskText.ifBlank { "（无任务原文）" }, style = MaterialTheme.typography.bodyMedium)
+                            Text(payload.taskText.ifBlank { "（无任务原文）" }, style = XType.chatBody(), color = c.text)
                         }
                     }
 
@@ -203,11 +208,11 @@ fun TaskDetailScreen(
                         Column(
                             Modifier
                                 .fillMaxWidth()
-                                .background(c.surface, RoundedCornerShape(14.dp))
-                                .border(1.dp, c.border, RoundedCornerShape(14.dp))
-                                .padding(14.dp),
+                                .background(c.surface, RoundedCornerShape(UiRadius.lg))
+                                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
+                                .padding(16.dp),
                         ) {
-                            Text("等待用户回答", color = c.warn, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("等待用户回答", color = c.amber, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(4.dp))
                             for (q in pending.questions) {
                                 Text(q.question, style = MaterialTheme.typography.bodyMedium)
@@ -229,8 +234,8 @@ fun TaskDetailScreen(
                         Column(
                             Modifier
                                 .fillMaxWidth()
-                                .background(c.surface, RoundedCornerShape(14.dp))
-                                .border(1.dp, c.border, RoundedCornerShape(14.dp))
+                                .background(c.surface, RoundedCornerShape(UiRadius.md))
+                                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
                                 .padding(14.dp),
                         ) {
                             val summaryTitle = state.summaryTitle
@@ -267,8 +272,8 @@ private fun BrandError(message: String) {
 private fun MetaRow(label: String, value: String) {
     val c = LocalXColors.current
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-        Text(label, color = c.muted, fontSize = 12.sp, modifier = Modifier.width(84.dp))
-        Text(value, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Text(label, color = c.tertiary, style = XType.caption(), modifier = Modifier.width(84.dp))
+        Text(value, style = XType.body(), color = c.text, modifier = Modifier.weight(1f))
     }
 }
 
@@ -280,8 +285,8 @@ private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> U
             Column(
                 Modifier
                     .widthIn(max = 300.dp)
-                    .background(c.bubble, RoundedCornerShape(topStart = 19.dp, topEnd = 19.dp, bottomStart = 19.dp, bottomEnd = 7.dp))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .background(c.bubble, RoundedCornerShape(UiRadius.lg))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 if (entry.attachments.isNotEmpty()) {
                     Text(entry.attachments.joinToString("、") { it.name }, color = c.blue, fontSize = 11.sp)
@@ -305,8 +310,14 @@ private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> U
                         Modifier.fillMaxWidth().clickable { toggled = !expanded }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 13.sp, modifier = Modifier.width(18.dp))
-                        Text(summary, color = c.muted, fontSize = 12.sp)
+                        Icon(
+                            Icons.Outlined.ExpandMore,
+                            contentDescription = null,
+                            tint = c.tertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(summary, color = c.secondary, style = XType.base(14f, 1.3f))
                     }
                     if (expanded) {
                         if (entry.thinking.isNotBlank()) {

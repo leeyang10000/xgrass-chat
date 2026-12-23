@@ -47,15 +47,14 @@ Compose 只把显式列出的变量传入服务，不把宿主全部环境注入
 
 ## 4. 本地构建与冒烟
 
+Windows 开发机在 WSL 发行版内安装 docker-ce，用该发行版的 Docker Engine 构建，不要用 Docker Desktop（Desktop 会把整个仓库上下文从 NTFS 拷进虚拟机，`COPY Cargo.toml` 那种小步骤也会卡在传几百 MB 的无关文件）。每个 Dockerfile 旁有对应 `Dockerfile.*.dockerignore` allowlist：Server 只收 Cargo 工作区、`.cargo/config.toml` 与 `src-tauri` 清单，不收 `android/`、UI、docs。Rust 构建走 USTC crates.io sparse 源，并用 mold 链接、BuildKit 缓存 `registry`/`git`/`target`；依赖先 `cargo fetch --locked` 再 `--offline` 编译。
+
 ```bash
-docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f deploy/docker/Dockerfile.server -t xgrass-local/xgrass-server:test .
-docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f deploy/docker/Dockerfile.web -t xgrass-local/xgrass-chat-web:test .
-docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f deploy/docker/Dockerfile.admin -t xgrass-local/xgrass-chat-admin:test .
+bash scripts/docker-build.sh server web admin
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
+
+PowerShell：`.\scripts\docker-build.ps1 server web admin`。可选 `XGRASS_WSL_DISTRO` 指定发行版。仓库若在 `/mnt/d/...` 仍可用，克隆到 WSL 家目录（ext4）更快。若 `/usr/bin/docker` 指向 `/mnt/wsl/docker-desktop/...`，说明还在用 Desktop：在该发行版安装 docker-ce，Docker Desktop 设置里关掉对该发行版的 WSL integration，然后 `sudo service docker start`。
 
 `scripts/docker-smoke.sh` 使用独立 Compose 项目与临时目录：验证渲染结果无 `frps` 服务、无 7000/18080 端口、Server 不收到 `XGRASS_UI_DIR`/`XGRASS_ADMIN_DIR`、Caddy 的 `CHAT_WEB_UPSTREAM=web:80`、`CHAT_ADMIN_UPSTREAM=admin:80`、`CHAT_UPSTREAM=server:3100`、`CHAT_RELAY_UPSTREAM=server:3101`、`web`/`admin` 不依赖 Server；校验 Server 镜像不含 frpc/frps 且不含 `/app/ui`、`/app/admin`，并保留 `/app/THIRD_PARTY_NOTICES.md`；校验静态 Web/Admin 镜像含 `/srv/index.html` 且非 root；启动隔离 MySQL + Server + Web + Admin + Caddy，检查 `/health`、旧 `/internal/frp-plugin` 不存在、Server 对非 API 路由返回 404 `ui_not_found`、静态容器 `/v1` 不反代，以及边缘 Caddy 把 HTML 路由交给静态 SPA、把 `/v1/*` 交给 Server、`index.html` 带 `no-store`；`XGRASS_RELAY_ENABLED=0` 默认不启用；退出时只清理本次项目资源。桌面 Tauri 仍嵌入 `ui/dist`，不走浏览器静态镜像/Caddy。
 

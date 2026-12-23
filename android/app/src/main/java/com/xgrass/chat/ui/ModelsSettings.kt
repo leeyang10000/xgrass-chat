@@ -21,6 +21,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -276,7 +280,17 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             DividerLine()
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("提供商管理", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                GlyphLabel(leading = "＋", label = "添加提供商", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { openEditor(null) }.padding(6.dp))
+                Row(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable { openEditor(null) }
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, tint = c.blue, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("添加提供商", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
+                }
             }
             if (data.providers.isEmpty()) {
                 Text(
@@ -584,21 +598,37 @@ private fun ProviderEditorPage(
                         placeholder = "上下文", enabled = !form.saving, modifier = Modifier.width(82.dp),
                         keyboardType = KeyboardType.Number,
                     )
-                    Box(Modifier.size(36.dp).clickable(enabled = !form.saving) {
+                    Box(Modifier.size(48.dp).clickable(enabled = !form.saving) {
                         onChange(form.copy(models = form.models.toMutableList().also { it.removeAt(index) }))
-                    }, contentAlignment = Alignment.Center) { CenteredGlyph("×", color = c.muted, fontSize = MaterialTheme.typography.bodyLarge.fontSize) }
+                    }, contentAlignment = Alignment.Center) {
+                        Icon(Icons.Outlined.Close, contentDescription = "移除模型", tint = c.tertiary, modifier = Modifier.size(18.dp))
+                    }
                 }
                 val detected = model.detectedContextWindow
                 if (detected != null) Text("上次探测窗口：$detected tokens", color = c.muted, fontSize = 11.sp)
             }
-            GlyphLabel(
-                leading = "＋",
-                label = "添加模型",
-                color = if (form.saving) c.muted else c.blue, fontSize = 13.sp,
-                modifier = Modifier.clickable(enabled = !form.saving) {
-                    onChange(form.copy(models = form.models + ProviderModel(id = "", name = ""), error = null))
-                }.padding(vertical = 10.dp),
-            )
+            Row(
+                Modifier
+                    .heightIn(min = 48.dp)
+                    .clickable(enabled = !form.saving) {
+                        onChange(form.copy(models = form.models + ProviderModel(id = "", name = ""), error = null))
+                    }
+                    .padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.Add,
+                    contentDescription = null,
+                    tint = if (form.saving) c.caption else c.blue,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "添加模型",
+                    color = if (form.saving) c.caption else c.blue,
+                    style = XType.base(13f, 1.4f, FontWeight.Medium),
+                )
+            }
             if (form.error != null) {
                 Spacer(Modifier.height(4.dp))
                 Text(form.error, color = c.muted, style = MaterialTheme.typography.bodySmall)

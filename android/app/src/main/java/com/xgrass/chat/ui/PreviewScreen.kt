@@ -58,7 +58,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -248,7 +255,14 @@ fun PreviewScreen(
                 actions = {
                     if (prepared != null) {
                         Box {
-                            IconAction("⋯", { menuOpen = true }, contentDescription = "更多操作")
+                            com.xgrass.chat.ui.components.XInlineIconButton(
+                                icon = Icons.Outlined.MoreVert,
+                                contentDescription = "更多操作",
+                                onClick = { menuOpen = true },
+                                visualSize = 40.dp,
+                                iconSize = 20.dp,
+                                tint = c.secondary,
+                            )
                             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                                 if (request.source is PreviewSource.NodeFile) {
                                     DropdownMenuItem(
@@ -491,13 +505,28 @@ private fun ImagePreview(prepared: PreparedPreview, onToggleChrome: () -> Unit) 
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CenteredGlyph("−", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable {
-                    scale = (scale - 0.25f).coerceAtLeast(1f); if (scale <= 1f) offset = Offset.Zero
-                }.padding(horizontal = 10.dp, vertical = 6.dp))
+                Icon(
+                    Icons.Outlined.Remove,
+                    contentDescription = "缩小",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clickable {
+                            scale = (scale - 0.25f).coerceAtLeast(1f)
+                            if (scale <= 1f) offset = Offset.Zero
+                        }
+                        .padding(8.dp),
+                )
                 Text("${(scale * 100).toInt()}%", color = Color.White, fontSize = 13.sp, modifier = Modifier.width(52.dp), textAlign = TextAlign.Center)
-                CenteredGlyph("＋", color = Color.White, fontSize = 18.sp, modifier = Modifier.clickable {
-                    scale = (scale + 0.25f).coerceAtMost(6f)
-                }.padding(horizontal = 10.dp, vertical = 6.dp))
+                Icon(
+                    Icons.Outlined.Add,
+                    contentDescription = "放大",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clickable { scale = (scale + 0.25f).coerceAtMost(6f) }
+                        .padding(8.dp),
+                )
                 Spacer(Modifier.width(8.dp))
                 Text("适应屏幕", color = Color.White, fontSize = 13.sp, modifier = Modifier.clickable {
                     scale = 1f; offset = Offset.Zero
@@ -854,8 +883,8 @@ private fun PdfPreview(prepared: PreparedPreview) {
                 } else {
                     Box(
                         Modifier.fillMaxWidth().height(420.dp).padding(horizontal = 12.dp)
-                            .background(c.surface, RoundedCornerShape(8.dp))
-                            .border(1.dp, c.border, RoundedCornerShape(8.dp)),
+                            .background(c.surface, RoundedCornerShape(UiRadius.md))
+                            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text("第 ${index + 1} 页 · 正在渲染…", color = c.muted, fontSize = 12.sp)
@@ -881,26 +910,46 @@ private fun PdfPreview(prepared: PreparedPreview) {
                 modifier = Modifier.clickable { panelOpen = true; panelTab = "outline" }.padding(horizontal = 8.dp, vertical = 8.dp),
             )
             Spacer(Modifier.weight(1f))
-            CenteredGlyph("−", color = c.text, fontSize = 16.sp, modifier = Modifier.clickable {
-                zoom = (zoom - 0.15f).coerceAtLeast(0.75f)
-            }.padding(8.dp))
-            Text("${(zoom * 100).toInt()}%", color = c.muted, fontSize = 12.sp)
-            CenteredGlyph("＋", color = c.text, fontSize = 16.sp, modifier = Modifier.clickable {
-                zoom = (zoom + 0.15f).coerceAtMost(2.5f)
-            }.padding(8.dp))
-            CenteredGlyph("‹", color = c.text, fontSize = 20.sp, modifier = Modifier.clickable(enabled = currentPage > 1) {
-                val target = (currentPage - 2).coerceAtLeast(0)
-                kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(target) }
-            }.padding(horizontal = 10.dp, vertical = 4.dp))
+            Icon(
+                Icons.Outlined.Remove,
+                contentDescription = "缩小",
+                tint = c.secondary,
+                modifier = Modifier.size(36.dp).clickable {
+                    zoom = (zoom - 0.15f).coerceAtLeast(0.75f)
+                }.padding(8.dp),
+            )
+            Text("${(zoom * 100).toInt()}%", color = c.tertiary, fontSize = 12.sp)
+            Icon(
+                Icons.Outlined.Add,
+                contentDescription = "放大",
+                tint = c.secondary,
+                modifier = Modifier.size(36.dp).clickable {
+                    zoom = (zoom + 0.15f).coerceAtMost(2.5f)
+                }.padding(8.dp),
+            )
+            Icon(
+                Icons.Outlined.ChevronLeft,
+                contentDescription = "上一页",
+                tint = if (currentPage > 1) c.secondary else c.caption,
+                modifier = Modifier.size(36.dp).clickable(enabled = currentPage > 1) {
+                    val target = (currentPage - 2).coerceAtLeast(0)
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(target) }
+                }.padding(8.dp),
+            )
             Text(
                 "$currentPage/${holder.shownPages}",
                 color = c.text, fontSize = 12.sp,
                 modifier = Modifier.clickable { jumpText = currentPage.toString(); jumpOpen = true }.padding(horizontal = 4.dp, vertical = 8.dp),
             )
-            CenteredGlyph("›", color = c.text, fontSize = 20.sp, modifier = Modifier.clickable(enabled = currentPage < holder.shownPages) {
-                val target = (currentPage).coerceAtMost(holder.shownPages - 1)
-                kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(target) }
-            }.padding(horizontal = 10.dp, vertical = 4.dp))
+            Icon(
+                Icons.Outlined.ChevronRight,
+                contentDescription = "下一页",
+                tint = if (currentPage < holder.shownPages) c.secondary else c.caption,
+                modifier = Modifier.size(36.dp).clickable(enabled = currentPage < holder.shownPages) {
+                    val target = (currentPage).coerceAtMost(holder.shownPages - 1)
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(target) }
+                }.padding(8.dp),
+            )
         }
         if (panelOpen) {
             DividerLine()
@@ -959,30 +1008,33 @@ private fun PdfPreview(prepared: PreparedPreview) {
     }
 
     if (jumpOpen) {
-        AlertDialog(
-            onDismissRequest = { jumpOpen = false },
-            title = { Text("跳转到页码") },
-            text = {
-                Column {
-                    Text("1–${holder.shownPages}", color = c.muted, style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(6.dp))
-                    XTextField(
-                        value = jumpText, onValueChange = { jumpText = it.filter { ch -> ch.isDigit() }.take(5) },
-                        modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Number,
-                    )
-                }
+        com.xgrass.chat.ui.components.XDialogShell(
+            title = "跳转到页码",
+            onDismiss = { jumpOpen = false },
+            onClose = { jumpOpen = false },
+            actions = {
+                com.xgrass.chat.ui.components.XDialogActionButton("取消", onClick = { jumpOpen = false })
+                com.xgrass.chat.ui.components.XDialogActionButton(
+                    "跳转",
+                    primary = true,
+                    onClick = {
+                        val page = jumpText.toIntOrNull()
+                        if (page != null && page in 1..holder.shownPages) {
+                            jumpOpen = false
+                            kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(page - 1) }
+                        }
+                    },
+                )
             },
-            confirmButton = {
-                Text("跳转", color = c.blue, modifier = Modifier.clickable {
-                    val page = jumpText.toIntOrNull()
-                    if (page != null && page in 1..holder.shownPages) {
-                        jumpOpen = false
-                        kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(page - 1) }
-                    }
-                }.padding(12.dp))
-            },
-            dismissButton = { Text("取消", color = c.muted, modifier = Modifier.clickable { jumpOpen = false }.padding(12.dp)) },
-        )
+        ) {
+            Text("1–${holder.shownPages}", color = c.tertiary, style = XType.caption())
+            XTextField(
+                value = jumpText,
+                onValueChange = { jumpText = it.filter { ch -> ch.isDigit() }.take(5) },
+                modifier = Modifier.fillMaxWidth(),
+                keyboardType = KeyboardType.Number,
+            )
+        }
     }
 }
 
@@ -1303,10 +1355,10 @@ private fun highlightCode(content: String, ext: String, colors: XColors): Annota
     val lang = languageFor(ext)
     val keywords = KEYWORDS[lang] ?: emptySet()
     if (lang.isEmpty()) return AnnotatedString(content)
-    val keywordColor = if (colors.dark) Color(0xFF93C5FD) else Color(0xFF2563EB)
-    val stringColor = if (colors.dark) Color(0xFF86EFAC) else Color(0xFF15803D)
-    val commentColor = colors.muted
-    val numberColor = if (colors.dark) Color(0xFFC4B5FD) else Color(0xFF7C3AED)
+    val keywordColor = colors.blue
+    val stringColor = colors.green
+    val commentColor = colors.tertiary
+    val numberColor = colors.amber
     return buildAnnotatedString {
         var i = 0
         val n = content.length

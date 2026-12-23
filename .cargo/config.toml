@@ -3,3 +3,23 @@
 # `tauri dev` match an elevated desktop.
 [target.x86_64-pc-windows-msvc]
 runner = "src-tauri/windows/run-host.cmd"
+
+# crates.io via USTC sparse index (cargo 1.68+).
+# https://mirrors.ustc.edu.cn/help/crates.io-index.html
+[source.crates-io]
+replace-with = "ustc"
+
+[source.ustc]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+
+[registries.ustc]
+index = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+
+[net]
+retry = 8
+
+# USTC over Windows Schannel can fail with InitializeSecurityContext;
+# multiplexing can fail to resolve host `crates`.
+[http]
+check-revoke = false
+multiplexing = false

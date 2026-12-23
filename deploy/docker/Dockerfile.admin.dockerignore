@@ -1,0 +1,11 @@
+# Allowlist for Dockerfile.admin: Admin sources + static Caddyfile only.
+*
+!admin/
+!admin/**
+!deploy/
+!deploy/docker/
+!deploy/docker/Caddyfile.static
+
+admin/node_modules
+admin/dist
+**/*.tsbuildinfo

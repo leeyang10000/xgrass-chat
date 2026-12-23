@@ -32,7 +32,24 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -74,6 +91,14 @@ import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.notify.LocalNotificationManager
+import com.xgrass.chat.ui.components.XCardRowDivider
+import com.xgrass.chat.ui.components.XDialogActionButton
+import com.xgrass.chat.ui.components.XDialogShell
+import com.xgrass.chat.ui.components.XGroupCard
+import com.xgrass.chat.ui.components.XGroupTitle
+import com.xgrass.chat.ui.components.XInlineIconButton
+import com.xgrass.chat.ui.components.XNoticeBanner
+import com.xgrass.chat.ui.components.XStatusPane
 import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
@@ -102,35 +127,88 @@ fun SettingsScreen(container: AppContainer, onClose: () -> Unit) {
             TopBar(
                 title = "设置",
                 onBack = null,
-                actions = { IconAction("×", onClose, contentDescription = "关闭设置") },
-            )
-            DividerLine()
-            Column(Modifier.fillMaxSize().verticalScroll(directoryScroll)) {
-                Text(
-                    "当前节点：${session?.label ?: "未连接"}",
-                    color = c.muted, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                )
-                val account by container.connections.account.collectAsState()
-                SettingsRow("鉴权", value = account.user?.email ?: "未登录") { page = SettingsPage.Auth }
-                if (session != null) {
-                    SettingsRow("外观", value = "${themeLabel(appearance.theme)} · ${appearance.palette.labelZh}") { page = SettingsPage.Appearance }
-                    SettingsRow("模型", value = session?.model?.ifBlank { session?.provider.orEmpty() } ?: "") { page = SettingsPage.Models }
-                    SettingsRow("搜索") { page = SettingsPage.Search }
-                    SettingsRow("通用") { page = SettingsPage.General }
-                    SettingsRow("浏览器") { page = SettingsPage.Browser }
-                    SettingsRow("桌面") { page = SettingsPage.Desktop }
-                    SettingsRow("代理") { page = SettingsPage.Proxy }
-                    SettingsRow("技能") { page = SettingsPage.Skills }
-                    SettingsRow("MCP") { page = SettingsPage.Mcp }
-                    SettingsRow("后台提醒", value = "本设备") { page = SettingsPage.Notifications }
-                    SettingsRow("关于") { page = SettingsPage.About }
-                } else {
-                    Text(
-                        "鉴权以外的设置需要连接节点后使用。",
-                        color = c.muted, style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                actions = {
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Close,
+                        contentDescription = "关闭设置",
+                        onClick = onClose,
+                        visualSize = 40.dp,
+                        iconSize = 20.dp,
+                        tint = c.secondary,
                     )
+                },
+            )
+            Column(Modifier.fillMaxSize().verticalScroll(directoryScroll)) {
+                val account by container.connections.account.collectAsState()
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(c.bgSoft, RoundedCornerShape(UiRadius.md))
+                            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("当前节点", color = c.tertiary, style = XType.micro())
+                            Text(
+                                session?.label ?: "未连接",
+                                color = c.text,
+                                style = XType.base(15f, 1.4f, FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                val authEntry = SettingsDirectoryEntry(
+                    title = "鉴权",
+                    value = account.user?.email ?: "未登录",
+                    icon = Icons.Outlined.Lock,
+                    tint = 0,
+                ) { page = SettingsPage.Auth }
+                SettingsDirectoryGroup("账号", listOf(authEntry))
+                if (session != null) {
+                    SettingsDirectoryGroup(
+                        "对话与外观",
+                        listOf(
+                            SettingsDirectoryEntry(
+                                "外观",
+                                "${themeLabel(appearance.theme)} · ${appearance.palette.labelZh}",
+                                Icons.Outlined.Palette,
+                                1,
+                            ) { page = SettingsPage.Appearance },
+                            SettingsDirectoryEntry(
+                                "模型",
+                                session?.model?.ifBlank { session?.provider.orEmpty() } ?: "",
+                                Icons.Outlined.Tune,
+                                2,
+                            ) { page = SettingsPage.Models },
+                            SettingsDirectoryEntry("搜索", null, Icons.Outlined.Search, 0) { page = SettingsPage.Search },
+                            SettingsDirectoryEntry("通用", null, Icons.Outlined.Settings, 5) { page = SettingsPage.General },
+                        ),
+                    )
+                    SettingsDirectoryGroup(
+                        "工具与扩展",
+                        listOf(
+                            SettingsDirectoryEntry("浏览器", null, Icons.Outlined.Language, 3) { page = SettingsPage.Browser },
+                            SettingsDirectoryEntry("桌面", null, Icons.Outlined.Computer, 0) { page = SettingsPage.Desktop },
+                            SettingsDirectoryEntry("代理", null, Icons.Outlined.Link, 1) { page = SettingsPage.Proxy },
+                            SettingsDirectoryEntry("技能", null, Icons.Outlined.Extension, 2) { page = SettingsPage.Skills },
+                            SettingsDirectoryEntry("MCP", null, Icons.Outlined.Build, 4) { page = SettingsPage.Mcp },
+                        ),
+                    )
+                    SettingsDirectoryGroup(
+                        "本机与信息",
+                        listOf(
+                            SettingsDirectoryEntry("后台提醒", "本设备", Icons.Outlined.Notifications, 1) { page = SettingsPage.Notifications },
+                            SettingsDirectoryEntry("关于", null, Icons.Outlined.Info, 5) { page = SettingsPage.About },
+                        ),
+                    )
+                } else {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        XNoticeBanner("鉴权以外的设置需要连接节点后使用。")
+                    }
                 }
                 Spacer(Modifier.height(24.dp))
             }
@@ -162,6 +240,33 @@ private fun themeLabel(theme: String): String = when (theme) {
     else -> "跟随系统"
 }
 
+private data class SettingsDirectoryEntry(
+    val title: String,
+    val value: String?,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val tint: Int,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun SettingsDirectoryGroup(title: String, entries: List<SettingsDirectoryEntry>) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        XGroupTitle(title)
+        XGroupCard {
+            entries.forEachIndexed { index, entry ->
+                SettingsRow(
+                    title = entry.title,
+                    value = entry.value,
+                    icon = entry.icon,
+                    tint = entry.tint,
+                    onClick = entry.onClick,
+                )
+                if (index != entries.lastIndex) XCardRowDivider(60.dp)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun SettingsSubScaffold(
     title: String,
@@ -182,11 +287,18 @@ internal fun SettingsSubScaffold(
 internal fun NodeImpactHint(session: SessionInfo?) {
     if (session == null) return
     val c = LocalXColors.current
-    Text(
-        "这些设置保存在节点 ${session.label} 上，会影响使用同一节点的其他客户端。",
-        color = c.muted, fontSize = 11.sp,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-    )
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Outlined.Info, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            "这些设置保存在节点 ${session.label} 上，会影响使用同一节点的其他客户端。",
+            color = c.tertiary,
+            style = XType.caption(),
+        )
+    }
 }
 
 @Composable
@@ -196,18 +308,21 @@ internal fun LoadingPane(error: String?, onRetry: () -> Unit) {
     LaunchedEffect(error) {
         if (!error.isNullOrBlank()) showAppToast(context, error)
     }
-    Column(
-        Modifier.fillMaxSize().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        if (error == null) {
-            Text("正在加载…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
-        } else {
-            Text("加载失败", color = c.muted, style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(10.dp))
-            XButton("重试", onClick = onRetry, primary = false)
+    if (error == null) {
+        androidx.compose.foundation.layout.Box(
+            Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("正在加载…", color = c.tertiary, style = XType.body())
         }
+    } else {
+        XStatusPane(
+            text = "请检查节点连接后重试。",
+            title = "加载失败",
+            actionText = "重试",
+            onAction = onRetry,
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }
 
@@ -240,18 +355,29 @@ internal fun ChoiceChips(
                             Modifier
                         },
                     )
-                    .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(9.dp))
-                    .border(1.dp, if (active) c.blue else c.border, RoundedCornerShape(9.dp))
-                    .clickable(enabled = enabled) {
+                    .heightIn(min = 48.dp)
+                    .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(UiRadius.sm))
+                    .border(if (active) 1.dp else UiRadius.hairline, if (active) c.blue else c.borderStrong, RoundedCornerShape(UiRadius.sm))
+                    .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Button) {
                         if (onSelectAt != null) {
                             onSelectAt(value, coordinates.value.windowCenter())
                         } else {
                             onSelect(value)
                         }
                     }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(label, color = if (active) c.blue else c.text, fontSize = 13.sp, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal)
+                Text(
+                    label,
+                    color = when {
+                        !enabled -> c.caption
+                        active -> c.blue
+                        else -> c.text
+                    },
+                    style = XType.base(13f, 1.4f, if (active) FontWeight.SemiBold else FontWeight.Normal),
+                    maxLines = 2,
+                )
             }
         }
     }
@@ -260,9 +386,9 @@ internal fun ChoiceChips(
 @Composable
 internal fun FieldLabel(text: String, hint: String? = null) {
     val c = LocalXColors.current
-    Column(Modifier.padding(bottom = 4.dp)) {
-        Text(text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-        if (hint != null) Text(hint, color = c.muted, style = MaterialTheme.typography.bodySmall)
+    Column(Modifier.padding(bottom = 6.dp)) {
+        Text(text, style = XType.base(14f, 1.4f, FontWeight.Medium), color = c.text)
+        if (hint != null) Text(hint, color = c.tertiary, style = XType.caption())
     }
 }
 
@@ -276,18 +402,21 @@ internal fun ConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     val c = LocalXColors.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = { Text(text) },
-        confirmButton = {
-            Text(
-                confirmLabel, color = if (danger) c.danger else c.blue, fontWeight = FontWeight.Medium,
-                modifier = Modifier.clickable { onConfirm() }.padding(12.dp),
+    XDialogShell(
+        title = title,
+        onDismiss = onDismiss,
+        actions = {
+            XDialogActionButton(text = "取消", onClick = onDismiss)
+            XDialogActionButton(
+                text = confirmLabel,
+                onClick = onConfirm,
+                primary = !danger,
+                danger = danger,
             )
         },
-        dismissButton = { Text("取消", color = c.muted, modifier = Modifier.clickable { onDismiss() }.padding(12.dp)) },
-    )
+    ) {
+        Text(text, color = c.secondary, style = XType.body())
+    }
 }
 
 internal suspend fun refreshMeta(container: AppContainer) {
@@ -336,94 +465,127 @@ private fun AppearancePage(container: AppContainer, session: SessionInfo?, onBac
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
             Text(
                 "外观仅保存在本机，换节点不变。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
+                color = c.tertiary, style = XType.caption(),
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                FieldLabel("主题")
-                ChoiceChips(
-                    listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"),
-                    appearance.theme,
-                    { set("theme", it, null) },
-                    enabled = !busy,
-                    onSelectAt = { value, center -> set("theme", value, center) },
-                )
-            }
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                FieldLabel("配色")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (palette in PaletteId.entries) {
-                        val active = appearance.palette == palette
-                        val swatch = paletteSwatchFor(palette, c.dark)
-                        val coordinates = remember(palette) { mutableStateOf<LayoutCoordinates?>(null) }
-                        Row(
-                            Modifier
-                                .onGloballyPositioned { coordinates.value = it }
-                                .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(10.dp))
-                                .border(1.dp, if (active) c.blue else c.border, RoundedCornerShape(10.dp))
-                                .clickable(enabled = !busy) {
-                                    set("palette", palette.wire, coordinates.value.windowCenter())
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                XGroupCard {
+                    Column(Modifier.padding(16.dp)) {
+                        FieldLabel("主题")
+                        ChoiceChips(
+                            listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"),
+                            appearance.theme,
+                            { set("theme", it, null) },
+                            enabled = !busy,
+                            onSelectAt = { value, center -> set("theme", value, center) },
+                        )
+                    }
+                    XCardRowDivider()
+                    Column(Modifier.padding(16.dp)) {
+                        FieldLabel("配色")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(Modifier.size(16.dp).background(swatch, CircleShape).border(1.dp, c.border, CircleShape))
-                            Spacer(Modifier.width(6.dp))
-                            Text(palette.labelZh, fontSize = 13.sp, color = if (active) c.blue else c.text)
+                            for (palette in PaletteId.entries) {
+                                val active = appearance.palette == palette
+                                val swatch = paletteSwatchFor(palette, c.dark)
+                                val coordinates = remember(palette) { mutableStateOf<LayoutCoordinates?>(null) }
+                                Row(
+                                    Modifier
+                                        .heightIn(min = 48.dp)
+                                        .onGloballyPositioned { coordinates.value = it }
+                                        .background(if (active) c.blueSoft else c.bgSoft, RoundedCornerShape(UiRadius.sm))
+                                        .border(
+                                            if (active) 1.dp else UiRadius.hairline,
+                                            if (active) c.blue else c.border,
+                                            RoundedCornerShape(UiRadius.sm),
+                                        )
+                                        .clickable(enabled = !busy) {
+                                            set("palette", palette.wire, coordinates.value.windowCenter())
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(16.dp)
+                                            .background(swatch, CircleShape)
+                                            .border(1.dp, c.border, CircleShape),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        palette.labelZh,
+                                        style = XType.base(13f, 1.4f, if (active) FontWeight.SemiBold else FontWeight.Normal),
+                                        color = if (active) c.blue else c.text,
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-            }
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                FieldLabel("语言")
-                ChoiceChips(
-                    listOf("zh" to "中文", "en" to "English"), appearance.locale,
-                    { set("locale", it, null) }, enabled = !busy,
-                )
-            }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("字号", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.width(90.dp))
-                XButton(
-                    onClick = { set("fontSize", (appearance.fontSize - 1).coerceAtLeast(12), null) },
-                    primary = false,
-                    enabled = !busy && appearance.fontSize > 12,
-                ) { fg -> CenteredGlyph("−", color = fg, fontSize = 18.sp) }
-                Spacer(Modifier.width(12.dp))
-                Text("${appearance.fontSize}", style = MaterialTheme.typography.bodyLarge)
-                Spacer(Modifier.width(12.dp))
-                XButton(
-                    onClick = { set("fontSize", (appearance.fontSize + 1).coerceAtMost(20), null) },
-                    primary = false,
-                    enabled = !busy && appearance.fontSize < 20,
-                ) { fg -> CenteredGlyph("＋", color = fg, fontSize = 18.sp) }
-            }
-            Spacer(Modifier.height(8.dp))
-            DividerLine()
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("示例消息随设置实时预览", color = c.muted, fontSize = 12.sp)
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Box(
-                        Modifier.background(c.bubble, RoundedCornerShape(19.dp, 19.dp, 7.dp, 19.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
+                    XCardRowDivider()
+                    Column(Modifier.padding(16.dp)) {
+                        FieldLabel("语言")
+                        ChoiceChips(
+                            listOf("zh" to "中文", "en" to "English"), appearance.locale,
+                            { set("locale", it, null) }, enabled = !busy,
+                        )
+                    }
+                    XCardRowDivider()
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp).heightIn(min = 56.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("看看工作区里有什么", style = MaterialTheme.typography.bodyMedium)
+                        Text("字号", style = XType.base(14f, 1.4f, FontWeight.Medium), color = c.text, modifier = Modifier.weight(1f))
+                        XButton(
+                            onClick = { set("fontSize", (appearance.fontSize - 1).coerceAtLeast(12), null) },
+                            primary = false,
+                            enabled = !busy && appearance.fontSize > 12,
+                        ) { fg -> Icon(Icons.Outlined.Remove, contentDescription = "减小字号", tint = fg, modifier = Modifier.size(18.dp)) }
+                        Spacer(Modifier.width(10.dp))
+                        Text("${appearance.fontSize}", style = XType.title16(), color = c.text)
+                        Spacer(Modifier.width(10.dp))
+                        XButton(
+                            onClick = { set("fontSize", (appearance.fontSize + 1).coerceAtMost(20), null) },
+                            primary = false,
+                            enabled = !busy && appearance.fontSize < 20,
+                        ) { fg -> Icon(Icons.Outlined.Add, contentDescription = "增大字号", tint = fg, modifier = Modifier.size(18.dp)) }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                Text("工作区里有两个文件：周报.md、计划.md。要我把它们整理成一份周报吗？", style = MaterialTheme.typography.bodyMedium)
+                XGroupCard {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text("示例消息随设置实时预览", color = c.tertiary, style = XType.caption())
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Box(
+                                Modifier
+                                    .background(c.bubble, RoundedCornerShape(UiMetrics.userBubbleRadius.dp))
+                                    .padding(
+                                        horizontal = UiMetrics.userBubblePaddingH.dp,
+                                        vertical = UiMetrics.userBubblePaddingV.dp,
+                                    ),
+                            ) {
+                                Text("看看工作区里有什么", style = MaterialTheme.typography.bodyLarge, color = c.text)
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "工作区里有两个文件：周报.md、计划.md。要我把它们整理成一份周报吗？",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = c.text,
+                        )
+                    }
+                }
             }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
 
-private fun paletteSwatchFor(id: PaletteId, dark: Boolean): Color = when (id) {
-    PaletteId.Neutral -> if (dark) Color(0xFF2A2B2F) else Color(0xFF333333)
-    PaletteId.Warm -> if (dark) Color(0xFF342A22) else Color(0xFF7A5330)
-    PaletteId.Forest -> if (dark) Color(0xFF253027) else Color(0xFF3F6B47)
-    PaletteId.Ocean -> if (dark) Color(0xFF212F35) else Color(0xFF2F6473)
-    PaletteId.Dusk -> if (dark) Color(0xFF332931) else Color(0xFF7C4A62)
-    PaletteId.Graphite -> if (dark) Color(0xFF262C33) else Color(0xFF3C4658)
-}
+private fun paletteSwatchFor(id: PaletteId, dark: Boolean): Color = buildColors(dark, id).blue
 
 // ------------------------------------------------------------------ 搜索
 
@@ -882,20 +1044,16 @@ private fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
     LaunchedEffect(refresh) { hasPermission = manager.hasPermission() }
 
     SettingsSubScaffold("后台提醒", null, onBack) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
             Text(
                 "通知设置只保存在本机，不写入节点设置。聊天已聚焦时不会弹出通知；同一节点同一事件只提示一次。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
+                color = c.tertiary, style = XType.caption(),
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
             if (!hasPermission) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    Text(
-                        "尚未授予系统通知权限；拒绝权限不会阻塞聊天与连接。",
-                        color = c.muted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Spacer(Modifier.height(6.dp))
+                    XNoticeBanner("尚未授予系统通知权限；拒绝权限不会阻塞聊天与连接。")
+                    Spacer(Modifier.height(8.dp))
                     XButton("请求通知权限", onClick = {
                         if (android.os.Build.VERSION.SDK_INT >= 33) {
                             permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -905,50 +1063,82 @@ private fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
                     }, primary = false)
                 }
             }
-            SectionSwitchRow("允许后台提醒", "关闭后不显示任何本地通知", master) { next ->
-                master = next
-                manager.setMasterEnabled(next)
-            }
-            DividerLine()
-            SectionSwitchRow("回复完成", "节点回复完成时提示", done, enabled = master) { next ->
-                done = next; manager.setEnabled("chat_done", next)
-            }
-            SectionSwitchRow("提醒到期", "计划提醒触发时提示", reminder, enabled = master) { next ->
-                reminder = next; manager.setEnabled("schedule_reminder", next)
-            }
-            SectionSwitchRow("等待审批", "节点等待用户许可或回答时提示", approval, enabled = master) { next ->
-                approval = next; manager.setEnabled("approval_ask", next)
-            }
-            DividerLine()
-            SectionSwitchRow(
-                "后台保持通知连接",
-                "仅在用户主动开启且节点已连接时运行前台服务；仅连接期间接收提醒，Android 可能回收后台进程，用户强行停止应用后不承诺送达。",
-                background,
-            ) { next ->
-                background = next
-                manager.setBackgroundEnabled(next)
-                container.syncForegroundService()
-            }
-            DividerLine()
-            SettingsRow("系统通知设置", onClick = {
-                runCatching {
-                    val intent = if (android.os.Build.VERSION.SDK_INT >= 26) {
-                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                    } else {
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
+                Column {
+                    XGroupTitle("本机提醒")
+                    XGroupCard {
+                        SectionSwitchRow(
+                            "允许后台提醒",
+                            "关闭后不显示任何本地通知",
+                            master,
+                            icon = Icons.Outlined.Notifications,
+                            tint = 1,
+                        ) { next ->
+                            master = next
+                            manager.setMasterEnabled(next)
+                        }
+                        XCardRowDivider(60.dp)
+                        SectionSwitchRow("回复完成", "节点回复完成时提示", done, enabled = master) { next ->
+                            done = next; manager.setEnabled("chat_done", next)
+                        }
+                        XCardRowDivider()
+                        SectionSwitchRow("提醒到期", "计划提醒触发时提示", reminder, enabled = master) { next ->
+                            reminder = next; manager.setEnabled("schedule_reminder", next)
+                        }
+                        XCardRowDivider()
+                        SectionSwitchRow("等待审批", "节点等待用户许可或回答时提示", approval, enabled = master) { next ->
+                            approval = next; manager.setEnabled("approval_ask", next)
+                        }
                     }
-                    context.startActivity(intent)
                 }
-            })
-            DividerLine()
-            Column(Modifier.padding(16.dp)) {
-                Text("推送通道", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "推送提供方：none（无 Google 服务 / 未配置 FCM）。无 GMS 或未配置 Firebase 时自动降级为仅 SSE 活跃期间与前台服务期间提示，不接入其他厂商推送。",
-                    color = c.muted, style = MaterialTheme.typography.bodySmall,
-                )
+                Column {
+                    XGroupTitle("后台连接")
+                    XGroupCard {
+                        SectionSwitchRow(
+                            "后台保持通知连接",
+                            "仅在用户主动开启且节点已连接时运行前台服务；仅连接期间接收提醒，Android 可能回收后台进程，用户强行停止应用后不承诺送达。",
+                            background,
+                        ) { next ->
+                            background = next
+                            manager.setBackgroundEnabled(next)
+                            container.syncForegroundService()
+                        }
+                    }
+                }
+                Column {
+                    XGroupTitle("系统通道")
+                    XGroupCard {
+                        SettingsRow(
+                            "系统通知设置",
+                            icon = Icons.Outlined.Settings,
+                            tint = 5,
+                            onClick = {
+                                runCatching {
+                                    val intent = if (android.os.Build.VERSION.SDK_INT >= 26) {
+                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    } else {
+                                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            },
+                        )
+                        XCardRowDivider(60.dp)
+                        Column(Modifier.padding(16.dp)) {
+                            Text("推送通道", style = XType.base(14f, 1.45f, FontWeight.Medium), color = c.text)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "推送提供方：none（无 Google 服务 / 未配置 FCM）。无 GMS 或未配置 Firebase 时自动降级为仅 SSE 活跃期间与前台服务期间提示，不接入其他厂商推送。",
+                                color = c.tertiary, style = XType.caption(),
+                            )
+                        }
+                    }
+                }
             }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
@@ -959,54 +1149,76 @@ private fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
 private fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val c = LocalXColors.current
     SettingsSubScaffold("关于", session, onBack) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                BrandMark(48.dp)
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text("芽 Xgrass Chat", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text("Android 原生客户端", color = c.muted, style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BrandMark(48.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("芽 Xgrass Chat", style = XType.title18(), color = c.text)
+                        Text("Android 原生客户端", color = c.tertiary, style = XType.caption())
+                    }
                 }
             }
-            Spacer(Modifier.height(18.dp))
-            DividerLine()
-            SettingsRow("应用版本", value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-            SettingsRow("应用包名", value = BuildConfig.APPLICATION_ID)
-            SettingsRow("构建类型", value = if (BuildConfig.DEBUG) "Debug" else "Release")
-            SettingsRow("Server 地址", value = container.connections.effectiveServerUrl())
-            SettingsRow("当前节点", value = session?.label ?: "未连接")
-            SettingsRow("节点 ID", value = session?.harnessId ?: "—")
-            SettingsRow("节点协议版本", value = session?.protocolVersion?.let { "v$it" } ?: "—")
-            SettingsRow("节点模型", value = session?.let { "${it.provider}/${it.model}" } ?: "—")
-            SettingsRow("节点权限", value = session?.permission ?: "—")
-            SettingsRow("节点工作目录", value = session?.workdir ?: "—")
-            SettingsRow("节点应用", value = "仅手机视图，运行在节点")
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "Android 客户端是远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机上运行 xgrass-harness、CUA、PTY 或 Apps 运行时。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "应用中心：手机连接节点后可搜索、打开、刷新、关闭和启停节点应用，只保留一个活动应用视图。关闭应用只释放手机视图并撤销该应用会话，不会停止节点应用；停止应用会停止节点上的运行时。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "连接与中继：已认领账号节点优先局域网，不可达时回退原生中继。中继打开应用时使用与 Server/Host 的 XGRASS_RELAY_WEB_ORIGIN 一致的可信 Web Origin（默认 https://chat.example.com，详见 docs/deploy-relay.md）；直连、手填和局域网连接不附带中继凭据。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "证书限制：系统 WebView 只信任系统 CA。仅由当前会话信任的局域网私有 CA 无法安全支持 WebView 的 HTTPS/WSS，会显示明确错误并保留原生聊天；不会跳过证书校验、信任所有用户 CA 或降级到 HTTP。请为节点配置系统受信证书。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "内置 Tasks 的原生任务详情桥依赖 AndroidX WebKit 的 WebMessageListener；不可用时只禁用原生详情入口并提示。开发约束见 built-in-skills/app-development/SKILL.md。",
-                color = c.muted, style = MaterialTheme.typography.bodySmall,
-            )
+            Spacer(Modifier.height(16.dp))
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
+                Column {
+                    XGroupTitle("应用")
+                    XGroupCard {
+                        val appRows = listOf(
+                            "应用版本" to "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            "应用包名" to BuildConfig.APPLICATION_ID,
+                            "构建类型" to if (BuildConfig.DEBUG) "Debug" else "Release",
+                            "Server 地址" to container.connections.effectiveServerUrl(),
+                        )
+                        appRows.forEachIndexed { index, (label, value) ->
+                            SettingsRow(label, value = value)
+                            if (index != appRows.lastIndex) XCardRowDivider()
+                        }
+                    }
+                }
+                Column {
+                    XGroupTitle("节点")
+                    XGroupCard {
+                        val nodeRows = listOf(
+                            "当前节点" to (session?.label ?: "未连接"),
+                            "节点 ID" to (session?.harnessId ?: "—"),
+                            "节点协议版本" to (session?.protocolVersion?.let { "v$it" } ?: "—"),
+                            "节点模型" to (session?.let { "${it.provider}/${it.model}" } ?: "—"),
+                            "节点权限" to (session?.permission ?: "—"),
+                            "节点工作目录" to (session?.workdir ?: "—"),
+                            "节点应用" to "仅手机视图，运行在节点",
+                        )
+                        nodeRows.forEachIndexed { index, (label, value) ->
+                            SettingsRow(label, value = value)
+                            if (index != nodeRows.lastIndex) XCardRowDivider()
+                        }
+                    }
+                }
+                Column {
+                    XGroupTitle("说明")
+                    XGroupCard {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            AboutNote("Android 客户端是远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机上运行 xgrass-harness、CUA、PTY 或 Apps 运行时。")
+                            AboutNote("应用中心：手机连接节点后可搜索、打开、刷新、关闭和启停节点应用，只保留一个活动应用视图。关闭应用只释放手机视图并撤销该应用会话，不会停止节点应用；停止应用会停止节点上的运行时。")
+                            AboutNote("连接与中继：已认领账号节点优先局域网，不可达时回退原生中继。中继打开应用时使用与 Server/Host 的 XGRASS_RELAY_WEB_ORIGIN 一致的可信 Web Origin（默认 https://chat.example.com，详见 docs/deploy-relay.md）；直连、手填和局域网连接不附带中继凭据。")
+                            AboutNote("证书限制：系统 WebView 只信任系统 CA。仅由当前会话信任的局域网私有 CA 无法安全支持 WebView 的 HTTPS/WSS，会显示明确错误并保留原生聊天；不会跳过证书校验、信任所有用户 CA 或降级到 HTTP。请为节点配置系统受信证书。")
+                            AboutNote("内置 Tasks 的原生任务详情桥依赖 AndroidX WebKit 的 WebMessageListener；不可用时只禁用原生详情入口并提示。开发约束见 built-in-skills/app-development/SKILL.md。")
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+@Composable
+private fun AboutNote(text: String) {
+    val c = LocalXColors.current
+    Text(text, color = c.tertiary, style = XType.caption())
 }
 

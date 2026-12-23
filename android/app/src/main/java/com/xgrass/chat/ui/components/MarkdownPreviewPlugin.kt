@@ -1,13 +1,17 @@
 package com.xgrass.chat.ui.components
 
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Paint
 import android.graphics.Shader
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
 import android.text.style.CharacterStyle
 import android.text.style.ClickableSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.LineBackgroundSpan
 import android.view.View
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.domain.MarkdownImageSrc
@@ -45,23 +49,18 @@ internal fun peekFenceLiteral(code: String): String {
     return if (lines.size <= PEEK_LINES) peek.take(PEEK_CHARS) else peek
 }
 
-internal class MarkdownPreviewPlugin(
-    private val onOpenPreview: (PreviewRequest) -> Unit,
-    private val defaultCollapsed: Boolean = true,
-) : AbstractMarkwonPlugin() {
-
-    // Per-instance expansion lives only in this plugin. It is intentionally not
-    // written back to node appearance: the node setting only seeds new renders.
+/**
+ * Expansion state survives renderer recreation on theme/palette changes so a
+ * toggle is not lost when colors are re-bound.
+ */
+internal class MarkdownPreviewState(val defaultCollapsed: Boolean) {
     private val expandedKeys = mutableSetOf<String>()
     private val collapsedKeys = mutableSetOf<String>()
 
-    /** Invoked after a fence toggle so the host can re-run setMarkdown on its TextView. */
-    var onRedraw: (() -> Unit)? = null
-
-    internal fun isExpanded(key: String): Boolean =
+    fun isExpanded(key: String): Boolean =
         if (defaultCollapsed) key in expandedKeys else key !in collapsedKeys
 
-    internal fun toggleExpanded(key: String): Boolean {
+    fun toggle(key: String): Boolean {
         val next = !isExpanded(key)
         if (defaultCollapsed) {
             if (next) expandedKeys.add(key) else expandedKeys.remove(key)
@@ -70,6 +69,25 @@ internal class MarkdownPreviewPlugin(
         }
         return next
     }
+}
+
+internal class MarkdownPreviewPlugin(
+    private val onOpenPreview: (PreviewRequest) -> Unit,
+    private val defaultCollapsed: Boolean = true,
+    private val actionColor: Int = Color.parseColor("#4176E6"),
+    private val mutedColor: Int = Color.parseColor("#61666B"),
+    private val codeBackground: Int = Color.parseColor("#F5F6F8"),
+    private val borderColor: Int = Color.parseColor("#E9ECF2"),
+    private val blockRadiusPx: Float = 28f,
+    private val state: MarkdownPreviewState = MarkdownPreviewState(defaultCollapsed),
+) : AbstractMarkwonPlugin() {
+
+    /** Invoked after a fence toggle so the host can re-run setMarkdown on its TextView. */
+    var onRedraw: (() -> Unit)? = null
+
+    internal fun isExpanded(key: String): Boolean = state.isExpanded(key)
+
+    internal fun toggleExpanded(key: String): Boolean = state.toggle(key)
 
     override fun configureVisitor(builder: MarkwonVisitor.Builder) {
         builder.on(FencedCodeBlock::class.java) { visitor, node ->
@@ -81,19 +99,31 @@ internal class MarkdownPreviewPlugin(
     }
 
     private fun visitFencedCodeBlock(visitor: MarkwonVisitor, block: FencedCodeBlock) {
-        val info = block.info
+        val info = block.info.orEmpty()
         val code = block.literal.orEmpty()
-        val key = fenceKey(info.orEmpty(), code)
+        val key = fenceKey(info, code)
         val hasCode = code.isNotEmpty()
         val expanded = !hasCode || isExpanded(key)
+        val en = java.util.Locale.getDefault().language == "en"
         visitor.blockStart(block)
         val start = visitor.length()
+        val language = info.trim().lineSequence().firstOrNull()?.trim().orEmpty()
+        val headerText = language.ifEmpty { if (en) "code" else "代码" }.take(24)
+        val langStart = visitor.length()
+        visitor.builder().append(headerText)
+        visitor.builder().setSpan(
+            ForegroundColorSpan(mutedColor),
+            langStart,
+            langStart + headerText.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
         if (hasCode) {
-            val label = "预览"
+            visitor.builder().append("   ")
+            val label = if (en) "Preview" else "预览"
             val labelStart = visitor.length()
             visitor.builder().append(label)
             visitor.builder().setSpan(
-                LaunchPreviewSpan(color = Color.parseColor("#2563EB")) {
+                ActionSpan(color = actionColor) {
                     val name = PreviewKindClassifier.fencePreviewName(info)
                     onOpenPreview(
                         PreviewRequest(
@@ -107,18 +137,23 @@ internal class MarkdownPreviewPlugin(
                 },
                 labelStart,
                 labelStart + label.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
             visitor.builder().append("  ")
-            val toggleLabel = if (expanded) "折叠" else "展开"
+            val toggleLabel = when {
+                expanded -> if (en) "Collapse" else "折叠"
+                else -> if (en) "Expand" else "展开"
+            }
             val toggleStart = visitor.length()
             visitor.builder().append(toggleLabel)
             visitor.builder().setSpan(
-                LaunchPreviewSpan(color = Color.parseColor("#2563EB")) {
+                ActionSpan(color = actionColor) {
                     toggleExpanded(key)
                     onRedraw?.invoke()
                 },
                 toggleStart,
                 toggleStart + toggleLabel.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
             visitor.ensureNewLine()
         }
@@ -129,6 +164,12 @@ internal class MarkdownPreviewPlugin(
             .append(if (expanded) highlighted else withLastLineFade(highlighted))
         visitor.ensureNewLine()
         visitor.builder().append('\u00a0')
+        visitor.builder().setSpan(
+            CodeBlockBackgroundSpan(codeBackground, borderColor, blockRadiusPx),
+            start,
+            visitor.length(),
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
         CoreProps.CODE_BLOCK_INFO.set(visitor.renderProps(), info)
         visitor.setSpansForNodeOptional(block, start)
         visitor.blockEnd(block)
@@ -156,7 +197,7 @@ internal class MarkdownPreviewPlugin(
         val source = image.destination
         if (end > start && source.isNotBlank()) {
             visitor.builder().setSpan(
-                LaunchPreviewSpan(color = null) {
+                ActionSpan(color = null) {
                     when (val resolved = MarkdownImageSrc.resolve(source)) {
                         is MarkdownImageSrc.Resolved.Local ->
                             onOpenPreview(PreviewRequest(PreviewSource.NodeFile(resolved.path)))
@@ -167,8 +208,60 @@ internal class MarkdownPreviewPlugin(
                 },
                 start,
                 end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
         }
+    }
+}
+
+private class CodeBlockBackgroundSpan(
+    private val background: Int,
+    private val border: Int,
+    private val radius: Float,
+) : LineBackgroundSpan {
+    override fun drawBackground(
+        canvas: Canvas,
+        paint: Paint,
+        left: Int,
+        right: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        lineNumber: Int,
+    ) {
+        if (right <= left) return
+        val fill = Paint(paint).apply {
+            color = background
+            style = Paint.Style.FILL
+        }
+        val stroke = Paint(paint).apply {
+            color = border
+            style = Paint.Style.STROKE
+            strokeWidth = 1f
+        }
+        val topF = top.toFloat() - 1f
+        val bottomF = bottom.toFloat() + 1f
+        canvas.drawRoundRect(
+            left.toFloat(),
+            topF,
+            right.toFloat(),
+            bottomF,
+            radius,
+            radius,
+            fill,
+        )
+        canvas.drawRoundRect(
+            left.toFloat() + 0.5f,
+            topF + 0.5f,
+            right.toFloat() - 0.5f,
+            bottomF - 0.5f,
+            radius,
+            radius,
+            stroke,
+        )
     }
 }
 
@@ -201,7 +294,7 @@ private class LastLineFadeSpan : CharacterStyle() {
     }
 }
 
-private class LaunchPreviewSpan(
+private class ActionSpan(
     private val color: Int?,
     private val onClick: () -> Unit,
 ) : ClickableSpan() {

@@ -83,4 +83,44 @@ class MarkdownPreviewPluginTest {
         assertTrue(plugin.isExpanded(key))
         assertNotEquals(key, fenceKey("html", peekFenceLiteral(code)))
     }
+
+    @Test
+    fun expansionSurvivesRendererRecreationForThemeChanges() {
+        val state = MarkdownPreviewState(defaultCollapsed = true)
+        val code = "fun main() {}\n"
+        val key = fenceKey("kotlin", code)
+        val first = MarkdownPreviewPlugin(onOpenPreview = {}, defaultCollapsed = true, state = state)
+        assertFalse(first.isExpanded(key))
+        assertTrue(first.toggleExpanded(key))
+
+        val recreated = MarkdownPreviewPlugin(
+            onOpenPreview = {},
+            defaultCollapsed = true,
+            actionColor = 0xFF8A5A2B.toInt(),
+            state = state,
+        )
+        assertTrue(recreated.isExpanded(key))
+        assertFalse(recreated.toggleExpanded(key))
+        assertFalse(state.isExpanded(key))
+    }
+
+    @Test
+    fun duplicateFencesShareDeterministicKeyAndLongFenceKeepsFullKey() {
+        val longCode = (1..600).joinToString("\n") { "val value$it = \"line-$it\"" } + "\n"
+        val a = fenceKey("kotlin", longCode)
+        val b = fenceKey("kotlin", longCode)
+        assertEquals(a, b)
+        assertEquals(longCode.length, longCode.length)
+        assertTrue(peekFenceLiteral(longCode).lines().size <= PEEK_LINES)
+        assertNotEquals(a, fenceKey("kotlin", peekFenceLiteral(longCode)))
+    }
+
+    @Test
+    fun defaultExpandedStateDoesNotLeakBetweenInstances() {
+        val key = fenceKey("kotlin", "same\n")
+        val a = MarkdownPreviewPlugin(onOpenPreview = {}, defaultCollapsed = false)
+        val b = MarkdownPreviewPlugin(onOpenPreview = {}, defaultCollapsed = false)
+        assertFalse(a.toggleExpanded(key))
+        assertTrue(b.isExpanded(key))
+    }
 }

@@ -170,10 +170,10 @@ private fun DocxContentView(doc: ParsedDocx) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .border(1.dp, c.border, RoundedCornerShape(4.dp)),
+                            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.sm)),
                     ) {
                         for ((rowIndex, row) in block.rows.withIndex()) {
-                            Row(Modifier.fillMaxWidth().background(if (rowIndex % 2 == 0) c.surface else c.codeBg)) {
+                            Row(Modifier.fillMaxWidth().background(if (rowIndex % 2 == 0) c.surface else c.bgSoft)) {
                                 if (row.isEmpty()) {
                                     Text(" ", modifier = Modifier.padding(6.dp))
                                 }
@@ -256,7 +256,7 @@ private fun XlsxContentView(parsed: ParsedXlsx) {
         SheetGrid(sheet, Modifier.weight(1f))
         DividerLine()
         Row(
-            Modifier.fillMaxWidth().height(48.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             for ((index, item) in parsed.sheets.withIndex()) {
@@ -264,12 +264,18 @@ private fun XlsxContentView(parsed: ParsedXlsx) {
                 Box(
                     Modifier
                         .padding(horizontal = 4.dp)
-                        .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(8.dp))
-                        .border(1.dp, if (active) c.blue else c.border, RoundedCornerShape(8.dp))
+                        .heightIn(min = 48.dp)
+                        .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(UiRadius.sm))
+                        .border(UiRadius.hairline, if (active) c.blue else c.border, RoundedCornerShape(UiRadius.sm))
                         .clickable { selected = index }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(item.name.ifBlank { "Sheet${index + 1}" }, color = if (active) c.blue else c.text, fontSize = 12.sp)
+                    Text(
+                        item.name.ifBlank { "Sheet${index + 1}" },
+                        color = if (active) c.blue else c.text,
+                        style = XType.base(13f, 1.4f),
+                    )
                 }
             }
         }
@@ -384,8 +390,8 @@ private fun SlideCard(slide: SlideData) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(12.dp))
-            .border(1.dp, c.border, RoundedCornerShape(12.dp))
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

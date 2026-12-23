@@ -1,0 +1,18 @@
+# Allowlist for Dockerfile.server. BuildKit uses this file when -f points at
+# Dockerfile.server, so Android/UI/docs never enter the Server build context.
+*
+!Cargo.toml
+!Cargo.lock
+!THIRD_PARTY_NOTICES.md
+!.cargo/
+!.cargo/config.toml
+!crates/
+!crates/**
+!src-tauri/
+!src-tauri/**
+
+**/target
+src-tauri/gen
+src-tauri/binaries
+src-tauri/icons/android
+src-tauri/icons/ios

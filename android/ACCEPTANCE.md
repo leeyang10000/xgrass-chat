@@ -104,3 +104,22 @@ adb 可见：真机 `R87HPB6PEUHIMJDU`（Redmi 22041211AC，Android 14 / API 34�
 3. 连续刷新、退后台再返回、切换 Wi-Fi 后旧节点不得复活。
 4. 关闭节点后约 5s 宽限，页面不得永久显示「正在扫描」；无节点时 8s 后应说明未收到广播或解析失败。
 5. 模拟器：`npm run android:reverse` 后刷新应出现「本机 Harness（模拟器）」；去掉映射后提示运行 reverse。Release 包不得走明文本机探测。
+
+## 2026-12-24 Android UI 对齐交接实现记录
+
+范围：仅修改 `android/app/src/main/java/com/xgrass/chat/` UI 与必要根界面接线、`android/app/src/test/` 及 `android/` 文档；未改 Web、Rust、协议、数据库、节点配置、控制器/SSE 归并、网络、通知服务或 WebView 桥接。
+
+实现：
+- **A 基础**：`ui/Theme.kt` 由纯 Kotlin 解析 Web 12 组明暗色板；`ui/UiMetrics.kt` 冻结间距/圆角/字号/公共几何与纯函数；`ui/components/UiPrimitives.kt` 新增玻璃感表面、48dp 触区圆键/圆键按钮、分组卡、设置图标盘、状态标签、提示横幅与统一圆角 28 的 `XDialogShell`；原有 `XButton/XTextField/XSwitch/SettingsRow/ChoiceChips/ConfirmDialog/XDialog/AlertDialog` 调用切换到公共样式与矢量图标。
+- **B 顶栏/抽屉**：`ChatChrome.kt` 实现 56dp 顶栏、44dp 菜单键、标题胶囊（Xgrass 标识/名称、节点名与真实状态点、点击原连接面板）；`ChatDrawer` 只展示真实当前节点/账号入口与既有连接面板入口，底栏为弹性节点胶囊 + 应用 + 最右设置（48dp 触区、44dp 视觉、8dp 视觉间隔）；`MainActivity` 根状态维护 `drawerOpen`，纳入 `focused`/覆盖层/应用可见/Tasks 活动判断，并在断开、节点 generation 切换、通知跳转时关闭；返回/遮罩先关抽屉。
+- **C 时间线/轮末**：`domain/TurnActions.kt` 纯函数推导轮末唯一目标（`deriveTurnFooters`）与真实脚注；`ChatTimeline.kt` 实现居中阅读列（正文 ≤720dp、手机左右 16dp）、82% 气泡、20 圆角、行类型间距、过程行 24/8/32 几何、过程详情 280dp 内滚动、轮末操作挂载；`ReplyActions.kt` 实现复制（1.4s 对勾）、`ACTION_SEND` 分享、只读可选全文面板与右侧脚注；脚注与过程共享展开状态。`ChatScreen` 改为仅在用户位于底部时跟随流式，上翻不被拉回。
+- **D 输入区**：`ChatComposer.kt` 独立组件，居中最大宽 696、左右 12、常态 28/聚焦页脚 20 圆角、内部 6；单排 56 附件托盘；15sp/1.45 输入与按可用高度 40% 推导 2–6 行；停止/语音/发送按原条件复用；计划/压缩页脚胶囊与忙态提示；上下文 15dp 环形指示 + 真实百分比。
+- **E 内容框**：`Components.kt`/`MarkdownPreviewPlugin.kt` 主题化 Markwon 链接/代码/引用/表格/列表与代码块标题栏和背景，保留 Markwon 原插件链、`fenceKey`/`peekFenceLiteral`/展开状态；工具/清单/提醒/任务/报告/计划/文件/审批/提问/计划审核卡片统一切换圆角 14/20、hairline 边框、矢量图标与防重复提交；附件托盘与换行在 48dp 触区下保留省略/大小/删除/预览。
+- **F 设置/连接**：`SettingsScreen.kt` 设置目录改为分组卡（顺序与权限条件不变）、外观页分组与真实气泡预览、字号步进矢量键、后台提醒分组、关于页分组；`ConnectionScreen.kt`/`AuthScreen.kt` 关闭/新增/显示隐藏密码/更多/信息/返回/勾选/链接箭头换为矢量图标，退出/证书信任/忘记设备/删除手填统一 `ConfirmDialog` 或 `XDialogShell`；`XDialogShell` 键盘避让、正文滚动、动作换行。
+- **G 其余页面**：`AppsScreens.kt`/`TaskDetailScreen.kt`/`PreviewScreen.kt`/`PreviewOffice.kt` 刷新/更多图标、卡片/按钮/状态标签与圆角边框统一，任务详情复用卡片/气泡/过程组件，预览的图片缩放、PDF 页码/缩放、跳页弹窗改矢量与统一弹窗，代码高亮改用主题语义色；保留原沉浸视口与交互/安全路径。
+
+验证（本机 Windows，JDK Android Studio JBR 25，Gradle Wrapper 9.6.0，AGP 9.5.1）：
+- 改前基线：`./gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 通过（既有测试，0 失败）。
+- 改后最终：`./gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 通过；JVM 单元测试 202 个 0 失败（新增 `ThemePaletteTest`、`TurnActionsTest`、`UiMetricsTest` 与 `MarkdownPreviewPluginTest` 扩展）；lint `0 errors, 66 warnings, 8 hints`；Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`（约 34.8 MB）。
+- 未执行（环境阻塞）：本机 `adb` 不在 PATH、无可用模拟器/真机/节点服务，未重新留存设备改前后截图，未做 320/360/412/800 宽度、明暗、六色板真机像素量测、系统字号/缩放、手势/三键导航、键盘升降、旋转、断网重连、通知跳转、真实点击复制/系统分享/选择文字与 TalkBack 实测；这些项需在具备设备的环境按计划第 11 节补测，不以 JVM/lint/编译替代真机验收。
+- 明确未实现/差异：未引入 JetBrains Mono 字体资源（工程无字体文件/授权来源，代码沿用系统等宽并关闭连字），未引入背景模糊（按计划优先稳定 Compose 实色+细描边+轻投影实现）；代码块/表格在原生 Markwon TextView 中以 Span/主题绘制近似，未做独立 Compose 代码卡分块渲染；其余应用/任务/预览页面仅做组件与样式收口，未新增任何计划外业务能力。

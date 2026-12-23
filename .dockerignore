@@ -2,13 +2,21 @@
 .git
 .gitignore
 .cursor
+.github
 .tmp
 .xgrass
 .xgrass-chat
 **/.DS_Store
+**/.idea
+**/.gradle
 **/*.log
 debug.log
 *.tsbuildinfo
+docs
+examples
+
+# Android / Gradle outputs (never part of Server, Web, Admin, or Harness images)
+android
 
 # Rust / Node build outputs and caches
 target

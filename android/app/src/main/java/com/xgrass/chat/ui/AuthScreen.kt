@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -43,6 +45,7 @@ import com.xgrass.chat.data.AccountDeviceSelector
 import com.xgrass.chat.data.ClaimedKey
 import com.xgrass.chat.data.LanBinding
 import com.xgrass.chat.data.ManualNode
+import com.xgrass.chat.ui.components.XInlineIconButton
 import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
@@ -122,10 +125,16 @@ fun AuthContent(
                 modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Password,
                 trailing = {
-                    Box(
-                        Modifier.size(36.dp).clickable(enabled = !claimBusy) { showClaim = !showClaim },
-                        contentAlignment = Alignment.Center,
-                    ) { Text(if (showClaim) "◉" else "○", color = c.muted, fontSize = 18.sp) }
+                    XInlineIconButton(
+                        icon = if (showClaim) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                        contentDescription = if (showClaim) "隐藏 Key" else "显示 Key",
+                        onClick = { showClaim = !showClaim },
+                        enabled = !claimBusy,
+                        visualSize = 36.dp,
+                        iconSize = 18.dp,
+                        tint = c.tertiary,
+                        touchSize = 48.dp,
+                    )
                 },
             )
             Spacer(Modifier.height(8.dp))
@@ -266,41 +275,29 @@ fun AuthContent(
     }
 
     forgetLan?.let { binding ->
-        AlertDialog(
-            onDismissRequest = { forgetLan = null },
-            title = { Text("忘记「${binding.name.ifBlank { binding.harnessId }}」？") },
-            text = { Text("只删除本机保存的局域网绑定与 Key，不会撤销远端节点 Key，也不影响手填直连与 Server 账号。") },
-            confirmButton = {
-                Text(
-                    "忘记此设备", color = c.danger, fontWeight = FontWeight.Medium,
-                    modifier = Modifier.clickable {
-                        container.connections.forgetLanDevice(binding.harnessId)
-                        forgetLan = null
-                    }.padding(12.dp),
-                )
+        ConfirmDialog(
+            title = "忘记「${binding.name.ifBlank { binding.harnessId }}」？",
+            text = "只删除本机保存的局域网绑定与 Key，不会撤销远端节点 Key，也不影响手填直连与 Server 账号。",
+            confirmLabel = "忘记此设备",
+            danger = true,
+            onConfirm = {
+                container.connections.forgetLanDevice(binding.harnessId)
+                forgetLan = null
             },
-            dismissButton = {
-                Text("取消", color = c.muted, modifier = Modifier.clickable { forgetLan = null }.padding(12.dp))
-            },
+            onDismiss = { forgetLan = null },
         )
     }
     deleteManual?.let { node ->
-        AlertDialog(
-            onDismissRequest = { deleteManual = null },
-            title = { Text("删除「${node.name}」？") },
-            text = { Text("只删除本机保存的手填节点记录，不会撤销远端节点 Key。") },
-            confirmButton = {
-                Text(
-                    "删除", color = c.danger, fontWeight = FontWeight.Medium,
-                    modifier = Modifier.clickable {
-                        scope.launch { container.connections.forgetManualNode(node) }
-                        deleteManual = null
-                    }.padding(12.dp),
-                )
+        ConfirmDialog(
+            title = "删除「${node.name}」？",
+            text = "只删除本机保存的手填节点记录，不会撤销远端节点 Key。",
+            confirmLabel = "删除",
+            danger = true,
+            onConfirm = {
+                scope.launch { container.connections.forgetManualNode(node) }
+                deleteManual = null
             },
-            dismissButton = {
-                Text("取消", color = c.muted, modifier = Modifier.clickable { deleteManual = null }.padding(12.dp))
-            },
+            onDismiss = { deleteManual = null },
         )
     }
 }

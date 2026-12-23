@@ -84,7 +84,7 @@
      cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
    ```
    覆盖空库/历史 FRP 表升级、重复迁移、同步/认领、策略/封禁/配额、usage 批次去重与跨日汇总、Admin API 权限/CSRF。
-2. 构建/渲染/验证：`docker buildx build ... Dockerfile.server` / `Dockerfile.web` / `Dockerfile.admin`、`docker compose ... config -q`（control+acr、control+ci+acr 负例、node、node+lan）、在 Caddy 容器执行 `caddy validate`、`IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`；检查 Server 镜像无 `/app/ui`、`/app/admin` 与 frpc/frps，Web/Admin 镜像含 `/srv/index.html` 且非 root，Caddy 片段 HTML→静态上游、`/v1`→`3100`。
+2. 构建/渲染/验证：`bash scripts/docker-build.sh server web admin`（WSL docker-ce + 每镜像 dockerignore allowlist）、`docker compose ... config -q`（control+acr、control+ci+acr 负例、node、node+lan）、在 Caddy 容器执行 `caddy validate`、`IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`；检查 Server 镜像无 `/app/ui`、`/app/admin` 与 frpc/frps，Web/Admin 镜像含 `/srv/index.html` 且非 root，Caddy 片段 HTML→静态上游、`/v1`→`3100`。
 3. 双节点矩阵（脚本或人工按 `docs/deploy-relay.md` 第 6 节）：
    - 关闭/仅一端授权不发布 endpoint，本机与 LAN 正常；开启且名单为空时，已授权且会话 ready 的合格节点才发布；非空 allowlist 漏列仍不发布。
    - 仅有效访问票据 + 对应节点 key 可访问 `/api/meta`（返回目标 `harness_id`）；无 key/错 key/错会话/PAT/跨节点/未知域/错误 SNI 全部拒绝；验证 Web OPTIONS、Android 无 Origin、错误 Origin、管理/健康路径。

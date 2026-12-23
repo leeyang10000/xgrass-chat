@@ -17,21 +17,15 @@
 
 非 root 镜像 `xgrass-server`（本地测试名；生产 ACR 仓库为 `xgrass-chat-server`）、静态 `xgrass-chat-web` / `xgrass-chat-admin` 与节点镜像 `xgrass-harness` 及控制面 Compose 位于 `deploy/docker/`；`xgrass-frps` 等旧 FRP 镜像/入口已删除。节点 Harness 镜像由独立手动 `.github/workflows/publish-harness.yml` 发布到 ACR（`xgrass-harness` 的输入 tag 与 SHA7）并发布 GitHub Release `harness-<tag>`（compose + env 示例 + 各平台二进制），**不随 Server 构建/部署**。控制面数据库使用独立 `mysql:8.4` 服务（base 默认 `mysql:8.4`，生产 ACR overlay 为 `.../xgrass/mysql:8.4`，不跟随 Server tag），控制面数据目录为 `data/server`（主密钥）与 `data/mysql`（生产在 `/root/xgrass-chat/data/`）。完整端口/DNS/证书/备份/升级/首次切换/原生中继说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md) 与 [`docs/deploy-relay.md`](docs/deploy-relay.md)。生产镜像使用阿里云 ACR 前缀 `registry.example.com/xgrass`（`.../xgrass/xgrass-chat-server:<tag>`、`.../xgrass/xgrass-chat-web:<tag>`、`.../xgrass/xgrass-chat-admin:<tag>`、`.../xgrass/xgrass-harness:<tag>`；**不得使用或覆盖 mp 的 `xgrass-server` 仓库**）。GitHub Actions 均为手动触发：CI 只本地构建并冒烟、不推送；`publish-server.yml` 校验 tag 后只推送 Server 镜像（输入 tag 与提交 SHA7，去重），默认 `deploy=true`（部署 job 使用受保护 `production` environment，只更新 Server 容器与 Compose/env 模板，不重启 MySQL、不覆盖共享 Caddy、不重建 Web/Admin）；`publish-web.yml` 推送 Web/Admin 静态镜像并可只 `up` web/admin（不重建 Server、不改共享 Caddy）；`relay-edge.yml` 是独立审批的 `production-relay` 边缘启停/回滚流程；`publish-harness.yml` 只推送 `xgrass-harness` 并发布 Release，不 SSH、不部署。不再使用 GHCR 或 push/PR 自动发布。
 
-要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、管理后台 `https://chat-admin.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）；节点推荐在 `.env.node` 填 `XGRASS_SERVER_URL`、`XGRASS_LOGIN_EMAIL`、`XGRASS_LOGIN_PASSWORD`（密码只留本地 `600` env，不写进镜像/日志/Compose 默认值），首次启动自动邮箱密码入网并绑定账号。源码构建与本地验收：
+要求 Docker Compose ≥ 2.24.4；默认只需单公网 IP 给共享边缘 Caddy（Web `https://chat.example.com`、管理后台 `https://chat-admin.example.com`、API `https://chat-server.example.com`，共享边缘配置在 `xgrass-mp` 仓库 `server/docker/caddy/shared-host/`）。`.env.control`/`.env.node` 从示例复制并填写 ACR 前缀、已发布 SHA7 `IMAGE_TAG`、两个分别随机生成的 `MYSQL_ROOT_PASSWORD`/`MYSQL_PASSWORD`（模板留空；直接拼 URL 时 `MYSQL_PASSWORD` 仅用 URL 安全字符）等真实值（已 gitignore，权限建议 `600`）；节点推荐在 `.env.node` 填 `XGRASS_SERVER_URL`、`XGRASS_LOGIN_EMAIL`、`XGRASS_LOGIN_PASSWORD`（密码只留本地 `600` env，不写进镜像/日志/Compose 默认值），首次启动自动邮箱密码入网并绑定账号。源码构建与本地验收（Windows 必须在 WSL 里用发行版自带的 Docker Engine / docker-ce，不要用 Docker Desktop；`scripts/docker-build.sh` 会拒绝 Desktop，并按镜像使用 `Dockerfile.*.dockerignore` 只上传该镜像需要的文件）：
 
 ```bash
 set -euo pipefail
-docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f deploy/docker/Dockerfile.server \
-  -t xgrass-local/xgrass-server:test . || exit 1
-docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f deploy/docker/Dockerfile.web \
-  -t xgrass-local/xgrass-chat-web:test . || exit 1
-docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
-  -f deploy/docker/Dockerfile.admin \
-  -t xgrass-local/xgrass-chat-admin:test . || exit 1
+bash scripts/docker-build.sh server web admin
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
+
+PowerShell 可直接 `.\scripts\docker-build.ps1 server web admin`（内部 `wsl` 进默认发行版再构建）。
 
 最短流程（在 `deploy/docker` 本地示例；生产使用 `/root/xgrass-chat` 下的平铺文件、`.env.control` 与 `.env.release`，先 `cp env.control.example .env.control`、`cp env.node.example .env.node` 并填写、`chmod 600 .env.control .env.node`）：
 

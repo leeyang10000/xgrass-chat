@@ -1,0 +1,11 @@
+# Allowlist for Dockerfile.web: UI sources + static Caddyfile only.
+*
+!ui/
+!ui/**
+!deploy/
+!deploy/docker/
+!deploy/docker/Caddyfile.static
+
+ui/node_modules
+ui/dist
+**/*.tsbuildinfo

@@ -1,8 +1,8 @@
 package com.xgrass.chat.ui.components
 
 import android.content.Context
-import android.graphics.Typeface
 import android.text.method.LinkMovementMethod
+import android.util.TypedValue
 import android.widget.TextView
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -18,12 +18,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,16 +46,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.google.gson.JsonObject
+import com.xgrass.chat.XgrassApplication
 import com.xgrass.chat.data.ApprovalAsk
 import com.xgrass.chat.data.AttachmentRef
 import com.xgrass.chat.data.PlanCard
@@ -51,28 +66,24 @@ import com.xgrass.chat.data.PlanReviewAsk
 import com.xgrass.chat.data.PresentedFile
 import com.xgrass.chat.data.QuestionAnswer
 import com.xgrass.chat.data.QuestionAsk
-import com.xgrass.chat.data.QuestionSpec
 import com.xgrass.chat.data.ScheduleRecord
 import com.xgrass.chat.data.TaskCard
 import com.xgrass.chat.data.TaskReportCard
 import com.xgrass.chat.data.TodoItem
-import com.xgrass.chat.data.arr
-import com.xgrass.chat.data.int
-import com.xgrass.chat.data.objects
-import com.xgrass.chat.data.str
 import com.xgrass.chat.domain.ToolUi
-import com.xgrass.chat.ui.CenteredGlyph
-import com.xgrass.chat.ui.DividerLine
 import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalXColors
-import com.xgrass.chat.ui.Pill
-import com.xgrass.chat.XgrassApplication
+import com.xgrass.chat.ui.UiMetrics
+import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
-import com.xgrass.chat.ui.XSwitch
 import com.xgrass.chat.ui.XTextField
+import com.xgrass.chat.ui.XType
+import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
+import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
+import io.noties.markwon.ext.tables.TableTheme
 import io.noties.markwon.ext.tasklist.TaskListPlugin
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -84,6 +95,7 @@ internal class MarkdownRenderer(
 @Composable
 internal fun rememberMarkwon(): MarkdownRenderer {
     val context = LocalContext.current
+    val colors = LocalXColors.current
     val container = remember {
         (context.applicationContext as? XgrassApplication)?.container
     }
@@ -92,19 +104,56 @@ internal fun rememberMarkwon(): MarkdownRenderer {
     val collapsedFlow = container?.settingsRepository?.codeBlockCollapsed ?: fallbackCollapsed
     val defaultCollapsed by collapsedFlow.collectAsState()
     val openPreview = LocalOpenPreview.current
-    return remember(nodeManager, openPreview, defaultCollapsed) {
+    val expansionState = remember(defaultCollapsed) { MarkdownPreviewState(defaultCollapsed) }
+    return remember(
+        nodeManager, openPreview, defaultCollapsed, context, expansionState,
+        colors.dark, colors.blue, colors.text, colors.codeBg, colors.border, colors.borderStrong,
+        colors.tertiary, colors.surfaceStrong, colors.bgSoft,
+    ) {
         val builder = Markwon.builder(context)
             .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(TablePlugin.create(context))
+            .usePlugin(
+                TablePlugin.create(
+                    TableTheme.buildWithDefaults(context)
+                        .tableCellPadding((8f * context.resources.displayMetrics.density + 0.5f).toInt())
+                        .tableBorderColor(colors.borderStrong.toArgb())
+                        .tableBorderWidth(1)
+                        .tableOddRowBackgroundColor(Color.Transparent.toArgb())
+                        .tableEvenRowBackgroundColor(Color.Transparent.toArgb())
+                        .tableHeaderRowBackgroundColor(colors.bgSoft.toArgb())
+                        .build(),
+                ),
+            )
             .usePlugin(TaskListPlugin.create(context))
+            .usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureTheme(builder: MarkwonTheme.Builder) {
+                    builder
+                        .linkColor(colors.blue.toArgb())
+                        .isLinkUnderlined(true)
+                        .codeTextColor(colors.text.toArgb())
+                        .codeBackgroundColor(colors.codeBg.toArgb())
+                        .codeBlockTextColor(colors.text.toArgb())
+                        .codeBlockBackgroundColor(colors.codeBg.toArgb())
+                        .blockQuoteColor(colors.borderStrong.toArgb())
+                        .thematicBreakColor(colors.border.toArgb())
+                        .listItemColor(colors.tertiary.toArgb())
+                }
+            })
         if (nodeManager != null) {
             for (plugin in MarkdownImages.plugins(nodeManager)) {
                 builder.usePlugin(plugin)
             }
         }
-        // After ImagesPlugin so the Image visitor keeps the drawable spans
-        // and wraps them with the click-to-preview handler.
-        val previewPlugin = MarkdownPreviewPlugin(openPreview, defaultCollapsed)
+        val previewPlugin = MarkdownPreviewPlugin(
+            onOpenPreview = openPreview,
+            defaultCollapsed = defaultCollapsed,
+            actionColor = colors.blue.toArgb(),
+            mutedColor = colors.tertiary.toArgb(),
+            codeBackground = colors.codeBg.toArgb(),
+            borderColor = colors.border.toArgb(),
+            blockRadiusPx = 14f * context.resources.displayMetrics.density,
+            state = expansionState,
+        )
         builder.usePlugin(previewPlugin)
         MarkdownRenderer(builder.build(), previewPlugin)
     }
@@ -114,7 +163,7 @@ internal fun rememberMarkwon(): MarkdownRenderer {
 fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolean = true) {
     val renderer = rememberMarkwon()
     val colors = LocalXColors.current
-    val spSize = 14f * (MaterialTheme.typography.bodyMedium.fontSize.value / 14f)
+    val spSize = MaterialTheme.typography.bodyLarge.fontSize.value
     val content: @Composable () -> Unit = {
         AndroidView(
             modifier = modifier.fillMaxWidth(),
@@ -122,14 +171,20 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolea
                 TextView(ctx).apply {
                     setTextIsSelectable(selectable)
                     movementMethod = LinkMovementMethod.getInstance()
+                    includeFontPadding = false
                     setTextColor(colors.text.toArgb())
-                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, spSize)
-                    setLineSpacing(0f, 1.25f)
+                    setLinkTextColor(colors.blue.toArgb())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
+                    applyLineHeight(this, 1.65f)
                 }
             },
             update = { tv ->
+                tv.setTextIsSelectable(selectable)
                 tv.setTextColor(colors.text.toArgb())
-                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, spSize)
+                tv.setLinkTextColor(colors.blue.toArgb())
+                tv.setLineSpacing(0f, 1f)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
+                applyLineHeight(tv, 1.65f)
                 renderer.plugin.onRedraw = {
                     renderer.markwon.setMarkdown(tv, text)
                 }
@@ -140,21 +195,49 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolea
     if (selectable) SelectionContainer { content() } else content()
 }
 
+/** Set line height from measured font metrics, not Flutter's raw multiplier. */
+private fun applyLineHeight(tv: TextView, ratio: Float) {
+    val paint = tv.paint
+    val desired = paint.textSize * ratio
+    val extra = (desired - paint.fontSpacing).coerceAtLeast(0f)
+    tv.setLineSpacing(extra, 1f)
+}
+
 @Composable
-fun MonospaceText(text: String, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
+fun MonospaceText(
+    text: String,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    maxHeight: Dp? = null,
+    selectable: Boolean = true,
+) {
     val c = LocalXColors.current
-    Box(
-        modifier
-            .fillMaxWidth()
-            .background(c.codeBg, RoundedCornerShape(8.dp))
-            .horizontalScroll(rememberScrollState())
-            .padding(10.dp),
-    ) {
-        Text(
-            text, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = c.text,
-            maxLines = maxLines, overflow = TextOverflow.Ellipsis, softWrap = maxLines == Int.MAX_VALUE,
-        )
+    val shape = RoundedCornerShape(UiRadius.md)
+    val body: @Composable () -> Unit = {
+        Column(
+            modifier
+                .fillMaxWidth()
+                .then(if (maxHeight != null) Modifier.heightIn(max = maxHeight) else Modifier)
+                .background(c.codeBg, shape)
+                .border(UiRadius.hairline, c.border, shape)
+                .verticalScroll(rememberScrollState())
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Text(
+                text,
+                style = XType.base(13f, 1.55f).copy(
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    fontFeatureSettings = "calt 0, liga 0",
+                    color = c.text,
+                ),
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+                softWrap = maxLines == Int.MAX_VALUE,
+            )
+        }
     }
+    if (selectable) SelectionContainer { body() } else body()
 }
 
 fun showAppToast(context: Context, message: String) {
@@ -165,29 +248,13 @@ fun showAppToast(context: Context, message: String) {
 @Composable
 fun ErrorBanner(message: String?, modifier: Modifier = Modifier) {
     if (message.isNullOrBlank()) return
-    val c = LocalXColors.current
-    Box(
-        modifier
-            .fillMaxWidth()
-            .background(c.dangerSoft, RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-    ) {
-        Text(message, color = c.danger, style = MaterialTheme.typography.bodySmall)
-    }
+    XNoticeBanner(message, modifier, NoticeTone.Danger)
 }
 
 @Composable
 fun NoticeBanner(message: String?, modifier: Modifier = Modifier) {
     if (message.isNullOrBlank()) return
-    val c = LocalXColors.current
-    Box(
-        modifier
-            .fillMaxWidth()
-            .background(c.blueSoft, RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-    ) {
-        Text(message, color = c.blue, style = MaterialTheme.typography.bodySmall)
-    }
+    XNoticeBanner(message, modifier, NoticeTone.Info)
 }
 
 fun toolDisplayName(name: String): String = when (name) {
@@ -233,49 +300,61 @@ fun taskStatusLabel(status: String): String = when (status) {
 fun ToolRow(tool: ToolUi) {
     val c = LocalXColors.current
     var expanded by remember(tool.id) { mutableStateOf(false) }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded }
-            .padding(vertical = 3.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 13.sp, modifier = Modifier.width(16.dp))
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = UiMetrics.processMinHeight.dp)
+                .clickable { expanded = !expanded }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(UiMetrics.processLead.dp), contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Outlined.ChevronRight,
+                    contentDescription = null,
+                    tint = c.tertiary,
+                    modifier = Modifier.size(15.dp).rotate(if (expanded) 90f else 0f),
+                )
+            }
+            Spacer(Modifier.width(UiMetrics.processGap.dp))
             Text(
                 toolDisplayName(tool.name),
-                color = if (tool.isError) c.danger else c.muted,
-                fontSize = 12.sp,
-                modifier = Modifier.width(44.dp),
+                color = if (tool.isError) c.red else c.tertiary,
+                style = XType.micro(),
                 maxLines = 1,
+                modifier = Modifier.widthIn(min = 36.dp, max = 56.dp),
             )
+            Spacer(Modifier.width(6.dp))
             Text(
                 toolSubtitle(tool).ifEmpty { if (tool.running) "执行中…" else "完成" },
-                color = if (tool.isError) c.danger else c.text,
-                fontSize = 13.sp,
+                color = if (tool.isError) c.red else c.text,
+                style = XType.base(13f, 1.45f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (tool.running) {
-                Text("…", color = c.blue, fontSize = 13.sp)
+                Spacer(Modifier.width(6.dp))
+                StatusDot(StatusTone.Progress, size = 6)
             }
         }
         if (expanded && (tool.content.isNotBlank() || tool.args.size() > 0 || tool.todos.isNotEmpty())) {
-            Column(Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 32.dp, top = 2.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 if (tool.args.size() > 0) {
-                    MonospaceText(tool.args.toString(), maxLines = 8)
-                    Spacer(Modifier.height(4.dp))
+                    MonospaceText(tool.args.toString(), maxLines = 8, maxHeight = 200.dp)
                 }
                 if (tool.todos.isNotEmpty()) {
-                    for (item in tool.todos) {
-                        Text(
-                            (if (item.status == "completed") "✓ " else "○ ") + item.content,
-                            color = if (item.status == "completed") c.muted else c.text,
-                            fontSize = 13.sp,
-                        )
-                    }
+                    TodoChecklist(tool.todos)
                 }
-                if (tool.content.isNotBlank()) MonospaceText(tool.content, maxLines = 24)
+                if (tool.content.isNotBlank()) {
+                    MonospaceText(tool.content, maxHeight = UiMetrics.processDetailMaxHeight.dp)
+                }
             }
         }
     }
@@ -288,17 +367,33 @@ fun TodoChecklist(todos: List<TodoItem>, modifier: Modifier = Modifier) {
         for (item in todos) {
             val done = item.status == "completed"
             val active = item.status == "in_progress"
-            Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (done) "✓" else if (active) "●" else "○",
-                    color = if (done) c.brand else if (active) c.blue else c.muted,
-                    modifier = Modifier.width(20.dp),
-                )
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        done -> Icon(
+                            Icons.Outlined.CheckCircle,
+                            contentDescription = null,
+                            tint = c.green,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        active -> StatusDot(StatusTone.Progress, size = 7)
+                        else -> Icon(
+                            Icons.Outlined.RadioButtonUnchecked,
+                            contentDescription = null,
+                            tint = c.tertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
                 Text(
                     item.content,
-                    color = if (done) c.muted else c.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    textDecoration = if (done) androidx.compose.ui.text.style.TextDecoration.LineThrough else null,
+                    color = if (done) c.tertiary else c.text,
+                    style = XType.base(14f, 1.55f),
+                    textDecoration = if (done) TextDecoration.LineThrough else null,
                 )
             }
         }
@@ -306,7 +401,13 @@ fun TodoChecklist(todos: List<TodoItem>, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun ReminderCard(schedule: ScheduleRecord, occurrenceAt: Long?, prompt: String, onClick: (() -> Unit)? = null) {
+fun ReminderCard(
+    schedule: ScheduleRecord,
+    occurrenceAt: Long?,
+    prompt: String,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
     val c = LocalXColors.current
     val time = remember(occurrenceAt) {
         occurrenceAt?.let {
@@ -314,24 +415,34 @@ fun ReminderCard(schedule: ScheduleRecord, occurrenceAt: Long?, prompt: String, 
         } ?: ""
     }
     Column(
-        Modifier
+        modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
             .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("提醒 · 已触发", color = c.brand, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            if (time.isNotEmpty()) Text(time, color = c.muted, fontSize = 12.sp)
+            Box(
+                Modifier
+                    .background(c.amber.copy(alpha = 0.12f), RoundedCornerShape(UiRadius.xs))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text("提醒 · 已触发", color = c.amber, style = XType.micro(), fontWeight = FontWeight.Medium)
+            }
+            Spacer(Modifier.weight(1f))
+            if (time.isNotEmpty()) Text(time, color = c.tertiary, style = XType.micro())
         }
-        Spacer(Modifier.height(4.dp))
-        Text(schedule.title.ifEmpty { "自动提醒" }, style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(6.dp))
+        Text(schedule.title.ifEmpty { "自动提醒" }, style = XType.title16(), color = c.text)
         val detail = listOf(schedule.frequency, schedule.timeZone).filter { it.isNotBlank() }.joinToString(" · ")
-        if (detail.isNotBlank()) Text(detail, color = c.muted, fontSize = 12.sp)
+        if (detail.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(detail, color = c.tertiary, style = XType.caption())
+        }
         if (prompt.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
-            Text(prompt, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
+            Text(prompt, color = c.text, style = XType.body(), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -341,18 +452,26 @@ fun AttachmentChip(attachment: AttachmentRef, onClick: () -> Unit) {
     val c = LocalXColors.current
     Row(
         Modifier
-            .background(c.surface, RoundedCornerShape(10.dp))
-            .border(1.dp, c.border, RoundedCornerShape(10.dp))
+            .heightIn(min = 48.dp)
+            .background(c.bgSoft, RoundedCornerShape(UiRadius.sm))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.sm))
             .clickable { onClick() }
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("📎", fontSize = 12.sp)
+        Icon(Icons.Outlined.Description, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
-        Text(attachment.name.ifEmpty { "附件" }, fontSize = 12.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(150.dp))
+        Text(
+            attachment.name.ifEmpty { "附件" },
+            style = XType.caption(),
+            color = c.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 140.dp),
+        )
         if (attachment.size != null) {
             Spacer(Modifier.width(6.dp))
-            Text(formatSize(attachment.size), color = c.muted, fontSize = 11.sp)
+            Text(formatSize(attachment.size), color = c.tertiary, style = XType.micro())
         }
     }
 }
@@ -369,24 +488,35 @@ fun TaskCardView(card: TaskCard, onClick: (Int) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
             .clickable { onClick(card.taskId) }
-            .padding(12.dp),
+            .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("#${card.taskId} ${card.task}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(
+                "#${card.taskId} ${card.task}",
+                style = XType.base(14f, 1.45f, FontWeight.Medium),
+                color = c.text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             Spacer(Modifier.width(8.dp))
             TaskStatusPill(card.status)
         }
         if (card.subAgentName.isNotBlank() || card.className.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     listOf(card.subAgentName, card.className).filter { it.isNotBlank() }.joinToString(" · "),
-                    color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = c.tertiary,
+                    style = XType.caption(),
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
+                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -404,42 +534,66 @@ fun TaskListPanelView(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp)),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(
-            Modifier.fillMaxWidth().clickable { onToggle() }.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            Modifier
+                .widthIn(max = UiMetrics.composerMaxWidth.dp)
+                .fillMaxWidth()
+                .background(c.surface, RoundedCornerShape(UiRadius.md))
+                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md)),
         ) {
-            Text("任务列表", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-            Text("$runningCount 个运行中", color = c.muted, fontSize = 12.sp)
-            Spacer(Modifier.width(6.dp))
-            CenteredGlyph(if (expanded) "⌄" else "›", color = c.muted, fontSize = 14.sp)
-        }
-        if (expanded) {
-            DividerLine()
-            for (task in tasks) {
-                Row(
-                    Modifier.fillMaxWidth().clickable { onOpenTask(task.taskId) }.padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (task.status == "waiting_user") "●" else "○",
-                        color = if (task.status == "waiting_user") c.warn else c.blue,
-                        modifier = Modifier.width(20.dp),
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "#${task.taskId} ${task.task}", style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable { onToggle() }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("任务列表", style = XType.base(14f, 1.45f, FontWeight.Medium), color = c.text, modifier = Modifier.weight(1f))
+                Text("$runningCount 个运行中", color = c.tertiary, style = XType.caption())
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    Icons.Outlined.ExpandMore,
+                    contentDescription = null,
+                    tint = c.tertiary,
+                    modifier = Modifier.size(18.dp).rotate(if (expanded) 180f else 0f),
+                )
+            }
+            if (expanded) {
+                XCardRowDivider(insetStart = 14.dp)
+                for (task in tasks) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { onOpenTask(task.taskId) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(
+                            if (task.status == "waiting_user") StatusTone.Warn else StatusTone.Progress,
+                            size = 7,
                         )
-                        Text(
-                            listOf(taskStatusLabel(task.status), task.subAgentName).filter { it.isNotBlank() }.joinToString(" · "),
-                            color = c.muted, fontSize = 11.sp,
-                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "#${task.taskId} ${task.task}",
+                                style = XType.base(14f, 1.45f),
+                                color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                listOf(taskStatusLabel(task.status), task.subAgentName).filter { it.isNotBlank() }.joinToString(" · "),
+                                color = c.tertiary,
+                                style = XType.micro(),
+                            )
+                        }
+                        Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
                     }
-                    CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
                 }
             }
         }
@@ -451,19 +605,19 @@ fun TaskStatusPill(status: String) {
     val c = LocalXColors.current
     val color = when (status) {
         "running" -> c.blue
-        "completed" -> c.brand
-        "waiting_user" -> c.warn
-        "failed", "interrupted" -> c.danger
-        else -> c.muted
+        "completed" -> c.green
+        "waiting_user" -> c.amber
+        "failed", "interrupted" -> c.red
+        else -> c.secondary
     }
     val bg = when (status) {
         "running" -> c.blueSoft
-        "completed" -> if (c.dark) Color(0xFF1C3324) else Color(0xFFE7F6EC)
-        "waiting_user" -> if (c.dark) Color(0xFF3A2F1A) else Color(0xFFFEF3C7)
-        "failed", "interrupted" -> c.dangerSoft
+        "completed" -> c.green.copy(alpha = if (c.dark) 0.18f else 0.13f)
+        "waiting_user" -> c.amber.copy(alpha = if (c.dark) 0.18f else 0.14f)
+        "failed", "interrupted" -> c.red.copy(alpha = if (c.dark) 0.18f else 0.12f)
         else -> c.bubble
     }
-    Pill(taskStatusLabel(status), color, bg)
+    XStatusTag(taskStatusLabel(status), color, bg)
 }
 
 @Composable
@@ -472,25 +626,39 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
             .clickable { onClick(report.taskId) }
-            .padding(12.dp),
+            .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("#${report.taskId} ${report.title ?: report.subAgentName}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                "#${report.taskId} ${report.title ?: report.subAgentName}",
+                style = XType.base(14f, 1.45f, FontWeight.Medium),
+                color = c.text,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.width(8.dp))
             TaskStatusPill(report.status)
         }
         if (report.summary.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            MarkdownText(report.summary.take(600))
+            Spacer(Modifier.height(8.dp))
+            MarkdownText(report.summary)
         }
         if (report.task.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(report.task, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
+                Text(
+                    report.task,
+                    color = c.tertiary,
+                    style = XType.caption(),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -502,23 +670,30 @@ fun PlanCardView(card: PlanCard, onOpen: (PlanCard) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
             .padding(14.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("计划 · Markdown", color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            CenteredGlyph("×", color = c.muted, fontSize = 16.sp)
-        }
+        Text("计划 · Markdown", color = c.tertiary, style = XType.caption())
         Spacer(Modifier.height(4.dp))
-        Text(card.title.ifEmpty { "计划" }, style = MaterialTheme.typography.titleMedium)
+        Text(card.title.ifEmpty { "计划" }, style = XType.title16(), color = c.text)
         val preview = (card.plan ?: "").lineSequence().filter { it.isNotBlank() }.take(4).joinToString("\n")
         if (preview.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
-            Text(preview, color = c.text, style = MaterialTheme.typography.bodyMedium, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            Text(preview, color = c.text, style = XType.body(), maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
-        Spacer(Modifier.height(8.dp))
-        Text("查看全文", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { onOpen(card) })
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Box(
+                Modifier
+                    .heightIn(min = 40.dp)
+                    .clickable { onOpen(card) }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("查看全文", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
+            }
+        }
     }
 }
 
@@ -529,26 +704,56 @@ fun PresentedFiles(list: List<PresentedFile>, onOpen: (PresentedFile) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp))
-            .padding(10.dp),
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+            .padding(horizontal = 6.dp, vertical = 4.dp),
     ) {
         for (file in list.distinctBy { it.path }) {
             Row(
                 Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 52.dp)
                     .clickable { onOpen(file) }
-                    .padding(vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("📄", fontSize = 14.sp)
-                Spacer(Modifier.width(8.dp))
+                Icon(Icons.Outlined.Description, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(file.path.substringAfterLast('/').substringAfterLast('\\'), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!file.description.isNullOrBlank()) Text(file.description, color = c.muted, fontSize = 12.sp)
+                    Text(
+                        file.path.substringAfterLast('/').substringAfterLast('\\'),
+                        style = XType.base(14f, 1.45f),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!file.description.isNullOrBlank()) {
+                        Text(file.description, color = c.tertiary, style = XType.caption())
+                    }
                 }
-                CenteredGlyph("›", color = c.muted, fontSize = 18.sp)
+                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
             }
+        }
+    }
+}
+
+@Composable
+private fun XCheckbox(checked: Boolean, tint: Color = LocalXColors.current.blue) {
+    val c = LocalXColors.current
+    Box(
+        Modifier
+            .size(20.dp)
+            .background(if (checked) tint else Color.Transparent, RoundedCornerShape(UiRadius.xs))
+            .border(if (checked) 1.5.dp else 1.dp, if (checked) tint else c.borderStrong, RoundedCornerShape(UiRadius.xs)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) {
+            Icon(
+                Icons.Outlined.CheckCircle,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(14.dp),
+            )
         }
     }
 }
@@ -561,43 +766,58 @@ fun ApprovalCardView(
 ) {
     val c = LocalXColors.current
     var always by remember(ask.requestId) { mutableStateOf(false) }
+    var submitted by remember(ask.requestId) { mutableStateOf(false) }
+    val disabled = busy || submitted
+    fun answer(allowed: Boolean) {
+        if (disabled) return
+        submitted = true
+        onAnswer(allowed, always)
+    }
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(16.dp))
-            .border(1.dp, c.border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
+            .background(c.surface, RoundedCornerShape(UiRadius.lg))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
+            .padding(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("等待审批", color = c.warn, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            Pill(ask.toolName.ifEmpty { "tool" }, c.muted, c.bubble)
-        }
-        Spacer(Modifier.height(6.dp))
-        Text("请求权限：${ask.permissions}", style = MaterialTheme.typography.bodyMedium)
-        if (ask.justification.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
-            Text(ask.justification, style = MaterialTheme.typography.bodyMedium, color = c.text)
-        }
-        if (!ask.command.isNullOrBlank()) {
-            Spacer(Modifier.height(8.dp))
-            MonospaceText(ask.command, maxLines = 8)
-        }
-        if (ask.rememberable) {
-            Spacer(Modifier.height(6.dp))
-            Row(
-                Modifier.fillMaxWidth().clickable { always = !always }.padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(if (always) "☑" else "□", fontSize = 16.sp, color = c.text)
-                Spacer(Modifier.width(8.dp))
-                Text("总是允许", style = MaterialTheme.typography.bodyMedium)
-            }
+            StatusDot(StatusTone.Warn, size = 6)
+            Spacer(Modifier.width(6.dp))
+            Text("等待审批", color = c.amber, style = XType.micro(), fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            XStatusTag(ask.toolName.ifEmpty { "tool" }, c.secondary, c.bubble)
         }
         Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-            XButton("拒绝", onClick = { onAnswer(false, false) }, primary = false, enabled = !busy)
-            Spacer(Modifier.width(8.dp))
-            XButton(if (always) "总是允许" else "允许一次", onClick = { onAnswer(true, always) }, enabled = !busy)
+        Text("请求权限：${ask.permissions}", style = XType.title14(), color = c.text)
+        if (ask.justification.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(ask.justification, style = XType.body(), color = c.secondary)
+        }
+        if (!ask.command.isNullOrBlank()) {
+            Spacer(Modifier.height(10.dp))
+            MonospaceText(ask.command, maxHeight = UiMetrics.processDetailMaxHeight.dp)
+        }
+        if (ask.rememberable) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable(enabled = !disabled) { always = !always },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                XCheckbox(checked = always)
+                Spacer(Modifier.width(8.dp))
+                Text("总是允许", style = XType.base(14f, 1.55f), color = c.text)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            XButton("拒绝", onClick = { answer(false) }, primary = false, enabled = !disabled)
+            XButton(if (always) "总是允许" else "允许一次", onClick = { answer(true) }, enabled = !disabled)
         }
     }
 }
@@ -609,71 +829,107 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
         mutableStateOf(ask.questions.associate { q -> q.id to mutableListOf<String>() })
     }
     val otherText = remember(ask.requestId) { mutableStateOf(ask.questions.associate { q -> q.id to "" }) }
+    var submitted by remember(ask.requestId) { mutableStateOf(false) }
+    val disabled = busy || submitted
+    val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.42f).dp
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(16.dp))
-            .border(1.dp, c.border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
+            .background(c.surface, RoundedCornerShape(UiRadius.lg))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
+            .padding(16.dp),
     ) {
-        for (q in ask.questions) {
-            if (!q.header.isNullOrBlank()) {
-                Text(q.header, color = c.muted, fontSize = 12.sp)
-                Spacer(Modifier.height(2.dp))
-            }
-            Text(q.question, style = MaterialTheme.typography.bodyLarge)
-            Spacer(Modifier.height(6.dp))
-            val selected = selections.value[q.id] ?: mutableListOf()
-            for (opt in q.options) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            if (q.multiSelect) {
-                                if (opt.label in selected) selected.remove(opt.label) else selected.add(opt.label)
-                            } else {
-                                selected.clear(); selected.add(opt.label)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(StatusTone.Progress, size = 6)
+            Spacer(Modifier.width(6.dp))
+            Text("需要你的回答", color = c.blue, style = XType.micro(), fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(6.dp))
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxBodyHeight)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            for (q in ask.questions) {
+                if (!q.header.isNullOrBlank()) {
+                    Text(q.header, color = c.tertiary, style = XType.caption())
+                    Spacer(Modifier.height(2.dp))
+                }
+                Text(q.question, style = XType.base(16f, 1.45f, FontWeight.SemiBold), color = c.text)
+                Spacer(Modifier.height(6.dp))
+                val selected = selections.value[q.id] ?: mutableListOf()
+                for (opt in q.options) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clickable(enabled = !disabled) {
+                                if (q.multiSelect) {
+                                    if (opt.label in selected) selected.remove(opt.label) else selected.add(opt.label)
+                                } else {
+                                    selected.clear()
+                                    selected.add(opt.label)
+                                }
+                                selections.value = selections.value.toMutableMap()
                             }
-                            selections.value = selections.value.toMutableMap()
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (q.multiSelect) {
+                            XCheckbox(checked = opt.label in selected)
+                        } else {
+                            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                                if (opt.label in selected) {
+                                    Box(Modifier.size(10.dp).background(c.blue, CircleShape))
+                                } else {
+                                    Icon(
+                                        Icons.Outlined.RadioButtonUnchecked,
+                                        contentDescription = null,
+                                        tint = c.borderStrong,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
                         }
-                        .padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (q.multiSelect) (if (opt.label in selected) "☑" else "□") else (if (opt.label in selected) "◉" else "○"),
-                        color = if (opt.label in selected) c.blue else c.muted,
-                        modifier = Modifier.width(24.dp),
-                    )
-                    Column {
-                        Text(opt.label, style = MaterialTheme.typography.bodyMedium)
-                        if (!opt.description.isNullOrBlank()) Text(opt.description, color = c.muted, fontSize = 12.sp)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(opt.label, style = XType.base(14f, 1.55f), color = c.text)
+                            if (!opt.description.isNullOrBlank()) {
+                                Text(opt.description, color = c.tertiary, style = XType.caption())
+                            }
+                        }
                     }
                 }
+                val other = otherText.value[q.id].orEmpty()
+                XTextField(
+                    value = other,
+                    onValueChange = { next -> otherText.value = otherText.value + (q.id to next) },
+                    placeholder = if (q.options.isEmpty()) "输入回答" else "其他（可选）",
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    enabled = !disabled,
+                )
+                Spacer(Modifier.height(10.dp))
             }
-            val other = otherText.value[q.id].orEmpty()
-            XTextField(
-                value = other,
-                onValueChange = { otherText.value = otherText.value + (q.id to it) },
-                placeholder = if (q.options.isEmpty()) "输入回答" else "其他（可选）",
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            )
-            Spacer(Modifier.height(8.dp))
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            XButton("取消", onClick = onCancel, primary = false, enabled = !busy)
-            Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+            XButton("取消", onClick = onCancel, primary = false, enabled = !disabled)
             XButton(
                 "提交",
                 onClick = {
-                    val answers = ask.questions.map { q ->
-                        val list = (selections.value[q.id] ?: mutableListOf()).toMutableList()
-                        val other = otherText.value[q.id]?.trim().orEmpty()
-                        if (other.isNotEmpty()) list.add(other)
-                        QuestionAnswer(q.id, list)
+                    if (!disabled) {
+                        submitted = true
+                        val answers = ask.questions.map { q ->
+                            val list = (selections.value[q.id] ?: mutableListOf()).toMutableList()
+                            val other = otherText.value[q.id]?.trim().orEmpty()
+                            if (other.isNotEmpty()) list.add(other)
+                            QuestionAnswer(q.id, list)
+                        }
+                        onSubmit(answers)
                     }
-                    onSubmit(answers)
                 },
-                enabled = !busy,
+                enabled = !disabled,
             )
         }
     }
@@ -684,43 +940,70 @@ fun PlanReviewCardView(ask: PlanReviewAsk, onOpen: () -> Unit, onAnswer: (Boolea
     val c = LocalXColors.current
     var feedbackMode by remember(ask.requestId) { mutableStateOf(false) }
     var feedback by remember(ask.requestId) { mutableStateOf("") }
+    var submitted by remember(ask.requestId) { mutableStateOf(false) }
+    val disabled = busy || submitted
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(16.dp))
-            .border(1.dp, c.border, RoundedCornerShape(16.dp))
-            .padding(14.dp),
+            .background(c.surface, RoundedCornerShape(UiRadius.lg))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
+            .padding(16.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("计划 · Markdown", color = c.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-            CenteredGlyph("×", color = c.muted, fontSize = MaterialTheme.typography.bodyLarge.fontSize)
-        }
+        Text("计划 · Markdown", color = c.tertiary, style = XType.caption())
         Spacer(Modifier.height(4.dp))
-        Text(ask.title.ifEmpty { "计划" }, style = MaterialTheme.typography.titleMedium)
+        Text(ask.title.ifEmpty { "计划" }, style = XType.title16(), color = c.text)
         val preview = ask.plan.lineSequence().filter { it.isNotBlank() }.take(5).joinToString("\n")
         if (preview.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
-            Text(preview, style = MaterialTheme.typography.bodyMedium, maxLines = 5, overflow = TextOverflow.Ellipsis)
+            Text(preview, style = XType.base(14f, 1.55f), color = c.text, maxLines = 5, overflow = TextOverflow.Ellipsis)
         }
-        Spacer(Modifier.height(6.dp))
-        Text("查看全文", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { onOpen() })
+        Spacer(Modifier.height(4.dp))
+        Row(
+            Modifier
+                .heightIn(min = 40.dp)
+                .clickable { onOpen() }
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("查看全文", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
+        }
         if (feedbackMode) {
             Spacer(Modifier.height(8.dp))
             XTextField(
-                value = feedback, onValueChange = { feedback = it },
-                placeholder = "说明需要修改的地方", singleLine = false, modifier = Modifier.fillMaxWidth(),
+                value = feedback,
+                onValueChange = { feedback = it },
+                placeholder = "说明需要修改的地方",
+                singleLine = false,
+                enabled = !disabled,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
             if (feedbackMode) {
-                XButton("返回", onClick = { feedbackMode = false }, primary = false, enabled = !busy)
-                Spacer(Modifier.width(8.dp))
-                XButton("提交修改要求", onClick = { onAnswer(false, feedback.ifBlank { null }) }, enabled = !busy)
+                XButton("返回", onClick = { feedbackMode = false }, primary = false, enabled = !disabled)
+                XButton(
+                    "提交修改要求",
+                    onClick = {
+                        if (!disabled) {
+                            submitted = true
+                            onAnswer(false, feedback.ifBlank { null })
+                        }
+                    },
+                    enabled = !disabled,
+                )
             } else {
-                XButton("要求修改", onClick = { feedbackMode = true }, primary = false, enabled = !busy)
-                Spacer(Modifier.width(8.dp))
-                XButton("同意执行", onClick = { onAnswer(true, null) }, enabled = !busy)
+                XButton("要求修改", onClick = { feedbackMode = true }, primary = false, enabled = !disabled)
+                XButton(
+                    "同意执行",
+                    onClick = {
+                        if (!disabled) {
+                            submitted = true
+                            onAnswer(true, null)
+                        }
+                    },
+                    enabled = !disabled,
+                )
             }
         }
     }
@@ -728,27 +1011,55 @@ fun PlanReviewCardView(ask: PlanReviewAsk, onOpen: () -> Unit, onAnswer: (Boolea
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AttachmentWrap(namesAndSizes: List<Pair<String, Long?>>, onRemove: ((Int) -> Unit)? = null, onClick: ((Int) -> Unit)? = null) {
+fun AttachmentWrap(
+    namesAndSizes: List<Pair<String, Long?>>,
+    onRemove: ((Int) -> Unit)? = null,
+    onClick: ((Int) -> Unit)? = null,
+) {
     if (namesAndSizes.isEmpty()) return
     val c = LocalXColors.current
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         namesAndSizes.forEachIndexed { index, (name, size) ->
             Row(
                 Modifier
-                    .background(c.surface, RoundedCornerShape(8.dp))
-                    .border(1.dp, c.border, RoundedCornerShape(8.dp))
-                    .clickable(enabled = onClick != null) { onClick?.invoke(index) }
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                    .heightIn(min = 48.dp)
+                    .background(c.bgSoft, RoundedCornerShape(UiRadius.sm))
+                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.sm))
+                    .clickable(enabled = onClick != null) { onClick?.invoke(index) },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(name, fontSize = 12.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(120.dp))
-                if (size != null) {
-                    Spacer(Modifier.width(4.dp))
-                    Text(formatSize(size), fontSize = 10.sp, color = c.muted)
+                Row(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .padding(start = 10.dp, end = if (onRemove != null) 0.dp else 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        name,
+                        style = XType.caption(),
+                        color = c.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 140.dp),
+                    )
+                    if (size != null) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(formatSize(size), style = XType.micro(), color = c.tertiary)
+                    }
                 }
                 if (onRemove != null) {
-                    Spacer(Modifier.width(6.dp))
-                    CenteredGlyph("×", color = c.muted, fontSize = 14.sp, modifier = Modifier.clickable { onRemove(index) })
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Close,
+                        contentDescription = "移除附件",
+                        onClick = { onRemove(index) },
+                        visualSize = 32.dp,
+                        iconSize = 16.dp,
+                        tint = c.tertiary,
+                        touchSize = 48.dp,
+                    )
                 }
             }
         }

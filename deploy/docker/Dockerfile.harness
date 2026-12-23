@@ -1,14 +1,21 @@
 FROM rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS rust-builder
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libdbus-1-dev \
+    && apt-get install -y --no-install-recommends pkg-config libdbus-1-dev mold \
     && rm -rf /var/lib/apt/lists/*
+ENV CARGO_INCREMENTAL=0 \
+    CARGO_NET_RETRY=8 \
+    CARGO_TERM_COLOR=always \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 WORKDIR /src
+COPY .cargo/config.toml .cargo/config.toml
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src-tauri ./src-tauri
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --locked --release -p xgrass-host --bin xgrass-harness \
+    cargo fetch --locked \
+    && cargo build --locked --release --offline -p xgrass-host --bin xgrass-harness \
     && mkdir -p /out \
     && cp target/release/xgrass-harness /out/xgrass-harness
 

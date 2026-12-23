@@ -6,6 +6,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/docker-engine.sh
+. "$ROOT/scripts/docker-engine.sh"
+xgrass_docker_reexec_if_windows "scripts/docker-smoke.sh" "$@"
+xgrass_docker_require_linux_engine
 
 die() { echo "docker-smoke: $*" >&2; exit 1; }
 say() { echo "docker-smoke: $*"; }
@@ -18,8 +22,6 @@ WEB_IMAGE="${IMAGE_PREFIX}/xgrass-chat-web:${IMAGE_TAG}"
 ADMIN_IMAGE="${IMAGE_PREFIX}/xgrass-chat-admin:${IMAGE_TAG}"
 CADDY_IMAGE="${CADDY_IMAGE:-caddy:2-alpine}"
 MYSQL_IMAGE="${MYSQL_IMAGE:-mysql:8.4}"
-
-docker info >/dev/null 2>&1 || die "Docker daemon is unavailable"
 command -v curl >/dev/null 2>&1 || die "curl is required for edge smoke checks"
 for image in "$SERVER_IMAGE" "$WEB_IMAGE" "$ADMIN_IMAGE"; do
   docker image inspect "$image" >/dev/null 2>&1 || die "missing local image $image (build it first)"

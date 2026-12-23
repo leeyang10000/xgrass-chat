@@ -1,0 +1,22 @@
+# Allowlist for Dockerfile.harness: Rust workspace + bundled apps/skills.
+*
+!Cargo.toml
+!Cargo.lock
+!THIRD_PARTY_NOTICES.md
+!.cargo/
+!.cargo/config.toml
+!crates/
+!crates/**
+!src-tauri/
+!src-tauri/**
+!built-in-apps/
+!built-in-apps/**
+!built-in-skills/
+!built-in-skills/**
+
+**/target
+**/node_modules
+src-tauri/gen
+src-tauri/binaries
+src-tauri/icons/android
+src-tauri/icons/ios

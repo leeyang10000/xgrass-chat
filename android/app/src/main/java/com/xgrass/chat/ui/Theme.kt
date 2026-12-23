@@ -15,6 +15,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +50,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.PlatformTextStyle
@@ -63,77 +72,196 @@ import androidx.compose.ui.unit.sp
 import com.xgrass.chat.data.AppearanceState
 import com.xgrass.chat.data.PaletteId
 
+/**
+ * Semantic color tokens resolved from the Web `styles.css` cascade for all
+ * 6 palettes x light/dark. Legacy names (`muted`, `inputBg`, `danger`, `warn`)
+ * are derived aliases so existing call sites keep compiling.
+ */
 data class XColors(
     val bg: Color,
+    val bgSoft: Color,
     val surface: Color,
+    val surfaceStrong: Color,
     val text: Color,
-    val muted: Color,
-    val bubble: Color,
+    val secondary: Color,
+    val tertiary: Color,
+    val caption: Color,
     val border: Color,
-    val inputBg: Color,
-    val brand: Color,
+    val borderStrong: Color,
+    val hover: Color,
+    val bubble: Color,
     val blue: Color,
+    val blueStrong: Color,
     val blueSoft: Color,
-    val danger: Color,
-    val dangerSoft: Color,
-    val warn: Color,
+    val blueBorder: Color,
+    val green: Color,
+    val amber: Color,
+    val red: Color,
     val codeBg: Color,
     val overlay: Color,
     val dark: Boolean,
-)
-
-private data class Swatch(val canvas: String, val card: String, val accent: String)
-
-private fun paletteSwatch(id: PaletteId, dark: Boolean): Swatch = when (id) {
-    PaletteId.Neutral -> if (dark) Swatch("#1b1d21", "#2a2b2f", "#f1f2f4") else Swatch("#f1f1f3", "#ffffff", "#333333")
-    PaletteId.Warm -> if (dark) Swatch("#221b15", "#342a22", "#eee3d2") else Swatch("#f6efdf", "#fffcf4", "#7a5330")
-    PaletteId.Forest -> if (dark) Swatch("#171f18", "#253027", "#cfe5d1") else Swatch("#e9efe4", "#fbfdf8", "#3f6b47")
-    PaletteId.Ocean -> if (dark) Swatch("#131e23", "#212f35", "#c6e4ef") else Swatch("#e4eef2", "#fafdfe", "#2f6473")
-    PaletteId.Dusk -> if (dark) Swatch("#211a20", "#332931", "#ecd6e9") else Swatch("#f2e9ee", "#fdf9fb", "#7c4a62")
-    PaletteId.Graphite -> if (dark) Swatch("#171b20", "#262c33", "#ecf1f5") else Swatch("#e7eaef", "#fafbfc", "#3c4658")
+    val brand: Color,
+) {
+    val muted: Color get() = secondary
+    val inputBg: Color get() = surface
+    val danger: Color get() = red
+    val dangerSoft: Color get() = if (dark) Color(0xFF3A2022) else Color(0xFFFEE2E2)
+    val warn: Color get() = amber
 }
 
-private fun colorOf(hex: String): Color = Color(android.graphics.Color.parseColor(hex))
+/** Testable token row matching one resolved CSS cascade combination. */
+data class PaletteTokens(
+    val bg: String,
+    val bgSoft: String,
+    val surface: String,
+    val surfaceStrong: String,
+    val text: String,
+    val secondary: String,
+    val tertiary: String,
+    val caption: String,
+    val border: String,
+    val borderStrong: String,
+    val hover: String,
+    val bubble: String,
+    val blue: String,
+    val blueStrong: String,
+    val blueSoft: String,
+    val blueBorder: String,
+    val green: String,
+    val amber: String,
+    val red: String,
+    val codeBg: String,
+    val overlay: String,
+)
+
+private fun neutralTokens(dark: Boolean): PaletteTokens = if (dark) PaletteTokens(
+    bg = "#151517", bgSoft = "#1C1D1F", surface = "#202124", surfaceStrong = "#2A2B2F",
+    text = "#F4F5F7", secondary = "#A8ADB5", tertiary = "#8A8F98", caption = "#737983",
+    border = "#2B2D31", borderStrong = "#373A40", hover = "#27292D", bubble = "#2A2B2F",
+    blue = "#7AAAFF", blueStrong = "#9ABBFF", blueSoft = "#1D293F", blueBorder = "#334A74",
+    green = "#4ED17E", amber = "#F7AD31", red = "#FF7A7A", codeBg = "#24262A", overlay = "#CC000000",
+) else PaletteTokens(
+    bg = "#FFFFFF", bgSoft = "#F6F7F9", surface = "#FFFFFF", surfaceStrong = "#F1F3F5",
+    text = "#0F1115", secondary = "#61666B", tertiary = "#81858C", caption = "#9AA0A8",
+    border = "#E9ECF2", borderStrong = "#DCE1E9", hover = "#F3F5F8", bubble = "#F1F3F5",
+    blue = "#4176E6", blueStrong = "#2F63D4", blueSoft = "#EDF3FE", blueBorder = "#C9DAF9",
+    green = "#22C55E", amber = "#DD8629", red = "#E5484D", codeBg = "#F5F6F8", overlay = "#73090B0F",
+)
+
+private fun mergeTokens(base: PaletteTokens, overrides: Map<String, String>): PaletteTokens {
+    fun pick(key: String, fallback: String) = overrides[key] ?: fallback
+    return base.copy(
+        bg = pick("bg", base.bg), bgSoft = pick("bg-soft", base.bgSoft), surface = pick("surface", base.surface),
+        surfaceStrong = pick("surface-strong", base.surfaceStrong), text = pick("text", base.text),
+        secondary = pick("secondary", base.secondary), tertiary = pick("tertiary", base.tertiary),
+        caption = pick("caption", base.caption), border = pick("border", base.border),
+        borderStrong = pick("border-strong", base.borderStrong), hover = pick("hover", base.hover),
+        bubble = pick("bubble", base.bubble), blue = pick("blue", base.blue),
+        blueStrong = pick("blue-strong", base.blueStrong), blueSoft = pick("blue-soft", base.blueSoft),
+        blueBorder = pick("blue-border", base.blueBorder), green = pick("green", base.green),
+        amber = pick("amber", base.amber), red = pick("red", base.red), codeBg = pick("code-bg", base.codeBg),
+    )
+}
+
+private val lightPaletteOverrides: Map<PaletteId, Map<String, String>> = mapOf(
+    PaletteId.Warm to mapOf(
+        "bg" to "#F6EFDF", "bg-soft" to "#F1E8D6", "surface" to "#FFFCF4", "surface-strong" to "#EDE1CC",
+        "text" to "#251D14", "secondary" to "#6C5A45", "tertiary" to "#8A7863", "caption" to "#A4937C",
+        "border" to "#E6DBC7", "border-strong" to "#D9CCB4", "hover" to "#EFE4CF", "bubble" to "#F0E6D2",
+        "blue" to "#8A5A2B", "blue-strong" to "#6F4520", "blue-soft" to "#F3E6D1", "blue-border" to "#DDC7A3",
+        "code-bg" to "#F5EEDF",
+    ),
+    PaletteId.Forest to mapOf(
+        "bg" to "#E9EFE4", "bg-soft" to "#E2EAD9", "surface" to "#FBFDF8", "surface-strong" to "#D8E4CE",
+        "text" to "#16201A", "secondary" to "#4F6054", "tertiary" to "#718076", "caption" to "#8B998F",
+        "border" to "#D8E2CF", "border-strong" to "#C6D4BB", "hover" to "#DFE8D6", "bubble" to "#E2EAD9",
+        "blue" to "#3F6B47", "blue-strong" to "#315438", "blue-soft" to "#E2EFDF", "blue-border" to "#BCD3B9",
+        "code-bg" to "#EEF3E9",
+    ),
+    PaletteId.Ocean to mapOf(
+        "bg" to "#E4EEF2", "bg-soft" to "#DCE9EE", "surface" to "#FAFDFE", "surface-strong" to "#D3E4EA",
+        "text" to "#102026", "secondary" to "#47616A", "tertiary" to "#6B838C", "caption" to "#869BA3",
+        "border" to "#D2E0E6", "border-strong" to "#BFD2DA", "hover" to "#D9E7EC", "bubble" to "#DCE9EE",
+        "blue" to "#2F6473", "blue-strong" to "#244F5B", "blue-soft" to "#DCEEF4", "blue-border" to "#B4D3DE",
+        "code-bg" to "#EBF2F5",
+    ),
+    PaletteId.Dusk to mapOf(
+        "bg" to "#F2E9EE", "bg-soft" to "#EBDFE6", "surface" to "#FDF9FB", "surface-strong" to "#E4D3DD",
+        "text" to "#241820", "secondary" to "#65505C", "tertiary" to "#826D79", "caption" to "#998793",
+        "border" to "#E3D5DD", "border-strong" to "#D2C0CB", "hover" to "#E9DCE4", "bubble" to "#EBDFE6",
+        "blue" to "#7C4A62", "blue-strong" to "#633A4E", "blue-soft" to "#F4E3EC", "blue-border" to "#DFBFD0",
+        "code-bg" to "#F5EDF2",
+    ),
+    PaletteId.Graphite to mapOf(
+        "bg" to "#E7EAEF", "bg-soft" to "#DFE4EA", "surface" to "#FAFBFC", "surface-strong" to "#D6DDE6",
+        "text" to "#141A22", "secondary" to "#4C5966", "tertiary" to "#6C7987", "caption" to "#87939F",
+        "border" to "#D7DDE4", "border-strong" to "#C4CDD8", "hover" to "#DCE2E9", "bubble" to "#DFE4EA",
+        "blue" to "#3C4658", "blue-strong" to "#2E3746", "blue-soft" to "#E2E8EF", "blue-border" to "#C2CCD9",
+        "code-bg" to "#EEF1F5",
+    ),
+)
+
+private val darkPaletteOverrides: Map<PaletteId, Map<String, String>> = mapOf(
+    PaletteId.Warm to mapOf(
+        "bg" to "#221B15", "bg-soft" to "#2A2119", "surface" to "#2B221A", "surface-strong" to "#3A2E22",
+        "text" to "#F2E9DC", "secondary" to "#B8A891", "tertiary" to "#A08F79", "caption" to "#857663",
+        "border" to "#3B2F24", "border-strong" to "#4A3C2D", "hover" to "#31271E", "bubble" to "#33291F",
+        "blue" to "#E0B07A", "blue-strong" to "#EFC593", "blue-soft" to "#3A2B1C", "blue-border" to "#5A452C",
+        "code-bg" to "#2D241B",
+    ),
+    PaletteId.Forest to mapOf(
+        "bg" to "#171F18", "bg-soft" to "#1D261D", "surface" to "#1D271E", "surface-strong" to "#2A362C",
+        "text" to "#E8F0E8", "secondary" to "#A7B8A9", "tertiary" to "#87988A", "caption" to "#74867A",
+        "border" to "#2B362D", "border-strong" to "#3A483B", "hover" to "#222D24", "bubble" to "#253027",
+        "blue" to "#9ECBA4", "blue-strong" to "#B6DDB9", "blue-soft" to "#223528", "blue-border" to "#36533C",
+        "code-bg" to "#20291F",
+    ),
+    PaletteId.Ocean to mapOf(
+        "bg" to "#131E23", "bg-soft" to "#18252B", "surface" to "#18262C", "surface-strong" to "#22323A",
+        "text" to "#E5F0F4", "secondary" to "#A2B8C0", "tertiary" to "#8298A1", "caption" to "#70868F",
+        "border" to "#26363D", "border-strong" to "#324750", "hover" to "#1D2C32", "bubble" to "#212F35",
+        "blue" to "#8CC8DC", "blue-strong" to "#A9DBEA", "blue-soft" to "#16303A", "blue-border" to "#2B4A56",
+        "code-bg" to "#1A262B",
+    ),
+    PaletteId.Dusk to mapOf(
+        "bg" to "#211A20", "bg-soft" to "#281F26", "surface" to "#281F26", "surface-strong" to "#382C34",
+        "text" to "#F2E8F0", "secondary" to "#BDA9B7", "tertiary" to "#9C8996", "caption" to "#857281",
+        "border" to "#362B33", "border-strong" to "#493A45", "hover" to "#2D242B", "bubble" to "#332931",
+        "blue" to "#DDA6C6", "blue-strong" to "#ECC0D8", "blue-soft" to "#35212F", "blue-border" to "#533349",
+        "code-bg" to "#2B2229",
+    ),
+    PaletteId.Graphite to mapOf(
+        "bg" to "#171B20", "bg-soft" to "#1D2329", "surface" to "#1D232A", "surface-strong" to "#2A323C",
+        "text" to "#E9EEF4", "secondary" to "#A7B2C0", "tertiary" to "#8793A2", "caption" to "#727F8E",
+        "border" to "#2A323B", "border-strong" to "#374252", "hover" to "#222932", "bubble" to "#262C33",
+        "blue" to "#9DB4D4", "blue-strong" to "#B8CBE6", "blue-soft" to "#1E2A3A", "blue-border" to "#34465E",
+        "code-bg" to "#1F262E",
+    ),
+)
+
+fun paletteTokens(dark: Boolean, palette: PaletteId): PaletteTokens {
+    val base = neutralTokens(dark)
+    val overrides = if (dark) darkPaletteOverrides[palette] else lightPaletteOverrides[palette]
+    return if (overrides == null) base else mergeTokens(base, overrides)
+}
+
+private fun colorOf(hex: String): Color {
+    val raw = hex.removePrefix("#")
+    val parsed = raw.toLong(16)
+    return if (raw.length == 8) Color(parsed) else Color(0xFF000000L or parsed)
+}
 
 fun buildColors(dark: Boolean, palette: PaletteId): XColors {
-    val sw = paletteSwatch(palette, dark)
-    if (dark) {
-        return XColors(
-            bg = if (palette == PaletteId.Neutral) Color(0xFF151517) else colorOf(sw.canvas),
-            surface = colorOf(sw.card),
-            text = Color(0xFFF4F5F7),
-            muted = Color(0xFF9AA0A8),
-            bubble = Color(0xFF2A2B2F),
-            border = Color(0xFF303035),
-            inputBg = Color(0xFF202124),
-            brand = colorOf(BrandPaths.GREEN),
-            blue = Color(0xFF7AAAFF),
-            blueSoft = Color(0xFF243247),
-            danger = Color(0xFFF87171),
-            dangerSoft = Color(0xFF3A2022),
-            warn = Color(0xFFFBBF24),
-            codeBg = Color(0xFF1B1C20),
-            overlay = Color(0xCC000000),
-            dark = true,
-        )
-    }
+    val t = paletteTokens(dark, palette)
     return XColors(
-        bg = if (palette == PaletteId.Neutral) Color.White else colorOf(sw.canvas),
-        surface = colorOf(sw.card),
-        text = Color(0xFF0F1115),
-        muted = Color(0xFF6B7280),
-        bubble = Color(0xFFF1F3F5),
-        border = Color(0xFFE9ECF2),
-        inputBg = Color.White,
+        bg = colorOf(t.bg), bgSoft = colorOf(t.bgSoft), surface = colorOf(t.surface),
+        surfaceStrong = colorOf(t.surfaceStrong), text = colorOf(t.text), secondary = colorOf(t.secondary),
+        tertiary = colorOf(t.tertiary), caption = colorOf(t.caption), border = colorOf(t.border),
+        borderStrong = colorOf(t.borderStrong), hover = colorOf(t.hover), bubble = colorOf(t.bubble),
+        blue = colorOf(t.blue), blueStrong = colorOf(t.blueStrong), blueSoft = colorOf(t.blueSoft),
+        blueBorder = colorOf(t.blueBorder), green = colorOf(t.green), amber = colorOf(t.amber),
+        red = colorOf(t.red), codeBg = colorOf(t.codeBg), overlay = colorOf(t.overlay), dark = dark,
         brand = colorOf(BrandPaths.GREEN),
-        blue = Color(0xFF4176E6),
-        blueSoft = Color(0xFFEAF1FF),
-        danger = Color(0xFFDC2626),
-        dangerSoft = Color(0xFFFEE2E2),
-        warn = Color(0xFFB45309),
-        codeBg = Color(0xFFF6F7F9),
-        overlay = Color(0x80000000),
-        dark = false,
     )
 }
 
@@ -176,12 +304,18 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
     )
     val scale = state.fontSize.coerceIn(12, 20) / 14f
     val typography = MaterialTheme.typography.copy(
-        bodyLarge = TextStyle(fontSize = (15 * scale).sp, lineHeight = (22 * scale).sp, color = colors.text),
-        bodyMedium = TextStyle(fontSize = (14 * scale).sp, lineHeight = (21 * scale).sp, color = colors.text),
-        bodySmall = TextStyle(fontSize = (12 * scale).sp, lineHeight = (17 * scale).sp, color = colors.muted),
-        titleMedium = TextStyle(fontSize = (16 * scale).sp, lineHeight = (22 * scale).sp, fontWeight = FontWeight.SemiBold, color = colors.text),
-        titleLarge = TextStyle(fontSize = (20 * scale).sp, lineHeight = (26 * scale).sp, fontWeight = FontWeight.SemiBold, color = colors.text),
-        labelLarge = TextStyle(fontSize = (14 * scale).sp, lineHeight = (18 * scale).sp, fontWeight = FontWeight.Medium, color = colors.text),
+        headlineLarge = XType.base(26f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
+        headlineMedium = XType.base(22f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
+        headlineSmall = XType.title20(scale).copy(color = colors.text),
+        titleLarge = XType.title18(scale).copy(color = colors.text),
+        titleMedium = XType.title16(scale).copy(color = colors.text),
+        titleSmall = XType.title14(scale).copy(color = colors.text),
+        bodyLarge = XType.chatBody(scale).copy(color = colors.text),
+        bodyMedium = XType.body(scale).copy(color = colors.text),
+        bodySmall = XType.caption(scale).copy(color = colors.tertiary),
+        labelLarge = XType.base(14f * scale, 1.4f, FontWeight.SemiBold).copy(color = colors.text, letterSpacing = 0.1.sp),
+        labelMedium = XType.base(12f * scale, 1.35f, FontWeight.SemiBold).copy(color = colors.text, letterSpacing = 0.2.sp),
+        labelSmall = XType.micro(scale).copy(color = colors.tertiary, letterSpacing = 0.2.sp),
     )
     CompositionLocalProvider(LocalXColors provides colors, LocalAppLocale provides state.locale) {
         MaterialTheme(colorScheme = scheme, typography = typography) {
@@ -221,24 +355,29 @@ private fun XButtonShell(
     content: @Composable (Color) -> Unit,
 ) {
     val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.sm)
     val bg = when {
-        !enabled -> c.border
-        danger -> c.dangerSoft
+        !enabled -> c.surfaceStrong
+        danger -> c.red.copy(alpha = 0.12f)
         primary -> c.blue
         else -> Color.Transparent
     }
     val fg = when {
-        !enabled -> c.muted
-        danger -> c.danger
+        !enabled -> c.caption
+        danger -> c.red
         primary -> if (c.dark) c.bg else Color.White
         else -> c.text
     }
     Box(
         modifier = modifier
-            .heightIn(min = 44.dp)
-            .background(bg, RoundedCornerShape(10.dp))
-            .then(if (!primary && !danger) Modifier.border(1.dp, c.border, RoundedCornerShape(10.dp)) else Modifier)
-            .clickable(enabled = enabled, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .background(bg, shape)
+            .then(
+                if (!primary && !danger) Modifier.border(UiRadius.hairline, c.borderStrong, shape)
+                else if (danger) Modifier.border(UiRadius.hairline, c.red.copy(alpha = 0.28f), shape)
+                else Modifier
+            )
+            .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -286,35 +425,44 @@ fun XTextField(
     keyboardType: KeyboardType = KeyboardType.Text,
     imeAction: ImeAction = ImeAction.Done,
     onImeAction: (() -> Unit)? = null,
-    minHeight: Dp = 46.dp,
+    minHeight: Dp = 48.dp,
     textStyle: TextStyle? = null,
+    error: Boolean = false,
 ) {
     val c = LocalXColors.current
+    var focused by remember { mutableStateOf(false) }
     val style = textStyle ?: MaterialTheme.typography.bodyMedium
+    val shape = RoundedCornerShape(UiRadius.md)
+    val edge = when {
+        error -> c.red
+        focused && enabled -> c.blue
+        !enabled -> c.border
+        else -> c.borderStrong
+    }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         enabled = enabled,
         singleLine = singleLine,
-        textStyle = style.copy(color = c.text),
+        textStyle = style.copy(color = if (enabled) c.text else c.tertiary),
         cursorBrush = SolidColor(c.blue),
         visualTransformation = if (password && !showPassword) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(keyboardType = if (password && !showPassword) KeyboardType.Password else keyboardType, imeAction = imeAction),
         keyboardActions = KeyboardActions(onDone = { onImeAction?.invoke() }, onSend = { onImeAction?.invoke() }, onGo = { onImeAction?.invoke() }),
-        modifier = modifier,
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
         decorationBox = { inner ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = minHeight)
-                    .background(c.inputBg, RoundedCornerShape(10.dp))
-                    .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                    .background(if (enabled) c.surface else c.bgSoft, shape)
+                    .border(if (focused && enabled) 1.dp else UiRadius.hairline, edge, shape)
                     .padding(horizontal = 12.dp, vertical = if (singleLine) 0.dp else 10.dp),
                 verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
             ) {
                 Box(Modifier.weight(1f), contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart) {
                     if (value.isEmpty() && placeholder.isNotEmpty()) {
-                        Text(placeholder, color = c.muted, style = style)
+                        Text(placeholder, color = c.caption, style = style)
                     }
                     inner()
                 }
@@ -336,12 +484,18 @@ fun TopBar(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .height(56.dp)
-            .padding(horizontal = 8.dp),
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
-            IconAction("‹", onBack, contentDescription = "返回")
+            com.xgrass.chat.ui.components.XInlineIconButton(
+                icon = Icons.Outlined.ArrowBack,
+                contentDescription = "返回",
+                onClick = onBack,
+                iconSize = 20.dp,
+                visualSize = 40.dp,
+            )
         }
         if (title != null) {
             Column(Modifier.weight(1f)) {
@@ -428,7 +582,7 @@ fun IconAction(text: String, onClick: () -> Unit, contentDescription: String, en
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        CenteredGlyph(text, color = if (enabled) c.text else c.muted, fontSize = 22.sp)
+        CenteredGlyph(text, color = if (enabled) c.text else c.tertiary, fontSize = 22.sp)
     }
 }
 
@@ -438,20 +592,34 @@ fun SectionSwitchRow(
     hint: String? = null,
     checked: Boolean,
     enabled: Boolean = true,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    tint: Int = 0,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val c = LocalXColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .heightIn(min = if (hint == null) 52.dp else 64.dp)
+            .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Switch) { onCheckedChange(!checked) }
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = c.muted)
+        if (icon != null) {
+            com.xgrass.chat.ui.components.SettingsIcon(icon = icon, tint = tint, danger = false)
         }
+        Column(Modifier.weight(1f).padding(start = if (icon != null) 12.dp else 0.dp)) {
+            Text(
+                title,
+                color = if (enabled) c.text else c.tertiary,
+                style = XType.base(15f, 1.4f, FontWeight.Normal),
+            )
+            if (hint != null) {
+                Spacer(Modifier.height(1.dp))
+                Text(hint, style = XType.caption(), color = c.tertiary)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
         XSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
 }
@@ -459,16 +627,27 @@ fun SectionSwitchRow(
 @Composable
 fun XSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boolean = true) {
     val c = LocalXColors.current
+    val track = when {
+        !enabled -> c.surfaceStrong
+        checked -> c.blue
+        else -> c.borderStrong
+    }
     Box(
         modifier = Modifier
-            .width(44.dp)
-            .height(26.dp)
-            .background(if (checked) c.brand else c.border, RoundedCornerShape(13.dp))
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(3.dp),
-        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+            .size(48.dp)
+            .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Switch) { onCheckedChange(!checked) },
+        contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(20.dp).background(Color.White, RoundedCornerShape(10.dp)))
+        Box(
+            Modifier
+                .width(42.dp)
+                .height(24.dp)
+                .background(track, RoundedCornerShape(12.dp))
+                .padding(2.dp),
+            contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+        ) {
+            Box(Modifier.size(20.dp).background(Color.White.copy(alpha = if (enabled) 1f else 0.7f), RoundedCornerShape(10.dp)))
+        }
     }
 }
 
@@ -480,33 +659,75 @@ fun SettingsRow(
     leading: String? = null,
     danger: Boolean = false,
     onClick: (() -> Unit)? = null,
+    subtitle: String? = null,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    tint: Int = 0,
+    tintedIcon: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     val c = LocalXColors.current
+    val hasValue = !value.isNullOrEmpty()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled && onClick != null) { onClick?.invoke() }
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .heightIn(min = if (subtitle == null) 52.dp else 64.dp)
+            .clickable(enabled = enabled && onClick != null, role = androidx.compose.ui.semantics.Role.Button) { onClick?.invoke() }
+            .padding(
+                start = 16.dp,
+                end = when {
+                    trailing != null || onClick != null -> 12.dp
+                    else -> 16.dp
+                },
+                top = 6.dp,
+                bottom = 6.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (leading != null) {
-            Text(leading, color = c.muted, modifier = Modifier.width(28.dp))
+            Text(leading, color = c.tertiary, modifier = Modifier.width(28.dp))
         }
-        Text(
-            title,
-            color = if (danger) c.danger else if (enabled) c.text else c.muted,
-            style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.weight(1f),
-        )
-        if (!value.isNullOrEmpty()) {
+        if (icon != null) {
+            com.xgrass.chat.ui.components.SettingsIcon(icon = icon, tint = tint, danger = danger, tinted = tintedIcon)
+        }
+        Column(
+            Modifier
+                .weight(1f)
+                .padding(start = if (icon != null) 12.dp else 0.dp),
+        ) {
             Text(
-                value, color = c.muted, style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(180.dp), textAlign = TextAlign.End,
+                title,
+                color = if (!enabled) c.tertiary else if (danger) c.red else c.text,
+                style = XType.base(15f, 1.4f, FontWeight.Normal),
+            )
+            if (subtitle != null) {
+                Spacer(Modifier.height(1.dp))
+                Text(subtitle, style = XType.caption(), color = c.tertiary)
+            }
+        }
+        if (hasValue) {
+            Spacer(Modifier.width(12.dp))
+            Text(
+                value.orEmpty(),
+                color = c.secondary,
+                style = XType.body(),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 150.dp),
+                textAlign = TextAlign.End,
             )
         }
-        if (onClick != null) {
-            Spacer(Modifier.width(6.dp))
-            CenteredGlyph("›", color = c.muted, fontSize = 20.sp)
+        if (trailing != null) {
+            Spacer(Modifier.width(8.dp))
+            trailing()
+        }
+        if (onClick != null && trailing == null) {
+            Spacer(Modifier.width(4.dp))
+            androidx.compose.material3.Icon(
+                Icons.Outlined.ChevronRight,
+                contentDescription = null,
+                tint = c.tertiary,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
@@ -514,12 +735,12 @@ fun SettingsRow(
 @Composable
 fun DividerLine() {
     val c = LocalXColors.current
-    Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
+    Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
 }
 
 @Composable
 fun Pill(text: String, color: Color, bg: Color) {
-    Box(Modifier.background(bg, RoundedCornerShape(999.dp)).padding(horizontal = 8.dp, vertical = 2.dp)) {
-        Text(text, color = color, fontSize = 11.sp, maxLines = 1)
+    Box(Modifier.background(bg, RoundedCornerShape(999.dp)).padding(horizontal = 8.dp, vertical = 3.dp)) {
+        Text(text, color = color, fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, fontWeight = FontWeight.Medium)
     }
 }

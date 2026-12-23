@@ -1,0 +1,187 @@
+package com.xgrass.chat.domain
+
+import com.xgrass.chat.data.TaskReportCard
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TurnActionsTest {
+    private fun user(id: String, text: String = "question") = UserEntry(id, text, 1L)
+    private fun assistant(
+        id: String,
+        text: String = "",
+        live: Boolean = false,
+        finalized: Boolean = true,
+        thinking: String = "",
+        tools: List<ToolUi> = emptyList(),
+        reports: List<TaskReportCard> = emptyList(),
+        error: String? = null,
+        stopReason: String = "stop",
+        durationMs: Long = 0,
+    ) = AssistantEntry(
+        id = id,
+        timestamp = 2L,
+        thinking = thinking,
+        text = text,
+        tools = tools,
+        taskReports = reports,
+        error = error,
+        stopReason = stopReason,
+        durationMs = durationMs,
+        live = live,
+        finalized = finalized,
+    )
+
+    private fun report(taskId: Int = 7) = TaskReportCard(
+        taskId = taskId, subAgentName = "worker", task = "do work", title = "Title",
+        status = "completed", summary = "report summary",
+    )
+
+    @Test
+    fun adjacentTurnsAttachOneRowToEachLastBody() {
+        val entries = listOf(
+            user("u1"),
+            assistant("a1", "first answer"),
+            user("u2"),
+            assistant("a2", "second answer"),
+        )
+        val footers = deriveTurnFooters(entries)
+        assertEquals(setOf("a1", "a2"), footers.keys)
+        assertEquals("first answer", footers.getValue("a1").text)
+        assertEquals("second answer", footers.getValue("a2").text)
+    }
+
+    @Test
+    fun streamingTurnHidesActionsButCompletedHistoricalTurnsKeepTheirs() {
+        val entries = listOf(
+            user("u1"),
+            assistant("a1", "complete", finalized = true),
+            user("u2"),
+            assistant("a2", "still streaming", live = true, finalized = false),
+        )
+        val footers = deriveTurnFooters(entries)
+        assertEquals(setOf("a1"), footers.keys)
+        assertFalse(footers.containsKey("a2"))
+    }
+
+    @Test
+    fun historyReplayWithoutFinalizedFlagStillWorks() {
+        val entries = listOf(user("u"), assistant("a", "history body", finalized = false))
+        val footers = deriveTurnFooters(entries)
+        assertTrue(footers.containsKey("a"))
+    }
+
+    @Test
+    fun multipleAssistantSegmentsInOneTurnAttachOnlyToLastBody() {
+        val entries = listOf(
+            user("u"),
+            assistant("a1", "first segment"),
+            assistant("a2", "second segment"),
+        )
+        val footers = deriveTurnFooters(entries)
+        assertEquals(setOf("a2"), footers.keys)
+        assertEquals("second segment", footers.getValue("a2").text)
+    }
+
+    @Test
+    fun pureCardsToolsAndEmptyTextAreNeverTargets() {
+        val entries = listOf(
+            user("u1"),
+            assistant("a1", text = "", tools = listOf(ToolUi("t", "bash", content = "ls"))),
+            user("u2"),
+            assistant("a2", text = ""),
+        )
+        assertTrue(deriveTurnFooters(entries).isEmpty())
+    }
+
+    @Test
+    fun pureErrorHasNoActionsButAbortedTextRemainsCopyable() {
+        val errorOnly = listOf(user("u1"), assistant("a1", error = "boom", stopReason = "error"))
+        assertTrue(deriveTurnFooters(errorOnly).isEmpty())
+
+        val aborted = listOf(
+            user("u"),
+            assistant("a", "partial useful answer", error = "aborted", stopReason = "aborted"),
+        )
+        val target = deriveTurnFooters(aborted).getValue("a")
+        assertEquals("partial useful answer", target.text)
+    }
+
+    @Test
+    fun trailingTaskReportReminderOrCompactDoesNotStealActions() {
+        val entries = listOf(
+            user("u"),
+            assistant("body", "main answer"),
+            assistant("report", "report summary", reports = listOf(report())),
+            ReminderEntry("r", com.xgrass.chat.data.ScheduleRecord("s", "提醒", "p"), 1L, "p"),
+            CompactEntry("c", 1L, count = 3, summary = "summary"),
+        )
+        val footers = deriveTurnFooters(entries)
+        assertEquals(setOf("body"), footers.keys)
+        assertEquals("main answer", footers.getValue("body").text)
+        assertFalse(footers.containsKey("report"))
+    }
+
+    @Test
+    fun pureTaskReportTurnIsExcluded() {
+        val entries = listOf(user("u"), assistant("report", "report summary", reports = listOf(report())))
+        assertTrue(deriveTurnFooters(entries).isEmpty())
+    }
+
+    @Test
+    fun paginatedHalfTurnStillHasSingleTarget() {
+        // Older page starts mid-turn (no user message), current page continues it.
+        val entries = listOf(
+            assistant("a1", "older half"),
+            assistant("a2", "newer half"),
+            user("u2"),
+            assistant("a3", "next turn"),
+        )
+        val footers = deriveTurnFooters(entries)
+        assertEquals(setOf("a2", "a3"), footers.keys)
+        assertEquals(2, footers.size)
+    }
+
+    @Test
+    fun footnoteUsesOnlyMeasuredDurationAndRealToolSteps() {
+        val entries = listOf(
+            user("u"),
+            assistant(
+                "a",
+                "answer",
+                durationMs = 2540,
+                thinking = "plan",
+                tools = listOf(
+                    ToolUi("t1", "bash"),
+                    ToolUi("t2", "read"),
+                    ToolUi("t3", "job"),
+                ),
+            ),
+        )
+        val target = deriveTurnFooters(entries).getValue("a")
+        assertEquals(2540L, target.durationMs)
+        assertEquals(2, target.toolSteps)
+        assertTrue(target.hasProcess)
+        assertEquals("2.5 秒 · 2 步", turnFootnoteLabel(target.durationMs, target.toolSteps, "zh"))
+        assertEquals("2.5s · 2 steps", turnFootnoteLabel(target.durationMs, target.toolSteps, "en"))
+    }
+
+    @Test
+    fun noMeasuredDataProducesEmptyFootnoteLabel() {
+        assertEquals("", turnFootnoteLabel(0, 0, "zh"))
+        assertNull(deriveTurnFooters(listOf(user("u"), assistant("a", "", live = false))).getValueOrNull("a"))
+    }
+
+    @Test
+    fun formatDurationNeverEstimatesFromText() {
+        assertEquals("", formatTurnDuration(0))
+        assertEquals("850 毫秒", formatTurnDuration(850))
+        assertEquals("1.2 秒", formatTurnDuration(1200))
+        assertEquals("1 分 5 秒", formatTurnDuration(65_000))
+        assertEquals("1m 5s", formatTurnDuration(65_000, "en"))
+    }
+
+    private fun <K, V> Map<K, V>.getValueOrNull(key: K): V? = this[key]
+}

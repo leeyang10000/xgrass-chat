@@ -43,6 +43,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -69,14 +71,16 @@ import com.xgrass.chat.data.AppSummary
 import com.xgrass.chat.data.AppUrlPolicy
 import com.xgrass.chat.data.AppViewerState
 import com.xgrass.chat.ui.DividerLine
-import com.xgrass.chat.ui.IconAction
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.XTextField
+import com.xgrass.chat.ui.XType
+import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.XInlineIconButton
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -110,13 +114,17 @@ private fun AppChip(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .heightIn(min = 48.dp)
-            .background(if (active) c.blueSoft else Color.Transparent, RoundedCornerShape(999.dp))
-            .border(1.dp, if (active) c.blue.copy(alpha = 0.4f) else c.border, RoundedCornerShape(999.dp))
+            .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(UiRadius.sm))
+            .border(if (active) 1.dp else UiRadius.hairline, if (active) c.blue else c.border, RoundedCornerShape(UiRadius.sm))
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = if (active) c.blue else c.text, fontSize = 13.sp, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal)
+        Text(
+            label,
+            color = if (active) c.blue else c.text,
+            style = XType.base(13f, 1.4f, if (active) FontWeight.SemiBold else FontWeight.Normal),
+        )
     }
 }
 
@@ -128,26 +136,27 @@ private fun LaunchpadActionButton(
     primary: Boolean = false,
 ) {
     val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.sm)
     val bg = when {
-        !enabled -> c.border.copy(alpha = 0.6f)
+        !enabled -> c.surfaceStrong
         primary -> c.blue
         else -> Color.Transparent
     }
     val fg = when {
-        !enabled -> c.muted
+        !enabled -> c.caption
         primary -> if (c.dark) c.bg else Color.White
         else -> c.text
     }
     Box(
         Modifier
             .heightIn(min = 48.dp)
-            .background(bg, RoundedCornerShape(10.dp))
-            .then(if (!primary) Modifier.border(1.dp, c.border, RoundedCornerShape(10.dp)) else Modifier)
+            .background(bg, shape)
+            .then(if (!primary) Modifier.border(UiRadius.hairline, c.borderStrong, shape) else Modifier)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Text(label, color = fg, style = XType.base(14f, 1.4f, FontWeight.SemiBold))
     }
 }
 
@@ -203,7 +212,15 @@ fun AppsLaunchpadScreen(
             subtitle = session?.label,
             onBack = onClose,
             actions = {
-                IconAction("↻", { if (session != null) controller.refreshList() }, contentDescription = L("刷新应用", "Refresh apps"), enabled = session != null && !list.loading)
+                    XInlineIconButton(
+                    icon = Icons.Outlined.Refresh,
+                    contentDescription = L("刷新应用", "Refresh apps"),
+                    onClick = { if (session != null) controller.refreshList() },
+                    enabled = session != null && !list.loading,
+                    visualSize = 40.dp,
+                    iconSize = 20.dp,
+                    tint = c.secondary,
+                )
             },
         )
         DividerLine()
@@ -275,8 +292,8 @@ fun AppsLaunchpadScreen(
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .background(c.surface, RoundedCornerShape(12.dp))
-                            .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                            .background(c.surface, RoundedCornerShape(UiRadius.md))
+                            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
                             .clickable { diagnosticsOpen = !diagnosticsOpen }
                             .padding(12.dp),
                     ) {
@@ -356,15 +373,15 @@ private fun AppCard(
     val description = app.localizedDescription(locale).ifBlank { if (zh) "暂无描述" else "No description" }
     val running = app.isRunning
     val statusColor = when (app.status) {
-        "running" -> c.brand
-        "error" -> c.danger
-        else -> c.muted
+        "running" -> c.green
+        "error" -> c.red
+        else -> c.tertiary
     }
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(14.dp))
-            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .background(c.surface, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -498,7 +515,14 @@ fun AppViewerScreen(
                     title = state.appName,
                     onBack = onBack,
                     actions = {
-                        IconAction("↻", { controller.refreshActiveApp() }, contentDescription = L("刷新应用", "Refresh app"))
+                            XInlineIconButton(
+                            icon = Icons.Outlined.Refresh,
+                            contentDescription = L("刷新应用", "Refresh app"),
+                            onClick = { controller.refreshActiveApp() },
+                            visualSize = 40.dp,
+                            iconSize = 20.dp,
+                            tint = c.secondary,
+                        )
                     },
                 )
                 DividerLine()

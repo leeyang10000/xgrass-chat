@@ -78,6 +78,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 
     var connectPanelOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var drawerOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<Int?>(null) }
     val previewStack = remember { mutableStateOf<List<PreviewRequest>>(emptyList()) }
     val openPreview: (PreviewRequest) -> Unit = remember {
@@ -139,6 +140,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
         if (session == null) {
             connectPanelOpen = false
             settingsOpen = false
+            drawerOpen = false
             taskId = null
             previewStack.value = emptyList()
             appsLaunchpadOpen = false
@@ -153,6 +155,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             lastGeneration = currentGeneration
             connectPanelOpen = false
             settingsOpen = false
+            drawerOpen = false
             taskId = null
             previewStack.value = emptyList()
             appsLaunchpadOpen = false
@@ -162,12 +165,13 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     }
 
     val appsUiVisible = lifecycleResumed && session != null &&
-        !connectPanelOpen && !settingsOpen && taskId == null && previewStack.value.isEmpty() && !appsLaunchpadOpen
+        !connectPanelOpen && !settingsOpen && taskId == null && previewStack.value.isEmpty() &&
+        !appsLaunchpadOpen && !drawerOpen
     LaunchedEffect(appsUiVisible) {
         container.appsController.setUiVisible(appsUiVisible)
     }
     val tasksActive = lifecycleResumed && appViewerOpen && !connectPanelOpen && !settingsOpen &&
-        taskId == null && previewStack.value.isEmpty() && !appsLaunchpadOpen
+        taskId == null && previewStack.value.isEmpty() && !appsLaunchpadOpen && !drawerOpen
 
     XgrassTheme(appearance) {
         val c = LocalXColors.current
@@ -176,19 +180,32 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             if (session == null) {
                 ConnectionScreen(container, onClose = null)
             } else {
-                val overlaysActive = connectPanelOpen || settingsOpen || taskId != null ||
+                val overlaysActive = connectPanelOpen || settingsOpen || drawerOpen || taskId != null ||
                     previewStack.value.isNotEmpty() || appsLaunchpadOpen || appViewerOpen
                 ChatScreen(
                     container = container,
                     focused = !overlaysActive,
-                    onOpenConnection = { connectPanelOpen = true },
-                    onOpenSettings = { settingsOpen = true },
+                    drawerOpen = drawerOpen,
+                    onOpenDrawer = { if (session != null) drawerOpen = true },
+                    onCloseDrawer = { drawerOpen = false },
+                    onOpenConnection = {
+                        drawerOpen = false
+                        connectPanelOpen = true
+                    },
+                    onOpenSettings = {
+                        drawerOpen = false
+                        settingsOpen = true
+                    },
                     onOpenApps = {
+                        drawerOpen = false
                         appReturnTarget = "chat"
                         appReturnGeneration = null
                         appsLaunchpadOpen = true
                     },
-                    onOpenTask = { id -> taskId = id },
+                    onOpenTask = { id ->
+                        drawerOpen = false
+                        taskId = id
+                    },
                     onOpenPreview = openPreview,
                 )
                 if (appsLaunchpadOpen) {
@@ -262,6 +279,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                         container.consumeNotificationTarget()
                         connectPanelOpen = false
                         settingsOpen = false
+                        drawerOpen = false
                         taskId = null
                         previewStack.value = emptyList()
                         appsLaunchpadOpen = false
@@ -270,21 +288,21 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                         container.appsController.closeView()
                     }
                 } else {
-                    AlertDialog(
-                        onDismissRequest = { container.consumeNotificationTarget() },
-                        title = { Text("通知来自节点「${target.nodeLabel.ifBlank { target.harnessId.takeLast(8) }}」") },
-                        text = {
-                            Text(
-                                "当前${if (session == null) "未连接节点" else "连接的是「${session?.label}」"}。" +
-                                    "通知不能直接批准任何操作；需要先在连接面板验证并连接该节点后才能查看对应对话。",
+                    com.xgrass.chat.ui.components.XDialogShell(
+                        title = "通知来自节点「${target.nodeLabel.ifBlank { target.harnessId.takeLast(8) }}」",
+                        onDismiss = { container.consumeNotificationTarget() },
+                        actions = {
+                            com.xgrass.chat.ui.components.XDialogActionButton(
+                                text = "取消",
+                                onClick = { container.consumeNotificationTarget() },
                             )
-                        },
-                        confirmButton = {
-                            Text(
-                                "去连接", color = c.blue, fontWeight = FontWeight.Medium,
-                                modifier = Modifier.clickable {
+                            com.xgrass.chat.ui.components.XDialogActionButton(
+                                text = "去连接",
+                                primary = true,
+                                onClick = {
                                     container.consumeNotificationTarget()
                                     settingsOpen = false
+                                    drawerOpen = false
                                     taskId = null
                                     previewStack.value = emptyList()
                                     appsLaunchpadOpen = false
@@ -292,16 +310,17 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                                     appReturnGeneration = null
                                     container.appsController.closeView()
                                     connectPanelOpen = true
-                                }.padding(12.dp),
+                                },
                             )
                         },
-                        dismissButton = {
-                            Text(
-                                "取消", color = c.muted,
-                                modifier = Modifier.clickable { container.consumeNotificationTarget() }.padding(12.dp),
-                            )
-                        },
-                    )
+                    ) {
+                        Text(
+                            "当前${if (session == null) "未连接节点" else "连接的是「${session?.label}」"}。" +
+                                "通知不能直接批准任何操作；需要先在连接面板验证并连接该节点后才能查看对应对话。",
+                            color = c.secondary,
+                            style = com.xgrass.chat.ui.XType.body(),
+                        )
+                    }
                 }
             }
         }

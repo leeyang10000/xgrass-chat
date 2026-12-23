@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -120,8 +122,8 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                 Column(
                     Modifier
                         .fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-                        .background(c.surface, RoundedCornerShape(12.dp))
-                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                        .background(c.surface, RoundedCornerShape(UiRadius.md))
+                        .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
                         .padding(12.dp),
                 ) {
                     Text("节点浏览器状态", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -279,7 +281,9 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
             val status = cuaStatus
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-                    .background(c.surface, RoundedCornerShape(12.dp)).border(1.dp, c.border, RoundedCornerShape(12.dp)).padding(12.dp),
+                    .background(c.surface, RoundedCornerShape(UiRadius.md))
+                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+                    .padding(12.dp),
             ) {
                 Text("节点桌面控制状态", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 if (status == null) {
@@ -700,9 +704,24 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("MCP 服务器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                GlyphLabel(leading = "＋", label = "添加服务器", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) {
-                    editing = McpDraft(null, "", "stdio", true, "", "", "", "", "", "")
-                }.padding(6.dp))
+                Row(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable(enabled = !busy) {
+                            editing = McpDraft(null, "", "stdio", true, "", "", "", "", "", "")
+                        }
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    androidx.compose.material3.Icon(
+                        androidx.compose.material.icons.Icons.Outlined.Add,
+                        contentDescription = null,
+                        tint = if (busy) c.caption else c.blue,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("添加服务器", color = if (busy) c.caption else c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
+                }
             }
             if (servers.isEmpty()) {
                 Text("暂无 MCP 服务器", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
