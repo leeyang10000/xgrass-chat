@@ -27,13 +27,8 @@ env:
   IMAGE_PREFIX: registry.example.com/xgrass
 
 jobs:
-  pick-linux-runner:
-    uses: ./.github/workflows/pick-linux-runner.yml
-    secrets: inherit
-
   publish:
-    needs: pick-linux-runner
-    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    runs-on: [self-hosted, linux]
     timeout-minutes: 120
     outputs:
       sha7: ${{ steps.validate.outputs.sha7 }}
@@ -155,8 +150,7 @@ jobs:
           echo "xgrass-harness pushed with digest ${DIGEST}"
 
   binaries:
-    needs: pick-linux-runner
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON(needs.pick-linux-runner.outputs.runner) || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted","linux"]') || matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -217,8 +211,8 @@ jobs:
           retention-days: 1
 
   release:
-    needs: [publish, binaries, pick-linux-runner]
-    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    needs: [publish, binaries]
+    runs-on: [self-hosted, linux]
     timeout-minutes: 30
     permissions:
       contents: write

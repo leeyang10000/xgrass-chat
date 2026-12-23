@@ -31,13 +31,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  pick-linux-runner:
-    uses: ./.github/workflows/pick-linux-runner.yml
-    secrets: inherit
-
   edge:
-    needs: pick-linux-runner
-    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    runs-on: [self-hosted, linux]
     environment: production-relay
     timeout-minutes: 30
     steps:

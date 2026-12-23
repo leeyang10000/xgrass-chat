@@ -32,13 +32,8 @@ env:
   IMAGE_PREFIX: registry.example.com/xgrass
 
 jobs:
-  pick-linux-runner:
-    uses: ./.github/workflows/pick-linux-runner.yml
-    secrets: inherit
-
   publish:
-    needs: pick-linux-runner
-    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    runs-on: [self-hosted, linux]
     outputs:
       server_digest: ${{ steps.build_server.outputs.digest }}
       server_ref: ${{ steps.validate.outputs.server_ref }}
@@ -104,9 +99,9 @@ jobs:
           echo "server digest: $DIGEST"
 
   deploy:
-    needs: [publish, pick-linux-runner]
+    needs: publish
     if: ${{ inputs.deploy }}
-    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    runs-on: [self-hosted, linux]
     environment: production
     timeout-minutes: 30
     steps:
