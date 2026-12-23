@@ -84,20 +84,35 @@
 }
 
 /* Keep the highlighted body in the DOM while collapsed so copy and preview
-   still read the full fence, and the streaming session keeps its state. */
+   still read the full fence, and the streaming session keeps its state. The
+   collapsed body clips to four visual lines and fades out from the third. */
 .block[data-code-collapsed='true'] .content {
-  display: none;
-}
-
-.block[data-code-collapsed='true'] .bannerWrap {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  font: var(--dsl-code-block-content-font);
+  max-height: calc(16px + 4 * 1.58em);
   border-bottom-left-radius: var(--dsl-code-block-border-radius);
   border-bottom-right-radius: var(--dsl-code-block-border-radius);
 }
 
-.block[data-code-collapsed='true'] .banner {
-  border-bottom: none;
-  border-bottom-left-radius: var(--dsl-code-block-border-radius);
-  border-bottom-right-radius: var(--dsl-code-block-border-radius);
+.block[data-code-collapsed='true'] .content::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(16px + 2 * 1.58em);
+  bottom: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    var(--dsl-code-block-background)
+  );
+}
+
+.block[data-code-collapsed='true'] :where(pre) {
+  padding-bottom: 8px;
 }
 
 .block :where(pre) {

@@ -37,4 +37,50 @@ class MarkdownPreviewPluginTest {
         assertNotEquals(fenceKey("kotlin", "a"), fenceKey("kotlin", "b"))
         assertEquals(fenceKey("kotlin", "a"), fenceKey("kotlin", "a"))
     }
+
+    @Test
+    fun peekFenceLiteralKeepsOnlyFirstFourLines() {
+        val code = (1..10).joinToString("\n") { "line $it" } + "\n"
+        val peek = peekFenceLiteral(code)
+        val lines = peek.split("\n")
+
+        assertEquals(PEEK_LINES, lines.size)
+        assertEquals(listOf("line 1", "line 2", "line 3", "line 4"), lines)
+        assertFalse(peek.contains("line 5"))
+    }
+
+    @Test
+    fun peekFenceLiteralTruncatesLongSingleLine() {
+        val html = "<div>" + "x".repeat(400) + "</div>"
+        val peek = peekFenceLiteral(html)
+
+        assertEquals(PEEK_CHARS, peek.length)
+        assertTrue(html.startsWith(peek))
+    }
+
+    @Test
+    fun peekFenceLiteralKeepsShortFenceUnchanged() {
+        assertEquals("val a = 1\nval b = 2", peekFenceLiteral("val a = 1\nval b = 2\n"))
+    }
+
+    @Test
+    fun peekFenceLiteralDoesNotCharTruncateFiveLineFence() {
+        val lines = List(5) { "x".repeat(80) }
+        val peek = peekFenceLiteral(lines.joinToString("\n"))
+
+        assertEquals(lines.take(PEEK_LINES).joinToString("\n"), peek)
+        assertTrue(peek.length > PEEK_CHARS)
+    }
+
+    @Test
+    fun expandingCollapsedFenceUsesFullCodeKey() {
+        val plugin = MarkdownPreviewPlugin(onOpenPreview = {}, defaultCollapsed = true)
+        val code = (1..10).joinToString("\n") { "line $it" } + "\n"
+        val key = fenceKey("html", code)
+
+        assertFalse(plugin.isExpanded(key))
+        assertTrue(plugin.toggleExpanded(key))
+        assertTrue(plugin.isExpanded(key))
+        assertNotEquals(key, fenceKey("html", peekFenceLiteral(code)))
+    }
 }

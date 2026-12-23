@@ -1,7 +1,12 @@
 package com.xgrass.chat.ui.components
 
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Shader
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextPaint
+import android.text.style.CharacterStyle
 import android.text.style.ClickableSpan
 import android.view.View
 import com.xgrass.chat.data.PreviewSource
@@ -25,6 +30,20 @@ import org.commonmark.node.Link
  *   node attachment path or a remote HTTP(S) image preview.
  */
 internal fun fenceKey(info: String, code: String): String = "$info\u0000${code.hashCode()}"
+
+internal const val PEEK_LINES = 4
+internal const val PEEK_CHARS = 160
+private const val FADE_LAST_LINE_CHARS = 40
+
+/** Collapsed fences keep the opening lines instead of hiding the whole body. */
+internal fun peekFenceLiteral(code: String): String {
+    val trimmed = code.trimEnd('\n')
+    // The extra segment records whether a fifth line exists without splitting
+    // the whole fence body.
+    val lines = trimmed.split('\n', limit = PEEK_LINES + 1)
+    val peek = lines.take(PEEK_LINES).joinToString("\n")
+    return if (lines.size <= PEEK_LINES) peek.take(PEEK_CHARS) else peek
+}
 
 internal class MarkdownPreviewPlugin(
     private val onOpenPreview: (PreviewRequest) -> Unit,
@@ -103,12 +122,12 @@ internal class MarkdownPreviewPlugin(
             )
             visitor.ensureNewLine()
         }
-        if (expanded) {
-            visitor.builder()
-                .append('\u00a0').append('\n')
-                .append(visitor.configuration().syntaxHighlight().highlight(info, code))
-            visitor.ensureNewLine()
-        }
+        val literal = if (expanded) code else peekFenceLiteral(code)
+        val highlighted = visitor.configuration().syntaxHighlight().highlight(info, literal)
+        visitor.builder()
+            .append('\u00a0').append('\n')
+            .append(if (expanded) highlighted else withLastLineFade(highlighted))
+        visitor.ensureNewLine()
         visitor.builder().append('\u00a0')
         CoreProps.CODE_BLOCK_INFO.set(visitor.renderProps(), info)
         visitor.setSpansForNodeOptional(block, start)
@@ -150,6 +169,35 @@ internal class MarkdownPreviewPlugin(
                 end,
             )
         }
+    }
+}
+
+private fun withLastLineFade(highlighted: CharSequence): CharSequence {
+    val length = highlighted.length
+    if (length == 0) return highlighted
+    val lastNewline = highlighted.lastIndexOf('\n')
+    val start = if (lastNewline >= 0) {
+        lastNewline + 1
+    } else {
+        (length - FADE_LAST_LINE_CHARS).coerceAtLeast(0)
+    }
+    if (start >= length) return highlighted
+    return SpannableStringBuilder(highlighted).apply {
+        setSpan(LastLineFadeSpan(), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+}
+
+private class LastLineFadeSpan : CharacterStyle() {
+    override fun updateDrawState(tp: TextPaint) {
+        tp.shader = LinearGradient(
+            0f,
+            0f,
+            0f,
+            tp.textSize,
+            tp.color,
+            Color.TRANSPARENT,
+            Shader.TileMode.CLAMP,
+        )
     }
 }
 
