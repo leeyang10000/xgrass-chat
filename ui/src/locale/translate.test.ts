@@ -75,6 +75,23 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
   assert.equal(translate("zh", "app.loadingOlder"), "正在加载更早对话…");
   assert.equal(translate("en", "app.loadingOlder"), "Loading earlier conversation…");
+  assert.equal(
+    translate("zh", "history.loadFailed", { message: "timeout" }),
+    "加载对话失败：timeout",
+  );
+  assert.equal(
+    translate("en", "history.refreshFailed", { message: "502" }),
+    "Could not refresh conversation (current content kept): 502",
+  );
+  assert.equal(translate("zh", "history.retry"), "重试");
+  assert.equal(
+    translate("zh", "app.subscriptionFailed", { message: "stream" }),
+    "实时更新连接失败：stream",
+  );
+  assert.equal(
+    translate("en", "apps.refreshFailed", { message: "503" }),
+    "Could not refresh apps (current list kept): 503",
+  );
   assert.equal(translate("en", "process.live.compact"), "Compacting context");
   assert.equal(translate("en", "composer.builtinCompact"), "Compact older context now to free space (takes no arguments)");
   assert.equal(translate("zh", "composer.compactNoHistory"), "暂无可压缩的历史记录。");

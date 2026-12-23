@@ -6967,6 +6967,34 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .loading { display: flex; min-height: 40vh; align-items: center; justify-content: center; color: var(--tertiary); font-size: 13px; }
 
+.transcript-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin: 8px 0;
+  border-radius: 9px;
+  border: 0.5px solid color-mix(in srgb, var(--red) 28%, transparent);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.transcript-retry-btn {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 
 /* --- Agent settings: skills and MCP --------------------------------------- */
 

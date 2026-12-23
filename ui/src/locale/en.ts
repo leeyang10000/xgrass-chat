@@ -65,6 +65,9 @@ export const en: Record<LocaleKey, string> = {
   "process.live.compact": "Compacting context",
   "history.compacted": "Compacted {count} messages",
   "history.compactedEmpty": "Compacted history",
+  "history.loadFailed": "Could not load conversation: {message}",
+  "history.refreshFailed": "Could not refresh conversation (current content kept): {message}",
+  "history.retry": "Retry",
 
   "running.status": "{title}, {seconds}s ···",
 
@@ -636,6 +639,7 @@ export const en: Record<LocaleKey, string> = {
   "app.backToBottom": "Back to bottom",
   "app.loading": "Loading conversation…",
   "app.loadingOlder": "Loading earlier conversation…",
+  "app.subscriptionFailed": "Live updates disconnected: {message}",
   "todo.empty": "No checklist items.",
   "subagent.running": "working",
   "subagent.inactive": "idle",
@@ -916,6 +920,7 @@ export const en: Record<LocaleKey, string> = {
   "apps.showPane": "Show apps",
   "apps.frameTitle": "{name} app",
   "apps.loadFailed": "Could not load apps: {message}",
+  "apps.refreshFailed": "Could not refresh apps (current list kept): {message}",
   "apps.openFailed": "Could not open app: {message}",
   "apps.actionFailed": "Action failed: {message}",
   "apps.importFailed": "Import failed: {message}",

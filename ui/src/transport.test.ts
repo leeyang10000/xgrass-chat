@@ -802,3 +802,123 @@ test("bootstrap credentials skip meta verify and cannot be treated as a chat con
   assert.equal(connectionAllowsChat(connection), false);
   assert.equal(calls.length, 0);
 });
+
+test("history validates its response contract and keeps valid empty lists", async () => {
+  const bodies: unknown[] = [
+    { messages: [], schedules: [], stats: null },
+    { messages: [], schedules: [] },
+  ];
+  installFetch((call) => {
+    if (!call.url.endsWith("/api/history")) {
+      return jsonResponse({ code: "not_found", message: "no route" }, 404);
+    }
+    const body = bodies.shift();
+    return new Response(body === "" ? "" : JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  assert.deepEqual(await transport.history(), {
+    messages: [],
+    schedules: [],
+    stats: null,
+  });
+  assert.deepEqual(await transport.history(), { messages: [], schedules: [] });
+
+  const malformed: unknown[] = [
+    null,
+    "",
+    {},
+    { messages: null, schedules: [] },
+    { messages: [], schedules: null },
+    { messages: [], schedules: [], hasMore: "yes" },
+    { messages: [], schedules: [], beforeSeq: "7" },
+  ];
+  for (const body of malformed) {
+    bodies.push(body);
+    await assert.rejects(
+      () => transport.history(),
+      (error: unknown) => {
+        const failure = error as { code?: string; status?: number };
+        return failure.code === "invalid_response" && failure.status === 200;
+      },
+    );
+  }
+});
+
+test("history forwards AbortSignal cancellation to the node request", async () => {
+  let seenSignal: AbortSignal | null = null;
+  installFetch((call) => {
+    seenSignal = call.signal ?? null;
+    return new Promise<Response>((_resolve, reject) => {
+      call.signal?.addEventListener("abort", () => {
+        reject(new DOMException("aborted", "AbortError"));
+      });
+    });
+  });
+  const abort = new AbortController();
+  const pending = transport.history({ signal: abort.signal });
+  await waitFor(() => seenSignal !== null);
+  abort.abort();
+  await assert.rejects(
+    () => pending,
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "aborted" &&
+      error.aborted,
+  );
+  assert.equal(seenSignal?.aborted, true);
+});
+
+test("SSE reconnect wait is bounded and aborts a late history refresh callback", async () => {
+  let eventCalls = 0;
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) return jsonResponse(metaFor("h_reconnect_timeout"));
+    if (call.url.endsWith("/api/events")) {
+      eventCalls += 1;
+      if (eventCalls === 1) {
+        return new Response('data: {"type":"turn-start","turn":1}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response(
+        'data: {"type":"live-snapshot","busy":true,"turn":1,"thinking":"","text":"after","tools":[],"approvals":[],"questions":[],"plan_reviews":[],"compaction":false}\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4562",
+    token: "xg_reconnect_timeout",
+  });
+  const events: unknown[] = [];
+  let callbackSignal: AbortSignal | undefined;
+  let reconnectedCalls = 0;
+  const unsubscribe = await transport.subscribe(
+    (event) => events.push(event),
+    undefined,
+    {
+      backoffMs: [5],
+      reconnectRefreshTimeoutMs: 15,
+      onReconnected: (signal) => {
+        reconnectedCalls += 1;
+        callbackSignal = signal;
+        return new Promise<void>(() => {
+          // Never resolves: the stream must still resume after the bound.
+        });
+      },
+    },
+  );
+  assert.equal(reconnectedCalls, 0);
+  await waitFor(() => events.length >= 1 && eventCalls >= 2);
+  const started = Date.now();
+  await waitFor(() => events.length >= 2, 1000);
+  assert.ok(Date.now() - started < 500);
+  assert.equal(reconnectedCalls, 1);
+  assert.equal(callbackSignal?.aborted, true);
+  assert.deepEqual(events[0], { type: "turn-start", turn: 1 });
+  assert.equal((events[1] as { type?: string }).type, "live-snapshot");
+  unsubscribe();
+});

@@ -23,6 +23,11 @@ import {
 import { transport } from "./transport";
 import { connectionsOpenAfterReadyChange } from "./connectionLayer";
 import {
+  EMPTY_RESOURCE_LOAD_STATE,
+  PageLoadController,
+  type PageResourceState,
+} from "./pageLoader";
+import {
   addGenerationListener,
   connectionAllowsChat,
   connectionIdentityEqual,
@@ -332,9 +337,6 @@ export default function App() {
   const [sseStatus, setSseStatus] = useState<
     "idle" | "open" | "reconnecting" | "unauthorized" | "forbidden"
   >("idle");
-  const connectionKey = connection
-    ? `${connection.id}|${connection.origin}|${connection.tokenKind}|${connection.token ?? ""}`
-    : "none";
   const connectionReady = connectionAllowsChat(connection);
   // Entering the unconnected login gate always closes any overlay layer
   // (logout or an account device disconnect) so only one full-screen login
@@ -367,7 +369,10 @@ export default function App() {
   }, [entries]);
   const [running, setRunning] = useState(false);
   const [compacting, setCompacting] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [historyState, setHistoryState] = useState<PageResourceState>(
+    EMPTY_RESOURCE_LOAD_STATE,
+  );
+  const loaded = historyState.loaded;
   const [now, setNow] = useState(() => Date.now());
   const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
@@ -395,8 +400,11 @@ export default function App() {
   // Right app workspace visibility (session-only). Hidden keeps every iframe
   // and runtime alive; opening an app again expands the pane.
   const [appPaneVisible, setAppPaneVisible] = useState(true);
-  const [appsLoading, setAppsLoading] = useState(false);
-  const [appsError, setAppsError] = useState<string | null>(null);
+  const [appsState, setAppsState] = useState<PageResourceState>(
+    EMPTY_RESOURCE_LOAD_STATE,
+  );
+  const [appsActionError, setAppsActionError] = useState<string | null>(null);
+  const [subscriptionError, setSubscriptionError] = useState<string | null>(null);
   // Host-level TaskPreview opened from the built-in Tasks app (board/mind map
   // clicks and worker focus). Chat cards keep their own existing previews.
   const [taskPreviewId, setTaskPreviewId] = useState<number | null>(null);
@@ -453,8 +461,10 @@ export default function App() {
   const olderLoadingRef = useRef(false);
   // First extra page is fetched right after boot, not when the user nears the top.
   const olderWarmedRef = useRef(false);
+  const olderAbortRef = useRef<AbortController | null>(null);
   const scrollAdjustRef = useRef<{ height: number; top: number } | null>(null);
-  const unsubscribeRef = useRef<(() => void) | null>(null);
+  const handleEventRef = useRef<(event: ChatEvent) => void>(() => {});
+  const composerMetaAbortRef = useRef<AbortController | null>(null);
   // Queue writes happen from transport callbacks too, so the ref is the
   // synchronous source of truth and state only drives rendering.
   const queueRef = useRef<QueuedMessage[]>([]);
@@ -560,72 +570,144 @@ export default function App() {
     };
   }, [desktopSession]);
 
+  const applyHistoryPayload = useCallback(
+    (history: Awaited<ReturnType<typeof transport.history>>) => {
+      const converted = historyToEntries(history);
+      setEntries(converted.entries);
+      setSchedules(converted.schedules);
+      setSessionStats(converted.stats);
+      hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
+      olderBeforeSeqRef.current = history.beforeSeq ?? null;
+      runUsageSeenRef.current = false;
+    },
+    [],
+  );
+
+  const handleHttpAuthFailure = useCallback(
+    (status: number): boolean => {
+      if (status === 401) return notifyLanUnauthorized(transport.getConnection());
+      if (status === 403) return desktopSession.handleAccountNodeAuthFailure(403);
+      return false;
+    },
+    [desktopSession, notifyLanUnauthorized],
+  );
+
+  const [controller] = useState(
+    () =>
+      new PageLoadController({
+        transport,
+        callbacks: {
+          onHistory: applyHistoryPayload,
+          onApps: (payload) => {
+            dispatchApps({ type: "list", payload });
+          },
+          onMeta: (meta) => {
+            if (meta.mode) setMode(meta.mode);
+          },
+          onHistoryState: setHistoryState,
+          onAppsState: setAppsState,
+          onSubscriptionError: setSubscriptionError,
+          onSseStatus: (status) => {
+            setSseStatus(status);
+            if (status === "unauthorized") {
+              if (!handleHttpAuthFailure(401)) {
+                setConnectionError("节点凭据无效或已被撤销（401），请重新连接");
+              }
+            } else if (status === "forbidden") {
+              if (!handleHttpAuthFailure(403)) {
+                setConnectionError("节点凭据权限不足（403）");
+              }
+            } else if (status === "open") {
+              setConnectionError(null);
+            }
+          },
+          onHistoryFailure: (failure) => {
+            if (!(failure instanceof HarnessError) || failure.status === null) {
+              return;
+            }
+            if (!handleHttpAuthFailure(failure.status) && failure.status === 401) {
+              setConnectionError(failure.message);
+            }
+          },
+          onAppsFailure: (failure) => {
+            if (failure instanceof HarnessError && failure.status !== null) {
+              handleHttpAuthFailure(failure.status);
+            }
+          },
+          onEvent: (event) => handleEventRef.current(event),
+        },
+      }),
+  );
+
   const loadComposerMeta = useCallback(async () => {
-    if (!transport.getConnection() || transport.getConnection()?.tokenKind !== "api") {
-      return;
-    }
+    const current = transport.getConnection();
+    if (!current || current.tokenKind !== "api") return;
     const generation = transport.getConnectionGeneration();
+    composerMetaAbortRef.current?.abort();
+    const abort = new AbortController();
+    composerMetaAbortRef.current = abort;
+    const signal = abort.signal;
+    const isCurrent = () =>
+      !signal.aborted &&
+      transport.getConnection()?.tokenKind === "api" &&
+      transport.getConnectionGeneration() === generation;
     try {
-      const [settings, loaded, meta] = await Promise.all([
-        transport.getSettings(),
-        transport.providers(),
-        transport.meta(),
+      const [settingsResult, providersResult, metaResult] = await Promise.allSettled([
+        transport.getSettings({ signal }),
+        transport.providers({ signal }),
+        controller.requestMeta(),
       ]);
-      if (transport.getConnectionGeneration() !== generation) return;
-      setBusySend(normalizeBusySend(settings.busySend));
-      applyTranscriptSettings(settings);
-      dispatchApps({ type: "settings", ratio: settings.appSplitRatio });
-      setSkills(meta.skills ?? []);
-      if (meta.mode) setMode(meta.mode);
-      // A catalog route may store no models of its own. If nothing is
-      // selected yet, pick the first inherited id so the chat model is set.
-      const active = loaded.providers.find(
-        (provider) => provider.id === loaded.activeProvider,
-      );
-      const first = active ? resolveProviderModels(active)[0] : undefined;
-      if (active && !loaded.activeModel && first) {
-        try {
-          await transport.selectModel(active.id, first.id);
-        } catch {
-          // The inherited list still shows; the user can pick a model in Settings.
+      if (!isCurrent()) return;
+      if (settingsResult.status === "fulfilled") {
+        const settings = settingsResult.value;
+        setBusySend(normalizeBusySend(settings.busySend));
+        applyTranscriptSettings(settings);
+        dispatchApps({ type: "settings", ratio: settings.appSplitRatio });
+      }
+      if (metaResult.status === "fulfilled") {
+        const meta = metaResult.value;
+        setSkills(meta.skills ?? []);
+        if (meta.mode) setMode(meta.mode);
+      }
+      if (providersResult.status === "fulfilled") {
+        const loadedProviders = providersResult.value;
+        // A catalog route may store no models of its own. If nothing is
+        // selected yet, pick the first inherited id so the chat model is set.
+        const active = loadedProviders.providers.find(
+          (provider) => provider.id === loadedProviders.activeProvider,
+        );
+        const first = active ? resolveProviderModels(active)[0] : undefined;
+        if (active && !loadedProviders.activeModel && first) {
+          try {
+            await transport.selectModel(active.id, first.id);
+          } catch {
+            // The inherited list still shows; the user can pick a model in Settings.
+          }
         }
       }
-    } catch {
-      // The transcript's own boot error already reports a broken backend.
-    }
-  }, [applyTranscriptSettings]);
-
-  useEffect(() => {
-    if (!connectionReady) return;
-    void loadComposerMeta();
-  }, [loadComposerMeta, connectionReady, connectionKey]);
-
-  const reloadApps = useCallback(async () => {
-    const connectionNow = transport.getConnection();
-    if (!connectionNow || connectionNow.tokenKind !== "api") return;
-    const generation = transport.getConnectionGeneration();
-    setAppsLoading(true);
-    try {
-      const payload = await transport.appsList();
-      if (transport.getConnectionGeneration() !== generation) return;
-      dispatchApps({ type: "list", payload });
-      setAppsError(null);
-    } catch (failure) {
-      if (transport.getConnectionGeneration() !== generation) return;
-      const messageText =
-        failure instanceof Error ? failure.message : String(failure ?? "");
-      setAppsError(t("apps.loadFailed", { message: messageText }));
     } finally {
-      if (transport.getConnectionGeneration() === generation) {
-        setAppsLoading(false);
-      }
+      if (composerMetaAbortRef.current === abort) composerMetaAbortRef.current = null;
     }
-  }, [t]);
+  }, [applyTranscriptSettings, controller]);
 
-  useEffect(() => {
-    if (!connectionReady) return;
-    void reloadApps();
-  }, [reloadApps, connectionReady, connectionKey]);
+  const reloadApps = useCallback(() => {
+    setAppsActionError(null);
+    return controller.reloadApps();
+  }, [controller]);
+
+  const appsLoading = appsState.loading;
+  const appsError =
+    appsActionError ??
+    (appsState.error
+      ? t(appsState.loaded ? "apps.refreshFailed" : "apps.loadFailed", {
+          message: appsState.error,
+        })
+      : null);
+  const historyError = historyState.error
+    ? t(historyState.loaded ? "history.refreshFailed" : "history.loadFailed", {
+        message: historyState.error,
+      })
+    : null;
 
   const appTasks = useMemo(() => {
     const ids = new Set<number>(devTaskIds(appPlatform.apps));
@@ -640,7 +722,7 @@ export default function App() {
   const openApp = useCallback(
     async (key: string) => {
       setLaunchpadOpen(false);
-      setAppsError(null);
+      setAppsActionError(null);
       setAppPaneVisible(true);
       const existingForKey = appPlatform.open.find(
         (record) => record.app.key === key,
@@ -672,7 +754,7 @@ export default function App() {
         forget();
         const messageText =
           failure instanceof Error ? failure.message : String(failure ?? "");
-        setAppsError(t("apps.openFailed", { message: messageText }));
+        setAppsActionError(t("apps.openFailed", { message: messageText }));
         setLaunchpadOpen(true);
       }
     },
@@ -805,6 +887,7 @@ export default function App() {
         plan?: boolean;
       } = {},
     ) => {
+      controller.noteTranscriptMutation();
       const refs = options.mentions ?? [];
       const plan = options.plan ?? options.entry?.plan ?? false;
       const entry: UserEntry = options.entry ?? userEntry(text, picked, { plan });
@@ -864,6 +947,7 @@ export default function App() {
       // Commit every delta already received before the new row is inserted, so
       // the interrupted reply keeps everything it has shown instead of losing
       // the last buffered frame to the abort.
+      controller.noteTranscriptMutation();
       flushDeltas();
       setEntries((previous) => [...previous, entry]);
       pendingImmediateRef.current = { text, files: picked, mentions: refs, entry, plan };
@@ -917,6 +1001,7 @@ export default function App() {
     commitQueue([]);
     // Paint the rows first so a turn-start that races the injection still
     // opens its assistant below them.
+    controller.noteTranscriptMutation();
     setEntries((previous) => [
       ...previous,
       ...pending.map((message) =>
@@ -956,6 +1041,7 @@ export default function App() {
 
   const handleEvent = useCallback(
     (event: ChatEvent) => {
+      controller.noteTranscriptMutation();
       if (event.type === "text-delta") {
         const pending = pendingDeltasRef.current;
         const last = pending[pending.length - 1];
@@ -1575,7 +1661,7 @@ export default function App() {
             );
           }
           setLaunchpadOpen(false);
-          setAppsError(null);
+          setAppsActionError(null);
           setAppPaneVisible(true);
           break;
         }
@@ -1613,8 +1699,9 @@ export default function App() {
         }
       }
     },
-    [flushDeltas, scheduleFlush, launch, flushQueued],
+    [controller, flushDeltas, scheduleFlush, launch, flushQueued],
   );
+  handleEventRef.current = handleEvent;
 
   useEffect(
     () => () => {
@@ -1630,18 +1717,18 @@ export default function App() {
     [],
   );
 
+  // Switching node or disconnecting clears every node-scoped view/cache; late
+  // results from the previous generation are dropped by the controller guards.
   useEffect(() => {
-    let cancelled = false;
-    const generation = transport.getConnectionGeneration();
-    unsubscribeRef.current?.();
-    unsubscribeRef.current = null;
     if (frameRef.current !== null) {
       window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
     }
     pendingDeltasRef.current = [];
-    // Switching node or disconnecting clears every node-scoped view/cache;
-    // late results from the previous generation are dropped below.
+    olderAbortRef.current?.abort();
+    olderAbortRef.current = null;
+    composerMetaAbortRef.current?.abort();
+    composerMetaAbortRef.current = null;
     setEntries([]);
     setSchedules([]);
     setSessionStats(EMPTY_SESSION_STATS);
@@ -1652,15 +1739,16 @@ export default function App() {
     commitQueue([]);
     setRunning(false);
     setCompacting(false);
-    setLoaded(false);
     setApprovalQueue([]);
     setQuestionQueue([]);
     setPlanReviewQueue([]);
     setMode({ active: false, pending: false });
     setSkills([]);
     setLaunchpadOpen(false);
-    setAppsLoading(false);
-    setAppsError(null);
+    setHistoryState(EMPTY_RESOURCE_LOAD_STATE);
+    setAppsState(EMPTY_RESOURCE_LOAD_STATE);
+    setAppsActionError(null);
+    setSubscriptionError(null);
     setTaskPreviewId(null);
     setAppActivity({});
     dispatchApps({ type: "reset" });
@@ -1668,120 +1756,36 @@ export default function App() {
     tasksFocusSeqRef.current = emptyTasksFocusSeqState();
     setSseStatus("idle");
     setConnectionError(null);
-    if (!connectionReady) {
-      return () => {
-        cancelled = true;
-      };
-    }
-    const stale = () =>
-      cancelled || transport.getConnectionGeneration() !== generation;
-    const recoverIfStale = () => {
-      if (!stale()) return false;
-      // Generation bumped while this boot was in flight: re-run with the new
-      // generation instead of leaving the transcript on "正在载入对话…".
-      if (!cancelled && transport.getConnectionGeneration() !== generation) {
-        setGeneration(transport.getConnectionGeneration());
-      }
-      return true;
-    };
-    const applyHistory = (
-      history: Awaited<ReturnType<typeof transport.history>>,
-    ) => {
-      const converted = historyToEntries(history);
-      setEntries(converted.entries);
-      setSchedules(converted.schedules);
-      setSessionStats(converted.stats);
-      hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
-      olderBeforeSeqRef.current = history.beforeSeq ?? null;
-      runUsageSeenRef.current = false;
-    };
-    const refreshAfterReconnect = async () => {
-      if (stale()) return;
-      try {
-        const meta = await transport.meta();
-        if (stale()) return;
-        if (meta.mode) setMode(meta.mode);
-      } catch {
-        // keep the current mode if meta temporarily fails
-      }
-      try {
-        const history = await transport.history();
-        if (stale()) return;
-        applyHistory(history);
-        setLoaded(true);
-      } catch {
-        // reconnect backoff continues; history refresh is retried later
-      }
-    };
-    const boot = async () => {
-      try {
-        const meta = await transport.meta();
-        if (recoverIfStale()) return;
-        if (meta.mode) setMode(meta.mode);
-      } catch {
-        // A fresh install has no provider yet; keep the default Agent chip.
-      }
-      try {
-        const history = await transport.history();
-        if (recoverIfStale()) return;
-        applyHistory(history);
-        setLoaded(true);
-        const unsubscribe = await transport.subscribe(
-          (event) => {
-            if (stale()) return;
-            handleEvent(event);
-          },
-          (status) => {
-            if (stale()) return;
-            setSseStatus(status);
-            if (status === "unauthorized") {
-              if (!notifyLanUnauthorized(transport.getConnection())) {
-                setConnectionError("节点凭据无效或已被撤销（401），请重新连接");
-              }
-            } else if (status === "forbidden") {
-              if (!desktopSession.handleAccountNodeAuthFailure(403)) {
-                setConnectionError("节点凭据权限不足（403）");
-              }
-            } else if (status === "open") {
-              setConnectionError(null);
-            }
-          },
-          {
-            onReconnected: () => refreshAfterReconnect(),
-          },
-        );
-        if (recoverIfStale()) {
-          unsubscribe();
-          return;
-        }
-        unsubscribeRef.current = unsubscribe;
-      } catch (failure) {
-        if (recoverIfStale()) return;
-        if (
-          failure instanceof HarnessError &&
-          failure.status === 401 &&
-          notifyLanUnauthorized(transport.getConnection())
-        ) {
-          return;
-        }
-        setLoaded(true);
-        if (failure instanceof Error) setConnectionError(failure.message);
-      }
-    };
-    void boot();
+    hasOlderRef.current = false;
+    olderBeforeSeqRef.current = null;
+    olderLoadingRef.current = false;
+    olderWarmedRef.current = false;
     return () => {
-      cancelled = true;
-      unsubscribeRef.current?.();
-      unsubscribeRef.current = null;
+      olderAbortRef.current?.abort();
+      olderAbortRef.current = null;
+      composerMetaAbortRef.current?.abort();
+      composerMetaAbortRef.current = null;
     };
-  }, [
-    connectionKey,
-    connectionReady,
-    generation,
-    handleEvent,
-    commitQueue,
-    notifyLanUnauthorized,
-  ]);
+  }, [commitQueue, generation]);
+
+  useEffect(() => {
+    const current = transport.getConnection();
+    if (
+      !connectionReady ||
+      !connectionAllowsChat(current) ||
+      transport.getConnectionGeneration() !== generation
+    ) {
+      controller.stop();
+      return;
+    }
+    controller.start(generation);
+    return () => controller.stop();
+  }, [connectionReady, controller, generation]);
+
+  useEffect(() => {
+    if (!connectionReady) return;
+    void loadComposerMeta();
+  }, [loadComposerMeta, connectionReady, generation]);
 
   useEffect(() => {
     if (!running) return;
@@ -1911,8 +1915,10 @@ export default function App() {
       }
       // Queue semantics: the backend resolves the question, then keeps this
       // message in its external inbox until the aborted-free lead turn ends.
+      controller.noteTranscriptMutation();
       setEntries((previous) => [...previous, entry]);
       transport.send(text, picked, refs, false, plan).catch(() => {
+        controller.noteTranscriptMutation();
         setEntries((previous) =>
           previous.filter((item) => item.id !== entry.id),
         );
@@ -2016,6 +2022,7 @@ export default function App() {
       setMentions([]);
       setQuotes([]);
       if (compact.usage) {
+        controller.noteTranscriptMutation();
         setEntries((previous) => [
           ...previous,
           compactErrorEntry(t("composer.compactUsage")),
@@ -2023,6 +2030,7 @@ export default function App() {
         return;
       }
       if (running || compacting) {
+        controller.noteTranscriptMutation();
         setEntries((previous) => [
           ...previous,
           compactErrorEntry(t("composer.compactBusy")),
@@ -2044,6 +2052,7 @@ export default function App() {
                 : raw === "cancelled"
                   ? t("composer.compactCancelled")
                   : t("composer.compactFailed", { message: raw });
+          controller.noteTranscriptMutation();
           setEntries((previous) => [...previous, compactErrorEntry(message)]);
         })
         .finally(() => {
@@ -2131,6 +2140,7 @@ export default function App() {
         queue.filter((item) => item.requestId !== request.requestId),
       );
       setFocusSignal((value) => value + 1);
+      controller.noteTranscriptMutation();
       setEntries((previous) =>
         withLatestAssistant(previous, (assistant) =>
           settleQuestionAsk(assistant, answers),
@@ -2140,7 +2150,7 @@ export default function App() {
         // The run may have been aborted; nothing else to announce.
       });
     },
-    [question],
+    [controller, question],
   );
 
   const cancelQuestion = useCallback(() => {
@@ -2151,6 +2161,7 @@ export default function App() {
       queue.filter((item) => item.requestId !== request.requestId),
     );
     setFocusSignal((value) => value + 1);
+    controller.noteTranscriptMutation();
     setEntries((previous) =>
       withLatestAssistant(previous, (assistant) =>
         settleQuestionAsk(assistant, null),
@@ -2159,7 +2170,7 @@ export default function App() {
     transport.cancelQuestion(request.requestId).catch(() => {
       // The run may have been aborted; nothing else to announce.
     });
-  }, [question]);
+  }, [controller, question]);
 
   const editQueued = useCallback(
     (id: string, text: string) => {
@@ -2221,14 +2232,25 @@ export default function App() {
     if (!hasOlderRef.current || olderLoadingRef.current) return;
     const before = olderBeforeSeqRef.current;
     if (before == null) return;
+    const generation = transport.getConnectionGeneration();
     olderLoadingRef.current = true;
+    olderAbortRef.current?.abort();
+    const requestController = new AbortController();
+    olderAbortRef.current = requestController;
+    const alive = () =>
+      !requestController.signal.aborted &&
+      transport.getConnectionGeneration() === generation;
     try {
-      const page = await transport.historyOlder(before);
+      const page = await transport.historyOlder(before, {
+        signal: requestController.signal,
+      });
+      if (!alive()) return;
       const converted = historyToEntries(
         { ...page, schedules },
         `older-${before}`,
       );
       if (converted.entries.length > 0) {
+        controller.noteTranscriptMutation();
         // Capture the viewport right before the prepend, then restore the
         // offset by the height the page added.
         const node = transcriptRef.current;
@@ -2243,9 +2265,12 @@ export default function App() {
     } catch {
       // Leave the cursor untouched so the next approach to the top retries.
     } finally {
-      olderLoadingRef.current = false;
+      if (olderAbortRef.current === requestController) {
+        olderAbortRef.current = null;
+        olderLoadingRef.current = false;
+      }
     }
-  }, [schedules]);
+  }, [controller, schedules]);
 
   useLayoutEffect(() => {
     const node = transcriptRef.current;
@@ -2406,7 +2431,7 @@ export default function App() {
             aria-haspopup="dialog"
             aria-expanded={launchpadOpen}
             onClick={() => {
-              setAppsError(null);
+              setAppsActionError(null);
               setLaunchpadOpen(true);
               void reloadApps();
             }}
@@ -2452,8 +2477,41 @@ export default function App() {
         <div className="chat-pane">
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>
-          {!loaded ? <div className="loading">{t("app.loading")}</div> : null}
-          {loaded && entries.length === 0 ? (
+          {subscriptionError ? (
+            <div className="transcript-error" role="alert">
+              <span>
+                {t("app.subscriptionFailed", { message: subscriptionError })}
+              </span>
+            </div>
+          ) : null}
+          {!loaded && historyError && !historyState.loading ? (
+            <div className="transcript-error" role="alert">
+              <span>{historyError}</span>
+              <button
+                type="button"
+                className="transcript-retry-btn"
+                onClick={() => void controller.retryHistory()}
+              >
+                {t("history.retry")}
+              </button>
+            </div>
+          ) : null}
+          {!loaded && !historyError ? (
+            <div className="loading">{t("app.loading")}</div>
+          ) : null}
+          {loaded && historyError ? (
+            <div className="transcript-error" role="alert">
+              <span>{historyError}</span>
+              <button
+                type="button"
+                className="transcript-retry-btn"
+                onClick={() => void controller.retryHistory()}
+              >
+                {t("history.retry")}
+              </button>
+            </div>
+          ) : null}
+          {loaded && !historyError && entries.length === 0 ? (
             <EmptyState onPick={pickSuggestion} />
           ) : null}
           {entries.map((entry) => {

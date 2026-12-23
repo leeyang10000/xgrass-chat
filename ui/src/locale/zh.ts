@@ -61,6 +61,9 @@ export const zh = {
   "process.live.compact": "正在压缩上下文",
   "history.compacted": "已压缩 {count} 条历史",
   "history.compactedEmpty": "已压缩历史",
+  "history.loadFailed": "加载对话失败：{message}",
+  "history.refreshFailed": "刷新对话失败（已保留当前内容）：{message}",
+  "history.retry": "重试",
 
   "running.status": "{title}，用时 {seconds}秒 ···",
 
@@ -631,6 +634,7 @@ export const zh = {
   "app.backToBottom": "回到底部",
   "app.loading": "正在载入对话…",
   "app.loadingOlder": "正在加载更早对话…",
+  "app.subscriptionFailed": "实时更新连接失败：{message}",
   "todo.empty": "暂无清单项。",
   "subagent.running": "运行中",
   "subagent.inactive": "空闲",
@@ -911,6 +915,7 @@ export const zh = {
   "apps.showPane": "显示应用",
   "apps.frameTitle": "{name} 应用界面",
   "apps.loadFailed": "加载应用失败：{message}",
+  "apps.refreshFailed": "刷新应用失败（已保留当前列表）：{message}",
   "apps.openFailed": "打开失败：{message}",
   "apps.actionFailed": "操作失败：{message}",
   "apps.importFailed": "导入失败：{message}",

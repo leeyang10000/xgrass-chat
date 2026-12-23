@@ -838,15 +838,19 @@ export interface SseHandlers {
   onStatus?: (status: SseStatus) => void;
   /** Called after a reconnect succeeds (not on the first open). May be async:
    * the new connection's body is consumed only after it settles, so history
-   * refresh lands before the connection's first `live-snapshot` frame. */
-  onReconnected?: () => void | Promise<void>;
+   * refresh lands before the connection's first `live-snapshot` frame. The
+   * optional signal aborts when the bounded wait expires or the stream stops. */
+  onReconnected?: (signal?: AbortSignal) => void | Promise<void>;
 }
 
 export interface SubscribeSseOptions {
   backoffMs?: number[];
+  /** Upper bound for awaiting `onReconnected` before reading the stream. */
+  reconnectRefreshTimeoutMs?: number;
 }
 
 export const DEFAULT_SSE_BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 10000];
+export const DEFAULT_RECONNECT_REFRESH_TIMEOUT_MS = 5000;
 
 /**
  * Subscribe to `/api/events` with fetch + Header auth. Reconnects with capped
@@ -857,12 +861,16 @@ export function subscribeHarnessEvents(
   options: SubscribeSseOptions = {},
 ): () => void {
   const backoff = options.backoffMs ?? DEFAULT_SSE_BACKOFF_MS;
+  const reconnectRefreshTimeoutMs =
+    options.reconnectRefreshTimeoutMs ?? DEFAULT_RECONNECT_REFRESH_TIMEOUT_MS;
   const generation = getConnectionGeneration();
   let closed = false;
   let everOpened = false;
   let attempt = 0;
   let currentController: AbortController | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshController: AbortController | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   const stop = () => {
     if (closed) return;
@@ -871,9 +879,58 @@ export function subscribeHarnessEvents(
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    refreshController?.abort();
+    refreshController = null;
     currentController?.abort();
     currentController = null;
     unregisterGeneration();
+  };
+
+  const awaitReconnectRefresh = async (): Promise<void> => {
+    const handler = handlers.onReconnected;
+    if (!handler) return;
+    const controller = new AbortController();
+    refreshController = controller;
+    try {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const onAbort = () => finish();
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          controller.signal.removeEventListener("abort", onAbort);
+          if (refreshTimer !== null) {
+            clearTimeout(refreshTimer);
+            refreshTimer = null;
+          }
+          if (refreshController === controller) refreshController = null;
+          resolve();
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        const timeoutMs = Math.max(0, reconnectRefreshTimeoutMs);
+        if (timeoutMs > 0) {
+          refreshTimer = setTimeout(() => {
+            refreshTimer = null;
+            controller.abort();
+            finish();
+          }, timeoutMs);
+          (refreshTimer as unknown as { unref?: () => void }).unref?.();
+        }
+        Promise.resolve()
+          .then(() => handler(controller.signal))
+          .then(finish, finish);
+      });
+    } finally {
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      if (refreshController === controller) refreshController = null;
+    }
   };
 
   const unregisterGeneration = addGenerationListener((change) => {
@@ -933,7 +990,7 @@ export function subscribeHarnessEvents(
       }
       attempt = 0;
       if (everOpened) {
-        await handlers.onReconnected?.();
+        await awaitReconnectRefresh();
         if (closed || controller.signal.aborted) return;
         if (getConnectionGeneration() !== generation) {
           stop();

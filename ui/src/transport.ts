@@ -461,6 +461,61 @@ async function localNodeRequest<T>(
   return payload as T;
 }
 
+export interface TransportRequestOptions {
+  signal?: AbortSignal;
+}
+
+function invalidResponse(message: string): HarnessError {
+  return new HarnessError(message, {
+    status: 200,
+    code: "invalid_response",
+  });
+}
+
+function validateHistoryPayload(
+  raw: unknown,
+  options: { requireSchedules: boolean },
+): HistoryPayload {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw invalidResponse("对话历史响应无效");
+  }
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.messages)) {
+    throw invalidResponse("对话历史响应缺少 messages 列表");
+  }
+  if (options.requireSchedules && !Array.isArray(record.schedules)) {
+    throw invalidResponse("对话历史响应缺少 schedules 列表");
+  }
+  if (
+    record.hasMore !== undefined &&
+    typeof record.hasMore !== "boolean"
+  ) {
+    throw invalidResponse("对话历史响应的 hasMore 无效");
+  }
+  if (
+    record.beforeSeq !== undefined &&
+    record.beforeSeq !== null &&
+    typeof record.beforeSeq !== "number"
+  ) {
+    throw invalidResponse("对话历史响应的 beforeSeq 无效");
+  }
+  return raw as HistoryPayload;
+}
+
+function validateAppListPayload(raw: unknown): AppListPayload {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw invalidResponse("应用列表响应无效");
+  }
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.apps)) {
+    throw invalidResponse("应用列表响应缺少 apps 列表");
+  }
+  if (record.diagnostics !== undefined && !Array.isArray(record.diagnostics)) {
+    throw invalidResponse("应用列表响应的 diagnostics 无效");
+  }
+  return normalizeAppListPayload(raw);
+}
+
 export const transport = {
   kind: isTauri ? "tauri" : "http",
   isTauri,
@@ -800,13 +855,24 @@ export const transport = {
     return payload.entries ?? [];
   },
 
-  async history(): Promise<HistoryPayload> {
-    return requestJson<HistoryPayload>("/api/history");
+  async history(options: TransportRequestOptions = {}): Promise<HistoryPayload> {
+    return validateHistoryPayload(
+      await requestJson<unknown>("/api/history", { signal: options.signal }),
+      { requireSchedules: true },
+    );
   },
 
   /** One older segment before a compact checkpoint. */
-  async historyOlder(beforeSeq: number): Promise<HistoryPayload> {
-    return requestJson<HistoryPayload>(`/api/history?beforeSeq=${beforeSeq}`);
+  async historyOlder(
+    beforeSeq: number,
+    options: TransportRequestOptions = {},
+  ): Promise<HistoryPayload> {
+    return validateHistoryPayload(
+      await requestJson<unknown>(`/api/history?beforeSeq=${beforeSeq}`, {
+        signal: options.signal,
+      }),
+      { requireSchedules: false },
+    );
   },
 
   /** Metadata plus the child transcript for one dispatched task overlay. */
@@ -821,16 +887,16 @@ export const transport = {
     );
   },
 
-  async meta(): Promise<Meta> {
-    return requestJson<Meta>("/api/meta");
+  async meta(options: TransportRequestOptions = {}): Promise<Meta> {
+    return requestJson<Meta>("/api/meta", { signal: options.signal });
   },
 
   async schedules(): Promise<{ schedules: ScheduleRecord[] }> {
     return requestJson<{ schedules: ScheduleRecord[] }>("/api/schedules");
   },
 
-  async getSettings(): Promise<SettingsView> {
-    return requestJson<SettingsView>("/api/settings");
+  async getSettings(options: TransportRequestOptions = {}): Promise<SettingsView> {
+    return requestJson<SettingsView>("/api/settings", { signal: options.signal });
   },
 
   async applySettings(settings: SettingsInput): Promise<SettingsView> {
@@ -871,8 +937,10 @@ export const transport = {
     });
   },
 
-  async providers(): Promise<ProvidersPayload> {
-    return requestJson<ProvidersPayload>("/api/providers");
+  async providers(options: TransportRequestOptions = {}): Promise<ProvidersPayload> {
+    return requestJson<ProvidersPayload>("/api/providers", {
+      signal: options.signal,
+    });
   },
 
   async saveProvider(provider: ProviderInput): Promise<ProvidersPayload> {
@@ -984,8 +1052,10 @@ export const transport = {
     });
   },
 
-  async appsList(): Promise<AppListPayload> {
-    return normalizeAppListPayload(await requestJson<unknown>("/api/apps"));
+  async appsList(options: TransportRequestOptions = {}): Promise<AppListPayload> {
+    return validateAppListPayload(
+      await requestJson<unknown>("/api/apps", { signal: options.signal }),
+    );
   },
 
   async appsGet(key: string): Promise<AppSummary> {
@@ -1340,7 +1410,9 @@ export const transport = {
   async subscribe(
     onEvent: (event: ChatEvent) => void,
     onStatus?: (status: SseStatus) => void,
-    options: SubscribeSseOptions & { onReconnected?: () => void | Promise<void> } = {},
+    options: SubscribeSseOptions & {
+      onReconnected?: (signal?: AbortSignal) => void | Promise<void>;
+    } = {},
   ): Promise<() => void> {
     return subscribeHarnessEvents(
       {

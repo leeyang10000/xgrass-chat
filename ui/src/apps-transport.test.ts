@@ -221,9 +221,23 @@ test("configured node transport sends node bearer only, omits cookies and reject
   }
 });
 
-test("appsList treats null or empty JSON as an empty catalog", async () => {
+test("appsList accepts valid empty lists and rejects malformed 200 payloads", async () => {
   const original = globalThis.fetch;
-  const appsBodies: Array<null | ""> = [null, ""];
+  const appsBodies: unknown[] = [
+    { apps: [], diagnostics: [] },
+    { apps: [] },
+    null,
+    "",
+    {},
+    { apps: null },
+    { apps: "nope" },
+    { apps: [], diagnostics: "nope" },
+  ];
+  const responseFor = (body: unknown): Response =>
+    new Response(body === "" ? "" : JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/api/meta")) {
@@ -236,11 +250,7 @@ test("appsList treats null or empty JSON as an empty catalog", async () => {
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
-    const body = appsBodies.shift() ?? "";
-    return new Response(body === "" ? "" : JSON.stringify(body), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
+    return responseFor(appsBodies.shift());
   }) as typeof fetch;
   try {
     await transport.configureNode({
@@ -251,6 +261,60 @@ test("appsList treats null or empty JSON as an empty catalog", async () => {
     });
     assert.deepEqual(await transport.appsList(), { apps: [], diagnostics: [] });
     assert.deepEqual(await transport.appsList(), { apps: [], diagnostics: [] });
+    for (let index = 0; index < 6; index += 1) {
+      await assert.rejects(
+        () => transport.appsList(),
+        (error: unknown) => {
+          const failure = error as { code?: string; status?: number };
+          return failure.code === "invalid_response" && failure.status === 200;
+        },
+      );
+    }
+  } finally {
+    transport.disconnectNode("test-cleanup");
+    globalThis.fetch = original;
+  }
+});
+
+test("appsList forwards AbortSignal cancellation to the node request", async () => {
+  const original = globalThis.fetch;
+  const seenSignals: AbortSignal[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/meta")) {
+      return new Response(
+        JSON.stringify({
+          harness_id: "h_apps_abort",
+          protocol_version: 1,
+          capabilities: { apps: true, apps_remote: true },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (init?.signal) seenSignals.push(init.signal as AbortSignal);
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("aborted", "AbortError"));
+      });
+    });
+  }) as typeof fetch;
+  try {
+    await transport.configureNode({
+      origin: "http://127.0.0.1:4779",
+      token: "xg_apps_abort",
+      harnessId: "h_apps_abort",
+      local: true,
+    });
+    const abort = new AbortController();
+    const pending = transport.appsList({ signal: abort.signal });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    abort.abort();
+    await assert.rejects(
+      () => pending,
+      (error: unknown) =>
+        error instanceof Error && /aborted|取消/i.test(error.message),
+    );
+    assert.ok(seenSignals.some((signal) => signal.aborted));
   } finally {
     transport.disconnectNode("test-cleanup");
     globalThis.fetch = original;
