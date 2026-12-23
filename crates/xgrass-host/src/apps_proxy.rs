@@ -775,11 +775,20 @@ const LAUNCH_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Opening app…</title>
 <style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
-</head><body><div id="msg">Opening app…</div><script src="/apps/__launch.js"></script></body></html>"#;
+</head><body><div id="msg">Opening app…</div><script src="__launch.js"></script></body></html>"#;
 
 const LAUNCH_JS: &str = r#"(function () {
   var launched = false;
   var msg = document.getElementById("msg");
+  // Keep in sync with Rust `launch_apps_prefix`: relayed launch pages keep
+  // the path prefix before the first `/apps/` (`/n/<label>`); direct pages
+  // at `/apps/__launch` use an empty prefix.
+  function appsPrefix(pathname) {
+    var value = typeof pathname === "string" ? pathname : "";
+    var index = value.indexOf("/apps/");
+    return index > 0 ? value.slice(0, index) : "";
+  }
+  var prefix = appsPrefix(window.location.pathname);
   function fail(code, message) {
     msg.textContent = message || code;
     try { window.parent.postMessage({ type: "xgrass.launch.error", code: code, message: message || "" }, "*"); } catch (e) {}
@@ -790,7 +799,7 @@ const LAUNCH_JS: &str = r#"(function () {
     var data = event.data;
     if (!data || data.type !== "xgrass.launch.ticket" || typeof data.ticket !== "string") return;
     launched = true;
-    fetch("/apps/__launch/exchange", {
+    fetch(prefix + "/apps/__launch/exchange", {
       method: "POST",
       headers: { "content-type": "application/json" },
       // Same-origin iframe: "omit" neither sends nor stores cookies, so the
@@ -803,11 +812,15 @@ const LAUNCH_JS: &str = r#"(function () {
           fail(body.code || "launch_failed", body.message || "");
           return;
         }
-        if (typeof body.redirect_url !== "string" || body.redirect_url.indexOf("/apps/") !== 0) {
+        if (
+          typeof body.redirect_url !== "string" ||
+          body.redirect_url.indexOf("/apps/") !== 0 ||
+          body.redirect_url.indexOf("..") !== -1
+        ) {
           fail("invalid_launch", "Invalid app redirect");
           return;
         }
-        window.location.replace(body.redirect_url);
+        window.location.replace(prefix + body.redirect_url);
       });
     }).catch(function (error) {
       fail("network_error", String(error));
@@ -815,6 +828,16 @@ const LAUNCH_JS: &str = r#"(function () {
   });
   try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
 })();"#;
+
+/// Extract the relay path prefix ahead of the first `/apps/` in a launch page
+/// pathname. Keep in sync with `appsPrefix` in `LAUNCH_JS`.
+#[cfg(test)]
+fn launch_apps_prefix(pathname: &str) -> &str {
+    match pathname.find("/apps/") {
+        Some(index) if index > 0 => &pathname[..index],
+        _ => "",
+    }
+}
 
 async fn launch_page() -> Response {
     let mut response = Html(LAUNCH_HTML).into_response();
@@ -1317,7 +1340,28 @@ mod tests {
     fn launch_script_keeps_cookies_when_exchanging_the_ticket() {
         assert!(LAUNCH_JS.contains("credentials: \"same-origin\""));
         assert!(!LAUNCH_JS.contains("credentials: \"omit\""));
-        assert!(LAUNCH_JS.contains("/apps/__launch/exchange"));
+        assert!(LAUNCH_JS.contains("prefix + \"/apps/__launch/exchange\""));
+        assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
+        assert!(LAUNCH_HTML.contains("src=\"__launch.js\""));
+        assert!(!LAUNCH_HTML.contains("/apps/__launch.js"));
+    }
+
+    #[test]
+    fn launch_apps_prefix_matches_relay_and_direct_paths() {
+        assert_eq!(launch_apps_prefix("/apps/__launch"), "");
+        assert_eq!(
+            launch_apps_prefix("/n/4060ti/apps/__launch"),
+            "/n/4060ti"
+        );
+        assert_eq!(launch_apps_prefix("/other/path"), "");
+        assert_eq!(
+            launch_apps_prefix("/n/label/apps/__launch/"),
+            "/n/label"
+        );
+        assert_eq!(
+            launch_apps_prefix("/n/first/apps/x/apps/y"),
+            "/n/first"
+        );
     }
 
     #[test]

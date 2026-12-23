@@ -19,6 +19,7 @@ import {
   clearAppActivity,
   createAppInstanceId,
   devTaskIds,
+  resolveNodeAppUrl,
   emptyTasksFocusSeqState,
   filterApps,
   gatewayOriginFromUrl,
@@ -1046,6 +1047,107 @@ test("tasks focusSeq dedupes within one run URL and resets on a new run URL", ()
   assert.equal(acceptTasksFocusSeq(result.state, run2, 2).accepted, true);
   // Explicit run reset with the same URL isn't needed; a new URL resets.
   assert.equal(acceptTasksFocusSeq(result.state, run1, 7).accepted, true);
+});
+
+test("resolveNodeAppUrl joins apps paths onto path-prefixed node origins", () => {
+  const nodesBase = "https://chat-nodes.example.com/n/4060ti";
+  assert.equal(
+    resolveNodeAppUrl("/apps/__launch", nodesBase),
+    `${nodesBase}/apps/__launch`,
+  );
+  assert.equal(
+    resolveNodeAppUrl("/apps/__launch", `${nodesBase}/`),
+    `${nodesBase}/apps/__launch`,
+  );
+  assert.equal(
+    resolveNodeAppUrl(
+      "/apps/release/tasks/ui?ptyAccess=abc#tasksAccess=x",
+      nodesBase,
+    ),
+    `${nodesBase}/apps/release/tasks/ui?ptyAccess=abc#tasksAccess=x`,
+  );
+  // Stale loopback gateway URLs are re-hosted on the selected node base.
+  assert.equal(
+    resolveNodeAppUrl(
+      "http://127.0.0.1:9/apps/release/tasks/ui",
+      nodesBase,
+    ),
+    `${nodesBase}/apps/release/tasks/ui`,
+  );
+  // A chat-SPA absolute URL must never keep its host/scheme.
+  assert.equal(
+    resolveNodeAppUrl(
+      "http://chat.example.com/apps/release/tasks/ui/app.js",
+      nodesBase,
+    ),
+    `${nodesBase}/apps/release/tasks/ui/app.js`,
+  );
+  assert.equal(
+    resolveNodeAppUrl(
+      "https://evil.example/apps/release/tasks/ui",
+      nodesBase,
+    ),
+    `${nodesBase}/apps/release/tasks/ui`,
+  );
+  // LAN/direct node origin has no relay path prefix.
+  assert.equal(
+    resolveNodeAppUrl("/apps/__launch", "http://127.0.0.1:4567"),
+    "http://127.0.0.1:4567/apps/__launch",
+  );
+  // Empty or non-http(s) origins reject relative paths rather than letting
+  // the browser resolve `/apps/...` against the parent SPA page.
+  assert.equal(resolveNodeAppUrl("/apps/__launch", ""), null);
+  assert.equal(resolveNodeAppUrl("/apps/__launch", null), null);
+  assert.equal(resolveNodeAppUrl("/apps/__launch", undefined), null);
+  assert.equal(resolveNodeAppUrl("/apps/__launch", "ftp://node.example"), null);
+  assert.equal(resolveNodeAppUrl("/apps/__launch", "not a url"), null);
+  // Only controlled /apps paths are allowed.
+  assert.equal(resolveNodeAppUrl("/other/path", nodesBase), null);
+  assert.equal(resolveNodeAppUrl("apps/__launch", nodesBase), null);
+  assert.equal(resolveNodeAppUrl("javascript:alert(1)", nodesBase), null);
+  assert.equal(
+    resolveNodeAppUrl("https://evil.example/other", nodesBase),
+    null,
+  );
+  // Regression guard: a leading `/` with URL() drops the relay path prefix
+  // and lands on the SPA host root instead of `/n/<label>/apps/...`.
+  assert.equal(
+    new URL("/apps/__launch", `${nodesBase}/`).toString(),
+    "https://chat-nodes.example.com/apps/__launch",
+  );
+  assert.equal(
+    resolveNodeAppUrl("/apps/__launch", nodesBase),
+    `${nodesBase}/apps/__launch`,
+  );
+  // `..` segments that escape the node path prefix are rejected.
+  assert.equal(resolveNodeAppUrl("/apps/../../../outside", nodesBase), null);
+});
+
+test("resolveNodeAppUrl rejects mixed-content http results on https pages", () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    value: { protocol: "https:" },
+  });
+  try {
+    assert.equal(
+      resolveNodeAppUrl("/apps/__launch", "http://127.0.0.1:4567"),
+      null,
+    );
+    assert.equal(
+      resolveNodeAppUrl(
+        "/apps/__launch",
+        "https://chat-nodes.example.com/n/4060ti",
+      ),
+      "https://chat-nodes.example.com/n/4060ti/apps/__launch",
+    );
+  } finally {
+    if (previous) {
+      Object.defineProperty(globalThis, "location", previous);
+    } else {
+      Reflect.deleteProperty(globalThis, "location");
+    }
+  }
 });
 
 test("every apps locale key exists in both dictionaries with real copy", () => {

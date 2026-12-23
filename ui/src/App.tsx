@@ -110,6 +110,7 @@ import {
   emptyTasksFocusSeqState,
   isMultiInstanceApp,
   normalizeAppMessageRecord,
+  resolveNodeAppUrl,
   type AppActivityCache,
   type TasksOpenTaskPreview,
 } from "./apps";
@@ -307,18 +308,16 @@ function closeLiveTurn(assistant: AssistantEntry): AssistantEntry {
 }
 
 function resolveAppRecord(record: AppOpenRecord): AppOpenRecord {
-  if (
-    !record ||
-    typeof record.url !== "string" ||
-    /^[a-z][a-z0-9+.-]*:/i.test(record.url)
-  ) {
-    return record;
-  }
   const origin = transport.getConnection()?.origin;
-  if (!origin) return record;
+  const url = resolveNodeAppUrl(record.url, origin);
+  if (record.launch_url === undefined) {
+    return url ? { ...record, url } : record;
+  }
+  const launchUrl = resolveNodeAppUrl(record.launch_url, origin);
   return {
     ...record,
-    url: `${origin}${record.url.startsWith("/") ? record.url : `/${record.url}`}`,
+    ...(url ? { url } : {}),
+    ...(launchUrl ? { launch_url: launchUrl } : {}),
   };
 }
 

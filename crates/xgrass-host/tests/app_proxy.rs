@@ -116,18 +116,19 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert!(response.text().await.unwrap().contains("/apps/__launch.js"));
+    let launch_html = response.text().await.unwrap();
+    assert!(launch_html.contains("src=\"__launch.js\""));
+    assert!(!launch_html.contains("/apps/__launch.js"));
     let response = http
         .get(format!("{base}/apps/__launch.js"))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert!(response
-        .text()
-        .await
-        .unwrap()
-        .contains("xgrass.launch.ticket"));
+    let launch_script = response.text().await.unwrap();
+    assert!(launch_script.contains("xgrass.launch.ticket"));
+    assert!(launch_script.contains("credentials: \"same-origin\""));
+    assert!(launch_script.contains("prefix + \"/apps/__launch/exchange\""));
 
     // Opening an app requires a node key and rejects disallowed parents.
     let response = http

@@ -8,6 +8,7 @@ import {
   isDevApp,
   localizedAppText,
   parseTasksPreviewMessage,
+  resolveNodeAppUrl,
   splitRatioForKey,
   splitRatioFromPointer,
   tasksActiveMessage,
@@ -18,13 +19,6 @@ import {
 import type { AppActivityEvent } from "../types";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
-
-function resolveNodeUrl(url: string): string {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
-  const origin = transport.getConnection()?.origin ?? "";
-  if (!origin) return url;
-  return `${origin}${url.startsWith("/") ? url : `/${url}`}`;
-}
 
 export interface AppPaneProps {
   records: AppTabRecord[];
@@ -457,6 +451,17 @@ export function AppPane({
           const instanceId = record.instanceId;
           const selected = instanceId === selectedKey;
           const error = errors[instanceId];
+          const targetUrl =
+            record.launch_ticket && record.launch_url
+              ? record.launch_url
+              : record.url;
+          const frameSrc = resolveNodeAppUrl(
+            targetUrl,
+            transport.getConnection()?.origin,
+          );
+          const paneError = frameSrc
+            ? error
+            : t("apps.openFailed", { message: targetUrl });
           return (
             <div
               key={instanceId}
@@ -465,28 +470,31 @@ export function AppPane({
               aria-hidden={!selected}
               style={{ display: selected ? "flex" : "none" }}
             >
-              {error ? <div className="app-pane-error">{error}</div> : null}
-              <iframe
-                key={`${record.url}-${record.launch_ticket ?? ""}-${nonces[instanceId] ?? 0}`}
-                ref={(node) => {
-                  if (node) frameRefs.current.set(instanceId, node);
-                  else frameRefs.current.delete(instanceId);
-                }}
-                className="app-pane-frame"
-                src={
-                  record.launch_ticket && record.launch_url
-                    ? resolveNodeUrl(record.launch_url)
-                    : resolveNodeUrl(record.url)
-                }
-                title={t("apps.frameTitle", {
-                  name: localizedAppText(record.app, locale).name,
-                })}
-                sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
-                referrerPolicy="no-referrer"
-                onLoad={() =>
-                  sendTasksActive(record, record.instanceId === selectedKeyRef.current)
-                }
-              />
+              {paneError ? (
+                <div className="app-pane-error">{paneError}</div>
+              ) : null}
+              {frameSrc ? (
+                <iframe
+                  key={`${frameSrc}-${record.launch_ticket ?? ""}-${nonces[instanceId] ?? 0}`}
+                  ref={(node) => {
+                    if (node) frameRefs.current.set(instanceId, node);
+                    else frameRefs.current.delete(instanceId);
+                  }}
+                  className="app-pane-frame"
+                  src={frameSrc}
+                  title={t("apps.frameTitle", {
+                    name: localizedAppText(record.app, locale).name,
+                  })}
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+                  referrerPolicy="no-referrer"
+                  onLoad={() =>
+                    sendTasksActive(
+                      record,
+                      record.instanceId === selectedKeyRef.current,
+                    )
+                  }
+                />
+              ) : null}
             </div>
           );
         })}

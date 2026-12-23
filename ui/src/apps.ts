@@ -646,6 +646,78 @@ export function positiveSafeTaskId(value: unknown): number | null {
     : null;
 }
 
+/**
+ * Resolve an app URL onto the selected node connection base. The input must
+ * be a relative `/apps/...` path or an absolute http(s) URL whose pathname is
+ * under `/apps/`; any host/scheme on the input is discarded so a stale
+ * loopback or chat-SPA URL can never select the iframe origin. The node base
+ * may carry a relay path prefix (`https://chat-nodes.../n/<label>`), which is
+ * preserved by joining relative to a trailing-slash base. Do not use
+ * `new URL("/apps/__launch", "https://host/n/label/")`: a leading slash makes
+ * the URL parser drop `/n/label` and land on the SPA root `/apps/__launch`.
+ */
+export function resolveNodeAppUrl(
+  pathOrUrl: string,
+  origin: string | null | undefined,
+): string | null {
+  const rawOrigin = typeof origin === "string" ? origin.trim() : "";
+  if (!rawOrigin || typeof pathOrUrl !== "string") return null;
+  let base: URL;
+  try {
+    base = new URL(rawOrigin);
+  } catch {
+    return null;
+  }
+  if (
+    (base.protocol !== "http:" && base.protocol !== "https:") ||
+    base.origin === "null" ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash
+  ) {
+    return null;
+  }
+  const basePath = base.pathname.endsWith("/")
+    ? base.pathname
+    : `${base.pathname}/`;
+  const baseUrl = `${base.origin}${basePath}`;
+
+  const raw = pathOrUrl.trim();
+  let path: string;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (!parsed.pathname.startsWith("/apps/")) return null;
+    path = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } else if (raw.startsWith("/apps/")) {
+    path = raw;
+  } else {
+    return null;
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL(path.replace(/^\//, ""), baseUrl);
+  } catch {
+    return null;
+  }
+  if (!resolved.href.startsWith(baseUrl)) return null;
+  const parentProtocol =
+    typeof location !== "undefined" ? location.protocol : "";
+  if (parentProtocol === "https:" && resolved.protocol === "http:") {
+    return null;
+  }
+  return resolved.toString();
+}
+
 /** Gateway origin of a record URL, or null for invalid/non-http(s) URLs. */
 export function gatewayOriginFromUrl(url: unknown): string | null {
   if (typeof url !== "string" || !url.trim()) return null;
