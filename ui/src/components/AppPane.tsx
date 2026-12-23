@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { Puzzle, RefreshCw, X } from "lucide-react";
 import {
@@ -48,6 +48,14 @@ function frameOrigin(
     gatewayOriginFromUrl(record.launch_url) ??
     gatewayOriginFromUrl(record.url)
   );
+}
+
+function ticketTargetOrigin(
+  frame: HTMLIFrameElement | undefined,
+  record: Pick<AppTabRecord, "launch_url" | "url">,
+): string | null {
+  const fromSrc = frame?.src ? gatewayOriginFromUrl(frame.src) : null;
+  return fromSrc ?? frameOrigin(record);
 }
 
 /**
@@ -138,6 +146,25 @@ export function AppPane({
   selectedKeyRef.current = selectedKey;
   onOpenTaskPreviewRef.current = onOpenTaskPreview;
 
+  const sendLaunchTicket = (record: AppTabRecord) => {
+    const ticket = record.launch_ticket;
+    const frame = frameRefs.current.get(record.instanceId);
+    const targetOrigin = ticketTargetOrigin(frame, record);
+    if (!ticket || !targetOrigin || !frame?.contentWindow) return;
+    if (sentTicketsRef.current.get(record.instanceId) === ticket) return;
+    try {
+      frame.contentWindow.postMessage(
+        { type: "xgrass.launch.ticket", ticket },
+        targetOrigin,
+      );
+    } catch {
+      // Invalid/unloaded frame: retry on the next ready announcement.
+      return;
+    }
+    // Record only after a successful post so a dropped frame can be retried.
+    sentTicketsRef.current.set(record.instanceId, ticket);
+  };
+
   const sendTasksActive = (record: AppTabRecord, active: boolean) => {
     if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) return;
     const origin = gatewayOriginFromUrl(record.url);
@@ -173,7 +200,9 @@ export function AppPane({
   // Host-side preview bridge: only the selected, live, builtin release:tasks
   // iframe from the expected gateway origin may request a preview. Also
   // delivers the one-time app launch ticket to the isolated launch page.
-  useEffect(() => {
+  // Layout effect attaches the listener before the launch iframe can run its
+  // first script, and the launch page repeats ready until a ticket arrives.
+  useLayoutEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const data: unknown = event.data;
       if (data && typeof data === "object" && "type" in data) {
@@ -183,7 +212,7 @@ export function AppPane({
             const frame = frameRefs.current.get(candidate.instanceId);
             return (
               frame?.contentWindow === event.source &&
-              frameOrigin(candidate) === event.origin
+              ticketTargetOrigin(frame, candidate) === event.origin
             );
           });
           if (!record) return;
@@ -198,20 +227,7 @@ export function AppPane({
             setErrors((value) => ({ ...value, [record.instanceId]: message }));
             return;
           }
-          const ticket = record.launch_ticket;
-          const targetOrigin = frameOrigin(record);
-          const frame = frameRefs.current.get(record.instanceId);
-          if (!ticket || !targetOrigin || !frame?.contentWindow) return;
-          if (sentTicketsRef.current.get(record.instanceId) === ticket) return;
-          sentTicketsRef.current.set(record.instanceId, ticket);
-          try {
-            frame.contentWindow.postMessage(
-              { type: "xgrass.launch.ticket", ticket },
-              targetOrigin,
-            );
-          } catch {
-            // Invalid frame: launch stays unavailable, no credentials leaked.
-          }
+          sendLaunchTicket(record);
           return;
         }
       }

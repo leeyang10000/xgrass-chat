@@ -1352,17 +1352,20 @@ impl AccessRegistry {
         cookie_value: &str,
         harness_id: &str,
         path_prefix: &str,
-    ) {
+    ) -> bool {
         let Ok(mut table) = self.table.lock() else {
-            return;
+            return false;
         };
         let now = Instant::now();
         table.cookies.retain(|_, binding| binding.expires_at > now);
-        if table.cookies.len() >= 4096 {
-            return;
+        let digest = token_digest(cookie_value);
+        // Refreshing an existing binding must not fail just because the table
+        // is at capacity; only a new cookie is refused.
+        if table.cookies.len() >= 4096 && !table.cookies.contains_key(&digest) {
+            return false;
         }
         table.cookies.insert(
-            token_digest(cookie_value),
+            digest,
             AppCookieBinding {
                 access_id: access_id.to_string(),
                 harness_id: harness_id.to_string(),
@@ -1370,6 +1373,7 @@ impl AccessRegistry {
                 expires_at: now + Duration::from_secs(2 * 60 * 60),
             },
         );
+        true
     }
 
     pub fn lookup_app_cookie(&self, cookie_value: &str) -> Option<AppCookieBinding> {

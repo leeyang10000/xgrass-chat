@@ -1223,6 +1223,16 @@ test("resolveNodeAppUrl joins apps paths onto path-prefixed node origins", () =>
     ),
     `${nodesBase}/apps/x/apps/y`,
   );
+  // Handshake postMessage target is the iframe origin, not the chat SPA host.
+  const launchSrc = resolveNodeAppUrl("/apps/__launch", nodesBase);
+  assert.equal(
+    gatewayOriginFromUrl(launchSrc ?? ""),
+    "https://chat-nodes.example.com",
+  );
+  assert.equal(
+    gatewayOriginFromUrl(`${nodesBase}/apps/__launch`),
+    gatewayOriginFromUrl(`${nodesBase}/apps/release/terminal/ui/ui/index.html`),
+  );
 });
 
 test("resolveNodeAppUrl rejects mixed-content http results on https pages", () => {

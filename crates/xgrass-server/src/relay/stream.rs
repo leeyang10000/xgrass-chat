@@ -266,27 +266,15 @@ pub async fn forward_http(
     };
 
     // Bind launch ticket / app cookies at the boundary where headers arrive.
+    // Use the same Path/Domain rules as the outbound filter so a 2xx JSON
+    // body is never returned unless a bindable cookie will be issued.
     match &intercept {
         ResponseIntercept::AppsExchange { path_prefix } => {
-            if status_code.is_success() {
-                for (name, value) in &headers {
-                    if name.eq_ignore_ascii_case("set-cookie") {
-                        if let Some((cookie_name, cookie_value, cookie_path)) =
-                            parse_app_cookie(value)
-                        {
-                            let prefix = cookie_path
-                                .filter(|path| path.starts_with("/apps/"))
-                                .unwrap_or_else(|| path_prefix.clone());
-                            registry.access.bind_app_cookie(
-                                &access.access_id,
-                                &cookie_value,
-                                &access.harness_id,
-                                &prefix,
-                            );
-                            let _ = cookie_name;
-                        }
-                    }
-                }
+            if status_code.is_success()
+                && !bind_apps_exchange_cookies(&registry, &access, &headers, path_prefix)
+            {
+                cancel.cancel();
+                return Err((StatusCode::BAD_GATEWAY, ErrorCode::UpstreamFailed));
             }
         }
         _ => {}
@@ -622,7 +610,44 @@ async fn collect_apps_open(
     Ok(RelayHttpResult { response, usage })
 }
 
-pub fn parse_app_cookie(raw: &str) -> Option<(String, String, Option<String>)> {
+/// True when `path` is exactly `prefix` or a nested path under it.
+pub fn app_path_under_prefix(path: &str, prefix: &str) -> bool {
+    !prefix.is_empty() && (path == prefix || path.starts_with(&format!("{prefix}/")))
+}
+
+fn bind_apps_exchange_cookies(
+    registry: &RelayRegistry,
+    access: &AccessContext,
+    headers: &HeaderPairs,
+    path_prefix: &str,
+) -> bool {
+    let mut bound = false;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let Some((_cookie_name, cookie_value, cookie_path)) = parse_app_cookie(value) else {
+            continue;
+        };
+        if !app_path_under_prefix(&cookie_path, path_prefix) {
+            continue;
+        }
+        if registry.access.bind_app_cookie(
+            &access.access_id,
+            &cookie_value,
+            &access.harness_id,
+            &cookie_path,
+        ) {
+            bound = true;
+        }
+    }
+    bound
+}
+
+/// Parse a Host `Set-Cookie` for an app session. Path must be the internal
+/// `/apps/...` prefix (never the public `/n/{label}` form). Cookies with a
+/// Domain attribute are rejected so bind and the outbound filter stay aligned.
+pub fn parse_app_cookie(raw: &str) -> Option<(String, String, String)> {
     let mut parts = raw.split(';');
     let first = parts.next()?.trim();
     let (name, value) = first.split_once('=')?;
@@ -634,16 +659,23 @@ pub fn parse_app_cookie(raw: &str) -> Option<(String, String, Option<String>)> {
     let mut path = None;
     for attr in parts {
         let attr = attr.trim();
-        if let Some((key, val)) = attr.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("path") {
-                let val = val.trim();
-                if val.starts_with("/apps/") && !val.contains("..") {
-                    path = Some(val.to_string());
-                }
+        let Some((key, val)) = attr.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("domain") {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("path") {
+            if val.starts_with("/apps/") && !val.contains("..") && !val.contains('\\') {
+                path = Some(val.to_string());
+            } else {
+                return None;
             }
         }
     }
-    Some((name, value, path))
+    Some((name, value, path?))
 }
 
 pub fn path_prefix_from_app_url(url: &str) -> Option<String> {
@@ -815,6 +847,213 @@ mod tests {
         .await;
         drop(peer_rx);
         result
+    }
+
+    #[tokio::test]
+    async fn apps_exchange_binds_returned_cookie_for_first_app_request() {
+        let Rig {
+            registry,
+            access,
+            peer_rx: _peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel,
+            active_cancel,
+            request_id,
+        } = rig(16);
+        let access_id = access.access_id.clone();
+        let harness_id = access.harness_id.clone();
+        peer_tx
+            .send(DataEvent::Text(DataMessage::ResponseHead {
+                request_id: request_id.clone(),
+                status: 200,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    (
+                        "set-cookie".into(),
+                        "xg_app_session=as_cookie_value; Path=/apps/release/terminal; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=7200".into(),
+                    ),
+                    (
+                        "location".into(),
+                        "/apps/release/terminal/ui/index.html?ptyAccess=t#tasksAccess=x".into(),
+                    ),
+                ],
+            }))
+            .await
+            .expect("queue exchange head");
+        let payload =
+            br#"{"redirect_url":"/apps/release/terminal/ui/index.html?ptyAccess=t#tasksAccess=x"}"#;
+        peer_tx
+            .send(chunk(payload))
+            .await
+            .expect("queue exchange body");
+        peer_tx
+            .send(end(&request_id))
+            .await
+            .expect("queue exchange end");
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: link_cancel,
+        };
+        let request = RelayHttpRequest {
+            access,
+            request_id: request_id.clone(),
+            harness_id: "h_test".to_string(),
+            method: "POST".to_string(),
+            path_and_query: "/apps/__launch/exchange".to_string(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            long_stream: false,
+            body: Body::from("{}"),
+        };
+        let result = forward_http(
+            registry.clone(),
+            link,
+            ActiveStream::for_test(active_cancel),
+            request,
+            ResponseIntercept::AppsExchange {
+                path_prefix: "/apps/release/terminal".to_string(),
+            },
+        )
+        .await
+        .expect("exchange response should arrive");
+        assert_eq!(result.response.status(), StatusCode::OK);
+        let binding = registry
+            .access
+            .lookup_app_cookie("as_cookie_value")
+            .expect("exchange cookie must be bound before the first UI GET");
+        assert_eq!(binding.access_id, access_id);
+        assert_eq!(binding.harness_id, harness_id);
+        assert_eq!(binding.path_prefix, "/apps/release/terminal");
+        assert!(app_path_under_prefix(
+            "/apps/release/terminal/ui/ui/index.html",
+            &binding.path_prefix
+        ));
+        assert!(!app_path_under_prefix(
+            "/apps/release/library/ui/index.html",
+            &binding.path_prefix
+        ));
+        assert!(!app_path_under_prefix(
+            "/n/xgrass-abc/apps/release/terminal/ui/ui/index.html",
+            &binding.path_prefix
+        ));
+    }
+
+    async fn exchange_with_cookie(
+        set_cookie: Option<&str>,
+    ) -> (
+        Arc<RelayRegistry>,
+        Result<RelayHttpResult, (StatusCode, ErrorCode)>,
+    ) {
+        let Rig {
+            registry,
+            access,
+            peer_rx: _peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel,
+            active_cancel,
+            request_id,
+        } = rig(16);
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        if let Some(cookie) = set_cookie {
+            headers.push(("set-cookie".into(), cookie.to_string()));
+        }
+        peer_tx
+            .send(DataEvent::Text(DataMessage::ResponseHead {
+                request_id: request_id.clone(),
+                status: 200,
+                headers,
+            }))
+            .await
+            .expect("queue exchange head");
+        peer_tx
+            .send(chunk(br#"{"redirect_url":"/apps/release/terminal/ui/index.html"}"#))
+            .await
+            .expect("queue exchange body");
+        peer_tx
+            .send(end(&request_id))
+            .await
+            .expect("queue exchange end");
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: link_cancel,
+        };
+        let request = RelayHttpRequest {
+            access,
+            request_id,
+            harness_id: "h_test".to_string(),
+            method: "POST".to_string(),
+            path_and_query: "/apps/__launch/exchange".to_string(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            long_stream: false,
+            body: Body::from("{}"),
+        };
+        let result = forward_http(
+            registry.clone(),
+            link,
+            ActiveStream::for_test(active_cancel),
+            request,
+            ResponseIntercept::AppsExchange {
+                path_prefix: "/apps/release/terminal".to_string(),
+            },
+        )
+        .await;
+        (registry, result)
+    }
+
+    #[tokio::test]
+    async fn apps_exchange_rejects_success_without_bindable_cookie() {
+        for cookie in [
+            None,
+            Some("xg_app_s=as_abc; Path=/apps/release/other; HttpOnly; Secure"),
+            Some("xg_app_s=as_abc; Path=/apps/release/terminal; Domain=evil.example; Secure"),
+            Some("xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/terminal; Secure"),
+            Some("xg_app_s=as_abc; HttpOnly; Secure"),
+        ] {
+            let (registry, result) = exchange_with_cookie(cookie).await;
+            match result {
+                Err((status, code)) => {
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                    assert_eq!(code, ErrorCode::UpstreamFailed);
+                }
+                Ok(_) => panic!("2xx exchange without a bindable cookie must fail: {cookie:?}"),
+            }
+            assert!(registry.access.lookup_app_cookie("as_abc").is_none());
+        }
+    }
+
+    #[test]
+    fn parse_app_cookie_matches_filter_rules() {
+        let host = "xg_app_s=as_abc; Path=/apps/release/terminal; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=7200";
+        let (name, value, path) = parse_app_cookie(host).expect("host cookie");
+        assert_eq!(name, "xg_app_s");
+        assert_eq!(value, "as_abc");
+        assert_eq!(path, "/apps/release/terminal");
+        assert!(parse_app_cookie(
+            "xg_app_s=as_abc; Path=/apps/release/terminal; Domain=chat-nodes.example.com; Secure"
+        )
+        .is_none());
+        assert!(parse_app_cookie(
+            "xg_app_s=as_abc; Path=/n/xgrass-abc/apps/release/terminal; Secure"
+        )
+        .is_none());
+        assert!(parse_app_cookie("xg_app_s=as_abc; Secure").is_none());
+        assert!(app_path_under_prefix(
+            "/apps/dev/7/demo/ui/index.html",
+            "/apps/dev/7/demo"
+        ));
+        assert!(!app_path_under_prefix(
+            "/apps/dev/8/demo/ui/index.html",
+            "/apps/dev/7/demo"
+        ));
+        assert!(!app_path_under_prefix(
+            "/apps/release/terminal2/ui",
+            "/apps/release/terminal"
+        ));
     }
 
     #[tokio::test]

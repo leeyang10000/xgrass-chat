@@ -29,7 +29,7 @@ use crate::relay::access::{AccessContext, AccessError};
 use crate::relay::config::{ip_in_cidrs, label_valid};
 use crate::relay::registry::{DataEvent, DataLink, RelayRegistry};
 use crate::relay::stream::{
-    error_code_to_status, forward_http, parse_app_cookie, path_prefix_from_app_url,
+    app_path_under_prefix, error_code_to_status, forward_http, parse_app_cookie,
     RelayHttpRequest, ResponseIntercept, UsageAccum,
 };
 use crate::store::{now_utc, token_digest, ServerStore};
@@ -1047,20 +1047,30 @@ fn filter_headers_in_place(
     *headers = filtered;
 }
 
+fn issued_app_set_cookie(headers: &HeaderMap) -> bool {
+    headers.get_all(header::SET_COOKIE).iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .map(|raw| {
+                let first = raw.split(';').next().unwrap_or("").trim();
+                first.starts_with("xg_app_") && first.contains('=')
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn sanitize_set_cookie(raw: &str, prefix: Option<&str>, node_label: &str) -> Option<String> {
-    let mut parts = raw.split(';');
-    let first = parts.next()?.trim();
-    let (name, value) = first.split_once('=')?;
-    let name = name.trim();
-    let value = value.trim();
-    if !name.starts_with("xg_app_") || value.is_empty() || value.len() > 256 {
-        return None;
+    let (name, value, path) = parse_app_cookie(raw)?;
+    if let Some(prefix) = prefix {
+        if !app_path_under_prefix(&path, prefix) {
+            return None;
+        }
     }
-    let mut path: Option<String> = None;
     let mut same_site: Option<String> = None;
     let mut partitioned = false;
     let mut max_age: Option<String> = None;
-    for attr in parts {
+    for attr in raw.split(';').skip(1) {
         let attr = attr.trim();
         let lower = attr.to_ascii_lowercase();
         if lower == "partitioned" {
@@ -1069,14 +1079,6 @@ fn sanitize_set_cookie(raw: &str, prefix: Option<&str>, node_label: &str) -> Opt
             let key = key.trim().to_ascii_lowercase();
             let val = val.trim();
             match key.as_str() {
-                "path" => {
-                    if val.starts_with("/apps/") && !val.contains("..") && !val.contains('\\') {
-                        path = Some(val.to_string());
-                    } else {
-                        return None;
-                    }
-                }
-                "domain" => return None,
                 "samesite" => {
                     if matches!(val.to_ascii_lowercase().as_str(), "none" | "lax" | "strict") {
                         same_site = Some(val.to_string());
@@ -1089,12 +1091,6 @@ fn sanitize_set_cookie(raw: &str, prefix: Option<&str>, node_label: &str) -> Opt
                 }
                 _ => {}
             }
-        }
-    }
-    let path = path?;
-    if let Some(prefix) = prefix {
-        if path != prefix && !path.starts_with(&format!("{prefix}/")) {
-            return None;
         }
     }
     let mut out = format!("{name}={value}; Path=/n/{node_label}{path}; HttpOnly; Secure");
@@ -1169,7 +1165,7 @@ async fn handle_apps(
         if binding.harness_id != auth.harness_id {
             continue;
         }
-        if path != binding.path_prefix && !path.starts_with(&format!("{}/", binding.path_prefix)) {
+        if !app_path_under_prefix(&path, &binding.path_prefix) {
             continue;
         }
         let context = match state
@@ -1193,8 +1189,7 @@ async fn handle_apps(
             if let Some(candidate_binding) = state.relay.access.lookup_app_cookie(candidate_value) {
                 if candidate_binding.access_id == context.access_id
                     && candidate_binding.harness_id == auth.harness_id
-                    && (path == candidate_binding.path_prefix
-                        || path.starts_with(&format!("{}/", candidate_binding.path_prefix)))
+                    && app_path_under_prefix(&path, &candidate_binding.path_prefix)
                 {
                     pairs.push(format!("{candidate_name}={candidate_value}"));
                 }
@@ -1555,6 +1550,17 @@ async fn handle_apps_exchange(
                 Some(&binding.path_prefix),
                 &auth.label,
             );
+            if result.response.status().is_success()
+                && !issued_app_set_cookie(result.response.headers())
+            {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "app_session_unavailable",
+                    "app session cookie was not issued",
+                    allow_origin.as_deref(),
+                    None,
+                );
+            }
             result.response
         }
         Err((status, code)) => error_response(
@@ -1946,6 +1952,90 @@ mod tests {
             "xgrass-abc",
         )
         .is_none());
+        assert_eq!(
+            sanitize_set_cookie(
+                "xg_app_s=as_abc; Path=/apps/release/terminal; HttpOnly; SameSite=None; Partitioned; Max-Age=7200; Secure",
+                Some("/apps/release/terminal"),
+                "xgrass-45d83380d",
+            )
+            .as_deref(),
+            Some(
+                "xg_app_s=as_abc; Path=/n/xgrass-45d83380d/apps/release/terminal; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=7200"
+            )
+        );
+    }
+
+    #[test]
+    fn json_exchange_cookie_survives_filter_and_matches_first_ui_get() {
+        use crate::relay::stream::path_prefix_from_app_url;
+
+        let open_url = "/apps/release/terminal/ui/ui/index.html?ptyAccess=t#tasksAccess=x";
+        let ticket_prefix = path_prefix_from_app_url(open_url).expect("open url prefix");
+        assert_eq!(ticket_prefix, "/apps/release/terminal");
+
+        let host_cookie = "xg_app_s=as_cookie_value; Path=/apps/release/terminal; HttpOnly; SameSite=None; Partitioned; Max-Age=7200; Secure";
+        let (name, value, path) = parse_app_cookie(host_cookie).expect("bindable host cookie");
+        assert_eq!(name, "xg_app_s");
+        assert_eq!(value, "as_cookie_value");
+        assert!(app_path_under_prefix(&path, &ticket_prefix));
+
+        let sanitized = sanitize_set_cookie(host_cookie, Some(&ticket_prefix), "xgrass-45d83380d")
+            .expect("filter must keep the cookie");
+        assert!(sanitized.contains("Path=/n/xgrass-45d83380d/apps/release/terminal"));
+        assert!(sanitized.contains("Partitioned"));
+        assert!(sanitized.contains("SameSite=None"));
+        assert!(!sanitized.contains("Domain="));
+        assert!(!sanitized.contains("Path=/n/xgrass-45d83380d/n/"));
+
+        let public_ui = "/n/xgrass-45d83380d/apps/release/terminal/ui/ui/index.html";
+        let rewritten_ui = "/apps/release/terminal/ui/ui/index.html";
+        let browser_path = sanitized
+            .split(';')
+            .find_map(|part| {
+                part.trim()
+                    .strip_prefix("Path=")
+                    .map(str::to_string)
+            })
+            .expect("sanitized path");
+        assert!(
+            public_ui == browser_path || public_ui.starts_with(&format!("{browser_path}/")),
+            "browser Path {browser_path} must cover {public_ui}"
+        );
+        assert!(app_path_under_prefix(rewritten_ui, &path));
+        assert!(!app_path_under_prefix(
+            "/apps/release/library/ui/index.html",
+            &path
+        ));
+        assert!(!app_path_under_prefix(public_ui, &path));
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(host_cookie).unwrap(),
+        );
+        filter_headers_in_place(
+            &mut headers,
+            ResponseMode::Apps,
+            None,
+            Some(&ticket_prefix),
+            "xgrass-45d83380d",
+        );
+        assert!(issued_app_set_cookie(&headers));
+        headers.remove(header::SET_COOKIE);
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "xg_app_s=as_abc; Path=/apps/release/other; HttpOnly; Secure",
+            ),
+        );
+        filter_headers_in_place(
+            &mut headers,
+            ResponseMode::Apps,
+            None,
+            Some(&ticket_prefix),
+            "xgrass-45d83380d",
+        );
+        assert!(!issued_app_set_cookie(&headers));
     }
 
     #[test]

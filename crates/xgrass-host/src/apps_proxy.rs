@@ -789,6 +789,16 @@ const LAUNCH_JS: &str = r#"(function () {
     return index > 0 ? value.slice(0, index) : "";
   }
   var prefix = appsPrefix(window.location.pathname);
+  var readyAttempts = 0;
+  var readyTimer = null;
+  function announceReady() {
+    if (launched) return;
+    readyAttempts += 1;
+    try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
+    if (readyAttempts < 6) {
+      readyTimer = window.setTimeout(announceReady, 250 * readyAttempts);
+    }
+  }
   function fail(code, message) {
     msg.textContent = message || code;
     try { window.parent.postMessage({ type: "xgrass.launch.error", code: code, message: message || "" }, "*"); } catch (e) {}
@@ -799,6 +809,10 @@ const LAUNCH_JS: &str = r#"(function () {
     var data = event.data;
     if (!data || data.type !== "xgrass.launch.ticket" || typeof data.ticket !== "string") return;
     launched = true;
+    if (readyTimer !== null) {
+      window.clearTimeout(readyTimer);
+      readyTimer = null;
+    }
     fetch(prefix + "/apps/__launch/exchange", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -826,7 +840,7 @@ const LAUNCH_JS: &str = r#"(function () {
       fail("network_error", String(error));
     });
   });
-  try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
+  announceReady();
 })();"#;
 
 /// Extract the relay path prefix ahead of the first `/apps/` in a launch page
@@ -904,15 +918,27 @@ async fn launch_exchange(
         &exchange,
     ) {
         Ok((cookie, redirect_url, _)) => {
+            let Ok(cookie_header) = HeaderValue::from_str(&cookie) else {
+                let mut response = crate::auth::json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "app session cookie could not be issued",
+                );
+                let headers = response.headers_mut();
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                headers.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                return response;
+            };
             let mut response = (
                 StatusCode::OK,
                 Json(json!({ "redirect_url": redirect_url })),
             )
                 .into_response();
-            if let Ok(value) = HeaderValue::from_str(&cookie) {
-                response.headers_mut().insert(header::SET_COOKIE, value);
-            }
             let headers = response.headers_mut();
+            headers.insert(header::SET_COOKIE, cookie_header);
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             headers.insert(
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -1341,7 +1367,12 @@ mod tests {
         assert!(LAUNCH_JS.contains("credentials: \"same-origin\""));
         assert!(!LAUNCH_JS.contains("credentials: \"omit\""));
         assert!(LAUNCH_JS.contains("prefix + \"/apps/__launch/exchange\""));
+        assert!(LAUNCH_JS.contains("JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })"));
+        assert!(!LAUNCH_JS.contains("application/x-www-form-urlencoded"));
+        assert!(!LAUNCH_JS.contains("form.method"));
         assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
+        assert!(LAUNCH_JS.contains("announceReady()"));
+        assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
         assert!(LAUNCH_HTML.contains("src=\"__launch.js\""));
         assert!(!LAUNCH_HTML.contains("/apps/__launch.js"));
     }
