@@ -28,13 +28,17 @@ env:
 
 jobs:
   publish:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     timeout-minutes: 120
     outputs:
       sha7: ${{ steps.validate.outputs.sha7 }}
       digest: ${{ steps.build.outputs.digest }}
       tag: ${{ steps.validate.outputs.tag }}
     steps:
+      - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -150,7 +154,7 @@ jobs:
           echo "xgrass-harness pushed with digest ${DIGEST}"
 
   binaries:
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted","linux"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'windows-latest' && fromJSON('["self-hosted","windows"]') || matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -212,11 +216,15 @@ jobs:
 
   release:
     needs: [publish, binaries]
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
+      - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - name: Checkout
         uses: actions/checkout@v4
         with:

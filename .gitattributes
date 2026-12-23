@@ -1,1 +1,2 @@
 *.sh text eol=lf
+.github/workflows/relay-edge.yml text eol=lf

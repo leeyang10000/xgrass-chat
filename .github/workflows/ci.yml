@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted","linux"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'windows-latest' && fromJSON('["self-hosted","windows"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,25 +47,21 @@ jobs:
           cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
 
   mysql:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     timeout-minutes: 45
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: xgrass-ci-test-root-only
-          MYSQL_ROOT_HOST: "%"
-        ports:
-          - 3306
+    env:
+      MYSQL_CONTAINER: xgrass-mysql-${{ github.run_id }}-${{ github.run_attempt }}
+      MYSQL_ROOT_PASSWORD: xgrass-ci-test-root-only
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Prefer Git Bash over WSL
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -73,28 +69,31 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
 
-      - name: Wait for MySQL and verify admin TCP access
-        env:
-          MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
-          MYSQL_ADMIN_PASSWORD: xgrass-ci-test-root-only
+      - name: Start MySQL and verify admin TCP access
         run: |
           set -euo pipefail
+          docker run -d --name "$MYSQL_CONTAINER" -p 127.0.0.1::3306 \
+            -e MYSQL_ROOT_PASSWORD -e MYSQL_ROOT_HOST=% mysql:8.4
+          port="$(docker port "$MYSQL_CONTAINER" 3306/tcp | tr -d '\r')"
+          port="${port##*:}"
+          [[ "$port" =~ ^[0-9]+$ ]]
           for _ in $(seq 1 60); do
-            if docker run --rm --network host -e MYSQL_PWD="$MYSQL_ADMIN_PASSWORD" mysql:8.4 \
-              mysql --protocol=TCP -h 127.0.0.1 -P "$MYSQL_PORT" -uroot -e "SELECT 1" >/dev/null 2>&1; then
-              echo "MySQL reachable on 127.0.0.1:${MYSQL_PORT}"
+            if docker exec -e MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$MYSQL_CONTAINER" \
+              mysql --protocol=TCP -h 127.0.0.1 -uroot -e 'SELECT 1' >/dev/null 2>&1 &&
+              (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+              echo "XGRASS_TEST_MYSQL_ADMIN_URL=mysql://root:${MYSQL_ROOT_PASSWORD}@127.0.0.1:${port}/mysql" >> "$GITHUB_ENV"
               exit 0
             fi
             sleep 2
           done
-          echo "MySQL did not become reachable via TCP" >&2
+          docker logs "$MYSQL_CONTAINER"
           exit 1
 
       - name: Verify required ignored MySQL test groups are discovered
         run: |
           set -euo pipefail
-          server_list="$(cargo test --locked -p xgrass-server mysql_ -- --ignored --list)"
-          host_list="$(cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --list)"
+          server_list="$(cargo test --locked -p xgrass-server mysql_ -- --ignored --list | tr -d '\r')"
+          host_list="$(cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --list | tr -d '\r')"
           require_case() {
             local label="$1" pattern="$2" list="$3"
             if ! grep -Fq "$pattern" <<<"$list"; then
@@ -111,22 +110,22 @@ jobs:
           grep -Ec 'mysql_.*: test$' <<<"$host_list"
 
       - name: Run Server MySQL tests
-        env:
-          XGRASS_TEST_MYSQL_ADMIN_URL: mysql://root:xgrass-ci-test-root-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/mysql
         run: |
           set -euo pipefail
           cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2
 
       - name: Run Host MySQL sync tests
-        env:
-          XGRASS_TEST_MYSQL_ADMIN_URL: mysql://root:xgrass-ci-test-root-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/mysql
         run: |
           set -euo pipefail
           mkdir -p target/session-tests
           cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
 
+      - name: Remove MySQL container and volume
+        if: always()
+        run: docker rm -fv "$MYSQL_CONTAINER" || true
+
   ui:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -148,11 +147,18 @@ jobs:
       - run: pnpm --dir admin test
       - run: pnpm --dir admin build
       - run: node --test scripts/prepare-sidecar.test.mjs
-      - run: bash -n scripts/test-relay-edge.sh scripts/docker-smoke.sh scripts/relay-integration.sh
+      - name: Check shell scripts with Git Bash
+        shell: pwsh
+        run: |
+          $bash = Join-Path (git --exec-path) '../../../bin/bash.exe' -Resolve
+          foreach ($script in 'test-relay-edge.sh', 'docker-smoke.sh', 'relay-integration.sh') {
+            & $bash -n "scripts/$script"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs
 
   android:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -167,12 +173,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install Android platform and build tools
-        run: |
-          set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37" "build-tools;36.0.0" >/dev/null
+        with:
+          packages: 'platform-tools platforms;android-37 build-tools;36.0.0'
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -186,10 +188,8 @@ jobs:
 
       - name: Android unit tests, lint and debug APK
         working-directory: android
-        run: |
-          set -euo pipefail
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
+        shell: cmd
+        run: gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -199,9 +199,15 @@ jobs:
           if-no-files-found: error
 
   docker:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Prefer Git Bash over WSL
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -266,6 +272,7 @@ jobs:
 
       - name: Docker smoke (loaded server + static Web/Admin images)
         env:
+          XGRASS_ALLOW_DOCKER_DESKTOP: '1'
           IMAGE_PREFIX: xgrass-local
           IMAGE_TAG: test
         run: bash scripts/docker-smoke.sh

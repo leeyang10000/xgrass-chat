@@ -33,13 +33,17 @@ env:
 
 jobs:
   publish:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     outputs:
       server_digest: ${{ steps.build_server.outputs.digest }}
       server_ref: ${{ steps.validate.outputs.server_ref }}
       image_tag: ${{ steps.validate.outputs.tag }}
       sha7: ${{ steps.validate.outputs.sha7 }}
     steps:
+      - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -101,7 +105,7 @@ jobs:
   deploy:
     needs: publish
     if: ${{ inputs.deploy }}
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 30
     steps:

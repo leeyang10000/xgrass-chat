@@ -8,7 +8,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 # shellcheck source=scripts/docker-engine.sh
 . "$ROOT/scripts/docker-engine.sh"
-xgrass_docker_reexec_if_windows "scripts/docker-smoke.sh" "$@"
+if [[ "${XGRASS_ALLOW_DOCKER_DESKTOP:-}" != 1 ]]; then
+  xgrass_docker_reexec_if_windows "scripts/docker-smoke.sh" "$@"
+fi
 xgrass_docker_require_linux_engine
 
 die() { echo "docker-smoke: $*" >&2; exit 1; }

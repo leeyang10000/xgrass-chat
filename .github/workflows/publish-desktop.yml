@@ -31,7 +31,7 @@ on:
 
 jobs:
   prepare:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, windows]
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
@@ -41,8 +41,8 @@ jobs:
           WINDOWS: ${{ inputs.windows }}
           MACOS: ${{ inputs.macos }}
           LINUX: ${{ inputs.linux }}
+        shell: python
         run: |
-          python3 << 'PY'
           import json, os
           include = []
           if os.environ.get("WINDOWS") == "true":
@@ -57,14 +57,13 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"matrix={matrix}\n")
           print(matrix)
-          PY
 
   release:
     needs: prepare
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    runs-on: ${{ matrix.platform == 'ubuntu-latest' && fromJSON('["self-hosted","linux"]') || matrix.platform }}
+    runs-on: ${{ matrix.platform == 'windows-latest' && fromJSON('["self-hosted","windows"]') || matrix.platform }}
     timeout-minutes: 120
     permissions:
       contents: write
