@@ -970,7 +970,9 @@ mod tests {
             .await
             .expect("queue exchange head");
         peer_tx
-            .send(chunk(br#"{"redirect_url":"/apps/release/terminal/ui/index.html"}"#))
+            .send(chunk(
+                br#"{"redirect_url":"/apps/release/terminal/ui/index.html"}"#,
+            ))
             .await
             .expect("queue exchange body");
         peer_tx
@@ -1094,8 +1096,14 @@ mod tests {
         } = rig(16);
         let id = request_id.clone();
         peer_tx.send(head(&id)).await.expect("queue head");
-        peer_tx.send(chunk(b"abc")).await.expect("queue first chunk");
-        peer_tx.send(chunk(b"def")).await.expect("queue second chunk");
+        peer_tx
+            .send(chunk(b"abc"))
+            .await
+            .expect("queue first chunk");
+        peer_tx
+            .send(chunk(b"def"))
+            .await
+            .expect("queue second chunk");
         peer_tx.send(end(&id)).await.expect("queue end");
         link_cancel.cancel();
         let link = DataLink {
@@ -1255,10 +1263,7 @@ mod tests {
             active_cancel,
             request_id,
         } = rig(2);
-        peer_tx
-            .send(head(&request_id))
-            .await
-            .expect("queue head");
+        peer_tx.send(head(&request_id)).await.expect("queue head");
         let link = DataLink {
             tx: link_tx,
             rx: link_rx,
@@ -1351,9 +1356,8 @@ mod tests {
         let rig = rig(8);
         let id = rig.request_id.clone();
         let events = vec![head(&id), end(&id)];
-        let pending_body = Body::from_stream(futures::stream::pending::<
-            Result<Bytes, std::io::Error>,
-        >());
+        let pending_body =
+            Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             forward_with(rig, events, pending_body),

@@ -571,12 +571,7 @@ pub async fn probe_server_health(server_url: &str, timeout: Duration) -> Result<
     let server_url = normalize_server_url(server_url)?;
     let client = http_client(timeout)?;
     let started = Instant::now();
-    match tokio::time::timeout(
-        timeout,
-        probe_server_health_inner(&client, &server_url),
-    )
-    .await
-    {
+    match tokio::time::timeout(timeout, probe_server_health_inner(&client, &server_url)).await {
         Ok(Ok(())) => Ok(started.elapsed().as_millis() as u64),
         Ok(Err(error)) => Err(error),
         Err(_) => Err("server health check timed out".to_string()),
@@ -633,30 +628,30 @@ async fn probe_auth_fallback(
     server_url: &str,
     health_description: &str,
 ) -> Result<(), String> {
-    let fallback = match probe_request(
-        client,
-        &format!("{server_url}/v1/auth/me"),
-        "/v1/auth/me",
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            if error.timeout {
-                return Err(error.message);
-            }
-            return Err(format!(
+    let fallback =
+        match probe_request(client, &format!("{server_url}/v1/auth/me"), "/v1/auth/me").await {
+            Ok(response) => response,
+            Err(error) => {
+                if error.timeout {
+                    return Err(error.message);
+                }
+                return Err(format!(
                 "server health check failed: {health_description}; /v1/auth/me request failed: {}",
                 error.message
             ));
-        }
-    };
+            }
+        };
     let fallback_status = fallback.status();
     let text = probe_response_text(fallback, "/v1/auth/me").await?;
     if fallback_status == reqwest::StatusCode::UNAUTHORIZED {
         let code = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
-            .and_then(|value| value.get("code").and_then(serde_json::Value::as_str).map(str::to_string));
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
         if code.as_deref() == Some("unauthorized") {
             return Ok(());
         }
@@ -775,12 +770,7 @@ fn health_backoff(attempt: u32) -> Duration {
 /// Spawn the independent node-side health loop. Failure never affects chat or
 /// sync; it only records `last_health_*` for local status inspection.
 pub fn spawn_health_loop(state: HostState) {
-    let _ = spawn_health_loop_parts(
-        state.store,
-        state.shutdown,
-        HEALTH_INTERVAL,
-        HEALTH_TIMEOUT,
-    );
+    let _ = spawn_health_loop_parts(state.store, state.shutdown, HEALTH_INTERVAL, HEALTH_TIMEOUT);
 }
 
 fn spawn_health_loop_parts(
@@ -1796,8 +1786,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_probe_accepts_ok_and_persists_status_fields() {
-        let (url, cancel, task) =
-            start_health_server(200, r#"{"ok":true}"#, None).await;
+        let (url, cancel, task) = start_health_server(200, r#"{"ok":true}"#, None).await;
         let latency = probe_server_health(&url, Duration::from_secs(1))
             .await
             .expect("healthy server");
@@ -1822,12 +1811,8 @@ mod tests {
 
     #[tokio::test]
     async fn health_probe_rejects_timeout_and_non_ok_responses() {
-        let (slow_url, slow_cancel, slow_task) = start_health_server(
-            200,
-            r#"{"ok":true}"#,
-            Some(Duration::from_millis(500)),
-        )
-        .await;
+        let (slow_url, slow_cancel, slow_task) =
+            start_health_server(200, r#"{"ok":true}"#, Some(Duration::from_millis(500))).await;
         let error = probe_server_health(&slow_url, Duration::from_millis(100))
             .await
             .expect_err("timeout must fail");
@@ -1908,7 +1893,9 @@ mod tests {
 
         let seen = seen.lock().unwrap().clone();
         assert_eq!(
-            seen.iter().map(|(path, _, _)| path.as_str()).collect::<Vec<_>>(),
+            seen.iter()
+                .map(|(path, _, _)| path.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "/n/xgrass-abc/health",
                 "/n/xgrass-abc/v1/auth/me",
@@ -2010,7 +1997,10 @@ mod tests {
         let error = probe_server_health(&base, Duration::from_secs(1))
             .await
             .expect_err("503 must not fall back");
-        assert!(error.contains("/health") && error.contains("503"), "{error}");
+        assert!(
+            error.contains("/health") && error.contains("503"),
+            "{error}"
+        );
         assert_eq!(
             seen.lock()
                 .unwrap()
@@ -2027,7 +2017,11 @@ mod tests {
         // Each request alone fits in 150ms, but the combined 200ms does not.
         let (base, _seen, cancel, task) = start_probe_server(
             ProbeReply::delayed(404, r#"{"code":"not_found"}"#, Duration::from_millis(100)),
-            ProbeReply::delayed(401, r#"{"code":"unauthorized"}"#, Duration::from_millis(100)),
+            ProbeReply::delayed(
+                401,
+                r#"{"code":"unauthorized"}"#,
+                Duration::from_millis(100),
+            ),
         )
         .await;
         let started = Instant::now();

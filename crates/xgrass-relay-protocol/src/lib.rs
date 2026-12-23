@@ -7,6 +7,7 @@
 
 pub mod control;
 pub mod data;
+pub mod launch;
 pub mod limits;
 pub mod policy;
 
@@ -14,6 +15,11 @@ pub use control::{
     CloseCode, ControlMessage, ErrorCode, HelloCapabilities, RequestKind, CONTROL_MAX_BYTES,
 };
 pub use data::{DataMessage, HeaderPairs, WsFrame, WsFrameKind, RESPONSE_STATUS_MAX, STATUS_MIN};
+pub use launch::{
+    launch_apps_prefix, launch_asset_for_path, LaunchAsset, LAUNCH_CACHE_CONTROL,
+    LAUNCH_CONTENT_TYPE_OPTIONS, LAUNCH_EXCHANGE_PATH, LAUNCH_HTML, LAUNCH_HTML_CONTENT_TYPE,
+    LAUNCH_HTML_CSP, LAUNCH_JS, LAUNCH_PAGE_PATH, LAUNCH_SCRIPT_CONTENT_TYPE, LAUNCH_SCRIPT_PATH,
+};
 pub use limits::*;
 pub use policy::{
     classify_target, is_allowed_api_request, is_allowed_app_request, path_allows_head,
@@ -227,17 +233,27 @@ mod public_url_tests {
     #[test]
     fn parse_public_node_base_accepts_exact_host_and_label_path() {
         assert_eq!(
-            parse_public_node_base("https://chat-nodes.example.com/n/xgrass-abc", "chat-nodes.example.com")
-                .as_deref(),
+            parse_public_node_base(
+                "https://chat-nodes.example.com/n/xgrass-abc",
+                "chat-nodes.example.com"
+            )
+            .as_deref(),
             Some("xgrass-abc")
         );
         assert_eq!(
-            parse_public_node_base("https://chat-nodes.example.com/n/xgrass-abc/", "chat-nodes.example.com")
-                .as_deref(),
+            parse_public_node_base(
+                "https://chat-nodes.example.com/n/xgrass-abc/",
+                "chat-nodes.example.com"
+            )
+            .as_deref(),
             Some("xgrass-abc")
         );
         assert_eq!(
-            parse_public_node_base("https://CHAT-NODES.example.com/n/a1", "chat-nodes.example.com").as_deref(),
+            parse_public_node_base(
+                "https://CHAT-NODES.example.com/n/a1",
+                "chat-nodes.example.com"
+            )
+            .as_deref(),
             Some("a1")
         );
     }

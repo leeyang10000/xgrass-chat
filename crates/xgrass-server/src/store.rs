@@ -2760,7 +2760,11 @@ async fn claim_key_tx(
     };
     // First time this device joins the account: record now. Historical rows
     // without a binding fall back to registration time.
-    let added_at = if already_bound { &harness_created_at } else { now };
+    let added_at = if already_bound {
+        &harness_created_at
+    } else {
+        now
+    };
     sqlx::query(
         "INSERT IGNORE INTO account_harness_bindings (account_id, harness_id, added_at) VALUES (?, ?, ?)",
     )

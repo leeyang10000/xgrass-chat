@@ -911,7 +911,9 @@ mod tests {
         let writer_stop = CancellationToken::new();
         let (in_tx, mut in_rx) = mpsc::channel::<DataEvent>(1);
         in_tx
-            .send(DataEvent::Binary(axum::body::Bytes::from_static(&[1, 2, 3])))
+            .send(DataEvent::Binary(axum::body::Bytes::from_static(&[
+                1, 2, 3,
+            ])))
             .await
             .expect("fill queue");
         active_cancel.cancel();

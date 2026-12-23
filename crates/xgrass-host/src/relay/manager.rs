@@ -110,11 +110,7 @@ impl RelayManager {
     }
 
     fn wake_sync(&self) {
-        let notify = self
-            .sync_notify
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
+        let notify = self.sync_notify.lock().ok().and_then(|slot| slot.clone());
         if let Some(notify) = notify {
             notify.notify_one();
         }

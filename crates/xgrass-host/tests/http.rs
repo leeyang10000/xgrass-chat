@@ -308,9 +308,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let keys_list = json_body(response).await;
-    let base_revision = keys_list["revision"]
-        .as_i64()
-        .expect("key list revision");
+    let base_revision = keys_list["revision"].as_i64().expect("key list revision");
     assert!(base_revision >= 1);
     assert_eq!(keys_list["keys"].as_array().unwrap().len(), 1);
     assert!(keys_list["keys"][0].get("token").is_none());
@@ -329,9 +327,14 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         assert_eq!(response.status(), 409);
         assert_eq!(json_body(response).await["code"], "default_key_protected");
     }
-    let keys_after_rejected_rename =
-        json_body(http.get(format!("{base}/api/node/keys")).bearer_auth(manage_token).send().await.unwrap())
-            .await;
+    let keys_after_rejected_rename = json_body(
+        http.get(format!("{base}/api/node/keys"))
+            .bearer_auth(manage_token)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(keys_after_rejected_rename["revision"], base_revision);
     assert_eq!(keys_after_rejected_rename["keys"][0]["name"], default_name);
 
@@ -753,11 +756,9 @@ fn write_test_tls(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     let cert_path = dir.join("lan-cert.pem");
     let key_path = dir.join("lan-key.pem");
     let key = rcgen::KeyPair::generate().unwrap();
-    let params = rcgen::CertificateParams::new(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])
-    .unwrap();
+    let params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
     let cert = params.self_signed(&key).unwrap();
     std::fs::write(&cert_path, cert.pem()).unwrap();
     std::fs::write(&key_path, key.serialize_pem()).unwrap();
@@ -915,7 +916,10 @@ async fn lan_toggle_starts_https_side_listener_persists_and_restores() {
         .get(format!("{lan_base}/api/meta"))
         .send()
         .await;
-    assert!(failure.is_err(), "LAN port must stop accepting after disable");
+    assert!(
+        failure.is_err(),
+        "LAN port must stop accepting after disable"
+    );
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth(&ready.token)
@@ -968,8 +972,7 @@ async fn cli_lan_flag_forces_managed_lan_side_port_on_loopback_http() {
         ("XGRASS_TLS_KEY", key.to_string_lossy().to_string()),
     ];
     let manage_token = "manage_lan_cli_0123456789abcdef0123456789";
-    let (running, ready) =
-        spawn_harness_with(&home, manage_token, &["--lan"], &tls_env).await;
+    let (running, ready) = spawn_harness_with(&home, manage_token, &["--lan"], &tls_env).await;
     // Main listener is still plain loopback HTTP for the desktop WebView.
     let base = format!("http://127.0.0.1:{}", ready.port);
     let http = client();

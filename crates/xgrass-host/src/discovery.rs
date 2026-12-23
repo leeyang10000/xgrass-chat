@@ -121,14 +121,18 @@ mod tests {
         assert_eq!(usable_mdns_ipv4(IpAddr::from([169, 254, 1, 1])), None);
         assert_eq!(usable_mdns_ipv4(IpAddr::from([224, 0, 0, 251])), None);
         assert_eq!(usable_mdns_ipv4(IpAddr::from([255, 255, 255, 255])), None);
-        assert_eq!(usable_mdns_ipv4(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)), None);
+        assert_eq!(
+            usable_mdns_ipv4(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+            None
+        );
     }
 
     #[test]
     fn mdns_advertise_ipv4s_never_includes_loopback_hint() {
         let ips = mdns_advertise_ipv4s(Some(IpAddr::from([127, 0, 0, 1])));
         assert!(
-            ips.iter().all(|ip| usable_mdns_ipv4(IpAddr::V4(*ip)).is_some()),
+            ips.iter()
+                .all(|ip| usable_mdns_ipv4(IpAddr::V4(*ip)).is_some()),
             "advertised {ips:?}"
         );
         assert!(!ips.contains(&Ipv4Addr::LOCALHOST));
@@ -151,9 +155,6 @@ mod tests {
         let error = publish("h_test", "Office", 3443, IpAddr::from([127, 0, 0, 1]))
             .err()
             .expect("loopback-only publish must fail");
-        assert!(
-            error.contains("no LAN IPv4"),
-            "{error}"
-        );
+        assert!(error.contains("no LAN IPv4"), "{error}");
     }
 }

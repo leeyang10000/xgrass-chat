@@ -20,17 +20,18 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xgrass_relay_protocol::WsFrame;
 use xgrass_relay_protocol::{
-    classify_target, is_allowed_api_request, is_allowed_app_request, validate_target, DataMessage,
-    ErrorCode, HeaderPairs, RequestKind, RouteClass, TargetError, HEADER_PROOF_HOST,
-    HEADER_PROOF_LABEL, HEADER_PROOF_SNI, RELAY_ACCESS_HEADER,
+    classify_target, is_allowed_api_request, is_allowed_app_request, launch_asset_for_path,
+    validate_target, DataMessage, ErrorCode, HeaderPairs, LaunchAsset, RequestKind, RouteClass,
+    TargetError, HEADER_PROOF_HOST, HEADER_PROOF_LABEL, HEADER_PROOF_SNI, LAUNCH_CACHE_CONTROL,
+    LAUNCH_CONTENT_TYPE_OPTIONS, LAUNCH_EXCHANGE_PATH, RELAY_ACCESS_HEADER,
 };
 
 use crate::relay::access::{AccessContext, AccessError};
 use crate::relay::config::{ip_in_cidrs, label_valid};
 use crate::relay::registry::{DataEvent, DataLink, RelayRegistry};
 use crate::relay::stream::{
-    app_path_under_prefix, error_code_to_status, forward_http, parse_app_cookie,
-    RelayHttpRequest, ResponseIntercept, UsageAccum,
+    app_path_under_prefix, error_code_to_status, forward_http, parse_app_cookie, RelayHttpRequest,
+    ResponseIntercept, UsageAccum,
 };
 use crate::store::{now_utc, token_digest, ServerStore};
 use crate::ServerState;
@@ -130,6 +131,46 @@ fn is_websocket_request(headers: &HeaderMap) -> bool {
         .get(header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn launch_static_response(
+    asset: LaunchAsset,
+    method: &Method,
+    allow_origin: Option<&str>,
+) -> Response {
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(asset.body())
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type()),
+    );
+    if let Some(csp) = asset.content_security_policy() {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(csp),
+        );
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(LAUNCH_CACHE_CONTROL),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static(LAUNCH_CONTENT_TYPE_OPTIONS),
+    );
+    if let Some(origin) = allow_origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    response
 }
 
 fn error_response(
@@ -1149,8 +1190,24 @@ async fn handle_apps(
             ),
         };
     }
-    if method_str == "POST" && path == "/apps/__launch/exchange" {
+    if method_str == "POST" && path == LAUNCH_EXCHANGE_PATH {
         return handle_apps_exchange(state, auth, request, raw_target, origin, allow_origin).await;
+    }
+    if matches!(method, Method::GET | Method::HEAD) && !is_websocket_request(request.headers()) {
+        if let Some(asset) = launch_asset_for_path(&path) {
+            if let Some(origin) = origin.as_deref() {
+                if !app_origin_allowed(state, auth, origin) {
+                    return error_response(
+                        StatusCode::FORBIDDEN,
+                        "forbidden_app_origin",
+                        "app origin is not allowed",
+                        None,
+                        None,
+                    );
+                }
+            }
+            return launch_static_response(asset, &method, allow_origin.as_deref());
+        }
     }
     // All other apps requests authenticate via a bound xg_app_* cookie.
     let cookies = parse_cookie_pairs(request.headers());
@@ -1991,11 +2048,7 @@ mod tests {
         let rewritten_ui = "/apps/release/terminal/ui/ui/index.html";
         let browser_path = sanitized
             .split(';')
-            .find_map(|part| {
-                part.trim()
-                    .strip_prefix("Path=")
-                    .map(str::to_string)
-            })
+            .find_map(|part| part.trim().strip_prefix("Path=").map(str::to_string))
             .expect("sanitized path");
         assert!(
             public_ui == browser_path || public_ui.starts_with(&format!("{browser_path}/")),
@@ -2024,9 +2077,7 @@ mod tests {
         headers.remove(header::SET_COOKIE);
         headers.append(
             header::SET_COOKIE,
-            HeaderValue::from_static(
-                "xg_app_s=as_abc; Path=/apps/release/other; HttpOnly; Secure",
-            ),
+            HeaderValue::from_static("xg_app_s=as_abc; Path=/apps/release/other; HttpOnly; Secure"),
         );
         filter_headers_in_place(
             &mut headers,
@@ -2119,11 +2170,8 @@ mod tests {
         let mut config = crate::relay::RelayConfig::from_env();
         config.web_origin = "https://chat.example.com".to_string();
         config.node_domain_suffix = "chat-nodes.example.com".to_string();
-        let mut state = ServerState::with_relay(
-            Arc::new(ServerStore::test_lazy_store()),
-            None,
-            config,
-        );
+        let mut state =
+            ServerState::with_relay(Arc::new(ServerStore::test_lazy_store()), None, config);
         state.allowed_origins = Arc::new(vec![
             "http://tauri.localhost".to_string(),
             "http://127.0.0.1:1420".to_string(),
@@ -2151,5 +2199,301 @@ mod tests {
             HeaderValue::from_static("https://random.example"),
         );
         assert_eq!(pre_auth_cors_origin(&state, &headers), None);
+    }
+
+    fn apps_test_state() -> ServerState {
+        let mut config = crate::relay::RelayConfig::from_env();
+        config.enabled = true;
+        config.web_origin = "https://chat.example.com".to_string();
+        config.node_domain_suffix = "chat-nodes.example.com".to_string();
+        let mut state =
+            ServerState::with_relay(Arc::new(ServerStore::test_lazy_store()), None, config);
+        state.allowed_origins = Arc::new(vec![
+            "http://tauri.localhost".to_string(),
+            "http://127.0.0.1:1420".to_string(),
+        ]);
+        state
+    }
+
+    fn apps_test_auth() -> IngressAuth {
+        IngressAuth {
+            harness_id: "h_test".to_string(),
+            label: "xgrass-test".to_string(),
+            public_origin: "https://chat-nodes.example.com/n/xgrass-test".to_string(),
+        }
+    }
+
+    async fn call_apps_with_body(
+        method: Method,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> Response {
+        let state = apps_test_state();
+        let auth = apps_test_auth();
+        let mut builder = Request::builder().method(method.clone()).uri(target);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(body).expect("test request");
+        let origin = origin_of(request.headers());
+        let allow_origin = origin
+            .as_deref()
+            .filter(|origin| app_origin_allowed(&state, &auth, origin))
+            .map(str::to_string);
+        handle_apps(
+            &state,
+            &auth,
+            request,
+            method,
+            target.to_string(),
+            origin,
+            allow_origin,
+        )
+        .await
+    }
+
+    async fn call_apps(method: Method, target: &str, headers: &[(&str, &str)]) -> Response {
+        call_apps_with_body(method, target, headers, Body::empty()).await
+    }
+
+    async fn response_body(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body")
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn launch_static_routes_serve_without_app_cookie() {
+        use xgrass_relay_protocol::{
+            launch_apps_prefix, LaunchAsset, LAUNCH_HTML, LAUNCH_HTML_CSP, LAUNCH_JS,
+            LAUNCH_PAGE_PATH, LAUNCH_SCRIPT_PATH,
+        };
+        assert_eq!(
+            launch_apps_prefix("/n/xgrass-test/apps/__launch"),
+            "/n/xgrass-test"
+        );
+        assert!(LAUNCH_JS.contains("indexOf(\"/apps/\")"));
+        let assets = [
+            (LAUNCH_PAGE_PATH, LaunchAsset::Page, LAUNCH_HTML),
+            (LAUNCH_SCRIPT_PATH, LaunchAsset::Script, LAUNCH_JS),
+        ];
+        for (path, asset, expected_body) in assets {
+            let response = call_apps(Method::GET, path, &[]).await;
+            assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+            let headers = response.headers();
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(asset.content_type()),
+                "content-type for {path}"
+            );
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store"),
+                "cache-control for {path}"
+            );
+            assert_eq!(
+                headers
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff"),
+                "nosniff for {path}"
+            );
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                (asset == LaunchAsset::Page).then_some(LAUNCH_HTML_CSP),
+                "CSP for {path}"
+            );
+            assert!(
+                headers.get(header::SET_COOKIE).is_none(),
+                "no cookie for {path}"
+            );
+            assert!(
+                headers.get(header::LOCATION).is_none(),
+                "no redirect for {path}"
+            );
+            assert_eq!(response_body(response).await, expected_body.as_bytes());
+        }
+
+        let response = call_apps(Method::GET, "/apps/__launch?ready=1", &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_body(response).await, LAUNCH_HTML.as_bytes());
+
+        let response = call_apps(
+            Method::GET,
+            LAUNCH_PAGE_PATH,
+            &[("origin", "https://chat-nodes.example.com")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://chat-nodes.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_static_head_returns_headers_without_body() {
+        use xgrass_relay_protocol::{LaunchAsset, LAUNCH_PAGE_PATH, LAUNCH_SCRIPT_PATH};
+        for (path, asset) in [
+            (LAUNCH_PAGE_PATH, LaunchAsset::Page),
+            (LAUNCH_SCRIPT_PATH, LaunchAsset::Script),
+        ] {
+            let response = call_apps(Method::HEAD, path, &[]).await;
+            assert_eq!(response.status(), StatusCode::OK, "HEAD {path}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(asset.content_type()),
+                "HEAD content-type for {path}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store"),
+                "HEAD cache-control for {path}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff"),
+                "HEAD nosniff for {path}"
+            );
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+            assert!(
+                response_body(response).await.is_empty(),
+                "HEAD body for {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_static_rejects_wrong_methods_similar_paths_and_upgrade() {
+        for (method, target) in [
+            (Method::POST, "/apps/__launch"),
+            (Method::PUT, "/apps/__launch"),
+            (Method::POST, "/apps/__launch.js"),
+            (Method::DELETE, "/apps/__launch.js"),
+            (Method::GET, "/apps/__launch/"),
+            (Method::GET, "/apps/__launch.js/"),
+            (Method::GET, "/apps/__launch-extra"),
+            (Method::GET, "/apps/__launch.js.map"),
+            (Method::GET, "/apps/__launch/exchange"),
+            (Method::GET, "/apps/%5f%5flaunch"),
+            (Method::GET, "/apps/release/demo/../__launch"),
+            (Method::GET, "/n/xgrass-test/apps/__launch"),
+            (Method::GET, "/n/xgrass-test/apps/__launch.js"),
+        ] {
+            let response = call_apps(method.clone(), target, &[]).await;
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+                ),
+                "{method} {target} returned {}",
+                response.status()
+            );
+            assert!(
+                !response_body(response)
+                    .await
+                    .starts_with(b"<!doctype html>"),
+                "{method} {target} must not serve launch HTML"
+            );
+        }
+
+        let response = call_apps(
+            Method::GET,
+            "/apps/__launch",
+            &[("connection", "Upgrade"), ("upgrade", "websocket")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response_body(response).await).expect("json error");
+        assert_eq!(body["code"], "app_session_required");
+    }
+
+    #[tokio::test]
+    async fn launch_static_rejects_disallowed_origin_and_allows_web_origin() {
+        let response = call_apps(
+            Method::GET,
+            "/apps/__launch",
+            &[("origin", "https://evil.example")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response_body(response).await).expect("json error");
+        assert_eq!(body["code"], "forbidden_app_origin");
+
+        let response = call_apps(
+            Method::GET,
+            "/apps/__launch",
+            &[("origin", "https://chat.example.com")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://chat.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_exchange_and_real_apps_still_require_valid_auth() {
+        let response = call_apps_with_body(
+            Method::POST,
+            "/apps/__launch/exchange",
+            &[("content-type", "application/json")],
+            Body::from(r#"{"ticket":"lt_invalid","parent_origin":"https://chat.example.com"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        let body: serde_json::Value =
+            serde_json::from_slice(&response_body(response).await).expect("json error");
+        assert_eq!(body["code"], "invalid_launch_ticket");
+
+        let response = call_apps_with_body(
+            Method::POST,
+            "/apps/__launch/exchange",
+            &[("content-type", "application/json")],
+            Body::from(r#"{"ticket":"lt_invalid","parent_origin":"https://evil.example"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response_body(response).await).expect("json error");
+        assert_eq!(body["code"], "forbidden_launch_origin");
+
+        for target in [
+            "/apps/release/terminal/ui/index.html",
+            "/apps/dev/7/demo/ui/index.html",
+        ] {
+            let response = call_apps(Method::GET, target, &[]).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "GET {target}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&response_body(response).await).expect("json error");
+            assert_eq!(body["code"], "app_session_required");
+        }
     }
 }

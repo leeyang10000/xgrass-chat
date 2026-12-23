@@ -1,0 +1,204 @@
+//! Shared static Web app launch bootstrap assets. Both the direct Host proxy
+//! and the Server relay ingress must serve the exact same page and script so a
+//! first-time launch can exchange its one-time ticket for an app session cookie
+//! before any app cookie exists.
+
+pub const LAUNCH_PAGE_PATH: &str = "/apps/__launch";
+pub const LAUNCH_SCRIPT_PATH: &str = "/apps/__launch.js";
+pub const LAUNCH_EXCHANGE_PATH: &str = "/apps/__launch/exchange";
+
+pub const LAUNCH_HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+pub const LAUNCH_SCRIPT_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
+pub const LAUNCH_CACHE_CONTROL: &str = "no-store";
+pub const LAUNCH_CONTENT_TYPE_OPTIONS: &str = "nosniff";
+pub const LAUNCH_HTML_CSP: &str =
+    "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'";
+
+pub const LAUNCH_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Opening app…</title>
+<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
+</head><body><div id="msg">Opening app…</div><script src="__launch.js"></script></body></html>"#;
+
+pub const LAUNCH_JS: &str = r#"(function () {
+  var launched = false;
+  var msg = document.getElementById("msg");
+  // Keep in sync with Rust `launch_apps_prefix`: relayed launch pages keep
+  // the path prefix before the first `/apps/` (`/n/<label>`); direct pages
+  // at `/apps/__launch` use an empty prefix.
+  function appsPrefix(pathname) {
+    var value = typeof pathname === "string" ? pathname : "";
+    var index = value.indexOf("/apps/");
+    return index > 0 ? value.slice(0, index) : "";
+  }
+  var prefix = appsPrefix(window.location.pathname);
+  var readyAttempts = 0;
+  var readyTimer = null;
+  function announceReady() {
+    if (launched) return;
+    readyAttempts += 1;
+    try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
+    if (readyAttempts < 6) {
+      readyTimer = window.setTimeout(announceReady, 250 * readyAttempts);
+    }
+  }
+  function fail(code, message) {
+    msg.textContent = message || code;
+    try { window.parent.postMessage({ type: "xgrass.launch.error", code: code, message: message || "" }, "*"); } catch (e) {}
+  }
+  window.addEventListener("message", function (event) {
+    if (launched) return;
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || data.type !== "xgrass.launch.ticket" || typeof data.ticket !== "string") return;
+    launched = true;
+    if (readyTimer !== null) {
+      window.clearTimeout(readyTimer);
+      readyTimer = null;
+    }
+    fetch(prefix + "/apps/__launch/exchange", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      // Same-origin iframe: "omit" neither sends nor stores cookies, so the
+      // HttpOnly app session Set-Cookie from this exchange would be dropped.
+      credentials: "same-origin",
+      body: JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        if (!response.ok) {
+          fail(body.code || "launch_failed", body.message || "");
+          return;
+        }
+        if (
+          typeof body.redirect_url !== "string" ||
+          body.redirect_url.indexOf("/apps/") !== 0 ||
+          body.redirect_url.indexOf("..") !== -1
+        ) {
+          fail("invalid_launch", "Invalid app redirect");
+          return;
+        }
+        window.location.replace(prefix + body.redirect_url);
+      });
+    }).catch(function (error) {
+      fail("network_error", String(error));
+    });
+  });
+  announceReady();
+})();"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchAsset {
+    Page,
+    Script,
+}
+
+impl LaunchAsset {
+    pub fn path(self) -> &'static str {
+        match self {
+            LaunchAsset::Page => LAUNCH_PAGE_PATH,
+            LaunchAsset::Script => LAUNCH_SCRIPT_PATH,
+        }
+    }
+
+    pub fn body(self) -> &'static str {
+        match self {
+            LaunchAsset::Page => LAUNCH_HTML,
+            LaunchAsset::Script => LAUNCH_JS,
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            LaunchAsset::Page => LAUNCH_HTML_CONTENT_TYPE,
+            LaunchAsset::Script => LAUNCH_SCRIPT_CONTENT_TYPE,
+        }
+    }
+
+    pub fn content_security_policy(self) -> Option<&'static str> {
+        match self {
+            LaunchAsset::Page => Some(LAUNCH_HTML_CSP),
+            LaunchAsset::Script => None,
+        }
+    }
+}
+
+/// Exact static launch route lookup. Similar paths, trailing slashes and
+/// nested paths are not static launch assets.
+pub fn launch_asset_for_path(path: &str) -> Option<LaunchAsset> {
+    match path {
+        LAUNCH_PAGE_PATH => Some(LaunchAsset::Page),
+        LAUNCH_SCRIPT_PATH => Some(LaunchAsset::Script),
+        _ => None,
+    }
+}
+
+/// Extract the relay path prefix ahead of the first `/apps/` in a launch page
+/// pathname. Keep in sync with `appsPrefix` in `LAUNCH_JS`.
+pub fn launch_apps_prefix(pathname: &str) -> &str {
+    match pathname.find("/apps/") {
+        Some(index) if index > 0 => &pathname[..index],
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_script_keeps_cookies_when_exchanging_the_ticket() {
+        assert!(LAUNCH_JS.contains("credentials: \"same-origin\""));
+        assert!(!LAUNCH_JS.contains("credentials: \"omit\""));
+        assert!(LAUNCH_JS.contains("prefix + \"/apps/__launch/exchange\""));
+        assert!(LAUNCH_JS
+            .contains("JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })"));
+        assert!(!LAUNCH_JS.contains("application/x-www-form-urlencoded"));
+        assert!(!LAUNCH_JS.contains("form.method"));
+        assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
+        assert!(LAUNCH_JS.contains("announceReady()"));
+        assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
+        assert!(LAUNCH_HTML.contains("src=\"__launch.js\""));
+        assert!(!LAUNCH_HTML.contains("/apps/__launch.js"));
+    }
+
+    #[test]
+    fn launch_apps_prefix_matches_relay_and_direct_paths() {
+        assert_eq!(launch_apps_prefix("/apps/__launch"), "");
+        assert_eq!(launch_apps_prefix("/n/4060ti/apps/__launch"), "/n/4060ti");
+        assert_eq!(launch_apps_prefix("/other/path"), "");
+        assert_eq!(launch_apps_prefix("/n/label/apps/__launch/"), "/n/label");
+        assert_eq!(launch_apps_prefix("/n/first/apps/x/apps/y"), "/n/first");
+    }
+
+    #[test]
+    fn launch_static_routes_match_exact_paths_only() {
+        assert_eq!(
+            launch_asset_for_path("/apps/__launch"),
+            Some(LaunchAsset::Page)
+        );
+        assert_eq!(
+            launch_asset_for_path("/apps/__launch.js"),
+            Some(LaunchAsset::Script)
+        );
+        for path in [
+            "/apps/__launch/",
+            "/apps/__launch.js/",
+            "/apps/__launch-extra",
+            "/apps/__launch.js.map",
+            "/n/label/apps/__launch",
+            "/apps/__launch/exchange",
+        ] {
+            assert_eq!(launch_asset_for_path(path), None, "{path}");
+        }
+        assert_eq!(LaunchAsset::Page.content_type(), "text/html; charset=utf-8");
+        assert_eq!(
+            LaunchAsset::Page.content_security_policy(),
+            Some(LAUNCH_HTML_CSP)
+        );
+        assert_eq!(
+            LaunchAsset::Script.content_type(),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(LaunchAsset::Script.content_security_policy(), None);
+    }
+}

@@ -397,5 +397,16 @@ mod tests {
         assert!(classify_target("/apps/other/x").is_err());
         assert!(is_allowed_app_request("POST", "/apps/__launch/exchange"));
         assert!(!is_allowed_app_request("POST", "/apps/__launch"));
+        assert!(is_allowed_app_request("GET", "/apps/__launch"));
+        assert!(is_allowed_app_request("HEAD", "/apps/__launch"));
+        assert!(is_allowed_app_request("GET", "/apps/__launch.js"));
+        assert!(is_allowed_app_request("HEAD", "/apps/__launch.js"));
+        assert!(is_allowed_app_request("GET", "/apps/__launch?ready=1"));
+        assert!(!is_allowed_app_request(
+            "GET",
+            "/n/xgrass-test/apps/__launch"
+        ));
+        assert!(!is_allowed_app_request("GET", "/apps/__launch/"));
+        assert!(!is_allowed_app_request("GET", "/apps/__launch/exchange"));
     }
 }

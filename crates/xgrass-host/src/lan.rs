@@ -74,7 +74,9 @@ impl LanController {
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn tls_ready(&self) -> bool {
@@ -122,7 +124,10 @@ impl LanController {
 
     /// Start the dedicated LAN HTTPS listener + mDNS. Any existing listener is
     /// stopped first. Does not change the persisted/user `enabled` flag.
-    pub async fn start(self: &std::sync::Arc<Self>, state: &HostState) -> Result<LanStatusView, String> {
+    pub async fn start(
+        self: &std::sync::Arc<Self>,
+        state: &HostState,
+    ) -> Result<LanStatusView, String> {
         let _op = self.op_lock.lock().await;
         self.start_locked(state).await?;
         Ok(self.status_view())
@@ -130,7 +135,10 @@ impl LanController {
 
     /// Stop the dedicated LAN listener + mDNS without touching the main HTTP
     /// listener. Does not change the persisted/user `enabled` flag.
-    pub async fn stop(self: &std::sync::Arc<Self>, state: &HostState) -> Result<LanStatusView, String> {
+    pub async fn stop(
+        self: &std::sync::Arc<Self>,
+        state: &HostState,
+    ) -> Result<LanStatusView, String> {
         let _op = self.op_lock.lock().await;
         self.stop_locked(state).await;
         Ok(self.status_view())
@@ -160,9 +168,7 @@ impl LanController {
         }
         if enabled {
             if !self.tls_ready() {
-                return Err(
-                    "lan_requires_tls: LAN access requires TLS certificate and key".into(),
-                );
+                return Err("lan_requires_tls: LAN access requires TLS certificate and key".into());
             }
             if let Err(error) = self.start_locked(state).await {
                 {
@@ -199,10 +205,7 @@ impl LanController {
         }
     }
 
-    async fn start_locked(
-        self: &std::sync::Arc<Self>,
-        state: &HostState,
-    ) -> Result<(), String> {
+    async fn start_locked(self: &std::sync::Arc<Self>, state: &HostState) -> Result<(), String> {
         // Repeated start always replaces the previous listener.
         self.stop_locked(state).await;
         let result = self.try_start(state).await;
@@ -226,11 +229,9 @@ impl LanController {
         let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await
             .map_err(|error| format!("load TLS certificate/key: {error}"))?;
-        let std_listener = std::net::TcpListener::bind(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            0,
-        ))
-        .map_err(|error| format!("bind LAN listener failed: {error}"))?;
+        let std_listener =
+            std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                .map_err(|error| format!("bind LAN listener failed: {error}"))?;
         std_listener
             .set_nonblocking(true)
             .map_err(|error| format!("configure LAN listener: {error}"))?;

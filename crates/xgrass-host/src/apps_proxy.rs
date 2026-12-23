@@ -17,7 +17,7 @@ use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -27,6 +27,10 @@ use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_util::sync::CancellationToken;
+use xgrass_relay_protocol::{
+    LaunchAsset, LAUNCH_CACHE_CONTROL, LAUNCH_CONTENT_TYPE_OPTIONS, LAUNCH_EXCHANGE_PATH,
+    LAUNCH_PAGE_PATH, LAUNCH_SCRIPT_PATH,
+};
 
 use crate::keys::{constant_time_eq, random_bytes, token_digest};
 use crate::state::HostState;
@@ -765,124 +769,43 @@ pub fn spawn_revocation_listener(state: HostState) {
 
 pub fn app_router() -> Router<HostState> {
     Router::new()
-        .route("/apps/__launch", get(launch_page))
-        .route("/apps/__launch.js", get(launch_script))
-        .route("/apps/__launch/exchange", post(launch_exchange))
+        .route(LAUNCH_PAGE_PATH, get(launch_page))
+        .route(LAUNCH_SCRIPT_PATH, get(launch_script))
+        .route(LAUNCH_EXCHANGE_PATH, post(launch_exchange))
         .route("/apps/{*path}", any(app_proxy))
 }
 
-const LAUNCH_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Opening app…</title>
-<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
-</head><body><div id="msg">Opening app…</div><script src="__launch.js"></script></body></html>"#;
-
-const LAUNCH_JS: &str = r#"(function () {
-  var launched = false;
-  var msg = document.getElementById("msg");
-  // Keep in sync with Rust `launch_apps_prefix`: relayed launch pages keep
-  // the path prefix before the first `/apps/` (`/n/<label>`); direct pages
-  // at `/apps/__launch` use an empty prefix.
-  function appsPrefix(pathname) {
-    var value = typeof pathname === "string" ? pathname : "";
-    var index = value.indexOf("/apps/");
-    return index > 0 ? value.slice(0, index) : "";
-  }
-  var prefix = appsPrefix(window.location.pathname);
-  var readyAttempts = 0;
-  var readyTimer = null;
-  function announceReady() {
-    if (launched) return;
-    readyAttempts += 1;
-    try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
-    if (readyAttempts < 6) {
-      readyTimer = window.setTimeout(announceReady, 250 * readyAttempts);
+fn launch_static_response(asset: LaunchAsset) -> Response {
+    let mut response = Response::new(Body::from(asset.body()));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type()),
+    );
+    if let Some(csp) = asset.content_security_policy() {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(csp),
+        );
     }
-  }
-  function fail(code, message) {
-    msg.textContent = message || code;
-    try { window.parent.postMessage({ type: "xgrass.launch.error", code: code, message: message || "" }, "*"); } catch (e) {}
-  }
-  window.addEventListener("message", function (event) {
-    if (launched) return;
-    if (event.source !== window.parent) return;
-    var data = event.data;
-    if (!data || data.type !== "xgrass.launch.ticket" || typeof data.ticket !== "string") return;
-    launched = true;
-    if (readyTimer !== null) {
-      window.clearTimeout(readyTimer);
-      readyTimer = null;
-    }
-    fetch(prefix + "/apps/__launch/exchange", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      // Same-origin iframe: "omit" neither sends nor stores cookies, so the
-      // HttpOnly app session Set-Cookie from this exchange would be dropped.
-      credentials: "same-origin",
-      body: JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })
-    }).then(function (response) {
-      return response.json().catch(function () { return {}; }).then(function (body) {
-        if (!response.ok) {
-          fail(body.code || "launch_failed", body.message || "");
-          return;
-        }
-        if (
-          typeof body.redirect_url !== "string" ||
-          body.redirect_url.indexOf("/apps/") !== 0 ||
-          body.redirect_url.indexOf("..") !== -1
-        ) {
-          fail("invalid_launch", "Invalid app redirect");
-          return;
-        }
-        window.location.replace(prefix + body.redirect_url);
-      });
-    }).catch(function (error) {
-      fail("network_error", String(error));
-    });
-  });
-  announceReady();
-})();"#;
-
-/// Extract the relay path prefix ahead of the first `/apps/` in a launch page
-/// pathname. Keep in sync with `appsPrefix` in `LAUNCH_JS`.
-#[cfg(test)]
-fn launch_apps_prefix(pathname: &str) -> &str {
-    match pathname.find("/apps/") {
-        Some(index) if index > 0 => &pathname[..index],
-        _ => "",
-    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(LAUNCH_CACHE_CONTROL),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static(LAUNCH_CONTENT_TYPE_OPTIONS),
+    );
+    response
 }
 
 async fn launch_page() -> Response {
-    let mut response = Html(LAUNCH_HTML).into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'",
-        ),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    response
+    launch_static_response(LaunchAsset::Page)
 }
 
 async fn launch_script() -> Response {
-    let mut response = (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        LAUNCH_JS,
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    launch_static_response(LaunchAsset::Script)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1341,6 +1264,7 @@ async fn bridge_websocket(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xgrass_relay_protocol::{launch_apps_prefix, LAUNCH_HTML, LAUNCH_JS};
 
     #[test]
     fn app_path_prefix_enforces_app_boundary() {
@@ -1367,7 +1291,8 @@ mod tests {
         assert!(LAUNCH_JS.contains("credentials: \"same-origin\""));
         assert!(!LAUNCH_JS.contains("credentials: \"omit\""));
         assert!(LAUNCH_JS.contains("prefix + \"/apps/__launch/exchange\""));
-        assert!(LAUNCH_JS.contains("JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })"));
+        assert!(LAUNCH_JS
+            .contains("JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })"));
         assert!(!LAUNCH_JS.contains("application/x-www-form-urlencoded"));
         assert!(!LAUNCH_JS.contains("form.method"));
         assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
@@ -1380,19 +1305,49 @@ mod tests {
     #[test]
     fn launch_apps_prefix_matches_relay_and_direct_paths() {
         assert_eq!(launch_apps_prefix("/apps/__launch"), "");
-        assert_eq!(
-            launch_apps_prefix("/n/4060ti/apps/__launch"),
-            "/n/4060ti"
-        );
+        assert_eq!(launch_apps_prefix("/n/4060ti/apps/__launch"), "/n/4060ti");
         assert_eq!(launch_apps_prefix("/other/path"), "");
-        assert_eq!(
-            launch_apps_prefix("/n/label/apps/__launch/"),
-            "/n/label"
-        );
-        assert_eq!(
-            launch_apps_prefix("/n/first/apps/x/apps/y"),
-            "/n/first"
-        );
+        assert_eq!(launch_apps_prefix("/n/label/apps/__launch/"), "/n/label");
+        assert_eq!(launch_apps_prefix("/n/first/apps/x/apps/y"), "/n/first");
+    }
+
+    #[tokio::test]
+    async fn launch_static_responses_match_shared_assets_and_headers() {
+        for (asset, response) in [
+            (LaunchAsset::Page, launch_page().await),
+            (LaunchAsset::Script, launch_script().await),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(asset.content_type())
+            );
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some(LAUNCH_CACHE_CONTROL)
+            );
+            assert_eq!(
+                headers
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some(LAUNCH_CONTENT_TYPE_OPTIONS)
+            );
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                asset.content_security_policy()
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read launch asset body");
+            assert_eq!(body.as_ref(), asset.body().as_bytes());
+        }
     }
 
     #[test]

@@ -461,10 +461,7 @@ fn api_routes() -> Router<HostState> {
             "/api/node/relay",
             get(node_relay_status).put(node_relay_toggle),
         )
-        .route(
-            "/api/node/lan",
-            get(node_lan_status).put(node_lan_toggle),
-        )
+        .route("/api/node/lan", get(node_lan_status).put(node_lan_toggle))
         .route("/api/node/shutdown", post(node_shutdown))
 }
 
