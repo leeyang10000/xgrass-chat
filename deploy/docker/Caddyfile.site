@@ -18,8 +18,8 @@
 		# Only /v1/* (not /v1* such as /v10) is proxied to the API.
 		reverse_proxy @api {$CHAT_UPSTREAM:127.0.0.1:3100}
 
-		# Web serves the bundled SPA for GET/HEAD; other methods are rejected.
-		reverse_proxy @read {$CHAT_UPSTREAM:127.0.0.1:3100}
+		# Web SPA is served by the independent static image; other methods are rejected.
+		reverse_proxy @read {$CHAT_WEB_UPSTREAM:127.0.0.1:8081}
 		respond 405
 	}
 }
@@ -36,7 +36,7 @@
 		respond @blocked 404
 		respond @bare_api 404
 		reverse_proxy @api {$CHAT_UPSTREAM:127.0.0.1:3100}
-		reverse_proxy @read {$CHAT_UPSTREAM:127.0.0.1:3100}
+		reverse_proxy @read {$CHAT_ADMIN_UPSTREAM:127.0.0.1:8082}
 		respond 405
 	}
 }

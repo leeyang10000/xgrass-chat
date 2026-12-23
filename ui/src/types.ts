@@ -229,6 +229,8 @@ export interface SettingsView {
   collapseTiming?: string | null;
   /** Replies kept visible in a folded turn: all / final. */
   foldedReplies?: string | null;
+  /** Whether code blocks start collapsed; absent means true. */
+  codeBlockCollapsed?: boolean;
   /** Context ceiling in K tokens; the effective window is the smaller of this and the model's. */
   contextSizeK?: number;
   /** AppPane width split ratio (0.25–0.75); absent means 0.5. */
@@ -421,6 +423,7 @@ export interface AppearanceInput {
   transcriptView?: string;
   collapseTiming?: string;
   foldedReplies?: string;
+  codeBlockCollapsed?: boolean;
   appSplitRatio?: number;
 }
 

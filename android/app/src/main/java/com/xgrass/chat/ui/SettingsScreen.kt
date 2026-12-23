@@ -697,6 +697,12 @@ private fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack: 
                     { saveAppearance("foldedReplies", it) }, enabled = !busy,
                 )
             }
+            SectionSwitchRow(
+                title = "代码块默认折叠",
+                hint = "新代码块先收起，可逐块展开",
+                checked = settings.bool("codeBlockCollapsed", true),
+                enabled = !busy,
+            ) { next -> saveAppearance("codeBlockCollapsed", next) }
             DividerLine()
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 FieldLabel("节点权限", "放宽权限会影响该节点上的命令执行范围")

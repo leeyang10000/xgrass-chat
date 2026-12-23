@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   presentationPolicyFor,
+  normalizeCodeBlockCollapsed,
   normalizeTranscriptView,
   normalizeCollapseTiming,
   normalizeFoldedReplies,
@@ -62,4 +63,12 @@ test("unknown persisted preferences fall back to the DSH defaults", () => {
   assert.equal(normalizeCollapseTiming("later"), "completion");
   assert.equal(normalizeFoldedReplies("final"), "final");
   assert.equal(normalizeFoldedReplies("none"), "all");
+});
+
+test("code blocks collapse unless explicitly expanded", () => {
+  assert.equal(normalizeCodeBlockCollapsed(false), false);
+  assert.equal(normalizeCodeBlockCollapsed(true), true);
+  assert.equal(normalizeCodeBlockCollapsed(undefined), true);
+  assert.equal(normalizeCodeBlockCollapsed(null), true);
+  assert.equal(normalizeCodeBlockCollapsed("false"), true);
 });

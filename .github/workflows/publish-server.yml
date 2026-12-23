@@ -154,7 +154,7 @@ jobs:
             install -m 0644 .deploy-staging/env.node.example env.node.example
             # Compose pulls ${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}. The
             # previous pin stayed on the host, so publish of :latest or a new
-            # sha-* never replaced the running SPA. Pin to the image just built.
+            # sha-* would not replace the running Server. Pin to the image just built.
             pin_tag="sha-${SERVER_SHA7}"
             awk -v tag="$pin_tag" '
               BEGIN { done=0 }
@@ -189,5 +189,4 @@ jobs:
             image_id="$(docker inspect -f '{{.Image}}' "$cid")"
             docker inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" \
               | grep -F "@${SERVER_DIGEST}" >/dev/null
-            docker exec "$cid" sh -c 'grep -q "选择其他连接方式" /app/ui/assets/*.js'
             echo "deployed server tag=$IMAGE_TAG digest=$SERVER_DIGEST (relay authorization unchanged)"

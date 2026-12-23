@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,15 +74,25 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tasklist.TaskListPlugin
+import kotlinx.coroutines.flow.MutableStateFlow
+
+internal class MarkdownRenderer(
+    val markwon: Markwon,
+    val plugin: MarkdownPreviewPlugin,
+)
 
 @Composable
-fun rememberMarkwon(): Markwon {
+internal fun rememberMarkwon(): MarkdownRenderer {
     val context = LocalContext.current
-    val nodeManager = remember {
-        (context.applicationContext as? XgrassApplication)?.container?.nodeManager
+    val container = remember {
+        (context.applicationContext as? XgrassApplication)?.container
     }
+    val nodeManager = container?.nodeManager
+    val fallbackCollapsed = remember { MutableStateFlow(true) }
+    val collapsedFlow = container?.settingsRepository?.codeBlockCollapsed ?: fallbackCollapsed
+    val defaultCollapsed by collapsedFlow.collectAsState()
     val openPreview = LocalOpenPreview.current
-    return remember(nodeManager, openPreview) {
+    return remember(nodeManager, openPreview, defaultCollapsed) {
         val builder = Markwon.builder(context)
             .usePlugin(StrikethroughPlugin.create())
             .usePlugin(TablePlugin.create(context))
@@ -93,14 +104,15 @@ fun rememberMarkwon(): Markwon {
         }
         // After ImagesPlugin so the Image visitor keeps the drawable spans
         // and wraps them with the click-to-preview handler.
-        builder.usePlugin(MarkdownPreviewPlugin(openPreview))
-        builder.build()
+        val previewPlugin = MarkdownPreviewPlugin(openPreview, defaultCollapsed)
+        builder.usePlugin(previewPlugin)
+        MarkdownRenderer(builder.build(), previewPlugin)
     }
 }
 
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolean = true) {
-    val markwon = rememberMarkwon()
+    val renderer = rememberMarkwon()
     val colors = LocalXColors.current
     val spSize = 14f * (MaterialTheme.typography.bodyMedium.fontSize.value / 14f)
     val content: @Composable () -> Unit = {
@@ -118,7 +130,10 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolea
             update = { tv ->
                 tv.setTextColor(colors.text.toArgb())
                 tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, spSize)
-                markwon.setMarkdown(tv, text)
+                renderer.plugin.onRedraw = {
+                    renderer.markwon.setMarkdown(tv, text)
+                }
+                renderer.markwon.setMarkdown(tv, text)
             },
         )
     }

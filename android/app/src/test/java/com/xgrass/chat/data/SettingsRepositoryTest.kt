@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -89,6 +90,25 @@ class SettingsRepositoryTest {
         assertEquals("proxy url is invalid", error.message)
         // Exactly one HTTP request was made for the failing write (no automatic retry).
         assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun codeBlockCollapsedDefaultsTrueAndTracksNodeSettings() {
+        server.enqueue(json("""{}"""))
+        server.enqueue(json("""{"codeBlockCollapsed":false}"""))
+        server.enqueue(json("""{"codeBlockCollapsed":true}"""))
+        val repo = connect()
+        assertTrue(repo.codeBlockCollapsed.value)
+        runBlocking {
+            repo.getSettings()
+            assertTrue(repo.codeBlockCollapsed.value)
+            repo.applyAppearance(Json.obj("codeBlockCollapsed" to false))
+            assertFalse(repo.codeBlockCollapsed.value)
+            repo.getSettings()
+            assertTrue(repo.codeBlockCollapsed.value)
+        }
+        repo.onSessionReset()
+        assertTrue(repo.codeBlockCollapsed.value)
     }
 
     @Test

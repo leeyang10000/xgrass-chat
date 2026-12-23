@@ -58,6 +58,10 @@ class AppContainer(private val application: Application) {
             previewRepository.onSessionReset()
             chatController.handleSessionReset(generation)
             appsController.onSessionReset(generation)
+            settingsRepository.onSessionReset()
+            if (nodeManager.current() != null) {
+                scope.launch { runCatching { settingsRepository.getSettings() } }
+            }
         }
         previewRepository = PreviewRepository(application, store, nodeManager)
         chatController = ChatController(nodeManager, store)

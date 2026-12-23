@@ -17,6 +17,7 @@ import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import {
   TranscriptPreferencesProvider,
+  useCodeBlockCollapsedDefault,
   usePresentationPolicy,
 } from "../lib/presentation-context";
 import { taskStatusKey } from "../lib/taskStatus";
@@ -119,6 +120,7 @@ export function TaskPreview({
   const { t } = useLocale();
   useDialogChrome(true);
   const presentationPolicy = usePresentationPolicy();
+  const codeBlockCollapsed = useCodeBlockCollapsedDefault();
   const [payload, setPayload] = useState<TaskPreviewPayload | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [catalog, setCatalog] = useState<Citation[]>([]);
@@ -633,6 +635,7 @@ export function TaskPreview({
                     transcriptView: presentationPolicy.mode,
                     collapseTiming: presentationPolicy.collapseTiming,
                     foldedReplies: "final",
+                    codeBlockCollapsed,
                   }}
                 >
                   <div className="task-preview-transcript">

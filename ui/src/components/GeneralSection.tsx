@@ -11,6 +11,7 @@ import {
   COLLAPSE_TIMINGS,
   FOLDED_REPLIES,
   TRANSCRIPT_VIEW_MODES,
+  normalizeCodeBlockCollapsed,
   normalizeCollapseTiming,
   normalizeFoldedReplies,
   normalizeTranscriptView,
@@ -95,6 +96,9 @@ export function GeneralSection({
   const [foldedReplies, setFoldedReplies] = useState<FoldedReplies>(
     normalizeFoldedReplies(settings.foldedReplies),
   );
+  const [codeBlockCollapsed, setCodeBlockCollapsed] = useState(
+    normalizeCodeBlockCollapsed(settings.codeBlockCollapsed),
+  );
   const [busySaving, setBusySaving] = useState(false);
   const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
   const [multiTask, setMultiTask] = useState<"parallel" | "serial">(
@@ -105,6 +109,7 @@ export function GeneralSection({
   const [onInterruptSaving, setOnInterruptSaving] = useState(false);
   const [imageReadSaving, setImageReadSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
+  const [codeBlockCollapsedSaving, setCodeBlockCollapsedSaving] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
   const [shortcut, setShortcut] = useState(DEFAULT_SCREENSHOT_SHORTCUT);
@@ -155,6 +160,10 @@ export function GeneralSection({
     setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
   }, [settings.transcriptView, settings.collapseTiming, settings.foldedReplies]);
+
+  useEffect(() => {
+    setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
+  }, [settings.codeBlockCollapsed]);
 
   useEffect(() => {
     setPermission(normalizePermission(settings.permission));
@@ -389,6 +398,24 @@ export function GeneralSection({
       toast.error(errorText(saveError));
     } finally {
       setTranscriptSaving(false);
+    }
+  };
+
+  const saveCodeBlockCollapsed = async (next: boolean) => {
+    if (codeBlockCollapsedSaving || next === codeBlockCollapsed) return;
+    const previous = codeBlockCollapsed;
+    setCodeBlockCollapsed(next);
+    setCodeBlockCollapsedSaving(true);
+    try {
+      const saved = await transport.saveAppearance({ codeBlockCollapsed: next });
+      const value = normalizeCodeBlockCollapsed(saved.codeBlockCollapsed);
+      setCodeBlockCollapsed(value);
+      onSaved({ ...settings, codeBlockCollapsed: value });
+    } catch (saveError) {
+      setCodeBlockCollapsed(previous);
+      toast.error(errorText(saveError));
+    } finally {
+      setCodeBlockCollapsedSaving(false);
     }
   };
 
@@ -655,6 +682,23 @@ export function GeneralSection({
               </option>
             ))}
           </select>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">
+              {t("settings.codeBlockCollapsed.title")}
+            </h3>
+            <p className="settings-hint">
+              {t("settings.codeBlockCollapsed.description")}
+            </p>
+          </div>
+          <SettingsSwitch
+            checked={codeBlockCollapsed}
+            disabled={codeBlockCollapsedSaving}
+            label={t("settings.codeBlockCollapsed.title")}
+            onChange={(next) => void saveCodeBlockCollapsed(next)}
+          />
         </div>
       </section>
 

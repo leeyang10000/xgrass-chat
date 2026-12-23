@@ -44,6 +44,10 @@ export interface MarkdownCodeLabels {
   wrapLabel: string;
   /** Wrap-toggle label while wrapping is off. */
   unwrapLabel: string;
+  /** Collapse-button label while the block is expanded. */
+  collapseLabel: string;
+  /** Expand-button label while the block is collapsed. */
+  expandLabel: string;
 }
 
 /** Localized chrome for a Markdown document. */

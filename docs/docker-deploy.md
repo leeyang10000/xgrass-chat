@@ -6,14 +6,15 @@
 
 | 组件 | 文件/镜像 | 说明 |
 |---|---|---|
-| Server 构建 | `deploy/docker/Dockerfile.server` | Rust 1.89+ `--locked --release` 构建 `xgrass-server`，并构建托管用 `ui/dist`、`admin/dist`；运行镜像非 root（`10001:10001`），无 MySQL 客户端运行库、无 frpc/frps |
-| Server 镜像 | 本地 `xgrass-local/xgrass-server:test`；ACR `${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}` | 同时提供控制面 `/v1/*`、Web/Admin SPA、`/health`、私网 `/internal/caddy/ask` 与可选私有中继业务入口 `3101` |
+| Server 构建 | `deploy/docker/Dockerfile.server` | Rust 1.89+ `--locked --release` 构建 `xgrass-server`；**不再构建或复制浏览器 SPA**；运行镜像非 root（`10001:10001`），无 MySQL 客户端运行库、无 frpc/frps |
+| Server 镜像 | 本地 `xgrass-local/xgrass-server:test`；ACR `${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}` | 只提供控制面 `/v1/*`、`/health`、私网 `/internal/caddy/ask` 与可选私有中继业务入口 `3101`；不包含 `/app/ui`、`/app/admin`，默认不托管 SPA |
+| 静态 Web/Admin 镜像 | `deploy/docker/Dockerfile.web` / `Dockerfile.admin`（本地 `xgrass-local/xgrass-chat-web:test` / `xgrass-local/xgrass-chat-admin:test`；ACR `${IMAGE_PREFIX}/xgrass-chat-web:${IMAGE_TAG}` / `xgrass-chat-admin:${IMAGE_TAG}`） | Node 22 + 固定 pnpm 构建对应 `dist`，运行层为非 root Caddy alpine `:80`，使用 `deploy/docker/Caddyfile.static`（仅 `root * /srv`、`try_files {path} /index.html`、`file_server`，`index.html` `Cache-Control: no-store`）；容器内不反代 `/v1` |
 | 节点 Harness | `deploy/docker/Dockerfile.harness`（镜像 `xgrass-harness`） | 容器内仅运行 `xgrass-harness`；不含桌面 CUA、浏览器引擎、Python/Node 应用运行时，不含 frpc/frps，不发布宿主端口、不挂 Docker socket |
-| 控制面 Compose | `deploy/docker/compose.control.yaml` | 项目名 `xgrass-control`；MySQL 8.4 + Server；数据目录 bind mount `data/server`→`/data`、`data/mysql`→`/var/lib/mysql`；无共享 `proxy` 网络/内置 Caddy |
+| 控制面 Compose | `deploy/docker/compose.control.yaml` | 项目名 `xgrass-control`；MySQL 8.4 + Server + 静态 `web`/`admin`；数据目录 bind mount `data/server`→`/data`、`data/mysql`→`/var/lib/mysql`；`web`/`admin` 不 `depends_on` Server，可单独 `up`，只映射宿主回环 `127.0.0.1:8081` / `8082`；无共享 `proxy` 网络/内置 Caddy |
 | 生产 ACR 覆盖 | `deploy/docker/compose.acr.yaml` | 必须与 `compose.control.yaml` 同时加载；固定 `xgrass-chat-server`（不可被 `SERVER_IMAGE_NAME` 覆盖）与 `${IMAGE_PREFIX}/mysql:8.4`（不跟随 Server tag）；**不得加载 `compose.ci.yaml`** |
-| CI/冒烟覆盖 | `deploy/docker/compose.ci.yaml` | 仅 CI/本地测试：`ports: !override` 取消生产 3100/3101 宿主映射，改为仅 `127.0.0.1:${CI_RELAY_INGRESS_PORT:-13101}:3101`；追加固定 digest 的 `caddy` 服务与仅 `127.0.0.1:${CI_CONTROL_HTTP_PORT:-18080}:80` 映射；Caddy 指向 `server:3100`/`server:3101` |
+| CI/冒烟覆盖 | `deploy/docker/compose.ci.yaml` | 仅 CI/本地测试：`ports: !override` 取消生产 3100/3101 宿主映射，改为仅 `127.0.0.1:${CI_RELAY_INGRESS_PORT:-13101}:3101`；web/admin 改映射 `18091`/`18092`；追加固定 digest 的 `caddy` 服务与仅 `127.0.0.1:${CI_CONTROL_HTTP_PORT:-18090}:80` 映射；Caddy 指向 `CHAT_UPSTREAM=server:3100`、`CHAT_WEB_UPSTREAM=web:80`、`CHAT_ADMIN_UPSTREAM=admin:80`、`CHAT_RELAY_UPSTREAM=server:3101` |
 | 节点 Compose | `deploy/docker/compose.node.yaml` / `compose.node.lan.yaml` | 项目名 `xgrass-node`；命名卷 `harness_data`、只读 `./certs`、无端口、仅出站网络；LAN overlay 不改端口、保持 `--lan` TLS 语义 |
-| Caddy 片段 | `deploy/docker/Caddyfile`（smoke）、`Caddyfile.site`（Web/Admin/API 三域）、`Caddyfile.nodes`（共享节点主机 `chat-nodes.example.com`，按 `/n/<label>/api\|apps/*` 路径分流） | 仅站点片段；节点站点使用精确主机与普通证书，无 `on_demand` / 通配符，并剥离 `/n/<label>` 前缀、写入 `X-Xgrass-Relay-Label`；共享边缘如保留全局 `on_demand_tls` 由部署方单独评审；Web/Admin 拒绝 `/v1/relay/control\|data`，API 域仅精确两条 WSS 路径且要求 Upgrade；节点站点转发到私网 `127.0.0.1:3101` |
+| Caddy 片段 | `deploy/docker/Caddyfile`（smoke）、`Caddyfile.site`（Web/Admin/API 三域）、`Caddyfile.nodes`（共享节点主机 `chat-nodes.example.com`，按 `/n/<label>/api\|apps/*` 路径分流） | Web/Admin 站点保持 `@blocked`、`/v1` 裸路径 404、`/v1/*` → `${CHAT_UPSTREAM:127.0.0.1:3100}`；`@read` GET/HEAD 在 Web 站改 → `${CHAT_WEB_UPSTREAM:127.0.0.1:8081}`、Admin 站改 → `${CHAT_ADMIN_UPSTREAM:127.0.0.1:8082}`，不再打到 3100；API 站点块不变；节点站点使用精确主机与普通证书，无 `on_demand` / 通配符，并剥离 `/n/<label>` 前缀、写入 `X-Xgrass-Relay-Label` |
 | 环境模板 | `deploy/docker/env.control.example`、`env.node.example` | 复制为 `.env.control` / `.env.node`（gitignore，权限 `600`），不提交真实密码/密钥 |
 
 旧 `compose.frp.yaml`、`frps.toml`、`Dockerfile.frps`、`frps-entrypoint.sh`、`frps` profile/镜像/端口已删除，不得恢复。生产边缘只使用共享 Caddy 占用的 443（及站点所需 80/443 UDP），不暴露 3100/3101 到公网。
@@ -21,7 +22,8 @@
 ## 2. 控制面网络与端口
 
 - `mysql`：仅 `control` bridge 网络，不发布宿主端口；默认 `mysql:8.4`（ACR overlay 为 `${IMAGE_PREFIX}/mysql:8.4`），InnoDB/utf8mb4，应用账号健康检查 `SELECT 1`。
-- `server`：容器内 `0.0.0.0:3100` 给控制面/SPA/API/内部 `ask`，`0.0.0.0:3101` 仅作为私有中继业务入口（`XGRASS_RELAY_INGRESS_BIND`）。宿主只映射 `127.0.0.1:3100:3100` 与 `127.0.0.1:3101:3101`，供 host 网络模式的共享 Caddy 访问；不要把任一端口绑定到 `0.0.0.0` / 公网。
+- `server`：容器内 `0.0.0.0:3100` 给控制面/API/内部 `ask`，`0.0.0.0:3101` 仅作为私有中继业务入口（`XGRASS_RELAY_INGRESS_BIND`）。宿主只映射 `127.0.0.1:3100:3100` 与 `127.0.0.1:3101:3101`，供 host 网络模式的共享 Caddy 访问；不要把任一端口绑定到 `0.0.0.0` / 公网。Server 不再包含浏览器 SPA：`XGRASS_UI_DIR` / `XGRASS_ADMIN_DIR` 只作为显式环境变量供本地/测试托管，不再自动探测 `ui/dist` / `admin/dist`。
+- `web` / `admin`：静态 Caddy 容器，只在 `control` 网络暴露 `:80`，宿主只映射 `127.0.0.1:8081` / `127.0.0.1:8082` 给共享边缘 Caddy；不依赖 Server、不反代 `/v1`。共享 Caddy 在 `chat.example.com` / `chat-admin.example.com` 同域把 `/v1/*` 发到 `127.0.0.1:3100`，GET/HEAD 发到 `8081` / `8082`。
 - `server` 依赖 `mysql` healthy；只注入指向 `xgrass_chat` 的 `XGRASS_SERVER_DATABASE_URL`，不注入 root 密码。主密钥位于 `/data/server-master.key`。
 - 健康检查：`docker exec <server-cid> curl -fsS http://127.0.0.1:3100/health` 应为 `{"ok":true}`。
 - 中继默认 `XGRASS_RELAY_ENABLED=1`，正式总开关在管理后台「设备管理」；即使打开总开关，还必须提供精确 Web Origin、合法精确节点主机，并满足节点授权/所有者绑定/访问会话等条件；`XGRASS_RELAY_PILOT_NODES` 留空放行所有已授权合格节点，非空则作为 allowlist。业务入口仅信任配置的 Caddy 来源 CIDR，并要求覆盖写入的 `X-Xgrass-Relay-Host` / `X-Xgrass-Relay-Sni` / `X-Xgrass-Relay-Label` 证明头。
@@ -48,17 +50,22 @@ Compose 只把显式列出的变量传入服务，不把宿主全部环境注入
 ```bash
 docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
   -f deploy/docker/Dockerfile.server -t xgrass-local/xgrass-server:test .
+docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
+  -f deploy/docker/Dockerfile.web -t xgrass-local/xgrass-chat-web:test .
+docker buildx build --platform linux/amd64 --load --provenance=false --sbom=false \
+  -f deploy/docker/Dockerfile.admin -t xgrass-local/xgrass-chat-admin:test .
 IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 ```
 
-`scripts/docker-smoke.sh` 使用独立 Compose 项目与临时目录：验证渲染结果无 `frps` 服务、无 7000/18080 端口、`Caddy` 的 `CHAT_RELAY_UPSTREAM=server:3101`、Server 镜像不含 frpc/frps 且含 `/app/ui/index.html` 与 `THIRD_PARTY_NOTICES.md`；启动隔离 MySQL + Server，检查健康、旧 `/internal/frp-plugin` 路由不存在、`XGRASS_RELAY_ENABLED=0` 默认不启用；退出时只清理本次项目资源。
+`scripts/docker-smoke.sh` 使用独立 Compose 项目与临时目录：验证渲染结果无 `frps` 服务、无 7000/18080 端口、Server 不收到 `XGRASS_UI_DIR`/`XGRASS_ADMIN_DIR`、Caddy 的 `CHAT_WEB_UPSTREAM=web:80`、`CHAT_ADMIN_UPSTREAM=admin:80`、`CHAT_UPSTREAM=server:3100`、`CHAT_RELAY_UPSTREAM=server:3101`、`web`/`admin` 不依赖 Server；校验 Server 镜像不含 frpc/frps 且不含 `/app/ui`、`/app/admin`，并保留 `/app/THIRD_PARTY_NOTICES.md`；校验静态 Web/Admin 镜像含 `/srv/index.html` 且非 root；启动隔离 MySQL + Server + Web + Admin + Caddy，检查 `/health`、旧 `/internal/frp-plugin` 不存在、Server 对非 API 路由返回 404 `ui_not_found`、静态容器 `/v1` 不反代，以及边缘 Caddy 把 HTML 路由交给静态 SPA、把 `/v1/*` 交给 Server、`index.html` 带 `no-store`；`XGRASS_RELAY_ENABLED=0` 默认不启用；退出时只清理本次项目资源。桌面 Tauri 仍嵌入 `ui/dist`，不走浏览器静态镜像/Caddy。
 
 隔离真实中继验证见 `scripts/relay-integration.sh`（需 Docker Compose、本地已加载 Server 镜像、可访问的 `mysql:8.4`/`caddy` 镜像与临时 CA；脚本失败即非零退出并只清理本次资源），完整双节点矩阵步骤与验收项见 `docs/release-acceptance.md`。当前仓库开发环境无 Docker daemon，脚本本身已通过 `bash -n`，但真实构建/Compose/Caddy/端到端运行需在有 Docker 的隔离环境复跑。
 
 ## 5. GitHub Actions（全部手动触发）
 
-- `ci.yml`：`workflow_dispatch`、`contents: read`；Rust 三平台矩阵（含 `xgrass-relay-protocol`、默认测试与 MySQL ignored 分组校验/执行）、UI/admin lint/构建与测试、内置应用测试、`node --test scripts/prepare-sidecar.test.mjs`、`bash scripts/test-relay-edge.sh`（隔离 Caddy 验证 enable/disable/rollback 与失败恢复）、Buildx 本地 load Server 镜像并运行 `docker-smoke.sh`；不登录、不推送、不 SSH。
-- `publish-server.yml`：`workflow_dispatch`（`tag` 默认 `latest`、`deploy` 默认 `true`）；登录前校验 tag，只推送 `${IMAGE_PREFIX}/xgrass-chat-server:<tag>` 与 `:sha-<7>`（去重）并确认 digest；`deploy=true` 时在受保护 `production` environment 经 SSH 上传非秘密模板（`compose.control.yaml`、`compose.acr.yaml`、`env.control.example`、`env.node.example`、`compose.node.yaml`、`compose.node.lan.yaml`），把主机 `.env.release` 的 `IMAGE_TAG` 写成刚发布的 `sha-<7>`，按 digest `pull`/`tag` 后 `up -d --no-deps --force-recreate --wait server`，检查容器内 `/health`、运行 digest 与 SPA 是否为当前登录页。不重启 MySQL、不覆盖共享 Caddy、不改变中继授权、不构建/推送 `xgrass-harness`。所需 Secrets：`ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`。
+- `ci.yml`：`workflow_dispatch`、`contents: read`；Rust 三平台矩阵（含 `xgrass-relay-protocol`、默认测试与 MySQL ignored 分组校验/执行）、UI/admin lint/构建与测试、内置应用测试、`node --test scripts/prepare-sidecar.test.mjs`、`bash scripts/test-relay-edge.sh`（隔离 Caddy 验证 enable/disable/rollback 与失败恢复）、Buildx 本地 load Server/Web/Admin 三个镜像并运行 `docker-smoke.sh`；不登录、不推送、不 SSH。
+- `publish-server.yml`：`workflow_dispatch`（`tag` 默认 `latest`、`deploy` 默认 `true`）；登录前校验 tag，只推送 `${IMAGE_PREFIX}/xgrass-chat-server:<tag>` 与 `:sha-<7>`（去重）并确认 digest；`deploy=true` 时在受保护 `production` environment 经 SSH 上传非秘密模板（`compose.control.yaml`、`compose.acr.yaml`、`env.control.example`、`env.node.example`、`compose.node.yaml`、`compose.node.lan.yaml`），把主机 `.env.release` 的 `IMAGE_TAG` 写成刚发布的 `sha-<7>`，按 digest `pull`/`tag` 后 `up -d --no-deps --force-recreate --wait server`，检查容器内 `/health` 与运行 digest。不重启 MySQL、不覆盖共享 Caddy、不重建 Web/Admin 静态容器、不改变中继授权、不构建/推送 `xgrass-harness`。所需 Secrets：`ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`。
+- `publish-web.yml`：`workflow_dispatch`（`tag` 默认 `latest`、`deploy` 默认 `true`）；推送 `${IMAGE_PREFIX}/xgrass-chat-web:<tag>` / `:sha-<7>` 与 `xgrass-chat-admin` 对应 tag 并校验 digest；`deploy=true` 时在 `production` environment 仅 `up -d --no-deps --force-recreate --wait web admin`，按 digest `pull`/`tag` 并校验静态首页与 digest，**不重建 Server**、不重启 MySQL、不修改共享 Caddy。浏览器首次切流必须把无 SPA Server、静态 Web/Admin 容器和共享 Caddy 片段放在同一批审批执行。
 - `relay-edge.yml`：独立手动审批工作流（`production-relay` environment，必填原因）。从当前提交传输 `Caddyfile.site` / `Caddyfile.nodes` 到每次运行独立的临时目录并校验摘要后，才快照共享 Caddy 的 `chat.caddy` / `nodes.caddy`（记录原文件不存在状态）。`enable` 安装两个片段；`disable` 只撤下 `nodes.caddy`，保留 Web/Admin/API；`rollback` 仅选择已标记 `verified` 且未回滚过的变更批次，整批恢复两个片段。修改后先 `caddy validate` 再 reload，失败时恢复同一批次快照；恢复失败输出 `CRITICAL`。普通发布不修改该片段，也不负责开启 `XGRASS_RELAY_*`。隔离验证见 `scripts/test-relay-edge.sh`。
 - `publish-harness.yml`：`workflow_dispatch`；校验 tag 后推送 `xgrass-harness` 临时 tag 与 SHA7，并行构建 Windows/Linux/macOS 二进制并发布 GitHub Release `harness-<tag>`（compose/env 示例与二进制包），不 SSH、不部署、不改 Server。
 - `publish-desktop.yml`：手动选择平台构建桌面安装包并追加到 `desktop-v<version>` Release；不需要额外 secrets。
@@ -73,6 +80,7 @@ IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh
 2. 拉起隔离临时 MySQL 8.4 恢复备份演练，确认 `server-master.key` 与时期匹配；确认无误后再用于生产。
 3. 在 `/root/xgrass-chat` 保持现有 `.env.control`（不覆盖、不打印）、`.env.release` 及真实证书目录；将模板与 `compose.control.yaml`/`compose.acr.yaml` 平铺更新。
 4. 首次迁移：可显式 `deploy=false` 仅发布镜像，再在主机手工执行 `docker compose --env-file .env.control --env-file .env.release -f compose.control.yaml -f compose.acr.yaml pull server` 与 `up -d --no-deps --wait --timeout 120 server`；核对运行镜像 digest 与发布输出一致、`/health` 为 `{"ok":true}`。不要执行 `down -v` 或重置数据卷。
+   - **浏览器 SPA 单独部署与首次切流**：生产 Server 镜像不含 SPA，静态 `web`/`admin` 容器和共享 Caddy 片段（Web/Admin GET/HEAD 指向 `8081`/`8082`，`/v1/*` 仍指向 `3100`）必须与无 SPA Server 同批批准后上线；仓库只提供模板与 `publish-web.yml`，普通 Server 发布不改线上共享 Caddy。顺序上可先推送/启动静态容器（不影响仍由旧 Server 托管 SPA 的站点），但撤掉 Server SPA 前必须先确认共享 Caddy 已把 GET/HEAD 切到静态上游，否则浏览器 SPA 会 404；桌面 Tauri 始终使用嵌入的 `ui/dist`，不依赖这套浏览器静态部署。
 5. 启动时 Server 自动执行幂等 MySQL 迁移：新增 `harness_relay`、`client_installations`、`sessions.client_id`、`policy_templates`（种子默认模板）、`account_policies`、`access_bans`、`relay_access_sessions`、`relay_usage_daily`、`relay_usage_batches`、`admin_audit_logs`；旧 `harness_frp`/旧 `frp_*` 列不删、不读作授权、不迁移旧 token，旧接口 `/internal/frp-plugin` 等已移除。启动时内存态不恢复旧连接/票据/grant，遗留 active 访问会话标记为 `interrupted`。
 6. 节点更新到无 FRP 的 Harness 镜像后，核查本机/LAN 正常；远程访问保持关闭直到完成预发布/审批。
 7. 回滚：先撤销/关闭 Server 中继并确认列表无地址、已知 URL 与数据流不可用；保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置；还原上一已验证镜像/模板（共享 Caddy 片段使用 `relay-edge.yml` rollback 或运维备份）后复验三个站点与其他共享站点。没有旧无 FRP 包时保持本版关闭远程，禁止恢复 FRP 下载/执行。

@@ -858,6 +858,7 @@ impl ChatService {
             "transcriptView": stored.transcript_view_name(),
             "collapseTiming": stored.collapse_timing_name(),
             "foldedReplies": stored.folded_replies_name(),
+            "codeBlockCollapsed": stored.code_block_collapsed(),
             "contextSizeK": stored.context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
             "workerModels": stored.configured_worker_models(),
@@ -920,6 +921,7 @@ impl ChatService {
         screenshot_shortcut: Option<String>,
         multi_task: Option<String>,
         app_split_ratio: Option<f64>,
+        code_block_collapsed: Option<bool>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -938,6 +940,7 @@ impl ChatService {
             screenshot_shortcut,
             multi_task,
             app_split_ratio,
+            code_block_collapsed,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -6975,6 +6978,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
@@ -7024,6 +7028,7 @@ mod tests {
         service
             .save_appearance(
                 Some("system".into()),
+                None,
                 None,
                 None,
                 None,
@@ -8920,6 +8925,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
@@ -8931,6 +8937,7 @@ mod tests {
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -8963,6 +8970,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
@@ -8978,6 +8986,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -9015,6 +9024,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
@@ -9036,9 +9046,84 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "tool");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn saving_code_block_collapsed_defaults_true_and_keeps_none_patch() {
+        let (service, root) = test_service("code-block-collapsed").await;
+        assert_eq!(service.settings()["codeBlockCollapsed"], true);
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(saved["codeBlockCollapsed"], false);
+
+        // A patch without the field keeps the stored choice.
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["codeBlockCollapsed"], false);
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(saved["codeBlockCollapsed"], true);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -9064,6 +9149,7 @@ mod tests {
                 Some("Control+Shift+S".into()),
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
@@ -9084,6 +9170,7 @@ mod tests {
                 None,
                 None,
                 Some("  ".into()),
+                None,
                 None,
                 None,
             )
@@ -9265,6 +9352,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -10326,6 +10414,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let class = service
@@ -10454,6 +10543,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,

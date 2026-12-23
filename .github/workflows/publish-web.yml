@@ -1,0 +1,234 @@
+# Manual static Web/Admin image publish and optional static-container deploy.
+# Pushes xgrass-chat-web and xgrass-chat-admin only. Deploy updates only the
+# web/admin containers; it never recreates Server or edits the shared Caddy
+# configuration. The first production cutover (no-SPA Server + static images +
+# shared Caddy snippet) still requires the separate batch approval.
+
+name: Publish web static images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag (default latest; use a fixed release tag for production)
+        required: false
+        default: latest
+      deploy:
+        description: Deploy web/admin static containers after a successful push (requires production approval; never recreates Server)
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-web
+  cancel-in-progress: false
+
+env:
+  REGISTRY: registry.example.com
+  NAMESPACE: xgrass
+  IMAGE_PREFIX: registry.example.com/xgrass
+
+jobs:
+  pick-linux-runner:
+    uses: ./.github/workflows/pick-linux-runner.yml
+    secrets: inherit
+
+  publish:
+    needs: pick-linux-runner
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    outputs:
+      web_digest: ${{ steps.build_web.outputs.digest }}
+      admin_digest: ${{ steps.build_admin.outputs.digest }}
+      image_tag: ${{ steps.validate.outputs.tag }}
+      sha7: ${{ steps.validate.outputs.sha7 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag and compute immutable references
+        id: validate
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-latest}"
+          [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid tag" >&2; exit 1; }
+          sha7="${GITHUB_SHA:0:7}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha7=$sha7" >> "$GITHUB_OUTPUT"
+          echo "web_ref=${IMAGE_PREFIX}/xgrass-chat-web:${tag}" >> "$GITHUB_OUTPUT"
+          echo "web_sha_ref=${IMAGE_PREFIX}/xgrass-chat-web:sha-${sha7}" >> "$GITHUB_OUTPUT"
+          echo "admin_ref=${IMAGE_PREFIX}/xgrass-chat-admin:${tag}" >> "$GITHUB_OUTPUT"
+          echo "admin_sha_ref=${IMAGE_PREFIX}/xgrass-chat-admin:sha-${sha7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Aliyun ACR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push xgrass-chat-web
+        id: build_web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.web
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.validate.outputs.web_ref }}
+            ${{ steps.validate.outputs.web_sha_ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=publish-xgrass-chat-web
+          cache-to: type=gha,mode=max,scope=publish-xgrass-chat-web,ignore-error=true
+          provenance: false
+          sbom: false
+
+      - name: Build and push xgrass-chat-admin
+        id: build_admin
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.admin
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.validate.outputs.admin_ref }}
+            ${{ steps.validate.outputs.admin_sha_ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=publish-xgrass-chat-admin
+          cache-to: type=gha,mode=max,scope=publish-xgrass-chat-admin,ignore-error=true
+          provenance: false
+          sbom: false
+
+      - name: Require pushed digests
+        shell: bash
+        env:
+          WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
+          ADMIN_DIGEST: ${{ steps.build_admin.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$WEB_DIGEST" == sha256:* ]] || { echo "missing web image digest" >&2; exit 1; }
+          [[ "$ADMIN_DIGEST" == sha256:* ]] || { echo "missing admin image digest" >&2; exit 1; }
+          echo "web digest: $WEB_DIGEST"
+          echo "admin digest: $ADMIN_DIGEST"
+
+  deploy:
+    needs: [publish, pick-linux-runner]
+    if: ${{ inputs.deploy }}
+    runs-on: ${{ fromJSON(needs.pick-linux-runner.outputs.runner) }}
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Upload non-secret compose templates and env examples
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          source: "deploy/docker/compose.control.yaml,deploy/docker/compose.acr.yaml,deploy/docker/env.control.example,deploy/docker/env.node.example,deploy/docker/compose.node.yaml,deploy/docker/compose.node.lan.yaml"
+          target: /root/xgrass-chat/.deploy-staging
+          strip_components: 2
+          overwrite: true
+
+      - name: Deploy static web/admin containers only
+        uses: appleboy/ssh-action@v1
+        env:
+          WEB_TAG: ${{ needs.publish.outputs.image_tag }}
+          WEB_DIGEST: ${{ needs.publish.outputs.web_digest }}
+          ADMIN_TAG: ${{ needs.publish.outputs.image_tag }}
+          ADMIN_DIGEST: ${{ needs.publish.outputs.admin_digest }}
+          SHA7: ${{ needs.publish.outputs.sha7 }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          password: ${{ secrets.DEPLOY_PASSWORD }}
+          fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
+          envs: WEB_TAG,WEB_DIGEST,ADMIN_TAG,ADMIN_DIGEST,SHA7
+          script: |
+            set -euo pipefail
+            cd /root/xgrass-chat
+            test -f .env.control
+            test -f .env.release
+            test -n "${WEB_DIGEST:-}" && [[ "$WEB_DIGEST" == sha256:* ]]
+            test -n "${ADMIN_DIGEST:-}" && [[ "$ADMIN_DIGEST" == sha256:* ]]
+            test -n "${SHA7:-}" && [[ "$SHA7" =~ ^[a-f0-9]{7}$ ]]
+            mkdir -p .backup
+            ts="$(date -u +%Y%m%dT%H%M%SZ)"
+            cp compose.control.yaml ".backup/compose.control.${ts}.yaml"
+            cp compose.acr.yaml ".backup/compose.acr.${ts}.yaml"
+            install -m 0644 .deploy-staging/compose.control.yaml compose.control.yaml
+            install -m 0644 .deploy-staging/compose.acr.yaml compose.acr.yaml
+            install -m 0644 .deploy-staging/env.control.example env.control.example
+            install -m 0644 .deploy-staging/env.node.example env.node.example
+            pin_tag="sha-${SHA7}"
+            awk -v tag="$pin_tag" '
+              BEGIN { done=0 }
+              $0 ~ /^IMAGE_TAG=/ {
+                print "IMAGE_TAG=" tag
+                done=1
+                next
+              }
+              { print }
+              END { if (!done) print "IMAGE_TAG=" tag }
+            ' .env.release > ".backup/env.release.${ts}.pin"
+            chmod --reference=.env.release ".backup/env.release.${ts}.pin"
+            cp .env.release ".backup/env.release.${ts}"
+            mv ".backup/env.release.${ts}.pin" .env.release
+            set -a; . ./.env.release; set +a
+            test -n "${IMAGE_PREFIX:-}" && test "$IMAGE_TAG" = "$pin_tag"
+            docker compose --env-file .env.control --env-file .env.release \
+              -f compose.control.yaml -f compose.acr.yaml config -q
+            docker pull "${IMAGE_PREFIX}/xgrass-chat-web@${WEB_DIGEST}"
+            docker tag "${IMAGE_PREFIX}/xgrass-chat-web@${WEB_DIGEST}" \
+              "${IMAGE_PREFIX}/xgrass-chat-web:${IMAGE_TAG}"
+            docker pull "${IMAGE_PREFIX}/xgrass-chat-admin@${ADMIN_DIGEST}"
+            docker tag "${IMAGE_PREFIX}/xgrass-chat-admin@${ADMIN_DIGEST}" \
+              "${IMAGE_PREFIX}/xgrass-chat-admin:${IMAGE_TAG}"
+            if [ -n "${WEB_TAG:-}" ] && [ "$WEB_TAG" != "$IMAGE_TAG" ]; then
+              docker tag "${IMAGE_PREFIX}/xgrass-chat-web@${WEB_DIGEST}" \
+                "${IMAGE_PREFIX}/xgrass-chat-web:${WEB_TAG}"
+            fi
+            if [ -n "${ADMIN_TAG:-}" ] && [ "$ADMIN_TAG" != "$IMAGE_TAG" ]; then
+              docker tag "${IMAGE_PREFIX}/xgrass-chat-admin@${ADMIN_DIGEST}" \
+                "${IMAGE_PREFIX}/xgrass-chat-admin:${ADMIN_TAG}"
+            fi
+            # Only the static containers: Server, MySQL and shared Caddy are untouched.
+            docker compose --env-file .env.control --env-file .env.release \
+              -f compose.control.yaml -f compose.acr.yaml up -d --no-deps --force-recreate --wait --wait-timeout 120 web admin
+            for pair in "web:${WEB_DIGEST}" "admin:${ADMIN_DIGEST}"; do
+              service="${pair%%:*}"
+              digest="${pair#*:}"
+              cid="$(docker compose --env-file .env.control --env-file .env.release -f compose.control.yaml -f compose.acr.yaml ps -q "$service")"
+              test -n "$cid"
+              ready=0
+              for _ in $(seq 1 30); do
+                if docker exec "$cid" sh -c 'wget -qO- http://127.0.0.1/ | grep -q "id=\"root\""'; then
+                  ready=1
+                  break
+                fi
+                sleep 1
+              done
+              test "$ready" = 1
+              image_id="$(docker inspect -f '{{.Image}}' "$cid")"
+              docker inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" \
+                | grep -F "@${digest}" >/dev/null
+            done
+            echo "deployed web/admin tag=$IMAGE_TAG digests=$WEB_DIGEST,$ADMIN_DIGEST (Server and shared Caddy unchanged)"

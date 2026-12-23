@@ -2,9 +2,24 @@ package com.xgrass.chat.data
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** Node settings / providers / skills / MCP / capabilities API facade. */
 class SettingsRepository(private val nodeManager: NodeSessionManager) {
+
+    private val _codeBlockCollapsed = MutableStateFlow(true)
+    /** Latest node `codeBlockCollapsed` seen from /api/settings or /api/appearance. */
+    val codeBlockCollapsed: StateFlow<Boolean> = _codeBlockCollapsed
+
+    private fun adoptSettings(settings: JsonObject) {
+        _codeBlockCollapsed.value = settings.bool("codeBlockCollapsed", true)
+    }
+
+    /** Drop node-scoped cached settings when the active session changes. */
+    fun onSessionReset() {
+        _codeBlockCollapsed.value = true
+    }
 
     private suspend fun <T> call(block: suspend (NodeSession, HarnessApi) -> T): T {
         val session = nodeManager.current() ?: throw HarnessError("尚未连接节点", code = "not_connected")
@@ -23,7 +38,7 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
         }
     }
 
-    suspend fun getSettings(): JsonObject = call { _, api -> api.getJson("/api/settings") ?: JsonObject() }
+    suspend fun getSettings(): JsonObject = call { _, api -> api.getJson("/api/settings") ?: JsonObject() }.also(::adoptSettings)
 
     suspend fun getMeta(): JsonObject = call { _, api -> api.getJson("/api/meta") ?: throw HarnessError("meta 响应为空") }
 
@@ -63,7 +78,7 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
 
     suspend fun applyAppearance(body: JsonObject): JsonObject = call { _, api ->
         api.postJson("/api/appearance", body) ?: throw HarnessError("外观响应为空")
-    }
+    }.also(::adoptSettings)
 
     suspend fun applySettings(body: JsonObject): JsonObject = call { _, api ->
         api.postJson("/api/settings", body) ?: JsonObject()

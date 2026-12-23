@@ -84,7 +84,7 @@
      cargo test --locked -p xgrass-host --test sync mysql_ -- --ignored --test-threads=1
    ```
    覆盖空库/历史 FRP 表升级、重复迁移、同步/认领、策略/封禁/配额、usage 批次去重与跨日汇总、Admin API 权限/CSRF。
-2. 构建/渲染/验证：`docker buildx build ... Dockerfile.server`、`docker compose ... config -q`（control+acr、control+ci+acr 负例、node、node+lan）、在 Caddy 容器执行 `caddy validate`、`IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`；检查最终镜像无 frpc/frps 文件。
+2. 构建/渲染/验证：`docker buildx build ... Dockerfile.server` / `Dockerfile.web` / `Dockerfile.admin`、`docker compose ... config -q`（control+acr、control+ci+acr 负例、node、node+lan）、在 Caddy 容器执行 `caddy validate`、`IMAGE_PREFIX=xgrass-local IMAGE_TAG=test bash scripts/docker-smoke.sh`；检查 Server 镜像无 `/app/ui`、`/app/admin` 与 frpc/frps，Web/Admin 镜像含 `/srv/index.html` 且非 root，Caddy 片段 HTML→静态上游、`/v1`→`3100`。
 3. 双节点矩阵（脚本或人工按 `docs/deploy-relay.md` 第 6 节）：
    - 关闭/仅一端授权不发布 endpoint，本机与 LAN 正常；开启且名单为空时，已授权且会话 ready 的合格节点才发布；非空 allowlist 漏列仍不发布。
    - 仅有效访问票据 + 对应节点 key 可访问 `/api/meta`（返回目标 `harness_id`）；无 key/错 key/错会话/PAT/跨节点/未知域/错误 SNI 全部拒绝；验证 Web OPTIONS、Android 无 Origin、错误 Origin、管理/健康路径。
@@ -100,3 +100,16 @@
 2. **生产前盘点**：确认旧 FRP 是否仍部署、旧端口/服务归属、现有站点与共享 Caddy 全局 `on_demand_tls` 策略；备份镜像摘要、配置、MySQL、主密钥；通知停用窗口。不得全栈 `down -v` 或重置卷。
 3. **发布顺序**：先兼容迁移并部署关闭中继的 Server；再部署无 FRP 的 Host/Web/Android，验证本机/LAN；经单独批准（`relay-edge.yml`）应用 Caddy 片段/DNS/私网入口；`XGRASS_RELAY_PILOT_NODES` 为可选 allowlist（可留空放行所有合格节点），逐节点取得本机/环境授权后打开 `XGRASS_RELAY_ENABLED=1`，外网复验后再扩大。
 4. **回滚**：先撤销节点授权、关闭 Server relay，确认列表无地址、已知 URL 与已建流不可用；再还原已验证的 Caddy 片段与无 FRP 安全镜像/安装包；保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置；复验三个原站点及其他共享站点。若没有旧无 FRP 包，则保持本版关闭远程，绝不恢复 FRP 下载/执行。
+
+## 7. 增量：代码块默认折叠与浏览器 SPA 独立部署（2026-12-23）
+
+本增量不改变上一节的中继验收边界。
+
+| 项目 | 代码/配置 | 验证与边界 |
+|---|---|---|
+| 代码块默认折叠 | 节点 `appearance.codeBlockCollapsed`（缺省 `true`，SQLite `"1"`/`"0"`，不进 CUA/host-settings 快照）；Web/Tauri `CodeBlock` 单块 `useState` 开关；Android Markwon `expandedKeys` 单块展开 | 核心设置 merge/DB round-trip、UI `presentation`/locale 测试、`ui build`；Android JVM 单测与构建（本环境结果见交付说明）。单块按钮不改节点设置；设置变更只影响新挂载的块 |
+| 折叠渲染契约 | 工具栏顺序换行/预览/复制/折叠；`aria-expanded`；根 `data-code-collapsed`；折叠仅隐藏 `.content`，`pre` 留在 DOM 供复制/预览读取完整 fence；banner 折叠态补底部圆角并去底边 | 需浏览器人工确认默认折叠、通用开关、单块切换、复制/预览与圆角（本地无浏览器自动化） |
+| 浏览器 SPA 独立部署 | Server 不再构建/复制/默认托管 SPA；`default_ui_dir`/`default_admin_dir` 只认 `XGRASS_UI_DIR` / `XGRASS_ADMIN_DIR`（`--ui-dir` / 迁移测试显式目录仍可用）；新增 `Dockerfile.web` / `Dockerfile.admin`（非 root Caddy `:80`，不反代 `/v1`）和 `Caddyfile.static`；`compose.control.yaml` 新增仅绑定宿主回环 `8081`/`8082` 的 `web`/`admin`；`Caddyfile.site` GET/HEAD→静态上游、`/v1/*`→`3100`；Admin 保持 `VITE_API_BASE` 空 + `same-origin` | `xgrass-core`、`xgrass-server` 离线测试与 UI/admin 构建；Docker 构建、Compose 渲染、`caddy validate` 与 `scripts/docker-smoke.sh`（Server 无 `/app/ui` `/app/admin`、静态镜像有 `index.html`、边缘 HTML→静态、`/v1`→Server）需在有 Docker 的隔离环境复跑 |
+| 发布与桌面 | 新增 `publish-web.yml` 推送 `xgrass-chat-web` / `xgrass-chat-admin` 并可只 `up` web/admin、不重建 Server、不改共享 Caddy；`publish-server.yml` 移除镜像 SPA 校验；Tauri `frontendDist` 仍为 `../ui/dist`，桌面仍嵌入同一套 `ui/`，不加载 `chat.example.com` | 仅仓库模板；生产首次切流必须将无 SPA Server、静态容器和共享 Caddy 片段同批审批，本地 smoke 不代替线上切流；预发布/生产未执行 |
+
+本增量本地结果（2026-12-23）：`pnpm --dir ui test` 378 passed / 0 failed，`pnpm --dir ui build` 通过；`pnpm --dir admin build`、`lint`（既有 warning、0 error）、`test`（6 passed）通过；`cargo test -p xgrass-core code_block_collapsed` 2 passed，`cargo test -p xgrass-server` 50 单测 + 2 集成 passed（MySQL ignored 未跑），`cargo check -p xgrass-host --all-targets` 通过；Android `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全量 BUILD SUCCESSFUL（含新增插件展开/设置默认值测试）。`cargo test -p xgrass-core` 全量运行仍有既有无关失败 `skills::tests::bundled_app_development_skill_is_english`（本增量未改该技能文件）。Docker 构建 `Dockerfile.server` / `Dockerfile.web` / `Dockerfile.admin` 成功；Compose 渲染与 `scripts/docker-smoke.sh` 通过（验证 Server 镜像无 `/app/ui`、`/app/admin` 与 frpc/frps，静态镜像非 root 且含 `/srv/index.html`，Caddy 实际加载片段后 HTML→静态上游、`/v1/*`→Server、`index.html` `no-store`、静态容器不反代 `/v1`）。无头 Chrome 对折叠组件的独立渲染验证通过：默认折叠、按钮顺序换行/预览/复制/折叠、折叠时内容 `display:none` 且 `pre` 仍在 DOM、复制读取完整正文、banner 底部圆角/去底边，展开后恢复 `display:contents` 与边框；完整应用的通用开关持久化与单块按钮不写回设置由代码路径与构建校验，未做真实节点连接下的人工全流程走查。生产首次切流仍未执行。

@@ -12,6 +12,7 @@ import {
 } from "./highlight";
 import type { HighlightSpan, StreamingHighlightFrame } from "./highlight";
 import { useViewportHighlighting } from "./useViewportHighlighting";
+import { useCodeBlockCollapsedDefault } from "../lib/presentation-context";
 import css from "./CodeBlock.module.css";
 
 export interface CodeBlockProps {
@@ -60,21 +61,25 @@ function renderLine(line: readonly HighlightSpan[], index: number): ReactNode {
   );
 }
 
-/** Header banner: the language label, wrap toggle, and copy action. */
+/** Header banner: the language label, wrap toggle, copy and collapse actions. */
 function CodeBanner({
   lang,
   wrapped,
   copied,
+  collapsed,
   labels,
   onCopy,
   onWrap,
+  onToggleCollapse,
 }: {
   readonly lang: string | undefined;
   readonly wrapped: boolean;
   readonly copied: boolean;
+  readonly collapsed: boolean;
   readonly labels: MarkdownCodeLabels;
   readonly onCopy: () => void;
   readonly onWrap: (() => void) | undefined;
+  readonly onToggleCollapse: () => void;
 }) {
   return (
     <div className={css.banner} data-code-block-banner>
@@ -97,6 +102,14 @@ function CodeBanner({
         </button>
         <button type="button" className={css.copyButton} onClick={onCopy}>
           {copied ? labels.copiedLabel : labels.copyLabel}
+        </button>
+        <button
+          type="button"
+          className={css.copyButton}
+          aria-expanded={!collapsed}
+          onClick={onToggleCollapse}
+        >
+          {collapsed ? labels.expandLabel : labels.collapseLabel}
         </button>
       </div>
     </div>
@@ -208,6 +221,7 @@ export function CodeBlock({
   );
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(true);
+  const [collapsed, setCollapsed] = useState(useCodeBlockCollapsedDefault());
 
   const onCopy = useCallback(() => {
     if (copied) return;
@@ -222,6 +236,9 @@ export function CodeBlock({
   }, [copied, trimmed]);
   const toggleWrapped = useCallback((): void => {
     setWrapped((value) => !value);
+  }, []);
+  const toggleCollapsed = useCallback((): void => {
+    setCollapsed((value) => !value);
   }, []);
 
   const body =
@@ -248,15 +265,18 @@ export function CodeBlock({
       className={clsx(css.block, "md-code-block", className)}
       data-code-lang={lang === undefined ? undefined : lang.toLowerCase()}
       data-code-wrap={wrapped}
+      data-code-collapsed={collapsed}
     >
       <div className={css.bannerWrap}>
         <CodeBanner
           lang={lang}
           wrapped={wrapped}
           copied={copied}
+          collapsed={collapsed}
           labels={labels}
           onCopy={onCopy}
           onWrap={toggleWrapped}
+          onToggleCollapse={toggleCollapsed}
         />
       </div>
       <div ref={contentRef} className={css.content} data-code-block-content>

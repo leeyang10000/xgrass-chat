@@ -81,6 +81,7 @@ import {
   DEFAULT_COLLAPSE_TIMING,
   DEFAULT_FOLDED_REPLIES,
   DEFAULT_TRANSCRIPT_VIEW_MODE,
+  normalizeCodeBlockCollapsed,
   normalizeCollapseTiming,
   normalizeFoldedReplies,
   normalizeTranscriptView,
@@ -436,6 +437,9 @@ export default function App() {
   const [foldedReplies, setFoldedReplies] = useState<FoldedReplies>(
     DEFAULT_FOLDED_REPLIES,
   );
+  const [codeBlockCollapsed, setCodeBlockCollapsed] = useState(
+    normalizeCodeBlockCollapsed(undefined),
+  );
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
   const approval = approvalQueue[0] ?? null;
@@ -500,6 +504,7 @@ export default function App() {
     setTranscriptView(normalizeTranscriptView(settings.transcriptView));
     setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
+    setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
   }, []);
 
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
@@ -2356,7 +2361,7 @@ export default function App() {
   if (!connectionReady) {
     return (
       <TranscriptPreferencesProvider
-        value={{ transcriptView, collapseTiming, foldedReplies }}
+        value={{ transcriptView, collapseTiming, foldedReplies, codeBlockCollapsed }}
       >
         <div className="app">
           {transport.isTauri ? (
@@ -2396,7 +2401,7 @@ export default function App() {
 
   return (
     <TranscriptPreferencesProvider
-      value={{ transcriptView, collapseTiming, foldedReplies }}
+      value={{ transcriptView, collapseTiming, foldedReplies, codeBlockCollapsed }}
     >
       <div className="app">
       <header className="topbar">

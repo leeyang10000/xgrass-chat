@@ -159,6 +159,7 @@ impl Db {
                 "transcriptView" => settings.transcript_view = Some(value),
                 "collapseTiming" => settings.collapse_timing = Some(value),
                 "foldedReplies" => settings.folded_replies = Some(value),
+                "codeBlockCollapsed" => settings.code_block_collapsed = Some(value != "0"),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
@@ -234,6 +235,9 @@ impl Db {
         push_field(&mut fields, "transcriptView", &settings.transcript_view);
         push_field(&mut fields, "collapseTiming", &settings.collapse_timing);
         push_field(&mut fields, "foldedReplies", &settings.folded_replies);
+        if let Some(value) = settings.code_block_collapsed {
+            fields.push(("codeBlockCollapsed", bool_field(value)));
+        }
         push_field(
             &mut fields,
             "webSearchProvider",

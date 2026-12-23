@@ -83,6 +83,23 @@
   display: contents;
 }
 
+/* Keep the highlighted body in the DOM while collapsed so copy and preview
+   still read the full fence, and the streaming session keeps its state. */
+.block[data-code-collapsed='true'] .content {
+  display: none;
+}
+
+.block[data-code-collapsed='true'] .bannerWrap {
+  border-bottom-left-radius: var(--dsl-code-block-border-radius);
+  border-bottom-right-radius: var(--dsl-code-block-border-radius);
+}
+
+.block[data-code-collapsed='true'] .banner {
+  border-bottom: none;
+  border-bottom-left-radius: var(--dsl-code-block-border-radius);
+  border-bottom-right-radius: var(--dsl-code-block-border-radius);
+}
+
 .block :where(pre) {
   font: var(--dsl-code-block-content-font);
   padding: 16px;

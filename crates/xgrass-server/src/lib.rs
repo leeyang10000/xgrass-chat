@@ -1,5 +1,6 @@
 //! Self-hosted Xgrass control plane: accounts, enrollment, node sync, key
-//! claim/retrieval and static SPA hosting. It never runs a ChatService.
+//! claim/retrieval and optional explicit static SPA hosting. It never runs a ChatService.
+//! Production browsers are served by the separate static Web/Admin images.
 
 pub mod admin;
 pub mod api;
@@ -69,45 +70,23 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 }
 
 pub fn default_ui_dir() -> Option<PathBuf> {
-    if let Ok(value) = std::env::var("XGRASS_UI_DIR") {
-        if !value.trim().is_empty() {
-            let path = PathBuf::from(value.trim());
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
+    let value = std::env::var("XGRASS_UI_DIR").ok()?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
     }
-    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist");
-    if local.is_dir() {
-        return Some(local);
-    }
-    let cwd = std::env::current_dir().ok()?.join("ui/dist");
-    if cwd.is_dir() {
-        Some(cwd)
-    } else {
-        None
-    }
+    let path = PathBuf::from(value);
+    path.is_dir().then_some(path)
 }
 
 pub fn default_admin_dir() -> Option<PathBuf> {
-    if let Ok(value) = std::env::var("XGRASS_ADMIN_DIR") {
-        if !value.trim().is_empty() {
-            let path = PathBuf::from(value.trim());
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
+    let value = std::env::var("XGRASS_ADMIN_DIR").ok()?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
     }
-    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../admin/dist");
-    if local.is_dir() {
-        return Some(local);
-    }
-    let cwd = std::env::current_dir().ok()?.join("admin/dist");
-    if cwd.is_dir() {
-        Some(cwd)
-    } else {
-        None
-    }
+    let path = PathBuf::from(value);
+    path.is_dir().then_some(path)
 }
 
 pub fn resolve_port(cli_port: Option<u16>) -> Result<u16, String> {

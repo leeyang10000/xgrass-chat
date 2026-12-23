@@ -243,7 +243,35 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Docker smoke (loaded server image only)
+      - name: Build xgrass-chat-web and xgrass-chat-admin (linux/amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.web
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: xgrass-local/xgrass-chat-web:test
+          cache-from: type=gha,scope=xgrass-chat-web
+          cache-to: type=gha,mode=max,scope=xgrass-chat-web,ignore-error=true
+          provenance: false
+          sbom: false
+
+      - name: Build xgrass-chat-admin (linux/amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.admin
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: xgrass-local/xgrass-chat-admin:test
+          cache-from: type=gha,scope=xgrass-chat-admin
+          cache-to: type=gha,mode=max,scope=xgrass-chat-admin,ignore-error=true
+          provenance: false
+          sbom: false
+
+      - name: Docker smoke (loaded server + static Web/Admin images)
         env:
           IMAGE_PREFIX: xgrass-local
           IMAGE_TAG: test

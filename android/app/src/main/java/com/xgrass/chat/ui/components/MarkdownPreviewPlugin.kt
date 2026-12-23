@@ -24,9 +24,33 @@ import org.commonmark.node.Link
  * - Markdown images are clickable and resolve through [MarkdownImageSrc] to a
  *   node attachment path or a remote HTTP(S) image preview.
  */
+internal fun fenceKey(info: String, code: String): String = "$info\u0000${code.hashCode()}"
+
 internal class MarkdownPreviewPlugin(
     private val onOpenPreview: (PreviewRequest) -> Unit,
+    private val defaultCollapsed: Boolean = true,
 ) : AbstractMarkwonPlugin() {
+
+    // Per-instance expansion lives only in this plugin. It is intentionally not
+    // written back to node appearance: the node setting only seeds new renders.
+    private val expandedKeys = mutableSetOf<String>()
+    private val collapsedKeys = mutableSetOf<String>()
+
+    /** Invoked after a fence toggle so the host can re-run setMarkdown on its TextView. */
+    var onRedraw: (() -> Unit)? = null
+
+    internal fun isExpanded(key: String): Boolean =
+        if (defaultCollapsed) key in expandedKeys else key !in collapsedKeys
+
+    internal fun toggleExpanded(key: String): Boolean {
+        val next = !isExpanded(key)
+        if (defaultCollapsed) {
+            if (next) expandedKeys.add(key) else expandedKeys.remove(key)
+        } else {
+            if (next) collapsedKeys.remove(key) else collapsedKeys.add(key)
+        }
+        return next
+    }
 
     override fun configureVisitor(builder: MarkwonVisitor.Builder) {
         builder.on(FencedCodeBlock::class.java) { visitor, node ->
@@ -40,9 +64,12 @@ internal class MarkdownPreviewPlugin(
     private fun visitFencedCodeBlock(visitor: MarkwonVisitor, block: FencedCodeBlock) {
         val info = block.info
         val code = block.literal.orEmpty()
+        val key = fenceKey(info.orEmpty(), code)
+        val hasCode = code.isNotEmpty()
+        val expanded = !hasCode || isExpanded(key)
         visitor.blockStart(block)
         val start = visitor.length()
-        if (code.isNotEmpty()) {
+        if (hasCode) {
             val label = "预览"
             val labelStart = visitor.length()
             visitor.builder().append(label)
@@ -62,12 +89,26 @@ internal class MarkdownPreviewPlugin(
                 labelStart,
                 labelStart + label.length,
             )
+            visitor.builder().append("  ")
+            val toggleLabel = if (expanded) "折叠" else "展开"
+            val toggleStart = visitor.length()
+            visitor.builder().append(toggleLabel)
+            visitor.builder().setSpan(
+                LaunchPreviewSpan(color = Color.parseColor("#2563EB")) {
+                    toggleExpanded(key)
+                    onRedraw?.invoke()
+                },
+                toggleStart,
+                toggleStart + toggleLabel.length,
+            )
             visitor.ensureNewLine()
         }
-        visitor.builder()
-            .append('\u00a0').append('\n')
-            .append(visitor.configuration().syntaxHighlight().highlight(info, code))
-        visitor.ensureNewLine()
+        if (expanded) {
+            visitor.builder()
+                .append('\u00a0').append('\n')
+                .append(visitor.configuration().syntaxHighlight().highlight(info, code))
+            visitor.ensureNewLine()
+        }
         visitor.builder().append('\u00a0')
         CoreProps.CODE_BLOCK_INFO.set(visitor.renderProps(), info)
         visitor.setSpansForNodeOptional(block, start)

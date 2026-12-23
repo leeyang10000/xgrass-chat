@@ -4,6 +4,7 @@ import {
   DEFAULT_COLLAPSE_TIMING,
   DEFAULT_FOLDED_REPLIES,
   DEFAULT_TRANSCRIPT_VIEW_MODE,
+  normalizeCodeBlockCollapsed,
   presentationPolicyFor,
 } from "./presentation";
 import type {
@@ -13,17 +14,20 @@ import type {
   TranscriptViewMode,
 } from "./presentation";
 
-/** The three General-settings preferences that drive transcript presentation. */
+/** The General-settings preferences that drive transcript presentation. */
 export interface TranscriptPreferences {
   transcriptView: TranscriptViewMode;
   collapseTiming: CollapseTiming;
   foldedReplies: FoldedReplies;
+  /** Whether newly mounted code blocks start collapsed. */
+  codeBlockCollapsed: boolean;
 }
 
 const DEFAULTS: TranscriptPreferences = {
   transcriptView: DEFAULT_TRANSCRIPT_VIEW_MODE,
   collapseTiming: DEFAULT_COLLAPSE_TIMING,
   foldedReplies: DEFAULT_FOLDED_REPLIES,
+  codeBlockCollapsed: normalizeCodeBlockCollapsed(undefined),
 };
 
 const TranscriptPreferencesContext = createContext<TranscriptPreferences>(DEFAULTS);
@@ -41,8 +45,14 @@ export function TranscriptPreferencesProvider({
       transcriptView: value.transcriptView,
       collapseTiming: value.collapseTiming,
       foldedReplies: value.foldedReplies,
+      codeBlockCollapsed: value.codeBlockCollapsed,
     }),
-    [value.transcriptView, value.collapseTiming, value.foldedReplies],
+    [
+      value.transcriptView,
+      value.collapseTiming,
+      value.foldedReplies,
+      value.codeBlockCollapsed,
+    ],
   );
   return (
     <TranscriptPreferencesContext.Provider value={stable}>
@@ -63,4 +73,9 @@ export function usePresentationPolicy(): PresentationPolicy {
       ),
     [value.transcriptView, value.collapseTiming, value.foldedReplies],
   );
+}
+
+/** Whether code blocks mounted now should start collapsed. */
+export function useCodeBlockCollapsedDefault(): boolean {
+  return useContext(TranscriptPreferencesContext).codeBlockCollapsed;
 }

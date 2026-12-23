@@ -29,7 +29,7 @@ pnpm build    # vite build && tsc -b
 pnpm lint     # oxlint
 ```
 
-产物在 `dist/`。生产由 `xgrass-server` 按 Host（默认 `chat-admin.example.com`，`XGRASS_ADMIN_HOSTS`）同源托管 `XGRASS_ADMIN_DIR`（容器内 `/app/admin`）；`Dockerfile.server` 会同时构建 UI 与 admin 并复制到 `/app/admin`，共享边缘 Caddy 站点块见 `deploy/docker/Caddyfile.site`（`CHAT_ADMIN_SITE`）。
+产物在 `dist/`。生产由独立静态镜像 `xgrass-chat-admin`（Caddy `:80`、`/srv/index.html`、`Cache-Control: no-store`；容器内不反代 `/v1`）提供 SPA，共享边缘 Caddy 在 `chat-admin.example.com` 同域把 GET/HEAD 交给 `CHAT_ADMIN_UPSTREAM`（默认 `127.0.0.1:8082`）、把 `/v1/*` 交给 `CHAT_UPSTREAM`（`127.0.0.1:3100`）；`api.ts` 保持 `VITE_API_BASE` 为空与 `same-origin`，不直连 `chat-server.example.com`。站点片段见 `deploy/docker/Caddyfile.site`，Compose 见 `deploy/docker/compose.control.yaml`。
 
 ## 页面
 

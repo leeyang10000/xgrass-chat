@@ -901,6 +901,7 @@ struct AppearanceRequest {
     screenshot_shortcut: Option<String>,
     multi_task: Option<String>,
     app_split_ratio: Option<f64>,
+    code_block_collapsed: Option<bool>,
 }
 
 async fn apply_appearance(
@@ -923,6 +924,7 @@ async fn apply_appearance(
         request.screenshot_shortcut,
         request.multi_task,
         request.app_split_ratio,
+        request.code_block_collapsed,
     ) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),

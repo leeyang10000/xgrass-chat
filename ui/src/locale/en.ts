@@ -278,6 +278,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.foldedReplies.description": "Choose which assistant replies stay visible when work details collapse",
   "settings.foldedReplies.all": "All replies",
   "settings.foldedReplies.final": "Final answer only",
+  "settings.codeBlockCollapsed.title": "Code blocks collapsed by default",
+  "settings.codeBlockCollapsed.description": "New code blocks start collapsed and can be expanded individually",
   "agent.autostart": "Launch at login",
   "agent.autostartHint": "Open Xgrass Chat automatically after you sign in.",
   "settings.screenshot": "Screenshot shortcut",
@@ -452,6 +454,8 @@ export const en: Record<LocaleKey, string> = {
   "markdown.copied": "Copied",
   "markdown.wrap": "Wrap lines",
   "markdown.unwrap": "Unwrap lines",
+  "markdown.collapse": "Collapse",
+  "markdown.expand": "Expand",
   "markdown.footnotes": "Footnotes",
 
   "composer.placeholder": "How can I help?",

@@ -44,6 +44,11 @@ export function normalizeFoldedReplies(value: unknown): FoldedReplies {
   return value === "final" ? "final" : DEFAULT_FOLDED_REPLIES;
 }
 
+/** Only an explicit `false` expands code blocks; absent and other values collapse. */
+export function normalizeCodeBlockCollapsed(value: unknown): boolean {
+  return value !== false;
+}
+
 /** Presentation capabilities that one work-details mode enables. */
 export interface PresentationPolicy {
   /** Preference identity for layout resets and diagnostics. */

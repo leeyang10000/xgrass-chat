@@ -43,6 +43,8 @@ export const Markdown = memo(function Markdown({
         previewLabel: t("common.preview"),
         wrapLabel: t("markdown.wrap"),
         unwrapLabel: t("markdown.unwrap"),
+        collapseLabel: t("markdown.collapse"),
+        expandLabel: t("markdown.expand"),
       },
       footnotes: t("markdown.footnotes"),
     }),

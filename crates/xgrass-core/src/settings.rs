@@ -291,6 +291,8 @@ pub struct Settings {
     /// Replies kept visible in a folded turn: `all` or `final`; absent means
     /// all.
     pub folded_replies: Option<String>,
+    /// Whether code blocks start collapsed; absent means true.
+    pub code_block_collapsed: Option<bool>,
     /// AppPane width split ratio (0.25–0.75); absent means 0.5.
     pub app_split_ratio: Option<f64>,
 }
@@ -381,6 +383,9 @@ impl Settings {
             if matches!(value.as_str(), "all" | "final") {
                 self.folded_replies = Some(value);
             }
+        }
+        if let Some(v) = patch.code_block_collapsed {
+            self.code_block_collapsed = Some(v);
         }
         if let Some(ratio) = patch.app_split_ratio {
             if ratio.is_finite() {
@@ -641,6 +646,11 @@ impl Settings {
             Some("final") => "final",
             _ => "all",
         }
+    }
+
+    /// Whether code blocks start collapsed, defaulting to true.
+    pub fn code_block_collapsed(&self) -> bool {
+        self.code_block_collapsed.unwrap_or(true)
     }
 
     /// AppPane split ratio clamped to 25%–75%, defaulting to 50%.
@@ -1665,6 +1675,39 @@ mod tests {
         assert_eq!(settings.transcript_view_name(), "verbose");
         assert_eq!(settings.collapse_timing_name(), "next-input");
         assert_eq!(settings.folded_replies_name(), "final");
+    }
+
+    #[test]
+    fn code_block_collapsed_round_trips_and_defaults_to_true() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+
+        let mut settings = Settings::default();
+        assert!(settings.code_block_collapsed());
+        Settings::save(&db, &settings).unwrap();
+        assert!(Settings::load(&db).unwrap().code_block_collapsed());
+
+        settings.merge(Settings {
+            code_block_collapsed: Some(false),
+            ..Settings::default()
+        });
+        assert!(!settings.code_block_collapsed());
+        Settings::save(&db, &settings).unwrap();
+        let mut loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.code_block_collapsed, Some(false));
+        assert!(!loaded.code_block_collapsed());
+
+        // A patch without the field leaves the stored choice untouched.
+        loaded.merge(Settings::default());
+        assert_eq!(loaded.code_block_collapsed, Some(false));
+        loaded.merge(Settings {
+            code_block_collapsed: Some(true),
+            ..Settings::default()
+        });
+        assert_eq!(loaded.code_block_collapsed, Some(true));
+        assert!(loaded.code_block_collapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

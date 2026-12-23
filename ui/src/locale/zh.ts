@@ -274,6 +274,8 @@ export const zh = {
   "settings.foldedReplies.description": "工作步骤收起后，保留哪些助手回复",
   "settings.foldedReplies.all": "全部回复",
   "settings.foldedReplies.final": "仅最终回答",
+  "settings.codeBlockCollapsed.title": "代码块默认折叠",
+  "settings.codeBlockCollapsed.description": "新代码块先收起，可逐块展开",
   "agent.autostart": "开机启动",
   "agent.autostartHint": "登录系统后自动打开 Xgrass Chat。",
   "settings.screenshot": "截图快捷键",
@@ -448,6 +450,8 @@ export const zh = {
   "markdown.copied": "已复制",
   "markdown.wrap": "自动换行",
   "markdown.unwrap": "取消换行",
+  "markdown.collapse": "折叠",
+  "markdown.expand": "取消折叠",
   "markdown.footnotes": "脚注",
 
   "composer.placeholder": "有什么可以帮忙的…",
