@@ -817,6 +817,79 @@ test("worker app-open focuses same-key instances, creates only when absent and p
   assert.equal(multiState.selectedKey, "click-2");
 });
 
+test("launch tickets survive ticketless app-open merges and refresh replaces them", () => {
+  const terminal = summary("release:terminal", {
+    status: "running",
+    multiInstance: false,
+  });
+  const launchUrl = "/apps/__launch";
+  const ticketRecord = (ticket?: string, expiresAt?: string): AppOpenRecord => ({
+    ...openRecord(terminal),
+    ...(ticket ? { launch_url: launchUrl, launch_ticket: ticket } : {}),
+    ...(expiresAt ? { ticket_expires_at: expiresAt } : {}),
+  });
+
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [terminal], diagnostics: [] },
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: ticketRecord("lt_first", "2026-12-23T10:00:00Z"),
+    instanceId: "term-rpc",
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_first");
+  assert.equal(state.open[0].launch_url, launchUrl);
+
+  // Singleton RPC return followed by an SSE app-open without a ticket keeps it.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: ticketRecord(),
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].instanceId, "term-rpc");
+  assert.equal(state.open[0].launch_ticket, "lt_first");
+  assert.equal(state.open[0].launch_url, launchUrl);
+  assert.equal(state.open[0].ticket_expires_at, "2026-12-23T10:00:00Z");
+
+  // An event carrying launch_url but no ticket also keeps the existing ticket
+  // and its launch URL.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: { ...openRecord(terminal), launch_url: "/apps/__launch_stale" },
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_first");
+  assert.equal(state.open[0].launch_url, launchUrl);
+
+  // A blank ticket never clears the stored one.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: { ...openRecord(terminal), launch_ticket: "   " },
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_first");
+
+  // Refresh with a new ticket replaces ticket, URL and expiry.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: ticketRecord("lt_second", "2026-12-24T10:00:00Z"),
+    instanceId: "term-rpc",
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_second");
+  assert.equal(state.open[0].launch_url, launchUrl);
+  assert.equal(state.open[0].ticket_expires_at, "2026-12-24T10:00:00Z");
+
+  // A new ticket without launch_url preserves the existing launch_url.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: {
+      ...openRecord(terminal),
+      launch_ticket: "lt_third",
+    },
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_third");
+  assert.equal(state.open[0].launch_url, launchUrl);
+});
+
 test("host activity cache merges concurrent calls by callId and ignores duplicates", () => {
   const first = {
     callId: "c1",

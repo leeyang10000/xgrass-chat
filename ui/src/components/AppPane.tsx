@@ -41,6 +41,15 @@ export interface AppPaneProps {
   ) => void;
 }
 
+function frameOrigin(
+  record: Pick<AppTabRecord, "launch_url" | "url">,
+): string | null {
+  return (
+    gatewayOriginFromUrl(record.launch_url) ??
+    gatewayOriginFromUrl(record.url)
+  );
+}
+
 /**
  * Right-hand app pane with one tab per open app instance. Every instance keeps
  * its own iframe mounted (hidden when not selected) so switching tabs preserves
@@ -174,7 +183,7 @@ export function AppPane({
             const frame = frameRefs.current.get(candidate.instanceId);
             return (
               frame?.contentWindow === event.source &&
-              gatewayOriginFromUrl(candidate.url) === event.origin
+              frameOrigin(candidate) === event.origin
             );
           });
           if (!record) return;
@@ -190,7 +199,7 @@ export function AppPane({
             return;
           }
           const ticket = record.launch_ticket;
-          const targetOrigin = gatewayOriginFromUrl(record.url);
+          const targetOrigin = frameOrigin(record);
           const frame = frameRefs.current.get(record.instanceId);
           if (!ticket || !targetOrigin || !frame?.contentWindow) return;
           if (sentTicketsRef.current.get(record.instanceId) === ticket) return;
@@ -451,17 +460,21 @@ export function AppPane({
           const instanceId = record.instanceId;
           const selected = instanceId === selectedKey;
           const error = errors[instanceId];
-          const targetUrl =
-            record.launch_ticket && record.launch_url
-              ? record.launch_url
-              : record.url;
-          const frameSrc = resolveNodeAppUrl(
-            targetUrl,
-            transport.getConnection()?.origin,
-          );
+          // The launch page is the only iframe document: opening the app UI
+          // URL directly bypasses the ticket exchange and yields a 401 relay
+          // page when no app session cookie is bound to this origin.
+          const launchUrl = record.launch_ticket
+            ? record.launch_url
+            : undefined;
+          const frameSrc = launchUrl
+            ? resolveNodeAppUrl(
+                launchUrl,
+                transport.getConnection()?.origin,
+              )
+            : null;
           const paneError = frameSrc
             ? error
-            : t("apps.openFailed", { message: targetUrl });
+            : t("apps.openFailed", { message: launchUrl ?? record.url });
           return (
             <div
               key={instanceId}

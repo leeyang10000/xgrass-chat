@@ -336,14 +336,27 @@ export type AppPlatformAction =
   | { type: "settings"; ratio: unknown }
   | { type: "reset" };
 
+function nonEmptyString(value: string | undefined): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
 function mergeOpenRecord(existing: AppTabRecord, record: AppOpenRecord): AppTabRecord {
+  // `app-open` events may lack a freshly issued ticket (for example when the
+  // host cannot bind an Origin); never let such a merge erase the ticket the
+  // open RPC already delivered. A new ticket replaces the launch fields.
+  const launchTicket = nonEmptyString(record.launch_ticket);
+  const hasNewTicket = launchTicket !== undefined;
   return {
     ...existing,
     app: { ...existing.app, ...record.app },
     url: record.url,
-    launch_url: record.launch_url,
-    launch_ticket: record.launch_ticket,
-    ticket_expires_at: record.ticket_expires_at,
+    launch_url: hasNewTicket
+      ? (nonEmptyString(record.launch_url) ?? existing.launch_url)
+      : existing.launch_url,
+    launch_ticket: hasNewTicket ? launchTicket : existing.launch_ticket,
+    ticket_expires_at: hasNewTicket
+      ? record.ticket_expires_at
+      : existing.ticket_expires_at,
   };
 }
 
