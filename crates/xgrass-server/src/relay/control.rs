@@ -646,6 +646,19 @@ async fn run_control_handshake_and_loop(
     Ok(())
 }
 
+async fn finish_data_reader(
+    active_cancel: &CancellationToken,
+    writer_stop: &CancellationToken,
+    in_tx: &mpsc::Sender<DataEvent>,
+) {
+    writer_stop.cancel();
+    tokio::select! {
+        biased;
+        _ = active_cancel.cancelled() => {}
+        _ = in_tx.send(DataEvent::Closed) => {}
+    }
+}
+
 async fn data_ws(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -732,13 +745,20 @@ async fn data_ws(
             let (mut sink, mut stream) = socket.split();
             let (out_tx, mut out_rx) = mpsc::channel::<DataWire>(4);
             let (in_tx, in_rx) = mpsc::channel::<DataEvent>(4);
+            // `cancel` is the active-stream cancellation token. Upstream EOF is
+            // a normal `DataEvent::Closed` marker so already-received frames can
+            // drain in order before the stream ends. The writer has its own stop
+            // signal because it must still close when the peer goes away.
             let cancel = CancellationToken::new();
+            let writer_stop = CancellationToken::new();
             let writer_cancel = cancel.clone();
+            let writer_stop_guard = writer_stop.clone();
             let reader_out = out_tx.clone();
             let writer_task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         biased;
+                        _ = writer_stop_guard.cancelled() => break,
                         _ = writer_cancel.cancelled() => break,
                         wire = out_rx.recv() => {
                             let Some(wire) = wire else { break };
@@ -762,6 +782,7 @@ async fn data_ws(
                 }
             });
             let reader_cancel = cancel.clone();
+            let reader_writer_stop = writer_stop.clone();
             let reader_task = tokio::spawn(async move {
                 loop {
                     let message = tokio::select! {
@@ -774,7 +795,6 @@ async fn data_ws(
                     match message {
                         Message::Text(text) => {
                             if text.len() > xgrass_relay_protocol::HEAD_MAX_BYTES {
-                                let _ = in_tx.try_send(DataEvent::Closed);
                                 break;
                             }
                             match xgrass_relay_protocol::DataMessage::decode(text.as_str()) {
@@ -801,8 +821,11 @@ async fn data_ws(
                         Message::Close(_) => break,
                     }
                 }
-                reader_cancel.cancel();
-                let _ = in_tx.send(DataEvent::Closed).await;
+                // Stop the write half only. The data link's active-cancel token
+                // stays untouched so the HTTP forwarder can consume every frame
+                // received before this close. On active cancellation, do not
+                // block if the bounded queue is full and nobody is draining it.
+                finish_data_reader(&reader_cancel, &reader_writer_stop, &in_tx).await;
             });
             let link = DataLink {
                 tx: out_tx,
@@ -856,4 +879,49 @@ pub fn json_error_with_cors(
     }
     let _ = (HEADER_PROOF_HOST, HEADER_PROOF_SNI);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xgrass_relay_protocol::DataMessage;
+
+    #[tokio::test]
+    async fn natural_data_reader_close_keeps_queued_frames_and_does_not_cancel_link() {
+        let active_cancel = CancellationToken::new();
+        let writer_stop = CancellationToken::new();
+        let (in_tx, mut in_rx) = mpsc::channel::<DataEvent>(4);
+        let queued = DataEvent::Text(DataMessage::ResponseEnd {
+            request_id: "req_test".to_string(),
+        });
+        in_tx.send(queued).await.expect("queue response end");
+        finish_data_reader(&active_cancel, &writer_stop, &in_tx).await;
+        assert!(!active_cancel.is_cancelled());
+        assert!(writer_stop.is_cancelled());
+        assert!(matches!(
+            in_rx.recv().await,
+            Some(DataEvent::Text(DataMessage::ResponseEnd { .. }))
+        ));
+        assert!(matches!(in_rx.recv().await, Some(DataEvent::Closed)));
+    }
+
+    #[tokio::test]
+    async fn active_cancel_does_not_block_finishing_a_full_data_queue() {
+        let active_cancel = CancellationToken::new();
+        let writer_stop = CancellationToken::new();
+        let (in_tx, mut in_rx) = mpsc::channel::<DataEvent>(1);
+        in_tx
+            .send(DataEvent::Binary(axum::body::Bytes::from_static(&[1, 2, 3])))
+            .await
+            .expect("fill queue");
+        active_cancel.cancel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            finish_data_reader(&active_cancel, &writer_stop, &in_tx),
+        )
+        .await
+        .expect("cancelled reader finish must not wait for a full queue");
+        assert!(writer_stop.is_cancelled());
+        assert!(matches!(in_rx.recv().await, Some(DataEvent::Binary(_))));
+    }
 }

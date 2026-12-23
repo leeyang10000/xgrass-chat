@@ -89,6 +89,22 @@ function claimedKey(overrides: Partial<ClaimedKey> = {}): ClaimedKey {
 
 const originalFetch = globalThis.fetch;
 
+async function flushTasks(): Promise<void> {
+  for (let index = 0; index < 8; index += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  let reject!: (failure: unknown) => void;
+  const promise = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function installFetch(
   getKey: () => ClaimedKey,
   calls: RecordedCall[],
@@ -398,5 +414,456 @@ test("web session polls health and keys every 30s and stops after logout", async
   } finally {
     controller.dispose();
     test.mock.timers.reset();
+  }
+});
+
+test("web login keeps the real server failure and stays on the login page", async () => {
+  const calls: RecordedCall[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call: RecordedCall = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: headersRecord(init),
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      credentials: init?.credentials,
+    };
+    calls.push(call);
+    if (call.url === "/v1/auth/login" && call.method === "POST") {
+      return jsonResponse(
+        { code: "invalid_credentials", message: "bad email or password" },
+        401,
+      );
+    }
+    if (call.url === "/v1/auth/me") {
+      return jsonResponse({ code: "unauthorized", message: "missing" }, 401);
+    }
+    return jsonResponse({ message: "unexpected" }, 500);
+  }) as typeof fetch;
+
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    assert.equal(controller.getSnapshot().status, "login");
+    const error = await controller.login("user@example.test", "wrong-password");
+    assert.equal(error, "邮箱或密码不正确");
+    const state = controller.getSnapshot();
+    assert.equal(state.status, "login");
+    assert.equal(state.busy, false);
+    assert.equal(state.hasSession, false);
+    assert.equal(state.user, null);
+    const loginCall = calls.find((call) => call.url === "/v1/auth/login");
+    assert.equal(loginCall?.credentials, "include");
+    assert.equal(calls.filter((call) => call.url === "/v1/auth/login").length, 1);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("web session check timeout, 5xx and malformed responses are retryable errors, not password errors", async () => {
+  for (const failureMode of ["503", "malformed", "non-object"] as const) {
+    storage.clear();
+    let meCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/v1/auth/me") {
+        meCalls += 1;
+        if (meCalls === 1) {
+          if (failureMode === "503") {
+            return jsonResponse({ code: "unavailable", message: "down" }, 503);
+          }
+          if (failureMode === "malformed") {
+            return new Response("<html>proxy error</html>", { status: 200 });
+          }
+          return jsonResponse([1, 2, 3]);
+        }
+        return jsonResponse({
+          user: { id: "u1", email: "web@example.test", created_at: "2026-01-01T00:00:00Z" },
+          session: {
+            id: "s1",
+            kind: "session",
+            scopes: ["*"],
+            created_at: "2026-01-01T00:00:00Z",
+            expires_at: "2027-01-01T00:00:00Z",
+          },
+        });
+      }
+      if (url === "/v1/keys") return jsonResponse({ keys: [] });
+      if (url === "/health") return jsonResponse({ ok: true });
+      if (url === "/v1/auth/logout" && (init?.method ?? "GET") === "POST") {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ message: "unexpected" }, 500);
+    }) as typeof fetch;
+
+    const controller = new DesktopSessionController();
+    try {
+      await controller.init();
+      const failed = controller.getSnapshot();
+      assert.equal(failed.status, "error", failureMode);
+      assert.equal(failed.errorKind, "server", failureMode);
+      assert.equal(failed.user, null, failureMode);
+      assert.equal(failed.hasSession, false, failureMode);
+      assert.equal(failed.notice, null, failureMode);
+      assert.match(failed.error ?? "", /无法检查登录状态/, failureMode);
+      assert.equal(failed.errorCode, failureMode === "503" ? "unavailable" : "invalid_response");
+
+      await controller.retryRestore();
+      const retried = controller.getSnapshot();
+      assert.equal(retried.user?.id, "u1", failureMode);
+      assert.equal(retried.hasSession, true, failureMode);
+      assert.notEqual(retried.status, "login", failureMode);
+      assert.equal(meCalls, 2, failureMode);
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  test.mock.timers.enable({ apis: ["setTimeout"] });
+  storage.clear();
+  globalThis.fetch = (async () =>
+    new Promise<Response>(() => {})) as typeof fetch;
+  const timed = new DesktopSessionController();
+  try {
+    const init = timed.init();
+    await flushTasks();
+    test.mock.timers.tick(15_000);
+    await init;
+    const state = timed.getSnapshot();
+    assert.equal(state.status, "error");
+    assert.equal(state.errorKind, "network");
+    assert.equal(state.hasSession, false);
+    assert.match(state.error ?? "", /超时/);
+    assert.equal(state.notice, null);
+  } finally {
+    timed.dispose();
+    test.mock.timers.reset();
+  }
+});
+
+test("web downstream 401 rechecks credentialed me and keeps the account unless me is 401", async () => {
+  const cases: Array<{
+    name: string;
+    meRecheck: () => Response;
+    expectExpired: boolean;
+  }> = [
+    {
+      name: "me ok keeps account",
+      meRecheck: () =>
+        jsonResponse({
+          user: {
+            id: "u1",
+            email: "web@example.test",
+            created_at: "2026-01-01T00:00:00Z",
+          },
+          session: {
+            id: "s1",
+            kind: "session",
+            scopes: ["*"],
+            created_at: "2026-01-01T00:00:00Z",
+            expires_at: "2027-01-01T00:00:00Z",
+          },
+        }),
+      expectExpired: false,
+    },
+    {
+      name: "me 401 expires",
+      meRecheck: () =>
+        jsonResponse({ code: "unauthorized", message: "expired" }, 401),
+      expectExpired: true,
+    },
+    {
+      name: "me 503 keeps account",
+      meRecheck: () => jsonResponse({ code: "unavailable", message: "down" }, 503),
+      expectExpired: false,
+    },
+  ];
+
+  for (const scenario of cases) {
+    storage.clear();
+    const calls: RecordedCall[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const call: RecordedCall = {
+        url: String(input),
+        method: init?.method ?? "GET",
+        headers: headersRecord(init),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+        credentials: init?.credentials,
+      };
+      calls.push(call);
+      if (call.url === "/v1/auth/login" && call.method === "POST") {
+        return jsonResponse({
+          user: { id: "u1", email: "web@example.test", created_at: "2026-01-01T00:00:00Z" },
+          csrf_token: "csrf_test",
+        });
+      }
+      if (call.url === "/v1/keys" && call.method === "GET") {
+        return jsonResponse({ code: "unauthorized", message: "device list 401" }, 401);
+      }
+      if (call.url === "/v1/auth/me" && call.method === "GET") {
+        assert.equal(call.credentials, "include", scenario.name);
+        return scenario.meRecheck();
+      }
+      if (call.url === "/health") return jsonResponse({ ok: true });
+      if (call.url === "/v1/auth/logout") return jsonResponse({ ok: true });
+      return jsonResponse({ message: "unexpected" }, 500);
+    }) as typeof fetch;
+
+    const controller = new DesktopSessionController();
+    try {
+      const loginError = await controller.login("web@example.test", "password123");
+      assert.equal(loginError, null, scenario.name);
+      await flushTasks();
+      const state = controller.getSnapshot();
+      assert.equal(
+        calls.filter((call) => call.url === "/v1/auth/me").length,
+        1,
+        scenario.name,
+      );
+      assert.equal(
+        calls.filter((call) => call.url === "/v1/auth/logout").length,
+        0,
+        scenario.name,
+      );
+      if (scenario.expectExpired) {
+        assert.equal(state.status, "login", scenario.name);
+        assert.equal(state.hasSession, false, scenario.name);
+        assert.equal(state.user, null, scenario.name);
+        assert.match(state.notice ?? "", /登录已过期/, scenario.name);
+      } else {
+        assert.notEqual(state.status, "login", scenario.name);
+        assert.equal(state.hasSession, true, scenario.name);
+        assert.equal(state.user?.id, "u1", scenario.name);
+        assert.equal(state.errorKind, "keys", scenario.name);
+      }
+    } finally {
+      controller.dispose();
+    }
+  }
+});
+
+test("web listKeys malformed success keeps the account and never silently loads empty devices", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    if (url === "/v1/auth/login" && method === "POST") {
+      return jsonResponse({
+        user: { id: "u1", email: "web@example.test", created_at: "2026-01-01T00:00:00Z" },
+        csrf_token: "csrf_test",
+      });
+    }
+    if (url === "/v1/keys" && method === "GET") {
+      return jsonResponse({ keys: null });
+    }
+    if (url === "/health") return jsonResponse({ ok: true });
+    return jsonResponse({ message: "unexpected" }, 500);
+  }) as typeof fetch;
+  const controller = new DesktopSessionController();
+  try {
+    assert.equal(await controller.login("web@example.test", "password123"), null);
+    await flushTasks();
+    const state = controller.getSnapshot();
+    assert.equal(state.status, "error");
+    assert.equal(state.errorKind, "keys");
+    assert.equal(state.hasSession, true);
+    assert.equal(state.user?.id, "u1");
+    assert.deepEqual(state.keys, []);
+    assert.match(state.error ?? "", /无法获取账号设备列表/);
+    assert.equal(state.keysError, "Server 设备列表响应无效");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("a late web login success after logout cannot restore the account", async () => {
+  const loginResponse = deferredResponse();
+  let logoutCalls = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    if (url === "/v1/auth/login" && method === "POST") {
+      return loginResponse.promise;
+    }
+    if (url === "/v1/auth/logout" && method === "POST") {
+      logoutCalls += 1;
+      return jsonResponse({ ok: true });
+    }
+    if (url === "/v1/keys") return jsonResponse({ keys: [] });
+    if (url === "/health") return jsonResponse({ ok: true });
+    return jsonResponse({ message: "unexpected" }, 500);
+  }) as typeof fetch;
+
+  const controller = new DesktopSessionController();
+  try {
+    const pending = controller.login("web@example.test", "password123");
+    await flushTasks();
+    await controller.logout();
+    loginResponse.resolve(
+      jsonResponse({
+        user: { id: "u1", email: "web@example.test", created_at: "2026-01-01T00:00:00Z" },
+        csrf_token: "csrf_test",
+      }),
+    );
+    assert.equal(await pending, null);
+    const state = controller.getSnapshot();
+    assert.equal(state.status, "login");
+    assert.equal(state.hasSession, false);
+    assert.equal(state.user, null);
+    assert.equal(state.busy, false);
+    assert.ok(logoutCalls >= 1);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("web anonymous health 401 and real me success in either order keep the account", async () => {
+  for (const anonFirst of [true, false]) {
+    storage.clear();
+    setNodeConnection(null);
+    clearRelayAccess(false);
+    const anon = deferredResponse();
+    const realSecond = deferredResponse();
+    let realMeCalls = 0;
+    let logoutCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/v1/auth/me" && method === "GET") {
+        if (init?.credentials === "omit") return anon.promise;
+        realMeCalls += 1;
+        if (realMeCalls === 1) {
+          return jsonResponse({
+            user: { id: "u1", email: "web@example.test", created_at: "2026-01-01T00:00:00Z" },
+            session: {
+              id: "s1",
+              kind: "session",
+              scopes: ["*"],
+              created_at: "2026-01-01T00:00:00Z",
+              expires_at: "2027-01-01T00:00:00Z",
+            },
+          });
+        }
+        return realSecond.promise;
+      }
+      if (url === "/health") {
+        return jsonResponse({ code: "not_found", message: "no health route" }, 404);
+      }
+      if (url === "/v1/keys" && method === "GET") {
+        return jsonResponse({
+          keys: [claimedKey({ relay_status: "ready", relay_endpoint: TRUSTED_ORIGIN })],
+        });
+      }
+      if (url === "/v1/relay/sessions" && method === "POST") {
+        return jsonResponse({
+          id: "rl_1",
+          access_token: "xra_test",
+          expires_at: futureIso(),
+          renew_after: futureIso(),
+        });
+      }
+      if (url === `${TRUSTED_ORIGIN}/api/meta`) {
+        return jsonResponse({
+          harness_id: "h_remote",
+          protocol_version: 1,
+          capabilities: {},
+        });
+      }
+      if (url.startsWith("/v1/relay/sessions/") && method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      if (url === "/v1/auth/logout" && method === "POST") {
+        logoutCalls += 1;
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ message: "unexpected" }, 500);
+    }) as typeof fetch;
+
+    storage.set("xgrass.server_last_devices", JSON.stringify({ [lastDeviceKey("", "u1")]: "h_remote" }));
+    const controller = new DesktopSessionController();
+    try {
+      await controller.init();
+      await flushTasks();
+      const retry = controller.retryRestore();
+      await flushTasks();
+      const anon401 = jsonResponse({ code: "unauthorized", message: "missing credential" }, 401);
+      const realMe = jsonResponse({
+        user: { id: "u1", email: "web@example.test", created_at: "2026-01-01T00:00:00Z" },
+        session: {
+          id: "s1",
+          kind: "session",
+          scopes: ["*"],
+          created_at: "2026-01-01T00:00:00Z",
+          expires_at: "2027-01-01T00:00:00Z",
+        },
+      });
+      if (anonFirst) {
+        anon.resolve(anon401);
+        await flushTasks();
+        realSecond.resolve(realMe);
+      } else {
+        realSecond.resolve(realMe);
+        await flushTasks();
+        anon.resolve(anon401);
+      }
+      await retry;
+      await flushTasks();
+      const state = controller.getSnapshot();
+      assert.equal(state.user?.id, "u1", `anonFirst=${anonFirst}`);
+      assert.equal(state.hasSession, true, `anonFirst=${anonFirst}`);
+      assert.notEqual(state.status, "login", `anonFirst=${anonFirst}`);
+      assert.equal(logoutCalls, 0, `anonFirst=${anonFirst}`);
+      assert.ok(realMeCalls >= 2);
+    } finally {
+      controller.dispose();
+    }
+  }
+});
+
+test("web node 401 keeps the signed-in account and reports a device-level error", async () => {
+  const readyKey = claimedKey({ relay_status: "ready", relay_endpoint: TRUSTED_ORIGIN });
+  const calls: RecordedCall[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call: RecordedCall = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: headersRecord(init),
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      credentials: init?.credentials,
+    };
+    calls.push(call);
+    if (call.url === "/v1/auth/me" && call.method === "GET") return meOk();
+    if (call.url === "/health") return jsonResponse({ ok: true });
+    if (call.url === "/v1/keys" && call.method === "GET") {
+      return jsonResponse({ keys: [readyKey] });
+    }
+    if (call.url === "/v1/relay/sessions" && call.method === "POST") {
+      return jsonResponse({
+        id: "rl_1",
+        access_token: "xra_test",
+        expires_at: futureIso(),
+        renew_after: futureIso(),
+      });
+    }
+    if (call.url === `${TRUSTED_ORIGIN}/api/meta`) {
+      return jsonResponse({ code: "unauthorized", message: "key rejected" }, 401);
+    }
+    if (call.url === "/v1/auth/logout") return jsonResponse({ ok: true });
+    return jsonResponse({ message: "unexpected" }, 500);
+  }) as typeof fetch;
+
+  const controller = new DesktopSessionController();
+  try {
+    await controller.init();
+    assert.equal(controller.getSnapshot().user?.id, "u1");
+    const result = await controller.connectKey(readyKey);
+    assert.equal(result.ok, false);
+    const state = controller.getSnapshot();
+    assert.equal(state.errorKind, "target");
+    assert.equal(state.user?.id, "u1");
+    assert.equal(state.hasSession, true);
+    assert.notEqual(state.status, "login");
+    assert.match(state.error ?? "", /401|拒绝/);
+    assert.equal(calls.filter((call) => call.url === "/v1/auth/logout").length, 0);
+  } finally {
+    controller.dispose();
   }
 });

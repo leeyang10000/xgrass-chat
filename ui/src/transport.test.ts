@@ -260,7 +260,10 @@ test("structured and legacy errors, plus invalid JSON, surface clearly", async (
   );
   await assert.rejects(
     () => requestJson("/api/not-json"),
-    (error: unknown) => error instanceof HarnessError && error.code === "invalid_response",
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "invalid_json" &&
+      error.message === "节点返回了无效 JSON",
   );
 });
 
@@ -813,7 +816,7 @@ test("history validates its response contract and keeps valid empty lists", asyn
       return jsonResponse({ code: "not_found", message: "no route" }, 404);
     }
     const body = bodies.shift();
-    return new Response(body === "" ? "" : JSON.stringify(body), {
+    return new Response(typeof body === "string" ? body : JSON.stringify(body), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -825,23 +828,30 @@ test("history validates its response contract and keeps valid empty lists", asyn
   });
   assert.deepEqual(await transport.history(), { messages: [], schedules: [] });
 
-  const malformed: unknown[] = [
-    null,
-    "",
-    {},
-    { messages: null, schedules: [] },
-    { messages: [], schedules: null },
-    { messages: [], schedules: [], hasMore: "yes" },
-    { messages: [], schedules: [], beforeSeq: "7" },
+  const malformed: Array<{ body: unknown; code: string; message: RegExp }> = [
+    { body: null, code: "empty_response", message: /为空/ },
+    { body: "", code: "empty_response", message: /为空/ },
+    { body: "   ", code: "empty_response", message: /为空/ },
+    { body: 1, code: "invalid_response", message: /无效/ },
+    { body: [], code: "invalid_response", message: /无效/ },
+    { body: "{", code: "invalid_json", message: /无效 JSON/ },
+    { body: "<html>oops</html>", code: "invalid_json", message: /无效 JSON/ },
+    { body: {}, code: "invalid_response", message: /缺少 messages/ },
+    { body: { messages: null, schedules: [] }, code: "invalid_response", message: /缺少 messages/ },
+    { body: { messages: [], schedules: null }, code: "invalid_response", message: /缺少 schedules/ },
+    { body: { messages: [], schedules: [], hasMore: "yes" }, code: "invalid_response", message: /hasMore/ },
+    { body: { messages: [], schedules: [], beforeSeq: "7" }, code: "invalid_response", message: /beforeSeq/ },
   ];
-  for (const body of malformed) {
-    bodies.push(body);
+  for (const sample of malformed) {
+    bodies.push(sample.body);
     await assert.rejects(
       () => transport.history(),
-      (error: unknown) => {
-        const failure = error as { code?: string; status?: number };
-        return failure.code === "invalid_response" && failure.status === 200;
-      },
+      (error: unknown) =>
+        error instanceof HarnessError &&
+        error.code === sample.code &&
+        error.status === 200 &&
+        sample.message.test(error.message),
+      String(sample.body),
     );
   }
 });
@@ -868,6 +878,291 @@ test("history forwards AbortSignal cancellation to the node request", async () =
       error.aborted,
   );
   assert.equal(seenSignal?.aborted, true);
+});
+
+test("probeNodeMeta distinguishes read interruption, blank, syntax, shape, protocol and identity failures", async () => {
+  const origin = "http://127.0.0.1:4700";
+  const probe = (
+    expectedHarnessId?: string | null,
+    signal?: AbortSignal,
+  ) =>
+    transport.probeNodeMeta(
+      origin,
+      "xg_meta_probe",
+      signal,
+      undefined,
+      undefined,
+      expectedHarnessId,
+    );
+  const raw = (body: string, status = 200) =>
+    new Response(body, { status, headers: { "content-type": "application/json" } });
+  const expectCode = async (
+    response: Response | (() => Promise<Response>),
+    code: string,
+    message?: RegExp,
+  ) => {
+    restoreFetch?.();
+    installFetch(() =>
+      typeof response === "function" ? response() : response,
+    );
+    await assert.rejects(
+      () => probe(),
+      (error: unknown) =>
+        error instanceof HarnessError &&
+        error.code === code &&
+        (!message || message.test(error.message)),
+    );
+  };
+
+  // Successful status but the body stream is interrupted.
+  restoreFetch?.();
+  installFetch(
+    () =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw new Error("stream reset");
+        },
+      }) as unknown as Response,
+  );
+  await assert.rejects(
+    () => probe(),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "response_read_failed" &&
+      error.network === true &&
+      error.status === 200 &&
+      /读取节点 meta 响应失败/.test(error.message),
+  );
+
+  await expectCode(raw(""), "empty_response", /为空/);
+  await expectCode(raw("  \n\t "), "empty_response", /为空/);
+  await expectCode(raw("{"), "invalid_json", /不是有效 JSON/);
+  await expectCode(raw("<html>gateway</html>"), "invalid_json");
+  await expectCode(raw("1"), "invalid_meta", /不是 JSON 对象/);
+  await expectCode(raw("[1,2]"), "invalid_meta", /不是 JSON 对象/);
+  await expectCode(raw("null"), "invalid_meta", /不是 JSON 对象/);
+  await expectCode(raw('"text"'), "invalid_meta", /不是 JSON 对象/);
+  await expectCode(raw("{}"), "invalid_meta", /缺少 harness_id/);
+  await expectCode(
+    raw(JSON.stringify({ harness_id: "h_meta" })),
+    "invalid_meta",
+    /缺少 protocol_version/,
+  );
+  await expectCode(
+    raw(JSON.stringify({ harness_id: "h_meta", protocol_version: 1 })),
+    "invalid_meta",
+    /缺少 capabilities/,
+  );
+  await expectCode(
+    raw(
+      JSON.stringify({
+        harness_id: "h_meta",
+        protocol_version: 1,
+        capabilities: [],
+      }),
+    ),
+    "invalid_meta",
+    /缺少 capabilities/,
+  );
+  await expectCode(
+    raw(
+      JSON.stringify({
+        harness_id: "h_meta",
+        protocol_version: 1,
+        capabilities: { apps: "yes" },
+      }),
+    ),
+    "invalid_meta",
+    /capabilities\.apps/,
+  );
+  await expectCode(
+    raw(
+      JSON.stringify({
+        harness_id: "h_meta",
+        protocol_version: 2,
+        capabilities: { apps: true },
+      }),
+    ),
+    "protocol_mismatch",
+    /协议版本不兼容/,
+  );
+
+  // Syntax errors are described as syntax errors, never as truncation.
+  restoreFetch?.();
+  installFetch(() => raw('{"harness_id":"h_meta",'));
+  await assert.rejects(
+    () => probe(),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "invalid_json" &&
+      !/截断|truncat/i.test(error.message),
+  );
+
+  // Expected identity is checked during the same unified validation.
+  restoreFetch?.();
+  installFetch(() =>
+    raw(
+      JSON.stringify({
+        harness_id: "h_other",
+        protocol_version: 1,
+        capabilities: { apps: true },
+      }),
+    ),
+  );
+  await assert.rejects(
+    () => probe("h_expected"),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "identity_mismatch" &&
+      error.message.includes("身份不匹配"),
+  );
+
+  // A valid meta object succeeds and keeps its capabilities.
+  restoreFetch?.();
+  installFetch(() =>
+    raw(
+      JSON.stringify({
+        harness_id: "h_meta",
+        protocol_version: 1,
+        capabilities: { apps: true, cua: false },
+      }),
+    ),
+  );
+  const valid = await probe("h_meta");
+  assert.equal(valid.meta.harness_id, "h_meta");
+  assert.equal(valid.meta.capabilities.apps, true);
+  assert.equal(valid.metaUrl, `${origin}/api/meta`);
+
+  // Non-2xx auth semantics stay auth errors, not shape/network failures.
+  await expectCode(
+    raw(JSON.stringify({ code: "unauthorized", message: "bad key" }), 401),
+    "unauthorized",
+  );
+  restoreFetch?.();
+  installFetch(() =>
+    raw(JSON.stringify({ code: "unauthorized", message: "bad key" }), 401),
+  );
+  await assert.rejects(
+    () => probe(),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.status === 401 &&
+      error.network === false,
+  );
+  restoreFetch?.();
+  installFetch(() => raw("bad gateway", 502));
+  await assert.rejects(
+    () => probe(),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.status === 502 &&
+      error.code === "http_502",
+  );
+
+  // Abort before fetch and during body read both remain cancellation.
+  restoreFetch?.();
+  const abort = new AbortController();
+  abort.abort();
+  installFetch(() => raw("{}"));
+  await assert.rejects(
+    () => probe(undefined, abort.signal),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "aborted" &&
+      error.aborted === true,
+  );
+  restoreFetch?.();
+  const readAbort = new AbortController();
+  installFetch(
+    () =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          readAbort.abort();
+          throw new DOMException("aborted", "AbortError");
+        },
+      }) as unknown as Response,
+  );
+  await assert.rejects(
+    () => probe(undefined, readAbort.signal),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "aborted" &&
+      error.aborted === true,
+  );
+});
+
+test("chat meta validates the node contract without forbidding valid payloads", async () => {
+  const bodies: unknown[] = [
+    {
+      provider: "test",
+      model: "test",
+      workdir: "/tmp/work",
+      thinking: "off",
+      permission: "workspace-write",
+      schedules: 0,
+      harness_id: "h_chat_meta",
+      protocol_version: 1,
+      capabilities: { apps: true },
+      skills: [],
+    },
+  ];
+  let metaCalls = 0;
+  installFetch(() => {
+    metaCalls += 1;
+    if (metaCalls === 1) return jsonResponse(metaFor("h_chat_meta"));
+    const body = bodies.shift();
+    return new Response(typeof body === "string" ? body : JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4701",
+    token: "xg_chat_meta",
+    harnessId: "h_chat_meta",
+  });
+  const meta = await transport.meta();
+  assert.equal(meta.provider, "test");
+  assert.equal(meta.capabilities?.apps, true);
+
+  const malformed: Array<{ body: unknown; code: string; message: RegExp }> = [
+    { body: null, code: "empty_response", message: /为空/ },
+    { body: "", code: "empty_response", message: /为空/ },
+    { body: "   ", code: "empty_response", message: /为空/ },
+    { body: [], code: "invalid_response", message: /需要 JSON 对象/ },
+    { body: 1, code: "invalid_response", message: /需要 JSON 对象/ },
+    { body: "<html>oops</html>", code: "invalid_json", message: /无效 JSON/ },
+    { body: "{", code: "invalid_json", message: /无效 JSON/ },
+    { body: { provider: "test" }, code: "invalid_response", message: /缺少/ },
+    {
+      body: {
+        provider: "test",
+        model: "test",
+        workdir: "/tmp/work",
+        thinking: "off",
+        permission: "workspace-write",
+        schedules: "0",
+      },
+      code: "invalid_response",
+      message: /schedules/,
+    },
+  ];
+  for (const sample of malformed) {
+    bodies.push(sample.body);
+    await assert.rejects(
+      () => transport.meta(),
+      (error: unknown) =>
+        error instanceof HarnessError &&
+        error.code === sample.code &&
+        error.status === 200 &&
+        sample.message.test(error.message),
+      String(sample.body),
+    );
+  }
 });
 
 test("SSE reconnect wait is bounded and aborts a late history refresh callback", async () => {

@@ -331,22 +331,22 @@ pub async fn forward_http(
     let response_access = access;
     let response_wire_id = wire_request_id.clone();
     let response_task = tokio::spawn(async move {
+        // Only a matching `ResponseEnd` completes the body normally. Anything
+        // else after headers (including a bare upstream close, a cancel with
+        // no queued end frame, or a mismatched end frame) terminates the body
+        // with an error so the ingress client can never mistake a truncated
+        // response for a complete body. Already-queued frames still drain
+        // after cancel so a complete response is not lost.
         loop {
-            let next = tokio::select! {
-                biased;
-                _ = response_cancel.cancelled() => None,
-                _ = stream_cancel.cancelled() => None,
-                next = rx.recv() => next,
-            };
-            match next {
-                Some(DataEvent::Binary(bytes)) => {
+            match poll_body_event(&mut rx, &response_cancel, &stream_cancel).await {
+                BodyPoll::Event(DataEvent::Binary(bytes)) => {
                     if bytes.len() > HTTP_CHUNK_MAX {
-                        let _ = body_tx
-                            .send(Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "relay chunk too large",
-                            )))
-                            .await;
+                        send_body_error(
+                            &body_tx,
+                            std::io::ErrorKind::InvalidData,
+                            "relay chunk too large",
+                        )
+                        .await;
                         break;
                     }
                     let len = bytes.len() as u64;
@@ -355,33 +355,59 @@ pub async fn forward_http(
                     }
                     response_usage.download.fetch_add(len, Ordering::Relaxed);
                 }
-                Some(DataEvent::Text(message)) => match message {
-                    DataMessage::ResponseEnd { request_id } => {
-                        if request_id == response_wire_id {
-                            break;
-                        }
-                        let _ = body_tx
-                            .send(Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "mismatched relay response end",
-                            )))
-                            .await;
-                        break;
-                    }
-                    DataMessage::Error { .. } | DataMessage::Cancel { .. } => {
-                        // Headers were already delivered: abort the body
-                        // stream directly instead of appending an error body.
-                        let _ = body_tx
-                            .send(Err(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "relay stream aborted",
-                            )))
-                            .await;
-                        break;
-                    }
-                    _ => break,
-                },
-                Some(DataEvent::Closed) | None => break,
+                BodyPoll::Event(DataEvent::Text(DataMessage::ResponseEnd { request_id }))
+                    if request_id == response_wire_id =>
+                {
+                    break;
+                }
+                BodyPoll::Event(DataEvent::Text(DataMessage::ResponseEnd { .. })) => {
+                    send_body_error(
+                        &body_tx,
+                        std::io::ErrorKind::InvalidData,
+                        "mismatched relay response end",
+                    )
+                    .await;
+                    break;
+                }
+                BodyPoll::Event(DataEvent::Text(DataMessage::Error { .. }))
+                | BodyPoll::Event(DataEvent::Text(DataMessage::Cancel { .. })) => {
+                    // Headers were already delivered: abort the body stream
+                    // directly instead of appending an error body.
+                    send_body_error(
+                        &body_tx,
+                        std::io::ErrorKind::BrokenPipe,
+                        "relay stream aborted",
+                    )
+                    .await;
+                    break;
+                }
+                BodyPoll::Event(DataEvent::Text(_)) => {
+                    send_body_error(
+                        &body_tx,
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected relay response frame",
+                    )
+                    .await;
+                    break;
+                }
+                BodyPoll::Event(DataEvent::Closed) | BodyPoll::Disconnected => {
+                    send_body_error(
+                        &body_tx,
+                        std::io::ErrorKind::UnexpectedEof,
+                        "relay stream closed before response end",
+                    )
+                    .await;
+                    break;
+                }
+                BodyPoll::Cancelled => {
+                    send_body_error(
+                        &body_tx,
+                        std::io::ErrorKind::Interrupted,
+                        "relay stream cancelled before response end",
+                    )
+                    .await;
+                    break;
+                }
             }
         }
         response_cancel.cancel();
@@ -447,6 +473,47 @@ fn finish_upload(usage: Arc<UsageAccum>, _id: &str, sent: u64) {
     usage.upload.store(sent, Ordering::Relaxed);
 }
 
+enum BodyPoll {
+    Event(DataEvent),
+    Cancelled,
+    Disconnected,
+}
+
+fn try_queued_or_cancel(rx: &mut mpsc::Receiver<DataEvent>) -> BodyPoll {
+    match rx.try_recv() {
+        Ok(event) => BodyPoll::Event(event),
+        Err(mpsc::error::TryRecvError::Empty) => BodyPoll::Cancelled,
+        Err(mpsc::error::TryRecvError::Disconnected) => BodyPoll::Disconnected,
+    }
+}
+
+/// Prefer already-queued frames over cancel so a complete response is not
+/// dropped when the upstream closes. Cancel with an empty queue stops
+/// promptly instead of waiting for a future frame.
+async fn poll_body_event(
+    rx: &mut mpsc::Receiver<DataEvent>,
+    cancel_a: &CancellationToken,
+    cancel_b: &CancellationToken,
+) -> BodyPoll {
+    tokio::select! {
+        biased;
+        _ = cancel_a.cancelled() => try_queued_or_cancel(rx),
+        _ = cancel_b.cancelled() => try_queued_or_cancel(rx),
+        event = rx.recv() => match event {
+            Some(event) => BodyPoll::Event(event),
+            None => BodyPoll::Disconnected,
+        },
+    }
+}
+
+async fn send_body_error(
+    body_tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    kind: std::io::ErrorKind,
+    message: &'static str,
+) {
+    let _ = body_tx.send(Err(std::io::Error::new(kind, message))).await;
+}
+
 async fn collect_apps_open(
     registry: Arc<RelayRegistry>,
     active: ActiveStream,
@@ -464,7 +531,13 @@ async fn collect_apps_open(
     loop {
         let next = tokio::select! {
             biased;
-            _ = active.cancel.cancelled() => return Err((StatusCode::BAD_GATEWAY, ErrorCode::Cancelled)),
+            _ = active.cancel.cancelled() => match try_queued_or_cancel(&mut rx) {
+                BodyPoll::Event(event) => Some(event),
+                BodyPoll::Cancelled => return Err((StatusCode::BAD_GATEWAY, ErrorCode::Cancelled)),
+                BodyPoll::Disconnected => {
+                    return Err((StatusCode::BAD_GATEWAY, ErrorCode::UpstreamFailed))
+                }
+            },
             next = tokio::time::timeout(Duration::from_secs(15), rx.recv()) => match next {
                 Ok(next) => next,
                 Err(_) => return Err((StatusCode::GATEWAY_TIMEOUT, ErrorCode::Timeout)),
@@ -605,6 +678,460 @@ pub fn path_prefix_from_app_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::access::AccessContext;
+    use crate::relay::config::RelayConfig;
+    use crate::relay::registry::{DataEvent, DataLink, DataWire, RelayRegistry};
+    use crate::relay::usage::UsageMeter;
+    use tokio::sync::mpsc;
+
+    fn test_config() -> RelayConfig {
+        RelayConfig {
+            enabled: true,
+            pilot_nodes: Vec::new(),
+            node_domain_suffix: "nodes.example.com".to_string(),
+            web_origin: "https://chat.example.com".to_string(),
+            ingress_bind: "127.0.0.1:0".parse().unwrap(),
+            trusted_ingress_cidrs: vec!["127.0.0.1/32".into()],
+            max_active_per_node: 32,
+            max_long_per_node: 16,
+            reserved_short_slots: 4,
+            max_pending_per_node: 16,
+            max_active_global: 256,
+            max_pending_global: 128,
+            open_timeout_ms: 1_000,
+            first_response_ms: 30_000,
+            heartbeat_ms: 15_000,
+            heartbeat_timeout_ms: 45_000,
+            policy_revalidate_secs: 5,
+            access_ttl_secs: 300,
+            access_renew_after_secs: 240,
+            usage_flush_secs: 10,
+            usage_retention_days: 400,
+            audit_retention_days: 365,
+        }
+    }
+
+    struct Rig {
+        registry: Arc<RelayRegistry>,
+        access: AccessContext,
+        peer_rx: mpsc::Receiver<DataWire>,
+        peer_tx: mpsc::Sender<DataEvent>,
+        link_tx: mpsc::Sender<DataWire>,
+        link_rx: mpsc::Receiver<DataEvent>,
+        link_cancel: CancellationToken,
+        active_cancel: CancellationToken,
+        request_id: String,
+    }
+
+    fn rig(rx_capacity: usize) -> Rig {
+        let registry = RelayRegistry::new(test_config(), Arc::new(UsageMeter::new()));
+        let (link_tx, peer_rx) = mpsc::channel::<DataWire>(16);
+        let (peer_tx, link_rx) = mpsc::channel::<DataEvent>(rx_capacity);
+        let request_id = "req_stream_test".to_string();
+        let access = AccessContext {
+            access_id: "acc_test".to_string(),
+            user_id: "user_test".to_string(),
+            client_id: "client_test".to_string(),
+            login_session_id: "login_test".to_string(),
+            harness_id: "h_test".to_string(),
+            key_id: "key_test".to_string(),
+            owner_account_id: "owner_test".to_string(),
+            origin: "https://nodes.example.com/n/xgrass-test".to_string(),
+            cancel: CancellationToken::new(),
+        };
+        Rig {
+            registry,
+            access,
+            peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel: CancellationToken::new(),
+            active_cancel: CancellationToken::new(),
+            request_id,
+        }
+    }
+
+    fn head(id: &str) -> DataEvent {
+        DataEvent::Text(DataMessage::ResponseHead {
+            request_id: id.to_string(),
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+        })
+    }
+
+    fn end(id: &str) -> DataEvent {
+        DataEvent::Text(DataMessage::ResponseEnd {
+            request_id: id.to_string(),
+        })
+    }
+
+    fn chunk(bytes: &[u8]) -> DataEvent {
+        DataEvent::Binary(Bytes::copy_from_slice(bytes))
+    }
+
+    async fn forward_with(
+        rig: Rig,
+        events: Vec<DataEvent>,
+        body: Body,
+    ) -> Result<RelayHttpResult, (StatusCode, ErrorCode)> {
+        let Rig {
+            registry,
+            access,
+            peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel,
+            active_cancel,
+            request_id,
+        } = rig;
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: link_cancel,
+        };
+        for event in events {
+            peer_tx.send(event).await.expect("queue relay event");
+        }
+        drop(peer_tx);
+        let request = RelayHttpRequest {
+            access,
+            request_id,
+            harness_id: "h_test".to_string(),
+            method: "GET".to_string(),
+            path_and_query: "/api/meta".to_string(),
+            headers: vec![("accept".into(), "application/json".into())],
+            long_stream: false,
+            body,
+        };
+        let result = forward_http(
+            registry,
+            link,
+            ActiveStream::for_test(active_cancel),
+            request,
+            ResponseIntercept::None,
+        )
+        .await;
+        drop(peer_rx);
+        result
+    }
+
+    #[tokio::test]
+    async fn queued_body_and_end_drain_after_upstream_close_before_consumer_runs() {
+        let rig = rig(16);
+        let id = rig.request_id.clone();
+        let events = vec![
+            head(&id),
+            chunk(b"first-"),
+            chunk(b"second-"),
+            chunk(b"third"),
+            end(&id),
+            DataEvent::Closed,
+        ];
+        let result = forward_with(rig, events, Body::empty())
+            .await
+            .expect("headers should arrive");
+        assert_eq!(result.response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(result.response.into_body(), 1024)
+            .await
+            .expect("body should complete");
+        assert_eq!(bytes.as_ref(), b"first-second-third");
+        assert_eq!(result.usage.download.load(Ordering::Relaxed), 18);
+    }
+
+    #[tokio::test]
+    async fn queued_body_and_end_drain_even_if_link_cancel_already_fired() {
+        let Rig {
+            registry,
+            access,
+            peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel,
+            active_cancel,
+            request_id,
+        } = rig(16);
+        let id = request_id.clone();
+        peer_tx.send(head(&id)).await.expect("queue head");
+        peer_tx.send(chunk(b"abc")).await.expect("queue first chunk");
+        peer_tx.send(chunk(b"def")).await.expect("queue second chunk");
+        peer_tx.send(end(&id)).await.expect("queue end");
+        link_cancel.cancel();
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: link_cancel,
+        };
+        let request = RelayHttpRequest {
+            access,
+            request_id,
+            harness_id: "h_test".to_string(),
+            method: "GET".to_string(),
+            path_and_query: "/api/meta".to_string(),
+            headers: vec![("accept".into(), "application/json".into())],
+            long_stream: false,
+            body: Body::empty(),
+        };
+        let result = forward_http(
+            registry,
+            link,
+            ActiveStream::for_test(active_cancel),
+            request,
+            ResponseIntercept::None,
+        )
+        .await
+        .expect("headers should arrive");
+        let bytes = axum::body::to_bytes(result.response.into_body(), 1024)
+            .await
+            .expect("queued complete body must survive a pre-signalled cancel");
+        assert_eq!(bytes.as_ref(), b"abcdef");
+        drop(peer_rx);
+        drop(peer_tx);
+    }
+
+    #[tokio::test]
+    async fn link_cancel_after_headers_without_end_fails_the_body() {
+        let Rig {
+            registry,
+            access,
+            peer_rx: _peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel,
+            active_cancel,
+            request_id,
+        } = rig(8);
+        let id = request_id.clone();
+        peer_tx.send(head(&id)).await.expect("queue head");
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: link_cancel.clone(),
+        };
+        let request = RelayHttpRequest {
+            access,
+            request_id,
+            harness_id: "h_test".to_string(),
+            method: "GET".to_string(),
+            path_and_query: "/api/events".to_string(),
+            headers: Vec::new(),
+            long_stream: true,
+            body: Body::empty(),
+        };
+        let result = forward_http(
+            registry,
+            link,
+            ActiveStream::for_test(active_cancel),
+            request,
+            ResponseIntercept::None,
+        )
+        .await
+        .expect("headers should arrive");
+        link_cancel.cancel();
+        let body = tokio::time::timeout(
+            Duration::from_secs(1),
+            axum::body::to_bytes(result.response.into_body(), 1024),
+        )
+        .await
+        .expect("cancel must stop the body promptly");
+        assert!(
+            body.is_err(),
+            "cancel after headers without ResponseEnd must fail the body"
+        );
+        drop(peer_tx);
+    }
+
+    #[tokio::test]
+    async fn missing_end_frame_after_headers_is_a_body_error_not_normal_eof() {
+        let rig = rig(8);
+        let id = rig.request_id.clone();
+        let events = vec![head(&id), chunk(b"partial"), DataEvent::Closed];
+        let result = forward_with(rig, events, Body::empty())
+            .await
+            .expect("headers were already delivered");
+        let body = axum::body::to_bytes(result.response.into_body(), 1024).await;
+        assert!(body.is_err(), "missing ResponseEnd must fail the body");
+    }
+
+    #[tokio::test]
+    async fn mismatched_or_error_frames_fail_the_body_without_appending_json() {
+        for events in [
+            vec![
+                head("req_stream_test"),
+                chunk(b"abc"),
+                end("req_someone_else"),
+            ],
+            vec![
+                head("req_stream_test"),
+                chunk(b"abc"),
+                DataEvent::Text(DataMessage::Error {
+                    request_id: Some("req_stream_test".to_string()),
+                    code: ErrorCode::UpstreamFailed,
+                }),
+            ],
+            vec![
+                head("req_stream_test"),
+                chunk(b"abc"),
+                DataEvent::Text(DataMessage::Cancel {
+                    request_id: "req_stream_test".to_string(),
+                }),
+            ],
+        ] {
+            let rig = rig(8);
+            assert_eq!(rig.request_id, "req_stream_test");
+            let result = forward_with(rig, events, Body::empty())
+                .await
+                .expect("headers were already delivered");
+            let body = axum::body::to_bytes(result.response.into_body(), 1024).await;
+            assert!(body.is_err(), "invalid end frame must fail the body");
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_close_before_headers_returns_gateway_error() {
+        let rig = rig(4);
+        let result = forward_with(rig, vec![DataEvent::Closed], Body::empty()).await;
+        match result {
+            Err((status, code)) => {
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert_eq!(code, ErrorCode::UpstreamFailed);
+            }
+            Ok(_) => panic!("close before response head must not return a response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_backpressure_preserves_order_without_dropping_bytes() {
+        let Rig {
+            registry,
+            access,
+            peer_rx: _peer_rx,
+            peer_tx,
+            link_tx,
+            link_rx,
+            link_cancel,
+            active_cancel,
+            request_id,
+        } = rig(2);
+        peer_tx
+            .send(head(&request_id))
+            .await
+            .expect("queue head");
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: link_cancel.clone(),
+        };
+        let request = RelayHttpRequest {
+            access,
+            request_id: request_id.clone(),
+            harness_id: "h_test".to_string(),
+            method: "GET".to_string(),
+            path_and_query: "/api/events".to_string(),
+            headers: Vec::new(),
+            long_stream: true,
+            body: Body::empty(),
+        };
+        let result = forward_http(
+            registry,
+            link,
+            ActiveStream::for_test(active_cancel),
+            request,
+            ResponseIntercept::None,
+        )
+        .await
+        .expect("headers should arrive");
+        // Nothing polls the spawned response task yet on this single-threaded
+        // runtime, so the bounded rx queue must now be observably full.
+        let first = chunk(b"a");
+        let second = chunk(b"b");
+        peer_tx.try_send(first).expect("first slot");
+        peer_tx.try_send(second).expect("second slot");
+        let third = chunk(b"c");
+        let full = peer_tx.try_send(third);
+        let third = match full {
+            Err(mpsc::error::TrySendError::Full(event)) => event,
+            Err(mpsc::error::TrySendError::Closed(_)) => panic!("relay receive queue closed"),
+            Ok(()) => panic!("bounded relay queue should be full"),
+        };
+        let end_event = end(&request_id);
+        let producer = tokio::spawn(async move {
+            peer_tx.send(third).await.expect("send third");
+            peer_tx.send(chunk(b"d")).await.expect("send fourth");
+            peer_tx.send(end_event).await.expect("send end");
+            drop(peer_tx);
+        });
+        let body = axum::body::to_bytes(result.response.into_body(), 1024)
+            .await
+            .expect("all queued bytes should arrive");
+        assert_eq!(body.as_ref(), b"abcd");
+        producer.await.expect("producer task");
+    }
+
+    #[tokio::test]
+    async fn dropping_downstream_body_cancels_active_stream_promptly() {
+        let rig = rig(8);
+        let id = rig.request_id.clone();
+        let link_cancel = rig.link_cancel.clone();
+        let head_event = head(&id);
+        // Queue only headers so the response starts and the body remains open.
+        rig.peer_tx.send(head_event).await.expect("queue head");
+        let link = DataLink {
+            tx: rig.link_tx,
+            rx: rig.link_rx,
+            cancel: rig.link_cancel,
+        };
+        let request = RelayHttpRequest {
+            access: rig.access,
+            request_id: id,
+            harness_id: "h_test".to_string(),
+            method: "GET".to_string(),
+            path_and_query: "/api/events".to_string(),
+            headers: Vec::new(),
+            long_stream: true,
+            body: Body::empty(),
+        };
+        let result = forward_http(
+            rig.registry,
+            link,
+            ActiveStream::for_test(rig.active_cancel),
+            request,
+            ResponseIntercept::None,
+        )
+        .await
+        .expect("headers should arrive");
+        drop(result.response);
+        assert!(link_cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn upload_task_stops_and_is_released_when_upstream_response_ends() {
+        let rig = rig(8);
+        let id = rig.request_id.clone();
+        let events = vec![head(&id), end(&id)];
+        let pending_body = Body::from_stream(futures::stream::pending::<
+            Result<Bytes, std::io::Error>,
+        >());
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            forward_with(rig, events, pending_body),
+        )
+        .await
+        .expect("forward_http should not wait for a never-ending upload")
+        .expect("headers should arrive");
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(result.response.into_body(), 1024),
+        )
+        .await
+        .expect("body completion should join the cancelled upload task")
+        .expect("body should complete");
+        assert!(bytes.is_empty());
+        assert_eq!(result.usage.requests.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn strip_stream_framing_headers_drops_length_and_hop_by_hop() {

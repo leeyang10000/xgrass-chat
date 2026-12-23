@@ -755,13 +755,21 @@ pub async fn lan_probe(origin: String, token: String, ca_pem: Option<String>) ->
         Ok(response) => {
             let status = response.status().as_u16();
             let ok = response.status().is_success();
-            let body = response.text().await.unwrap_or_default();
-            LanProbeResult {
-                ok,
-                status,
-                body,
-                kind: if ok { "ok".into() } else { "http".into() },
-                message: String::new(),
+            match response.text().await {
+                Ok(body) => LanProbeResult {
+                    ok,
+                    status,
+                    body,
+                    kind: if ok { "ok".into() } else { "http".into() },
+                    message: String::new(),
+                },
+                Err(error) => LanProbeResult {
+                    ok: false,
+                    status,
+                    body: String::new(),
+                    kind: "read_failed".into(),
+                    message: error_chain(&error),
+                },
             }
         }
         Err(error) => {

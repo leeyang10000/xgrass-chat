@@ -26,6 +26,12 @@ const BASE_META = {
   harness_id: "h_test",
   protocol_version: 1,
   capabilities: { apps: true, apps_remote: true },
+  provider: "test",
+  model: "test",
+  workdir: "/tmp/work",
+  thinking: "off",
+  permission: "workspace-write",
+  schedules: 0,
 } as Meta;
 
 function deferred<T>() {
@@ -832,5 +838,194 @@ test("Failed to fetch network errors retry; a late result after logout is droppe
     harness.subscriptions[0]?.options?.reconnectRefreshTimeoutMs,
     5000,
   );
+  harness.controller.stop();
+});
+
+test("malformed history/apps/meta payloads are terminal and recover on manual retry", async () => {
+  const harness = createHarness({
+    history: async () => ({}) as HistoryPayload,
+    apps: async () => ({}) as AppListPayload,
+    meta: async () => ({}) as Meta,
+  });
+  harness.controller.start(1);
+  await flushMicrotasks();
+  assert.equal(harness.historyCalls, 1);
+  assert.equal(harness.appsCalls, 1);
+  assert.equal(harness.metaCalls, 1);
+  assert.equal(harness.historyPayloads.length, 0);
+  assert.equal(harness.appsPayloads.length, 0);
+  assert.equal(harness.metaPayloads.length, 0);
+  assert.deepEqual(harness.lastHistoryState, {
+    loading: false,
+    loaded: false,
+    error: "对话历史响应缺少 messages 列表",
+  });
+  assert.deepEqual(harness.lastAppsState, {
+    loading: false,
+    loaded: false,
+    error: "应用列表响应缺少 apps 列表",
+  });
+  assert.equal(harness.subscribeCalls, 0);
+  assert.equal(harness.timers.pending, 0);
+  assert.equal(harness.historyFailures.length, 1);
+  assert.equal(harness.appsFailures.length, 1);
+
+  await assert.rejects(
+    () => harness.controller.requestMeta(),
+    (error: unknown) =>
+      error instanceof HarnessError &&
+      error.code === "invalid_response" &&
+      error.status === 200,
+  );
+  assert.equal(harness.metaCalls, 2);
+
+  harness.setHistoryHandler(async () => EMPTY_HISTORY);
+  harness.setAppsHandler(async () => EMPTY_APPS);
+  await harness.controller.retryHistory();
+  await harness.controller.reloadApps();
+  await flushMicrotasks();
+  assert.equal(harness.historyCalls, 2);
+  assert.equal(harness.appsCalls, 2);
+  assert.deepEqual(harness.historyPayloads[0], EMPTY_HISTORY);
+  assert.deepEqual(harness.appsPayloads[0], EMPTY_APPS);
+  assert.deepEqual(harness.lastHistoryState, {
+    loading: false,
+    loaded: true,
+    error: null,
+  });
+  assert.deepEqual(harness.lastAppsState, {
+    loading: false,
+    loaded: true,
+    error: null,
+  });
+  assert.equal(harness.subscribeCalls, 1);
+  harness.controller.stop();
+});
+
+test("structural refresh failures keep existing history and apps data", async () => {
+  const harness = createHarness();
+  harness.controller.start(1);
+  await flushMicrotasks();
+  assert.equal(harness.historyPayloads.length, 1);
+  assert.equal(harness.appsPayloads.length, 1);
+  assert.equal(harness.lastHistoryState.loaded, true);
+  assert.equal(harness.lastAppsState.loaded, true);
+
+  harness.setHistoryHandler(async () => ({ messages: null }) as unknown as HistoryPayload);
+  harness.setAppsHandler(async () => ({ apps: "nope" }) as unknown as AppListPayload);
+  const historyRefresh = harness.controller.retryHistory();
+  const appsRefresh = harness.controller.reloadApps();
+  await Promise.all([historyRefresh, appsRefresh]);
+  await flushMicrotasks();
+  assert.equal(harness.historyCalls, 2);
+  assert.equal(harness.appsCalls, 2);
+  assert.equal(harness.historyPayloads.length, 1);
+  assert.equal(harness.appsPayloads.length, 1);
+  assert.deepEqual(harness.lastHistoryState, {
+    loading: false,
+    loaded: true,
+    error: "对话历史响应缺少 messages 列表",
+  });
+  assert.deepEqual(harness.lastAppsState, {
+    loading: false,
+    loaded: true,
+    error: "应用列表响应缺少 apps 列表",
+  });
+  await harness.timers.advance(5000);
+  assert.equal(harness.historyCalls, 2);
+  assert.equal(harness.appsCalls, 2);
+
+  harness.setHistoryHandler(async () => EMPTY_HISTORY);
+  harness.setAppsHandler(async () => EMPTY_APPS);
+  await harness.controller.retryHistory();
+  await harness.controller.reloadApps();
+  await flushMicrotasks();
+  assert.equal(harness.historyPayloads.length, 2);
+  assert.equal(harness.appsPayloads.length, 2);
+  assert.deepEqual(harness.lastHistoryState, {
+    loading: false,
+    loaded: true,
+    error: null,
+  });
+  assert.deepEqual(harness.lastAppsState, {
+    loading: false,
+    loaded: true,
+    error: null,
+  });
+  assert.equal(harness.subscribeCalls, 1);
+  harness.controller.stop();
+});
+
+test("malformed response classifications are not retried while read failures are", async () => {
+  for (const failure of [
+    new HarnessError("empty", { status: 200, code: "empty_response" }),
+    new HarnessError("syntax", { status: 200, code: "invalid_json" }),
+    new HarnessError("shape", { status: 200, code: "invalid_meta" }),
+    new HarnessError("history shape", { status: 200, code: "invalid_response" }),
+  ]) {
+    assert.equal(isRetryableLoadError(failure), false, failure.code);
+  }
+  const readFailure = new HarnessError("read interrupted", {
+    status: 200,
+    code: "response_read_failed",
+    network: true,
+  });
+  assert.equal(isRetryableLoadError(readFailure), true);
+  assert.equal(
+    isRetryableLoadError(
+      new HarnessError("invalid meta syntax", { status: 200, code: "invalid_json" }),
+    ),
+    false,
+  );
+});
+
+test("superseded cancelled history/apps loads do not report errors", async () => {
+  const harness = createHarness({
+    history: (signal, call) => {
+      if (call === 1) {
+        return new Promise<HistoryPayload>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve(EMPTY_HISTORY);
+    },
+    apps: (signal, call) => {
+      if (call === 1) {
+        return new Promise<AppListPayload>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            reject(new HarnessError("请求已取消", { code: "aborted", aborted: true }));
+          });
+        });
+      }
+      return Promise.resolve(EMPTY_APPS);
+    },
+  });
+  harness.controller.start(1);
+  await flushMicrotasks();
+  assert.equal(harness.historyCalls, 1);
+  assert.equal(harness.appsCalls, 1);
+  const historyRetry = harness.controller.retryHistory();
+  const appsRetry = harness.controller.reloadApps();
+  await Promise.all([historyRetry, appsRetry]);
+  await flushMicrotasks();
+  assert.equal(harness.historyCalls, 2);
+  assert.equal(harness.appsCalls, 2);
+  assert.equal(harness.historyFailures.length, 0);
+  assert.equal(harness.appsFailures.length, 0);
+  assert.deepEqual(harness.lastHistoryState, {
+    loading: false,
+    loaded: true,
+    error: null,
+  });
+  assert.deepEqual(harness.lastAppsState, {
+    loading: false,
+    loaded: true,
+    error: null,
+  });
+  assert.equal(harness.historyPayloads.length, 1);
+  assert.equal(harness.appsPayloads.length, 1);
+  assert.equal(harness.subscribeCalls, 1);
   harness.controller.stop();
 });

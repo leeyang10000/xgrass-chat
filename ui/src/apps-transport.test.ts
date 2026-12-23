@@ -226,15 +226,17 @@ test("appsList accepts valid empty lists and rejects malformed 200 payloads", as
   const appsBodies: unknown[] = [
     { apps: [], diagnostics: [] },
     { apps: [] },
-    null,
-    "",
-    {},
-    { apps: null },
-    { apps: "nope" },
-    { apps: [], diagnostics: "nope" },
+  ];
+  const malformed: Array<{ body: unknown; code: string; message: RegExp }> = [
+    { body: null, code: "empty_response", message: /为空/ },
+    { body: "", code: "empty_response", message: /为空/ },
+    { body: {}, code: "invalid_response", message: /缺少 apps/ },
+    { body: { apps: null }, code: "invalid_response", message: /缺少 apps/ },
+    { body: { apps: "nope" }, code: "invalid_response", message: /缺少 apps/ },
+    { body: { apps: [], diagnostics: "nope" }, code: "invalid_response", message: /diagnostics/ },
   ];
   const responseFor = (body: unknown): Response =>
-    new Response(body === "" ? "" : JSON.stringify(body), {
+    new Response(typeof body === "string" ? body : JSON.stringify(body), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -261,13 +263,19 @@ test("appsList accepts valid empty lists and rejects malformed 200 payloads", as
     });
     assert.deepEqual(await transport.appsList(), { apps: [], diagnostics: [] });
     assert.deepEqual(await transport.appsList(), { apps: [], diagnostics: [] });
-    for (let index = 0; index < 6; index += 1) {
+    for (const sample of malformed) {
+      appsBodies.push(sample.body);
       await assert.rejects(
         () => transport.appsList(),
         (error: unknown) => {
-          const failure = error as { code?: string; status?: number };
-          return failure.code === "invalid_response" && failure.status === 200;
+          const failure = error as { code?: string; status?: number; message?: string };
+          return (
+            failure.code === sample.code &&
+            failure.status === 200 &&
+            sample.message.test(failure.message ?? "")
+          );
         },
+        String(sample.body),
       );
     }
   } finally {

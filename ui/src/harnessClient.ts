@@ -8,7 +8,20 @@
  * - SSE is consumed with fetch + ReadableStream so the Authorization header can
  *   be attached (native EventSource cannot send headers).
  */
-import type { ChatEvent } from "./types";
+import type {
+  AppListPayload,
+  ChatEvent,
+  HistoryPayload,
+  Meta,
+} from "./types";
+import { normalizeAppListPayload } from "./apps.ts";
+import {
+  diagRequest,
+  jsonTopType,
+  utf8ByteLength,
+  type DiagJsonTopType,
+  type DiagReadResult,
+} from "./sessionDiagnostics.ts";
 import * as desktop from "./desktopBridge.ts";
 import {
   addGenerationListener,
@@ -599,15 +612,167 @@ export async function nodeFetch(
   return response;
 }
 
-export async function readJsonResponse<T>(response: Response): Promise<T> {
-  const text = await response.text();
-  if (!text) return null as T;
+function invalidNodeResponse(message: string): HarnessError {
+  return new HarnessError(message, {
+    status: 200,
+    code: "invalid_response",
+  });
+}
+
+function emptyNodeResponse(message: string): HarnessError {
+  return new HarnessError(message, {
+    status: 200,
+    code: "empty_response",
+  });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireJsonObject(
+  raw: unknown,
+  emptyMessage: string,
+  invalidMessage: string,
+): Record<string, unknown> {
+  if (raw == null) throw emptyNodeResponse(emptyMessage);
+  if (!isPlainObject(raw)) throw invalidNodeResponse(invalidMessage);
+  return raw;
+}
+
+/** Validate the chat `/api/meta` response against the Node meta contract. */
+export function validateChatMetaPayload(raw: unknown): Meta {
+  const payload = requireJsonObject(
+    raw,
+    "聊天 meta 响应为空",
+    "聊天 meta 响应无效：需要 JSON 对象",
+  );
+  for (const field of ["provider", "model", "workdir", "thinking", "permission"]) {
+    if (typeof payload[field] !== "string") {
+      throw invalidNodeResponse(`聊天 meta 响应缺少 ${field}`);
+    }
+  }
+  if (typeof payload.schedules !== "number" || !Number.isFinite(payload.schedules)) {
+    throw invalidNodeResponse("聊天 meta 响应的 schedules 无效");
+  }
+  if (payload.harness_id !== undefined && typeof payload.harness_id !== "string") {
+    throw invalidNodeResponse("聊天 meta 响应的 harness_id 无效");
+  }
+  if (
+    payload.protocol_version !== undefined &&
+    (typeof payload.protocol_version !== "number" ||
+      !Number.isFinite(payload.protocol_version))
+  ) {
+    throw invalidNodeResponse("聊天 meta 响应的 protocol_version 无效");
+  }
+  if (
+    payload.capabilities !== undefined &&
+    (!isPlainObject(payload.capabilities) ||
+      Object.values(payload.capabilities).some((value) => typeof value !== "boolean"))
+  ) {
+    throw invalidNodeResponse("聊天 meta 响应的 capabilities 无效");
+  }
+  return payload as unknown as Meta;
+}
+
+/** Validate a chat `/api/history` payload while keeping legal empty lists. */
+export function validateHistoryPayload(
+  raw: unknown,
+  options: { requireSchedules: boolean },
+): HistoryPayload {
+  const payload = requireJsonObject(
+    raw,
+    "对话历史响应为空",
+    "对话历史响应无效",
+  );
+  if (!Array.isArray(payload.messages)) {
+    throw invalidNodeResponse("对话历史响应缺少 messages 列表");
+  }
+  if (options.requireSchedules && !Array.isArray(payload.schedules)) {
+    throw invalidNodeResponse("对话历史响应缺少 schedules 列表");
+  }
+  if (payload.hasMore !== undefined && typeof payload.hasMore !== "boolean") {
+    throw invalidNodeResponse("对话历史响应的 hasMore 无效");
+  }
+  if (
+    payload.beforeSeq !== undefined &&
+    payload.beforeSeq !== null &&
+    typeof payload.beforeSeq !== "number"
+  ) {
+    throw invalidNodeResponse("对话历史响应的 beforeSeq 无效");
+  }
+  return payload as unknown as HistoryPayload;
+}
+
+/** Validate a chat `/api/apps` payload while keeping legal empty lists. */
+export function validateAppListPayload(raw: unknown): AppListPayload {
+  const payload = requireJsonObject(
+    raw,
+    "应用列表响应为空",
+    "应用列表响应无效",
+  );
+  if (!Array.isArray(payload.apps)) {
+    throw invalidNodeResponse("应用列表响应缺少 apps 列表");
+  }
+  if (payload.diagnostics !== undefined && !Array.isArray(payload.diagnostics)) {
+    throw invalidNodeResponse("应用列表响应的 diagnostics 无效");
+  }
+  return normalizeAppListPayload(payload);
+}
+
+interface ReadDiagInfo {
+  readResult: DiagReadResult;
+  bytes: number | null;
+  jsonTop: DiagJsonTopType | null;
+  endReason: string;
+}
+
+export async function readJsonResponse<T>(
+  response: Response,
+  signal?: AbortSignal,
+  onRead?: (info: ReadDiagInfo) => void,
+): Promise<T> {
+  let text: string;
   try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new HarnessError("节点返回了无法解析的 JSON", {
+    text = await response.text();
+  } catch (failure) {
+    if (signal?.aborted) {
+      onRead?.({
+        readResult: "error",
+        bytes: null,
+        jsonTop: null,
+        endReason: "aborted",
+      });
+      throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+    }
+    const detail = failure instanceof Error ? failure.message : String(failure);
+    onRead?.({
+      readResult: "error",
+      bytes: null,
+      jsonTop: null,
+      endReason: "read_error",
+    });
+    throw new HarnessError(`读取节点响应失败：${detail}`, {
       status: response.status,
-      code: "invalid_response",
+      code: "response_read_failed",
+      network: true,
+    });
+  }
+  const bytes = utf8ByteLength(text);
+  const jsonTop = jsonTopType(text);
+  if (!text.trim()) {
+    onRead?.({ readResult: "ok", bytes, jsonTop, endReason: "empty" });
+    return null as T;
+  }
+  try {
+    const value = JSON.parse(text) as T;
+    onRead?.({ readResult: "ok", bytes, jsonTop, endReason: "ok" });
+    return value;
+  } catch {
+    onRead?.({ readResult: "ok", bytes, jsonTop, endReason: "invalid_json" });
+    throw new HarnessError("节点返回了无效 JSON", {
+      status: response.status,
+      code: "invalid_json",
     });
   }
 }
@@ -620,24 +785,78 @@ export interface JsonRequestOptions {
   tokenOverride?: string | null;
 }
 
+function chatApiCategory(path: string): string {
+  const clean = path.split("?")[0];
+  if (clean === "/api/meta") return "chat_meta";
+  if (clean === "/api/history") return "chat_history";
+  if (clean === "/api/apps") return "chat_apps";
+  return "node_other";
+}
+
 export async function requestJson<T>(
   path: string,
   options: JsonRequestOptions = {},
 ): Promise<T> {
-  const body =
-    options.body === undefined
-      ? undefined
-      : typeof options.body === "string"
-        ? options.body
-        : JSON.stringify(options.body);
-  const response = await nodeFetch(path, {
-    method: options.method ?? (body !== undefined ? "POST" : "GET"),
-    body,
-    headers: options.headers,
-    signal: options.signal,
-    tokenOverride: options.tokenOverride,
-  });
-  return readJsonResponse<T>(response);
+  const started = Date.now();
+  let status: number | null = null;
+  const readDiag: {
+    result: DiagReadResult;
+    bytes: number | null;
+    jsonTop: DiagJsonTopType | null;
+    endReason: string;
+  } = {
+    result: "skipped",
+    bytes: null,
+    jsonTop: null,
+    endReason: "network_error",
+  };
+  try {
+    const body =
+      options.body === undefined
+        ? undefined
+        : typeof options.body === "string"
+          ? options.body
+          : JSON.stringify(options.body);
+    const response = await nodeFetch(path, {
+      method: options.method ?? (body !== undefined ? "POST" : "GET"),
+      body,
+      headers: options.headers,
+      signal: options.signal,
+      tokenOverride: options.tokenOverride,
+    });
+    status = response.status;
+    const value = await readJsonResponse<T>(response, options.signal, (info) => {
+      readDiag.result = info.readResult;
+      readDiag.bytes = info.bytes;
+      readDiag.jsonTop = info.jsonTop;
+      readDiag.endReason = info.endReason;
+    });
+    return value;
+  } catch (failure) {
+    if (failure instanceof HarnessError) {
+      if (failure.aborted) readDiag.endReason = "aborted";
+      else if (readDiag.result === "error") readDiag.endReason = "read_error";
+      else if (failure.code === "invalid_json") readDiag.endReason = "invalid_json";
+      else if (failure.code === "empty_response") readDiag.endReason = "empty_response";
+      else if (failure.code === "invalid_response") readDiag.endReason = "invalid_response";
+      else if (failure.code === "stale_connection") readDiag.endReason = "stale";
+      else if (failure.network) readDiag.endReason = "network_error";
+      else if (failure.status !== null && failure.status >= 400) {
+        readDiag.endReason = "http_error";
+      }
+    }
+    throw failure;
+  } finally {
+    diagRequest("chat", {
+      api: chatApiCategory(path),
+      status,
+      durationMs: Math.max(0, Date.now() - started),
+      readResult: readDiag.result,
+      bytes: readDiag.bytes,
+      jsonTop: readDiag.jsonTop,
+      endReason: readDiag.endReason,
+    });
+  }
 }
 
 export interface AttachmentFetchResult {

@@ -11,7 +11,13 @@ import type {
   HistoryPayload,
   Meta,
 } from "./types";
-import { HarnessError, type SseStatus } from "./harnessClient.ts";
+import {
+  HarnessError,
+  validateAppListPayload,
+  validateChatMetaPayload,
+  validateHistoryPayload,
+  type SseStatus,
+} from "./harnessClient.ts";
 
 export interface LoadRetryPolicy {
   maxAttempts: number;
@@ -144,6 +150,8 @@ export function isRetryableLoadError(error: unknown): boolean {
     case "tls_certificate":
     case "invalid_response":
     case "invalid_meta":
+    case "invalid_json":
+    case "empty_response":
     case "invalid_node_url":
     case "untrusted_origin":
     case "identity_mismatch":
@@ -409,7 +417,7 @@ export class PageLoadController {
     try {
       metaRequest = Promise.resolve(
         this.transport.meta({ signal: controller.signal }),
-      );
+      ).then((payload) => validateChatMetaPayload(payload));
     } catch (failure) {
       metaRequest = Promise.reject(failure);
     }
@@ -475,15 +483,18 @@ export class PageLoadController {
     }
     return (async () => {
       try {
-        const payload = await runWithRetry(
-          (signal) => this.transport.history({ signal }),
-          {
-            policy: options.retry
-              ? this.policy
-              : { ...this.policy, maxAttempts: 1 },
-            signal: controller.signal,
-            timers: this.timers,
-          },
+        const payload = validateHistoryPayload(
+          await runWithRetry(
+            (signal) => this.transport.history({ signal }),
+            {
+              policy: options.retry
+                ? this.policy
+                : { ...this.policy, maxAttempts: 1 },
+              signal: controller.signal,
+              timers: this.timers,
+            },
+          ),
+          { requireSchedules: true },
         );
         if (!alive()) return;
         if (externalSignal?.aborted) return;
@@ -532,15 +543,17 @@ export class PageLoadController {
     this.callbacks.onAppsState({ ...this.appsState });
     return (async () => {
       try {
-        const payload = await runWithRetry(
-          (signal) => this.transport.appsList({ signal }),
-          {
-            policy: options.retry
-              ? this.policy
-              : { ...this.policy, maxAttempts: 1 },
-            signal: controller.signal,
-            timers: this.timers,
-          },
+        const payload = validateAppListPayload(
+          await runWithRetry(
+            (signal) => this.transport.appsList({ signal }),
+            {
+              policy: options.retry
+                ? this.policy
+                : { ...this.policy, maxAttempts: 1 },
+              signal: controller.signal,
+              timers: this.timers,
+            },
+          ),
         );
         if (!alive()) return;
         this.callbacks.onApps(payload);
@@ -634,6 +647,7 @@ export class PageLoadController {
     }
     const metaRefresh = Promise.resolve()
       .then(() => this.transport.meta({ signal }))
+      .then((payload) => validateChatMetaPayload(payload))
       .then((meta) => {
         if (signal?.aborted || !this.isAlive(generation)) return;
         this.callbacks.onMeta?.(meta);

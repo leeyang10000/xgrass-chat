@@ -77,7 +77,7 @@ impl DataLink {
     pub async fn recv(&mut self) -> Option<DataEvent> {
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => None,
+            _ = self.cancel.cancelled() => self.rx.try_recv().ok(),
             event = self.rx.recv() => event,
         }
     }
@@ -727,8 +727,18 @@ impl RelayRegistry {
 }
 
 pub struct ActiveStream {
-    _permit: ActivePermit,
+    _permit: Option<ActivePermit>,
     pub cancel: CancellationToken,
+}
+
+impl ActiveStream {
+    #[cfg(test)]
+    pub(crate) fn for_test(cancel: CancellationToken) -> Self {
+        Self {
+            _permit: None,
+            cancel,
+        }
+    }
 }
 
 /// One pending request open; releases its pending permit when dropped.
@@ -764,8 +774,9 @@ impl PendingOpen {
                 // Pairing completed: the pending slot is released now; the
                 // active stream permit travels with the response stream.
                 self.permit.take();
+                let permit = self.active_permit.take().ok_or(ErrorCode::Internal)?;
                 let active = ActiveStream {
-                    _permit: self.active_permit.take().ok_or(ErrorCode::Internal)?,
+                    _permit: Some(permit),
                     cancel: self.active_cancel.clone(),
                 };
                 Ok((link, active))
@@ -1152,5 +1163,26 @@ mod tests {
             open_with_grant(&registry, &session, &mut control_rx, 1_000).await;
         drop(pending);
         assert_idle_metrics(&registry);
+    }
+
+    #[tokio::test]
+    async fn data_link_recv_drains_queued_frame_after_cancel() {
+        let cancel = CancellationToken::new();
+        let (mut link, _peer_rx, peer_tx) = memory_link(&cancel);
+        peer_tx
+            .send(DataEvent::Text(DataMessage::ResponseEnd {
+                request_id: "req_queued".to_string(),
+            }))
+            .await
+            .expect("queue response end");
+        cancel.cancel();
+        let event = tokio::time::timeout(Duration::from_secs(1), link.recv())
+            .await
+            .expect("queued frame must be received")
+            .expect("queued frame was dropped");
+        assert!(matches!(
+            event,
+            DataEvent::Text(DataMessage::ResponseEnd { request_id }) if request_id == "req_queued"
+        ));
     }
 }

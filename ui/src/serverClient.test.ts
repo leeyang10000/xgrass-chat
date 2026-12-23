@@ -30,6 +30,7 @@ test("login calls fetch with Window/globalThis as this", async () => {
     }
     assert.equal(String(input), "https://chat.example.com/v1/auth/login");
     assert.equal(init?.method, "POST");
+    assert.equal(init?.credentials, "include");
     return Promise.resolve(
       new Response(
         JSON.stringify({
@@ -694,4 +695,161 @@ test("last device records store only harness_id and isolate Server/account", () 
   assert.equal(parsed[lastDeviceKey("https://b.example", "user-a")], "h_3");
   assert.equal(parsed.corrupt, undefined);
   assert.equal(JSON.stringify(parsed).includes("xg_secret"), false);
+});
+
+test("Server responses reject malformed JSON and wrong 200 shapes instead of silent null/empty", async () => {
+  const original = globalThis.fetch;
+  let body: unknown = null;
+  let rawText: string | null = null;
+  globalThis.fetch = (async () => {
+    if (rawText !== null) {
+      return new Response(rawText, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = () =>
+    new ServerClient({
+      baseUrl: "https://server.example",
+      bearer: "tok",
+      useCookies: false,
+    });
+  const expectInvalid = async (operation: () => Promise<unknown>) => {
+    await assert.rejects(
+      operation,
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.code === "invalid_response" &&
+        error.status === 200,
+    );
+  };
+  try {
+    rawText = "{broken";
+    await expectInvalid(() => client().me());
+    rawText = null;
+
+    for (const malformed of [
+      null,
+      [],
+      1,
+      "ok",
+      {},
+      { user: null, session: {} },
+      {
+        user: { id: "u1", email: "a@b.c", created_at: "2026-01-01T00:00:00Z" },
+        session: null,
+      },
+      {
+        user: { id: "u1", email: "a@b.c", created_at: "2026-01-01T00:00:00Z" },
+        session: { id: "s1", kind: "session", scopes: [], created_at: "x" },
+      },
+    ]) {
+      body = malformed;
+      await expectInvalid(() => client().me());
+    }
+
+    body = { keys: null };
+    await expectInvalid(() => client().listKeys());
+    body = { keys: [{ id: "key_1" }] };
+    await expectInvalid(() => client().listKeys());
+    body = { keys: [{ id: "key_1", harness_id: "h_1" }] };
+    assert.deepEqual(await client().listKeys(), {
+      keys: [{ id: "key_1", harness_id: "h_1" }],
+    });
+
+    for (const malformed of [
+      null,
+      {},
+      { user: { id: "u1" } },
+      { user: { id: "u1", email: "a@b.c", created_at: "x" }, token: 12 },
+    ]) {
+      body = malformed;
+      await expectInvalid(() => client().login("a@b.c", "password12", "web"));
+    }
+
+    // Non-2xx responses still expose their real HTTP/auth error codes.
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ code: "invalid_credentials", message: "wrong password" }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    await assert.rejects(
+      () => client().login("a@b.c", "password12", "web"),
+      (error: unknown) =>
+        error instanceof ServerClientError &&
+        error.status === 401 &&
+        error.code === "invalid_credentials" &&
+        error.message === "wrong password",
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("Server body read interruption is a network failure, even on an auth status", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const status of [200, 401]) {
+      globalThis.fetch = (async () =>
+        ({
+          ok: status >= 200 && status < 300,
+          status,
+          statusText: "Unauthorized",
+          text: async () => {
+            throw new Error("socket reset");
+          },
+        }) as unknown as Response) as typeof fetch;
+      const client = new ServerClient({
+        baseUrl: "https://server.example",
+        bearer: "tok",
+        useCookies: false,
+      });
+      await assert.rejects(
+        () => client.me(),
+        (error: unknown) =>
+          error instanceof ServerClientError &&
+          error.code === "network_error" &&
+          error.network === true &&
+          error.status === status &&
+          /读取 Server 响应失败/.test(error.message),
+      );
+      assert.equal(classifyServerFailure(
+        new ServerClientError("read", { code: "network_error", network: true, status }),
+      ), "network");
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("diagnostic response metadata classifies top-level JSON without retaining content", async () => {
+  const { jsonTopType, utf8ByteLength } = await import("./sessionDiagnostics.ts");
+  assert.equal(jsonTopType(""), "blank");
+  assert.equal(jsonTopType("   \n"), "blank");
+  assert.equal(jsonTopType("{"), "invalid");
+  assert.equal(jsonTopType("<html>"), "invalid");
+  assert.equal(jsonTopType("1"), "number");
+  assert.equal(jsonTopType("true"), "boolean");
+  assert.equal(jsonTopType("null"), "null");
+  assert.equal(jsonTopType("[]"), "array");
+  assert.equal(jsonTopType('{"a":1}'), "object");
+  assert.equal(utf8ByteLength("你好"), 6);
+});
+
+test("first failure is tracked per operation and API category", async () => {
+  const { markFirstFailure, resetRequestDiagnosticsForTests } = await import(
+    "./sessionDiagnostics.ts"
+  );
+  resetRequestDiagnosticsForTests();
+  assert.equal(markFirstFailure("web-1", "auth_me"), true);
+  assert.equal(markFirstFailure("web-1", "auth_me"), false);
+  assert.equal(markFirstFailure("web-1", "node_meta_probe"), true);
+  assert.equal(markFirstFailure("web-2", "auth_me"), true);
+  resetRequestDiagnosticsForTests();
+  assert.equal(markFirstFailure("web-1", "auth_me"), true);
 });

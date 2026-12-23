@@ -189,6 +189,10 @@ function diagFailure(error: unknown): {
   return { category: "other", status: null };
 }
 
+function isNetworkCategory(category: string): boolean {
+  return category === "network" || category === "timeout";
+}
+
 function storageCopy(kind: StoreErrorKind): { error: string; code: string } {
   switch (kind) {
     case "cancelled":
@@ -482,6 +486,7 @@ export class DesktopSessionController {
       const client = new ServerClient({
         baseUrl: desktop.isTauri ? this.state.serverUrl : "",
         useCookies: false,
+        op: this.diagOp,
       });
       const result = await client.health();
       if (epoch !== this.epoch || !this.state.hasSession) return;
@@ -845,14 +850,18 @@ export class DesktopSessionController {
   }
 
   private async checkWebSession(epoch: number): Promise<void> {
+    const op = this.diagOp;
+    let me: Awaited<ReturnType<ServerClient["me"]>>;
     try {
-      const client = new ServerClient({ baseUrl: "", useCookies: true });
-      const me = await this.timeout(client.me(), 15_000, "检查登录状态");
-      if (epoch !== this.epoch) return;
-      this.setState({ user: me.user, hasSession: true });
-      await this.resolveAccount(epoch, me.user, null);
+      const client = new ServerClient({
+        baseUrl: "",
+        useCookies: true,
+        op,
+      });
+      me = await this.timeout(client.me(), 15_000, "检查登录状态");
     } catch (error) {
       if (epoch !== this.epoch) return;
+      const failure = diagFailure(error);
       if (classifyServerFailure(error) === "unauthorized") {
         this.csrf = null;
         this.setState({
@@ -860,19 +869,59 @@ export class DesktopSessionController {
           hasSession: false,
           user: null,
           keys: [],
+          keysLoading: false,
+          keysError: null,
           error: null,
+          errorKind: null,
+          errorCode: null,
           notice: null,
         });
+        diagEvent(op, "final", { page: "login" });
       } else {
+        const kind = isNetworkCategory(failure.category) ? "network" : "server";
         this.setState({
-          status: "login",
+          status: "error",
           hasSession: false,
           user: null,
           keys: [],
-          error: null,
-          notice: `无法检查登录状态：${describeServerError(error)}`,
+          keysLoading: false,
+          keysError: null,
+          error: `无法检查登录状态：${describeServerError(error)}`,
+          errorKind: kind,
+          errorCode: error instanceof ServerClientError ? error.code : null,
+          notice: null,
+          connectingHarnessId: null,
+          busy: false,
         });
+        diagEvent(op, "final", { page: kind });
       }
+      return;
+    }
+    if (epoch !== this.epoch) return;
+    this.setState({
+      user: me.user,
+      hasSession: true,
+      error: null,
+      errorKind: null,
+      errorCode: null,
+      notice: null,
+    });
+    // The account session is verified. Device/ticket/node failures belong to
+    // the account-resolution stage and must never bounce back to the login page.
+    try {
+      await this.resolveAccount(epoch, me.user, null);
+    } catch (error) {
+      if (epoch !== this.epoch) return;
+      const failure = diagFailure(error);
+      const kind = isNetworkCategory(failure.category) ? "network" : "server";
+      this.setState({
+        status: "error",
+        errorKind: "keys",
+        error: `无法加载账号设备：${describeServerError(error)}`,
+        hasSession: true,
+        connectingHarnessId: null,
+      });
+      diagEvent(op, "final", { page: kind });
     }
   }
 
@@ -885,7 +934,12 @@ export class DesktopSessionController {
     const op = options.op ?? this.diagOp;
     let me: Awaited<ReturnType<ServerClient["me"]>>;
     try {
-      const client = new ServerClient({ baseUrl: serverUrl, bearer: token, useCookies: false });
+      const client = new ServerClient({
+        baseUrl: serverUrl,
+        bearer: token,
+        useCookies: false,
+        op,
+      });
       me = await this.timeout(client.me(), 15_000, "确认账号");
     } catch (error) {
       if (epoch !== this.epoch) return;
@@ -907,7 +961,7 @@ export class DesktopSessionController {
         return;
       }
       // Timeout/offline/403/5xx keep the stored record and prompt a retry.
-      const kind = failure.category === "network" ? "network" : "server";
+      const kind = isNetworkCategory(failure.category) ? "network" : "server";
       diagEvent(op, "final", { page: kind });
       this.setState({
         status: "error",
@@ -948,6 +1002,7 @@ export class DesktopSessionController {
         baseUrl: this.state.serverUrl,
         bearer: token,
         useCookies: false,
+        op: this.diagOp,
       });
     }
     return new ServerClient({
@@ -955,6 +1010,7 @@ export class DesktopSessionController {
       bearer: null,
       csrf: this.csrf,
       useCookies: true,
+      op: this.diagOp,
     });
   }
 
@@ -1353,6 +1409,7 @@ export class DesktopSessionController {
       (this.state.errorKind === "storage" ||
         this.state.errorKind === "mismatch" ||
         this.state.errorKind === "pref");
+    const startEpoch = this.epoch;
     this.setState({
       busy: true,
       ...(clearingRestoreError ? { status: "login", error: null, errorKind: null } : {}),
@@ -1373,6 +1430,27 @@ export class DesktopSessionController {
               password,
               desktop.isTauri ? "desktop" : "web",
             );
+      if (startEpoch !== this.epoch) {
+        // Logout, a newer restore or Server switch won while login was in
+        // flight. Never let the late success overwrite that newer outcome.
+        this.setState({ busy: false });
+        if (desktop.isTauri && result.token) {
+          try {
+            await this.timeout(
+              new ServerClient({
+                baseUrl: this.state.serverUrl,
+                bearer: result.token,
+                useCookies: false,
+              }).logout(),
+              3000,
+              "清理多余登录",
+            );
+          } catch {
+            // best-effort cleanup of the unused bearer session only
+          }
+        }
+        return null;
+      }
       const epoch = ++this.epoch;
       const op = startRestoreOperation(desktop.isTauri ? "tauri" : "web");
       this.diagOp = op;
@@ -1532,12 +1610,15 @@ export class DesktopSessionController {
     op: string,
     notice = "登录已过期，请重新登录",
   ): Promise<"expired" | "kept"> {
-    if (!desktop.isTauri) {
-      await this.expireSessionFor(epoch, serverUrl, null, notice, op);
-      return "expired";
-    }
     try {
-      const client = new ServerClient({ baseUrl: serverUrl, bearer: token, useCookies: false });
+      const client = desktop.isTauri
+        ? new ServerClient({
+            baseUrl: serverUrl,
+            bearer: token,
+            useCookies: false,
+            op,
+          })
+        : new ServerClient({ baseUrl: "", useCookies: true, op });
       await this.timeout(client.me(), 15_000, "复核账号");
       if (epoch !== this.epoch) return "kept";
       diagEvent(op, "me_recheck", { result: "ok", status: 200 });

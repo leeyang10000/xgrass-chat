@@ -48,16 +48,25 @@ import {
   ensureRelayAccess,
   requestJson,
   subscribeHarnessEvents,
+  validateAppListPayload,
+  validateChatMetaPayload,
+  validateHistoryPayload,
   type RelayAccessBinding,
   type SseStatus,
   type SubscribeSseOptions,
 } from "./harnessClient.ts";
 import {
+  diagRequest,
+  jsonTopType,
+  utf8ByteLength,
+  type DiagJsonTopType,
+  type DiagReadResult,
+} from "./sessionDiagnostics.ts";
+import {
   attachmentBytes as loadAttachmentBytes,
   getAttachmentUrl,
   legacyAttachmentUrl,
 } from "./attachments.ts";
-import { normalizeAppListPayload } from "./apps.ts";
 import * as desktop from "./desktopBridge.ts";
 import type {
   NodeKeyCreateResponse,
@@ -209,7 +218,7 @@ function metaError(
   text: string,
   payload: unknown,
 ): HarnessError {
-  if (payload && typeof payload === "object") {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
     const record = payload as Record<string, unknown>;
     const message =
       typeof record.message === "string"
@@ -225,36 +234,127 @@ function metaError(
           : `http_${status}`,
     });
   }
-  return new HarnessError(text || `HTTP ${status}`, {
+  return new HarnessError(text.trim() || `HTTP ${status}`, {
     status,
     code: `http_${status}`,
   });
 }
 
-function validateMetaPayload(payload: unknown, metaUrl: string): {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Unified Web/desktop response validation for `GET /api/meta`. Keeps auth
+ * errors separate from successful-response shape/content failures.
+ */
+export function validateMetaPayload(
+  payload: unknown,
+  metaUrl: string,
+  options: { status?: number; expectedHarnessId?: string | null } = {},
+): {
   meta: NodeMetaResult;
   metaUrl: string;
 } {
-  if (!payload || typeof payload !== "object") {
-    throw new HarnessError("节点 meta 响应无效", { code: "invalid_meta" });
-  }
-  const meta = payload as NodeMetaResult;
-  if (meta.protocol_version !== 1) {
-    throw new HarnessError(
-      `节点协议版本不兼容：需要 1，节点返回 ${String(meta.protocol_version)}`,
-      { code: "protocol_mismatch" },
-    );
-  }
-  if (typeof meta.harness_id !== "string" || !meta.harness_id) {
-    throw new HarnessError("节点 meta 缺少 harness_id", {
+  const status = options.status ?? 200;
+  if (!isRecord(payload)) {
+    throw new HarnessError("节点 meta 响应不是 JSON 对象", {
+      status,
       code: "invalid_meta",
     });
   }
-  meta.capabilities =
-    meta.capabilities && typeof meta.capabilities === "object"
-      ? (meta.capabilities as Record<string, boolean>)
-      : {};
-  return { meta, metaUrl };
+  if (typeof payload.harness_id !== "string" || !payload.harness_id) {
+    throw new HarnessError("节点 meta 响应缺少 harness_id", {
+      status,
+      code: "invalid_meta",
+    });
+  }
+  if (
+    typeof payload.protocol_version !== "number" ||
+    !Number.isFinite(payload.protocol_version)
+  ) {
+    throw new HarnessError("节点 meta 响应缺少 protocol_version", {
+      status,
+      code: "invalid_meta",
+    });
+  }
+  if (!isRecord(payload.capabilities)) {
+    throw new HarnessError("节点 meta 响应缺少 capabilities 对象", {
+      status,
+      code: "invalid_meta",
+    });
+  }
+  for (const [name, value] of Object.entries(payload.capabilities)) {
+    if (typeof value !== "boolean") {
+      throw new HarnessError(`节点 meta 响应的 capabilities.${name} 无效`, {
+        status,
+        code: "invalid_meta",
+      });
+    }
+  }
+  if (payload.protocol_version !== 1) {
+    throw new HarnessError(
+      `节点协议版本不兼容：需要 1，节点返回 ${String(payload.protocol_version)}`,
+      { status, code: "protocol_mismatch" },
+    );
+  }
+  if (
+    options.expectedHarnessId &&
+    payload.harness_id !== options.expectedHarnessId
+  ) {
+    throw new HarnessError(
+      "节点身份不匹配：meta 的 harness_id 与所选节点不一致",
+      { status, code: "identity_mismatch" },
+    );
+  }
+  return {
+    meta: payload as unknown as NodeMetaResult,
+    metaUrl,
+  };
+}
+
+interface MetaReadDiag {
+  status: number | null;
+  readResult: DiagReadResult;
+  bytes: number | null;
+  jsonTop: DiagJsonTopType | null;
+  endReason: string;
+}
+
+function diagMetaProbe(started: number, info: MetaReadDiag): void {
+  diagRequest("node-probe", {
+    api: "node_meta_probe",
+    status: info.status,
+    durationMs: Math.max(0, Date.now() - started),
+    readResult: info.readResult,
+    bytes: info.bytes,
+    jsonTop: info.jsonTop,
+    endReason: info.endReason,
+  });
+}
+
+function parseMetaText(
+  text: string,
+  metaUrl: string,
+  status: number,
+  expectedHarnessId?: string | null,
+): { meta: NodeMetaResult; metaUrl: string } {
+  if (!text.trim()) {
+    throw new HarnessError("节点 meta 响应为空", {
+      status,
+      code: "empty_response",
+    });
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new HarnessError("节点 meta 响应不是有效 JSON", {
+      status,
+      code: "invalid_json",
+    });
+  }
+  return validateMetaPayload(payload, metaUrl, { status, expectedHarnessId });
 }
 
 /**
@@ -269,100 +369,205 @@ export async function probeNodeMeta(
   signal?: AbortSignal,
   trustedCa?: string | null,
   relayBinding?: RelayAccessBinding | null,
+  expectedHarnessId?: string | null,
 ): Promise<{ meta: NodeMetaResult; metaUrl: string }> {
-  let normalized: string;
-  const trusted = normalizeTrustedNodeOrigin(origin);
-  if (relayBinding || trusted) {
-    if (!trusted) {
-      throw new HarnessError("节点地址不在受信任的部署范围内", {
-        code: "untrusted_origin",
-      });
+  const started = Date.now();
+  const info: MetaReadDiag = {
+    status: null,
+    readResult: "skipped",
+    bytes: null,
+    jsonTop: null,
+    endReason: "network_error",
+  };
+  const failReason = (error: unknown): string => {
+    if (!(error instanceof HarnessError)) return "client_error";
+    switch (error.code) {
+      case "aborted":
+        return "aborted";
+      case "response_read_failed":
+        return "read_error";
+      case "empty_response":
+        return "empty_response";
+      case "invalid_json":
+        return "invalid_json";
+      case "invalid_meta":
+        return "invalid_meta";
+      case "protocol_mismatch":
+        return "protocol_mismatch";
+      case "identity_mismatch":
+        return "identity_mismatch";
+      case "tls_certificate":
+        return "tls_certificate";
+      default:
+        return error.network ? "network_error" : "client_error";
     }
-    normalized = trusted;
-  } else {
-    normalized = normalizeNodeOrigin(origin);
+  };
+  if (signal?.aborted) {
+    info.endReason = "aborted";
+    diagMetaProbe(started, info);
+    throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
   }
-  const url = `${normalized}/api/meta`;
-  let relayAccess: string | null = null;
-  if (relayBinding) {
-    relayAccess = await ensureRelayAccess(relayBinding);
-  }
-  if (desktop.isTauri && trustedCa?.trim()) {
-    if (signal?.aborted) {
-      throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+  try {
+    let normalized: string;
+    const trusted = normalizeTrustedNodeOrigin(origin);
+    if (relayBinding || trusted) {
+      if (!trusted) {
+        info.endReason = "untrusted_origin";
+        throw new HarnessError("节点地址不在受信任的部署范围内", {
+          code: "untrusted_origin",
+        });
+      }
+      normalized = trusted;
+    } else {
+      normalized = normalizeNodeOrigin(origin);
     }
-    let result;
+    const url = `${normalized}/api/meta`;
+    let relayAccess: string | null = null;
+    if (relayBinding) {
+      relayAccess = await ensureRelayAccess(relayBinding);
+    }
+    if (desktop.isTauri && trustedCa?.trim()) {
+      if (signal?.aborted) {
+        info.endReason = "aborted";
+        throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+      }
+      let result;
+      try {
+        result = await desktop.lanProbe(normalized, token, trustedCa);
+      } catch (failure) {
+        info.endReason = "network_error";
+        const detail = failure instanceof Error ? failure.message : String(failure);
+        throw new HarnessError(`无法连接到节点：${detail}`, {
+          code: "network_error",
+          network: true,
+        });
+      }
+      if (signal?.aborted) {
+        info.endReason = "aborted";
+        throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+      }
+      if (result.status === 0) {
+        const certificate = result.kind === "certificate";
+        info.endReason = certificate ? "tls_certificate" : "network_error";
+        throw new HarnessError(
+          certificate
+            ? `节点 TLS 证书不受信任：${result.message}`
+            : `无法连接到节点：${result.message}`,
+          {
+            code: certificate ? "tls_certificate" : "network_error",
+            network: !certificate,
+          },
+        );
+      }
+      info.status = result.status;
+      if (result.kind === "read_failed") {
+        info.readResult = "error";
+        info.endReason = "read_error";
+        throw new HarnessError(`读取节点 meta 响应失败：${result.message}`, {
+          status: result.status,
+          code: "response_read_failed",
+          network: true,
+        });
+      }
+      info.readResult = "ok";
+      info.bytes = utf8ByteLength(result.body);
+      info.jsonTop = jsonTopType(result.body);
+      if (!result.ok) {
+        info.endReason = "http_error";
+        let payload: unknown = null;
+        try {
+          payload = result.body ? JSON.parse(result.body) : null;
+        } catch {
+          payload = null;
+        }
+        throw metaError(result.status, result.body, payload);
+      }
+      try {
+        const validated = parseMetaText(
+          result.body,
+          url,
+          result.status,
+          expectedHarnessId,
+        );
+        info.endReason = "ok";
+        return validated;
+      } catch (failure) {
+        info.endReason = failReason(failure);
+        throw failure;
+      }
+    }
+    let response: Response;
     try {
-      result = await desktop.lanProbe(normalized, token, trustedCa);
+      response = await fetch(url, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${token}`,
+          ...(relayAccess ? { "X-Xgrass-Relay-Access": relayAccess } : {}),
+        },
+        credentials: "omit",
+        redirect: "error",
+        signal,
+      });
     } catch (failure) {
+      if (signal?.aborted) {
+        info.endReason = "aborted";
+        throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+      }
+      info.endReason = "network_error";
       const detail = failure instanceof Error ? failure.message : String(failure);
       throw new HarnessError(`无法连接到节点：${detail}`, {
         code: "network_error",
         network: true,
       });
     }
-    if (result.status === 0) {
-      const certificate = result.kind === "certificate";
-      throw new HarnessError(
-        certificate
-          ? `节点 TLS 证书不受信任：${result.message}`
-          : `无法连接到节点：${result.message}`,
-        {
-          code: certificate ? "tls_certificate" : "network_error",
-          network: !certificate,
-        },
-      );
-    }
-    let payload: unknown = null;
+    info.status = response.status;
+    let text: string;
     try {
-      payload = result.body ? JSON.parse(result.body) : null;
-    } catch {
-      payload = null;
+      text = await response.text();
+    } catch (failure) {
+      info.readResult = "error";
+      if (signal?.aborted) {
+        info.endReason = "aborted";
+        throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+      }
+      info.endReason = "read_error";
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      throw new HarnessError(`读取节点 meta 响应失败：${detail}`, {
+        status: response.status,
+        code: "response_read_failed",
+        network: true,
+      });
     }
-    if (!result.ok) {
-      throw metaError(result.status, result.body, payload);
+    info.readResult = "ok";
+    info.bytes = utf8ByteLength(text);
+    info.jsonTop = jsonTopType(text);
+    if (!response.ok) {
+      info.endReason = "http_error";
+      let payload: unknown = null;
+      try {
+        payload = text ? JSON.parse(text) : null;
+      } catch {
+        payload = null;
+      }
+      throw metaError(response.status, text, payload);
     }
-    return validateMetaPayload(payload, url);
-  }
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${token}`,
-        ...(relayAccess ? { "X-Xgrass-Relay-Access": relayAccess } : {}),
-      },
-      credentials: "omit",
-      redirect: "error",
-      signal,
-    });
-  } catch (failure) {
-    if (signal?.aborted) {
-      throw new HarnessError("请求已取消", { code: "aborted", aborted: true });
+    try {
+      const validated = parseMetaText(
+        text,
+        url,
+        response.status,
+        expectedHarnessId,
+      );
+      info.endReason = "ok";
+      return validated;
+    } catch (failure) {
+      info.endReason = failReason(failure);
+      throw failure;
     }
-    const detail = failure instanceof Error ? failure.message : String(failure);
-    throw new HarnessError(`无法连接到节点：${detail}`, {
-      code: "network_error",
-      network: true,
-    });
+  } finally {
+    diagMetaProbe(started, info);
   }
-  let text = "";
-  try {
-    text = await response.text();
-  } catch {
-    text = "";
-  }
-  let payload: unknown = null;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = null;
-  }
-  if (!response.ok) {
-    throw metaError(response.status, text, payload);
-  }
-  return validateMetaPayload(payload, url);
 }
 
 let capabilitiesListeners = new Set<() => void>();
@@ -465,56 +670,6 @@ export interface TransportRequestOptions {
   signal?: AbortSignal;
 }
 
-function invalidResponse(message: string): HarnessError {
-  return new HarnessError(message, {
-    status: 200,
-    code: "invalid_response",
-  });
-}
-
-function validateHistoryPayload(
-  raw: unknown,
-  options: { requireSchedules: boolean },
-): HistoryPayload {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw invalidResponse("对话历史响应无效");
-  }
-  const record = raw as Record<string, unknown>;
-  if (!Array.isArray(record.messages)) {
-    throw invalidResponse("对话历史响应缺少 messages 列表");
-  }
-  if (options.requireSchedules && !Array.isArray(record.schedules)) {
-    throw invalidResponse("对话历史响应缺少 schedules 列表");
-  }
-  if (
-    record.hasMore !== undefined &&
-    typeof record.hasMore !== "boolean"
-  ) {
-    throw invalidResponse("对话历史响应的 hasMore 无效");
-  }
-  if (
-    record.beforeSeq !== undefined &&
-    record.beforeSeq !== null &&
-    typeof record.beforeSeq !== "number"
-  ) {
-    throw invalidResponse("对话历史响应的 beforeSeq 无效");
-  }
-  return raw as HistoryPayload;
-}
-
-function validateAppListPayload(raw: unknown): AppListPayload {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw invalidResponse("应用列表响应无效");
-  }
-  const record = raw as Record<string, unknown>;
-  if (!Array.isArray(record.apps)) {
-    throw invalidResponse("应用列表响应缺少 apps 列表");
-  }
-  if (record.diagnostics !== undefined && !Array.isArray(record.diagnostics)) {
-    throw invalidResponse("应用列表响应的 diagnostics 无效");
-  }
-  return normalizeAppListPayload(raw);
-}
 
 export const transport = {
   kind: isTauri ? "tauri" : "http",
@@ -608,6 +763,7 @@ export const transport = {
           attempt.controller.signal,
           input.trustedCa,
           relayBinding,
+          input.harnessId ?? null,
         );
         ensureCurrent();
         meta = probed.meta;
@@ -888,7 +1044,9 @@ export const transport = {
   },
 
   async meta(options: TransportRequestOptions = {}): Promise<Meta> {
-    return requestJson<Meta>("/api/meta", { signal: options.signal });
+    return validateChatMetaPayload(
+      await requestJson<unknown>("/api/meta", { signal: options.signal }),
+    );
   },
 
   async schedules(): Promise<{ schedules: ScheduleRecord[] }> {
