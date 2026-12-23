@@ -1121,6 +1121,35 @@ test("resolveNodeAppUrl joins apps paths onto path-prefixed node origins", () =>
   );
   // `..` segments that escape the node path prefix are rejected.
   assert.equal(resolveNodeAppUrl("/apps/../../../outside", nodesBase), null);
+  // Already-resolved relay URLs stay idempotent on a second resolution.
+  // AppPane re-resolves the absolute URL `resolveAppRecord` already joined.
+  assert.equal(
+    resolveNodeAppUrl(`${nodesBase}/apps/__launch`, nodesBase),
+    `${nodesBase}/apps/__launch`,
+  );
+  const resolvedLaunch = resolveNodeAppUrl("/apps/__launch", nodesBase);
+  assert.equal(resolvedLaunch, `${nodesBase}/apps/__launch`);
+  assert.ok(resolvedLaunch);
+  assert.equal(resolveNodeAppUrl(resolvedLaunch, nodesBase), resolvedLaunch);
+  assert.equal(
+    resolveNodeAppUrl(resolveNodeAppUrl("/apps/__launch", nodesBase)!, nodesBase),
+    `${nodesBase}/apps/__launch`,
+  );
+  // An attacker-controlled path prefix before /apps/ is discarded.
+  assert.equal(
+    resolveNodeAppUrl(
+      "https://evil.example/n/attacker/apps/release/x/ui",
+      nodesBase,
+    ),
+    `${nodesBase}/apps/release/x/ui`,
+  );
+  assert.equal(
+    resolveNodeAppUrl(
+      "https://evil.example/n/first/apps/x/apps/y",
+      nodesBase,
+    ),
+    `${nodesBase}/apps/x/apps/y`,
+  );
 });
 
 test("resolveNodeAppUrl rejects mixed-content http results on https pages", () => {

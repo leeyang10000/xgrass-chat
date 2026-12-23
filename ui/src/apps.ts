@@ -648,10 +648,14 @@ export function positiveSafeTaskId(value: unknown): number | null {
 
 /**
  * Resolve an app URL onto the selected node connection base. The input must
- * be a relative `/apps/...` path or an absolute http(s) URL whose pathname is
- * under `/apps/`; any host/scheme on the input is discarded so a stale
- * loopback or chat-SPA URL can never select the iframe origin. The node base
- * may carry a relay path prefix (`https://chat-nodes.../n/<label>`), which is
+ * be a relative `/apps/...` path or an absolute http(s) URL whose pathname
+ * contains `/apps/`; any host/scheme on the input is discarded so a stale
+ * loopback or chat-SPA URL can never select the iframe origin. For absolute
+ * URLs the path is sliced from the first `/apps/` onward (matching the Host's
+ * `launch_apps_prefix` rule), so an already-resolved relay URL such as
+ * `https://chat-nodes.../n/<label>/apps/__launch` is re-resolved idempotently
+ * while an attacker-supplied `/n/other` prefix is dropped. The node base may
+ * carry a relay path prefix (`https://chat-nodes.../n/<label>`), which is
  * preserved by joining relative to a trailing-slash base. Do not use
  * `new URL("/apps/__launch", "https://host/n/label/")`: a leading slash makes
  * the URL parser drop `/n/label` and land on the SPA root `/apps/__launch`.
@@ -695,8 +699,9 @@ export function resolveNodeAppUrl(
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
-    if (!parsed.pathname.startsWith("/apps/")) return null;
-    path = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const appsIndex = parsed.pathname.indexOf("/apps/");
+    if (appsIndex === -1) return null;
+    path = `${parsed.pathname.slice(appsIndex)}${parsed.search}${parsed.hash}`;
   } else if (raw.startsWith("/apps/")) {
     path = raw;
   } else {
