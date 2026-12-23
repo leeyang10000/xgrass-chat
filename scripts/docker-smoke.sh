@@ -96,6 +96,13 @@ for pair in "web:$WEB_IMAGE" "admin:$ADMIN_IMAGE"; do
     || die "$name image check failed"
 done
 
+say "verifying Web image ships PWA files and Admin image does not"
+docker run --rm --entrypoint sh "$WEB_IMAGE" -c \
+  'test -s /srv/sw.js && test -s /srv/manifest.webmanifest && test -s /srv/pwa-192.png && test -s /srv/pwa-512.png' \
+  || die "web image PWA file check failed"
+docker run --rm --entrypoint sh "$ADMIN_IMAGE" -c 'test ! -e /srv/sw.js' \
+  || die "admin image must not contain /srv/sw.js"
+
 say "starting isolated MySQL + Server + static Web/Admin + Caddy (no public ports)"
 docker compose -p "$project" --env-file "$tmp/env.control" \
   -f deploy/docker/compose.control.yaml -f deploy/docker/compose.ci.yaml \
@@ -166,5 +173,25 @@ for host in chat.example.com chat-admin.example.com; do
     die "$host /v1/* fell through to the static SPA"
   fi
 done
+
+say "verifying edge serves PWA manifest and minimal service worker on chat.example.com"
+for pwa_path in /sw.js /manifest.webmanifest; do
+  pwa_headers="$tmp/web${pwa_path//\//_}.headers"
+  pwa_body="$tmp/web${pwa_path//\//_}.body"
+  curl -fsS -D "$pwa_headers" -o "$pwa_body" -H 'Host: chat.example.com' "$edge$pwa_path" \
+    || die "edge fetch failed for $pwa_path"
+  if grep -q 'id="root"' "$pwa_body"; then
+    die "edge $pwa_path fell through to the static SPA"
+  fi
+  grep -qi '^cache-control:.*no-cache' "$pwa_headers" || die "edge $pwa_path must be Cache-Control: no-cache"
+  if grep -qi '^cache-control:.*no-store' "$pwa_headers"; then
+    die "edge $pwa_path must not be Cache-Control: no-store"
+  fi
+done
+grep -q 'skipWaiting' "$tmp/web_sw.js.body" || die "edge sw.js must contain skipWaiting"
+grep -qi '^content-type:.*javascript' "$tmp/web_sw.js.headers" || die "edge sw.js must be served with a JavaScript Content-Type"
+grep -q '"short_name"' "$tmp/web_manifest.webmanifest.body" || die "edge manifest must contain short_name"
+grep -Eqi '^content-type:.*(manifest|json)' "$tmp/web_manifest.webmanifest.headers" \
+  || die "edge manifest must be served with a manifest or JSON Content-Type"
 
 say "smoke passed (split SPA static upstreams; relay defaults off; enable only via separate approved configuration)"

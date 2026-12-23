@@ -6,6 +6,7 @@ import { LocaleProvider } from "./lib/locale";
 import { ThemeProvider } from "./lib/theme";
 import { ToastHost } from "./lib/toast";
 import { transport } from "./transport";
+import { registerWebPwa } from "./pwa";
 import "./markdown/tokens.css";
 import "./styles.css";
 
@@ -26,6 +27,12 @@ if (transport.isTauri && import.meta.env.PROD) {
     true,
   );
 }
+
+void registerWebPwa({
+  isTauri: transport.isTauri,
+  isProd: import.meta.env.PROD,
+  serviceWorker: navigator.serviceWorker,
+});
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
