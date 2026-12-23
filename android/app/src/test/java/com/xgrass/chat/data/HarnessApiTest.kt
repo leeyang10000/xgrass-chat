@@ -234,6 +234,21 @@ class HarnessApiTest {
             assertEquals("insecure_origin", e.code)
         }
     }
+
+    @Test
+    fun sslFailureKeepsHandshakeAlertsAsReachabilityErrors() {
+        val handshake = HarnessApi.sslFailure("tlsv1 alert internal error")
+        assertEquals("network_error", handshake.code)
+        assertTrue(handshake.network)
+        assertFalse(handshake.certificate)
+        assertTrue(handshake.message!!.contains("tlsv1 alert internal error"))
+        assertFalse(handshake.message!!.contains("证书不受信任"))
+
+        val trust = HarnessApi.sslFailure("java.security.cert.CertPathValidatorException: PKIX path building failed")
+        assertEquals("tls_certificate", trust.code)
+        assertTrue(trust.certificate)
+        assertTrue(trust.message!!.contains("证书不受信任"))
+    }
 }
 
 

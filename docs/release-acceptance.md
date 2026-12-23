@@ -26,8 +26,9 @@
 | `pnpm --dir admin lint` / `build` | lint 仅既有样式类 warning、0 error；`vite build && tsc -b` 通过 |
 | `pnpm --dir admin test` | 新增纯逻辑关键交互测试：6 passed / 0 failed |
 | `android/gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug`（Android Studio JBR） | BUILD SUCCESSFUL；53 个 unit tests / 0 failed；lint `0 errors, 47 warnings, 7 hints`；Debug APK 生成 |
-| `node --test scripts/prepare-sidecar.test.mjs` | 3 passed：Tauri externalBin 无 frpc、无 fetch-frp/Dockerfile.frps/frps.toml/compose.frp、控制 Compose 无 FRP 且中继默认关、Caddy 片段精确路由 |
-| `bash -n scripts/docker-smoke.sh scripts/relay-integration.sh` | 语法通过 |
+| `node --test scripts/prepare-sidecar.test.mjs` | 断言无 FRP 下载/打包、Compose/Caddy 校验，并检查 `relay-edge.yml` 从当前提交传输片段且 enable/disable/rollback 分支分离 |
+| `bash -n scripts/docker-smoke.sh scripts/relay-integration.sh scripts/test-relay-edge.sh` | 语法通过 |
+| `bash scripts/test-relay-edge.sh` | 隔离 Caddy：enable/disable/rollback、缺件/摘要失败、validate/reload 失败恢复 |
 | `cargo fmt --all -- --check` | 见最终复跑；若仓库既有未格式化文件导致失败，已对本次新增/修改文件单独校验并记录 |
 
 未执行的验证不可由上述离线结果替代。
@@ -67,7 +68,7 @@
 
 - **旧字段兼容与负例契约**：`contracts/v1/claim_response.json`（`frp_endpoint:null`、`frp_status:"disabled"`）、`sync_response.json`/`meta.json`/`README.md` 中的旧字段说明、`contracts/v1/relay/control_negative_old_protocol.json`（`frp_http_v1` 被拒绝）、UI `serverClient.ts`/`connection.ts`/`transport-contract.test.ts` 忽略旧字段、Android `HarnessApiTest` 断言无 `frp_http_v1`、协议 `control.rs`/`policy.rs` 负例及 `relay_tunnel.rs`/`api.rs` 断言旧接口 404 与伪造旧文件不执行。
 - **历史迁移/兼容**：`crates/xgrass-server/src/store.rs` 保留旧 `harness_frp` 表与 `frp_*` 列、清理旧 `frp_endpoint` 值，但不将其读取为授权、不迁移旧 token；`relay/store.rs` 把旧字段强制置空/`disabled`；`xgrass-host/src/keys.rs` 仅提供清除旧开关的兼容入口；Server API 测试中的旧用例/环境变量清理。
-- **脚本/文档负向检查**：`scripts/prepare-sidecar.test.mjs`（断言无 FRP 下载/打包及旧端口/Compose 服务）、`scripts/docker-smoke.sh`（断言无 frps/旧端口/旧路由）、`scripts/relay-integration.sh` 与 `docs/`（说明已删除/禁止恢复）。CI 冒烟 Caddy 映射端口使用 `18090`，旧 `18080` 不再作为配置端口；`7000` 仅在无关测试时间值等位置出现。
+- **脚本/文档负向检查**：`scripts/prepare-sidecar.test.mjs`（断言无 FRP 下载/打包及旧端口/Compose 服务，并检查 `relay-edge.yml` 从当前提交传输片段）、`scripts/test-relay-edge.sh`（隔离 Caddy 启用/停用/回滚与失败恢复）、`scripts/docker-smoke.sh`（断言无 frps/旧端口/旧路由）、`scripts/relay-integration.sh` 与 `docs/`（说明已删除/禁止恢复）。CI 冒烟 Caddy 映射端口使用 `18090`，旧 `18080` 不再作为配置端口；`7000` 仅在无关测试时间值等位置出现。
 - **本地未跟踪遗留二进制**：`src-tauri/binaries/frpc*`/`frps*` 为本地忽略文件，未清理、未列入 `externalBin` 或任何脚本；请在受控环境确认后自行处置，不应继续分发。
 
 ## 5. 隔离环境复跑清单（需真实资源）

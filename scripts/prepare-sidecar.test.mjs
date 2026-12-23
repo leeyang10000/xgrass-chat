@@ -38,6 +38,21 @@ test("compose control defaults relay on and only maps private loopback ingress",
   assert.ok(!/7000|18080/.test(ci), "old FRP ports must not reappear in CI compose");
 });
 
+test("relay-edge workflow transfers fragments from the commit and splits enable/disable/rollback", () => {
+  const wf = read(".github/workflows/relay-edge.yml");
+  assert.ok(wf.includes("Package edge fragments from this commit"));
+  assert.ok(wf.includes("SITE_B64<<XGRASS_B64_EOF"));
+  assert.ok(wf.includes("digest mismatch"));
+  assert.ok(wf.includes('if [ "$ACTION" = "enable" ]'));
+  assert.ok(wf.includes('elif [ "$ACTION" = "disable" ]'));
+  assert.ok(wf.includes('rm -f "$host_sites/nodes.caddy"'));
+  assert.ok(wf.includes("CRITICAL"));
+  assert.ok(wf.includes("rolled_back"));
+  assert.ok(!wf.includes("Caddyfile.nodes must be staged by an operator"));
+  assert.ok(!/rm -rf "\$stage" && mkdir -p "\$stage"/.test(wf));
+  assert.equal(existsSync(join(root, "scripts/test-relay-edge.sh")), true);
+});
+
 test("Caddy site allows relay WSS only on API domain and nodes use private ingress", () => {
   const site = read("deploy/docker/Caddyfile.site");
   assert.ok(site.includes("path /v1/relay/control /v1/relay/data"));

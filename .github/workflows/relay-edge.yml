@@ -1,7 +1,12 @@
 # Independent, manual approval workflow for relay edge enable/disable/rollback.
 # Ordinary Server/Harness releases never run this workflow and never change
-# relay authorization. It backs up the shared Caddy site fragment, validates
-# Caddy before reload, and restores the previous fragment on rollback.
+# relay authorization.
+#   enable   installs verified Caddyfile.site/Caddyfile.nodes fragments from
+#            this commit (Web/Admin/API plus the shared node host)
+#   disable  removes only nodes.caddy; Web/Admin/API stay untouched
+#   rollback restores both fragments from the latest verified change batch
+# Every change snapshots the current fragments first, validates Caddy before
+# reload, and restores the same batch snapshot on validate/reload failure.
 # Requires the production-relay environment and explicit reason.
 
 name: Relay edge migration
@@ -40,75 +45,227 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Package edge fragments from this commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s deploy/docker/Caddyfile.site
+          test -s deploy/docker/Caddyfile.nodes
+          {
+            echo "SITE_SHA256=$(sha256sum deploy/docker/Caddyfile.site | cut -d' ' -f1)"
+            echo "NODES_SHA256=$(sha256sum deploy/docker/Caddyfile.nodes | cut -d' ' -f1)"
+            echo "SITE_B64<<XGRASS_B64_EOF"
+            base64 -w0 deploy/docker/Caddyfile.site
+            echo
+            echo "XGRASS_B64_EOF"
+            echo "NODES_B64<<XGRASS_B64_EOF"
+            base64 -w0 deploy/docker/Caddyfile.nodes
+            echo
+            echo "XGRASS_B64_EOF"
+          } >> "$GITHUB_ENV"
+
       - name: Apply relay edge change with backup, validate and rollback
         uses: appleboy/ssh-action@v1
         env:
           ACTION: ${{ inputs.action }}
           REASON: ${{ inputs.reason }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SITE_B64: ${{ env.SITE_B64 }}
+          NODES_B64: ${{ env.NODES_B64 }}
+          SITE_SHA256: ${{ env.SITE_SHA256 }}
+          NODES_SHA256: ${{ env.NODES_SHA256 }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           password: ${{ secrets.DEPLOY_PASSWORD }}
           fingerprint: ${{ secrets.DEPLOY_FINGERPRINT }}
-          envs: ACTION,REASON
+          envs: ACTION,REASON,RUN_ID,RUN_ATTEMPT,SITE_B64,NODES_B64,SITE_SHA256,NODES_SHA256
           script: |
             set -euo pipefail
-            test -n "$REASON" || { echo "reason required" >&2; exit 1; }
-            root=/root/xgrass-chat
-            stage=/tmp/xgrass-relay-edge
-            rm -rf "$stage" && mkdir -p "$stage"
-            echo "$ACTION" > "$stage/action"
-            echo "$REASON" > "$stage/reason"
+            umask 077
+            log() { echo "relay-edge: $*" >&2; }
+
+            test -n "${REASON:-}" || { log "reason required"; exit 1; }
+            case "$ACTION" in
+              enable|disable|rollback) ;;
+              *) log "invalid action"; exit 1 ;;
+            esac
+
+            # Per-run staging directory; cleanup is limited to this directory.
+            stage="$(mktemp -d /tmp/xgrass-relay-edge.XXXXXXXX)"
+            batchdir=""
+            cleanup() { [ -n "$stage" ] && rm -rf -- "$stage"; }
+            trap cleanup EXIT
+
+            # Decode and verify the fragments from this commit before touching
+            # any live site file.
+            if [ "$ACTION" = "enable" ]; then
+              test -n "${SITE_B64:-}" && test -n "${NODES_B64:-}" || {
+                log "Caddyfile.site/Caddyfile.nodes were not transferred"; exit 1;
+              }
+              test -n "${SITE_SHA256:-}" && test -n "${NODES_SHA256:-}" || {
+                log "fragment digests missing"; exit 1;
+              }
+              printf '%s' "$SITE_B64" | tr -d '\n\r ' | base64 -d > "$stage/Caddyfile.site"
+              printf '%s' "$NODES_B64" | tr -d '\n\r ' | base64 -d > "$stage/Caddyfile.nodes"
+              test -s "$stage/Caddyfile.site" && test -s "$stage/Caddyfile.nodes" || {
+                log "staged edge fragment is empty"; exit 1;
+              }
+              printf '%s  %s\n' "$SITE_SHA256" "$stage/Caddyfile.site" | sha256sum -c - >/dev/null || {
+                log "Caddyfile.site digest mismatch"; exit 1;
+              }
+              printf '%s  %s\n' "$NODES_SHA256" "$stage/Caddyfile.nodes" | sha256sum -c - >/dev/null || {
+                log "Caddyfile.nodes digest mismatch"; exit 1;
+              }
+            fi
 
             # Locate the live shared edge container by its Caddyfile import.
-            edge="$(docker ps --format '{{.ID}}' | while read -r cid; do
-              docker exec "$cid" grep -Fq 'import /etc/caddy/sites/*.caddy' /etc/caddy/Caddyfile 2>/dev/null && echo "$cid" && break
-            done)"
-            test -n "$edge" || { echo "shared Caddy edge not found" >&2; exit 1; }
+            # Isolated tests may pin EDGE_CONTAINER_ID so another Caddy on the
+            # same Docker daemon cannot be selected.
+            edge="${EDGE_CONTAINER_ID:-}"
+            if [ -z "$edge" ]; then
+              found=""
+              for cid in $(docker ps --format '{{.ID}}'); do
+                if docker exec "$cid" grep -Fq 'import /etc/caddy/sites/*.caddy' /etc/caddy/Caddyfile 2>/dev/null; then
+                  found="$cid"
+                  break
+                fi
+              done
+              edge="$found"
+            fi
+            test -n "$edge" || { log "shared Caddy edge not found"; exit 1; }
             host_sites="$(docker inspect "$edge" --format '{{range .Mounts}}{{if eq .Destination "/etc/caddy/sites"}}{{.Source}}{{end}}{{end}}')"
-            test -n "$host_sites" || { echo "shared Caddy sites mount not found" >&2; exit 1; }
-            mkdir -p "$host_sites/.backup"
-            ts="$(date -u +%Y%m%dT%H%M%SZ)"
-            if [ "$ACTION" = "rollback" ]; then
-              latest="$(ls -1t "$host_sites/.backup"/chat.caddy.* 2>/dev/null | head -n1 || true)"
-              test -n "$latest" || { echo "no chat.caddy backup found" >&2; exit 1; }
-              cp "$latest" "$host_sites/chat.caddy"
-              latest_nodes="$(ls -1t "$host_sites/.backup"/nodes.caddy.* 2>/dev/null | head -n1 || true)"
-              if [ -n "$latest_nodes" ]; then
-                cp "$latest_nodes" "$host_sites/nodes.caddy"
-              else
-                rm -f "$host_sites/nodes.caddy"
-              fi
-            else
-              test -f /tmp/xgrass-relay-edge/Caddyfile.site || { echo "Caddyfile.site must be staged by an operator before enabling" >&2; exit 1; }
-              test -f /tmp/xgrass-relay-edge/Caddyfile.nodes || { echo "Caddyfile.nodes must be staged by an operator before enabling" >&2; exit 1; }
+            test -n "$host_sites" || { log "shared Caddy sites mount not found"; exit 1; }
+            # Docker Desktop on Windows reports bind sources as "C:\..."; convert
+            # so the rest of this script can use Unix paths. No-op on Linux.
+            case "$host_sites" in
+              [A-Za-z]:\\*|[A-Za-z]:/*)
+                command -v cygpath >/dev/null 2>&1 || { log "host sites mount is a Windows path but cygpath is missing"; exit 1; }
+                host_sites="$(cygpath -u "$host_sites")"
+                ;;
+            esac
+            test -d "$host_sites" || { log "shared Caddy sites mount is not a directory: $host_sites"; exit 1; }
+            backup_root="$host_sites/.backup"
+            mkdir -p "$backup_root"
+
+            validate_caddy() {
+              docker exec "$edge" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            }
+            reload_caddy() {
+              docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+            }
+            edge_running() {
+              [ "$(docker inspect -f '{{.State.Running}}' "$edge" 2>/dev/null || true)" = "true" ] &&
+                docker exec "$edge" true >/dev/null 2>&1
+            }
+
+            snapshot_current() {
+              local dir="$1"
+              mkdir -p "$dir"
               if [ -f "$host_sites/chat.caddy" ]; then
-                cp "$host_sites/chat.caddy" "$host_sites/.backup/chat.caddy.${ts}"
+                cp -p "$host_sites/chat.caddy" "$dir/chat.caddy"
+                echo present > "$dir/chat.present"
+              else
+                echo absent > "$dir/chat.present"
               fi
               if [ -f "$host_sites/nodes.caddy" ]; then
-                cp "$host_sites/nodes.caddy" "$host_sites/.backup/nodes.caddy.${ts}"
+                cp -p "$host_sites/nodes.caddy" "$dir/nodes.caddy"
+                echo present > "$dir/nodes.present"
+              else
+                echo absent > "$dir/nodes.present"
               fi
-              cp /tmp/xgrass-relay-edge/Caddyfile.site "$host_sites/chat.caddy"
-              cp /tmp/xgrass-relay-edge/Caddyfile.nodes "$host_sites/nodes.caddy"
-            fi
-            if ! docker exec "$edge" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
-              if [ "$ACTION" = "rollback" ]; then
-                echo "caddy validate failed after rollback; inspect backups manually" >&2
+              : > "$dir/SHA256SUMS"
+              for f in chat.caddy nodes.caddy; do
+                if [ -f "$dir/$f" ]; then
+                  ( cd "$dir" && sha256sum "$f" ) >> "$dir/SHA256SUMS"
+                fi
+              done
+            }
+            verify_snapshot() {
+              local dir="$1"
+              ( cd "$dir" && sha256sum -c SHA256SUMS >/dev/null 2>&1 )
+            }
+            restore_snapshot() {
+              local dir="$1"
+              if [ "$(cat "$dir/chat.present")" = present ]; then
+                cp -p "$dir/chat.caddy" "$host_sites/chat.caddy" || return 1
+              else
+                rm -f "$host_sites/chat.caddy" || return 1
+              fi
+              if [ "$(cat "$dir/nodes.present")" = present ]; then
+                cp -p "$dir/nodes.caddy" "$host_sites/nodes.caddy" || return 1
+              else
+                rm -f "$host_sites/nodes.caddy" || return 1
+              fi
+            }
+            restore_batch_and_fail() {
+              local reason_msg="$1"
+              log "$reason_msg; restoring snapshot $batchdir/before"
+              if ! restore_snapshot "$batchdir/before"; then
+                log "CRITICAL: failed to restore $batchdir/before; manual recovery required"
                 exit 1
               fi
-              if [ -f "$host_sites/.backup/chat.caddy.${ts}" ]; then
-                cp "$host_sites/.backup/chat.caddy.${ts}" "$host_sites/chat.caddy"
-              else
-                rm -f "$host_sites/chat.caddy"
+              if ! restore_validate_out="$(validate_caddy 2>&1)"; then
+                log "CRITICAL: restored configuration failed caddy validate; manual recovery required ($batchdir/before): $restore_validate_out"
+                exit 1
               fi
-              if [ -f "$host_sites/.backup/nodes.caddy.${ts}" ]; then
-                cp "$host_sites/.backup/nodes.caddy.${ts}" "$host_sites/nodes.caddy"
-              else
-                rm -f "$host_sites/nodes.caddy"
+              if ! restore_reload_out="$(reload_caddy 2>&1)"; then
+                log "CRITICAL: restored configuration failed caddy reload; manual recovery required ($batchdir/before): $restore_reload_out"
+                exit 1
               fi
-              docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
-              echo "caddy validate failed; previous site fragments restored" >&2
+              if ! edge_running; then
+                log "CRITICAL: shared Caddy is not running after restore; manual recovery required ($batchdir/before)"
+                exit 1
+              fi
+              log "previous site fragments restored, validated and reloaded; Caddy is running"
               exit 1
+            }
+
+            batch="$(date -u +%Y%m%dT%H%M%SZ)-${RUN_ID:-local}-${RUN_ATTEMPT:-0}-$$"
+            batchdir="$backup_root/$batch"
+            snapshot_current "$batchdir/before"
+            echo "$ACTION" > "$batchdir/action"
+            printf '%s\n' "$REASON" > "$batchdir/reason"
+
+            if [ "$ACTION" = "enable" ]; then
+              cp "$stage/Caddyfile.site" "$host_sites/chat.caddy" || restore_batch_and_fail "failed to install chat.caddy"
+              cp "$stage/Caddyfile.nodes" "$host_sites/nodes.caddy" || restore_batch_and_fail "failed to install nodes.caddy"
+            elif [ "$ACTION" = "disable" ]; then
+              # Remove only the node site; Web/Admin/API fragments and server
+              # relay authorization stay untouched.
+              rm -f "$host_sites/nodes.caddy"
+            else
+              target="$(find "$backup_root" -mindepth 1 -maxdepth 1 -type d | sort -r | while read -r d; do
+                if [ -f "$d/verified" ] && [ ! -f "$d/rolled_back" ]; then
+                  case "$(cat "$d/action" 2>/dev/null || true)" in
+                    enable|disable) echo "$d"; break ;;
+                  esac
+                fi
+              done)"
+              test -n "$target" || restore_batch_and_fail "no verified snapshot available for rollback"
+              test -d "$target/before" || restore_batch_and_fail "snapshot $target has no before state"
+              if ! verify_snapshot "$target/before"; then
+                restore_batch_and_fail "snapshot $target/before failed integrity check"
+              fi
+              log "restoring verified batch $(basename "$target")"
+              restore_snapshot "$target/before" || restore_batch_and_fail "failed to restore $target/before"
             fi
-            docker exec "$edge" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
-            echo "relay edge action=$ACTION applied (server relay switch/allow-list are separate configuration)"
+
+            if ! validate_out="$(validate_caddy 2>&1)"; then
+              log "caddy validate output: $validate_out"
+              restore_batch_and_fail "caddy validate failed"
+            fi
+            if ! reload_out="$(reload_caddy 2>&1)"; then
+              log "caddy reload output: $reload_out"
+              restore_batch_and_fail "caddy reload failed"
+            fi
+            if ! edge_running; then
+              restore_batch_and_fail "shared Caddy is not running after reload"
+            fi
+
+            touch "$batchdir/verified"
+            if [ "$ACTION" = "rollback" ]; then
+              touch "$target/rolled_back"
+            fi
+            echo "$ACTION applied and verified (server relay switch/allow-list are separate configuration)"

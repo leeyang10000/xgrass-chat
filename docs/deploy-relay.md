@@ -79,7 +79,7 @@
 ## 5. 构建与发布门禁
 
 - `prepare-sidecar.mjs`、`tauri.conf.json`、`src-tauri/src/sidecar.rs`、`Dockerfile.harness` 均不再下载/注入/打包 `frpc`/`frps`。离线回归见 `scripts/prepare-sidecar.test.mjs`。
-- 普通 Server/Harness/Desktop 发布不改变中继授权范围、不重启 MySQL、不覆盖共享 Caddy、不启动旧服务。`relay-edge.yml` 是独立手动审批工作流（`production-relay`），执行前备份 `chat.caddy` / `nodes.caddy` 并 `caddy validate`，失败自动恢复两份旧片段；enable 时同时部署 `Caddyfile.site` 与 `Caddyfile.nodes`（普通证书，站点不再使用 on-demand TLS）。
+- 普通 Server/Harness/Desktop 发布不改变中继授权范围、不重启 MySQL、不覆盖共享 Caddy、不启动旧服务。`relay-edge.yml` 是独立手动审批工作流（`production-relay`）：从当前提交传输 `Caddyfile.site` / `Caddyfile.nodes` 到每次运行独立的临时目录并校验摘要后，才快照共享 Caddy 的 `chat.caddy` / `nodes.caddy`（记录原文件不存在状态）和修改线上片段；修改后先 `caddy validate` 再 reload，校验或重载失败时恢复同一批次快照、重新校验并确认 Caddy 运行，恢复失败明确输出 `CRITICAL` 告警。`enable` 安装两个片段；`disable` 只撤下 `nodes.caddy`，保留 Web/Admin/API 片段且不改服务端中继授权；`rollback` 仅选择已标记 `verified` 且未回滚过的变更批次，整批恢复两个片段。隔离验证见 `scripts/test-relay-edge.sh`。
 - 旧 `deploy-frp.yml`、`compose.frp.yaml`、`frps.toml`、`Dockerfile.frps`、`fetch-frp.*` 已删除；严禁恢复。
 
 ## 6. 验收与生产启用顺序
@@ -90,3 +90,7 @@
 4. **生产前盘点**：确认旧 FRP 是否仍部署、旧端口/服务归属、共享 Caddy 全局 `on_demand_tls` 是否已有其他站点策略；备份镜像、配置、MySQL 与主密钥；通知停用窗口。不得全栈 `down -v`。
 5. **逐级启用**：Server 总开关默认开启，可在管理后台随时关闭或收紧试点名单；再逐节点打开本机「允许远程访问」；外网复验后再扩大。
 6. **回滚**：先撤销节点授权并关闭 Server relay，确认列表无地址、已知 URL 与数据流不可用；再还原已验证的 Caddy 片段与无 FRP 安全版本。若没有旧无 FRP 包，保持本版关闭远程；绝不自动恢复 FRP 下载/执行。保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置，复验三个原站点及其他共享站点。
+
+## 7. 节点域名 TLS 握手失败
+
+若 `chat.example.com` / `chat-server.example.com` 证书正常，而 `chat-nodes.example.com` 在握手阶段返回 `ERR_SSL_PROTOCOL_ERROR` 或 `tlsv1 alert internal error`（根路径也拿不到 HTTP 状态），说明共享边缘没有为该精确主机提供站点块或证书。Web 与 Android 公网中继都会失败；桌面端 `relay control session ready` 只证明控制通道，不证明节点站点可用。不要关闭证书校验。将修复后的 `relay-edge.yml` 合入默认分支后，在 `production-relay` 审批下执行 `enable`（原因写明本次故障），确认 `https://chat-nodes.example.com/` 返回 Caddy 404 后再复验 `/n/<label>/api/meta`。若只需撤下节点站点，用 `disable`，不要重跑会覆盖 `chat.caddy` 的旧脚本。

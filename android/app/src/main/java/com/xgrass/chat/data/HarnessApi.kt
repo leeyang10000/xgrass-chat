@@ -579,13 +579,7 @@ class HarnessApi(
                     }
                 } catch (e: SSLException) {
                     val pem = runCatching { capturePeerCertificatePem(origin) }.getOrNull()
-                    val certError = HarnessError(
-                        "节点 TLS 证书不受信任：${e.message ?: e.javaClass.simpleName}",
-                        code = "tls_certificate",
-                        certificate = true,
-                        certificatePem = pem,
-                    )
-                    Result.failure(certError)
+                    Result.failure(sslFailure(e.message ?: e.javaClass.simpleName, pem))
                 } catch (e: IOException) {
                     Result.failure(networkError(e))
                 }
@@ -613,12 +607,7 @@ class HarnessApi(
 
         private fun networkError(e: IOException): HarnessError {
             if (e is SSLException || e is SSLHandshakeException) {
-                return HarnessError(
-                    "节点 TLS 证书不受信任：${e.message ?: e.javaClass.simpleName}",
-                    code = "tls_certificate",
-                    network = true,
-                    certificate = true,
-                )
+                return sslFailure(e.message ?: e.javaClass.simpleName)
             }
             val detail = when (e) {
                 is SocketTimeoutException -> "连接超时"
@@ -626,6 +615,39 @@ class HarnessApi(
                 else -> e.message ?: e.javaClass.simpleName
             }
             return HarnessError("无法连接到节点：$detail", code = "network_error", network = true)
+        }
+
+        /**
+         * Handshake alerts (missing site cert / protocol abort) are reachability
+         * failures. Trust-path errors stay terminal certificate failures.
+         */
+        internal fun sslFailure(detail: String, certificatePem: String? = null): HarnessError {
+            val lower = detail.lowercase()
+            val protocolAbort = lower.contains("alert internal") ||
+                lower.contains("protocol") ||
+                lower.contains("unexpected eof") ||
+                lower.contains("connection reset") ||
+                lower.contains("handshake abort")
+            val trustFailure = lower.contains("trust") ||
+                lower.contains("certpath") ||
+                lower.contains("pkix") ||
+                lower.contains("unverified") ||
+                lower.contains("hostname") ||
+                (lower.contains("certificate") && !protocolAbort)
+            if (trustFailure || !protocolAbort) {
+                return HarnessError(
+                    "节点 TLS 证书不受信任：$detail",
+                    code = "tls_certificate",
+                    network = true,
+                    certificate = true,
+                    certificatePem = certificatePem,
+                )
+            }
+            return HarnessError(
+                "无法连接到节点：$detail",
+                code = "network_error",
+                network = true,
+            )
         }
 
         private fun encodeUrlComponent(value: String): String =
