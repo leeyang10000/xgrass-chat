@@ -11,8 +11,9 @@ inputs:
     description: SSH password
     required: true
   fingerprint:
-    description: SHA256 host key fingerprint
-    required: true
+    description: SHA256 host key fingerprint; empty keeps appleboy's optional behavior
+    required: false
+    default: ''
   stage_templates:
     description: Upload the non-secret Compose templates before deployment
     default: 'false'
