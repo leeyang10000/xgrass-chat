@@ -164,7 +164,7 @@ pub(crate) struct IndexFileRequest {
 pub struct KbShared {
     root: PathBuf,
     state: Mutex<State>,
-    lexicon: Lexicon,
+    lexicon: Arc<Lexicon>,
 }
 
 impl KbShared {
@@ -537,6 +537,11 @@ impl KbService {
             .filter_map(|index| catalog.entry(*index).map(Citation::to_json))
             .collect();
         let has_more = !documents.is_empty() && offset + documents.len() < total;
+        let empty_option = if self.shared.lexicon.is_empty() {
+            "Try different keywords; no synonym dictionary is active, so only exact tokens were searched"
+        } else {
+            "Try different keywords or synonyms; the search already expanded HowNet/WordNet near-synonyms once"
+        };
         Ok(json!({
             "success": true,
             "mode": "keyword",
@@ -550,7 +555,7 @@ impl KbService {
                 next_steps(
                     "No matching pages",
                     vec![
-                        "Try different keywords or synonyms; the search already expanded HowNet/WordNet near-synonyms once",
+                        empty_option,
                         "Use browse_documents to confirm the document is in the library",
                         "Index the document with index_document if it is missing",
                     ],
@@ -3576,6 +3581,95 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("synonyms"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn keyword_search_uses_embedded_synonyms_without_external_files() {
+        let root = temp_dir();
+        write_file(
+            &root,
+            "manual.md",
+            "# 设备保养\n请按手册说明定期保养设备，检查毛病。\n",
+        );
+        write_file(&root, "happy.md", "# Glad\nEverything looks glad today.\n");
+        write_file(
+            &root,
+            "car.md",
+            "# Motorcar\nA motorcar is parked outside.\n",
+        );
+        write_file(&root, "error.md", "# Blunder\nThat blunder cost time.\n");
+        let kb = markdown_service(&root);
+        for name in ["manual.md", "happy.md", "car.md", "error.md"] {
+            kb.index_document(&context(&root), json!({ "path": name }))
+                .await
+                .unwrap();
+        }
+        let shared = kb.shared();
+        assert!(!root.join("kb/hownet.txt").exists());
+        assert!(!root.join("kb/wordnet").exists());
+        assert!(!root.join("kb/data.noun").exists());
+
+        for (query, expected_doc) in [
+            ("维修", "manual.md"),
+            ("故障", "manual.md"),
+            ("happy", "happy.md"),
+            ("automobile", "car.md"),
+            ("error", "error.md"),
+        ] {
+            let empty_expression = synonyms::match_query(query, &Lexicon::empty()).unwrap();
+            assert!(!empty_expression.contains(" OR "), "{empty_expression}");
+            let empty_hits: i64 = {
+                let state = shared.state.lock().unwrap();
+                state
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH ?1",
+                        params![empty_expression],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(
+                empty_hits, 0,
+                "empty lexicon unexpectedly matched {query} via {empty_expression}"
+            );
+            let result = kb.search(json!({ "query": query })).unwrap();
+            assert!(result["total"].as_u64().unwrap() >= 1, "{query}: {result}");
+            let documents = result["documents"].as_array().unwrap();
+            assert!(
+                documents
+                    .iter()
+                    .any(|document| document["name"] == expected_doc),
+                "{query}: {result}"
+            );
+        }
+
+        let zh_only = kb.search(json!({ "query": "故障" })).unwrap();
+        assert!(zh_only["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|document| document["name"] == "manual.md"));
+        let en_only = kb.search(json!({ "query": "error" })).unwrap();
+        assert!(en_only["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|document| document["name"] == "error.md"));
+
+        let expression = synonyms::match_query("零件号AB-12", &shared.lexicon).unwrap();
+        assert_eq!(expression, "\"零件\" AND \"件号\" AND \"ab\" AND \"12\"");
+
+        let first = kb.search(json!({ "query": "happy" })).unwrap();
+        let second = kb.search(json!({ "query": "happy" })).unwrap();
+        assert_eq!(first["total"], second["total"]);
+        assert_eq!(first["documents"], second["documents"]);
+
+        let reopened = KbShared::open(&root).unwrap();
+        assert!(Arc::ptr_eq(&shared.lexicon, &reopened.lexicon));
+        assert!(!root.join("kb/hownet.txt").exists());
+        assert!(!root.join("kb/wordnet").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -36,7 +36,9 @@
     "externalBin": ["binaries/cua-driver", "binaries/xgrass-harness"],
     "resources": {
       "../built-in-apps": "built-in-apps",
-      "../built-in-skills": "built-in-skills"
+      "../built-in-skills": "built-in-skills",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../crates/xgrass-core/assets/synonyms/licenses": "licenses/synonyms"
     },
     "windows": {
       "nsis": {

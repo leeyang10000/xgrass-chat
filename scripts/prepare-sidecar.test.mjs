@@ -24,6 +24,33 @@ test("packaging config and build scripts contain no FRP download/distribution ch
   assert.ok(!/fatedier\/frp/i.test(notices), "third-party notices must reflect actual shipped artifacts");
 });
 
+test("harness sidecar verifies embedded dictionaries and ships license resources", () => {
+  const prepare = read("scripts/prepare-sidecar.mjs");
+  assert.ok(prepare.includes('"check-kb-synonyms"'), "prepare-sidecar must run embedded self-check");
+  assert.ok(/cross target/.test(prepare), "cross builds must skip native self-check");
+  assert.ok(prepare.includes("verifyEmbeddedSidecar(dest)"), "host builds must verify copied sidecar");
+  const tauri = JSON.parse(read("src-tauri/tauri.conf.json"));
+  assert.equal(tauri.bundle.resources["../THIRD_PARTY_NOTICES.md"], "THIRD_PARTY_NOTICES.md");
+  assert.equal(
+    tauri.bundle.resources["../crates/xgrass-core/assets/synonyms/licenses"],
+    "licenses/synonyms",
+  );
+  assert.ok(!JSON.stringify(tauri.bundle.resources).includes(".zst"), "must not duplicate embedded .zst assets");
+  const notices = read("THIRD_PARTY_NOTICES.md");
+  assert.ok(notices.includes("OpenHowNet HowNet core data (MIT)"));
+  assert.ok(notices.includes("Princeton WordNet 3.0 (WordNet 3.0 License)"));
+  assert.ok(existsSync(join(root, "scripts/verify-kb-synonyms.mjs")));
+  for (const file of [
+    "crates/xgrass-core/assets/synonyms/hownet.zst",
+    "crates/xgrass-core/assets/synonyms/wordnet.zst",
+    "crates/xgrass-core/assets/synonyms/manifest.json",
+    "crates/xgrass-core/assets/synonyms/licenses/OpenHowNet-MIT.txt",
+    "crates/xgrass-core/assets/synonyms/licenses/WordNet-3.0-LICENSE.txt",
+  ]) {
+    assert.ok(existsSync(join(root, file)), `missing dictionary asset ${file}`);
+  }
+});
+
 test("compose control defaults relay on and only maps private loopback ingress", () => {
   const control = read("deploy/docker/compose.control.yaml");
   assert.ok(!/frps|frp/i.test(control), "compose must not define legacy FRP services or ports");

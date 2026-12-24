@@ -44,6 +44,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node (KB asset verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify embedded KB synonym assets (offline)
+        run: node scripts/verify-kb-synonyms.mjs
+
       - name: Validate tag and compute image references
         id: validate
         shell: bash
@@ -89,14 +97,15 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
-      - name: Build and push xgrass-harness
-        id: build
+      - name: Build xgrass-harness image locally
+        id: build_local
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile.harness
           platforms: linux/amd64
-          push: true
+          load: true
+          push: false
           tags: ${{ steps.validate.outputs.harness_tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -105,6 +114,39 @@ jobs:
           cache-to: type=gha,mode=max,scope=publish-xgrass-harness,ignore-error=true
           provenance: false
           sbom: false
+
+      - name: Verify harness image offline and licenses before push
+        shell: bash
+        env:
+          IMAGE_PREFIX: ${{ env.IMAGE_PREFIX }}
+          TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_PREFIX}/xgrass-harness:${TAG}"
+          docker run --rm --network none "$image" check-kb-synonyms > /tmp/harness-check.json
+          node -e 'const fs=require("node:fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(!j.ok||j.sources.hownet.origin!=="embedded"||j.sources.wordnet.origin!=="embedded")process.exit(1);console.log(`embedded check ok: HowNet zh=${j.sources.hownet.zh_groups}/${j.sources.hownet.zh_words} en=${j.sources.hownet.en_groups}/${j.sources.hownet.en_words}; WordNet ${j.sources.wordnet.groups} synsets`)' /tmp/harness-check.json
+          docker run --rm --network none --entrypoint sh "$image" -c \
+            'test -x /usr/local/bin/xgrass-harness && test -s /app/THIRD_PARTY_NOTICES.md && test -s /app/licenses/synonyms/OpenHowNet-MIT.txt && test -s /app/licenses/synonyms/WordNet-3.0-LICENSE.txt && ! find /app /data -type f \( -name "*.zst" -o -name "hownet.txt" -o -name "data.noun" \) | grep -q .'
+
+      - name: Push xgrass-harness image
+        id: build
+        shell: bash
+        env:
+          IMAGE_PREFIX: ${{ env.IMAGE_PREFIX }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          SHA7: ${{ steps.validate.outputs.sha7 }}
+        run: |
+          set -euo pipefail
+          docker push "${IMAGE_PREFIX}/xgrass-harness:${TAG}"
+          if [ "$TAG" != "$SHA7" ]; then
+            docker push "${IMAGE_PREFIX}/xgrass-harness:${SHA7}"
+          fi
+          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_PREFIX}/xgrass-harness:${TAG}" | awk -F@ -v repo="${IMAGE_PREFIX}/xgrass-harness" '$1 == repo { print $2; exit }')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: xgrass-harness digest missing or invalid (${digest:-<empty>})." >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Record publish result
         if: always()
@@ -181,6 +223,17 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
 
+      - name: Set up Node (KB asset verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify checked-in embedded KB synonym assets (offline)
+        run: node scripts/verify-kb-synonyms.mjs
+
+      - name: Test embedded KB synonym runtime
+        run: cargo test --locked -p xgrass-core --lib kb::synonyms
+
       - name: Build xgrass-harness
         run: cargo build --locked --release -p xgrass-host --bin xgrass-harness
 
@@ -192,8 +245,38 @@ jobs:
           $line = (rustc -vV | Select-String '^host: ').ToString()
           $triple = $line.Substring(6).Trim()
           if (-not $triple) { throw 'missing host triple' }
+          $stage = Join-Path $env:RUNNER_TEMP "harness-pack-$triple"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'licenses\synonyms') | Out-Null
+          Copy-Item target/release/xgrass-harness.exe $stage
+          Copy-Item THIRD_PARTY_NOTICES.md $stage
+          Copy-Item crates/xgrass-core/assets/synonyms/licenses/* (Join-Path $stage 'licenses\synonyms')
           $archive = "xgrass-harness-$triple.zip"
-          Compress-Archive -Path target/release/xgrass-harness.exe -DestinationPath $archive -Force
+          Compress-Archive -Path @((Join-Path $stage 'xgrass-harness.exe'), (Join-Path $stage 'THIRD_PARTY_NOTICES.md'), (Join-Path $stage 'licenses')) -DestinationPath $archive -Force
+          $verify = Join-Path $env:RUNNER_TEMP "harness-verify-$triple"
+          Remove-Item -Recurse -Force $verify -ErrorAction SilentlyContinue
+          Expand-Archive -Path $archive -DestinationPath $verify -Force
+          if (-not (Test-Path (Join-Path $verify 'xgrass-harness.exe'))) { throw 'missing binary in archive' }
+          if (-not (Test-Path (Join-Path $verify 'THIRD_PARTY_NOTICES.md'))) { throw 'missing notices in archive' }
+          if (-not (Test-Path (Join-Path $verify 'licenses\synonyms\OpenHowNet-MIT.txt'))) { throw 'missing HowNet license in archive' }
+          if (-not (Test-Path (Join-Path $verify 'licenses\synonyms\WordNet-3.0-LICENSE.txt'))) { throw 'missing WordNet license in archive' }
+          if (Get-ChildItem -Recurse $verify -File | Where-Object { $_.Name -like '*.zst' -or $_.Name -eq 'hownet.txt' -or $_.Name -eq 'data.noun' }) { throw 'archive must not contain dictionary source files' }
+          $emptyHome = Join-Path $verify 'empty-home'
+          Push-Location $verify
+          try {
+            $env:XGRASS_HOME = $emptyHome
+            # PowerShell `>` writes UTF-16; parse stdout directly instead of redirecting.
+            $report = & .\xgrass-harness.exe check-kb-synonyms | Out-String
+            if ($LASTEXITCODE -ne 0) { throw 'offline archive self-check failed' }
+            $parsed = $report | ConvertFrom-Json
+            if ($parsed.ok -ne $true -or $parsed.sources.hownet.origin -ne 'embedded' -or $parsed.sources.wordnet.origin -ne 'embedded') {
+              throw 'offline archive self-check report was not embedded'
+            }
+          } finally {
+            Pop-Location
+          }
+          if (Test-Path (Join-Path $emptyHome 'kb')) { throw 'self-check wrote user dictionary data' }
+          Remove-Item -Recurse -Force $verify
           Get-Item $archive | Select-Object Name, Length
 
       - name: Package binary (Unix)
@@ -203,8 +286,31 @@ jobs:
           set -euo pipefail
           triple="$(rustc -vV | sed -n 's/^host: //p')"
           [ -n "$triple" ] || { echo "missing host triple" >&2; exit 1; }
+          stage="${RUNNER_TEMP:-/tmp}/harness-pack-$triple"
+          rm -rf "$stage"
+          mkdir -p "$stage/licenses/synonyms"
+          cp target/release/xgrass-harness "$stage/"
+          cp THIRD_PARTY_NOTICES.md "$stage/"
+          cp crates/xgrass-core/assets/synonyms/licenses/* "$stage/licenses/synonyms/"
           archive="xgrass-harness-${triple}.tar.gz"
-          tar -czf "$archive" -C target/release xgrass-harness
+          tar -czf "$archive" -C "$stage" xgrass-harness THIRD_PARTY_NOTICES.md licenses
+          verify="${RUNNER_TEMP:-/tmp}/harness-verify-$triple"
+          rm -rf "$verify"
+          mkdir -p "$verify"
+          tar -xzf "$archive" -C "$verify"
+          test -x "$verify/xgrass-harness"
+          test -s "$verify/THIRD_PARTY_NOTICES.md"
+          test -s "$verify/licenses/synonyms/OpenHowNet-MIT.txt"
+          test -s "$verify/licenses/synonyms/WordNet-3.0-LICENSE.txt"
+          if find "$verify" -type f \( -name '*.zst' -o -name 'hownet.txt' -o -name 'data.noun' \) | grep -q .; then
+            echo "archive must not contain dictionary source files" >&2
+            exit 1
+          fi
+          home="$verify/empty-home"
+          (cd "$verify" && XGRASS_HOME="$home" ./xgrass-harness check-kb-synonyms > check.json)
+          node -e 'const fs=require("node:fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(!j.ok||j.sources.hownet.origin!=="embedded"||j.sources.wordnet.origin!=="embedded")process.exit(1)' "$verify/check.json"
+          test ! -e "$home/kb"
+          rm -rf "$verify"
           ls -l "$archive"
 
       - name: Upload binary artifact

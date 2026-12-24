@@ -6,6 +6,7 @@
 
 import { spawnSync } from "node:child_process";
 import { chmod, copyFile, mkdir, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -73,7 +74,58 @@ async function main() {
   const dest = join(OUT_DIR, `xgrass-harness-${target}${ext}`);
   await copyFile(built, dest);
   if (!isWindows) await chmod(dest, 0o755);
+  if (cross) {
+    console.log(
+      `[prepare-sidecar] cross target ${target}; skipping embedded self-check (a native ${target} runner must verify it)`,
+    );
+  } else {
+    verifyEmbeddedSidecar(dest);
+  }
   console.log(`[prepare-sidecar] wrote ${dest}`);
+}
+
+function verifyEmbeddedSidecar(binary) {
+  const env = {
+    ...process.env,
+    XGRASS_HOME: join(tmpdir(), `xgrass-sidecar-check-${process.pid}`),
+  };
+  for (const key of ["XGRASS_SERVER_URL", "XGRASS_LOGIN_EMAIL", "XGRASS_LOGIN_PASSWORD"]) {
+    delete env[key];
+  }
+  console.log(`[prepare-sidecar] verify ${binary} check-kb-synonyms`);
+  const result = spawnSync(binary, ["check-kb-synonyms"], {
+    cwd: ROOT,
+    encoding: "utf8",
+    env,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  if (result.error) throw new Error(`sidecar self-check could not run: ${result.error.message}`);
+  if (result.status !== 0) {
+    throw new Error(
+      `sidecar self-check failed (exit ${result.status}): ${result.stderr || result.stdout}`,
+    );
+  }
+  let report;
+  try {
+    report = JSON.parse(result.stdout);
+  } catch (error) {
+    throw new Error(`sidecar self-check did not print valid JSON: ${error.message}`);
+  }
+  if (
+    report.ok !== true ||
+    report.sources?.hownet?.origin !== "embedded" ||
+    report.sources?.wordnet?.origin !== "embedded"
+  ) {
+    throw new Error("sidecar self-check did not confirm embedded HowNet and WordNet");
+  }
+  const hownet = report.sources.hownet;
+  const wordnet = report.sources.wordnet;
+  console.log(
+    `[prepare-sidecar] self-check ok: HowNet zh=${hownet.zh_groups}/${hownet.zh_words} en=${hownet.en_groups}/${hownet.en_words}; ` +
+      `WordNet ${["noun", "verb", "adj", "adv"]
+        .map((pos) => `${pos}=${wordnet.pos?.[pos]?.groups}/${wordnet.pos?.[pos]?.words}`)
+        .join(", ")}`,
+  );
 }
 
 main().catch((error) => {

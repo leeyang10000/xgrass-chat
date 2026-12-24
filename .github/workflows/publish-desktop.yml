@@ -114,11 +114,20 @@ jobs:
       - name: Install root dependencies
         run: npm ci
 
+      - name: Verify checked-in embedded KB synonym assets (offline)
+        run: node scripts/verify-kb-synonyms.mjs
+
+      - name: Test embedded KB synonym runtime
+        run: cargo test --locked -p xgrass-core --lib kb::synonyms
+
       - name: Install UI dependencies
         run: pnpm --dir ui install --frozen-lockfile
 
       - name: Fetch pinned Cua Driver sidecar
         run: node scripts/fetch-cua-driver.mjs
+
+      - name: Build and verify native harness sidecar before release
+        run: node scripts/prepare-sidecar.mjs --release
 
       - name: Build and release
         uses: tauri-apps/tauri-action@v0

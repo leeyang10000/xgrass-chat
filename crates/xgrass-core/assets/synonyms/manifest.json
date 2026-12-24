@@ -1,0 +1,363 @@
+{
+  "format_version": 1,
+  "generator": {
+    "tool": "crates/xgrass-core/examples/build_kb_synonyms.rs (feature kb-synonyms-generator)",
+    "command": "cargo run --locked -p xgrass-core --features kb-synonyms-generator --example build_kb_synonyms -- --hownet <path/to/HowNet.txt> --wordnet <path/to/WordNet-3.0/dict> --output crates/xgrass-core/assets/synonyms --retrieved <YYYY-MM-DD>",
+    "zstd": "zstd 0.13.6 (libzstd 1.6.0); level 19",
+    "compression_level": 19,
+    "retrieved": "2026-12-24"
+  },
+  "baseline": {
+    "hownet": {
+      "zh_groups": 12755,
+      "zh_words": 43686,
+      "en_groups": 6851,
+      "en_words": 22001
+    },
+    "wordnet": {
+      "noun": {
+        "groups": 39359,
+        "words": 88151
+      },
+      "verb": {
+        "groups": 5438,
+        "words": 8907
+      },
+      "adj": {
+        "groups": 6580,
+        "words": 14178
+      },
+      "adv": {
+        "groups": 1198,
+        "words": 2691
+      },
+      "groups": 52575,
+      "unique_words": 109256
+    }
+  },
+  "hownet": {
+    "format_version": 1,
+    "source": {
+      "name": "OpenHowNet core HowNet dictionary (HowNet.txt)",
+      "version": "OpenHowNet core data snapshot, 237,974 entries (OSS Last-Modified 2021-10-12)",
+      "download_url": "https://thunlp.oss-cn-qingdao.aliyuncs.com/OpenHowNet/HowNet.zip",
+      "download_page": "https://openhownet.thunlp.org/download",
+      "retrieved": "2026-12-24",
+      "archive": "HowNet.zip",
+      "archive_bytes": 8434509,
+      "archive_sha256": "28e5abf27d430fa204314dee0fa3d4275db1bf84433acc984dc3bb3e6d8df4fb",
+      "file": "HowNet.txt",
+      "file_bytes": 55993368,
+      "file_sha256": "445a6d227e7a0cb5d8272b086cae53734047d85db2d5db98b7eb5b55aca16db6",
+      "encoding": "UTF-8 (no BOM)",
+      "license": "MIT (OpenHowNet Data Open Source Usage Agreement; Copyright (c) 2019 THUNLP)",
+      "license_file": "licenses/OpenHowNet-MIT.txt",
+      "license_sha256": "e4bab5047c1a36cf978ed1fb564531a7383c4b28a14e6da27c773c5fce8cb49c",
+      "citation": "Qi, Yang, Liu, Dong, Sun, Dong. 2019. OpenHowNet: An Open Sememe-based Lexical Knowledge Base. arXiv:1901.09957."
+    },
+    "asset": "hownet.zst",
+    "compressed_bytes": 281990,
+    "compressed_sha256": "ec1d950833a9093c8ad072b37e5711b3759fbc88bec968601c8be5d245e15bca",
+    "uncompressed_bytes": 743273,
+    "uncompressed_sha256": "9738e45380a176b1e7e449821685b5f0480b90c03c80e8fe28481dad39c47850",
+    "stats": {
+      "raw_records": 237974,
+      "blank_def_records": 0,
+      "zh": {
+        "invalid_word_records": 43817,
+        "distinct_defs": 34341,
+        "singleton_groups": 19990,
+        "oversized_groups": 1566,
+        "duplicate_groups": 30,
+        "valid_groups": 12755,
+        "valid_words": 43686,
+        "invalid_word_sample": "\"",
+        "singleton_sample": [
+          "溃疡性"
+        ],
+        "oversized_sample": [
+          "功力",
+          "功夫",
+          "功底",
+          "匠心",
+          "天分",
+          "天才",
+          "天禀",
+          "天资",
+          "工力",
+          "工匠精神",
+          "工夫",
+          "手法",
+          "手艺",
+          "才具",
+          "才分",
+          "才力"
+        ]
+      },
+      "en": {
+        "invalid_word_records": 119186,
+        "distinct_defs": 15504,
+        "singleton_groups": 7641,
+        "oversized_groups": 963,
+        "duplicate_groups": 49,
+        "valid_groups": 6851,
+        "valid_words": 22001,
+        "invalid_word_sample": "a",
+        "singleton_sample": [
+          "resistance"
+        ],
+        "oversized_sample": [
+          "ability",
+          "aptitude",
+          "art",
+          "capability",
+          "competence",
+          "craft",
+          "craftsmanship",
+          "creativeness",
+          "endowment",
+          "faculty",
+          "gift",
+          "giftie",
+          "handicraft",
+          "skill",
+          "skillfulness",
+          "talent"
+        ]
+      }
+    },
+    "baseline": {
+      "zh_groups": 12755,
+      "zh_words": 43686,
+      "en_groups": 6851,
+      "en_words": 22001
+    },
+    "sentinels": {
+      "zh": [
+        {
+          "query": "维修",
+          "synonym": "保养"
+        },
+        {
+          "query": "故障",
+          "synonym": "毛病"
+        },
+        {
+          "query": "手册",
+          "synonym": "便览"
+        },
+        {
+          "query": "电脑",
+          "synonym": "服务器"
+        }
+      ],
+      "en": [
+        {
+          "query": "error",
+          "synonym": "blunder"
+        }
+      ]
+    }
+  },
+  "wordnet": {
+    "format_version": 1,
+    "source": {
+      "name": "Princeton WordNet 3.0 dictionary data files",
+      "version": "WordNet 3.0 (WordNet-3.0.tar.gz)",
+      "download_url": "https://wordnetcode.princeton.edu/3.0/WordNet-3.0.tar.gz",
+      "download_page": "https://wordnet.princeton.edu/download/current-version",
+      "retrieved": "2026-12-24",
+      "archive": "WordNet-3.0.tar.gz",
+      "archive_bytes": 11537239,
+      "archive_sha256": "640db279c949a88f61f851dd54ebbb22d003f8b90b85267042ef85a3781d3a52",
+      "directory": "WordNet-3.0/dict",
+      "encoding": "UTF-8",
+      "license": "WordNet 3.0 License (Copyright 2006 by Princeton University; redistribution permitted with copyright, license and disclaimer)",
+      "license_file": "licenses/WordNet-3.0-LICENSE.txt",
+      "license_sha256": "7731175a77952e259390b496fab905e57118b8d19ad3a8383c67eee724ff443f",
+      "citation": "Princeton University. 2006. WordNet 3.0."
+    },
+    "asset": "wordnet.zst",
+    "compressed_bytes": 522250,
+    "compressed_sha256": "776f3da4ba4b1a5561608cb5f75d2ac537283c5ffbb8fc2b47db2d7e234b33a7",
+    "uncompressed_bytes": 1872664,
+    "uncompressed_sha256": "2e337198b6c59c7e4a11f415277c9d4026c698007a611dd7ed43940104d15e20",
+    "stats": {
+      "files": {
+        "noun": {
+          "file": "data.noun",
+          "bytes": 15300280,
+          "sha256": "489f145e0f68877c0be5bd0eb4117adaaac52f38f6204eb8d85dbe2158b614cc",
+          "stats": {
+            "lines": 82144,
+            "non_record_lines": 0,
+            "synset_records": 82144,
+            "malformed_records": 29,
+            "short_groups": 42215,
+            "oversized_groups": 20,
+            "duplicate_groups": 521,
+            "valid_groups": 39359,
+            "valid_words": 88151,
+            "short_sample": [
+              "entity"
+            ],
+            "oversized_sample": [
+              "cesarean delivery",
+              "caesarean delivery",
+              "caesarian delivery",
+              "cesarean section",
+              "cesarian section",
+              "caesarean section",
+              "caesarian section",
+              "c-section",
+              "cesarean",
+              "cesarian",
+              "caesarean",
+              "caesarian",
+              "abdominal delivery"
+            ]
+          }
+        },
+        "verb": {
+          "file": "data.verb",
+          "bytes": 2772517,
+          "sha256": "7fff397e93b4fb152fdaee116747cf1c40d7badedccb4b63f5503e8e962d9102",
+          "stats": {
+            "lines": 13796,
+            "non_record_lines": 0,
+            "synset_records": 13796,
+            "malformed_records": 29,
+            "short_groups": 8041,
+            "oversized_groups": 20,
+            "duplicate_groups": 268,
+            "valid_groups": 5438,
+            "valid_words": 8907,
+            "short_sample": [
+              "respire"
+            ],
+            "oversized_sample": [
+              "overdress",
+              "dress up",
+              "fig out",
+              "fig up",
+              "deck up",
+              "gussy up",
+              "fancy up",
+              "trick up",
+              "deck out",
+              "trick out",
+              "prink",
+              "attire",
+              "get up",
+              "rig out",
+              "tog up",
+              "tog out"
+            ]
+          }
+        },
+        "adj": {
+          "file": "data.adj",
+          "bytes": 3155426,
+          "sha256": "f24b635368be441501c9b8001e9271fd3b30b203f00d91e332979e6f8fe35646",
+          "stats": {
+            "lines": 18185,
+            "non_record_lines": 0,
+            "synset_records": 18185,
+            "malformed_records": 29,
+            "short_groups": 11453,
+            "oversized_groups": 10,
+            "duplicate_groups": 113,
+            "valid_groups": 6580,
+            "valid_words": 14178,
+            "short_sample": [
+              "able"
+            ],
+            "oversized_sample": [
+              "annoying",
+              "bothersome",
+              "galling",
+              "irritating",
+              "nettlesome",
+              "pesky",
+              "pestering",
+              "pestiferous",
+              "plaguy",
+              "plaguey",
+              "teasing",
+              "vexatious",
+              "vexing"
+            ]
+          }
+        },
+        "adv": {
+          "file": "data.adv",
+          "bytes": 516696,
+          "sha256": "e66dbbda0e0359e41b7f225bff71dd0c263dc7c66c1b61abc9ba334973d92979",
+          "stats": {
+            "lines": 3650,
+            "non_record_lines": 0,
+            "synset_records": 3650,
+            "malformed_records": 29,
+            "short_groups": 2400,
+            "oversized_groups": 0,
+            "duplicate_groups": 23,
+            "valid_groups": 1198,
+            "valid_words": 2691,
+            "short_sample": [
+              "a cappella"
+            ],
+            "oversized_sample": []
+          }
+        }
+      },
+      "groups": 52575,
+      "unique_words": 109256
+    },
+    "baseline": {
+      "noun": {
+        "groups": 39359,
+        "words": 88151
+      },
+      "verb": {
+        "groups": 5438,
+        "words": 8907
+      },
+      "adj": {
+        "groups": 6580,
+        "words": 14178
+      },
+      "adv": {
+        "groups": 1198,
+        "words": 2691
+      },
+      "groups": 52575,
+      "unique_words": 109256
+    },
+    "sentinels": {
+      "noun": [
+        {
+          "query": "automobile",
+          "synonym": "motorcar"
+        }
+      ],
+      "verb": [
+        {
+          "query": "inhale",
+          "synonym": "inspire"
+        }
+      ],
+      "adj": [
+        {
+          "query": "happy",
+          "synonym": "glad"
+        }
+      ],
+      "adv": [
+        {
+          "query": "quickly",
+          "synonym": "speedily"
+        }
+      ]
+    }
+  }
+}

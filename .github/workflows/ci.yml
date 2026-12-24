@@ -37,14 +37,37 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
 
+      - name: Verify checked-in embedded KB synonym assets (offline)
+        run: node scripts/verify-kb-synonyms.mjs
+
       - name: Core, host and server tests (harness crate excluded from CI)
         run: |
           cargo test -p xgrass-app
-          cargo test -p xgrass-core
+          cargo test --locked -p xgrass-core
           cargo test -p xgrass-relay-protocol
           cargo test --locked -p xgrass-host
           cargo test --locked -p xgrass-server
           cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
+
+      - name: Offline harness embedded dictionary self-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p xgrass-host --bin xgrass-harness
+          exe="target/debug/xgrass-harness"
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="${exe}.exe"; fi
+          iso="$(mktemp -d)"
+          mkdir -p "$iso/home"
+          cp "$exe" "$iso/"
+          bin="$(basename "$exe")"
+          (cd "$iso" && XGRASS_HOME="$iso/home" "./$bin" check-kb-synonyms > check.json)
+          node -e 'const fs=require("node:fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(!j.ok||j.sources.hownet.origin!=="embedded"||j.sources.wordnet.origin!=="embedded")process.exit(1)' "$iso/check.json"
+          test ! -e "$iso/home/kb/hownet.txt"
+          test ! -e "$iso/home/kb/wordnet"
+          if find "$iso/home" -name '*.zst' | grep -q .; then
+            echo "embedded payloads must not be extracted to disk" >&2
+            exit 1
+          fi
 
   mysql:
     runs-on: [self-hosted, windows]

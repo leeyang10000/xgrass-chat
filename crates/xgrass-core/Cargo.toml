@@ -31,7 +31,16 @@ dirs.workspace = true
 base64.workspace = true
 sha2.workspace = true
 encoding_rs.workspace = true
+zstd.workspace = true
 ignore = "0.4"
+
+[features]
+kb-synonyms-generator = []
+
+[[example]]
+name = "build_kb_synonyms"
+path = "examples/build_kb_synonyms.rs"
+required-features = ["kb-synonyms-generator"]
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true

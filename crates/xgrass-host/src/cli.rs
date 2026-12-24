@@ -70,8 +70,41 @@ fn print_help() {
 xgrass-harness keys list|create --name NAME [--token TOKEN]|rename ID --name NAME|revoke ID|copy [--id ID]\n\
 xgrass-harness enroll --server-url URL --code CODE [--name NAME]\n\
 xgrass-harness login server --url URL --email EMAIL [--password PASS] [--name NAME]\n\
+xgrass-harness check-kb-synonyms\n\
+xgrass-harness licenses\n\
 xgrass-harness status"
     );
+}
+
+fn cli_check_kb_synonyms() -> ! {
+    match xgrass_core::kb::synonyms::check_embedded() {
+        Ok(value) => {
+            match serde_json::to_string_pretty(&value) {
+                Ok(text) => println!("{text}"),
+                Err(error) => exit_error(error),
+            }
+            std::process::exit(0);
+        }
+        Err(error) => {
+            let report = serde_json::json!({ "ok": false, "error": error });
+            if let Ok(text) = serde_json::to_string_pretty(&report) {
+                eprintln!("{text}");
+            }
+            eprintln!("xgrass-harness: check-kb-synonyms failed: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cli_licenses() -> ! {
+    for (title, text) in xgrass_core::kb::synonyms::embedded_license_texts() {
+        println!("{title}");
+        println!("{}", "=".repeat(title.len()));
+        println!("{}", text.trim_end());
+        println!();
+    }
+    println!("Full third-party notices: THIRD_PARTY_NOTICES.md");
+    std::process::exit(0);
 }
 
 fn open_cli_store() -> (HarnessStore, DataDirLock) {
@@ -333,6 +366,8 @@ pub fn run() {
         Some("keys") => cli_keys(&args[1..]),
         Some("enroll") => cli_enroll(&args[1..]),
         Some("login") => cli_login(&args[1..]),
+        Some("check-kb-synonyms") => cli_check_kb_synonyms(),
+        Some("licenses") => cli_licenses(),
         Some("status") => cli_status(),
         _ => {
             let args = if args.first().is_some_and(|arg| arg == "serve") {
