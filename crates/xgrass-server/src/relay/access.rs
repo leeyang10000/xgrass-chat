@@ -1320,17 +1320,21 @@ impl AccessRegistry {
         harness_id: &str,
         path_prefix: &str,
         ttl: Duration,
-    ) {
-        let Ok(mut table) = self.table.lock() else {
-            return;
-        };
+    ) -> Result<(), &'static str> {
+        let mut table = self
+            .table
+            .lock()
+            .map_err(|_| "ticket table lock poisoned")?;
         let now = Instant::now();
         table.tickets.retain(|_, binding| binding.expires_at > now);
-        if table.tickets.len() >= 2048 {
-            return;
+        let digest = token_digest(ticket);
+        // Refreshing an existing binding must not fail just because the table
+        // is at capacity; only a new ticket is refused.
+        if table.tickets.len() >= 2048 && !table.tickets.contains_key(&digest) {
+            return Err("ticket table is full");
         }
         table.tickets.insert(
-            token_digest(ticket),
+            digest,
             AppTicketBinding {
                 access_id: access_id.to_string(),
                 harness_id: harness_id.to_string(),
@@ -1338,6 +1342,7 @@ impl AccessRegistry {
                 expires_at: now + ttl,
             },
         );
+        Ok(())
     }
 
     pub fn consume_app_ticket(&self, ticket: &str) -> Option<AppTicketBinding> {

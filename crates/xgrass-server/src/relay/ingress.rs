@@ -885,6 +885,8 @@ async fn handle_api(
         ResponseIntercept::AppsOpen {
             path_prefix_fallback: String::new(),
         }
+    } else if method_str == "GET" && path == "/api/events" {
+        ResponseIntercept::AppsEvents
     } else {
         ResponseIntercept::None
     };

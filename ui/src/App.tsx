@@ -786,7 +786,12 @@ export default function App() {
       );
       if (!record) return;
       const next = resolveAppRecord(await transport.appsOpen(record.app.key));
-      dispatchApps({ type: "opened", record: next, instanceId });
+      dispatchApps({
+        type: "opened",
+        record: next,
+        instanceId,
+        replaceTicket: true,
+      });
     },
     [appPlatform.open],
   );

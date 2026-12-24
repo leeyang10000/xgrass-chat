@@ -184,7 +184,8 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         "app_session_required"
     );
 
-    // Ticket exchange: wrong parent origin rejected, wrong ticket rejected.
+    // Ticket exchange: wrong parent origin rejected without consuming the
+    // ticket, so the correct origin can still redeem it once; replay is 401.
     let response = http
         .post(format!("{base}/apps/__launch/exchange"))
         .json(&json!({"ticket": ticket, "parent_origin": "https://evil.example"}))
@@ -192,7 +193,13 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         .await
         .unwrap();
     assert_eq!(response.status(), 403);
-    // The failed exchange already consumed the one-time ticket.
+    let response = http
+        .post(format!("{base}/apps/__launch/exchange"))
+        .json(&json!({"ticket": ticket, "parent_origin": "http://localhost:5173"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
     let response = http
         .post(format!("{base}/apps/__launch/exchange"))
         .json(&json!({"ticket": ticket, "parent_origin": "http://localhost:5173"}))
@@ -492,8 +499,8 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
         .unwrap();
     assert_eq!(response.status(), 401);
 
-    // 2. Wrong parent origin host is rejected, and the failed exchange consumes
-    // the ticket so replaying with the correct origin is rejected too.
+    // 2. Wrong parent origin host is rejected, but the ticket survives for the
+    // correct origin; a second exchange of the consumed ticket is rejected.
     let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
         .await
         .json()
@@ -504,9 +511,12 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
     let response = exchange(&http, &base, &node_host, &ticket, &wrong_origin).await;
     assert_eq!(response.status(), 403);
     let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
     assert_eq!(response.status(), 401);
 
-    // 3. Exchange request Host must normalize to the same node origin.
+    // 3. Exchange request Host must normalize to the same node origin; a wrong
+    // Host also leaves the ticket redeemable on the right Host.
     let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
         .await
         .json()
@@ -517,7 +527,7 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
     let response = exchange(&http, &base, &other_host, &ticket, &node_origin).await;
     assert_eq!(response.status(), 403);
     let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
 
     // 4. Wrong port in parent_origin is rejected.
     let opened: Value = open_with_host(&http, &base, &ready.token, &node_host)
@@ -589,6 +599,13 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
     let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
     let response = exchange(&http, &base, &node_host, &ticket, &node_origin).await;
     assert_eq!(response.status(), 403);
+    let response = http
+        .post(format!("{base}/apps/__launch/exchange"))
+        .json(&json!({"ticket": ticket, "parent_origin": "http://localhost:5173"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
 
     // 9. SSE app-open on a direct no-Origin stream also binds the node candidate
     // so the event ticket can be exchanged with the same parent origin.

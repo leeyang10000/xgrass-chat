@@ -6,9 +6,11 @@ import {
   appEmojiIcon,
   gatewayOriginFromUrl,
   isDevApp,
+  launchIframeKey,
   localizedAppText,
   parseTasksPreviewMessage,
   resolveNodeAppUrl,
+  shouldDeliverLaunchTicket,
   splitRatioForKey,
   splitRatioFromPointer,
   tasksActiveMessage,
@@ -138,7 +140,10 @@ export function AppPane({
   // Live iframe elements keyed by instanceId. Refreshing replaces the element
   // (nonce key), so stale frames are removed/replaced and never validate.
   const frameRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
-  const sentTicketsRef = useRef<Map<string, string>>(new Map());
+  // Frame element that already received a launch ticket per instance. New
+  // frames (refresh remount) get a fresh delivery chance; the same frame
+  // never receives a second ticket.
+  const sentTicketsRef = useRef<Map<string, HTMLIFrameElement>>(new Map());
   const recordsRef = useRef(records);
   const selectedKeyRef = useRef(selectedKey);
   const onOpenTaskPreviewRef = useRef(onOpenTaskPreview);
@@ -151,7 +156,14 @@ export function AppPane({
     const frame = frameRefs.current.get(record.instanceId);
     const targetOrigin = ticketTargetOrigin(frame, record);
     if (!ticket || !targetOrigin || !frame?.contentWindow) return;
-    if (sentTicketsRef.current.get(record.instanceId) === ticket) return;
+    if (
+      !shouldDeliverLaunchTicket(
+        sentTicketsRef.current.get(record.instanceId),
+        frame,
+      )
+    ) {
+      return;
+    }
     try {
       frame.contentWindow.postMessage(
         { type: "xgrass.launch.ticket", ticket },
@@ -162,7 +174,7 @@ export function AppPane({
       return;
     }
     // Record only after a successful post so a dropped frame can be retried.
-    sentTicketsRef.current.set(record.instanceId, ticket);
+    sentTicketsRef.current.set(record.instanceId, frame);
   };
 
   const sendTasksActive = (record: AppTabRecord, active: boolean) => {
@@ -504,7 +516,7 @@ export function AppPane({
               ) : null}
               {frameSrc ? (
                 <iframe
-                  key={`${frameSrc}-${record.launch_ticket ?? ""}-${nonces[instanceId] ?? 0}`}
+                  key={launchIframeKey(frameSrc, nonces[instanceId])}
                   ref={(node) => {
                     if (node) frameRefs.current.set(instanceId, node);
                     else frameRefs.current.delete(instanceId);

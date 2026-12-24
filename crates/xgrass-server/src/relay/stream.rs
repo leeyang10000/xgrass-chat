@@ -37,12 +37,19 @@ pub enum ResponseIntercept {
     AppsOpen {
         path_prefix_fallback: String,
     },
+    /// `/api/events`: bind launch tickets carried by streamed `app-open`
+    /// Server-Sent Events as they pass through.
+    AppsEvents,
     /// `/apps/__launch/exchange`: bind returned `xg_app_*` cookies to this
     /// access session and path prefix.
     AppsExchange {
         path_prefix: String,
     },
 }
+
+const APP_LAUNCH_TICKET_TTL: Duration = Duration::from_secs(60);
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 512 * 1024;
 
 pub struct UsageAccum {
     pub upload: AtomicU64,
@@ -311,6 +318,8 @@ pub async fn forward_http(
         strip_stream_framing_headers(out_headers);
     }
 
+    let apps_events =
+        matches!(intercept, ResponseIntercept::AppsEvents) && status_code.is_success();
     let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let response_usage = usage.clone();
     let response_cancel = cancel.clone();
@@ -319,6 +328,7 @@ pub async fn forward_http(
     let response_access = access;
     let response_wire_id = wire_request_id.clone();
     let response_task = tokio::spawn(async move {
+        let mut sse_parser = apps_events.then(SseAppTicketParser::default);
         // Only a matching `ResponseEnd` completes the body normally. Anything
         // else after headers (including a bare upstream close, a cancel with
         // no queued end frame, or a mismatched end frame) terminates the body
@@ -336,6 +346,16 @@ pub async fn forward_http(
                         )
                         .await;
                         break;
+                    }
+                    if let Some(parser) = sse_parser.as_mut() {
+                        for (ticket, url) in parser.feed(&bytes) {
+                            bind_event_app_ticket(
+                                &response_registry,
+                                &response_access,
+                                &ticket,
+                                &url,
+                            );
+                        }
                     }
                     let len = bytes.len() as u64;
                     if body_tx.send(Ok(bytes)).await.is_err() {
@@ -570,12 +590,23 @@ async fn collect_apps_open(
                 parsed.get("url").and_then(Value::as_str),
             ) {
                 if let Some(prefix) = path_prefix_from_app_url(url) {
-                    registry.access.bind_app_ticket(
+                    if let Err(error) = registry.access.bind_app_ticket(
                         &access.access_id,
                         ticket,
                         &access.harness_id,
                         &prefix,
-                        Duration::from_secs(60),
+                        APP_LAUNCH_TICKET_TTL,
+                    ) {
+                        tracing::warn!(
+                            harness_id = %access.harness_id,
+                            error,
+                            "relay failed to bind apps/open launch ticket"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        harness_id = %access.harness_id,
+                        "relay ignored apps/open launch ticket for an unbindable app URL"
                     );
                 }
             }
@@ -704,6 +735,167 @@ pub fn path_prefix_from_app_url(url: &str) -> Option<String> {
             Some(format!("/apps/dev/{task}/{id}"))
         }
         _ => None,
+    }
+}
+
+/// Incremental Server-Sent Events parser for `app-open` launch tickets. It
+/// only extracts `launch_ticket`/`url` pairs from complete events and bounds
+/// buffering per line/event; malformed frames are skipped without affecting
+/// the forwarded byte stream.
+#[derive(Default)]
+struct SseAppTicketParser {
+    line: Vec<u8>,
+    line_overflow: bool,
+    data: Vec<u8>,
+    event_has_data: bool,
+    data_overflow: bool,
+    skip_lf: bool,
+}
+
+impl SseAppTicketParser {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for &byte in chunk {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.finish_line(&mut found);
+                    self.skip_lf = true;
+                }
+                b'\n' => self.finish_line(&mut found),
+                _ => {
+                    if !self.line_overflow {
+                        if self.line.len() < MAX_SSE_LINE_BYTES {
+                            self.line.push(byte);
+                        } else {
+                            self.line_overflow = true;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn finish_line(&mut self, found: &mut Vec<(String, String)>) {
+        let line = std::mem::take(&mut self.line);
+        let overflow = self.line_overflow;
+        self.line_overflow = false;
+        if overflow {
+            if line.starts_with(b"data:") {
+                self.event_has_data = true;
+                self.data_overflow = true;
+                self.data.clear();
+            }
+            return;
+        }
+        if line.is_empty() {
+            self.dispatch(found);
+            return;
+        }
+        if line[0] == b':' {
+            return;
+        }
+        let colon = line.iter().position(|byte| *byte == b':');
+        let (field, value) = match colon {
+            Some(index) => (&line[..index], &line[index + 1..]),
+            None => (&line[..], &[][..]),
+        };
+        if field != b"data" {
+            return;
+        }
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        let separator = usize::from(self.event_has_data);
+        self.event_has_data = true;
+        if self.data_overflow {
+            return;
+        }
+        if self
+            .data
+            .len()
+            .saturating_add(separator)
+            .saturating_add(value.len())
+            > MAX_SSE_EVENT_BYTES
+        {
+            self.data.clear();
+            self.data_overflow = true;
+            return;
+        }
+        if separator == 1 {
+            self.data.push(b'\n');
+        }
+        self.data.extend_from_slice(value);
+    }
+
+    fn dispatch(&mut self, found: &mut Vec<(String, String)>) {
+        if self.event_has_data && !self.data_overflow {
+            if let Some(pair) = app_open_ticket_from_event(&self.data) {
+                found.push(pair);
+            }
+        }
+        self.data.clear();
+        self.event_has_data = false;
+        self.data_overflow = false;
+    }
+}
+
+fn app_open_ticket_from_event(data: &[u8]) -> Option<(String, String)> {
+    if !data
+        .windows(b"app-open".len())
+        .any(|window| window == b"app-open")
+    {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(data).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("app-open") {
+        return None;
+    }
+    let app = value.get("app")?;
+    let ticket = app
+        .get("launch_ticket")
+        .or_else(|| value.get("launch_ticket"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|ticket| !ticket.is_empty())?;
+    let url = app
+        .get("url")
+        .or_else(|| value.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?;
+    Some((ticket.to_string(), url.to_string()))
+}
+
+fn bind_event_app_ticket(
+    registry: &RelayRegistry,
+    access: &AccessContext,
+    ticket: &str,
+    url: &str,
+) {
+    let Some(prefix) = path_prefix_from_app_url(url) else {
+        tracing::warn!(
+            harness_id = %access.harness_id,
+            "relay ignored app-open event launch ticket for an unbindable app URL"
+        );
+        return;
+    };
+    if let Err(error) = registry.access.bind_app_ticket(
+        &access.access_id,
+        ticket,
+        &access.harness_id,
+        &prefix,
+        APP_LAUNCH_TICKET_TTL,
+    ) {
+        tracing::warn!(
+            harness_id = %access.harness_id,
+            error,
+            "relay failed to bind app-open event launch ticket"
+        );
     }
 }
 
@@ -1411,5 +1603,171 @@ mod tests {
 
         assert!(headers.get("content-length").is_none());
         assert!(headers.get("connection").is_none());
+    }
+
+    async fn forward_intercepted(
+        registry: Arc<RelayRegistry>,
+        access: AccessContext,
+        path_and_query: &str,
+        intercept: ResponseIntercept,
+        events: Vec<DataEvent>,
+    ) -> Result<RelayHttpResult, (StatusCode, ErrorCode)> {
+        let request_id = "req_stream_test".to_string();
+        let (link_tx, _peer_rx) = mpsc::channel::<DataWire>(16);
+        let (peer_tx, link_rx) = mpsc::channel::<DataEvent>(256);
+        let link = DataLink {
+            tx: link_tx,
+            rx: link_rx,
+            cancel: CancellationToken::new(),
+        };
+        for event in events {
+            peer_tx.send(event).await.expect("queue relay event");
+        }
+        drop(peer_tx);
+        let request = RelayHttpRequest {
+            access,
+            request_id: request_id.clone(),
+            harness_id: "h_test".to_string(),
+            method: if path_and_query == "/api/apps/open" {
+                "POST"
+            } else {
+                "GET"
+            }
+            .to_string(),
+            path_and_query: path_and_query.to_string(),
+            headers: vec![("origin".into(), "https://chat.example.com".into())],
+            long_stream: path_and_query == "/api/events",
+            body: Body::empty(),
+        };
+        forward_http(
+            registry,
+            link,
+            ActiveStream::for_test(CancellationToken::new()),
+            request,
+            intercept,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn apps_open_and_sse_app_open_bind_one_time_tickets() {
+        let Rig {
+            registry,
+            access,
+            request_id,
+            ..
+        } = rig(16);
+        assert_eq!(request_id, "req_stream_test");
+
+        // 1. RPC open binds its returned launch ticket and URL prefix.
+        let rpc_body = br#"{"url":"/apps/release/terminal/ui/index.html?ptyAccess=t#tasksAccess=x","launch_ticket":"lt_rpc_ticket"}"#;
+        let rpc = forward_intercepted(
+            registry.clone(),
+            access.clone(),
+            "/api/apps/open",
+            ResponseIntercept::AppsOpen {
+                path_prefix_fallback: String::new(),
+            },
+            vec![
+                head("req_stream_test"),
+                chunk(rpc_body),
+                end("req_stream_test"),
+            ],
+        )
+        .await
+        .expect("apps open response");
+        assert_eq!(rpc.response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(rpc.response.into_body(), 1024)
+            .await
+            .expect("read rpc body");
+        assert_eq!(body.as_ref(), rpc_body);
+        let binding = registry
+            .access
+            .consume_app_ticket("lt_rpc_ticket")
+            .expect("RPC launch ticket must be bound");
+        assert_eq!(binding.access_id, access.access_id);
+        assert_eq!(binding.harness_id, "h_test");
+        assert_eq!(binding.path_prefix, "/apps/release/terminal");
+        assert!(
+            registry
+                .access
+                .consume_app_ticket("lt_rpc_ticket")
+                .is_none(),
+            "replaying a consumed launch ticket must fail (401)"
+        );
+
+        // 2. GET /api/events streams SSE; worker app-open ticket T2 is bound
+        // without disturbing the forwarded bytes. Malformed frames are skipped.
+        let sse_text = concat!(
+            ": heartbeat\n\n",
+            "data: {\"type\":\"context\"}\n\n",
+            "data: not-json\n\n",
+            "data: {\"type\":\"app-open\",\"source\":\"worker\",\"app\":{\"launch_ticket\":\"lt_sse_ticket\",\"url\":\"/apps/release/terminal/ui/index.html\"}}\n\n",
+            "data: {\"type\":\"app-open\",\"app\":{\"launch_ticket\":\"\",\"url\":\"/apps/release/terminal/ui/index.html\"}}\n\n",
+        );
+        let mut sse_events = vec![head("req_stream_test")];
+        for piece in sse_text.as_bytes().chunks(17) {
+            sse_events.push(chunk(piece));
+        }
+        sse_events.push(end("req_stream_test"));
+        let sse = forward_intercepted(
+            registry.clone(),
+            access.clone(),
+            "/api/events",
+            ResponseIntercept::AppsEvents,
+            sse_events,
+        )
+        .await
+        .expect("events response");
+        assert_eq!(sse.response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(sse.response.into_body(), usize::MAX)
+            .await
+            .expect("read sse body");
+        assert_eq!(body.as_ref(), sse_text.as_bytes());
+        let binding = registry
+            .access
+            .consume_app_ticket("lt_sse_ticket")
+            .expect("SSE app-open launch ticket must be bound");
+        assert_eq!(binding.access_id, access.access_id);
+        assert_eq!(binding.harness_id, "h_test");
+        assert_eq!(binding.path_prefix, "/apps/release/terminal");
+        assert!(
+            registry
+                .access
+                .consume_app_ticket("lt_sse_ticket")
+                .is_none(),
+            "SSE launch ticket is one-time"
+        );
+    }
+
+    #[test]
+    fn sse_ticket_parser_handles_crlf_split_chunks_and_oversized_frames() {
+        let mut parser = SseAppTicketParser::default();
+        let event = b"data: {\"type\":\"app-open\",\"app\":{\"launch_ticket\":\"lt_crlf\",\"url\":\"/apps/dev/7/demo/ui/index.html\"}}\r\n\r\n";
+        let mut found = Vec::new();
+        for piece in event.chunks(7) {
+            found.extend(parser.feed(piece));
+        }
+        assert_eq!(
+            found,
+            vec![(
+                "lt_crlf".to_string(),
+                "/apps/dev/7/demo/ui/index.html".to_string()
+            )]
+        );
+
+        let oversized = vec![b'x'; MAX_SSE_LINE_BYTES + 16];
+        let _ = parser.feed(b"data: ");
+        let _ = parser.feed(&oversized);
+        let found = parser.feed(
+            b"\n\ndata: {\"type\":\"app-open\",\"app\":{\"launch_ticket\":\"lt_after\",\"url\":\"/apps/release/demo/ui/index.html\"}}\n\n",
+        );
+        assert_eq!(
+            found,
+            vec![(
+                "lt_after".to_string(),
+                "/apps/release/demo/ui/index.html".to_string()
+            )]
+        );
     }
 }

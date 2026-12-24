@@ -328,6 +328,8 @@ export type AppPlatformAction =
       instanceId?: string;
       /** Worker opens focus an existing same-key instance (or create one). */
       source?: "worker";
+      /** Explicit refresh may replace an existing usable launch ticket. */
+      replaceTicket?: boolean;
     }
   | { type: "closed"; key: string }
   | { type: "select"; key: string }
@@ -340,24 +342,65 @@ function nonEmptyString(value: string | undefined): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
-function mergeOpenRecord(existing: AppTabRecord, record: AppOpenRecord): AppTabRecord {
-  // `app-open` events may lack a freshly issued ticket (for example when the
-  // host cannot bind an Origin); never let such a merge erase the ticket the
-  // open RPC already delivered. A new ticket replaces the launch fields.
-  const launchTicket = nonEmptyString(record.launch_ticket);
-  const hasNewTicket = launchTicket !== undefined;
+/** Non-blank launch ticket whose optional ISO expiry is still in the future. */
+export function hasUsableLaunchTicket(
+  record: Pick<AppOpenRecord, "launch_ticket" | "ticket_expires_at">,
+  now = Date.now(),
+): boolean {
+  if (nonEmptyString(record.launch_ticket) === undefined) return false;
+  const raw = nonEmptyString(record.ticket_expires_at);
+  if (raw === undefined) return true;
+  const expires = Date.parse(raw);
+  return !Number.isFinite(expires) || expires > now;
+}
+
+function mergeOpenRecord(
+  existing: AppTabRecord,
+  record: AppOpenRecord,
+  options?: { replaceTicket?: boolean },
+): AppTabRecord {
+  // A later `app-open` event may carry a freshly issued ticket. Keep the
+  // existing usable ticket so the mounted launch iframe and its one-time
+  // exchange are not invalidated; only an explicit refresh may swap it.
+  const incomingTicket = nonEmptyString(record.launch_ticket);
+  const acceptTicket =
+    incomingTicket !== undefined &&
+    (options?.replaceTicket === true || !hasUsableLaunchTicket(existing));
   return {
     ...existing,
     app: { ...existing.app, ...record.app },
     url: record.url,
-    launch_url: hasNewTicket
+    launch_url: acceptTicket
       ? (nonEmptyString(record.launch_url) ?? existing.launch_url)
       : existing.launch_url,
-    launch_ticket: hasNewTicket ? launchTicket : existing.launch_ticket,
-    ticket_expires_at: hasNewTicket
+    launch_ticket: acceptTicket ? incomingTicket : existing.launch_ticket,
+    ticket_expires_at: acceptTicket
       ? record.ticket_expires_at
       : existing.ticket_expires_at,
   };
+}
+
+/**
+ * React key for a launch iframe. Ticket changes must not remount the frame;
+ * only a changed source URL or an explicit refresh nonce may replace it.
+ */
+export function launchIframeKey(
+  frameSrc: string,
+  nonce: number | undefined,
+): string {
+  return `${frameSrc}-${nonce ?? 0}`;
+}
+
+/**
+ * Per-instance delivery gate: a frame element receives at most the first
+ * successfully posted ticket. A newly mounted iframe (for example after
+ * refresh) is a different element and may receive the current ticket.
+ */
+export function shouldDeliverLaunchTicket(
+  sentFrame: unknown,
+  frame: unknown,
+): boolean {
+  return sentFrame !== frame;
 }
 
 /** Pick the nearest surviving tab (by instanceId) after the selected one disappears. */
@@ -516,7 +559,9 @@ export function appPlatformReducer(
       if (!isMultiInstanceApp(record.app) && existingForKey) {
         const open = state.open.map((existing) =>
           existing.instanceId === existingForKey.instanceId
-            ? mergeOpenRecord(existing, record)
+            ? mergeOpenRecord(existing, record, {
+                replaceTicket: action.replaceTicket === true,
+              })
             : existing,
         );
         return {
@@ -532,7 +577,9 @@ export function appPlatformReducer(
       if (existingInstance) {
         const open = state.open.map((existing) =>
           existing.instanceId === action.instanceId
-            ? mergeOpenRecord(existing, record)
+            ? mergeOpenRecord(existing, record, {
+                replaceTicket: action.replaceTicket === true,
+              })
             : existing,
         );
         return { ...state, apps, open, selectedKey: action.instanceId! };

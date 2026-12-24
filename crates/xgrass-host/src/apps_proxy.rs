@@ -539,9 +539,9 @@ impl AppSessions {
             )
         })?;
         Self::cleanup(&mut guard);
-        // One-time: remove before any further validation failure would leave a
-        // replayable ticket behind.
-        let Some(entry) = guard.tickets.remove(&digest) else {
+        // Validate origin before consuming so a rejected parent cannot burn
+        // the one-time ticket. It is only removed once redeemable.
+        let Some(entry) = guard.tickets.get(&digest).cloned() else {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "invalid_launch_ticket",
@@ -549,6 +549,7 @@ impl AppSessions {
             ));
         };
         if entry.expires_at <= Instant::now() {
+            guard.tickets.remove(&digest);
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "invalid_launch_ticket",
@@ -569,6 +570,7 @@ impl AppSessions {
                 "launch ticket is not bound to this parent origin".into(),
             ));
         }
+        guard.tickets.remove(&digest);
         if guard.sessions.len() >= MAX_SESSIONS {
             let oldest = guard
                 .sessions

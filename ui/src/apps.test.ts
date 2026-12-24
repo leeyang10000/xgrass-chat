@@ -23,12 +23,14 @@ import {
   emptyTasksFocusSeqState,
   filterApps,
   gatewayOriginFromUrl,
+  hasUsableLaunchTicket,
   isAppSourcedMcp,
   isAppSourcedSkill,
   isBuiltinApp,
   isBuiltinSkill,
   isDevApp,
   isMultiInstanceApp,
+  launchIframeKey,
   localizedAppText,
   mergeAppMessages,
   normalizeAppListPayload,
@@ -37,6 +39,7 @@ import {
   parseTasksOpenPreviewPayload,
   parseTasksPreviewMessage,
   positiveSafeTaskId,
+  shouldDeliverLaunchTicket,
   splitRatioForKey,
   tasksActiveMessage,
   validateTasksPreviewMessage,
@@ -817,12 +820,14 @@ test("worker app-open focuses same-key instances, creates only when absent and p
   assert.equal(multiState.selectedKey, "click-2");
 });
 
-test("launch tickets survive ticketless app-open merges and refresh replaces them", () => {
+test("launch tickets survive SSE merges, refresh replaces them and first-open uses SSE ticket", () => {
   const terminal = summary("release:terminal", {
     status: "running",
     multiInstance: false,
   });
   const launchUrl = "/apps/__launch";
+  const future = "2099-12-24T10:00:00Z";
+  const expired = "2000-01-01T00:00:00Z";
   const ticketRecord = (ticket?: string, expiresAt?: string): AppOpenRecord => ({
     ...openRecord(terminal),
     ...(ticket ? { launch_url: launchUrl, launch_ticket: ticket } : {}),
@@ -835,7 +840,7 @@ test("launch tickets survive ticketless app-open merges and refresh replaces the
   });
   state = appPlatformReducer(state, {
     type: "opened",
-    record: ticketRecord("lt_first", "2026-12-23T10:00:00Z"),
+    record: ticketRecord("lt_first", future),
     instanceId: "term-rpc",
   });
   assert.equal(state.open[0].launch_ticket, "lt_first");
@@ -850,7 +855,7 @@ test("launch tickets survive ticketless app-open merges and refresh replaces the
   assert.equal(state.open[0].instanceId, "term-rpc");
   assert.equal(state.open[0].launch_ticket, "lt_first");
   assert.equal(state.open[0].launch_url, launchUrl);
-  assert.equal(state.open[0].ticket_expires_at, "2026-12-23T10:00:00Z");
+  assert.equal(state.open[0].ticket_expires_at, future);
 
   // An event carrying launch_url but no ticket also keeps the existing ticket
   // and its launch URL.
@@ -868,15 +873,31 @@ test("launch tickets survive ticketless app-open merges and refresh replaces the
   });
   assert.equal(state.open[0].launch_ticket, "lt_first");
 
-  // Refresh with a new ticket replaces ticket, URL and expiry.
+  // A later SSE app-open with a new ticket is ignored while the existing
+  // ticket is still usable, for both worker and plain events.
   state = appPlatformReducer(state, {
     type: "opened",
-    record: ticketRecord("lt_second", "2026-12-24T10:00:00Z"),
+    record: ticketRecord("lt_sse_worker", future),
+    source: "worker",
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_first");
+  assert.equal(state.open[0].ticket_expires_at, future);
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: ticketRecord("lt_sse_plain", future),
+  });
+  assert.equal(state.open[0].launch_ticket, "lt_first");
+
+  // Refresh is explicit: it replaces ticket, URL and expiry.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: ticketRecord("lt_second", future),
     instanceId: "term-rpc",
+    replaceTicket: true,
   });
   assert.equal(state.open[0].launch_ticket, "lt_second");
   assert.equal(state.open[0].launch_url, launchUrl);
-  assert.equal(state.open[0].ticket_expires_at, "2026-12-24T10:00:00Z");
+  assert.equal(state.open[0].ticket_expires_at, future);
 
   // A new ticket without launch_url preserves the existing launch_url.
   state = appPlatformReducer(state, {
@@ -885,9 +906,63 @@ test("launch tickets survive ticketless app-open merges and refresh replaces the
       ...openRecord(terminal),
       launch_ticket: "lt_third",
     },
+    instanceId: "term-rpc",
+    replaceTicket: true,
   });
   assert.equal(state.open[0].launch_ticket, "lt_third");
   assert.equal(state.open[0].launch_url, launchUrl);
+
+  // An expired existing ticket yields to the next SSE ticket.
+  let expiring = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [terminal], diagnostics: [] },
+  });
+  expiring = appPlatformReducer(expiring, {
+    type: "opened",
+    record: ticketRecord("lt_old", expired),
+    instanceId: "term-expired",
+  });
+  assert.equal(hasUsableLaunchTicket(expiring.open[0]), false);
+  expiring = appPlatformReducer(expiring, {
+    type: "opened",
+    record: ticketRecord("lt_fresh", future),
+    source: "worker",
+  });
+  assert.equal(expiring.open[0].launch_ticket, "lt_fresh");
+  assert.equal(expiring.open[0].ticket_expires_at, future);
+
+  // Worker first open (no existing tab) uses the SSE ticket.
+  let worker = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [terminal], diagnostics: [] },
+  });
+  worker = appPlatformReducer(worker, {
+    type: "opened",
+    record: ticketRecord("lt_worker_sse", future),
+    source: "worker",
+  });
+  assert.equal(worker.open.length, 1);
+  assert.equal(worker.open[0].launch_ticket, "lt_worker_sse");
+  assert.equal(worker.open[0].launch_url, launchUrl);
+});
+
+test("AppPane launch frame key and ticket delivery ignore replacement tickets", () => {
+  const frameSrc = "https://chat-nodes.example.com/n/xgrass-test/apps/__launch";
+  // Ticket text is not part of the iframe key, so SSE ticket changes keep the
+  // same key and do not remount the running frame.
+  const firstTicketKey = launchIframeKey(frameSrc, 0);
+  const afterSseTicketKey = launchIframeKey(frameSrc, 0);
+  assert.equal(firstTicketKey, afterSseTicketKey);
+  assert.notEqual(launchIframeKey(frameSrc, 1), firstTicketKey);
+  assert.equal(launchIframeKey(frameSrc, undefined), `${frameSrc}-0`);
+
+  const frameA = {};
+  const frameB = {};
+  // First successful ticket is delivered per frame; only a new frame element
+  // (refresh remount) may receive a ticket again.
+  assert.equal(shouldDeliverLaunchTicket(undefined, frameA), true);
+  assert.equal(shouldDeliverLaunchTicket(frameA, frameA), false);
+  assert.equal(shouldDeliverLaunchTicket(frameA, frameB), true);
 });
 
 test("host activity cache merges concurrent calls by callId and ignores duplicates", () => {
