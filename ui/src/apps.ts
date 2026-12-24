@@ -342,6 +342,33 @@ function nonEmptyString(value: string | undefined): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+/**
+ * Launchpad and AppMessageCard already receive a one-time ticket on
+ * `POST /api/apps/open`. The follow-up SSE `app-open` must not keep a
+ * different ticket: that event is often delivered first, the iframe exchanges
+ * it, and a relay that only bound the RPC ticket returns 401. Worker opens
+ * have no RPC response, so they keep the event ticket.
+ */
+export function appOpenRecordForEvent(
+  record: AppOpenRecord,
+  source?: string | null,
+): AppOpenRecord {
+  if (source === "worker") return record;
+  if (
+    record.launch_ticket === undefined &&
+    record.launch_url === undefined &&
+    record.ticket_expires_at === undefined
+  ) {
+    return record;
+  }
+  return {
+    ...record,
+    launch_url: undefined,
+    launch_ticket: undefined,
+    ticket_expires_at: undefined,
+  };
+}
+
 /** Non-blank launch ticket whose optional ISO expiry is still in the future. */
 export function hasUsableLaunchTicket(
   record: Pick<AppOpenRecord, "launch_ticket" | "ticket_expires_at">,

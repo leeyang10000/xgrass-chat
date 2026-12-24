@@ -102,6 +102,7 @@ import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
   acceptTasksFocusSeq,
+  appOpenRecordForEvent,
   appPlatformReducer,
   applyAppActivity,
   clearAppActivity,
@@ -753,7 +754,12 @@ export default function App() {
       try {
         const record = resolveAppRecord(await transport.appsOpen(key));
         forget();
-        dispatchApps({ type: "opened", record, instanceId });
+        dispatchApps({
+          type: "opened",
+          record,
+          instanceId,
+          replaceTicket: true,
+        });
       } catch (failure) {
         forget();
         const messageText =
@@ -1647,7 +1653,12 @@ export default function App() {
 
         case "app-open": {
           const key = event.app?.app?.key;
-          const openRecord = event.app ? resolveAppRecord(event.app) : event.app;
+          const openRecord = event.app
+            ? appOpenRecordForEvent(
+                resolveAppRecord(event.app),
+                event.source,
+              )
+            : event.app;
           if (event.source === "worker") {
             // Worker opens never consume a Launchpad RPC queue entry and focus
             // an existing same-key instance (or create one) without touching

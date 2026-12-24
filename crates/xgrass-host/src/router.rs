@@ -1899,27 +1899,42 @@ fn event_payload(
     ticket_origin: &TicketOrigin,
 ) -> String {
     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
-    if value.get("type").and_then(Value::as_str) == Some("app-open") {
+    let is_app_open = value.get("type").and_then(Value::as_str) == Some("app-open");
+    let worker = value.get("source").and_then(Value::as_str) == Some("worker");
+    if is_app_open {
         if let Some(app) = value.get_mut("app").and_then(Value::as_object_mut) {
-            let raw_url = app.get("url").and_then(Value::as_str).unwrap_or("");
-            if let Ok(relative) = relative_gateway_url(raw_url) {
+            let raw_url = app
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Ok(relative) = relative_gateway_url(&raw_url) {
+                app.insert("url".into(), json!(relative));
+                // Launchpad/AppMessageCard already get a ticket on POST
+                // /api/apps/open. A second SSE ticket is often delivered first,
+                // the iframe exchanges it, and a relay that only bound the RPC
+                // ticket returns 401. Worker opens have no RPC, so they still
+                // issue a one-time ticket here.
+                if !worker {
+                    return value.to_string();
+                }
                 let app_key = app
                     .get("app")
                     .and_then(|inner| inner.get("key"))
                     .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .to_string();
                 let Some((parent_origin, candidate_origin)) = ticket_origin_bindings(ticket_origin)
                 else {
                     return value.to_string();
                 };
                 if let Ok((ticket, expires_at)) = state.apps.issue_ticket(
                     key_id,
-                    app_key,
+                    &app_key,
                     &relative,
                     parent_origin,
                     candidate_origin,
                 ) {
-                    app.insert("url".into(), json!(relative));
                     app.insert("launch_url".into(), json!("/apps/__launch"));
                     app.insert("launch_ticket".into(), json!(ticket));
                     app.insert("ticket_expires_at".into(), json!(expires_at));

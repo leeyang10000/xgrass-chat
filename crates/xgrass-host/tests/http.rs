@@ -454,7 +454,11 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert_eq!(json_body(response).await["code"], "token_conflict");
 
     // Invalid custom token is rejected without echoing the input.
-    for invalid in ["xg_short", "bad_prefix_012345678901234567890123456789012", "xg_has space_012345678901234567890123456789"] {
+    for invalid in [
+        "xg_short",
+        "bad_prefix_012345678901234567890123456789012",
+        "xg_has space_012345678901234567890123456789",
+    ] {
         let response = http
             .post(format!("{base}/api/node/keys"))
             .bearer_auth(manage_token)
@@ -1204,14 +1208,13 @@ async fn key_lookup_storage_failure_is_503_and_recovers_with_same_key() {
         );
         let body = json_body(response).await;
         assert_eq!(body["code"], "auth_unavailable");
-        assert!(!body["message"].as_str().unwrap_or("").contains("node_api_keys"));
+        assert!(!body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("node_api_keys"));
     }
     // Missing credentials are still 401 and must not touch the database.
-    let response = http
-        .get(format!("{base}/api/meta"))
-        .send()
-        .await
-        .unwrap();
+    let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
     assert_eq!(response.status(), 401);
     // Unknown tokens during storage failure are also unverifiable -> 503.
     let response = http

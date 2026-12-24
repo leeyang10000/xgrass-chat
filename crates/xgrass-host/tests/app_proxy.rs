@@ -607,8 +607,9 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
         .unwrap();
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
 
-    // 9. SSE app-open on a direct no-Origin stream also binds the node candidate
-    // so the event ticket can be exchanged with the same parent origin.
+    // 9. Launchpad SSE app-open must not issue a second ticket: the RPC
+    // ticket is the one the iframe exchanges, including on a direct
+    // no-Origin stream whose candidate is the node origin.
     let sse_response = http
         .get(format!("{base}/api/events"))
         .bearer_auth(&ready.token)
@@ -624,7 +625,7 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
         .await
         .unwrap();
     let rpc_ticket = opened["launch_ticket"].as_str().unwrap().to_string();
-    let sse_ticket = tokio::time::timeout(Duration::from_secs(8), async {
+    let sse_event = tokio::time::timeout(Duration::from_secs(8), async {
         let mut buf = String::new();
         while let Some(chunk) = sse_stream.next().await {
             buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
@@ -638,25 +639,26 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
                 if event.get("type").and_then(Value::as_str) != Some("app-open") {
                     continue;
                 }
-                if let Some(ticket) = event.pointer("/app/launch_ticket").and_then(Value::as_str) {
-                    return ticket.to_string();
-                }
+                return event;
             }
         }
-        String::new()
+        Value::Null
     })
     .await
     .expect("SSE app-open timeout");
+    assert_eq!(sse_event["type"], "app-open", "{sse_event}");
     assert!(
-        !sse_ticket.is_empty(),
-        "SSE app-open must carry a launch ticket"
+        sse_event
+            .pointer("/app/launch_ticket")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "non-worker SSE app-open must not issue a second launch ticket: {sse_event}"
     );
-    assert_ne!(
-        sse_ticket, rpc_ticket,
-        "SSE rewrite issues a distinct ticket"
-    );
-    let response = exchange(&http, &base, &node_host, &sse_ticket, &node_origin).await;
+    let response = exchange(&http, &base, &node_host, &rpc_ticket, &node_origin).await;
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let replay = exchange(&http, &base, &node_host, &rpc_ticket, &node_origin).await;
+    assert_eq!(replay.status(), 401, "{}", replay.text().await.unwrap());
 
     running.stop().await;
 }

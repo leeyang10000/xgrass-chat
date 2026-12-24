@@ -1438,7 +1438,10 @@ mod tests {
             let created = store.create_key("Auto", token).unwrap();
             assert!(created.token.starts_with("xg_"));
             assert!(created.token.len() > 40);
-            let (id, is_default) = store.authenticate_api_token(&created.token).unwrap().unwrap();
+            let (id, is_default) = store
+                .authenticate_api_token(&created.token)
+                .unwrap()
+                .unwrap();
             assert_eq!(id, created.meta.id);
             assert!(!is_default);
         }
@@ -1508,7 +1511,9 @@ mod tests {
             let error = store.create_key(name, Some(&token)).err().unwrap();
             assert!(error.starts_with("invalid_name"), "{error}");
         }
-        let created = store.create_key(&format!("  {}  ", "a".repeat(80)), Some(&token)).unwrap();
+        let created = store
+            .create_key(&format!("  {}  ", "a".repeat(80)), Some(&token))
+            .unwrap();
         assert_eq!(created.meta.name.chars().count(), 80);
     }
 

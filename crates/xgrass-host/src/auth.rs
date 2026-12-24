@@ -252,7 +252,10 @@ fn request_id(headers: &axum::http::HeaderMap) -> &str {
 
 fn path_template(path: &str) -> String {
     let no_query = path.split('?').next().unwrap_or("/");
-    let parts: Vec<&str> = no_query.split('/').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = no_query
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     if parts.is_empty() {
         return "/".to_string();
     }

@@ -24,6 +24,7 @@ import {
   filterApps,
   gatewayOriginFromUrl,
   hasUsableLaunchTicket,
+  appOpenRecordForEvent,
   isAppSourcedMcp,
   isAppSourcedSkill,
   isBuiltinApp,
@@ -944,6 +945,38 @@ test("launch tickets survive SSE merges, refresh replaces them and first-open us
   assert.equal(worker.open.length, 1);
   assert.equal(worker.open[0].launch_ticket, "lt_worker_sse");
   assert.equal(worker.open[0].launch_url, launchUrl);
+
+  // A non-worker SSE ticket is dropped so a later RPC ticket is the one
+  // exchanged. Worker events keep their ticket.
+  const stripped = appOpenRecordForEvent(
+    ticketRecord("lt_sse_first", future),
+  );
+  assert.equal(stripped.launch_ticket, undefined);
+  assert.equal(stripped.launch_url, undefined);
+  assert.equal(
+    appOpenRecordForEvent(ticketRecord("lt_worker_keep", future), "worker")
+      .launch_ticket,
+    "lt_worker_keep",
+  );
+
+  let raced = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [terminal], diagnostics: [] },
+  });
+  raced = appPlatformReducer(raced, {
+    type: "opened",
+    record: appOpenRecordForEvent(ticketRecord("lt_sse_first", future)),
+    instanceId: "term-race",
+  });
+  assert.equal(hasUsableLaunchTicket(raced.open[0]), false);
+  raced = appPlatformReducer(raced, {
+    type: "opened",
+    record: ticketRecord("lt_rpc", future),
+    instanceId: "term-race",
+    replaceTicket: true,
+  });
+  assert.equal(raced.open.length, 1);
+  assert.equal(raced.open[0].launch_ticket, "lt_rpc");
 });
 
 test("AppPane launch frame key and ticket delivery ignore replacement tickets", () => {
