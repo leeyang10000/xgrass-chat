@@ -12,6 +12,7 @@ import {
   localizedAppText,
   parseTasksPreviewMessage,
   resolveAppPaneLaunch,
+  shouldAutoRefreshAppLaunch,
   shouldDeliverLaunchTicket,
   splitRatioForKey,
   splitRatioFromPointer,
@@ -298,6 +299,51 @@ export function AppPane({
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
+  const refresh = async (instanceId: string) => {
+    if (refreshingKey) return;
+    setRefreshingKey(instanceId);
+    setErrors((value) => ({ ...value, [instanceId]: null }));
+    try {
+      await onRefresh?.(instanceId);
+      setNonces((value) => ({
+        ...value,
+        [instanceId]: (value[instanceId] ?? 0) + 1,
+      }));
+    } catch (failure) {
+      setErrors((value) => ({
+        ...value,
+        [instanceId]: t("apps.openFailed", {
+          message: appErrorMessage(failure),
+        }),
+      }));
+    } finally {
+      setRefreshingKey(null);
+    }
+  };
+
+  // A selected, visible tab without a usable launch ticket (for example one
+  // left behind by a hot UI update) asks the host for a fresh ticket once.
+  // Dedupe by instanceId so a failed or slow refresh can never loop.
+  const autoRefreshAttemptedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!visible || refreshingKey !== null || !onRefresh) return;
+    const selected =
+      records.find((record) => record.instanceId === selectedKey) ?? records[0];
+    if (!selected) return;
+    if (
+      !shouldAutoRefreshAppLaunch(selected, {
+        selected: true,
+        visible,
+        attempted: autoRefreshAttemptedRef.current.has(selected.instanceId),
+        refreshing: refreshingKey !== null,
+      })
+    ) {
+      return;
+    }
+    autoRefreshAttemptedRef.current.add(selected.instanceId);
+    void refresh(selected.instanceId);
+  }, [records, selectedKey, visible, refreshingKey, onRefresh, t]);
+
   const current =
     records.find((record) => record.instanceId === selectedKey) ?? records[0];
   if (!current) return null;
@@ -348,28 +394,6 @@ export function AppPane({
     latestRatioRef.current = next;
     onRatioChange(next);
     onRatioCommit(next);
-  };
-
-  const refresh = async (instanceId: string) => {
-    if (refreshingKey) return;
-    setRefreshingKey(instanceId);
-    setErrors((value) => ({ ...value, [instanceId]: null }));
-    try {
-      await onRefresh?.(instanceId);
-      setNonces((value) => ({
-        ...value,
-        [instanceId]: (value[instanceId] ?? 0) + 1,
-      }));
-    } catch (failure) {
-      setErrors((value) => ({
-        ...value,
-        [instanceId]: t("apps.openFailed", {
-          message: appErrorMessage(failure),
-        }),
-      }));
-    } finally {
-      setRefreshingKey(null);
-    }
   };
 
   return (

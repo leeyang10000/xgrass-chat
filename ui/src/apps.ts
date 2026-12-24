@@ -389,6 +389,34 @@ export function hasUsableLaunchTicket(
   return !Number.isFinite(expires) || expires > now;
 }
 
+export interface AppLaunchAutoRefreshContext {
+  selected: boolean;
+  visible: boolean;
+  /** This instance already asked for a fresh ticket once. */
+  attempted: boolean;
+  refreshing?: boolean;
+  now?: number;
+}
+
+/**
+ * A selected, visible tab that is not already opening and has no usable launch
+ * ticket (for example after a hot UI update) should request one fresh ticket.
+ * Callers dedupe by instanceId so a failed refresh never loops.
+ */
+export function shouldAutoRefreshAppLaunch(
+  record:
+    | Pick<AppTabRecord, "opening" | "launch_ticket" | "ticket_expires_at">
+    | null
+    | undefined,
+  context: AppLaunchAutoRefreshContext,
+): boolean {
+  if (!record) return false;
+  if (!context.selected || !context.visible) return false;
+  if (context.attempted || context.refreshing) return false;
+  if (record.opening) return false;
+  return !hasUsableLaunchTicket(record, context.now);
+}
+
 export interface MergeOpenRecordOptions {
   replaceTicket?: boolean;
   /** The matched SSE created/updated this tab while its RPC ticket is pending. */

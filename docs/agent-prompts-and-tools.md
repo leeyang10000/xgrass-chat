@@ -569,7 +569,7 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 | skill 注入与 `skill` 工具 | `crates/xgrass-harness/src/skills.rs` |
 | MCP 动态工具、资源工具与 allowlist gate | `crates/xgrass-harness/src/mcp.rs` |
 | 持久终端工具、用户/worker 会话隔离、`PtyMcpProvider`（`app-terminal-pty`） | `crates/xgrass-harness/src/pty.rs` |
-| 内置应用目录、Terminal app manifest/UI/skill、xterm vendor | `built-in-apps/terminal/`（UI 版本 0.2.1） |
+| 内置应用目录、Terminal app manifest/UI/skill、xterm vendor | `built-in-apps/terminal/`（UI 版本 0.2.2） |
 | Tasks 内置 manifest/skill、静态看板与 SVG 脑图、SSE/focus/激活桥脚本与 Node 测试 | `built-in-apps/tasks/app/` |
 | Tasks host 快照/todo 缓存/变更通知/worker focus MCP、gateway tasks board/events/focus 鉴权、AppPane 消息校验与宿主 TaskPreview 复用 | `crates/xgrass-core/src/tasks_host.rs`、`crates/xgrass-app/src/gateway.rs`、`crates/xgrass-app/src/host.rs`、`ui/src/components/AppPane.tsx`、`ui/src/apps.ts` |
 | 普通 stdio 任务列表示例（共享业务层、URL 同源 UI、固定上游 SSE 转发） | `examples/tasks-app/` |

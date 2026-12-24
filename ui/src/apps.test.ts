@@ -51,6 +51,7 @@ import {
   prunePendingAppOpens,
   redactAppErrorText,
   settlePendingAppOpenRpc,
+  shouldAutoRefreshAppLaunch,
   shouldDeliverLaunchTicket,
   splitRatioForKey,
   tasksActiveMessage,
@@ -1523,6 +1524,74 @@ test("launch pane only mounts /apps/__launch and never echoes raw URLs or creden
   assert.equal(safe.includes("zzz"), false);
   assert.equal(safe.includes("127.0.0.1"), false);
   assert.equal(redactAppErrorText("plain failure").includes("plain failure"), true);
+});
+
+test("selected visible tabs without a usable launch ticket auto-refresh once", () => {
+  const future = "2099-12-24T10:00:00Z";
+  const expired = "2000-01-01T00:00:00Z";
+  const base = { selected: true, visible: true, attempted: false };
+
+  // Missing or expired tickets need one fresh ticket.
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: undefined, opening: false },
+      base,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: "lt_old", ticket_expires_at: expired, opening: false },
+      base,
+    ),
+    true,
+  );
+
+  // Usable tickets, in-flight opens, hidden/unselected tabs and already
+  // attempted instances never trigger another automatic refresh.
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: "lt_ok", ticket_expires_at: future, opening: false },
+      base,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: undefined, opening: true },
+      base,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: undefined, opening: false },
+      { ...base, selected: false },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: undefined, opening: false },
+      { ...base, visible: false },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: undefined, opening: false },
+      { ...base, attempted: true },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldAutoRefreshAppLaunch(
+      { launch_ticket: undefined, opening: false },
+      { ...base, refreshing: true },
+    ),
+    false,
+  );
+  assert.equal(shouldAutoRefreshAppLaunch(null, base), false);
 });
 
 test("SSE-first and RPC-first app opens reuse one preallocated instance and one ticket", () => {
