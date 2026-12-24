@@ -8899,8 +8899,21 @@ html.tauri .attachment-preview-overlay {
   animation: spin 1s linear infinite;
 }
 
+.app-pane-state {
+  flex: none;
+  padding: 18px 12px;
+  color: var(--secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-align: center;
+}
+
 .app-pane-error {
   flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   padding: 7px 10px;
   border-bottom: 0.5px solid color-mix(in srgb, var(--red) 25%, transparent);
   background: color-mix(in srgb, var(--red) 8%, transparent);
@@ -8908,6 +8921,27 @@ html.tauri .attachment-preview-overlay {
   font-size: 11.5px;
   line-height: 1.45;
   word-break: break-word;
+}
+
+.app-pane-retry {
+  flex: none;
+  padding: 2px 8px;
+  border: 0.5px solid color-mix(in srgb, var(--red) 35%, transparent);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.app-pane-retry:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+}
+
+.app-pane-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .app-pane-frame {

@@ -1,17 +1,22 @@
 import { useState } from "react";
 import { ExternalLink, Puzzle } from "lucide-react";
 import type { AppMessageRecord } from "../types";
-import { appEmojiIcon, isDevApp } from "../apps";
+import { appEmojiIcon, appErrorMessage, isDevApp } from "../apps";
 import { useLocale } from "../lib/locale";
-import { transport } from "../transport";
 import { Markdown } from "./Markdown";
 
 /**
  * One app-to-lead message attached to an assistant turn. The app icon and name
  * identify the sender; the markdown body is the message itself, never a raw
- * token or local path. "Open" calls the same `apps_open` flow as the Launchpad.
+ * token or local path. "Open" uses the same App-level flow as the Launchpad.
  */
-export function AppMessageCard({ message }: { message: AppMessageRecord }) {
+export function AppMessageCard({
+  message,
+  onOpenApp,
+}: {
+  message: AppMessageRecord;
+  onOpenApp?: (key: string) => Promise<void>;
+}) {
   const { t } = useLocale();
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -20,14 +25,16 @@ export function AppMessageCard({ message }: { message: AppMessageRecord }) {
   const glyph = appEmojiIcon(message.appIcon);
   const open = async () => {
     if (opening) return;
+    if (!onOpenApp) {
+      setError(t("apps.launchFailed"));
+      return;
+    }
     setOpening(true);
     setError(null);
     try {
-      await transport.appsOpen(message.appKey);
+      await onOpenApp(message.appKey);
     } catch (failure) {
-      const messageText =
-        failure instanceof Error ? failure.message : String(failure ?? "");
-      setError(t("apps.openFailed", { message: messageText }));
+      setError(t("apps.openFailed", { message: appErrorMessage(failure) }));
     } finally {
       setOpening(false);
     }

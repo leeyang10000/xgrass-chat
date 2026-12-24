@@ -290,6 +290,10 @@ export interface AppPlatformState {
 /** One open host tab: backend open record plus a frontend instance id. */
 export interface AppTabRecord extends AppOpenRecord {
   instanceId: string;
+  /** Waiting for an open/refresh RPC to deliver a launch ticket. */
+  opening?: boolean;
+  /** Localized, already-sanitized failure attached to this tab. */
+  openError?: string | null;
 }
 
 /** Default true: apps open a fresh host tab on every Launchpad click. */
@@ -330,7 +334,11 @@ export type AppPlatformAction =
       source?: "worker";
       /** Explicit refresh may replace an existing usable launch ticket. */
       replaceTicket?: boolean;
+      /** Matched SSE arrived while the matching RPC ticket is still pending. */
+      awaitingTicket?: boolean;
     }
+  | { type: "opening"; instanceId: string }
+  | { type: "open-failed"; instanceId: string; message: string | null }
   | { type: "closed"; key: string }
   | { type: "select"; key: string }
   | { type: "summary"; summary: AppSummary }
@@ -381,10 +389,16 @@ export function hasUsableLaunchTicket(
   return !Number.isFinite(expires) || expires > now;
 }
 
-function mergeOpenRecord(
+export interface MergeOpenRecordOptions {
+  replaceTicket?: boolean;
+  /** The matched SSE created/updated this tab while its RPC ticket is pending. */
+  awaitingTicket?: boolean;
+}
+
+export function mergeOpenRecord(
   existing: AppTabRecord,
   record: AppOpenRecord,
-  options?: { replaceTicket?: boolean },
+  options?: MergeOpenRecordOptions,
 ): AppTabRecord {
   // A later `app-open` event may carry a freshly issued ticket. Keep the
   // existing usable ticket so the mounted launch iframe and its one-time
@@ -393,7 +407,7 @@ function mergeOpenRecord(
   const acceptTicket =
     incomingTicket !== undefined &&
     (options?.replaceTicket === true || !hasUsableLaunchTicket(existing));
-  return {
+  const next: AppTabRecord = {
     ...existing,
     app: { ...existing.app, ...record.app },
     url: record.url,
@@ -405,6 +419,262 @@ function mergeOpenRecord(
       ? record.ticket_expires_at
       : existing.ticket_expires_at,
   };
+  if (acceptTicket) {
+    next.opening = false;
+    next.openError = null;
+  } else if (options?.awaitingTicket) {
+    next.opening = true;
+    next.openError = null;
+  }
+  return next;
+}
+
+/**
+ * Pending user-initiated app open/refresh request. `rpcSettled` and
+ * `sseSettled` are tracked independently so either side may arrive first.
+ * Cancelled entries stay as tombstones long enough to swallow a late SSE/RPC
+ * from the closed tab or a previous node connection.
+ */
+export interface PendingAppOpen {
+  instanceId: string;
+  appKey: string;
+  generation: number;
+  rpcSettled: boolean;
+  rpcSucceeded: boolean;
+  sseSettled: boolean;
+  cancelled: boolean;
+  createdAt: number;
+  /** In-flight promise shared by coalesced duplicate clicks (App-only). */
+  promise?: Promise<void>;
+}
+
+export const PENDING_APP_OPEN_TTL_MS = 120_000;
+
+export function createPendingAppOpen(
+  appKey: string,
+  instanceId: string,
+  generation = 0,
+  now = Date.now(),
+): PendingAppOpen {
+  return {
+    instanceId,
+    appKey,
+    generation,
+    rpcSettled: false,
+    rpcSucceeded: false,
+    sseSettled: false,
+    cancelled: false,
+    createdAt: now,
+  };
+}
+
+export function beginPendingAppOpen(
+  entries: readonly PendingAppOpen[],
+  appKey: string,
+  instanceId: string,
+  generation: number,
+  now = Date.now(),
+): PendingAppOpen[] {
+  return [...entries, createPendingAppOpen(appKey, instanceId, generation, now)];
+}
+
+/** Active RPC request for this exact instance, if any. */
+export function pendingAppOpenForRpc(
+  entries: readonly PendingAppOpen[],
+  instanceId: string,
+): PendingAppOpen | undefined {
+  return entries.find(
+    (entry) =>
+      entry.instanceId === instanceId && !entry.cancelled && !entry.rpcSettled,
+  );
+}
+
+/** First user request for this key still waiting for its matching SSE event. */
+export function pendingAppOpenForEvent(
+  entries: readonly PendingAppOpen[],
+  appKey: string,
+): PendingAppOpen | undefined {
+  return entries.find(
+    (entry) => entry.appKey === appKey && !entry.sseSettled,
+  );
+}
+
+export interface PendingEventOutcome {
+  entries: PendingAppOpen[];
+  entry: PendingAppOpen | null;
+  awaitingRpc: boolean;
+  /** The entry belonged to a closed tab or old connection; discard the event. */
+  discard: boolean;
+}
+
+export function consumePendingAppOpenEvent(
+  entries: readonly PendingAppOpen[],
+  appKey: string,
+): PendingEventOutcome {
+  const index = entries.findIndex(
+    (entry) => entry.appKey === appKey && !entry.sseSettled,
+  );
+  if (index === -1) {
+    return {
+      entries: [...entries],
+      entry: null,
+      awaitingRpc: false,
+      discard: false,
+    };
+  }
+  const updated: PendingAppOpen = { ...entries[index], sseSettled: true };
+  const next = [...entries];
+  if (updated.rpcSettled) next.splice(index, 1);
+  else next[index] = updated;
+  return {
+    entries: next,
+    entry: updated,
+    awaitingRpc: !updated.rpcSettled,
+    discard: updated.cancelled,
+  };
+}
+
+export interface PendingRpcOutcome {
+  entries: PendingAppOpen[];
+  entry: PendingAppOpen | null;
+  accepted: boolean;
+}
+
+export function settlePendingAppOpenRpc(
+  entries: readonly PendingAppOpen[],
+  instanceId: string,
+  requestGeneration: number,
+  succeeded: boolean,
+  currentGeneration = requestGeneration,
+  now = Date.now(),
+): PendingRpcOutcome {
+  const index = entries.findIndex((entry) => entry.instanceId === instanceId);
+  if (index === -1) {
+    return { entries: [...entries], entry: null, accepted: false };
+  }
+  const existing = entries[index];
+  const updated: PendingAppOpen = {
+    ...existing,
+    rpcSettled: true,
+    rpcSucceeded: succeeded,
+  };
+  const generationMatches =
+    existing.generation === requestGeneration &&
+    requestGeneration === currentGeneration;
+  const accepted = !existing.cancelled && generationMatches;
+  const keepForMatch =
+    !updated.sseSettled && generationMatches && (existing.cancelled || succeeded);
+  const next = [...entries];
+  if (keepForMatch) next[index] = updated;
+  else next.splice(index, 1);
+  return {
+    entries: next,
+    entry: keepForMatch ? updated : { ...updated, createdAt: existing.createdAt },
+    accepted,
+  };
+}
+
+/** Close-tab cancellation: keep tombstones until the matching SSE/RPC drains. */
+export function cancelPendingAppOpens(
+  entries: readonly PendingAppOpen[],
+  instanceId: string,
+): PendingAppOpen[] {
+  return entries
+    .map((entry) =>
+      entry.instanceId === instanceId ? { ...entry, cancelled: true } : entry,
+    )
+    .filter(
+      (entry) =>
+        !(entry.cancelled && entry.rpcSettled && entry.sseSettled),
+    );
+}
+
+/** Bound stale tombstones and completed requests waiting for a lost SSE. */
+export function prunePendingAppOpens(
+  entries: readonly PendingAppOpen[],
+  now = Date.now(),
+  ttlMs = PENDING_APP_OPEN_TTL_MS,
+): PendingAppOpen[] {
+  return entries.filter((entry) => {
+    const settled = entry.rpcSettled || entry.cancelled;
+    return !settled || now - entry.createdAt <= ttlMs;
+  });
+}
+
+export type AppOpenPlan =
+  | { mode: "coalesce"; instanceId: string }
+  | { mode: "select"; instanceId: string }
+  | { mode: "request"; instanceId: string; existing: boolean };
+
+/**
+ * Decide what a user open click should do. Singleton requests in flight
+ * coalesce; an already-running singleton that previously received a ticket
+ * only focuses its tab even after that one-time ticket expires. A running
+ * tab that never got a ticket, or a stopped singleton whose ticket is gone,
+ * asks for one fresh ticket on that same instance instead of creating a
+ * duplicate tab.
+ */
+export function planAppOpen(input: {
+  key: string;
+  apps: readonly AppSummary[];
+  open: readonly AppTabRecord[];
+  pending: readonly PendingAppOpen[];
+  newInstanceId: string;
+}): AppOpenPlan {
+  const { key, apps, open, pending, newInstanceId } = input;
+  const existingForKey = open.filter((record) => record.app.key === key);
+  const summary =
+    apps.find((app) => app.key === key) ?? existingForKey[0]?.app;
+  const singleton = !isMultiInstanceApp(summary);
+  if (singleton) {
+    const inFlight = pending.find(
+      (entry) =>
+        entry.appKey === key &&
+        !entry.cancelled &&
+        !entry.rpcSettled,
+    );
+    if (inFlight) {
+      return { mode: "coalesce", instanceId: inFlight.instanceId };
+    }
+    const existing = existingForKey[0];
+    if (existing) {
+      // A running singleton that already received a one-time ticket only
+      // needs focus: the iframe exchanged that ticket even after it expires.
+      // A running tab that never got a ticket (SSE-only / stripped event) is
+      // still broken, so request one on the same instance instead of selecting
+      // the error pane.
+      if (
+        existing.app.status === "running" &&
+        nonEmptyString(existing.launch_ticket)
+      ) {
+        return { mode: "select", instanceId: existing.instanceId };
+      }
+      if (!hasUsableLaunchTicket(existing)) {
+        return {
+          mode: "request",
+          instanceId: existing.instanceId,
+          existing: true,
+        };
+      }
+      return { mode: "select", instanceId: existing.instanceId };
+    }
+  }
+  return { mode: "request", instanceId: newInstanceId, existing: false };
+}
+
+/** Remove URL/query/fragment credentials before showing an open failure. */
+export function redactAppErrorText(text: string): string {
+  return String(text ?? "")
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, "[url]")
+    .replace(/\/apps\/[^\s"'<>]*/gi, "[path]")
+    .replace(/\/api\/[^\s"'<>]*/gi, "[path]")
+    .replace(/\b([A-Za-z0-9_.~-]*Access=)[^&#\s"'<>]*/gi, "$1[redacted]");
+}
+
+export function appErrorMessage(failure: unknown): string {
+  const raw =
+    failure instanceof Error ? failure.message : String(failure ?? "");
+  return redactAppErrorText(raw);
 }
 
 /**
@@ -515,6 +785,12 @@ export function appPlatformReducer(
     case "opened": {
       const record = { ...action.record };
       const apps = upsertApps(state.apps, record.app);
+      const awaitingTicket = action.awaitingTicket === true;
+      const initialTab = (instanceId: string): AppTabRecord => ({
+        ...record,
+        instanceId,
+        ...(awaitingTicket ? { opening: true, openError: null } : {}),
+      });
       if (action.source === "worker") {
         const matches = state.open.filter(
           (existing) => existing.app.key === record.app.key,
@@ -545,7 +821,7 @@ export function appPlatformReducer(
         return {
           ...state,
           apps,
-          open: [...state.open, { ...record, instanceId }],
+          open: [...state.open, initialTab(instanceId)],
           selectedKey: instanceId,
         };
       }
@@ -554,12 +830,12 @@ export function appPlatformReducer(
       );
       // `app-open` events carry no instanceId and may duplicate the RPC
       // return. Refresh existing tabs and only append when the event is the
-      // sole opener (AppMessageCard).
+      // sole opener (no matching user request).
       if (!action.instanceId) {
         if (existingForKey) {
           const open = state.open.map((existing) =>
             existing.app.key === record.app.key
-              ? mergeOpenRecord(existing, record)
+              ? mergeOpenRecord(existing, record, { awaitingTicket })
               : existing,
           );
           const singleton =
@@ -578,7 +854,7 @@ export function appPlatformReducer(
         return {
           ...state,
           apps,
-          open: [...state.open, { ...record, instanceId }],
+          open: [...state.open, initialTab(instanceId)],
           selectedKey: instanceId,
         };
       }
@@ -588,6 +864,7 @@ export function appPlatformReducer(
           existing.instanceId === existingForKey.instanceId
             ? mergeOpenRecord(existing, record, {
                 replaceTicket: action.replaceTicket === true,
+                awaitingTicket,
               })
             : existing,
         );
@@ -606,6 +883,7 @@ export function appPlatformReducer(
           existing.instanceId === action.instanceId
             ? mergeOpenRecord(existing, record, {
                 replaceTicket: action.replaceTicket === true,
+                awaitingTicket,
               })
             : existing,
         );
@@ -614,8 +892,34 @@ export function appPlatformReducer(
       return {
         ...state,
         apps,
-        open: [...state.open, { ...record, instanceId: action.instanceId }],
+        open: [...state.open, initialTab(action.instanceId)],
         selectedKey: action.instanceId,
+      };
+    }
+    case "opening": {
+      if (!state.open.some((record) => record.instanceId === action.instanceId)) {
+        return state;
+      }
+      return {
+        ...state,
+        open: state.open.map((record) =>
+          record.instanceId === action.instanceId
+            ? { ...record, opening: true, openError: null }
+            : record,
+        ),
+      };
+    }
+    case "open-failed": {
+      if (!state.open.some((record) => record.instanceId === action.instanceId)) {
+        return state;
+      }
+      return {
+        ...state,
+        open: state.open.map((record) =>
+          record.instanceId === action.instanceId
+            ? { ...record, opening: false, openError: action.message }
+            : record,
+        ),
       };
     }
     case "closed": {
@@ -823,6 +1127,95 @@ export function gatewayOriginFromUrl(url: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolve only the dedicated `/apps/__launch` page onto the node origin.
+ * Direct app entry URLs (including the valid `/ui/ui/index.html` static page)
+ * must never be mounted in the app pane because they bypass ticket exchange.
+ */
+export function resolveLaunchPageUrl(
+  launchUrl: string | null | undefined,
+  origin: string | null | undefined,
+): string | null {
+  if (typeof launchUrl !== "string" || !launchUrl.trim()) return null;
+  const resolved = resolveNodeAppUrl(launchUrl, origin);
+  if (!resolved) return null;
+  try {
+    const parsed = new URL(resolved);
+    const appsIndex = parsed.pathname.indexOf("/apps/");
+    if (
+      appsIndex === -1 ||
+      parsed.pathname.slice(appsIndex) !== "/apps/__launch" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+export interface AppPaneLaunchState {
+  frameSrc: string | null;
+  loading: boolean;
+  /** Locale key when no explicit error message applies. */
+  reasonKey: string | null;
+  /** Localized/sanitized explicit error text, never a raw URL. */
+  error: string | null;
+  retryable: boolean;
+}
+
+export function resolveAppPaneLaunch(
+  record: Pick<AppTabRecord, "launch_url" | "launch_ticket" | "opening" | "openError">,
+  origin: string | null | undefined,
+  localError?: string | null,
+): AppPaneLaunchState {
+  const hasTicket = nonEmptyString(record.launch_ticket) !== undefined;
+  const hasLaunchUrl = nonEmptyString(record.launch_url) !== undefined;
+  const frameSrc =
+    hasTicket && hasLaunchUrl
+      ? resolveLaunchPageUrl(record.launch_url, origin)
+      : null;
+  const error = localError ?? record.openError ?? null;
+  if (error) {
+    return { frameSrc, loading: false, reasonKey: null, error, retryable: true };
+  }
+  if (!frameSrc) {
+    if (record.opening) {
+      return {
+        frameSrc: null,
+        loading: true,
+        reasonKey: null,
+        error: null,
+        retryable: false,
+      };
+    }
+    return {
+      frameSrc: null,
+      loading: false,
+      reasonKey:
+        hasTicket && hasLaunchUrl ? "apps.launchInvalid" : "apps.launchMissing",
+      error: null,
+      retryable: true,
+    };
+  }
+  return {
+    frameSrc,
+    loading: false,
+    reasonKey: null,
+    error: null,
+    retryable: false,
+  };
+}
+
+/** Localized copy for launch-page error codes without echoing server text. */
+export function launchErrorReasonKey(code: unknown): string {
+  if (code === "invalid_launch_ticket") return "apps.launchExpired";
+  if (code === "network_error") return "apps.launchNetworkFailed";
+  return "apps.launchFailed";
 }
 
 /** Validate the iframe payload `{type:"xgrass.openTaskPreview", taskId, focusSeq?}`. */

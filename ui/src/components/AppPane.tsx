@@ -4,12 +4,14 @@ import { Puzzle, RefreshCw, X } from "lucide-react";
 import {
   TASKS_APP_KEY,
   appEmojiIcon,
+  appErrorMessage,
   gatewayOriginFromUrl,
   isDevApp,
+  launchErrorReasonKey,
   launchIframeKey,
   localizedAppText,
   parseTasksPreviewMessage,
-  resolveNodeAppUrl,
+  resolveAppPaneLaunch,
   shouldDeliverLaunchTicket,
   splitRatioForKey,
   splitRatioFromPointer,
@@ -151,6 +153,33 @@ export function AppPane({
   selectedKeyRef.current = selectedKey;
   onOpenTaskPreviewRef.current = onOpenTaskPreview;
 
+  // Clear stale launch/refresh errors only for the instance whose ticket state
+  // changed (new ticket or a new in-flight open), never for unrelated tabs.
+  const launchSignaturesRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    const previous = launchSignaturesRef.current;
+    const next: Record<string, string> = {};
+    const changedIds: string[] = [];
+    for (const record of records) {
+      const signature = `${record.launch_ticket ?? ""}|${record.opening ? "1" : "0"}`;
+      if (
+        Object.prototype.hasOwnProperty.call(previous, record.instanceId) &&
+        previous[record.instanceId] !== signature
+      ) {
+        changedIds.push(record.instanceId);
+      }
+      next[record.instanceId] = signature;
+    }
+    launchSignaturesRef.current = next;
+    if (changedIds.length === 0) return;
+    setErrors((value) => {
+      if (!changedIds.some((id) => value[id])) return value;
+      const updated = { ...value };
+      for (const id of changedIds) updated[id] = null;
+      return updated;
+    });
+  }, [records]);
+
   const sendLaunchTicket = (record: AppTabRecord) => {
     const ticket = record.launch_ticket;
     const frame = frameRefs.current.get(record.instanceId);
@@ -229,14 +258,13 @@ export function AppPane({
           });
           if (!record) return;
           if (kind === "xgrass.launch.error") {
-            const body = data as { code?: unknown; message?: unknown };
-            const message = [
-              typeof body.code === "string" ? body.code : "launch_failed",
-              typeof body.message === "string" ? body.message : "",
-            ]
-              .filter(Boolean)
-              .join(": ");
-            setErrors((value) => ({ ...value, [record.instanceId]: message }));
+            const body = data as { code?: unknown };
+            // Never echo launch-page message text (it can carry URLs/query
+            // fragments); map the error code to localized copy instead.
+            setErrors((value) => ({
+              ...value,
+              [record.instanceId]: t(launchErrorReasonKey(body.code)),
+            }));
             return;
           }
           sendLaunchTicket(record);
@@ -333,11 +361,11 @@ export function AppPane({
         [instanceId]: (value[instanceId] ?? 0) + 1,
       }));
     } catch (failure) {
-      const messageText =
-        failure instanceof Error ? failure.message : String(failure ?? "");
       setErrors((value) => ({
         ...value,
-        [instanceId]: t("apps.openFailed", { message: messageText }),
+        [instanceId]: t("apps.openFailed", {
+          message: appErrorMessage(failure),
+        }),
       }));
     } finally {
       setRefreshingKey(null);
@@ -487,22 +515,13 @@ export function AppPane({
         {records.map((record) => {
           const instanceId = record.instanceId;
           const selected = instanceId === selectedKey;
-          const error = errors[instanceId];
-          // The launch page is the only iframe document: opening the app UI
-          // URL directly bypasses the ticket exchange and yields a 401 relay
-          // page when no app session cookie is bound to this origin.
-          const launchUrl = record.launch_ticket
-            ? record.launch_url
-            : undefined;
-          const frameSrc = launchUrl
-            ? resolveNodeAppUrl(
-                launchUrl,
-                transport.getConnection()?.origin,
-              )
-            : null;
-          const paneError = frameSrc
-            ? error
-            : t("apps.openFailed", { message: launchUrl ?? record.url });
+          const launch = resolveAppPaneLaunch(
+            record,
+            transport.getConnection()?.origin,
+            errors[instanceId],
+          );
+          const frameSrc = launch.frameSrc;
+          const reason = launch.error ?? (launch.reasonKey ? t(launch.reasonKey) : null);
           return (
             <div
               key={instanceId}
@@ -511,8 +530,25 @@ export function AppPane({
               aria-hidden={!selected}
               style={{ display: selected ? "flex" : "none" }}
             >
-              {paneError ? (
-                <div className="app-pane-error">{paneError}</div>
+              {launch.loading ? (
+                <div className="app-pane-state" role="status">
+                  {t("apps.launchPending")}
+                </div>
+              ) : null}
+              {reason ? (
+                <div className="app-pane-error" role="alert">
+                  <span>{reason}</span>
+                  {launch.retryable ? (
+                    <button
+                      type="button"
+                      className="app-pane-retry"
+                      onClick={() => void refresh(instanceId)}
+                      disabled={refreshingKey !== null}
+                    >
+                      {t("apps.retry")}
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
               {frameSrc ? (
                 <iframe

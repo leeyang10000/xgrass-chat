@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use xgrass_relay_protocol::data::{valid_header_name, validate_path_and_query};
 use xgrass_relay_protocol::{
-    is_allowed_api_request, is_allowed_app_request, validate_target, DataMessage, ErrorCode,
-    HeaderPairs, RequestKind, WsFrame, DATA_PATH, HEADER_INTERNAL_TOKEN, HTTP_CHUNK_MAX,
-    MAX_UPLOAD_BYTES, WS_MESSAGE_MAX,
+    allows_tasks_access_header, is_allowed_api_request, is_allowed_app_request, validate_target,
+    DataMessage, ErrorCode, HeaderPairs, RequestKind, WsFrame, DATA_PATH, HEADER_INTERNAL_TOKEN,
+    HTTP_CHUNK_MAX, MAX_UPLOAD_BYTES, WS_MESSAGE_MAX,
 };
 
 use crate::relay::client::connect_ws;
@@ -144,14 +144,17 @@ async fn next_data_text(
 
 fn allowed_loopback_headers(
     pairs: &HeaderPairs,
+    method: &str,
+    target: &str,
     internal_token: &str,
 ) -> reqwest::header::HeaderMap {
     let mut map = reqwest::header::HeaderMap::new();
+    let tasks_access = allows_tasks_access_header(method, target);
     for (name, value) in pairs {
         if !valid_header_name(name) || value.len() > 16 * 1024 {
             continue;
         }
-        if !matches!(
+        let allowed = matches!(
             name.as_str(),
             "authorization"
                 | "origin"
@@ -167,7 +170,8 @@ fn allowed_loopback_headers(
                 | "x-xgrass-client"
                 | "cookie"
                 | "referer"
-        ) {
+        ) || (tasks_access && name == "x-tasks-access");
+        if !allowed {
             continue;
         }
         if let (Ok(name), Ok(value)) = (
@@ -269,7 +273,7 @@ async fn run_http(
     };
     let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let mut body_tx = Some(body_tx);
-    let header_map = allowed_loopback_headers(&headers, internal_token);
+    let header_map = allowed_loopback_headers(&headers, &method, &target, internal_token);
     let mut builder = loopback_client()
         .request(method_parsed.clone(), url)
         .headers(header_map);
@@ -735,4 +739,69 @@ async fn run_app_ws(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_loopback_headers;
+
+    fn pairs(value: &str) -> xgrass_relay_protocol::HeaderPairs {
+        vec![
+            ("x-tasks-access".to_string(), value.to_string()),
+            ("x-unlisted".to_string(), "nope".to_string()),
+        ]
+    }
+
+    #[test]
+    fn loopback_headers_allow_tasks_access_only_for_exact_capability_routes() {
+        for target in [
+            "/apps/release/tasks/tasks/board",
+            "/apps/release/tasks/tasks/board?limit=20",
+            "/apps/release/tasks/tasks/events",
+            "/apps/release/tasks/tasks/events?since=3",
+            "/apps/release/tasks/focus",
+            "/apps/release/tasks/focus?after=8&wait=20000",
+        ] {
+            let map = allowed_loopback_headers(&pairs("capability"), "GET", target, "internal");
+            assert_eq!(
+                map.get("x-tasks-access")
+                    .and_then(|value| value.to_str().ok()),
+                Some("capability"),
+                "{target}"
+            );
+            assert!(map.get("x-unlisted").is_none(), "{target}");
+            assert!(map.get("x-xgrass-relay-internal").is_some(), "{target}");
+        }
+        for (method, target) in [
+            ("POST", "/apps/release/tasks/tasks/board"),
+            ("HEAD", "/apps/release/tasks/tasks/events"),
+            ("GET", "/apps/release/tasks/focus/extra"),
+            ("GET", "/apps/release/tasks/tasks/board/"),
+            ("GET", "/apps/release/tasks/ui/ui/index.html"),
+            ("GET", "/apps/release/other/tasks/board"),
+            ("GET", "/apps/dev/7/tasks/tasks/board"),
+            ("GET", "/apps/__launch"),
+            ("POST", "/apps/__launch/exchange"),
+        ] {
+            let map = allowed_loopback_headers(&pairs("capability"), method, target, "internal");
+            assert!(map.get("x-tasks-access").is_none(), "{method} {target}");
+            assert!(map.get("x-unlisted").is_none(), "{method} {target}");
+        }
+        let oversized = pairs(&"a".repeat(16 * 1024 + 1));
+        let map = allowed_loopback_headers(
+            &oversized,
+            "GET",
+            "/apps/release/tasks/tasks/board",
+            "internal",
+        );
+        assert!(map.get("x-tasks-access").is_none());
+        let invalid_value = pairs("bad\r\nvalue");
+        let map = allowed_loopback_headers(
+            &invalid_value,
+            "GET",
+            "/apps/release/tasks/tasks/board",
+            "internal",
+        );
+        assert!(map.get("x-tasks-access").is_none());
+    }
 }

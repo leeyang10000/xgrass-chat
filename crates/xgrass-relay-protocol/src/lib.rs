@@ -22,8 +22,8 @@ pub use launch::{
 };
 pub use limits::*;
 pub use policy::{
-    classify_target, is_allowed_api_request, is_allowed_app_request, path_allows_head,
-    path_allows_options, validate_target, RouteClass, TargetError,
+    allows_tasks_access_header, classify_target, is_allowed_api_request, is_allowed_app_request,
+    path_allows_head, path_allows_options, validate_target, RouteClass, TargetError,
 };
 
 /// Advertised protocol identifier (control `hello`, sync `relay`, keys meta).

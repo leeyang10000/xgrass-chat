@@ -1,6 +1,12 @@
 (function () {
   "use strict";
 
+  var TerminalPaths = window.XgrassTerminalPaths;
+  var appRoot =
+    TerminalPaths && typeof TerminalPaths.appBasePath === "function"
+      ? TerminalPaths.appBasePath(window.location.pathname)
+      : null;
+
   var tabList = document.getElementById("tab-list");
   var newTabButton = document.getElementById("new-tab");
   var panesEl = document.getElementById("terminal-panes");
@@ -287,19 +293,7 @@
   }
 
   function appBasePath() {
-    var parts = window.location.pathname.split("/").filter(Boolean);
-    if (parts[0] === "apps" && parts[1] === "release" && parts.length >= 3) {
-      return "/apps/release/" + encodeURIComponent(parts[2]);
-    }
-    if (parts[0] === "apps" && parts[1] === "dev" && parts.length >= 4) {
-      return (
-        "/apps/dev/" +
-        encodeURIComponent(parts[2]) +
-        "/" +
-        encodeURIComponent(parts[3])
-      );
-    }
-    return "/apps/release/terminal";
+    return appRoot;
   }
 
   function sessionKey(owner, id) {
@@ -307,22 +301,27 @@
   }
 
   function ptyAccessQuery() {
-    return ptyAccess ? "&ptyAccess=" + encodeURIComponent(ptyAccess) : "";
+    return TerminalPaths && typeof TerminalPaths.ptyAccessQuery === "function"
+      ? TerminalPaths.ptyAccessQuery(ptyAccess)
+      : "";
   }
 
   function ptyUrl(session) {
-    var protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return (
-      protocol +
-      "//" +
-      window.location.host +
-      appBasePath() +
-      "/pty?owner=" +
-      encodeURIComponent(session.owner) +
-      "&session=" +
-      encodeURIComponent(session.id) +
-      ptyAccessQuery()
-    );
+    if (
+      !TerminalPaths ||
+      typeof TerminalPaths.ptyUrl !== "function" ||
+      !appRoot
+    ) {
+      return null;
+    }
+    return TerminalPaths.ptyUrl({
+      protocol: window.location.protocol,
+      host: window.location.host,
+      basePath: appRoot,
+      owner: session.owner,
+      sessionId: session.id,
+      ptyAccess: ptyAccess,
+    });
   }
 
   function sessionById(key) {
@@ -831,6 +830,7 @@
   }
 
   function deletePtySession(session) {
+    if (!appRoot) return;
     try {
       fetch(
         appBasePath() +
@@ -981,6 +981,10 @@
 
   function createUserSessionRequest() {
     if (creatingUser) return;
+    if (!appRoot) {
+      failPendingUser(true);
+      return;
+    }
     creatingUser = true;
     pendingUserPostSettled = false;
     pendingSelectSessionId = null;
@@ -1033,6 +1037,7 @@
   }
 
   function refreshSessions() {
+    if (!appRoot) return Promise.resolve();
     var seq = ++listRequestSeq;
     var epoch = listEpoch;
     return fetch(
@@ -1324,7 +1329,7 @@
   }
 
   function connectActivity() {
-    if (typeof EventSource === "undefined") return;
+    if (typeof EventSource === "undefined" || !appRoot) return;
     activitySource = new EventSource(appBasePath() + "/host/activity/events");
     activitySource.onopen = function () {
       activityConnectedAt = Date.now();
@@ -1448,6 +1453,7 @@
   }
 
   function connectHostSettings() {
+    if (!appRoot) return;
     var base = appBasePath();
     fetch(base + "/host/settings", { cache: "no-store" })
       .then(function (response) {
@@ -1610,7 +1616,13 @@
     }
   });
 
-  connectActivity();
-  connectHostSettings();
-  refreshSessions();
+  if (appRoot) {
+    connectActivity();
+    connectHostSettings();
+    refreshSessions();
+  } else {
+    status.hidden = false;
+    statusText.textContent = messages().connectionFailed;
+    reconnectButton.hidden = true;
+  }
 })();

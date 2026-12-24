@@ -1557,4 +1557,30 @@ mod tests {
             None, None, candidate, false, &matching
         ));
     }
+
+    #[test]
+    fn apps_proxy_keeps_forwarding_tasks_access_header_without_rewriting() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tasks-access", HeaderValue::from_static("tasks-token"));
+        headers.insert("cookie", HeaderValue::from_static("xg_app_s=secret"));
+        headers.insert("origin", HeaderValue::from_static("https://evil.example"));
+        let forwarded = forward_http_headers(&headers, 4100);
+        assert_eq!(
+            forwarded
+                .get("x-tasks-access")
+                .and_then(|value| value.to_str().ok()),
+            Some("tasks-token")
+        );
+        assert!(forwarded.get("cookie").is_none());
+        assert_eq!(
+            forwarded
+                .get("origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("http://127.0.0.1:4100")
+        );
+        assert_eq!(
+            forwarded.get("host").and_then(|value| value.to_str().ok()),
+            Some("127.0.0.1:4100")
+        );
+    }
 }

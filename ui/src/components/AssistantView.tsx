@@ -212,6 +212,7 @@ export const AssistantView = memo(function AssistantView({
   latest,
   history,
   sessionCitations,
+  onOpenApp,
 }: {
   entry: AssistantEntry;
   now: number;
@@ -219,6 +220,8 @@ export const AssistantView = memo(function AssistantView({
   history?: boolean;
   /** Fallback catalogue when this round's own sources were gathered earlier. */
   sessionCitations?: readonly Citation[];
+  /** App-level open flow used by app message cards. */
+  onOpenApp?: (key: string) => Promise<void>;
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -502,7 +505,11 @@ export const AssistantView = memo(function AssistantView({
       {(entry.appMessages?.length ?? 0) > 0 ? (
         <div className="app-message-cards">
           {(entry.appMessages ?? []).map((message) => (
-            <AppMessageCard key={message.id} message={message} />
+            <AppMessageCard
+              key={message.id}
+              message={message}
+              onOpenApp={onOpenApp}
+            />
           ))}
         </div>
       ) : null}

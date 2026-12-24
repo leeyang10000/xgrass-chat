@@ -102,17 +102,25 @@ import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
   acceptTasksFocusSeq,
+  appErrorMessage,
   appOpenRecordForEvent,
   appPlatformReducer,
   applyAppActivity,
+  beginPendingAppOpen,
+  cancelPendingAppOpens,
   clearAppActivity,
+  consumePendingAppOpenEvent,
   createAppInstanceId,
   devTaskIds,
   emptyTasksFocusSeqState,
-  isMultiInstanceApp,
   normalizeAppMessageRecord,
+  pendingAppOpenForRpc,
+  planAppOpen,
+  prunePendingAppOpens,
   resolveNodeAppUrl,
+  settlePendingAppOpenRpc,
   type AppActivityCache,
+  type PendingAppOpen,
   type TasksOpenTaskPreview,
 } from "./apps";
 import {
@@ -390,10 +398,13 @@ export default function App() {
     appPlatformReducer,
     EMPTY_APP_PLATFORM_STATE,
   );
-  // App keys whose Launchpad open RPC is in flight, mapped to the generated
-  // instance ids in click order so an `app-open` event racing the RPC response
-  // adopts the same tab instead of opening a duplicate.
-  const pendingAppOpensRef = useRef<Map<string, string[]>>(new Map());
+  // Pending user open/refresh RPCs. RPC completion and the matching SSE event
+  // are tracked independently so either order reuses the same preallocated
+  // instanceId; cancelled tombstones swallow late responses after a tab close
+  // or node switch.
+  const pendingAppOpensRef = useRef<PendingAppOpen[]>([]);
+  const appPlatformRef = useRef(appPlatform);
+  appPlatformRef.current = appPlatform;
   const [appActivity, setAppActivity] = useState<
     Record<string, AppActivityCache>
   >({});
@@ -724,82 +735,169 @@ export default function App() {
     return Array.from(ids).sort((left, right) => right - left);
   }, [entries, appPlatform.apps]);
 
+  const requestAppTicket = useCallback(
+    (options: {
+      appKey: string;
+      instanceId: string;
+      existing: boolean;
+    }): Promise<void> => {
+      const now = Date.now();
+      pendingAppOpensRef.current = prunePendingAppOpens(
+        pendingAppOpensRef.current,
+        now,
+      );
+      const inFlight = pendingAppOpenForRpc(
+        pendingAppOpensRef.current,
+        options.instanceId,
+      );
+      if (inFlight?.promise) return inFlight.promise;
+      const generation = transport.getConnectionGeneration();
+      pendingAppOpensRef.current = beginPendingAppOpen(
+        pendingAppOpensRef.current,
+        options.appKey,
+        options.instanceId,
+        generation,
+        now,
+      );
+      const entry =
+        pendingAppOpensRef.current[pendingAppOpensRef.current.length - 1];
+      if (options.existing) {
+        dispatchApps({ type: "opening", instanceId: options.instanceId });
+      }
+      const run = (async () => {
+        try {
+          const raw = await transport.appsOpen(options.appKey);
+          const record = resolveAppRecord(raw);
+          const outcome = settlePendingAppOpenRpc(
+            pendingAppOpensRef.current,
+            options.instanceId,
+            generation,
+            true,
+            transport.getConnectionGeneration(),
+          );
+          pendingAppOpensRef.current = outcome.entries;
+          if (!outcome.accepted) return;
+          dispatchApps({
+            type: "opened",
+            record,
+            instanceId: options.instanceId,
+            replaceTicket: true,
+          });
+        } catch (failure) {
+          const outcome = settlePendingAppOpenRpc(
+            pendingAppOpensRef.current,
+            options.instanceId,
+            generation,
+            false,
+            transport.getConnectionGeneration(),
+          );
+          pendingAppOpensRef.current = outcome.entries;
+          // Closed tab / old node: discard the stale failure silently.
+          if (!outcome.accepted) return;
+          // Existing tabs (retry / refresh) already occupy the pane, so report
+          // the failure even when the matching SSE has not arrived yet.
+          if (options.existing || outcome.entry?.sseSettled) {
+            dispatchApps({
+              type: "open-failed",
+              instanceId: options.instanceId,
+              message: t("apps.openFailed", {
+                message: appErrorMessage(failure),
+              }),
+            });
+          }
+          throw failure;
+        }
+      })();
+      if (entry) entry.promise = run;
+      return run;
+    },
+    [t],
+  );
+
   const openApp = useCallback(
     async (key: string) => {
       setLaunchpadOpen(false);
       setAppsActionError(null);
       setAppPaneVisible(true);
-      const existingForKey = appPlatform.open.find(
-        (record) => record.app.key === key,
-      );
-      const summary =
-        appPlatform.apps.find((app) => app.key === key) ?? existingForKey?.app;
-      // Singleton apps only focus their existing host tab.
-      if (!isMultiInstanceApp(summary) && existingForKey) {
-        dispatchApps({ type: "select", key: existingForKey.instanceId });
+      const current = appPlatformRef.current;
+      const target = planAppOpen({
+        key,
+        apps: current.apps,
+        open: current.open,
+        pending: pendingAppOpensRef.current,
+        newInstanceId: createAppInstanceId(),
+      });
+      if (target.mode === "coalesce") {
+        pendingAppOpensRef.current = prunePendingAppOpens(
+          pendingAppOpensRef.current,
+        );
+        const pending = pendingAppOpensRef.current.find(
+          (entry) =>
+            entry.instanceId === target.instanceId &&
+            !entry.cancelled &&
+            !entry.rpcSettled,
+        );
+        if (pending?.promise) await pending.promise;
         return;
       }
-      const instanceId = createAppInstanceId();
-      const pending = pendingAppOpensRef.current;
-      const queue = pending.get(key) ?? [];
-      queue.push(instanceId);
-      pending.set(key, queue);
-      const forget = () => {
-        const current = pending.get(key);
-        if (!current) return;
-        const index = current.indexOf(instanceId);
-        if (index !== -1) current.splice(index, 1);
-        if (current.length === 0) pending.delete(key);
-      };
+      if (target.mode === "select") {
+        dispatchApps({ type: "select", key: target.instanceId });
+        return;
+      }
+      await requestAppTicket({
+        appKey: key,
+        instanceId: target.instanceId,
+        existing: target.existing,
+      });
+    },
+    [requestAppTicket],
+  );
+
+  const launchApp = useCallback(
+    async (key: string) => {
+      setLaunchpadOpen(false);
+      setAppsActionError(null);
+      setAppPaneVisible(true);
       try {
-        const record = resolveAppRecord(await transport.appsOpen(key));
-        forget();
-        dispatchApps({
-          type: "opened",
-          record,
-          instanceId,
-          replaceTicket: true,
-        });
+        await openApp(key);
       } catch (failure) {
-        forget();
-        const messageText =
-          failure instanceof Error ? failure.message : String(failure ?? "");
-        setAppsActionError(t("apps.openFailed", { message: messageText }));
+        setAppsActionError(
+          t("apps.openFailed", { message: appErrorMessage(failure) }),
+        );
         setLaunchpadOpen(true);
       }
     },
-    [appPlatform.open, appPlatform.apps, t],
+    [openApp, t],
   );
 
-  const closeAppTab = useCallback(
-    (instanceId: string) => {
-      const record = appPlatform.open.find(
-        (entry) => entry.instanceId === instanceId,
-      );
-      dispatchApps({ type: "closed", key: instanceId });
-      // Closing one instance tab only forgets UI state; keep the RPC symmetric.
-      if (record) {
-        void transport.appsClose(record.app.key).catch(() => {});
-      }
-    },
-    [appPlatform.open],
-  );
+  const closeAppTab = useCallback((instanceId: string) => {
+    const record = appPlatformRef.current.open.find(
+      (entry) => entry.instanceId === instanceId,
+    );
+    pendingAppOpensRef.current = cancelPendingAppOpens(
+      pendingAppOpensRef.current,
+      instanceId,
+    );
+    dispatchApps({ type: "closed", key: instanceId });
+    // Closing one instance tab only forgets UI state; keep the RPC symmetric.
+    if (record) {
+      void transport.appsClose(record.app.key).catch(() => {});
+    }
+  }, []);
 
   const refreshApp = useCallback(
     async (instanceId: string) => {
-      const record = appPlatform.open.find(
+      const record = appPlatformRef.current.open.find(
         (entry) => entry.instanceId === instanceId,
       );
       if (!record) return;
-      const next = resolveAppRecord(await transport.appsOpen(record.app.key));
-      dispatchApps({
-        type: "opened",
-        record: next,
+      await requestAppTicket({
+        appKey: record.app.key,
         instanceId,
-        replaceTicket: true,
+        existing: true,
       });
     },
-    [appPlatform.open],
+    [requestAppTicket],
   );
 
   const changeAppSplitRatio = useCallback((ratio: number) => {
@@ -1660,25 +1758,30 @@ export default function App() {
               )
             : event.app;
           if (event.source === "worker") {
-            // Worker opens never consume a Launchpad RPC queue entry and focus
-            // an existing same-key instance (or create one) without touching
-            // any other open iframe/instanceId.
+            // Worker opens keep their own ticket and never consume a user
+            // request queue entry or touch another instance's iframe.
             dispatchApps({
               type: "opened",
               record: openRecord,
               source: "worker",
             });
           } else {
-            const queue = key ? pendingAppOpensRef.current.get(key) : undefined;
-            const pendingId = queue?.shift();
-            if (key && queue && queue.length === 0) {
-              pendingAppOpensRef.current.delete(key);
+            const matched = key
+              ? consumePendingAppOpenEvent(pendingAppOpensRef.current, key)
+              : null;
+            if (matched) pendingAppOpensRef.current = matched.entries;
+            // A closed tab or previous node's late SSE must not reopen a tab.
+            if (matched?.discard) break;
+            if (matched?.entry) {
+              dispatchApps({
+                type: "opened",
+                record: openRecord,
+                instanceId: matched.entry.instanceId,
+                awaitingTicket: matched.awaitingRpc || undefined,
+              });
+            } else {
+              dispatchApps({ type: "opened", record: openRecord });
             }
-            dispatchApps(
-              pendingId
-                ? { type: "opened", record: openRecord, instanceId: pendingId }
-                : { type: "opened", record: openRecord },
-            );
           }
           setLaunchpadOpen(false);
           setAppsActionError(null);
@@ -1772,7 +1875,7 @@ export default function App() {
     setTaskPreviewId(null);
     setAppActivity({});
     dispatchApps({ type: "reset" });
-    pendingAppOpensRef.current.clear();
+    pendingAppOpensRef.current = [];
     tasksFocusSeqRef.current = emptyTasksFocusSeqState();
     setSseStatus("idle");
     setConnectionError(null);
@@ -2559,6 +2662,7 @@ export default function App() {
                 entry={entry}
                 latest={entry.id === latestAssistantId}
                 history={history}
+                onOpenApp={openApp}
                 // Settled turns ignore the clock, so the memoized view and its
                 // Markdown skip the once-per-second timer re-render entirely.
                 now={live ? now : 0}
@@ -2666,7 +2770,7 @@ export default function App() {
         onClose={() => setLaunchpadOpen(false)}
         onReload={reloadApps}
         onOpenApp={(key) => {
-          void openApp(key);
+          void launchApp(key);
         }}
       />
       {taskPreviewId !== null ? (

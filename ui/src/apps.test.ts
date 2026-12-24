@@ -7,6 +7,7 @@ import {
   MIN_APP_SPLIT_RATIO,
   TASKS_ACTIVE_MESSAGE,
   acceptTasksFocusSeq,
+  appErrorMessage,
   appCategories,
   appCategoryText,
   appEmojiIcon,
@@ -15,10 +16,15 @@ import {
   appStatusKey,
   appUninstallable,
   applyAppActivity,
+  beginPendingAppOpen,
+  cancelPendingAppOpens,
   clampAppSplitRatio,
   clearAppActivity,
+  consumePendingAppOpenEvent,
   createAppInstanceId,
   devTaskIds,
+  resolveAppPaneLaunch,
+  resolveLaunchPageUrl,
   resolveNodeAppUrl,
   emptyTasksFocusSeqState,
   filterApps,
@@ -39,7 +45,12 @@ import {
   normalizeAppSplitRatio,
   parseTasksOpenPreviewPayload,
   parseTasksPreviewMessage,
+  pendingAppOpenForRpc,
+  planAppOpen,
   positiveSafeTaskId,
+  prunePendingAppOpens,
+  redactAppErrorText,
+  settlePendingAppOpenRpc,
   shouldDeliverLaunchTicket,
   splitRatioForKey,
   tasksActiveMessage,
@@ -356,7 +367,7 @@ test("multi-instance apps open separate tabs; singleton apps focus the existing 
   assert.equal(state.selectedKey, "term-1");
   assert.equal(state.open.length, 2);
 
-  // Event-only open (AppMessageCard) appends one generated instance, then
+  // Unmatched SSE (no pending user RPC) appends one generated instance, then
   // subsequent events update it without adding duplicates.
   const eventOnly = summary("release:notes", { status: "running" });
   state = appPlatformReducer(state, {
@@ -1427,4 +1438,565 @@ test("app category keys use host locale while app.json i18n localizes names and 
   assert.equal(filterApps([browser], "browser", "").length, 1);
   assert.equal(filterApps([browser], "浏览器", "").length, 1);
   assert.equal(filterApps([browser], "内置", "").length, 1);
+});
+
+test("launch pane only mounts /apps/__launch and never echoes raw URLs or credentials", () => {
+  const nodesBase = "https://chat-nodes.example.com/n/4060ti";
+  assert.equal(
+    resolveLaunchPageUrl("/apps/__launch", nodesBase),
+    `${nodesBase}/apps/__launch`,
+  );
+  // A direct app UI entry (including the valid nested static HTML) is never
+  // mounted as the launch iframe.
+  assert.equal(
+    resolveLaunchPageUrl("/apps/release/tasks/ui/ui/index.html", nodesBase),
+    null,
+  );
+  assert.equal(
+    resolveLaunchPageUrl("/apps/dev/7/demo/ui/ui/index.html", nodesBase),
+    null,
+  );
+  assert.equal(
+    resolveLaunchPageUrl("javascript:alert(1)", nodesBase),
+    null,
+  );
+  assert.equal(
+    resolveLaunchPageUrl("/apps/__launch?ticket=secret#frag", nodesBase),
+    null,
+  );
+
+  const loading = resolveAppPaneLaunch(
+    { launch_url: undefined, launch_ticket: undefined, opening: true },
+    nodesBase,
+    null,
+  );
+  assert.equal(loading.loading, true);
+  assert.equal(loading.frameSrc, null);
+  assert.equal(loading.retryable, false);
+
+  const missing = resolveAppPaneLaunch(
+    {
+      launch_url: "/apps/__launch",
+      launch_ticket: undefined,
+      opening: false,
+      openError: null,
+    },
+    nodesBase,
+    null,
+  );
+  assert.equal(missing.frameSrc, null);
+  assert.equal(missing.reasonKey, "apps.launchMissing");
+  assert.equal(missing.retryable, true);
+
+  const invalid = resolveAppPaneLaunch(
+    {
+      launch_url: "/apps/release/tasks/ui/ui/index.html?ptyAccess=secret#tasksAccess=x",
+      launch_ticket: "lt_valid",
+      opening: false,
+      openError: null,
+    },
+    nodesBase,
+    null,
+  );
+  assert.equal(invalid.frameSrc, null);
+  assert.equal(invalid.reasonKey, "apps.launchInvalid");
+  assert.equal(JSON.stringify(invalid).includes("secret"), false);
+
+  const ready = resolveAppPaneLaunch(
+    {
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_valid",
+      opening: false,
+      openError: null,
+    },
+    nodesBase,
+    null,
+  );
+  assert.equal(ready.frameSrc, `${nodesBase}/apps/__launch`);
+  assert.equal(ready.reasonKey, null);
+
+  const rawError =
+    "open http://127.0.0.1:4567/apps/release/tasks/ui/ui/index.html?ptyAccess=secret123#tasksAccess=hidden456 failed?tasksAccess=zzz";
+  const safe = appErrorMessage(new Error(rawError));
+  assert.equal(safe.includes("secret123"), false);
+  assert.equal(safe.includes("hidden456"), false);
+  assert.equal(safe.includes("zzz"), false);
+  assert.equal(safe.includes("127.0.0.1"), false);
+  assert.equal(redactAppErrorText("plain failure").includes("plain failure"), true);
+});
+
+test("SSE-first and RPC-first app opens reuse one preallocated instance and one ticket", () => {
+  const tasks = summary("release:tasks", {
+    status: "running",
+    builtin: true,
+    multiInstance: false,
+  });
+  const future = "2099-12-24T10:00:00Z";
+  const rpcRecord: AppOpenRecord = {
+    ...openRecord(tasks),
+    launch_url: "/apps/__launch",
+    launch_ticket: "lt_tasks",
+    ticket_expires_at: future,
+  };
+  const base = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [tasks], diagnostics: [] },
+  });
+
+  // Event first: tab appears with the preallocated instanceId in loading state,
+  // then the RPC fills in the ticket without adding or remounting a tab.
+  let pending = beginPendingAppOpen([], tasks.key, "tasks-1", 3, 100);
+  const eventFirst = consumePendingAppOpenEvent(pending, tasks.key);
+  assert.equal(eventFirst.entry?.instanceId, "tasks-1");
+  assert.equal(eventFirst.awaitingRpc, true);
+  assert.equal(eventFirst.discard, false);
+  assert.equal(eventFirst.entries.length, 1);
+  pending = eventFirst.entries;
+  let state = appPlatformReducer(base, {
+    type: "opened",
+    record: openRecord(tasks),
+    instanceId: "tasks-1",
+    awaitingTicket: true,
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].instanceId, "tasks-1");
+  assert.equal(state.open[0].opening, true);
+  assert.equal(state.open[0].launch_ticket, undefined);
+
+  const rpc = settlePendingAppOpenRpc(pending, "tasks-1", 3, true, 3, 110);
+  assert.equal(rpc.accepted, true);
+  assert.equal(rpc.entries.length, 0);
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: rpcRecord,
+    instanceId: "tasks-1",
+    replaceTicket: true,
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].instanceId, "tasks-1");
+  assert.equal(state.open[0].launch_ticket, "lt_tasks");
+  assert.equal(state.open[0].opening, false);
+  assert.equal(state.open[0].openError, null);
+
+  // RPC first: tab starts immediately; the late ordinary event is matched to
+  // the same instance and keeps the usable ticket instead of replacing it.
+  pending = beginPendingAppOpen([], tasks.key, "tasks-2", 4, 100);
+  const rpcFirst = settlePendingAppOpenRpc(pending, "tasks-2", 4, true, 4, 110);
+  assert.equal(rpcFirst.accepted, true);
+  assert.equal(rpcFirst.entries.length, 1);
+  assert.equal(rpcFirst.entry?.sseSettled, false);
+  pending = rpcFirst.entries;
+  let lateState = appPlatformReducer(base, {
+    type: "opened",
+    record: rpcRecord,
+    instanceId: "tasks-2",
+    replaceTicket: true,
+  });
+  assert.equal(lateState.open[0].launch_ticket, "lt_tasks");
+  const lateEvent = consumePendingAppOpenEvent(pending, tasks.key);
+  assert.equal(lateEvent.entry?.instanceId, "tasks-2");
+  assert.equal(lateEvent.awaitingRpc, false);
+  assert.equal(lateEvent.entries.length, 0);
+  pending = lateEvent.entries;
+  lateState = appPlatformReducer(lateState, {
+    type: "opened",
+    record: openRecord(tasks),
+    instanceId: "tasks-2",
+  });
+  assert.equal(lateState.open.length, 1);
+  assert.equal(lateState.open[0].instanceId, "tasks-2");
+  assert.equal(lateState.open[0].launch_ticket, "lt_tasks");
+  assert.equal(lateState.open[0].launch_url, "/apps/__launch");
+  assert.notEqual(lateState.open[0].opening, true);
+});
+
+test("singleton clicks coalesce in flight, focus running tabs and retry the original missing-ticket instance", () => {
+  const terminal = summary("release:terminal", {
+    status: "stopped",
+    multiInstance: false,
+  });
+  const running = { ...terminal, status: "running" as const };
+  const expired = "2000-01-01T00:00:00Z";
+  const future = "2099-12-24T10:00:00Z";
+
+  const pending = beginPendingAppOpen([], terminal.key, "term-1", 1);
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [terminal],
+      open: [],
+      pending,
+      newInstanceId: "new-id",
+    }),
+    { mode: "coalesce", instanceId: "term-1" },
+  );
+
+  // Running singleton: only focus, even when the one-time ticket expired.
+  const runningOpen: AppTabRecord[] = [
+    {
+      ...openRecord(running),
+      instanceId: "term-1",
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_old",
+      ticket_expires_at: expired,
+    },
+  ];
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [running],
+      open: runningOpen,
+      pending: [],
+      newInstanceId: "new-id",
+    }),
+    { mode: "select", instanceId: "term-1" },
+  );
+
+  // Running singleton that never received a ticket is still broken; request
+  // one on the existing instance instead of selecting the error pane.
+  const runningMissing: AppTabRecord[] = [
+    { ...openRecord(running), instanceId: "term-1" },
+  ];
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [running],
+      open: runningMissing,
+      pending: [],
+      newInstanceId: "new-id",
+    }),
+    { mode: "request", instanceId: "term-1", existing: true },
+  );
+
+  // Stopped singleton missing or expired ticket: request one new ticket for
+  // the existing instance instead of appending a duplicate tab.
+  const missingOpen: AppTabRecord[] = [
+    { ...openRecord(terminal), instanceId: "term-1" },
+  ];
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [terminal],
+      open: missingOpen,
+      pending: [],
+      newInstanceId: "new-id",
+    }),
+    { mode: "request", instanceId: "term-1", existing: true },
+  );
+  const expiredOpen: AppTabRecord[] = [
+    {
+      ...openRecord(terminal),
+      instanceId: "term-1",
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_old",
+      ticket_expires_at: expired,
+    },
+  ];
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [terminal],
+      open: expiredOpen,
+      pending: [],
+      newInstanceId: "new-id",
+    }),
+    { mode: "request", instanceId: "term-1", existing: true },
+  );
+  const usableOpen: AppTabRecord[] = [
+    {
+      ...openRecord(terminal),
+      instanceId: "term-1",
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_ok",
+      ticket_expires_at: future,
+    },
+  ];
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [terminal],
+      open: usableOpen,
+      pending: [],
+      newInstanceId: "new-id",
+    }),
+    { mode: "select", instanceId: "term-1" },
+  );
+  assert.deepEqual(
+    planAppOpen({
+      key: terminal.key,
+      apps: [terminal],
+      open: [],
+      pending: [],
+      newInstanceId: "new-id",
+    }),
+    { mode: "request", instanceId: "new-id", existing: false },
+  );
+});
+
+test("failed app open becomes retryable on the same instance and one retry clears the error", () => {
+  const terminal = summary("release:terminal", {
+    status: "stopped",
+    multiInstance: false,
+  });
+  const future = "2099-12-24T10:00:00Z";
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [terminal], diagnostics: [] },
+  });
+  let pending = beginPendingAppOpen([], terminal.key, "term-1", 2, 100);
+  const event = consumePendingAppOpenEvent(pending, terminal.key);
+  pending = event.entries;
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(terminal),
+    instanceId: "term-1",
+    awaitingTicket: true,
+  });
+  const failed = settlePendingAppOpenRpc(pending, "term-1", 2, false, 2, 120);
+  assert.equal(failed.accepted, true);
+  assert.equal(failed.entries.length, 0);
+  pending = failed.entries;
+  state = appPlatformReducer(state, {
+    type: "open-failed",
+    instanceId: "term-1",
+    message: "打开失败：network_error",
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].opening, false);
+  assert.equal(state.open[0].openError, "打开失败：network_error");
+
+  // Re-click now plans a fresh ticket on the original tab; while that request
+  // is in flight duplicate retries coalesce on its single pending entry.
+  const retryPlan = planAppOpen({
+    key: terminal.key,
+    apps: [terminal],
+    open: state.open,
+    pending,
+    newInstanceId: "new-id",
+  });
+  assert.deepEqual(retryPlan, {
+    mode: "request",
+    instanceId: "term-1",
+    existing: true,
+  });
+  if (retryPlan.mode !== "request") return;
+  pending = beginPendingAppOpen(
+    pending,
+    terminal.key,
+    retryPlan.instanceId,
+    2,
+    130,
+  );
+  const active = pendingAppOpenForRpc(pending, "term-1");
+  assert.ok(active);
+  const secondRetry = planAppOpen({
+    key: terminal.key,
+    apps: [terminal],
+    open: state.open,
+    pending,
+    newInstanceId: "new-id",
+  });
+  assert.deepEqual(secondRetry, { mode: "coalesce", instanceId: "term-1" });
+
+  // Successful retry replaces the ticket and clears the panel error.
+  const retried = settlePendingAppOpenRpc(
+    pending,
+    "term-1",
+    2,
+    true,
+    2,
+    140,
+  );
+  assert.equal(retried.accepted, true);
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: {
+      ...openRecord(terminal),
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_retry",
+      ticket_expires_at: future,
+    },
+    instanceId: "term-1",
+    replaceTicket: true,
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].launch_ticket, "lt_retry");
+  assert.equal(state.open[0].opening, false);
+  assert.equal(state.open[0].openError, null);
+});
+
+test("worker opens keep their own ticket, do not consume pending user opens and isolate multi-instance tickets", () => {
+  const tasks = summary("release:tasks", { status: "running" });
+  const future = "2099-12-24T10:00:00Z";
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [tasks], diagnostics: [] },
+  });
+  let pending = beginPendingAppOpen([], tasks.key, "user-1", 5, 100);
+
+  // Worker open arrives while the user RPC is pending. It uses the event's own
+  // worker ticket and must not consume the user's matching SSE entry.
+  state = appPlatformReducer(state, {
+    type: "opened",
+    source: "worker",
+    record: {
+      ...openRecord(tasks),
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_worker",
+      ticket_expires_at: future,
+    },
+  });
+  assert.equal(state.open.length, 1);
+  assert.equal(state.open[0].launch_ticket, "lt_worker");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].sseSettled, false);
+
+  // The user's own event matches its pending request and opens a separate
+  // multi-instance tab in loading state until its RPC ticket arrives.
+  const event = consumePendingAppOpenEvent(pending, tasks.key);
+  assert.equal(event.entry?.instanceId, "user-1");
+  assert.equal(event.awaitingRpc, true);
+  pending = event.entries;
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(tasks),
+    instanceId: "user-1",
+    awaitingTicket: true,
+  });
+  assert.equal(state.open.length, 2);
+  const workerTab = state.open.find((record) => record.launch_ticket === "lt_worker");
+  const userTab = state.open.find((record) => record.instanceId === "user-1");
+  assert.ok(workerTab);
+  assert.ok(userTab);
+  assert.equal(userTab.opening, true);
+
+  // A second parallel user open gets its own instance/ticket; applying either
+  // RPC never overwrites the other user or worker ticket.
+  pending = beginPendingAppOpen(pending, tasks.key, "user-2", 5, 110);
+  const secondEvent = consumePendingAppOpenEvent(pending, tasks.key);
+  assert.equal(secondEvent.entry?.instanceId, "user-2");
+  pending = secondEvent.entries;
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(tasks),
+    instanceId: "user-2",
+    awaitingTicket: true,
+  });
+  const firstRpc = settlePendingAppOpenRpc(pending, "user-1", 5, true, 5, 120);
+  assert.equal(firstRpc.accepted, true);
+  pending = firstRpc.entries;
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: {
+      ...openRecord(tasks),
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_user_1",
+      ticket_expires_at: future,
+    },
+    instanceId: "user-1",
+    replaceTicket: true,
+  });
+  const secondRpc = settlePendingAppOpenRpc(pending, "user-2", 5, true, 5, 130);
+  assert.equal(secondRpc.accepted, true);
+  pending = secondRpc.entries;
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: {
+      ...openRecord(tasks),
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_user_2",
+      ticket_expires_at: future,
+    },
+    instanceId: "user-2",
+    replaceTicket: true,
+  });
+  assert.equal(state.open.length, 3);
+  assert.equal(
+    state.open.find((record) => record.launch_ticket === "lt_worker")?.launch_ticket,
+    "lt_worker",
+  );
+  assert.equal(
+    state.open.find((record) => record.instanceId === "user-1")?.launch_ticket,
+    "lt_user_1",
+  );
+  assert.equal(
+    state.open.find((record) => record.instanceId === "user-2")?.launch_ticket,
+    "lt_user_2",
+  );
+});
+
+test("closing a tab or switching node discards late RPC and SSE responses", () => {
+  const terminal = summary("release:terminal", {
+    status: "running",
+    multiInstance: false,
+  });
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [terminal], diagnostics: [] },
+  });
+
+  // SSE created a loading tab, then the user closed it before the RPC settled.
+  let pending = beginPendingAppOpen([], terminal.key, "term-1", 7, 100);
+  const event = consumePendingAppOpenEvent(pending, terminal.key);
+  pending = event.entries;
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: openRecord(terminal),
+    instanceId: "term-1",
+    awaitingTicket: true,
+  });
+  state = appPlatformReducer(state, { type: "closed", key: "term-1" });
+  pending = cancelPendingAppOpens(pending, "term-1");
+  assert.equal(pending[0].cancelled, true);
+  assert.equal(pending.length, 1, "tombstone waits for the in-flight RPC");
+  const lateRpc = settlePendingAppOpenRpc(pending, "term-1", 7, true, 7, 120);
+  assert.equal(lateRpc.accepted, false);
+  pending = lateRpc.entries;
+  assert.equal(pending.length, 0);
+  assert.equal(state.open.length, 0, "late RPC must not reopen the closed tab");
+
+  // RPC returned first, then the tab closed before the late SSE arrived.
+  pending = beginPendingAppOpen([], terminal.key, "term-2", 8, 200);
+  const earlyRpc = settlePendingAppOpenRpc(pending, "term-2", 8, true, 8, 210);
+  pending = earlyRpc.entries;
+  assert.equal(pending.length, 1);
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: {
+      ...openRecord(terminal),
+      launch_url: "/apps/__launch",
+      launch_ticket: "lt_term",
+      ticket_expires_at: "2099-12-24T10:00:00Z",
+    },
+    instanceId: "term-2",
+    replaceTicket: true,
+  });
+  state = appPlatformReducer(state, { type: "closed", key: "term-2" });
+  pending = cancelPendingAppOpens(pending, "term-2");
+  assert.equal(pending[0].cancelled, true);
+  const lateEvent = consumePendingAppOpenEvent(pending, terminal.key);
+  assert.equal(lateEvent.discard, true);
+  assert.equal(lateEvent.entries.length, 0);
+  assert.equal(state.open.length, 0, "late SSE must not recreate the closed tab");
+
+  // Node switch: a response from the previous connection generation is ignored.
+  pending = beginPendingAppOpen([], terminal.key, "term-3", 9, 300);
+  const oldNode = settlePendingAppOpenRpc(pending, "term-3", 9, true, 10, 310);
+  assert.equal(oldNode.accepted, false);
+  assert.equal(oldNode.entries.length, 0);
+
+  // Stale tombstones are bounded while an active RPC is retained.
+  const active = beginPendingAppOpen([], terminal.key, "term-4", 11, 1000);
+  const stale = cancelPendingAppOpens(
+    beginPendingAppOpen([], terminal.key, "term-5", 11, 1000),
+    "term-5",
+  );
+  const pruned = prunePendingAppOpens(
+    [...active, ...stale],
+    1000 + 120_001,
+  );
+  assert.deepEqual(
+    pruned.map((entry) => entry.instanceId),
+    ["term-4"],
+  );
 });

@@ -262,6 +262,25 @@ pub fn is_allowed_app_request(method: &str, raw_target: &str) -> bool {
     }
 }
 
+/// Exact allow-list for the Tasks capability request header on relayed app
+/// traffic. Callers pass a validated target with any node path prefix already
+/// removed (for example `/apps/release/tasks/tasks/board?x=1`). Only the query
+/// string is ignored; method and path must match exactly.
+pub fn allows_tasks_access_header(method: &str, raw_target: &str) -> bool {
+    if method != "GET" {
+        return false;
+    }
+    let Ok((RouteClass::Apps, path)) = classify_target(raw_target) else {
+        return false;
+    };
+    matches!(
+        path,
+        "/apps/release/tasks/tasks/board"
+            | "/apps/release/tasks/tasks/events"
+            | "/apps/release/tasks/focus"
+    )
+}
+
 pub fn path_allows_head(raw_target: &str) -> bool {
     let Ok((_, path)) = classify_target(raw_target) else {
         return false;
@@ -412,5 +431,52 @@ mod tests {
         ));
         assert!(!is_allowed_app_request("GET", "/apps/__launch/"));
         assert!(!is_allowed_app_request("GET", "/apps/__launch/exchange"));
+    }
+
+    #[test]
+    fn tasks_access_header_is_limited_to_exact_get_capability_routes() {
+        for target in [
+            "/apps/release/tasks/tasks/board",
+            "/apps/release/tasks/tasks/board?limit=20",
+            "/apps/release/tasks/tasks/events",
+            "/apps/release/tasks/tasks/events?since=1",
+            "/apps/release/tasks/focus",
+            "/apps/release/tasks/focus?after=12&wait=20000",
+        ] {
+            assert!(allows_tasks_access_header("GET", target), "{target}");
+        }
+        for (method, target) in [
+            ("POST", "/apps/release/tasks/tasks/board"),
+            ("HEAD", "/apps/release/tasks/tasks/board"),
+            ("OPTIONS", "/apps/release/tasks/tasks/events"),
+            ("GET", "/apps/release/tasks/focusx"),
+            ("GET", "/apps/release/tasks/tasks/board/"),
+            ("GET", "/apps/release/tasks/tasks/board2"),
+            ("GET", "/apps/release/tasks/tasks/boards"),
+            ("GET", "/apps/release/tasks/tasks/events/extra"),
+            ("GET", "/apps/release/tasks/focus/extra"),
+            ("GET", "/apps/release/tasks/ui/ui/index.html"),
+            ("GET", "/apps/release/tasks/tasks/board/app.js"),
+            ("GET", "/apps/release/other/tasks/board"),
+            ("GET", "/apps/release/other/tasks/events"),
+            ("GET", "/apps/release/other/focus"),
+            ("GET", "/apps/release/x/tasks/board"),
+            ("GET", "/apps/release/tasksx/tasks/board"),
+            ("GET", "/apps/dev/7/tasks/tasks/board"),
+            ("GET", "/apps/dev/7/tasks/tasks/events"),
+            ("GET", "/apps/dev/7/tasks/focus"),
+            ("GET", "/apps/__launch"),
+            ("POST", "/apps/__launch/exchange"),
+            ("GET", "/apps/__launch.js"),
+            ("GET", "/api/tasks/12/preview"),
+            ("GET", "/n/xgrass-test/apps/release/tasks/tasks/board"),
+            ("GET", "/apps/release/tasks/tasks/board/../focus"),
+            ("GET", "/apps/release/tasks/tasks/board?x=%25"),
+        ] {
+            assert!(
+                !allows_tasks_access_header(method, target),
+                "{method} {target}"
+            );
+        }
     }
 }

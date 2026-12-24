@@ -20,10 +20,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xgrass_relay_protocol::WsFrame;
 use xgrass_relay_protocol::{
-    classify_target, is_allowed_api_request, is_allowed_app_request, launch_asset_for_path,
-    validate_target, DataMessage, ErrorCode, HeaderPairs, LaunchAsset, RequestKind, RouteClass,
-    TargetError, HEADER_PROOF_HOST, HEADER_PROOF_LABEL, HEADER_PROOF_SNI, LAUNCH_CACHE_CONTROL,
-    LAUNCH_CONTENT_TYPE_OPTIONS, LAUNCH_EXCHANGE_PATH, RELAY_ACCESS_HEADER,
+    allows_tasks_access_header, classify_target, is_allowed_api_request, is_allowed_app_request,
+    launch_asset_for_path, validate_target, DataMessage, ErrorCode, HeaderPairs, LaunchAsset,
+    RequestKind, RouteClass, TargetError, HEADER_PROOF_HOST, HEADER_PROOF_LABEL, HEADER_PROOF_SNI,
+    LAUNCH_CACHE_CONTROL, LAUNCH_CONTENT_TYPE_OPTIONS, LAUNCH_EXCHANGE_PATH, RELAY_ACCESS_HEADER,
 };
 
 use crate::relay::access::{AccessContext, AccessError};
@@ -508,6 +508,30 @@ fn collect_allowed_headers(headers: &HeaderMap, allow: &[&str]) -> HeaderPairs {
                 pairs.push(pair);
             }
         }
+    }
+    pairs
+}
+
+/// Headers forwarded for an authenticated app request. The Tasks capability
+/// header is added only after app session validation and only on the exact
+/// capability routes; everything else keeps the existing app header policy.
+fn collect_app_request_headers(headers: &HeaderMap, method: &str, raw_target: &str) -> HeaderPairs {
+    let mut pairs = collect_allowed_headers(
+        headers,
+        &[
+            "accept",
+            "content-type",
+            "content-length",
+            "range",
+            "if-range",
+            "if-none-match",
+            "if-modified-since",
+            "cache-control",
+            "x-xgrass-client",
+        ],
+    );
+    if allows_tasks_access_header(method, raw_target) {
+        pairs.extend(collect_allowed_headers(headers, &["x-tasks-access"]));
     }
     pairs
 }
@@ -1323,19 +1347,10 @@ async fn handle_apps(
     if let Some(referer) = referer.as_ref() {
         allowed_headers.push(("referer".into(), referer.clone()));
     }
-    allowed_headers.extend(collect_allowed_headers(
+    allowed_headers.extend(collect_app_request_headers(
         &headers,
-        &[
-            "accept",
-            "content-type",
-            "content-length",
-            "range",
-            "if-range",
-            "if-none-match",
-            "if-modified-since",
-            "cache-control",
-            "x-xgrass-client",
-        ],
+        &method_str,
+        &raw_target,
     ));
     let Some(session) = state.relay.current_session(&auth.harness_id) else {
         return error_response(
@@ -2497,5 +2512,53 @@ mod tests {
                 serde_json::from_slice(&response_body(response).await).expect("json error");
             assert_eq!(body["code"], "app_session_required");
         }
+    }
+
+    fn headers_with_tasks_access(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tasks-access", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn app_request_headers_forward_tasks_access_only_on_exact_capability_routes() {
+        let headers = headers_with_tasks_access("tasks-capability");
+        for (method, target) in [
+            ("GET", "/apps/release/tasks/tasks/board"),
+            ("GET", "/apps/release/tasks/tasks/board?limit=50"),
+            ("GET", "/apps/release/tasks/tasks/events"),
+            ("GET", "/apps/release/tasks/tasks/events?since=1"),
+            ("GET", "/apps/release/tasks/focus"),
+            ("GET", "/apps/release/tasks/focus?after=4&wait=20000"),
+        ] {
+            let forwarded = collect_app_request_headers(&headers, method, target);
+            assert!(
+                forwarded
+                    .iter()
+                    .any(|(name, value)| name == "x-tasks-access" && value == "tasks-capability"),
+                "{method} {target}"
+            );
+        }
+        for (method, target) in [
+            ("POST", "/apps/release/tasks/tasks/board"),
+            ("HEAD", "/apps/release/tasks/tasks/events"),
+            ("GET", "/apps/release/tasks/ui/ui/index.html"),
+            ("GET", "/apps/release/tasks/tasks/board2"),
+            ("GET", "/apps/release/other/tasks/board"),
+            ("GET", "/apps/dev/7/tasks/tasks/board"),
+            ("GET", "/apps/__launch"),
+            ("POST", "/apps/__launch/exchange"),
+        ] {
+            let forwarded = collect_app_request_headers(&headers, method, target);
+            assert!(
+                !forwarded.iter().any(|(name, _)| name == "x-tasks-access"),
+                "{method} {target}"
+            );
+        }
+        // Header value bounds still come from the shared collection helper.
+        let oversized = headers_with_tasks_access(&"a".repeat(16 * 1024 + 1));
+        let forwarded =
+            collect_app_request_headers(&oversized, "GET", "/apps/release/tasks/tasks/board");
+        assert!(!forwarded.iter().any(|(name, _)| name == "x-tasks-access"));
     }
 }
