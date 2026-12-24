@@ -82,4 +82,30 @@ class RelayAccessTest {
         assertEquals("Bearer xs_session", endReq.getHeader("Authorization"))
         assertTrue(server.requestCount >= 6)
     }
+
+    @Test
+    fun relayTicketFailureNeverBecomesNodeKeyRejectionAndNeverSendsNodeKey() = runBlocking {
+        server.enqueue(jsonResponse("""{"code":"session_expired","message":"login expired"}""", 401))
+        val origin = "http://127.0.0.1:${server.port}"
+        val serverApi = ServerApi(origin, bearer = "xs_session", allowHttp = true)
+        val relayAccess = RelayAccess(serverApi, "h_1", "key_1")
+        val harness = HarnessApi(origin, "xg_secret_node_key", allowLoopbackHttp = true, relayAccess = relayAccess)
+        try {
+            harness.getJson("/api/meta")
+            org.junit.Assert.fail("expected relay ticket failure")
+        } catch (e: HarnessError) {
+            assertEquals("relay_ticket_failed", e.code)
+            assertEquals(ErrorSource.RELAY_TICKET, e.source)
+            assertEquals(RequestPhase.AUTH, e.phase)
+            // 401 here belongs to the Server relay ticket, not to the node key.
+            assertEquals(401, e.upstreamStatus)
+            assertEquals("session_expired", e.upstreamCode)
+            // Deliberately not a node credential rejection: local saved key must stay untouched.
+            org.junit.Assert.assertFalse(e.isNodeAuthRejected)
+        }
+        assertEquals(1, server.requestCount)
+        val req = server.takeRequest()
+        assertEquals("/v1/relay/sessions", req.path)
+        org.junit.Assert.assertFalse(req.path!!.contains("xg_secret_node_key"))
+    }
 }

@@ -405,6 +405,135 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .unwrap();
     assert_eq!(response.status(), 401);
 
+    // Management create still defaults to a generated token when omitted.
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Office"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let office = json_body(response).await;
+    assert_eq!(office["token_once"], true);
+    assert!(office["token"].as_str().unwrap().starts_with("xg_"));
+    let office_id = office["key"]["id"].as_str().unwrap().to_string();
+
+    // Optional custom token: echoed once, stored, and usable for business APIs.
+    let custom_token = format!("xg_{}OfficeKey_-", "Q".repeat(32));
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Custom", "token": custom_token}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let custom_created = json_body(response).await;
+    assert_eq!(custom_created["token"], custom_token);
+    assert_eq!(custom_created["token_once"], true);
+    assert_eq!(custom_created["key"]["default"], false);
+    let custom_id = custom_created["key"]["id"].as_str().unwrap().to_string();
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&custom_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Duplicate custom token is a conflict, not a 500.
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Duplicate", "token": custom_token}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    assert_eq!(json_body(response).await["code"], "token_conflict");
+
+    // Invalid custom token is rejected without echoing the input.
+    for invalid in ["xg_short", "bad_prefix_012345678901234567890123456789012", "xg_has space_012345678901234567890123456789"] {
+        let response = http
+            .post(format!("{base}/api/node/keys"))
+            .bearer_auth(manage_token)
+            .json(&json!({"name": "Invalid", "token": invalid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{invalid}");
+        let body = json_body(response).await;
+        assert_eq!(body["code"], "invalid_token");
+        assert!(!body["message"].as_str().unwrap_or("").contains(invalid));
+    }
+
+    // Business keys can only create ordinary keys via POST /api/keys, never
+    // through the management surface.
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"name": "Forbidden"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+
+    let response = http
+        .post(format!("{base}/api/keys"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"name": "Phone", "token": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let phone = json_body(response).await;
+    assert_eq!(phone["token_once"], true);
+    assert_eq!(phone["key"]["name"], "Phone");
+    assert_eq!(phone["key"]["default"], false);
+    let phone_id = phone["key"]["id"].as_str().unwrap().to_string();
+    let phone_token = phone["token"].as_str().unwrap().to_string();
+    assert!(phone_token.starts_with("xg_"));
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&phone_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let response = http
+        .post(format!("{base}/api/keys"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"name": "Bad", "token": "xg_invalid"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(json_body(response).await["code"], "invalid_token");
+
+    let response = http
+        .post(format!("{base}/api/keys"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"name": "Dup", "token": custom_token}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    assert_eq!(json_body(response).await["code"], "token_conflict");
+
+    // Revoke the extra ordinary keys so later restart assertions see only the
+    // default key active.
+    for id in [office_id, custom_id, phone_id] {
+        let response = http
+            .delete(format!("{base}/api/node/keys/{id}"))
+            .bearer_auth(manage_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
     // SSE stream closes when its key is revoked.
     let response = http
         .post(format!("{base}/api/node/keys"))
@@ -1020,4 +1149,132 @@ async fn cli_lan_flag_without_tls_fails_startup() {
         stderr.contains("lan_requires_tls"),
         "expected lan_requires_tls in stderr: {stderr}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_lookup_storage_failure_is_503_and_recovers_with_same_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_lookup_failure_0123456789abcdef012345";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    // Valid key works before the fault.
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .header("Origin", "http://localhost:5173")
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("http://localhost:5173")
+    );
+
+    // Simulate a storage/query failure in the isolated node database.
+    let db_path = home.join("data").join("xgrass.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("ALTER TABLE node_api_keys RENAME TO node_api_keys_unavailable;")
+        .unwrap();
+
+    // Lookup failure refuses access with 503 instead of a misleading 401, and
+    // never reaches the business handler.
+    for path in ["/api/meta", "/api/settings"] {
+        let response = http
+            .get(format!("{base}{path}"))
+            .header("Origin", "http://localhost:5173")
+            .bearer_auth(&ready.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503, "{path}");
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|value| value.to_str().ok()),
+            Some("http://localhost:5173"),
+            "{path} keeps CORS headers",
+        );
+        let body = json_body(response).await;
+        assert_eq!(body["code"], "auth_unavailable");
+        assert!(!body["message"].as_str().unwrap_or("").contains("node_api_keys"));
+    }
+    // Missing credentials are still 401 and must not touch the database.
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    // Unknown tokens during storage failure are also unverifiable -> 503.
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+
+    // Restoring storage makes the exact same key work again (it was never blamed).
+    db.execute_batch("ALTER TABLE node_api_keys_unavailable RENAME TO node_api_keys;")
+        .unwrap();
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["harness_id"], ready.harness_id);
+
+    // Still distinguish genuinely invalid / revoked keys from storage failures.
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth("xg_invalid_token_0123456789abcdefghijklmnopqrstuvwxyz")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Revoked"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let revoked = json_body(response).await;
+    let revoked_token = revoked["token"].as_str().unwrap().to_string();
+    let revoked_id = revoked["key"]["id"].as_str().unwrap().to_string();
+    let response = http
+        .delete(format!("{base}/api/node/keys/{revoked_id}"))
+        .bearer_auth(manage_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&revoked_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    // Permission refusal remains 403.
+    let response = http
+        .get(format!("{base}/api/node/keys"))
+        .bearer_auth(&ready.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+
+    running.stop().await;
 }

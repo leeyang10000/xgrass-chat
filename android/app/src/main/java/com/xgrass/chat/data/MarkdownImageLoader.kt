@@ -36,9 +36,12 @@ class MarkdownImageLoader(
             val mime = result.contentType.ifBlank { PreviewKindClassifier.mimeForExtension(path) }
             AttachmentResult(result.bytes, mime.ifBlank { "application/octet-stream" }, result.contentLength)
         } catch (e: HarnessError) {
-            val status = e.status
-            if (status == 401 || status == 403) {
-                nodeManager.reportAuthFailure(gen, status)
+            if (e.isNodeAuthRejected) {
+                nodeManager.reportAuthFailure(
+                    gen, 401, source = e.source, phase = e.phase,
+                    upstreamStatus = e.upstreamStatus, upstreamCode = e.upstreamCode,
+                    code = e.code, message = e.message,
+                )
             }
             throw IOException(e.message ?: "attachment failed", e)
         }

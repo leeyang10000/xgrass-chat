@@ -192,7 +192,8 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/apps/stop"
         | "/api/apps/open"
         | "/api/apps/close"
-        | "/api/apps/send-message" => Some(POST),
+        | "/api/apps/send-message"
+        | "/api/keys" => Some(POST),
         "/api/workspace-entries"
         | "/api/history"
         | "/api/kb/page"
@@ -333,7 +334,10 @@ mod tests {
             "POST",
             "/api/sub-agents/agent-1/interrupt"
         ));
+        assert!(is_allowed_api_request("POST", "/api/keys"));
         for (method, path) in [
+            ("GET", "/api/keys"),
+            ("POST", "/api/node/keys"),
             ("POST", "/api/settings"),
             ("POST", "/api/providers"),
             ("POST", "/api/apps/install-zip"),

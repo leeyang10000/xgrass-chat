@@ -148,6 +148,8 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/apps/close", post(apps_close))
         .route("/api/apps/send-message", post(apps_send_message))
         .route("/api/events", get(events))
+        // Business-credential key creation only (available through the relay).
+        .route("/api/keys", post(api_key_create))
 }
 
 fn relay_origin_allowed(state: &HostState, origin: &str) -> bool {
@@ -267,22 +269,34 @@ async fn relay_api_middleware(
             let token = token.trim();
             (!token.is_empty()).then(|| token.to_string())
         });
-    let key_id = token
+    let authenticated = token
         .as_deref()
-        .and_then(|token| state.store.authenticate_api_token(token).ok().flatten())
-        .map(|(key_id, _)| key_id);
-    let Some(key_id) = key_id else {
-        let mut response = json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid node API key",
-        );
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
-        );
-        relay_cors_headers(&mut response, origin.as_deref());
-        return response;
+        .map(|token| state.store.authenticate_api_token(token));
+    let key_id = match authenticated {
+        Some(Ok(Some((key_id, _)))) => key_id,
+        Some(Err(error)) => {
+            tracing::error!(error = %error, "relay node key authentication lookup failed");
+            let mut response = json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                "node authentication is temporarily unavailable",
+            );
+            relay_cors_headers(&mut response, origin.as_deref());
+            return response;
+        }
+        Some(Ok(None)) | None => {
+            let mut response = json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid node API key",
+            );
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
+            );
+            relay_cors_headers(&mut response, origin.as_deref());
+            return response;
+        }
     };
     state.store.touch_key(&key_id);
     let mut request = request;
@@ -445,6 +459,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/apps/uninstall", post(apps_uninstall))
         .route("/api/apps/send-message", post(apps_send_message))
         .route("/api/events", get(events))
+        .route("/api/keys", post(api_key_create))
         .route("/api/node/keys", get(node_keys_list).post(node_key_create))
         .route(
             "/api/node/keys/{id}",
@@ -476,6 +491,13 @@ struct KeyNameRequest {
     name: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateKeyRequest {
+    name: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
 async fn node_keys_list(State(state): State<HostState>) -> Response {
     match state.store.list_keys() {
         Ok((revision, keys)) => {
@@ -491,11 +513,11 @@ async fn node_keys_list(State(state): State<HostState>) -> Response {
     }
 }
 
-async fn node_key_create(
-    State(state): State<HostState>,
-    Json(request): Json<KeyNameRequest>,
-) -> Response {
-    match state.store.create_key(&request.name) {
+fn create_key_response(state: &HostState, request: CreateKeyRequest) -> Response {
+    match state
+        .store
+        .create_key(&request.name, request.token.as_deref())
+    {
         Ok(created) => {
             state.notify_key_change();
             let mut response = (
@@ -513,6 +535,28 @@ async fn node_key_create(
         }
         Err(error) => node_store_error(error),
     }
+}
+
+async fn node_key_create(
+    State(state): State<HostState>,
+    Json(request): Json<CreateKeyRequest>,
+) -> Response {
+    create_key_response(&state, request)
+}
+
+/// Business-key entry point (`POST /api/keys`) for creating an ordinary node
+/// key, reachable through the relay.
+///
+/// Permission boundary: any client holding one valid node API key may mint
+/// another ordinary key. It cannot touch the default key or list/rename/revoke
+/// keys; those stay behind management credentials on `/api/node/*`. This is
+/// the smallest privilege Android needs to create a key without receiving the
+/// management token.
+async fn api_key_create(
+    State(state): State<HostState>,
+    Json(request): Json<CreateKeyRequest>,
+) -> Response {
+    create_key_response(&state, request)
 }
 
 async fn node_key_rename(
@@ -583,8 +627,12 @@ fn node_store_error(error: String) -> Response {
         (StatusCode::NOT_FOUND, "key_not_found")
     } else if error.starts_with("invalid_name") {
         (StatusCode::BAD_REQUEST, "invalid_name")
+    } else if error.starts_with("invalid_token") {
+        (StatusCode::BAD_REQUEST, "invalid_token")
     } else if error.starts_with("default_key_protected") {
         (StatusCode::CONFLICT, "default_key_protected")
+    } else if error.starts_with("token_conflict") {
+        (StatusCode::CONFLICT, "token_conflict")
     } else if error.starts_with("key_revoked") {
         (StatusCode::CONFLICT, "key_revoked")
     } else {

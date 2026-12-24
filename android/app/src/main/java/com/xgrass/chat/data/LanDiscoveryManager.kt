@@ -51,7 +51,14 @@ class LanDiscoveryManager(
     private val registry = LanRegistry()
     private val owners = HashSet<String>()
     private val resolveQueue = LanResolveQueue<NsdServiceInfo>()
-    private val serviceToHarness = HashMap<String, String>()
+    private data class ResolvedService(
+        val harnessId: String,
+        val host: String,
+        val port: Int,
+        val seq: Long,
+    )
+    private val serviceToHarness = HashMap<String, ResolvedService>()
+    private var resolveSeq = 0L
     private val generation = AtomicLong(0)
     private val graceRunnables = ArrayList<Runnable>()
 
@@ -66,6 +73,7 @@ class LanDiscoveryManager(
     private var startWatchdogRunnable: Runnable? = null
     private var stopWatchdogRunnable: Runnable? = null
     private var retryRunnable: Runnable? = null
+    private var lostReconfirmRunnable: Runnable? = null
     private var resolveTimeoutRunnable: Runnable? = null
     private var resolveWakeRunnable: Runnable? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -675,16 +683,28 @@ class LanDiscoveryManager(
                     clearActiveResolveTransport()
                 }
                 updateResolvePendingCount()
-                val id = serviceToHarness.remove(serviceName)
+                val resolved = serviceToHarness.remove(serviceName)
                 logLan(
                     "service_lost",
                     "nsd_lost",
-                    "hadId=${id != null} cancelledInflight=${cancel.cancelledInFlight} removedPending=${cancel.removedPending}",
+                    "hadId=${resolved != null} cancelledInflight=${cancel.cancelledInFlight} removedPending=${cancel.removedPending}",
                 )
-                if (id != null) {
-                    registry.onLost(id, System.currentTimeMillis())
+                if (resolved != null) {
+                    val now = System.currentTimeMillis()
+                    val rowConflict = registry.snapshot().firstOrNull { it.harnessId == resolved.harnessId }?.conflict == true
+                    // Same-name loss is ambiguous after a port change/rebuild: mark the
+                    // mapped endpoint lost but keep it through the 5s grace for rediscovery.
+                    if (rowConflict) {
+                        registry.onLost(resolved.harnessId, now)
+                    } else {
+                        registry.onLost(
+                            resolved.harnessId, now,
+                            host = resolved.host, port = resolved.port, expectedSeq = resolved.seq,
+                        )
+                    }
                     publishRows()
                     scheduleGraceTick(gen)
+                    scheduleLostReconfirm(trigger = "service_lost_reconfirm")
                 }
                 if (cancel.cancelledInFlight || cancel.removedPending > 0) {
                     runNextResolve(gen)
@@ -1169,12 +1189,18 @@ class LanDiscoveryManager(
             }
             is LanResolveValidation.Valid -> {
                 val candidate = validation.candidate
+                val seq = ++resolveSeq
                 val accepted = registry.onResolved(
                     candidate.harnessId,
                     candidate.name,
                     candidate.version,
                     candidate.host,
                     candidate.port,
+                    scheme = "https",
+                    skipIdentityCheck = false,
+                    serviceName = info.serviceName.orEmpty(),
+                    seq = seq,
+                    now = System.currentTimeMillis(),
                 )
                 if (!accepted) {
                     _state.value = _state.value.copy(
@@ -1187,7 +1213,12 @@ class LanDiscoveryManager(
                     )
                     return LanResolveOutcome.INVALID
                 }
-                serviceToHarness[info.serviceName.orEmpty()] = candidate.harnessId
+                serviceToHarness[info.serviceName.orEmpty()] = ResolvedService(
+                    harnessId = candidate.harnessId,
+                    host = candidate.host,
+                    port = candidate.port,
+                    seq = seq,
+                )
                 if (!_state.value.everResolved) {
                     _state.value = _state.value.copy(everResolved = true)
                 }
@@ -1432,6 +1463,25 @@ class LanDiscoveryManager(
         retryRunnable = null
     }
 
+    /** Same-name mDNS loss is ambiguous; re-browse inside the 5s grace to confirm still-online instances. */
+    private fun scheduleLostReconfirm(trigger: String) {
+        lostReconfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            lostReconfirmRunnable = null
+            if (!_state.value.started || owners.isEmpty() || !currentNetworkAvailable) return@Runnable
+            if (!hasNearbyWifiPermission() && !isDebugEmulator()) return@Runnable
+            if (listenerState != LanListenerPhase.STARTED && listenerState != LanListenerPhase.STARTING) return@Runnable
+            requestBrowseRestart(
+                clear = false,
+                resetWait = false,
+                resetEvidence = false,
+                trigger = trigger,
+            )
+        }
+        lostReconfirmRunnable = runnable
+        mainHandler.postDelayed(runnable, LOST_RECONFIRM_DELAY_MS)
+    }
+
     private fun cancelResolveWake() {
         resolveWakeRunnable?.let { mainHandler.removeCallbacks(it) }
         resolveWakeRunnable = null
@@ -1445,6 +1495,8 @@ class LanDiscoveryManager(
     private fun cancelAllTimers() {
         cancelWatchdogs()
         cancelRetry()
+        lostReconfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+        lostReconfirmRunnable = null
         cancelResolveWake()
         resolveTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         resolveTimeoutRunnable = null
@@ -1504,6 +1556,7 @@ class LanDiscoveryManager(
         const val STOP_CALLBACK_TIMEOUT_MS = 3_000L
         const val MAX_CALLBACK_RECOVERY = 2
         const val ALREADY_ACTIVE_RETRY_MS = 250L
+        const val LOST_RECONFIRM_DELAY_MS = 800L
     }
 }
 

@@ -20,8 +20,11 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
             }
             return TaskPreviewPayload.fromJson(payload)
         } catch (e: HarnessError) {
-            if ((e.status == 401 || e.status == 403) && nodeManager.isCurrent(gen)) {
-                nodeManager.reportAuthFailure(gen, e.status)
+            if (e.isNodeAuthRejected && nodeManager.isCurrent(gen)) {
+                nodeManager.reportAuthFailure(
+                    gen, 401, source = e.source, phase = e.phase,
+                    code = e.code, message = e.message,
+                )
             }
             throw e
         }

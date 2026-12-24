@@ -5,8 +5,71 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.gson.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
+/** One remembered address for a harness device (no credentials copied). */
+data class NodeRoute(
+    val scheme: String = "https",
+    val host: String,
+    val port: Int,
+    val manual: Boolean = false,
+) {
+    val origin: String get() = lanOrigin(host, port, scheme.ifBlank { "https" })
+
+    fun sameEndpoint(other: NodeRoute): Boolean =
+        scheme.equals(other.scheme, ignoreCase = true) &&
+            host.equals(other.host, ignoreCase = true) &&
+            port == other.port
+
+    fun key(): String = "${scheme.ifBlank { "https" }.lowercase()}://${host.lowercase()}:$port"
+
+    fun toJson(): JsonObject = Json.obj(
+        "scheme" to scheme.ifBlank { "https" },
+        "host" to host,
+        "port" to port,
+        "manual" to manual,
+    )
+
+    companion object {
+        fun fromJson(o: JsonObject): NodeRoute? {
+            val host = o.str("host").trim()
+            val port = o.int("port")
+            if (host.isEmpty() || port <= 0 || port > 65535) return null
+            return NodeRoute(
+                scheme = o.str("scheme").trim().ifBlank { "https" }.lowercase(),
+                host = host,
+                port = port,
+                manual = o.bool("manual"),
+            )
+        }
+
+        fun fromOrigin(raw: String, manual: Boolean): NodeRoute? {
+            val trimmed = raw.trim().trimEnd('/')
+            val parsed = trimmed.toHttpUrlOrNull() ?: return null
+            return NodeRoute(
+                scheme = parsed.scheme,
+                host = parsed.host,
+                port = parsed.port,
+                manual = manual,
+            )
+        }
+    }
+}
+
+/** Stable key used for comparing routes; ignores case and default scheme spelling differences. */
+internal fun routeKeyForOrigin(raw: String): String? {
+    val trimmed = raw.trim().trimEnd('/')
+    val parsed = trimmed.toHttpUrlOrNull() ?: return null
+    return "${parsed.scheme.lowercase()}://${parsed.host.lowercase()}:${parsed.port}"
+}
+
+/**
+ * One local device binding keyed by `harness_id`. It owns display name,
+ * credential (+ version), authorization state, trusted certificate identity and
+ * route references (latest verified address plus manual addresses). Routes
+ * never copy the key. Legacy LAN records decode directly through defaults.
+ */
 data class LanBinding(
     val harnessId: String,
     val name: String,
@@ -15,10 +78,108 @@ data class LanBinding(
     val certPem: String? = null,
     val token: String? = null,
     val needsReentry: Boolean = false,
+    val scheme: String = "https",
+    val credentialVersion: Long = 1,
+    val certHost: String? = null,
+    val routes: List<NodeRoute> = emptyList(),
 ) {
-    val origin: String get() = "https://$host:$port"
+    val origin: String get() = lanOrigin(host, port, scheme.ifBlank { "https" })
+
+    /** Host that the pinned certificate identity belongs to. */
+    val effectiveCertHost: String
+        get() = certHost?.takeIf { it.isNotBlank() } ?: host
+
+    val isUsableCredential: Boolean
+        get() = !token.isNullOrBlank() && !needsReentry
+
+    fun primaryRoute(): NodeRoute = NodeRoute(
+        scheme = scheme.ifBlank { "https" },
+        host = host,
+        port = port,
+        manual = routes.any { it.manual && it.sameEndpoint(NodeRoute(scheme.ifBlank { "https" }, host, port)) },
+    )
+
+    /** Latest verified address + remembered manual/previous routes, one entry per endpoint. */
+    fun allRoutes(): List<NodeRoute> = normalizedRoutes(routes, primaryRoute())
+
     fun matchesTarget(host: String, port: Int, certPem: String?): Boolean =
         this.host.equals(host, ignoreCase = true) && this.port == port && this.certPem == certPem
+
+    /** Same host + same trusted certificate may reuse the saved key across ports. */
+    fun canReuseKeyOn(host: String, certPem: String?): Boolean =
+        isUsableCredential &&
+            this.host.equals(host.trim(), ignoreCase = true) &&
+            effectiveCertHost.equals(host.trim(), ignoreCase = true) &&
+            !certPem.isNullOrBlank() &&
+            this.certPem == certPem
+
+    /** A different host or a missing pinned certificate always requires trust confirmation first. */
+    fun hasTrustedIdentityFor(host: String): Boolean =
+        !certPem.isNullOrBlank() && effectiveCertHost.equals(host.trim(), ignoreCase = true)
+
+    fun normalized(): LanBinding {
+        val safeScheme = scheme.ifBlank { "https" }.lowercase()
+        val primary = NodeRoute(
+            scheme = safeScheme,
+            host = host,
+            port = port,
+            manual = routes.any {
+                it.manual && it.sameEndpoint(NodeRoute(safeScheme, host, port))
+            },
+        )
+        return copy(
+            scheme = safeScheme,
+            credentialVersion = credentialVersion.coerceAtLeast(1),
+            certHost = certHost?.takeIf { it.isNotBlank() }
+                ?: if (!certPem.isNullOrBlank()) host else null,
+            routes = normalizedRoutes(routes, primary),
+        )
+    }
+
+    /**
+     * Record a fully verified address/key identity: keeps custom name, merges
+     * routes and bumps credentialVersion only when the key or identity changes.
+     */
+    fun withVerifiedRoute(
+        scheme: String,
+        host: String,
+        port: Int,
+        verifiedCertPem: String,
+        displayName: String,
+        newToken: String? = null,
+        asManualRoute: Boolean = false,
+        bumpCredentialVersion: Boolean = false,
+    ): LanBinding {
+        val safeScheme = scheme.ifBlank { "https" }.lowercase()
+        val oldScheme = this.scheme.ifBlank { "https" }
+        val oldPrimary = NodeRoute(
+            oldScheme, this.host, this.port,
+            manual = routes.any { it.manual && it.sameEndpoint(NodeRoute(oldScheme, this.host, this.port)) },
+        )
+        val targetBase = NodeRoute(safeScheme, host, port)
+        val isManual = asManualRoute || routes.any { it.manual && it.sameEndpoint(targetBase) }
+        val newRoute = targetBase.copy(manual = isManual)
+        val tokenValue = newToken?.trim()?.takeIf { it.isNotEmpty() }
+        val nextToken = tokenValue ?: token
+        val tokenChanged = tokenValue != null && tokenValue != token
+        val nextVersion = when {
+            tokenChanged || bumpCredentialVersion || needsReentry -> credentialVersion.coerceAtLeast(1) + 1
+            else -> credentialVersion.coerceAtLeast(1)
+        }
+        return copy(
+            // An existing non-empty custom name always wins over discovery/label updates.
+            name = if (name.isNotBlank()) name else displayName.trim(),
+            host = host,
+            port = port,
+            scheme = safeScheme,
+            certPem = verifiedCertPem.ifBlank { certPem },
+            certHost = if (verifiedCertPem.isNotBlank()) host else certHost,
+            token = nextToken,
+            needsReentry = false,
+            credentialVersion = nextVersion,
+            routes = normalizedRoutes(routes + oldPrimary + newRoute, newRoute),
+        ).normalized()
+    }
 
     fun toJson(): JsonObject = Json.obj(
         "harnessId" to harnessId,
@@ -28,18 +189,51 @@ data class LanBinding(
         "certPem" to certPem,
         "token" to token,
         "needsReentry" to needsReentry,
+        "scheme" to scheme,
+        "credentialVersion" to credentialVersion,
+        "certHost" to certHost,
+        "routes" to allRoutes().map { it.toJson() },
     )
 
     companion object {
-        fun fromJson(o: JsonObject) = LanBinding(
-            harnessId = o.str("harnessId"),
-            name = o.str("name"),
-            host = o.str("host"),
-            port = o.int("port"),
-            certPem = o.strOrNull("certPem"),
-            token = o.strOrNull("token"),
-            needsReentry = o.bool("needsReentry"),
-        )
+        fun fromJson(o: JsonObject): LanBinding {
+            val host = o.str("host")
+            val port = o.int("port")
+            val scheme = o.str("scheme").trim().ifBlank { "https" }.lowercase()
+            val routes = o.arr("routes").mapNotNull { element ->
+                element.takeIf { it.isJsonObject }?.asJsonObject?.let { NodeRoute.fromJson(it) }
+            }
+            val binding = LanBinding(
+                harnessId = o.str("harnessId"),
+                name = o.str("name"),
+                host = host,
+                port = port,
+                certPem = o.strOrNull("certPem"),
+                token = o.strOrNull("token"),
+                needsReentry = o.bool("needsReentry"),
+                scheme = scheme,
+                credentialVersion = o.long("credentialVersion", 1L).coerceAtLeast(1L),
+                certHost = o.strOrNull("certHost"),
+                routes = routes,
+            )
+            return if (host.isBlank() || port <= 0) binding else binding.normalized()
+        }
+
+        private fun normalizedRoutes(extra: List<NodeRoute>, primary: NodeRoute): List<NodeRoute> {
+            val merged = ArrayList<NodeRoute>()
+            fun add(route: NodeRoute) {
+                if (route.host.isBlank() || route.port <= 0) return
+                val index = merged.indexOfFirst { it.sameEndpoint(route) }
+                if (index < 0) {
+                    merged.add(route)
+                } else if (route.manual && !merged[index].manual) {
+                    merged[index] = merged[index].copy(manual = true)
+                }
+            }
+            extra.forEach(::add)
+            add(primary)
+            return merged
+        }
     }
 }
 
@@ -114,20 +308,54 @@ interface SecureStore {
 
     fun deviceId(): String
 
+    /** Unified binding for one harness_id (shared by LAN, manual and account-LAN entry points). */
     fun lanBinding(harnessId: String): LanBinding?
     fun listLanBindings(): List<LanBinding>
     fun saveLanBinding(binding: LanBinding): Boolean
-    fun markLanBindingInvalid(harnessId: String)
-    fun forgetLanBinding(harnessId: String)
 
+    /**
+     * Conditionally suspend the saved credential (keeps encrypted record, device
+     * and routes). Returns true only when the current binding still matches the
+     * expected token/version.
+     */
+    fun markLanBindingInvalid(harnessId: String, expectedToken: String? = null, expectedVersion: Long? = null): Boolean
+
+    /** Forget the device binding and any migrated manual leftovers; never touches account credentials. */
+    fun forgetLanBinding(harnessId: String): Boolean
+
+    /**
+     * Atomically check the binding still matches the expected token/version
+     * (`mustExist` also rejects forgotten devices) before writing the update.
+     */
+    fun saveLanBindingIfCurrent(
+        binding: LanBinding,
+        expectedToken: String?,
+        expectedVersion: Long?,
+        mustExist: Boolean,
+    ): Boolean {
+        val current = lanBinding(binding.harnessId)
+        if (mustExist) {
+            if (current == null) return false
+            if (expectedVersion != null && current.credentialVersion != expectedVersion) return false
+            if (expectedToken != null && current.token != expectedToken) return false
+        } else if (current != null) {
+            if (expectedVersion == null && expectedToken == null) return false
+            if (expectedVersion != null && current.credentialVersion != expectedVersion) return false
+            if (expectedToken != null && current.token != expectedToken) return false
+        }
+        return saveLanBinding(binding)
+    }
+
+    /** Legacy/unmigrated manual records. Migrated routes live on the unified binding. */
     fun manualNodes(): List<ManualNode>
-    fun saveManualNodes(nodes: List<ManualNode>)
+    fun saveManualNodes(nodes: List<ManualNode>): Boolean
 
     fun trustedCert(origin: String): String?
     fun setTrustedCert(origin: String, pem: String?)
 }
 
 class AndroidSecureStore(context: Context) : SecureStore {
+    private val storageLock = Any()
     private val prefs: SharedPreferences = run {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -162,46 +390,137 @@ class AndroidSecureStore(context: Context) : SecureStore {
         prefs.edit().remove(KEY_ACCOUNT_TOKEN).remove(KEY_ACCOUNT_SERVER).remove(KEY_ACCOUNT_USER).commit()
     }
 
-    override fun deviceId(): String {
+    override fun deviceId(): String = synchronized(storageLock) {
         val existing = prefs.getString(KEY_DEVICE_ID, null)
-        if (!existing.isNullOrBlank()) return existing
+        if (!existing.isNullOrBlank()) return@synchronized existing
         val created = "android-" + UUID.randomUUID()
         prefs.edit().putString(KEY_DEVICE_ID, created).commit()
-        return created
+        created
     }
 
-    override fun lanBinding(harnessId: String): LanBinding? {
-        val raw = prefs.getString("lan_binding:$harnessId", null) ?: return null
-        return Json.parseObject(raw)?.let { LanBinding.fromJson(it) }
+    override fun lanBinding(harnessId: String): LanBinding? = synchronized(storageLock) {
+        readBindingLocked(harnessId)
     }
 
-    override fun listLanBindings(): List<LanBinding> =
-        decodeStringList(prefs.getString(KEY_LAN_INDEX, null))
-            .mapNotNull { lanBinding(it) }
-
-    override fun saveLanBinding(binding: LanBinding): Boolean {
-        val ids = decodeStringList(prefs.getString(KEY_LAN_INDEX, null)).toMutableList()
-        if (!ids.contains(binding.harnessId)) ids.add(binding.harnessId)
-        return prefs.edit()
-            .putString("lan_binding:${binding.harnessId}", binding.toJson().toString())
-            .putString(KEY_LAN_INDEX, encodeStringList(ids))
-            .commit()
+    private fun readBindingLocked(harnessId: String): LanBinding? {
+        if (harnessId.isBlank()) return null
+        val raw = prefs.getString(bindingKey(harnessId), null) ?: return null
+        val obj = Json.parseObject(raw) ?: return null
+        val parsed = runCatching { LanBinding.fromJson(obj) }.getOrNull() ?: return null
+        if (parsed.harnessId.isBlank()) return null
+        // Legacy records had no harnessId inside JSON? Keep the index key as authority.
+        return if (parsed.harnessId == harnessId) parsed else parsed.copy(harnessId = harnessId)
     }
 
-    override fun markLanBindingInvalid(harnessId: String) {
-        val existing = lanBinding(harnessId) ?: return
-        saveLanBinding(existing.copy(token = null, needsReentry = true))
+    override fun listLanBindings(): List<LanBinding> = synchronized(storageLock) {
+        val ids = LinkedHashSet<String>()
+        ids.addAll(decodeStringList(prefs.getString(KEY_LAN_INDEX, null)))
+        // Recover bindings if an interrupted legacy update left an orphan record.
+        prefs.all.keys.filter { it.startsWith(BINDING_PREFIX) }.forEach { key ->
+            ids.add(key.removePrefix(BINDING_PREFIX))
+        }
+        ids.mapNotNull { id -> readBindingLocked(id) }
+            .filter { it.harnessId.isNotBlank() }
+            .distinctBy { it.harnessId }
     }
 
-    override fun forgetLanBinding(harnessId: String) {
-        val ids = decodeStringList(prefs.getString(KEY_LAN_INDEX, null)).filter { it != harnessId }
-        prefs.edit()
-            .remove("lan_binding:$harnessId")
-            .putString(KEY_LAN_INDEX, encodeStringList(ids))
-            .commit()
+    override fun saveLanBinding(binding: LanBinding): Boolean = synchronized(storageLock) {
+        saveLanBindingLocked(binding)
     }
 
-    override fun manualNodes(): List<ManualNode> {
+    private fun saveLanBindingLocked(binding: LanBinding, extraRoutesForManualKeys: Set<String> = emptySet()): Boolean {
+        val normalized = binding.normalized()
+        if (normalized.harnessId.isBlank()) return false
+        val ids = LinkedHashSet(decodeStringList(prefs.getString(KEY_LAN_INDEX, null)))
+        ids.add(normalized.harnessId)
+        val edit = prefs.edit()
+            .putString(bindingKey(normalized.harnessId), normalized.toJson().toString())
+            .putString(KEY_LAN_INDEX, encodeStringList(ids.toList()))
+        val routeKeys = (normalized.allRoutes().map { it.key() } + extraRoutesForManualKeys).toSet()
+        val manuals = readManualNodesLocked()
+        if (routeKeys.isNotEmpty()) {
+            val remaining = manuals.filterNot { manual ->
+                val key = routeKeyForOrigin(manual.origin)
+                key != null && key in routeKeys
+            }
+            if (remaining.size != manuals.size) {
+                edit.putString(KEY_MANUAL_NODES, encodeManualNodes(remaining))
+            }
+        }
+        // Single atomic commit persists binding + index (+ removed migrated manual copy).
+        return edit.commit()
+    }
+
+    override fun saveLanBindingIfCurrent(
+        binding: LanBinding,
+        expectedToken: String?,
+        expectedVersion: Long?,
+        mustExist: Boolean,
+    ): Boolean = synchronized(storageLock) {
+        val current = readBindingLocked(binding.harnessId)
+        if (mustExist) {
+            if (current == null) return@synchronized false
+            if (expectedVersion != null && current.credentialVersion != expectedVersion) return@synchronized false
+            if (expectedToken != null && current.token != expectedToken) return@synchronized false
+        } else if (current != null) {
+            if (expectedVersion == null && expectedToken == null) return@synchronized false
+            if (expectedVersion != null && current.credentialVersion != expectedVersion) return@synchronized false
+            if (expectedToken != null && current.token != expectedToken) return@synchronized false
+        }
+        saveLanBindingLocked(binding)
+    }
+
+    override fun markLanBindingInvalid(harnessId: String, expectedToken: String?, expectedVersion: Long?): Boolean =
+        synchronized(storageLock) {
+            val existing = readBindingLocked(harnessId) ?: return@synchronized false
+            if (expectedVersion != null && existing.credentialVersion != expectedVersion) return@synchronized false
+            if (expectedToken != null && existing.token != expectedToken) return@synchronized false
+            if (existing.needsReentry) return@synchronized true
+            // Keep the encrypted token record but stop automatic reuse and bump
+            // the credential version so stale async results cannot match again.
+            val updated = existing.copy(
+                needsReentry = true,
+                credentialVersion = existing.credentialVersion + 1,
+            )
+            saveLanBindingLocked(updated)
+        }
+
+    override fun forgetLanBinding(harnessId: String): Boolean = synchronized(storageLock) {
+        val existing = readBindingLocked(harnessId)
+        val ids = LinkedHashSet(decodeStringList(prefs.getString(KEY_LAN_INDEX, null)))
+        ids.remove(harnessId)
+        val edit = prefs.edit()
+            .remove(bindingKey(harnessId))
+            .putString(KEY_LAN_INDEX, encodeStringList(ids.toList()))
+        val routeKeys = existing?.allRoutes()?.map { it.key() }?.toSet().orEmpty()
+        val manuals = readManualNodesLocked()
+        if (routeKeys.isNotEmpty()) {
+            val remaining = manuals.filterNot { manual ->
+                val key = routeKeyForOrigin(manual.origin)
+                key != null && key in routeKeys
+            }
+            if (remaining.size != manuals.size) {
+                edit.putString(KEY_MANUAL_NODES, encodeManualNodes(remaining))
+            }
+            existing?.allRoutes()?.forEach { edit.remove(TRUSTED_CERT_PREFIX + it.origin) }
+        }
+        edit.commit()
+    }
+
+    override fun manualNodes(): List<ManualNode> = synchronized(storageLock) {
+        val manuals = readManualNodesLocked()
+        val migratedKeys = listLanBindings()
+            .flatMap { it.allRoutes() }
+            .map { it.key() }
+            .toSet()
+        if (migratedKeys.isEmpty()) return@synchronized manuals
+        manuals.filterNot { manual ->
+            val key = routeKeyForOrigin(manual.origin)
+            key != null && key in migratedKeys
+        }
+    }
+
+    private fun readManualNodesLocked(): List<ManualNode> {
         val raw = prefs.getString(KEY_MANUAL_NODES, null) ?: return emptyList()
         return Json.parse(raw)?.takeIf { it.isJsonArray }?.asJsonArray
             ?.mapNotNull { el -> el.takeIf { it.isJsonObject }?.asJsonObject?.let { ManualNode.fromJson(it) } }
@@ -209,18 +528,24 @@ class AndroidSecureStore(context: Context) : SecureStore {
             ?: emptyList()
     }
 
-    override fun saveManualNodes(nodes: List<ManualNode>) {
-        prefs.edit().putString(KEY_MANUAL_NODES, Json.valueOf(nodes.map { it.toJson() }).toString()).commit()
+    private fun encodeManualNodes(nodes: List<ManualNode>): String =
+        Json.valueOf(nodes.map { it.toJson() }).toString()
+
+    override fun saveManualNodes(nodes: List<ManualNode>): Boolean = synchronized(storageLock) {
+        prefs.edit().putString(KEY_MANUAL_NODES, encodeManualNodes(nodes)).commit()
     }
 
     override fun trustedCert(origin: String): String? =
-        prefs.getString("trusted_cert:$origin", null)
+        prefs.getString(TRUSTED_CERT_PREFIX + origin, null)
 
     override fun setTrustedCert(origin: String, pem: String?) {
         val edit = prefs.edit()
-        if (pem.isNullOrBlank()) edit.remove("trusted_cert:$origin") else edit.putString("trusted_cert:$origin", pem)
+        if (pem.isNullOrBlank()) edit.remove(TRUSTED_CERT_PREFIX + origin)
+        else edit.putString(TRUSTED_CERT_PREFIX + origin, pem)
         edit.commit()
     }
+
+    private fun bindingKey(harnessId: String): String = BINDING_PREFIX + harnessId
 
     private fun encodeStringList(values: List<String>): String =
         Json.valueOf(values.map { Json.valueOf(it) }).toString()
@@ -239,5 +564,7 @@ class AndroidSecureStore(context: Context) : SecureStore {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_LAN_INDEX = "lan_index"
         private const val KEY_MANUAL_NODES = "manual_nodes"
+        private const val BINDING_PREFIX = "lan_binding:"
+        private const val TRUSTED_CERT_PREFIX = "trusted_cert:"
     }
 }

@@ -4,6 +4,8 @@ import { createPortal } from "react-dom";
 import {
   Check,
   Copy,
+  Eye,
+  EyeOff,
   LoaderCircle,
   LogIn,
   Pencil,
@@ -81,6 +83,8 @@ export function AuthPanel({
   const [localError, setLocalError] = useState<string | null>(null);
   const [keyBusy, setKeyBusy] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyToken, setNewKeyToken] = useState("");
+  const [showNewKeyToken, setShowNewKeyToken] = useState(false);
   const [createdToken, setCreatedToken] = useState<{
     id: string;
     name: string;
@@ -135,6 +139,8 @@ export function AuthPanel({
     setLanStatus(null);
     setLocalError(null);
     setNewKeyName("");
+    setNewKeyToken("");
+    setShowNewKeyToken(false);
     setCreatedToken(null);
     setRenameValue("");
     setCopiedId(null);
@@ -273,11 +279,15 @@ export function AuthPanel({
     setDialogError(null);
     setCreatedToken(null);
     setNewKeyName("");
+    setNewKeyToken("");
+    setShowNewKeyToken(false);
     setRenameValue("");
   };
 
   const openAddDialog = () => {
     setNewKeyName("");
+    setNewKeyToken("");
+    setShowNewKeyToken(false);
     setCreatedToken(null);
     setDialogError(null);
     setDialog({ kind: "add-key" });
@@ -329,6 +339,21 @@ export function AuthPanel({
     }
   };
 
+  const describeCreateKeyError = (error: unknown) => {
+    if (error instanceof HarnessError) {
+      if (error.code === "invalid_token") {
+        return L(
+          "API Key 格式无效，须为 xg_ 加 32–128 位字母数字 _-",
+          "Invalid API key: must be xg_ followed by 32–128 letters, digits, _ or -",
+        );
+      }
+      if (error.code === "token_conflict") {
+        return L("该 API Key 已存在", "This API key already exists");
+      }
+    }
+    return describeConnectError(error);
+  };
+
   const createLocalKey = async () => {
     if (keyBusy || !context) return;
     const startIdentity = identityRef.current;
@@ -337,10 +362,13 @@ export function AuthPanel({
     setDialogError(null);
     try {
       const name = newKeyName.trim() || L("新 key", "New key");
-      const created = await transport.nodeCreateKey(name, startContext);
+      const token = newKeyToken.trim();
+      const created = await transport.nodeCreateKey(name, token || undefined, startContext);
       if (!sameIdentity(startIdentity)) return;
       setCreatedToken({ id: created.key.id, name: created.key.name, token: created.token });
       setNewKeyName("");
+      setNewKeyToken("");
+      setShowNewKeyToken(false);
       toast.success(
         L(
           "已创建 key；原值只显示这一次，请立即复制保存。",
@@ -349,7 +377,7 @@ export function AuthPanel({
       );
       await loadLocal(startContext);
     } catch (error) {
-      if (sameIdentity(startIdentity)) setDialogError(describeConnectError(error));
+      if (sameIdentity(startIdentity)) setDialogError(describeCreateKeyError(error));
     } finally {
       if (sameIdentity(startIdentity)) setKeyBusy(false);
     }
@@ -641,6 +669,44 @@ export function AuthPanel({
                   }}
                 />
               </label>
+              <div className="connection-field">
+                <span>{L("API Key", "API Key")}</span>
+                <div className="connection-input-wrap">
+                  <input
+                    className="connection-input"
+                    aria-label={L("API Key", "API Key")}
+                    type={showNewKeyToken ? "text" : "password"}
+                    value={newKeyToken}
+                    onChange={(event) => setNewKeyToken(event.target.value)}
+                    placeholder={L("留空则自动生成", "Leave empty to auto-generate")}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={keyBusy}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void createLocalKey();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="connection-reveal"
+                    disabled={keyBusy}
+                    onClick={() => setShowNewKeyToken((value) => !value)}
+                    aria-label={
+                      showNewKeyToken
+                        ? L("隐藏 API Key", "Hide API key")
+                        : L("显示 API Key", "Show API key")
+                    }
+                  >
+                    {showNewKeyToken ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+                <span className="settings-hint">
+                  {L(
+                    "手填须以 xg_ 开头；关闭后原值只显示一次。",
+                    "Custom keys must start with xg_; the value is shown only once after closing.",
+                  )}
+                </span>
+              </div>
               {dialogError ? <div className="connection-error">{dialogError}</div> : null}
             </>
           ),

@@ -320,6 +320,22 @@ fn migrate_node_tables(
     Ok(harness_id)
 }
 
+/// Validate a node API token (`xg_` plus 32–128 URL-safe characters).
+/// The error never echoes the rejected input.
+pub fn parse_node_api_token(raw: &str) -> Result<String, String> {
+    let valid = raw.strip_prefix("xg_").is_some_and(|suffix| {
+        (32..=128).contains(&suffix.len())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    });
+    if valid {
+        Ok(raw.to_string())
+    } else {
+        Err("invalid_token: API key must match xg_[A-Za-z0-9_-]{32,128}".into())
+    }
+}
+
 fn seed_configured_key(
     tx: &rusqlite::Transaction<'_>,
     master_key: &[u8; MASTER_KEY_BYTES],
@@ -340,16 +356,9 @@ fn seed_configured_key(
     }
     let token = key
         .to_str()
-        .filter(|token| {
-            token.strip_prefix("xg_").is_some_and(|suffix| {
-                (32..=128).contains(&suffix.len())
-                    && suffix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            })
-        })
+        .and_then(|raw| parse_node_api_token(raw).ok())
         .ok_or("XGRASS_DEFAULT_API_KEY must match xg_[A-Za-z0-9_-]{32,128}")?;
-    insert_default_key_tx(tx, master_key, Some(token))?;
+    insert_default_key_tx(tx, master_key, Some(&token))?;
     Ok(true)
 }
 
@@ -454,9 +463,15 @@ impl HarnessStore {
         Ok((revision, keys))
     }
 
-    pub fn create_key(&self, name: &str) -> Result<CreatedKey, String> {
+    /// Create an ordinary key. A `None` or whitespace-only `token` generates a
+    /// random `xg_` token; otherwise the trimmed token must match
+    /// [`parse_node_api_token`] and is stored case-sensitively as supplied.
+    pub fn create_key(&self, name: &str, token: Option<&str>) -> Result<CreatedKey, String> {
         let name = normalize_key_name(name)?;
-        let token = random_token("xg_");
+        let token = match token.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => parse_node_api_token(raw)?,
+            None => random_token("xg_"),
+        };
         let digest = token_digest(&token);
         let id = random_id("key_");
         let ciphertext = encrypt_token(&self.master_key, &id, &token)?;
@@ -472,7 +487,18 @@ impl HarnessStore {
             "INSERT INTO node_api_keys (id, token_digest, token_ciphertext, name, created_at, revoked_at, last_used_at, is_default) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, 0)",
             params![&id, digest, ciphertext, &name, &now],
         )
-        .map_err(|error| format!("insert node key: {error}"))?;
+        .map_err(|error| {
+            if matches!(
+                &error,
+                rusqlite::Error::SqliteFailure(code, _)
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation
+            ) && error.to_string().contains("UNIQUE")
+            {
+                "token_conflict: API key already exists".to_string()
+            } else {
+                format!("insert node key: {error}")
+            }
+        })?;
         tx.execute(
             "UPDATE harness_identity SET revision = revision + 1 WHERE singleton = 1",
             [],
@@ -1405,6 +1431,88 @@ mod tests {
     }
 
     #[test]
+    fn create_key_generates_when_token_is_omitted_or_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        for token in [None, Some(""), Some("   \t\n")] {
+            let created = store.create_key("Auto", token).unwrap();
+            assert!(created.token.starts_with("xg_"));
+            assert!(created.token.len() > 40);
+            let (id, is_default) = store.authenticate_api_token(&created.token).unwrap().unwrap();
+            assert_eq!(id, created.meta.id);
+            assert!(!is_default);
+        }
+    }
+
+    #[test]
+    fn create_key_accepts_valid_custom_token_case_sensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let token = format!("xg_{}AbC_-", "x".repeat(36));
+        let created = store.create_key("Office", Some(&token)).unwrap();
+        assert_eq!(created.token, token);
+        assert_eq!(created.meta.name, "Office");
+        assert!(!created.meta.is_default);
+        let (id, is_default) = store.authenticate_api_token(&token).unwrap().unwrap();
+        assert_eq!(id, created.meta.id);
+        assert!(!is_default);
+        let lower = token.to_ascii_lowercase();
+        assert!(store.authenticate_api_token(&lower).unwrap().is_none());
+
+        // Surrounding whitespace is trimmed before validation/storage.
+        let trimmed = store.create_key("Trimmed", Some(&format!("  {token}\n")));
+        assert!(matches!(trimmed, Err(error) if error.starts_with("token_conflict")));
+    }
+
+    #[test]
+    fn create_key_rejects_invalid_custom_token_without_echoing_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let valid_suffix = "a".repeat(32);
+        let invalid_tokens = [
+            "xg_short".to_string(),
+            format!("bad_{valid_suffix}"),
+            format!("xg_{} {}", &"a".repeat(31), "b"),
+            format!("xg_{}密钥", &"a".repeat(30)),
+            format!("xg_{}", "a".repeat(129)),
+        ];
+        for raw in invalid_tokens {
+            let error = store.create_key("Bad", Some(&raw)).err().unwrap();
+            assert!(error.starts_with("invalid_token: "), "{error}");
+            assert!(error.contains("xg_[A-Za-z0-9_-]{32,128}"), "{error}");
+            assert!(!error.contains(&raw), "error echoed token: {error}");
+        }
+    }
+
+    #[test]
+    fn create_key_rejects_duplicate_token_and_keeps_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let token = format!("xg_{}", "z".repeat(43));
+        let first = store.create_key("First", Some(&token)).unwrap();
+        let revision = store.revision().unwrap();
+        let error = store.create_key("Second", Some(&token)).unwrap_err();
+        assert!(error.starts_with("token_conflict"));
+        assert!(!error.contains(&token));
+        assert_eq!(store.revision().unwrap(), revision);
+        let (id, _) = store.authenticate_api_token(&token).unwrap().unwrap();
+        assert_eq!(id, first.meta.id);
+    }
+
+    #[test]
+    fn create_key_keeps_name_validation_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        let token = format!("xg_{}", "n".repeat(43));
+        for name in ["", "   ", "bad\nname", &"a".repeat(81)] {
+            let error = store.create_key(name, Some(&token)).err().unwrap();
+            assert!(error.starts_with("invalid_name"), "{error}");
+        }
+        let created = store.create_key(&format!("  {}  ", "a".repeat(80)), Some(&token)).unwrap();
+        assert_eq!(created.meta.name.chars().count(), 80);
+    }
+
+    #[test]
     fn master_key_file_is_separate_and_ciphertext_is_reversible() {
         let dir = tempfile::tempdir().unwrap();
         let store = HarnessStore::open(dir.path()).unwrap();
@@ -1439,7 +1547,7 @@ mod tests {
         assert_ne!(default_key.name, "Renamed default");
 
         // An ordinary key called "Default" is unaffected by the protection.
-        let ordinary = store.create_key("Default").unwrap();
+        let ordinary = store.create_key("Default", None).unwrap();
         assert!(!ordinary.meta.is_default);
         let renamed = store.rename_key(&ordinary.meta.id, "Office").unwrap();
         assert!(renamed.changed);
@@ -1633,7 +1741,7 @@ mod tests {
                 .starts_with("default_key_protected"));
             assert_eq!(store.revision().unwrap(), 1);
             if with_device {
-                store.create_key("Default").unwrap();
+                store.create_key("Default", None).unwrap();
             }
             let revision = store.revision().unwrap();
             store

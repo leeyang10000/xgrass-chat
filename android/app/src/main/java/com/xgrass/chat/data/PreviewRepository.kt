@@ -321,8 +321,8 @@ class PreviewRepository private constructor(
                     archive = listing,
                 )
             } catch (e: HarnessError) {
-                if (e.status == 401 || e.status == 403) {
-                    nodeManager.reportAuthFailure(gen, e.status)
+                if (e.isNodeAuthRejected) {
+                    nodeManager.reportAuthFailure(gen, 401, source = e.source, phase = e.phase, code = e.code)
                 }
                 throw e
             }
@@ -348,8 +348,8 @@ class PreviewRepository private constructor(
             return buildPrepared(name, kind, source.mime.ifBlank { PreviewKindClassifier.mimeForExtension(name) }, dest, size, source.path)
         } catch (e: HarnessError) {
             dest.delete()
-            if (e.status == 401 || e.status == 403) {
-                nodeManager.reportAuthFailure(gen, e.status)
+            if (e.isNodeAuthRejected) {
+                nodeManager.reportAuthFailure(gen, 401, source = e.source, phase = e.phase, code = e.code)
             }
             throw e
         } catch (e: CancellationException) {

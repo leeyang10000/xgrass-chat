@@ -58,6 +58,16 @@ pub fn mdns_advertise_ipv4s(hint: Option<IpAddr>) -> Vec<Ipv4Addr> {
     out
 }
 
+/// TXT records are hints only; `id` is always the persisted harness_id that
+/// `/api/meta` also returns as `harness_id`.
+pub fn service_txt_records(harness_id: &str, name: &str) -> HashMap<String, String> {
+    let mut properties = HashMap::new();
+    properties.insert("id".to_string(), harness_id.to_string());
+    properties.insert("name".to_string(), name.to_string());
+    properties.insert("ver".to_string(), env!("CARGO_PKG_VERSION").to_string());
+    properties
+}
+
 pub fn publish(
     harness_id: &str,
     name: &str,
@@ -80,10 +90,7 @@ pub fn publish(
         .collect::<String>();
     let instance = format!("xgrass-{short}");
     let host = format!("xgrass-{short}.local.");
-    let mut properties = HashMap::new();
-    properties.insert("id".to_string(), harness_id.to_string());
-    properties.insert("name".to_string(), name.to_string());
-    properties.insert("ver".to_string(), env!("CARGO_PKG_VERSION").to_string());
+    let properties = service_txt_records(harness_id, name);
     let ip_list: Vec<String> = ips.iter().map(ToString::to_string).collect();
     let info = ServiceInfo::new(
         SERVICE_TYPE,
@@ -145,6 +152,16 @@ mod tests {
         let ips = mdns_advertise_ipv4s(Some(IpAddr::V4(hint)));
         assert_eq!(ips.first().copied(), Some(hint));
         assert!(!ips.contains(&Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn txt_records_use_persisted_harness_id_and_android_contract_keys() {
+        let records = service_txt_records("h_01JTEST", "Office");
+        assert_eq!(records.get("id").map(String::as_str), Some("h_01JTEST"));
+        assert_eq!(records.get("name").map(String::as_str), Some("Office"));
+        assert!(records.contains_key("ver"));
+        // Android reads TXT `id` and compares it with /api/meta `harness_id`.
+        assert_eq!(records.len(), 3);
     }
 
     #[test]

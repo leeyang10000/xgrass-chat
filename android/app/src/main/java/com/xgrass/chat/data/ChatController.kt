@@ -80,10 +80,11 @@ class ChatController(
     private fun handleStatus(session: NodeSession, status: String) {
         val gen = session.generation
         if (!isActive(gen)) return
-        if (status == "unauthorized" || status == "forbidden") {
-            nodeManager.reportAuthFailure(gen, if (status == "unauthorized") 401 else 403)
+        if (status == "unauthorized") {
+            nodeManager.reportAuthFailure(gen, 401, phase = RequestPhase.SSE)
             return
         }
+        if (status == "forbidden") return
         synchronized(lock) {
             if (gen != activeGeneration) return
             publish(state.copy(streamStatus = status))
@@ -129,8 +130,8 @@ class ChatController(
             }
         } catch (e: Throwable) {
             if (!isActive(gen)) return
-            if (e is HarnessError && (e.status == 401 || e.status == 403)) {
-                nodeManager.reportAuthFailure(gen, e.status)
+            if (e is HarnessError && e.isNodeAuthRejected) {
+                nodeManager.reportAuthFailure(gen, e)
                 return
             }
             synchronized(lock) {
@@ -167,8 +168,8 @@ class ChatController(
                 historyLoaded = true
             }
         } catch (e: HarnessError) {
-            if (e.status == 401 || e.status == 403) {
-                if (isActive(gen)) nodeManager.reportAuthFailure(gen, e.status)
+            if (e.isNodeAuthRejected) {
+                if (isActive(gen)) nodeManager.reportAuthFailure(gen, e)
             }
         } catch (_: Throwable) {
             // Keep existing transcript; live-snapshot will calibrate the live row.
@@ -310,27 +311,12 @@ class ChatController(
                 if (gen == activeGeneration) publish(state.copy(submitting = false))
             }
         } catch (e: HarnessError) {
-            if (e.status == 401 || e.status == 403) {
-                if (isActive(gen)) nodeManager.reportAuthFailure(gen, e.status)
-                return
+            if (e.isNodeAuthRejected && isActive(gen)) {
+                nodeManager.reportAuthFailure(gen, e)
             }
-            if (!isActive(gen)) return
-            synchronized(lock) {
-                if (gen != activeGeneration) return
-                val optimisticRemoved = state.entries.filterNot { it is UserEntry && it.serverId == null && it.text == text && it.id.startsWith("local-") }
-                publish(state.copy(
-                    entries = optimisticRemoved,
-                    submitting = false,
-                    submitError = friendlyError(e),
-                    draft = if (state.draft.isEmpty()) text else state.draft,
-                    draftAttachments = if (state.draftAttachments.isEmpty()) files else state.draftAttachments,
-                ))
-            }
+            restoreFailedSend(gen, text, files, e)
         } catch (e: Throwable) {
-            if (!isActive(gen)) return
-            synchronized(lock) {
-                if (gen == activeGeneration) publish(state.copy(submitting = false, submitError = friendlyError(e)))
-            }
+            restoreFailedSend(gen, text, files, e)
         }
     }
 
@@ -406,8 +392,8 @@ class ChatController(
                     if (gen == activeGeneration) publish(ChatReducer.prependHistory(state, payload))
                 }
             } catch (e: HarnessError) {
-                if (e.status == 401 || e.status == 403) {
-                    if (isActive(gen)) nodeManager.reportAuthFailure(gen, e.status)
+                if (e.isNodeAuthRejected) {
+                    if (isActive(gen)) nodeManager.reportAuthFailure(gen, e)
                     return@launch
                 }
                 if (isActive(gen)) updateState { it.copy(loadingOlder = false, historyError = friendlyError(e)) }
@@ -440,8 +426,8 @@ class ChatController(
                 block(session)
                 if (isActive(gen)) removeOnSuccess?.invoke()
             } catch (e: HarnessError) {
-                if (e.status == 401 || e.status == 403) {
-                    if (isActive(gen)) nodeManager.reportAuthFailure(gen, e.status)
+                if (e.isNodeAuthRejected) {
+                    if (isActive(gen)) nodeManager.reportAuthFailure(gen, e)
                 } else if (isActive(gen)) {
                     updateState { it.copy(submitError = friendlyError(e)) }
                 }
@@ -455,9 +441,33 @@ class ChatController(
         synchronized(lock) { publish(transform(state)) }
     }
 
+    private fun restoreFailedSend(
+        gen: Long,
+        text: String,
+        files: List<PendingAttachment>,
+        error: Throwable,
+    ) {
+        if (!isActive(gen)) return
+        synchronized(lock) {
+            if (gen != activeGeneration) return
+            val optimisticRemoved = state.entries.filterNot {
+                it is UserEntry && it.serverId == null && it.text == text && it.id.startsWith("local-")
+            }
+            publish(
+                state.copy(
+                    entries = optimisticRemoved,
+                    submitting = false,
+                    submitError = friendlyError(error),
+                    draft = if (state.draft.isEmpty()) text else state.draft,
+                    draftAttachments = if (state.draftAttachments.isEmpty()) files else state.draftAttachments,
+                ),
+            )
+        }
+    }
+
     private fun friendlyError(e: Throwable): String = when (e) {
         is HarnessError -> when {
-            e.status == 401 -> "节点凭据无效或已撤销（401）"
+            e.status == 401 -> "节点返回 401，已暂停自动重试；保存的 Key 未删除"
             e.status == 403 -> "权限不足（403）"
             e.certificate -> "节点 TLS 证书不受信任"
             e.network -> e.message ?: "网络错误"

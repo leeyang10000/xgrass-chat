@@ -109,18 +109,24 @@ class HarnessApi(
         } catch (e: ServerError) {
             // Never silently downgrade relayed Apps/API calls to ticket-less
             // requests. Keep status null so a Server session failure is not
-            // mistaken for a revoked node key.
+            // mistaken for a revoked node key, while preserving origin details.
             throw HarnessError(
                 "无法获取远程访问票据：${e.message ?: "请求失败"}",
                 status = null,
                 code = "relay_ticket_failed",
                 network = e.network,
+                source = ErrorSource.RELAY_TICKET,
+                phase = RequestPhase.AUTH,
+                upstreamStatus = e.status,
+                upstreamCode = e.code,
             )
         } catch (e: Throwable) {
             throw HarnessError(
                 "无法获取远程访问票据：${e.message ?: e.javaClass.simpleName}",
                 code = "relay_ticket_failed",
                 network = true,
+                source = ErrorSource.RELAY_TICKET,
+                phase = RequestPhase.AUTH,
             )
         }
     }
@@ -155,6 +161,42 @@ class HarnessApi(
                 chain.proceed(authed)
             }
         }
+        builder.addNetworkInterceptor { chain ->
+            val original = chain.request()
+            val requestId = original.header(NodeDiag.REQUEST_ID_HEADER) ?: NodeDiag.requestId()
+            val request = original.newBuilder().header(NodeDiag.REQUEST_ID_HEADER, requestId).build()
+            val phase = request.tag(RequestPhase::class.java) ?: RequestPhase.BUSINESS
+            val attachedAuth = request.header("Authorization") != null
+            val attachedRelay = request.header("X-Xgrass-Relay-Access") != null
+            val started = System.nanoTime()
+            try {
+                val response = chain.proceed(request)
+                NodeDiag.logRequest(
+                    requestId = requestId,
+                    method = request.method,
+                    path = request.url.encodedPath,
+                    phase = phase,
+                    attachedAuth = attachedAuth,
+                    attachedRelay = attachedRelay,
+                    status = response.code,
+                    source = ErrorSource.NODE,
+                    durationMs = (System.nanoTime() - started) / 1_000_000,
+                )
+                response
+            } catch (e: IOException) {
+                NodeDiag.logRequest(
+                    requestId = requestId,
+                    method = request.method,
+                    path = request.url.encodedPath,
+                    phase = phase,
+                    attachedAuth = attachedAuth,
+                    attachedRelay = attachedRelay,
+                    source = ErrorSource.NETWORK,
+                    durationMs = (System.nanoTime() - started) / 1_000_000,
+                )
+                throw e
+            }
+        }
         return builder.build()
     }
 
@@ -178,6 +220,7 @@ class HarnessApi(
         body: JsonObject? = null,
         tokenOverride: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
+        phase: RequestPhase = RequestPhase.BUSINESS,
     ): JsonObject? {
         val url = urlFor(path)
         val builder = Request.Builder().url(url).header("Accept", "application/json")
@@ -189,30 +232,52 @@ class HarnessApi(
             method == "POST" || method == "PUT" || method == "PATCH" -> JsonObject().toString().toRequestBody(JSON_MEDIA)
             else -> null
         }
-        val request = builder.method(method, requestBody).build()
+        val request = builder
+            .header(NodeDiag.REQUEST_ID_HEADER, extraHeaders[NodeDiag.REQUEST_ID_HEADER] ?: NodeDiag.requestId())
+            .tag(RequestPhase::class.java, phase)
+            .method(method, requestBody)
+            .build()
         val response = try {
             val client = if (method == "GET" || method == "HEAD") okHttpClient else writeClient
             awaitCall(client.newCall(request))
         } catch (e: IOException) {
-            throw networkError(e)
+            throw networkError(e, phase)
         }
         response.use { resp ->
             val text = try {
                 resp.body?.string().orEmpty()
             } catch (e: IOException) {
-                throw networkError(e)
+                throw networkError(e, phase)
             }
-            if (!resp.isSuccessful) throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+            if (!resp.isSuccessful) throw errorFromResponse(resp.code, resp.message.orEmpty(), text, phase)
             if (text.isBlank()) return null
             return Json.parseObject(text)
-                ?: throw HarnessError("节点返回了无法解析的 JSON", status = resp.code, code = "invalid_response")
+                ?: throw HarnessError("节点返回了无法解析的 JSON", status = resp.code, code = "invalid_response", source = ErrorSource.NODE, phase = phase)
         }
     }
 
-    suspend fun fetchMeta(): NodeMeta {
-        val payload = requestJson("GET", "/api/meta")
-            ?: throw HarnessError("节点 meta 响应无效", code = "invalid_meta")
+    suspend fun fetchMeta(phase: RequestPhase = RequestPhase.AUTH): NodeMeta {
+        val payload = requestJson("GET", "/api/meta", phase = phase)
+            ?: throw HarnessError("节点 meta 响应无效", code = "invalid_meta", source = ErrorSource.NODE, phase = phase)
         return validateMeta(payload)
+    }
+
+    /** Create an ordinary node key via the business-key endpoint `POST /api/keys`. */
+    suspend fun createKey(name: String, token: String? = null): CreatedNodeKey {
+        val body = Json.obj("name" to name)
+        val customToken = token?.trim()
+        if (!customToken.isNullOrEmpty()) body.addProperty("token", customToken)
+        val payload = requestJson("POST", "/api/keys", body)
+            ?: throw HarnessError("节点返回的创建 API Key 响应无效", code = "invalid_response")
+        val value = payload.strOrNull("token")?.takeIf { it.isNotEmpty() }
+            ?: throw HarnessError("节点返回的创建 API Key 响应缺少 token", code = "invalid_response")
+        val key = payload.obj("key")
+            ?: throw HarnessError("节点返回的创建 API Key 响应缺少 key", code = "invalid_response")
+        val id = key.strOrNull("id")?.takeIf { it.isNotEmpty() }
+            ?: throw HarnessError("节点返回的创建 API Key 响应缺少 key.id", code = "invalid_response")
+        val keyName = key.strOrNull("name")?.takeIf { it.isNotEmpty() }
+            ?: throw HarnessError("节点返回的创建 API Key 响应缺少 key.name", code = "invalid_response")
+        return CreatedNodeKey(id = id, name = keyName, token = value)
     }
 
     /**
@@ -236,13 +301,13 @@ class HarnessApi(
         val response = try {
             awaitCall(exchangeClient.newCall(request))
         } catch (e: IOException) {
-            throw networkError(e)
+            throw networkError(e, RequestPhase.BUSINESS)
         }
         response.use { resp ->
             val text = try {
                 resp.body?.string().orEmpty()
             } catch (e: IOException) {
-                throw networkError(e)
+                throw networkError(e, RequestPhase.BUSINESS)
             }
             return ExchangeHttpResult(
                 status = resp.code,
@@ -262,12 +327,12 @@ class HarnessApi(
             if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
             okHttpClient.newCall(builder.build()).execute()
         } catch (e: IOException) {
-            throw networkError(e)
+            throw networkError(e, RequestPhase.ATTACHMENT)
         }
         response.use { resp ->
             if (!resp.isSuccessful) {
                 val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+                throw errorFromResponse(resp.code, resp.message.orEmpty(), text, RequestPhase.ATTACHMENT)
             }
             val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body")
             val declared = body.contentLength()
@@ -307,12 +372,12 @@ class HarnessApi(
                 if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
                 okHttpClient.newCall(builder.build()).execute()
             } catch (e: IOException) {
-                throw networkError(e)
+                throw networkError(e, RequestPhase.ATTACHMENT)
             }
             response.use { resp ->
                 if (!resp.isSuccessful) {
                     val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                    throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+                    throw errorFromResponse(resp.code, resp.message.orEmpty(), text, RequestPhase.ATTACHMENT)
                 }
                 val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body")
                 if (body.contentLength() > maxBytes) throw HarnessError("文件过大", code = "too_large")
@@ -353,17 +418,17 @@ class HarnessApi(
             if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
             okHttpClient.newCall(builder.build()).execute()
         } catch (e: IOException) {
-            throw networkError(e)
+            throw networkError(e, RequestPhase.ATTACHMENT)
         }
         response.use { resp ->
             val text = try {
                 resp.body?.string().orEmpty()
             } catch (e: IOException) {
-                throw networkError(e)
+                throw networkError(e, RequestPhase.ATTACHMENT)
             }
-            if (!resp.isSuccessful) throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+            if (!resp.isSuccessful) throw errorFromResponse(resp.code, resp.message.orEmpty(), text, RequestPhase.ATTACHMENT)
             val payload = Json.parseObject(text)
-                ?: throw HarnessError("节点返回了无法解析的压缩包列表", status = resp.code, code = "invalid_response")
+                ?: throw HarnessError("节点返回了无法解析的压缩包列表", status = resp.code, code = "invalid_response", phase = RequestPhase.ATTACHMENT)
             parseArchiveList(payload)
         }
     }
@@ -408,6 +473,8 @@ class HarnessApi(
                 val requestBuilder = Request.Builder()
                     .url(urlFor("/api/events"))
                     .header("Accept", "text/event-stream")
+                    .header(NodeDiag.REQUEST_ID_HEADER, NodeDiag.requestId())
+                    .tag(RequestPhase::class.java, RequestPhase.SSE)
                 if (ticket != null) requestBuilder.header("X-Xgrass-Relay-Access", ticket)
                 val call = okHttpClient.newCall(requestBuilder.build())
                 val response = awaitCall(call)
@@ -421,7 +488,7 @@ class HarnessApi(
                         }
                         !resp.isSuccessful -> {
                             val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                            throw errorFromResponse(resp.code, resp.message.orEmpty(), text)
+                            throw errorFromResponse(resp.code, resp.message.orEmpty(), text, RequestPhase.SSE)
                         }
                     }
                     val body = resp.body ?: throw HarnessError("事件流没有响应体", code = "empty_stream")
@@ -454,10 +521,10 @@ class HarnessApi(
                 if (!isActive) return@launch
                 onStatus("reconnecting")
             } catch (e: HarnessError) {
-                if (e.status == 401 || e.code == "unauthorized") {
+                if (e.isNodeAuthRejected) {
                     onStatus("unauthorized"); return@launch
                 }
-                if (e.status == 403) {
+                if (e.isNodeForbidden) {
                     onStatus("forbidden"); return@launch
                 }
                 if (!isActive) return@launch
@@ -489,22 +556,36 @@ class HarnessApi(
         })
     }
 
-    private fun errorFromResponse(status: Int, statusText: String, text: String): HarnessError {
+    private fun errorFromResponse(
+        status: Int,
+        statusText: String,
+        text: String,
+        phase: RequestPhase = RequestPhase.BUSINESS,
+    ): HarnessError {
         val payload = Json.parseObject(text)
         if (payload != null) {
             val explicit = payload.strOrNull("message")
             if (!explicit.isNullOrEmpty()) {
-                return HarnessError(explicit, status = status, code = payload.strOrNull("code") ?: "http_$status")
+                return HarnessError(
+                    explicit, status = status, code = payload.strOrNull("code") ?: "http_$status",
+                    source = ErrorSource.NODE, phase = phase,
+                )
             }
             // Migration compatibility: legacy handlers return `{error: "code: message"}`.
             val legacy = payload.strOrNull("error")
             if (!legacy.isNullOrEmpty()) {
                 val colon = legacy.indexOf(':')
                 val code = if (colon > 0) legacy.substring(0, colon).trim() else "http_$status"
-                return HarnessError(legacy, status = status, code = code.ifEmpty { "http_$status" })
+                return HarnessError(
+                    legacy, status = status, code = code.ifEmpty { "http_$status" },
+                    source = ErrorSource.NODE, phase = phase,
+                )
             }
         }
-        return HarnessError(text.trim().ifEmpty { statusText.ifEmpty { "HTTP $status" } }, status = status, code = "http_$status")
+        return HarnessError(
+            text.trim().ifEmpty { statusText.ifEmpty { "HTTP $status" } },
+            status = status, code = "http_$status", source = ErrorSource.NODE, phase = phase,
+        )
     }
 
     companion object {
@@ -546,8 +627,19 @@ class HarnessApi(
             )
         }
 
-        /** Validate TLS of an origin without sending any credential. Returns peer certificate PEM on failure. */
-        suspend fun verifyTls(origin: String, pinnedCertPem: String? = null, allowLoopbackHttp: Boolean = false): Result<String?> =
+        /**
+         * Validate TLS of an origin without sending any credential. Returns the
+         * validated leaf certificate PEM on success (never a value when
+         * unverified) so callers can pin exactly what was validated; on failure
+         * returns the observed peer certificate PEM for trust confirmation.
+         * Hostname verification is never disabled.
+         */
+        suspend fun verifyTls(
+            origin: String,
+            pinnedCertPem: String? = null,
+            allowLoopbackHttp: Boolean = false,
+            phase: RequestPhase = RequestPhase.TLS,
+        ): Result<String?> =
             withContext(Dispatchers.IO) {
                 val base = try {
                     normalizeOrigin(origin, allowLoopbackHttp)
@@ -556,32 +648,80 @@ class HarnessApi(
                 }
                 if (base.scheme == "http") return@withContext Result.success(null)
                 val url = (base.toString().trimEnd('/') + "/api/meta").toHttpUrlOrNull()
-                    ?: return@withContext Result.failure(HarnessError("节点地址无效", code = "invalid_origin"))
+                    ?: return@withContext Result.failure(
+                        HarnessError("节点地址无效", code = "invalid_origin", source = ErrorSource.TLS, phase = phase),
+                    )
+                val captured = java.util.concurrent.atomic.AtomicReference<X509Certificate?>()
+                val delegate = if (!pinnedCertPem.isNullOrBlank()) {
+                    trustManagerForPem(pinnedCertPem)
+                } else {
+                    defaultTrustManager()
+                }
+                val capturing = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        delegate.checkClientTrusted(chain, authType)
+                    }
+
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        delegate.checkServerTrusted(chain, authType)
+                        // Only record the leaf after the delegate validated it.
+                        chain?.firstOrNull()?.let { captured.set(it) }
+                    }
+
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
+                }
+                val ssl = SSLContext.getInstance("TLS")
+                val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+                kmf.init(null, null)
+                ssl.init(kmf.keyManagers, arrayOf<TrustManager>(capturing), SecureRandom())
                 val client = OkHttpClient.Builder()
                     .followRedirects(false).followSslRedirects(false)
                     .retryOnConnectionFailure(false)
                     .connectTimeout(3, TimeUnit.SECONDS).readTimeout(3, TimeUnit.SECONDS)
-                    .apply {
-                        if (!pinnedCertPem.isNullOrBlank()) {
-                            val trust = trustManagerForPem(pinnedCertPem)
-                            val ssl = SSLContext.getInstance("TLS")
-                            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-                            kmf.init(null, null)
-                            ssl.init(kmf.keyManagers, arrayOf<TrustManager>(trust), SecureRandom())
-                            sslSocketFactory(ssl.socketFactory as SSLSocketFactory, trust)
-                        }
-                    }
+                    .sslSocketFactory(ssl.socketFactory as SSLSocketFactory, capturing)
                     .build()
                 try {
-                    client.newCall(Request.Builder().url(url).header("Accept", "application/json").build()).execute().use { resp ->
+                    val requestId = NodeDiag.requestId()
+                    client.newCall(
+                        Request.Builder()
+                            .url(url)
+                            .header("Accept", "application/json")
+                            .header(NodeDiag.REQUEST_ID_HEADER, requestId)
+                            .build(),
+                    ).execute().use { resp ->
                         // Any HTTP status proves TLS + hostname verification succeeded; no key was sent.
-                        Result.success(null)
+                        NodeDiag.logRequest(
+                            requestId = requestId,
+                            method = "GET",
+                            path = url.encodedPath,
+                            phase = phase,
+                            attachedAuth = false,
+                            status = resp.code,
+                            source = ErrorSource.TLS,
+                        )
+                        val leaf = captured.get()
+                        if (leaf == null) {
+                            Result.failure(
+                                HarnessError(
+                                    "TLS 验证未取得对端证书",
+                                    code = "tls_certificate",
+                                    network = true,
+                                    certificate = true,
+                                    source = ErrorSource.TLS,
+                                    phase = phase,
+                                ),
+                            )
+                        } else {
+                            Result.success(certificateToPem(leaf))
+                        }
                     }
                 } catch (e: SSLException) {
-                    val pem = runCatching { capturePeerCertificatePem(origin) }.getOrNull()
-                    Result.failure(sslFailure(e.message ?: e.javaClass.simpleName, pem))
+                    val pem = runCatching {
+                        captured.get()?.let(::certificateToPem) ?: capturePeerCertificatePem(origin)
+                    }.getOrNull()
+                    Result.failure(sslFailure(e.message ?: e.javaClass.simpleName, pem, phase))
                 } catch (e: IOException) {
-                    Result.failure(networkError(e))
+                    Result.failure(networkError(e, phase))
                 }
             }
 
@@ -598,30 +738,45 @@ class HarnessApi(
             relayAccess: RelayAccess? = null,
         ): NodeMeta {
             val api = HarnessApi(origin, token, pinnedCertPem, allowLoopbackHttp, relayAccess)
-            val meta = api.fetchMeta()
+            val meta = api.fetchMeta(RequestPhase.AUTH)
             if (!expectedHarnessId.isNullOrEmpty() && meta.harnessId != expectedHarnessId) {
-                throw HarnessError("节点身份不匹配：meta 的 harness_id 与所选节点不一致", code = "identity_mismatch")
+                throw HarnessError(
+                    "节点身份不匹配：meta 的 harness_id 与所选节点不一致",
+                    code = "identity_mismatch",
+                    source = ErrorSource.NODE,
+                    phase = RequestPhase.AUTH,
+                )
             }
             return meta
         }
 
-        private fun networkError(e: IOException): HarnessError {
+        private fun networkError(e: IOException, phase: RequestPhase = RequestPhase.BUSINESS): HarnessError {
             if (e is SSLException || e is SSLHandshakeException) {
-                return sslFailure(e.message ?: e.javaClass.simpleName)
+                return sslFailure(e.message ?: e.javaClass.simpleName, phase = phase)
             }
             val detail = when (e) {
                 is SocketTimeoutException -> "连接超时"
                 is UnknownHostException -> "无法解析主机名"
                 else -> e.message ?: e.javaClass.simpleName
             }
-            return HarnessError("无法连接到节点：$detail", code = "network_error", network = true)
+            return HarnessError(
+                "无法连接到节点：$detail",
+                code = "network_error",
+                network = true,
+                source = ErrorSource.NETWORK,
+                phase = phase,
+            )
         }
 
         /**
          * Handshake alerts (missing site cert / protocol abort) are reachability
          * failures. Trust-path errors stay terminal certificate failures.
          */
-        internal fun sslFailure(detail: String, certificatePem: String? = null): HarnessError {
+        internal fun sslFailure(
+            detail: String,
+            certificatePem: String? = null,
+            phase: RequestPhase = RequestPhase.TLS,
+        ): HarnessError {
             val lower = detail.lowercase()
             val protocolAbort = lower.contains("alert internal") ||
                 lower.contains("protocol") ||
@@ -641,12 +796,16 @@ class HarnessApi(
                     network = true,
                     certificate = true,
                     certificatePem = certificatePem,
+                    source = ErrorSource.TLS,
+                    phase = phase,
                 )
             }
             return HarnessError(
                 "无法连接到节点：$detail",
                 code = "network_error",
                 network = true,
+                source = ErrorSource.NETWORK,
+                phase = phase,
             )
         }
 
@@ -688,6 +847,19 @@ class HarnessApi(
             return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
         }
 
+        private fun defaultTrustManager(): X509TrustManager {
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as KeyStore?)
+            return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+        }
+
+        private fun certificateToPem(cert: X509Certificate): String {
+            val encoder = Base64.getEncoder()
+            return "-----BEGIN CERTIFICATE-----\n" +
+                encoder.encodeToString(cert.encoded).chunked(64).joinToString("\n") +
+                "\n-----END CERTIFICATE-----\n"
+        }
+
         /** Fetch the peer certificate chain without validating it. Never sends credentials. */
         private fun capturePeerCertificatePem(origin: String): String? {
             val url = origin.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
@@ -708,13 +880,8 @@ class HarnessApi(
                 socket = ssl.socketFactory.createSocket(raw, url.host, url.port, true) as javax.net.ssl.SSLSocket
                 socket.startHandshake()
                 val chain = socket.session.peerCertificates.filterIsInstance<X509Certificate>()
-                if (chain.isEmpty()) return null
-                val encoder = Base64.getEncoder()
-                chain.joinToString("") { cert ->
-                    "-----BEGIN CERTIFICATE-----\n" +
-                        encoder.encodeToString(cert.encoded).chunked(64).joinToString("\n") +
-                        "\n-----END CERTIFICATE-----\n"
-                }
+                val leaf = chain.firstOrNull() ?: return null
+                certificateToPem(leaf)
             } catch (_: Throwable) {
                 null
             } finally {

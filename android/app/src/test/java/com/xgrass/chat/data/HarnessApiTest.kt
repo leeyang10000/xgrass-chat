@@ -50,6 +50,10 @@ class HarnessApiTest {
         assertEquals("/api/meta", req.path)
         assertEquals("Bearer xg_test_key", req.getHeader("Authorization"))
         assertNull(req.getHeader("Cookie"))
+        val requestId = req.getHeader("X-Xgrass-Request-Id")
+        assertNotNull(requestId)
+        assertTrue(requestId!!.isNotBlank())
+        assertFalse(requestId.contains("xg_"))
     }
 
     @Test
@@ -233,6 +237,146 @@ class HarnessApiTest {
         } catch (e: HarnessError) {
             assertEquals("insecure_origin", e.code)
         }
+    }
+
+    @Test
+    fun createKeyPostsToApiKeysWithOptionalTokenAndParsesFields() {
+        val response =
+            """{"revision":5,"key":{"id":"key_phone","name":"Phone","default":false},"token":"xg_generated_token_000000000000","token_once":true}"""
+        server.enqueue(jsonResponse(response))
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        val generated = runBlocking { api.createKey("Phone") }
+        assertEquals("key_phone", generated.id)
+        assertEquals("Phone", generated.name)
+        assertEquals("xg_generated_token_000000000000", generated.token)
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/keys", req.path)
+        assertEquals("Bearer xg_key", req.getHeader("Authorization"))
+        val body = Json.parseObject(req.body.readUtf8())!!
+        assertEquals("Phone", body.str("name"))
+        assertFalse(body.has("token"))
+
+        val custom = "xg_custom_token_0123456789abcdefghijklmnop"
+        server.enqueue(jsonResponse(response.replace("xg_generated_token_000000000000", custom)))
+        val created = runBlocking { api.createKey("Custom", custom) }
+        assertEquals(custom, created.token)
+        val customReq = server.takeRequest()
+        assertEquals("/api/keys", customReq.path)
+        val customBody = Json.parseObject(customReq.body.readUtf8())!!
+        assertEquals("Custom", customBody.str("name"))
+        assertEquals(custom, customBody.str("token"))
+
+        // Blank token is treated as omitted.
+        server.enqueue(jsonResponse(response))
+        runBlocking { api.createKey("Blank", "   ") }
+        val blankBody = Json.parseObject(server.takeRequest().body.readUtf8())!!
+        assertFalse(blankBody.has("token"))
+
+        // Missing response fields are invalid_response.
+        server.enqueue(jsonResponse("""{"revision":1,"key":{"id":"key_only_id"}}"""))
+        try {
+            runBlocking { api.createKey("Broken") }
+            fail("expected invalid_response")
+        } catch (e: HarnessError) {
+            assertEquals("invalid_response", e.code)
+        }
+    }
+
+    @Test
+    fun errorMetadataPreservesSourcePhaseStatusAndServerCode() {
+        server.enqueue(jsonResponse("""{"code":"unauthorized","message":"missing or invalid node API key"}""", 401))
+        try {
+            runBlocking { HarnessApi(origin(), "xg_bad", allowLoopbackHttp = true).getJson("/api/settings") }
+            fail("expected 401")
+        } catch (e: HarnessError) {
+            assertEquals(ErrorSource.NODE, e.source)
+            assertEquals(RequestPhase.BUSINESS, e.phase)
+            assertEquals(401, e.status)
+            assertEquals("unauthorized", e.code)
+            assertTrue(e.isNodeAuthRejected)
+            assertFalse(e.isNodeForbidden)
+        }
+
+        server.enqueue(jsonResponse("""{"code":"forbidden","message":"this credential cannot manage node keys"}""", 403))
+        try {
+            runBlocking { HarnessApi(origin(), "xg_key", allowLoopbackHttp = true).getJson("/api/node/keys") }
+            fail("expected 403")
+        } catch (e: HarnessError) {
+            assertEquals(ErrorSource.NODE, e.source)
+            assertEquals(403, e.status)
+            assertTrue(e.isNodeForbidden)
+            assertFalse(e.isNodeAuthRejected)
+        }
+
+        server.enqueue(jsonResponse("""{"code":"auth_unavailable","message":"node authentication is temporarily unavailable"}""", 503))
+        try {
+            runBlocking { HarnessApi(origin(), "xg_key", allowLoopbackHttp = true).fetchMeta() }
+            fail("expected 503")
+        } catch (e: HarnessError) {
+            assertEquals(503, e.status)
+            assertEquals("auth_unavailable", e.code)
+            assertEquals(RequestPhase.AUTH, e.phase)
+            assertFalse(e.isNodeAuthRejected)
+        }
+
+        // SSE stage and response body are preserved without reclassifying as a transport error.
+        server.enqueue(jsonResponse("""{"code":"unauthorized","message":"revoked"}""", 401))
+        val eventsApi = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        var sseStatus: String? = null
+        val job = eventsApi.subscribeEvents(
+            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
+            onStatus = { sseStatus = it },
+            onEvent = {},
+        )
+        val deadline = System.currentTimeMillis() + 3_000
+        while (sseStatus == null && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        job.cancel()
+        assertEquals("unauthorized", sseStatus)
+        // Drain the earlier three requests from the shared queue.
+        repeat(3) { server.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) }
+        val sseReq = server.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals("/api/events", sseReq.path)
+        assertEquals("Bearer xg_key", sseReq.getHeader("Authorization"))
+
+        // Network failure carries NETWORK source and never looks like a credential rejection.
+        val deadPort = java.net.ServerSocket(0).use { it.localPort }
+        try {
+            runBlocking { HarnessApi("http://127.0.0.1:$deadPort", "xg_key", allowLoopbackHttp = true).getJson("/api/meta") }
+            fail("expected network error")
+        } catch (e: HarnessError) {
+            assertTrue(e.network)
+            assertEquals(ErrorSource.NETWORK, e.source)
+            assertFalse(e.isNodeAuthRejected)
+            assertNull(e.status)
+        }
+    }
+
+    @Test
+    fun verifyTlsOnLoopbackHttpCapturesNoCertificateAndSendsNoKey() = runBlocking {
+        val result = HarnessApi.verifyTls(origin(), null, allowLoopbackHttp = true)
+        assertTrue(result.isSuccess)
+        assertNull(result.getOrNull())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun permission403IsNotAnAuthFailureAndHttp401IsNotRevocation() {
+        val from403 = HarnessError("forbidden", status = 403, code = "forbidden")
+        assertFalse(from403.isNodeAuthRejected)
+        assertTrue(from403.isNodeForbidden)
+        val from503 = HarnessError("unavailable", status = 503, code = "auth_unavailable", phase = RequestPhase.AUTH)
+        assertFalse(from503.isNodeAuthRejected)
+        val relay = HarnessError(
+            "relay ticket", status = null, code = "relay_ticket_failed",
+            source = ErrorSource.RELAY_TICKET, phase = RequestPhase.AUTH,
+            upstreamStatus = 401, upstreamCode = "session_expired",
+        )
+        assertFalse(relay.isNodeAuthRejected)
+        assertEquals(401, relay.upstreamStatus)
+        assertEquals("session_expired", relay.upstreamCode)
+        val direct401 = HarnessError("unauthorized", status = 401, code = "unauthorized")
+        assertTrue(direct401.isNodeAuthRejected)
     }
 
     @Test

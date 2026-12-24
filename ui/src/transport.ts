@@ -1339,16 +1339,22 @@ export const transport = {
     });
   },
 
-  async nodeCreateKey(name: string, context?: LocalNodeContext): Promise<NodeKeyCreateResponse> {
+  async nodeCreateKey(
+    name: string,
+    token?: string,
+    context?: LocalNodeContext,
+  ): Promise<NodeKeyCreateResponse> {
+    const customToken = token?.trim();
+    const body = customToken ? { name, token: customToken } : { name };
     if (context) {
       return localNodeRequest<NodeKeyCreateResponse>(context, "/api/node/keys", {
         method: "POST",
-        body: { name },
+        body,
       });
     }
     return requestJson<NodeKeyCreateResponse>("/api/node/keys", {
       method: "POST",
-      body: { name },
+      body,
       tokenOverride: this.managementToken(),
     });
   },

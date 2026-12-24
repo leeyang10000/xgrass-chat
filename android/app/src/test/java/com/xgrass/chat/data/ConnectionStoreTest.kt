@@ -15,6 +15,8 @@ class MemorySecureStore : SecureStore {
     private var manuals = emptyList<ManualNode>()
     private val certs = HashMap<String, String>()
     var saveLanFails = false
+    var saveLanFailuresRemaining = 0
+    var saveManualFails = false
 
     override fun getPref(key: String, default: String): String = prefs[key] ?: default
     override fun setPref(key: String, value: String) { prefs[key] = value }
@@ -33,19 +35,94 @@ class MemorySecureStore : SecureStore {
     }
     override fun deviceId(): String = "android-test-device"
     override fun lanBinding(harnessId: String): LanBinding? = bindings[harnessId]
-    override fun listLanBindings(): List<LanBinding> = bindings.values.toList()
+    override fun listLanBindings(): List<LanBinding> = bindings.values.map { it.normalized() }
+
+    private fun removeMigratedManualsLocked(binding: LanBinding) {
+        val keys = binding.allRoutes().map { it.key() }.toSet()
+        if (keys.isEmpty()) return
+        manuals = manuals.filterNot { manual ->
+            val key = routeKeyForOrigin(manual.origin)
+            key != null && key in keys
+        }
+    }
+
     override fun saveLanBinding(binding: LanBinding): Boolean {
         if (saveLanFails) return false
-        bindings[binding.harnessId] = binding
+        if (saveLanFailuresRemaining > 0) {
+            saveLanFailuresRemaining -= 1
+            return false
+        }
+        val normalized = binding.normalized()
+        bindings[normalized.harnessId] = normalized
+        // Mirror Android's single commit: migrated legacy manual copy disappears with the write.
+        removeMigratedManualsLocked(normalized)
         return true
     }
-    override fun markLanBindingInvalid(harnessId: String) {
-        val existing = bindings[harnessId] ?: return
-        bindings[harnessId] = existing.copy(token = null, needsReentry = true)
+
+    override fun saveLanBindingIfCurrent(
+        binding: LanBinding,
+        expectedToken: String?,
+        expectedVersion: Long?,
+        mustExist: Boolean,
+    ): Boolean {
+        val current = bindings[binding.harnessId]
+        if (mustExist) {
+            if (current == null) return false
+            if (expectedVersion != null && current.credentialVersion != expectedVersion) return false
+            if (expectedToken != null && current.token != expectedToken) return false
+        } else if (current != null) {
+            if (expectedVersion == null && expectedToken == null) return false
+            if (expectedVersion != null && current.credentialVersion != expectedVersion) return false
+            if (expectedToken != null && current.token != expectedToken) return false
+        }
+        return saveLanBinding(binding)
     }
-    override fun forgetLanBinding(harnessId: String) { bindings.remove(harnessId) }
-    override fun manualNodes(): List<ManualNode> = manuals
-    override fun saveManualNodes(nodes: List<ManualNode>) { manuals = nodes }
+
+    override fun markLanBindingInvalid(harnessId: String, expectedToken: String?, expectedVersion: Long?): Boolean {
+        val existing = bindings[harnessId] ?: return false
+        if (expectedVersion != null && existing.credentialVersion != expectedVersion) return false
+        if (expectedToken != null && existing.token != expectedToken) return false
+        if (existing.needsReentry) return true
+        // Keeps the encrypted credential record; only suspends automatic reuse.
+        bindings[harnessId] = existing.copy(
+            needsReentry = true,
+            credentialVersion = existing.credentialVersion + 1,
+        )
+        return true
+    }
+
+    override fun forgetLanBinding(harnessId: String): Boolean {
+        val existing = bindings.remove(harnessId)
+        if (existing != null) {
+            removeMigratedManualsLocked(existing)
+            existing.allRoutes().forEach { certs.remove(it.origin) }
+        }
+        return true
+    }
+
+    override fun manualNodes(): List<ManualNode> {
+        val keys = bindings.values.flatMap { it.allRoutes() }.map { it.key() }.toSet()
+        if (keys.isEmpty()) return manuals
+        return manuals.filterNot { manual ->
+            val key = routeKeyForOrigin(manual.origin)
+            key != null && key in keys
+        }
+    }
+
+    override fun saveManualNodes(nodes: List<ManualNode>): Boolean {
+        if (saveManualFails) return false
+        manuals = nodes
+        return true
+    }
+
+    /** Test-only helper to model a crash between writing the binding and removing the legacy copy. */
+    fun seedLegacyManualBesideBinding(manual: ManualNode, binding: LanBinding) {
+        bindings[binding.harnessId] = binding.normalized()
+        manuals = manuals + manual
+    }
+
+    fun rawLegacyManualCount(): Int = manuals.size
+
     override fun trustedCert(origin: String): String? = certs[origin]
     override fun setTrustedCert(origin: String, pem: String?) {
         if (pem.isNullOrBlank()) certs.remove(origin) else certs[origin] = pem
@@ -156,47 +233,229 @@ class ConnectionStoreTest {
     }
 
     @Test
-    fun firstWrongKeyIsNotSavedAnd401ClearsOnlyTheInvalidKey() {
+    fun firstWrongKeyIsNotSavedAnd401SuspendsOnlyMatchingCredential() {
         val store = MemorySecureStore()
         assertNull(store.lanBinding("h_1"))
-        store.markLanBindingInvalid("h_1")
+        assertFalse(store.markLanBindingInvalid("h_1"))
         assertNull(store.lanBinding("h_1"))
 
         val saved = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM", token = "xg_good")
         assertTrue(store.saveLanBinding(saved))
-        store.markLanBindingInvalid("h_1")
+        // Stale asynchronous result for another token/version must not invalidate the current key.
+        assertFalse(store.markLanBindingInvalid("h_1", expectedToken = "xg_old", expectedVersion = 1))
+        assertFalse(store.markLanBindingInvalid("h_1", expectedToken = "xg_good", expectedVersion = 99))
+        assertFalse(store.lanBinding("h_1")!!.needsReentry)
+
+        assertTrue(store.markLanBindingInvalid("h_1", expectedToken = "xg_good", expectedVersion = 1))
         val after401 = store.lanBinding("h_1")!!
         assertTrue(after401.needsReentry)
-        assertNull(after401.token)
+        // The encrypted record, device, routes and verified cert stay; only automatic reuse stops.
+        assertEquals("xg_good", after401.token)
+        assertEquals(2L, after401.credentialVersion)
         assertEquals("192.168.1.8", after401.host)
         assertEquals("PEM", after401.certPem)
+        assertEquals(listOf(3443), after401.allRoutes().map { it.port })
 
-        val next = after401.copy(token = "xg_new", needsReentry = false)
-        assertTrue(store.saveLanBinding(next))
+        val next = after401.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3443,
+            verifiedCertPem = "PEM", displayName = "书房电脑", newToken = "xg_new",
+        )
+        assertTrue(store.saveLanBindingIfCurrent(next, expectedToken = after401.token, expectedVersion = 2, mustExist = true))
         assertEquals("xg_new", store.lanBinding("h_1")?.token)
         assertFalse(store.lanBinding("h_1")!!.needsReentry)
+        assertEquals(3L, store.lanBinding("h_1")!!.credentialVersion)
     }
 
     @Test
-    fun hostPortOrTrustChangeDoesNotReuseTheSavedKey() {
-        val binding = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_secret")
-        assertTrue(binding.matchesTarget("192.168.1.8", 3443, "PEM-A"))
-        assertFalse(binding.matchesTarget("192.168.1.99", 3443, "PEM-A"))
-        assertFalse(binding.matchesTarget("192.168.1.8", 3444, "PEM-A"))
-        assertFalse(binding.matchesTarget("192.168.1.8", 3443, "PEM-B"))
-        assertFalse(binding.matchesTarget("192.168.1.8", 3443, null))
-        val json = LanBinding.fromJson(binding.toJson())
+    fun sameHostAndSameCertReusesSavedKeyAcrossPortChange() {
+        val binding = LanBinding(
+            "h_1", "书房电脑", "192.168.1.8", 3443,
+            certPem = "PEM-A", token = "xg_secret", scheme = "https",
+        )
+        // Port is not part of the trusted identity; same host + same cert may reuse the key.
+        assertTrue(binding.canReuseKeyOn("192.168.1.8", "PEM-A"))
+        assertTrue(binding.hasTrustedIdentityFor("192.168.1.8"))
+        val moved = binding.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3444,
+            verifiedCertPem = "PEM-A", displayName = "书房电脑",
+        )
+        assertEquals(3444, moved.port)
+        assertEquals("xg_secret", moved.token)
+        assertEquals(1L, moved.credentialVersion)
+        assertTrue(moved.allRoutes().any { it.port == 3444 })
+        assertTrue(moved.allRoutes().any { it.port == 3443 })
+        // New port is now the primary/verified route; forgetting removes route refs but no token copy exists.
+        val json = LanBinding.fromJson(moved.toJson())
         assertEquals("xg_secret", json.token)
         assertEquals("h_1", json.harnessId)
+        assertEquals(2, json.allRoutes().size)
     }
 
     @Test
-    fun saveFailureIsReportedWithoutClearingTheLiveBindingAttempt() {
+    fun hostOrCertificateChangeDoesNotSilentlyReuseSavedKey() {
+        val binding = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_secret")
+        // Host change never reuses the key silently, even with a matching cert string.
+        assertFalse(binding.canReuseKeyOn("192.168.1.99", "PEM-A"))
+        assertFalse(binding.hasTrustedIdentityFor("192.168.1.99"))
+        // Certificate change (e.g. via a fresh address cache) must not reuse the key.
+        assertFalse(binding.canReuseKeyOn("192.168.1.8", "PEM-B"))
+        assertFalse(binding.canReuseKeyOn("192.168.1.8", null))
+        // Missing binding certificate needs confirmation.
+        val unboundCert = binding.copy(certPem = null, certHost = null)
+        assertFalse(unboundCert.canReuseKeyOn("192.168.1.8", null))
+        assertFalse(unboundCert.hasTrustedIdentityFor("192.168.1.8"))
+        // Suspended credential is never auto-reused.
+        val suspended = binding.copy(needsReentry = true)
+        assertFalse(suspended.canReuseKeyOn("192.168.1.8", "PEM-A"))
+    }
+
+    @Test
+    fun legacyLanBindingJsonDecodesWithDefaultsAndRoutes() {
+        val legacy = Json.parseObject(
+            """{"harnessId":"h_1","name":"书房电脑","host":"192.168.1.8","port":3443,"certPem":"PEM-A","token":"xg_old","needsReentry":false}""",
+        )!!
+        val decoded = LanBinding.fromJson(legacy)
+        assertEquals("h_1", decoded.harnessId)
+        assertEquals("xg_old", decoded.token)
+        assertEquals("PEM-A", decoded.certPem)
+        assertEquals("https", decoded.scheme)
+        assertEquals(1L, decoded.credentialVersion)
+        assertEquals("192.168.1.8", decoded.effectiveCertHost)
+        assertEquals(listOf(3443), decoded.allRoutes().map { it.port })
+        val invalidLegacy = LanBinding.fromJson(
+            Json.parseObject(
+                """{"harnessId":"h_2","name":"旧失效","host":"192.168.1.9","port":3443,"certPem":"PEM-B","token":null,"needsReentry":true}""",
+            )!!,
+        )
+        assertTrue(invalidLegacy.needsReentry)
+        assertFalse(invalidLegacy.isUsableCredential)
+    }
+
+    @Test
+    fun sameHarnessSameKeyMergesRoutesAndKeepsCustomNameWithoutDuplicates() {
         val store = MemorySecureStore()
+        val existing = LanBinding(
+            "h_1", "我的书房电脑", "192.168.1.8", 3443,
+            certPem = "PEM-A", token = "xg_same", certHost = "192.168.1.8",
+        )
+        assertTrue(store.saveLanBinding(existing))
+        val discoveredName = "Xgrass Node"
+        val updated = existing.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3444,
+            verifiedCertPem = "PEM-A", displayName = "Xgrass Node",
+            newToken = "xg_same",
+        )
+        assertTrue(store.saveLanBinding(updated))
+        // Repeating the same merge is idempotent; custom name and single list row stay.
+        val repeated = store.lanBinding("h_1")!!.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3444,
+            verifiedCertPem = "PEM-A", displayName = "Xgrass Node",
+            newToken = "xg_same",
+        )
+        assertTrue(store.saveLanBinding(repeated))
+        val bindings = store.listLanBindings()
+        assertEquals(1, bindings.size)
+        assertEquals("我的书房电脑", bindings.single().name)
+        assertEquals("xg_same", bindings.single().token)
+        assertEquals(2, bindings.single().allRoutes().map { it.port }.distinct().size)
+    }
+
+    @Test
+    fun differentKeyForSameHarnessKeepsOriginalBindingAndConditionalSaveRejectsStaleWriter() {
+        val store = MemorySecureStore()
+        val original = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_old")
+        assertTrue(store.saveLanBinding(original))
+        val staleReplacement = original.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3443,
+            verifiedCertPem = "PEM-A", displayName = "书房电脑", newToken = "xg_new",
+        )
+        assertEquals(2L, staleReplacement.credentialVersion)
+        // Someone else replaces the key in between.
+        val latest = original.copy(token = "xg_latest", credentialVersion = 2)
+        assertTrue(store.saveLanBindingIfCurrent(latest, expectedToken = "xg_old", expectedVersion = 1, mustExist = true))
+        // Stale writer cannot overwrite the newer key.
+        assertFalse(store.saveLanBindingIfCurrent(staleReplacement, expectedToken = "xg_old", expectedVersion = 1, mustExist = true))
+        assertEquals("xg_latest", store.lanBinding("h_1")?.token)
+        assertEquals(2L, store.lanBinding("h_1")?.credentialVersion)
+    }
+
+    @Test
+    fun legacyManualMigratesAfterSuccessIsIdempotentAndSurvivesInterruptedCleanup() {
+        val store = MemorySecureStore()
+        val legacy = ManualNode("m1", "旧手填", "https://192.168.1.8:3443", "xg_manual")
+        assertTrue(store.saveManualNodes(listOf(legacy)))
+        assertEquals(1, store.manualNodes().size)
+
+        val migrated = LanBinding(
+            "h_1", "旧手填", "192.168.1.8", 3443, certPem = "PEM", token = "xg_manual",
+        ).withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3443,
+            verifiedCertPem = "PEM", displayName = "旧手填",
+            newToken = "xg_manual", asManualRoute = true,
+        )
+        assertTrue(store.saveLanBinding(migrated))
+        // Migrated legacy copy disappears atomically; no duplicate row even if save is repeated.
+        assertEquals(0, store.manualNodes().size)
+        assertEquals(0, store.rawLegacyManualCount())
+        assertTrue(store.saveLanBinding(migrated))
+        assertEquals(1, store.listLanBindings().size)
+        assertEquals(1, store.listLanBindings().single().allRoutes().size)
+
+        // Model an interrupted migration: binding exists AND legacy copy still exists.
+        val store2 = MemorySecureStore()
+        val legacy2 = ManualNode("m2", "旧手填", "https://192.168.1.9:3443", "xg_manual")
+        assertTrue(store2.saveManualNodes(listOf(legacy2)))
+        store2.seedLegacyManualBesideBinding(legacy2, migrated.copy(harnessId = "h_2", host = "192.168.1.9", certHost = "192.168.1.9", routes = listOf(NodeRoute("https", "192.168.1.9", 3443, true))))
+        // List hides orphan legacy copy (no duplicate), and repeating migration commits cleanup.
+        assertEquals(0, store2.manualNodes().size)
+        assertTrue(store2.saveLanBinding(store2.lanBinding("h_2")!!))
+        assertEquals(0, store2.rawLegacyManualCount())
+    }
+
+    @Test
+    fun saveFailureKeepsOldBindingAndReportsFailureWithoutDeletingIt() {
+        val store = MemorySecureStore()
+        val original = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_old")
+        assertTrue(store.saveLanBinding(original))
         store.saveLanFails = true
-        val binding = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, token = "xg_key")
-        assertFalse(store.saveLanBinding(binding))
+        val replacement = original.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3444,
+            verifiedCertPem = "PEM-A", displayName = "书房电脑", newToken = "xg_new",
+        )
+        assertFalse(store.saveLanBindingIfCurrent(replacement, expectedToken = "xg_old", expectedVersion = 1, mustExist = true))
+        // Old record is intact; session could connect but UI reports "未能记住".
+        assertEquals("xg_old", store.lanBinding("h_1")?.token)
+        assertEquals(3443, store.lanBinding("h_1")?.port)
+        store.saveLanFails = false
+        assertTrue(store.saveLanBindingIfCurrent(replacement, expectedToken = "xg_old", expectedVersion = 1, mustExist = true))
+        assertEquals("xg_new", store.lanBinding("h_1")?.token)
+        assertEquals(3444, store.lanBinding("h_1")?.port)
+    }
+
+    @Test
+    fun forgetDeviceRemovesBothEntryAssociationsAndMigratedManualCopyButKeepsAccount() {
+        val store = MemorySecureStore()
+        store.setAccount("xs_account", "https://server.example", """{"id":"u1"}""")
+        val binding = LanBinding("h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_key")
+            .withVerifiedRoute(
+                scheme = "https", host = "192.168.1.10", port = 3444,
+                verifiedCertPem = "PEM-A", displayName = "书房电脑",
+                newToken = "xg_key", asManualRoute = true,
+            )
+        assertTrue(store.saveLanBinding(binding))
+        store.seedLegacyManualBesideBinding(
+            ManualNode("m-old", "旧手填", "https://192.168.1.10:3444", "xg_key"),
+            binding,
+        )
+        assertTrue(store.forgetLanBinding("h_1"))
         assertNull(store.lanBinding("h_1"))
+        assertTrue(store.listLanBindings().isEmpty())
+        assertEquals(0, store.rawLegacyManualCount())
+        // Account credentials are untouched.
+        assertEquals("xs_account", store.getAccountToken())
+        // Simulates restart: persistence maps still empty.
+        assertNull(store.lanBinding("h_1"))
+        assertTrue(store.listLanBindings().isEmpty())
     }
 
     @Test

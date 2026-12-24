@@ -1111,20 +1111,20 @@ private fun OtherConnectionsScreen(
             scheme = view.scheme, skipIdentityCheck = view.skipIdentityCheck,
         )
         when {
-            binding == null || binding.token.isNullOrBlank() -> {
-                val hint = if (binding?.needsReentry == true) "API Key 无效或已撤销，请重新输入" else null
+            binding == null || binding.token.isNullOrBlank() || binding.needsReentry -> {
+                val hint = if (binding?.needsReentry == true) "API Key 需要重新输入；已保留设备与路由" else null
                 lanDialog = LanDialogState(
                     target = target.copy(isChange = binding != null && !binding.needsReentry && view.mismatch),
                     remember = true,
                     hint = hint,
-                    error = if (binding?.needsReentry == true) "API Key 无效或已撤销，请重新输入" else null,
+                    error = if (binding?.needsReentry == true) "API Key 需要重新输入" else null,
                 )
             }
-            view.mismatch || !binding.matchesTarget(view.host, view.port, binding.certPem) -> {
+            view.mismatch || !binding.hasTrustedIdentityFor(view.host) -> {
                 lanDialog = LanDialogState(
                     target = target.copy(isChange = true),
                     remember = true,
-                    hint = "主机、端口或信任关系已变化，请重新确认并输入 API Key",
+                    hint = "主机或信任关系已变化，请重新确认并输入 API Key",
                 )
             }
             else -> {
@@ -1207,7 +1207,13 @@ private fun OtherConnectionsScreen(
             val host = live?.host?.takeIf { it.isNotBlank() } ?: binding?.host.orEmpty()
             val port = live?.port?.takeIf { it > 0 } ?: binding?.port ?: 443
             val current = session?.source == "lan" && (session?.bindingHarnessId == id || session?.harnessId == id)
-            val mismatch = binding != null && live != null && live.present && !binding.matchesTarget(live.host, live.port, binding.certPem)
+            // Same host + pinned certificate may reuse the key across ports; a
+            // different host, missing pin or conflict requires explicit confirmation.
+            val mismatch = binding != null && live != null && live.present && (
+                !live.host.equals(binding.host, ignoreCase = true) ||
+                    !binding.hasTrustedIdentityFor(live.host) ||
+                    binding.needsReentry
+                )
             LanRowView(
                 id = id,
                 name = live?.name?.takeIf { it.isNotBlank() } ?: binding?.name ?: "Xgrass Node",
@@ -1398,7 +1404,14 @@ private fun OtherConnectionsScreen(
     // --------------------------------------------------------------- Dialogs
     lanDialog?.let { dialog ->
         val live = discovery.rows.firstOrNull { it.harnessId == dialog.target.harnessId }
-        val available = live != null && live.present && !live.conflict
+        val saved = bindings.firstOrNull { it.harnessId == dialog.target.harnessId }
+        val savedTargetUsable = saved != null && live?.conflict != true && (
+            saved.host.equals(dialog.target.host, ignoreCase = true) &&
+                saved.hasTrustedIdentityFor(dialog.target.host)
+            )
+        // Remembered devices may use their last verified address when discovery is
+        // silent; conflicts still pause submission. New devices require a live row.
+        val available = live?.conflict != true && (live?.present == true || savedTargetUsable)
         LanKeyDialog(
             dialog = dialog,
             available = available,
@@ -1516,7 +1529,7 @@ private fun OtherConnectionsScreen(
     forgotTarget?.let { binding ->
         ConfirmDialog(
             title = "忘记「${binding.name}」？",
-            text = "将删除本机保存的局域网绑定与 API Key。如果正在使用此设备会断开连接；不会撤销节点 Key，也不影响手填直连与 Server 账号。",
+            text = "将删除本机保存的该设备局域网与手填直连关联及 API Key。如果正在使用此设备会断开连接；不会撤销节点 Key，不影响账号设备与 Server 账号。",
             confirmLabel = "忘记此设备",
             danger = true,
             onConfirm = {
@@ -1612,13 +1625,13 @@ private fun LanDeviceRow(
     when {
         row.current -> { statusText = "已连接"; statusColor = c.brand }
         connectingLabel != null -> { statusText = connectingLabel; statusColor = c.blue }
-        row.conflict -> { statusText = "身份异常"; statusColor = c.danger }
-        binding?.needsReentry == true -> { statusText = "需重新输入"; statusColor = c.warn }
-        binding != null && (row.mismatch || !binding.matchesTarget(row.host, row.port, binding.certPem)) -> { statusText = "需重新确认"; statusColor = c.warn }
-        binding?.token != null && row.present -> { statusText = "已记住"; statusColor = c.muted }
-        binding?.token != null && !row.present -> { statusText = "未发现 · 已记住"; statusColor = c.muted }
+        row.conflict -> { statusText = "身份冲突（同一软件号出现在其他主机）"; statusColor = c.danger }
+        binding?.needsReentry == true -> { statusText = "需重新输入 API Key"; statusColor = c.warn }
+        binding != null && (row.mismatch || !binding.hasTrustedIdentityFor(row.host)) -> { statusText = "待确认信任"; statusColor = c.warn }
+        binding?.token != null && row.present -> { statusText = "已记住 · 可连接"; statusColor = c.muted }
+        binding?.token != null && !row.present -> { statusText = "离线 · 已记住"; statusColor = c.muted }
         row.present -> { statusText = "连接"; statusColor = c.blue }
-        else -> { statusText = "未发现"; statusColor = c.muted }
+        else -> { statusText = "离线"; statusColor = c.muted }
     }
     val hasMenu = binding != null
     Row(
@@ -1633,17 +1646,11 @@ private fun LanDeviceRow(
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                row.name,
+                "${row.name} · …${row.id.takeLast(6)}",
                 style = MaterialTheme.typography.bodyLarge,
                 color = if (row.present || binding != null || row.current) c.text else c.muted,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (row.host.isNotEmpty()) {
-                Text(
-                    "${row.host.removePrefix("https://")}:${row.port}",
-                    color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (row.current) {
@@ -1699,10 +1706,9 @@ private fun LanKeyDialog(
     val c = LocalXColors.current
     val existing = dialog.target.isChange
     val title = when {
-        existing && dialog.hint?.contains("更换") != true && dialog.hint?.contains("新的") != true -> "重新连接「${dialog.target.name}」"
-        dialog.target.isChange && dialog.hint?.contains("新的") == true -> "更换「${dialog.target.name}」的 API Key"
-        dialog.target.isChange -> "重新确认「${dialog.target.name}」"
-        dialog.hint?.contains("无效") == true || dialog.hint?.contains("撤销") == true -> "重新连接「${dialog.target.name}」"
+        dialog.hint?.contains("更换") == true || dialog.hint?.contains("新的") == true -> "更换「${dialog.target.name}」的 API Key"
+        existing -> "确认「${dialog.target.name}」"
+        dialog.hint?.contains("重新输入") == true || dialog.hint?.contains("拒绝") == true -> "重新输入「${dialog.target.name}」的 API Key"
         else -> "连接「${dialog.target.name}」"
     }
     XDialog(title = title, onDismiss = { if (!dialog.busy) onCancel() }) {
@@ -1751,7 +1757,7 @@ private fun LanKeyDialog(
             Spacer(Modifier.width(8.dp))
             Text("记住此设备", style = MaterialTheme.typography.bodyMedium, color = c.text)
             Spacer(Modifier.width(6.dp))
-            Text("（使用 Android Keystore 加密保存）", color = c.tertiary, fontSize = 11.sp)
+            Text("（取消只用于本次连接，不会覆盖已保存的 Key）", color = c.tertiary, fontSize = 11.sp)
         }
         Spacer(Modifier.height(14.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

@@ -31,8 +31,13 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
             }
             return result
         } catch (e: HarnessError) {
-            if (e.status == 401 || e.status == 403) {
-                if (nodeManager.isCurrent(gen)) nodeManager.reportAuthFailure(gen, e.status)
+            if (e.isNodeAuthRejected && nodeManager.isCurrent(gen)) {
+                nodeManager.reportAuthFailure(
+                    gen, 401,
+                    source = e.source, phase = e.phase,
+                    upstreamStatus = e.upstreamStatus, upstreamCode = e.upstreamCode,
+                    code = e.code, message = e.message,
+                )
             }
             throw e
         }

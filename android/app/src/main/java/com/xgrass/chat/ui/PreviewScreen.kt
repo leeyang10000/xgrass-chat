@@ -353,7 +353,7 @@ fun PreviewScreen(
 private fun describePreviewError(e: Throwable): String = when (e) {
     is HarnessError -> when {
         e.status == 404 -> "文件已删除或不存在（404）"
-        e.status == 401 -> "节点凭据无效或已撤销（401）"
+        e.status == 401 -> "节点凭据被拒绝（401），请重新鉴权"
         e.status == 403 -> "权限不足（403）"
         e.code == "unsupported_archive" -> "此压缩格式暂不支持列出内容"
         e.code == "encrypted_archive" -> "压缩包已加密，无法列出目录"

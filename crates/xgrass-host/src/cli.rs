@@ -67,7 +67,7 @@ fn parse_serve_options(args: &[String]) -> HostOptions {
 fn print_help() {
     println!(
         "xgrass-harness [serve] [--port N] [--bind IP[:PORT]] [--lan] [--tls-cert PEM] [--tls-key PEM] [--ui-dir DIR] [--ensure-key] [--pipe-shutdown]\n\
-xgrass-harness keys list|create --name NAME|rename ID --name NAME|revoke ID|copy [--id ID]\n\
+xgrass-harness keys list|create --name NAME [--token TOKEN]|rename ID --name NAME|revoke ID|copy [--id ID]\n\
 xgrass-harness enroll --server-url URL --code CODE [--name NAME]\n\
 xgrass-harness login server --url URL --email EMAIL [--password PASS] [--name NAME]\n\
 xgrass-harness status"
@@ -95,17 +95,20 @@ fn cli_keys(args: &[String]) -> ! {
             .map(|(revision, keys)| serde_json::json!({ "revision": revision, "keys": keys })),
         "create" => {
             let mut name = None;
+            let mut token = None;
             let mut index = 1;
             while index < args.len() {
                 if args[index] == "--name" {
                     name = Some(value_after(args, &mut index, "--name"));
+                } else if args[index] == "--token" {
+                    token = Some(value_after(args, &mut index, "--token"));
                 } else {
                     exit_error(format!("unknown argument: {}", args[index]));
                 }
                 index += 1;
             }
             let name = name.unwrap_or_else(|| exit_error("keys create requires --name NAME"));
-            store.create_key(&name).map(|created| {
+            store.create_key(&name, token.as_deref()).map(|created| {
                 serde_json::json!({
                     "revision": created.revision,
                     "key": created.meta,

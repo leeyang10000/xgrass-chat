@@ -1,5 +1,9 @@
 package com.xgrass.chat.data
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -7,6 +11,8 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -59,8 +65,7 @@ class ConnectionControllerTest {
     private fun json(body: String): MockResponse =
         MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json").setBody(body)
 
-    private fun controller(): ConnectionController {
-        val store = MemorySecureStore()
+    private fun controllerWithStore(store: MemorySecureStore): ConnectionController {
         store.setPref("server_url_debug", "http://127.0.0.1:${server.port}")
         val manager = NodeSessionManager()
         val preview = PreviewRepository(File(tempDir, "preview"), store, manager)
@@ -68,6 +73,8 @@ class ConnectionControllerTest {
         controller.pollIntervalMs = 80L
         return controller
     }
+
+    private fun controller(): ConnectionController = controllerWithStore(MemorySecureStore())
 
     private fun waitUntil(timeoutMs: Long, message: String, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -106,6 +113,344 @@ class ConnectionControllerTest {
             assertEquals(keysAfter, count("/v1/keys"))
             assertEquals(healthAfter, count("/health"))
             assertNull(controller.account.value.serverReachable)
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    private fun useDispatcher(handler: (RecordedRequest) -> MockResponse) {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                paths.add(path)
+                if (path == "/health") healthAuth.add(request.getHeader("Authorization"))
+                return handler(request)
+            }
+        }
+    }
+
+    @Test
+    fun sameHostPortChangeReusesSavedKeyAndUpdatesVerifiedRoute() {
+        val store = MemorySecureStore()
+        val oldPort = server.port + 1000
+        val binding = LanBinding(
+            "h_1", "书房电脑", "127.0.0.1", oldPort,
+            certPem = "PEM-A", token = "xg_reuse", scheme = "http",
+        )
+        store.saveLanBinding(binding)
+        useDispatcher { req ->
+            if (req.path == "/api/meta") json(resourceMeta("h_1"))
+            else MockResponse().setResponseCode(404)
+        }
+        val controller = controllerWithStore(store)
+        try {
+            val outcome = runBlocking {
+                controller.connectLanRow(
+                    LanRow("h_1", "书房电脑", "1.0", "127.0.0.1", server.port, scheme = "http"),
+                )
+            }
+            assertTrue(outcome is ConnectOutcome.Success)
+            val req = server.takeRequest()
+            assertEquals("/api/meta", req.path)
+            assertEquals("Bearer xg_reuse", req.getHeader("Authorization"))
+            val moved = store.lanBinding("h_1")!!
+            assertEquals(server.port, moved.port)
+            assertEquals("xg_reuse", moved.token)
+            assertEquals(1, moved.allRoutes().count { it.port == server.port })
+            assertEquals(1L, moved.credentialVersion)
+            assertNull(controller.lanReauth.value)
+            assertNotNull(controller.nodeManager.current())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun savedKeyExplicit401SuspendsCredentialKeepsDeviceAndOldKeyAfterChangeFailure() {
+        val store = MemorySecureStore()
+        val binding = LanBinding(
+            "h_1", "书房电脑", "127.0.0.1", server.port,
+            certPem = "PEM-A", token = "xg_valid", scheme = "http",
+        )
+        store.saveLanBinding(binding)
+        useDispatcher { req ->
+            when (req.path) {
+                "/api/meta" -> json("""{"code":"unauthorized","message":"missing or invalid node API key"}""", 401)
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val controller = controllerWithStore(store)
+        try {
+            // Reusing saved credential: 401 from probe suspends only that credential; record/device/routes stay.
+            val reuse = runBlocking {
+                controller.connectLanRow(
+                    LanRow("h_1", "书房电脑", "1.0", "127.0.0.1", server.port, scheme = "http"),
+                )
+            }
+            assertTrue("reuse=$reuse serverReqs=${server.requestCount}", reuse is ConnectOutcome.NeedKey)
+            val suspended = store.lanBinding("h_1")!!
+            assertTrue(suspended.needsReentry)
+            assertEquals("xg_valid", suspended.token)
+            assertEquals(server.port, suspended.port)
+            assertEquals("PEM-A", suspended.certPem)
+            assertEquals(2L, suspended.credentialVersion)
+            val reauth = controller.lanReauth.value
+            assertNotNull(reauth)
+            assertEquals("h_1", reauth!!.harnessId)
+            assertTrue(reauth.message.contains("拒绝"))
+            controller.clearLanReauth()
+            server.takeRequest()
+
+            // A different input key (key change) rejected with 401 must not modify the saved binding.
+            val beforeChange = store.lanBinding("h_1")!!
+            store.saveLanBinding(beforeChange.copy(needsReentry = false))
+            val stable = store.lanBinding("h_1")!!
+            val change = runBlocking {
+                controller.connectLanWithKey(
+                    LanConnectTarget("h_1", "书房电脑", "127.0.0.1", server.port, isChange = true, scheme = "http"),
+                    "xg_wrong_new",
+                    remember = true,
+                )
+            }
+            assertTrue(change is ConnectOutcome.NeedKey)
+            val afterChange = store.lanBinding("h_1")!!
+            assertEquals("xg_valid", afterChange.token)
+            assertFalse(afterChange.needsReentry)
+            assertEquals(stable.credentialVersion, afterChange.credentialVersion)
+            assertNull(controller.lanReauth.value)
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun hostOrTrustChangeNeverSendsKeyAndLeavesBindingUntouched() {
+        val store = MemorySecureStore()
+        val binding = LanBinding(
+            "h_1", "书房电脑", "192.168.1.8", 3443,
+            certPem = "PEM-A", token = "xg_saved",
+        )
+        store.saveLanBinding(binding)
+        val controller = controllerWithStore(store)
+        try {
+            val outcome = runBlocking {
+                controller.connectLanWithKey(
+                    LanConnectTarget("h_1", "书房电脑", "127.0.0.1", server.port, isChange = false, scheme = "http"),
+                    "xg_saved",
+                    remember = true,
+                )
+            }
+            assertTrue(outcome is ConnectOutcome.Error)
+            assertEquals(0, server.requestCount)
+            val unchanged = store.lanBinding("h_1")!!
+            assertEquals("192.168.1.8", unchanged.host)
+            assertEquals("xg_saved", unchanged.token)
+            assertEquals("PEM-A", unchanged.certPem)
+            assertNull(controller.nodeManager.current())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun forgettingDuringVerificationAbortsWithoutRevivingDevice() {
+        val store = MemorySecureStore()
+        val binding = LanBinding(
+            "h_1", "书房电脑", "127.0.0.1", server.port,
+            certPem = "PEM-A", token = "xg_valid", scheme = "http",
+        )
+        store.saveLanBinding(binding)
+        val arrived = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        useDispatcher { req ->
+            if (req.path == "/api/meta") {
+                arrived.countDown()
+                release.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                json(resourceMeta("h_1"))
+            } else MockResponse().setResponseCode(404)
+        }
+        val controller = controllerWithStore(store)
+        try {
+            var outcome: ConnectOutcome? = null
+            val job = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                outcome = controller.connectLanRow(
+                    LanRow("h_1", "书房电脑", "1.0", "127.0.0.1", server.port, scheme = "http"),
+                )
+            }
+            assertTrue("transport not reached paths=$paths", arrived.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            controller.forgetLanDevice("h_1")
+            release.countDown()
+            runBlocking { job.join() }
+            assertTrue(outcome is ConnectOutcome.Error)
+            assertTrue((outcome as ConnectOutcome.Error).message.contains("忘记"))
+            assertNull(store.lanBinding("h_1"))
+            assertNull(controller.nodeManager.current())
+            assertTrue(controller.lanBindings.value.isEmpty())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun accountRejectedPreservesLocalBindingAndStaleFailureDoesNotOverwriteNewKey() {
+        val store = MemorySecureStore()
+        val binding = LanBinding(
+            "h_1", "书房电脑", "192.168.1.8", 3443,
+            certPem = "PEM-A", token = "xg_old", credentialVersion = 1,
+        )
+        store.saveLanBinding(binding)
+        val controller = controllerWithStore(store)
+        try {
+            val manager = controller.nodeManager
+            val session = manager.switchTo(
+                harnessId = "h_1", label = "书房电脑", origin = "http://127.0.0.1:${server.port}",
+                token = "xg_old", source = "lan", meta = NodeMeta("h_1", 1, emptyMap()),
+                trustedCertPem = "PEM-A", bindingHarnessId = "h_1", credentialVersion = 1L,
+            )
+            // Key was replaced concurrently (version 2). Old session's confirmed 401 must not touch it.
+            val newKey = binding.withVerifiedRoute(
+                scheme = "https", host = "192.168.1.8", port = 3443,
+                verifiedCertPem = "PEM-A", displayName = "书房电脑", newToken = "xg_new",
+            )
+            assertTrue(newKey.credentialVersion == 2L)
+            assertTrue(store.saveLanBindingIfCurrent(newKey, expectedToken = "xg_old", expectedVersion = 1, mustExist = true))
+
+            controller.handleNodeAuthFailure(
+                session,
+                NodeAuthFailure(401, confirmed = true, source = ErrorSource.NODE, phase = RequestPhase.SSE),
+            )
+            Thread.sleep(250)
+            val preserved = store.lanBinding("h_1")!!
+            assertEquals("xg_new", preserved.token)
+            assertFalse(preserved.needsReentry)
+            assertEquals(2L, preserved.credentialVersion)
+            assertNull(controller.lanReauth.value)
+
+            // Forgetting during old session failure also prevents resurrecting/invalidating anything.
+            val session2 = manager.switchTo(
+                harnessId = "h_1", label = "书房电脑", origin = "http://127.0.0.1:${server.port}",
+                token = "xg_new", source = "lan", meta = NodeMeta("h_1", 1, emptyMap()),
+                trustedCertPem = "PEM-A", bindingHarnessId = "h_1", credentialVersion = 2L,
+            )
+            controller.forgetLanDevice("h_1")
+            controller.handleNodeAuthFailure(
+                session2,
+                NodeAuthFailure(401, confirmed = true, source = ErrorSource.NODE, phase = RequestPhase.SSE),
+            )
+            Thread.sleep(250)
+            assertNull(store.lanBinding("h_1"))
+            assertNull(controller.lanReauth.value)
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun unconfirmedAuthNotificationKeepsSessionAndSavedKey() {
+        val store = MemorySecureStore()
+        val binding = LanBinding(
+            "h_1", "书房电脑", "192.168.1.8", 3443, certPem = "PEM-A", token = "xg_key",
+        )
+        store.saveLanBinding(binding)
+        val controller = controllerWithStore(store)
+        try {
+            val session = controller.nodeManager.switchTo(
+                harnessId = "h_1", label = "书房电脑", origin = "http://127.0.0.1:${server.port}",
+                token = "xg_key", source = "lan", meta = NodeMeta("h_1", 1, emptyMap()),
+                trustedCertPem = "PEM-A", bindingHarnessId = "h_1", credentialVersion = 1L,
+            )
+            controller.handleNodeAuthFailure(
+                session,
+                NodeAuthFailure(
+                    401, confirmed = false, source = ErrorSource.NODE, phase = RequestPhase.BUSINESS,
+                    upstreamStatus = 503, upstreamCode = "auth_unavailable",
+                ),
+            )
+            waitUntil(2_000, "expected non-destructive error") {
+                controller.connection.value.error?.isNotBlank() == true
+            }
+            val preserved = store.lanBinding("h_1")!!
+            assertEquals("xg_key", preserved.token)
+            assertFalse(preserved.needsReentry)
+            assertEquals(1L, preserved.credentialVersion)
+            assertNotNull(controller.nodeManager.current())
+            assertTrue(controller.nodeManager.isCurrent(session.generation))
+            assertNotNull(controller.connection.value.error)
+            assertNull(controller.lanReauth.value)
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    private fun json(body: String, code: Int = 200): MockResponse =
+        MockResponse().setResponseCode(code).setHeader("Content-Type", "application/json").setBody(body)
+
+    private fun resourceMeta(harnessId: String): String =
+        """{"harness_id":"$harnessId","protocol_version":1,"capabilities":{}}"""
+
+    @Test
+    fun rememberFalseConnectsWithoutSavingOrOverwritingKey() {
+        val store = MemorySecureStore()
+        useDispatcher { req ->
+            if (req.path == "/api/meta") json(resourceMeta("h_1"))
+            else MockResponse().setResponseCode(404)
+        }
+        val controller = controllerWithStore(store)
+        try {
+            val first = runBlocking {
+                controller.connectLanWithKey(
+                    LanConnectTarget("h_1", "书房电脑", "127.0.0.1", server.port, scheme = "http"),
+                    "xg_once",
+                    remember = false,
+                )
+            }
+            assertTrue("first=$first", first is ConnectOutcome.Success)
+            assertNull(store.lanBinding("h_1"))
+            assertNotNull(controller.nodeManager.current())
+
+            val saved = LanBinding(
+                "h_1", "书房电脑", "127.0.0.1", server.port,
+                certPem = "PEM-A", token = "xg_saved", scheme = "http",
+            )
+            assertTrue(store.saveLanBinding(saved))
+            val reuse = runBlocking {
+                controller.connectLanWithKey(
+                    LanConnectTarget("h_1", "书房电脑", "127.0.0.1", server.port, scheme = "http"),
+                    "xg_saved",
+                    remember = false,
+                )
+            }
+            assertTrue("reuse=$reuse", reuse is ConnectOutcome.Success)
+            val still = store.lanBinding("h_1")!!
+            assertEquals("xg_saved", still.token)
+            assertEquals(1L, still.credentialVersion)
+            assertFalse(still.needsReentry)
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun successfulManualConnectMigratesLegacyRecordOntoHarnessId() {
+        val store = MemorySecureStore()
+        val origin = "http://127.0.0.1:${server.port}"
+        assertTrue(store.saveManualNodes(listOf(ManualNode("m1", "旧手填", origin, "xg_manual"))))
+        useDispatcher { req ->
+            if (req.path == "/api/meta") json(resourceMeta("h_manual"))
+            else MockResponse().setResponseCode(404)
+        }
+        val controller = controllerWithStore(store)
+        try {
+            val outcome = runBlocking {
+                controller.connectManual("旧手填", origin, "xg_manual", existingId = "m1")
+            }
+            assertTrue("outcome=$outcome", outcome is ConnectOutcome.Success)
+            val binding = store.lanBinding("h_manual")!!
+            assertEquals("xg_manual", binding.token)
+            assertEquals("旧手填", binding.name)
+            assertTrue(binding.allRoutes().any { it.manual && it.port == server.port })
+            assertTrue(store.manualNodes().isEmpty())
+            assertEquals("h_manual", controller.nodeManager.current()?.harnessId)
         } finally {
             controller.shutdownForTest()
         }

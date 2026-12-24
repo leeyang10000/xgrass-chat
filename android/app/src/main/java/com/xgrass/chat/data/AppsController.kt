@@ -159,8 +159,8 @@ class AppsController(
                 throw e
             } catch (e: HarnessError) {
                 if (!isCurrentGeneration(generation)) return@launch
-                if (e.status == 401 || e.status == 403) {
-                    nodeManager.reportAuthFailure(generation, e.status)
+                if (e.isNodeAuthRejected) {
+                    nodeManager.reportAuthFailure(generation, e)
                     return@launch
                 }
                 synchronized(stateLock) {
@@ -237,8 +237,8 @@ class AppsController(
                 throw e
             } catch (e: HarnessError) {
                 if (!isCurrentGeneration(generation)) return@launch
-                if (e.status == 401 || e.status == 403) {
-                    nodeManager.reportAuthFailure(generation, e.status)
+                if (e.isNodeAuthRejected) {
+                    nodeManager.reportAuthFailure(generation, e)
                     return@launch
                 }
                 synchronized(stateLock) {
@@ -506,8 +506,8 @@ class AppsController(
             throw e
         } catch (e: HarnessError) {
             if (!isCurrentOpen(generation, openId)) return
-            if (e.status == 401 || e.status == 403) {
-                nodeManager.reportAuthFailure(generation, e.status)
+            if (e.isNodeAuthRejected) {
+                nodeManager.reportAuthFailure(generation, e)
                 return
             }
             failOpen(session, generation, openId, key, appName, friendlyMessage(e), retryable = true)
@@ -744,7 +744,7 @@ class AppsController(
     private fun friendlyMessage(e: Throwable): String = when (e) {
         is HarnessError -> when {
             e.certificate -> "节点证书不受信任"
-            e.status == 401 -> "节点凭据无效或已撤销（401）"
+            e.status == 401 -> "节点凭据被拒绝（401），请重新鉴权"
             e.status == 403 -> "权限不足（403）"
             e.network -> e.message ?: "网络错误"
             else -> e.message ?: "操作失败"

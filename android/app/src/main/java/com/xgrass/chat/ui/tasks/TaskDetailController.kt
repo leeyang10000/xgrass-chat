@@ -192,7 +192,7 @@ class TaskDetailController(
                 val message = when {
                     e.status == 404 -> "任务不存在或已删除"
                     e.status == 403 -> "权限不足，无法查看该任务（403）"
-                    e.status == 401 -> "节点凭据无效或已撤销（401）"
+                    e.status == 401 -> "节点凭据被拒绝（401），请重新鉴权"
                     e.code == "not_connected" -> "连接已断开，请返回后重新连接节点"
                     e.code == "stale_connection" -> "连接已切换，任务详情已失效"
                     else -> e.message ?: "加载任务失败"

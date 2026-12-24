@@ -58,7 +58,18 @@ class RelayAccess(
                 if (current.expiresAtMs > System.currentTimeMillis()) return current.token
             }
         }
-        val created = api.createRelaySession(harnessId, keyId)
+        val created = try {
+            api.createRelaySession(harnessId, keyId)
+        } catch (e: ServerError) {
+            throw ServerError(
+                e.message ?: "无法创建中继会话",
+                status = e.status,
+                code = e.code,
+                network = e.network,
+                source = "relay_ticket",
+                phase = "ticket_create",
+            )
+        }
         val next = Ticket(
             id = created.id,
             token = created.accessToken,

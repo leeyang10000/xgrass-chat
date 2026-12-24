@@ -100,6 +100,9 @@ pub async fn api_middleware(
         }
     }
 
+    let request_id = request_id(request.headers()).to_string();
+    let path_tmpl = path_template(request.uri().path());
+
     let is_preflight = method == Method::OPTIONS
         && request
             .headers()
@@ -123,6 +126,13 @@ pub async fn api_middleware(
     }
 
     let Some(token) = bearer(request.headers()) else {
+        tracing::info!(
+            request_id = %request_id,
+            outcome = "missing_credential",
+            status = 401,
+            path = %path_tmpl,
+            "node auth"
+        );
         let mut response = json_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -154,12 +164,38 @@ pub async fn api_middleware(
                 state.store.touch_key(&key_id);
                 Some(Credential::Api { key_id })
             }
+            // Unknown or revoked key: credential rejected.
             Ok(None) => None,
-            Err(_) => None,
+            Err(error) => {
+                // Storage/query failure is not proof that the key is invalid:
+                // refuse access without blaming the credential so clients keep
+                // it and can retry once storage recovers.
+                tracing::error!(
+                    request_id = %request_id,
+                    outcome = "lookup_failed",
+                    error = %error,
+                    path = %path_tmpl,
+                    "node key authentication lookup failed"
+                );
+                let mut response = json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_unavailable",
+                    "node authentication is temporarily unavailable",
+                );
+                apply_cors(&mut response, origin.as_deref());
+                return response;
+            }
         }
     };
 
     let Some(credential) = credential else {
+        tracing::info!(
+            request_id = %request_id,
+            outcome = "unmatched_or_revoked",
+            status = 401,
+            path = %path_tmpl,
+            "node auth"
+        );
         let mut response = json_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -186,6 +222,13 @@ pub async fn api_middleware(
         } else {
             "this credential cannot be used for chat or node data"
         };
+        tracing::info!(
+            request_id = %request_id,
+            outcome = "forbidden",
+            status = 403,
+            path = %path_tmpl,
+            "node auth"
+        );
         let mut response = json_error(StatusCode::FORBIDDEN, "forbidden", message);
         apply_cors(&mut response, origin.as_deref());
         return response;
@@ -196,6 +239,39 @@ pub async fn api_middleware(
     let mut response = next.run(request).await;
     apply_cors(&mut response, origin.as_deref());
     response
+}
+
+fn request_id(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get("x-xgrass-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("-")
+}
+
+fn path_template(path: &str) -> String {
+    let no_query = path.split('?').next().unwrap_or("/");
+    let parts: Vec<&str> = no_query.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return "/".to_string();
+    }
+    let keep = if parts[0] != "api" {
+        1
+    } else if parts.len() <= 2 {
+        parts.len()
+    } else if parts[1] == "node" {
+        parts.len().min(3)
+    } else {
+        2
+    };
+    let extra = parts.len() > keep;
+    let mut out = String::from("/");
+    out.push_str(&parts[..keep].join("/"));
+    if extra {
+        out.push_str("/*");
+    }
+    out
 }
 
 pub fn no_store_headers(headers: &mut axum::http::HeaderMap) {
@@ -250,5 +326,14 @@ mod tests {
                 "missing CORS allow method {method}: {methods}"
             );
         }
+    }
+
+    #[test]
+    fn path_template_keeps_api_route_and_redacts_ids() {
+        assert_eq!(path_template("/api/meta"), "/api/meta");
+        assert_eq!(path_template("/api/history?beforeSeq=1"), "/api/history");
+        assert_eq!(path_template("/api/node/keys/abc"), "/api/node/keys/*");
+        assert_eq!(path_template("/api/files/secret"), "/api/files/*");
+        assert_eq!(path_template("/"), "/");
     }
 }

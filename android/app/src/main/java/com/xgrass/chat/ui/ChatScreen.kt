@@ -281,7 +281,7 @@ fun ChatScreen(
             if (session != null && streamStatus != "open" && streamStatus != "idle") {
                 val text = when (streamStatus) {
                     "reconnecting" -> L("重新连接中…", "Reconnecting…")
-                    "unauthorized" -> L("节点凭据无效或已撤销（401）", "Node credential invalid or revoked (401)")
+                    "unauthorized" -> L("节点凭据被拒绝（401），请重新鉴权", "Node rejected the credential (401)")
                     "forbidden" -> L("权限不足（403）", "Insufficient permission (403)")
                     else -> L("正在连接节点…", "Connecting to node…")
                 }

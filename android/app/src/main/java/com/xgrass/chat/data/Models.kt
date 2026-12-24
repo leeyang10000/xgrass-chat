@@ -5,7 +5,17 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 
-/** Error from a node data-plane call. 401/403 are terminal auth failures. */
+/** Where a node data-plane error originated. Only NODE auth errors may affect a key. */
+enum class ErrorSource { NODE, RELAY_TICKET, NETWORK, TLS, CLIENT }
+
+/** Request stage that produced an error (never contains credentials). */
+enum class RequestPhase { DISCOVERY, TLS, AUTH, BUSINESS, SSE, ATTACHMENT }
+
+/**
+ * Error from a node data-plane call. 401/403 from NODE are explicit auth
+ * outcomes; relay-ticket, network, TLS and client errors are never treated as
+ * proof that a saved node key is invalid.
+ */
 class HarnessError(
     message: String,
     val status: Int? = null,
@@ -15,7 +25,20 @@ class HarnessError(
     val stale: Boolean = false,
     val certificate: Boolean = false,
     val certificatePem: String? = null,
-) : Exception(message)
+    val source: ErrorSource = ErrorSource.NODE,
+    val phase: RequestPhase = RequestPhase.BUSINESS,
+    /** Underlying status/code for wrapper errors such as relay ticket failures. */
+    val upstreamStatus: Int? = null,
+    val upstreamCode: String? = null,
+) : Exception(message) {
+    /** True only for a direct node rejection of the bearer credential. */
+    val isNodeAuthRejected: Boolean
+        get() = status == 401 && source == ErrorSource.NODE && code != "relay_ticket_failed"
+
+    /** Permission/origin refusal: never clears a saved key or tears down a session. */
+    val isNodeForbidden: Boolean
+        get() = status == 403 && source == ErrorSource.NODE
+}
 
 /** Error from the Server control plane. */
 class ServerError(
@@ -23,6 +46,8 @@ class ServerError(
     val status: Int? = null,
     val code: String = "error",
     val network: Boolean = false,
+    val source: String = "server",
+    val phase: String = "server",
 ) : Exception(message)
 
 /** Unauthenticated Server `/health` probe result. */
@@ -69,6 +94,13 @@ data class ClaimedKey(
             ?: name.trim().takeIf { it.isNotEmpty() }
             ?: "Xgrass Node"
 }
+
+/** Raw value of a freshly created node key; shown once and never persisted here. */
+data class CreatedNodeKey(
+    val id: String,
+    val name: String,
+    val token: String,
+)
 
 data class RelaySessionCreated(
     val id: String,

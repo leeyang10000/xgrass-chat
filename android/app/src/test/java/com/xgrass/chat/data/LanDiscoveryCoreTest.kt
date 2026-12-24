@@ -274,6 +274,24 @@ class LanDiscoveryCoreTest {
     }
 
     @Test
+    fun mdnsTxtIdMatchesMetaHarnessIdContract() {
+        val txtId = "h_01JTEST"
+        val discovered = validateLanResolvedService(
+            harnessId = txtId,
+            port = 3443,
+            name = "Office",
+            version = "1.0",
+            addressCandidates = listOf("192.168.1.8"),
+        ) as LanResolveValidation.Valid
+        val meta = HarnessApi.validateMeta(
+            Json.parseObject("""{"harness_id":"$txtId","protocol_version":1,"capabilities":{}}""")!!,
+        )
+        assertEquals(txtId, discovered.candidate.harnessId)
+        assertEquals(txtId, meta.harnessId)
+        assertEquals(discovered.candidate.harnessId, meta.harnessId)
+    }
+
+    @Test
     fun usableIpv4RejectsLoopbackWildcardHostnamesAndBroadcast() {
         assertEquals("192.168.1.8", parseUsableLanIpv4("192.168.1.8"))
         assertEquals("10.0.2.15", parseUsableLanIpv4(" 10.0.2.15 "))

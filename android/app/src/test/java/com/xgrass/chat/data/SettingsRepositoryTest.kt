@@ -43,6 +43,15 @@ class SettingsRepositoryTest {
         return SettingsRepository(nodeManager)
     }
 
+    private fun waitUntil(timeoutMs: Long, message: String, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            Thread.sleep(10)
+        }
+        org.junit.Assert.fail(message)
+    }
+
     @Test
     fun sendsOnlyChangedFieldsAndAuthToNode() {
         server.enqueue(json("""{"workdir":"/workspace","httpProxy":""}"""))
@@ -112,16 +121,117 @@ class SettingsRepositoryTest {
     }
 
     @Test
-    fun rejectedCredentialReportsNodeAuthFailureForCurrentGeneration() {
-        server.enqueue(MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json").setBody("""{"code":"unauthorized","message":"revoked"}"""))
+    fun rejectedCredentialReportsConfirmedNodeAuthFailureOnlyAfterMetaVerification() {
+        server.enqueue(
+            MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""{"code":"unauthorized","message":"revoked"}"""),
+        )
+        // Single read-only /api/meta check confirms the node still rejects the key.
+        server.enqueue(
+            MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""{"code":"unauthorized","message":"revoked"}"""),
+        )
         val repo = connect()
-        var reportedStatus: Int? = null
-        nodeManager.onNodeAuthFailure = { _, status -> reportedStatus = status }
+        var reported: NodeAuthFailure? = null
+        nodeManager.onNodeAuthFailure = { _, failure -> reported = failure }
         val error = runCatching { runBlocking { repo.getSettings() } }.exceptionOrNull()
         assertTrue(error is HarnessError)
         assertEquals(401, (error as HarnessError).status)
-        assertEquals(401, reportedStatus)
+        waitUntil(3_000, "expected confirmed auth failure") { reported != null }
+        assertEquals(401, reported!!.status)
+        assertTrue(reported!!.confirmed)
         assertTrue(nodeManager.current() == null)
+        val settingsReq = server.takeRequest()
+        assertEquals("/api/settings", settingsReq.path)
+        val verifyReq = server.takeRequest()
+        assertEquals("/api/meta", verifyReq.path)
+        assertEquals("Bearer xg_test", verifyReq.getHeader("Authorization"))
+    }
+
+    @Test
+    fun permission403DoesNotDisconnectSessionOrClearCredential() {
+        server.enqueue(
+            MockResponse().setResponseCode(403).setHeader("Content-Type", "application/json")
+                .setBody("""{"code":"forbidden","message":"this credential cannot manage node keys"}"""),
+        )
+        val repo = connect()
+        var reported: NodeAuthFailure? = null
+        nodeManager.onNodeAuthFailure = { _, failure -> reported = failure }
+        val error = runCatching { runBlocking { repo.getSettings() } }.exceptionOrNull()
+        assertTrue(error is HarnessError)
+        assertEquals(403, (error as HarnessError).status)
+        assertTrue((error as HarnessError).isNodeForbidden)
+        Thread.sleep(200)
+        assertFalse((error as HarnessError).isNodeAuthRejected)
+        assertTrue(nodeManager.current() != null)
+        assertTrue(nodeManager.isCurrent(nodeManager.currentGeneration()))
+        org.junit.Assert.assertNull(reported)
+        // Only the business request was sent; no /api/meta verification for 403.
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun ambiguous401WithVerification503KeepsSessionAndSavedKey() {
+        server.enqueue(
+            MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""{"code":"unauthorized","message":"unauthorized"}"""),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(503).setHeader("Content-Type", "application/json")
+                .setBody("""{"code":"auth_unavailable","message":"node authentication is temporarily unavailable"}"""),
+        )
+        val repo = connect()
+        var reported: NodeAuthFailure? = null
+        nodeManager.onNodeAuthFailure = { _, failure -> reported = failure }
+        val error = runCatching { runBlocking { repo.getSettings() } }.exceptionOrNull()
+        assertEquals(401, (error as HarnessError).status)
+        waitUntil(3_000, "expected unconfirmed auth failure") { reported != null }
+        assertFalse(reported!!.confirmed)
+        assertEquals("auth_unavailable", reported!!.upstreamCode ?: reported!!.code)
+        // Session stays alive so the connection layer keeps the saved key/device.
+        assertTrue(nodeManager.current() != null)
+        val verifyReq = server.takeRequest()
+        assertEquals("/api/settings", verifyReq.path)
+        val metaReq = server.takeRequest()
+        assertEquals("/api/meta", metaReq.path)
+    }
+
+    @Test
+    fun concurrent401sShareSingleMetaVerificationAndDoNotDisconnectOnSuccess() {
+        val metaCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/api/meta" -> {
+                        metaCalls.incrementAndGet()
+                        Thread.sleep(400)
+                        json("""{"harness_id":"h_test","protocol_version":1,"capabilities":{}}""")
+                    }
+                    "/api/settings" -> MockResponse().setResponseCode(401)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody("""{"code":"unauthorized","message":"unauthorized"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        val repo = connect()
+        var reported: NodeAuthFailure? = null
+        nodeManager.onNodeAuthFailure = { _, failure -> reported = failure }
+        val gen = nodeManager.current()!!.generation
+        val errors = (1..5).map {
+            runCatching { runBlocking { repo.getSettings() } }.exceptionOrNull()
+        }
+        assertTrue(errors.all { it is HarnessError && (it as HarnessError).status == 401 })
+        // Report all concurrent failures (as separate callers would).
+        repeat(5) {
+            nodeManager.reportAuthFailure(gen, 401, phase = RequestPhase.BUSINESS)
+        }
+        Thread.sleep(1_200)
+        // Concurrent 401s share exactly one /api/meta verification; success preserves session and key.
+        assertEquals(1, metaCalls.get())
+        assertTrue(nodeManager.current() != null)
+        assertTrue(nodeManager.current()!!.generation == gen)
+        assertEquals(null, reported)
     }
 }
 
