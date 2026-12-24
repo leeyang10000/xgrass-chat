@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Lightweight launch wrapper for the local `tauri` script.
-// Preserves original arguments/exit code and only injects the macOS dev signing
-// Cargo runner for `tauri dev` on macOS. Global Cargo config is never modified.
+// Preserves original arguments/exit code. Injects the macOS dev signing Cargo
+// runner for `tauri dev` on macOS, and on Windows desktop `dev` marks the GUI
+// app so it can attach to this console for Ctrl+C. Global Cargo config is never
+// modified.
 
 import { spawn } from "node:child_process";
 import {
@@ -19,6 +21,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, "..");
 const DEFAULT_RUNNER = join(SCRIPT_DIR, "macos-dev-runner.sh");
+
+export const WINDOWS_DEV_CONSOLE_ENV = "XGRASS_WINDOWS_DEV_CONSOLE";
 
 const VALUE_OPTIONS = new Set([
   "--config",
@@ -57,6 +61,22 @@ export function parseOptionValue(args, name) {
     }
   }
   return null;
+}
+
+/**
+ * Pure planning helper for the Windows desktop dev console bridge.
+ * The GUI-subsystem desktop app cannot receive console Ctrl+C events unless
+ * it knows to attach to the launching terminal's console. On Windows dev only
+ * we also let the Tauri CLI handle the console interrupt itself instead of
+ * force-killing it, so it can clean up Vite and its child processes.
+ */
+export function planWindowsDevConsole({ platform, args, env = process.env }) {
+  const nextEnv = { ...env };
+  if (platform !== "win32" || parseTauriCommand(args) !== "dev") {
+    return { env: nextEnv, enabled: false, forwardInterrupt: true };
+  }
+  nextEnv[WINDOWS_DEV_CONSOLE_ENV] = "1";
+  return { env: nextEnv, enabled: true, forwardInterrupt: false };
 }
 
 export function runnerEnvName(triple) {
@@ -278,6 +298,12 @@ async function main() {
     env: process.env,
     runnerPath: DEFAULT_RUNNER,
   });
+  const windowsPlan = planWindowsDevConsole({
+    platform: process.platform,
+    args,
+    env: plan.env,
+  });
+  plan.env = windowsPlan.env;
 
   let cleanup = () => {};
   if (plan.enabled && /\s/.test(DEFAULT_RUNNER)) {
@@ -315,7 +341,12 @@ async function main() {
       // child already gone
     }
   };
-  process.on("SIGINT", () => forward("SIGINT"));
+  process.on("SIGINT", () => {
+    // On Windows desktop dev the CLI shares this console and receives the
+    // console interrupt itself; forwarding with child.kill would hard-kill it
+    // before it can clean up Vite. The desktop app exits via its Ctrl+C handler.
+    if (windowsPlan.forwardInterrupt) forward("SIGINT");
+  });
   process.on("SIGTERM", () => forward("SIGTERM"));
   process.on("SIGHUP", () => forward("SIGHUP"));
 

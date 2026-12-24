@@ -9,7 +9,10 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use chrono::Datelike as _;
-use rcgen::{CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
+};
 
 pub const LAN_CERT_DIR: &str = "lan-tls";
 pub const LAN_CERT_FILE: &str = "cert.pem";
@@ -72,9 +75,7 @@ pub fn coverage_covers_current_network(
 ) -> bool {
     coverage.has_dns("localhost")
         && coverage.has_ip(IpAddr::from([127, 0, 0, 1]))
-        && lan_ips
-            .iter()
-            .all(|ip| coverage.has_ip(IpAddr::V4(*ip)))
+        && lan_ips.iter().all(|ip| coverage.has_ip(IpAddr::V4(*ip)))
 }
 
 fn age_ymd(days: i64) -> (i32, u8, u8) {

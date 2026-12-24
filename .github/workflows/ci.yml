@@ -146,7 +146,7 @@ jobs:
       - run: pnpm --dir admin lint
       - run: pnpm --dir admin test
       - run: pnpm --dir admin build
-      - run: node --test scripts/prepare-sidecar.test.mjs
+      - run: node --test scripts/prepare-sidecar.test.mjs scripts/tauri-windows-dev.test.mjs
       - name: Check shell scripts with Git Bash
         shell: pwsh
         run: |

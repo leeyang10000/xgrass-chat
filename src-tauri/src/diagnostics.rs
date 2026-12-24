@@ -17,9 +17,18 @@ fn safe_token(value: &str) -> bool {
 
 fn sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    ["token", "secret", "password", "email", "authorization", "cookie", "server_url", "url"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "token",
+        "secret",
+        "password",
+        "email",
+        "authorization",
+        "cookie",
+        "server_url",
+        "url",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn sanitize(value: &Value, depth: usize) -> Value {
@@ -29,7 +38,9 @@ fn sanitize(value: &Value, depth: usize) -> Value {
     match value {
         Value::Null => Value::Null,
         Value::Bool(flag) => Value::Bool(*flag),
-        Value::Number(number) if number.is_i64() || number.is_u64() => Value::Number(number.clone()),
+        Value::Number(number) if number.is_i64() || number.is_u64() => {
+            Value::Number(number.clone())
+        }
         Value::String(text) if safe_token(text) => Value::String(text.clone()),
         Value::Object(map) => {
             let mut out = Map::new();
@@ -94,6 +105,9 @@ mod tests {
         assert_eq!(clean["server"], "redacted");
         assert_eq!(clean["email"], Value::Null);
         assert_eq!(clean["token"], Value::Null);
-        assert_eq!(sanitize(&serde_json::json!("http://127.0.0.1:3100"), 0), "redacted");
+        assert_eq!(
+            sanitize(&serde_json::json!("http://127.0.0.1:3100"), 0),
+            "redacted"
+        );
     }
 }

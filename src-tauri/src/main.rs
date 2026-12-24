@@ -221,9 +221,7 @@ fn desktop_pref_set(app: tauri::AppHandle, key: String, value: String) -> Result
 }
 
 #[tauri::command]
-fn desktop_server_url_pref_get(
-    app: tauri::AppHandle,
-) -> desktop_prefs::ServerUrlPrefRead {
+fn desktop_server_url_pref_get(app: tauri::AppHandle) -> desktop_prefs::ServerUrlPrefRead {
     desktop_prefs::read_server_url_pref(&app)
 }
 
@@ -983,6 +981,108 @@ mod windows_tray {
     }
 }
 
+/// Dev-only bridge from the Windows console Ctrl+C event to the desktop app's
+/// normal exit path. The GUI subsystem binary has no console, so it only
+/// attaches when the launcher injected the marker for `tauri dev`.
+#[cfg(windows)]
+mod windows_dev_console {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    use tauri::AppHandle;
+    use windows::core::BOOL;
+    use windows::Win32::System::Console::{
+        AttachConsole, FreeConsole, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT,
+        CTRL_C_EVENT,
+    };
+
+    const ENV_MARKER: &str = "XGRASS_WINDOWS_DEV_CONSOLE";
+
+    static APP: OnceLock<AppHandle> = OnceLock::new();
+    static ATTACHED: AtomicBool = AtomicBool::new(false);
+    static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static EXIT_DISPATCHED: AtomicBool = AtomicBool::new(false);
+
+    fn request_exit(app: &AppHandle) {
+        if EXIT_DISPATCHED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        // Console handlers run off the event loop; post the same tray-quit path
+        // onto the main thread so `RunEvent::Exit` still stops the sidecar.
+        let posted = app.clone();
+        if posted
+            .run_on_main_thread({
+                let posted = posted.clone();
+                move || posted.exit(0)
+            })
+            .is_err()
+        {
+            app.exit(0);
+        }
+    }
+
+    unsafe extern "system" fn on_ctrl(event: u32) -> BOOL {
+        if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+            return BOOL(0);
+        }
+        if EXIT_REQUESTED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            if let Some(app) = APP.get() {
+                let app = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("xgrass-windows-dev-exit".into())
+                    .spawn(move || request_exit(&app));
+            }
+        }
+        // Handled: keep the OS from terminating the process before `RunEvent::Exit`
+        // can shut down the sidecar and remove the tray icon.
+        BOOL(1)
+    }
+
+    /// Attach to the launching terminal before the event loop and windows are
+    /// created, so an interrupt during startup is never missed.
+    pub fn attach() -> bool {
+        if ATTACHED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if std::env::var(ENV_MARKER).as_deref() != Ok("1") {
+            return false;
+        }
+        // Attach only to the launching terminal; never allocate a new console
+        // window. Without a parent console startup simply continues normally.
+        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_err() {
+            return false;
+        }
+        // GUI-subsystem processes ignore Ctrl+C until processed-input is restored.
+        let _ = unsafe { SetConsoleCtrlHandler(None, false) };
+        if unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) }.is_err() {
+            unsafe {
+                let _ = FreeConsole();
+            }
+            return false;
+        }
+        ATTACHED.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Bind the Tauri handle once it exists; deliver an interrupt that arrived
+    /// before the handle was available.
+    pub fn bind(app: &AppHandle) {
+        if !ATTACHED.load(Ordering::SeqCst) && !attach() {
+            return;
+        }
+        let _ = APP.set(app.clone());
+        if EXIT_REQUESTED.load(Ordering::SeqCst) {
+            request_exit(app);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn process_integrity_name() -> String {
     use windows::Win32::Foundation::CloseHandle;
@@ -1396,6 +1496,8 @@ fn observe_activity(
 }
 
 fn main() {
+    #[cfg(windows)]
+    windows_dev_console::attach();
     tauri::Builder::default()
         // Must be registered first: the second launch hands its arguments to
         // this callback and then exits, so the existing process can surface
@@ -1416,9 +1518,14 @@ fn main() {
             screenshot::protocol_response(ctx.app_handle(), &request)
         })
         .setup(|app| {
+            #[cfg(windows)]
+            windows_dev_console::bind(app.handle());
             let exe_name = std::env::current_exe()
                 .ok()
-                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().to_string()))
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                })
                 .unwrap_or_else(|| "unknown".to_string());
             diagnostics::log_session_event(
                 app.handle(),

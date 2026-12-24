@@ -166,7 +166,8 @@ mod tests {
 
     impl TempPrefs {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("xgrass-prefs-test-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("xgrass-prefs-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).expect("create temp dir");
             let path = dir.join("desktop-prefs.json");
             Self { dir, path }
@@ -233,9 +234,10 @@ mod tests {
         let temp = TempPrefs::new();
         temp.write("{broken");
         let mut prefs = load_from_path(&temp.path).unwrap_or_default();
-        prefs
-            .values
-            .insert(SERVER_URL_PREF_KEY.to_string(), "https://dev.example.com".into());
+        prefs.values.insert(
+            SERVER_URL_PREF_KEY.to_string(),
+            "https://dev.example.com".into(),
+        );
         save_to_path(&temp.path, &prefs).expect("save prefs");
         let read = read_server_url_pref_from_path(&temp.path);
         assert_eq!(read.status, "found");

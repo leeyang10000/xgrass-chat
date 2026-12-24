@@ -207,9 +207,7 @@ fn pem_to_ders(pem: &str) -> Vec<Vec<u8>> {
                 .map(str::trim)
                 .filter(|line| !line.is_empty() && !line.contains("-----"))
                 .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .ok()
+            base64::engine::general_purpose::STANDARD.decode(b64).ok()
         })
         .filter(|der| !der.is_empty())
         .collect()
@@ -423,11 +421,12 @@ async fn fetch_peer_certificate_pem(parsed: &url::Url) -> Option<String> {
     let connect = async move {
         let tcp = tokio::net::TcpStream::connect((host_for_connect.as_str(), port)).await?;
         let stream = connector.connect(server_name, tcp).await?;
-        let chain = stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect::<Vec<_>>());
+        let chain = stream.get_ref().1.peer_certificates().map(|certs| {
+            certs
+                .iter()
+                .map(|cert| cert.as_ref().to_vec())
+                .collect::<Vec<_>>()
+        });
         Ok::<_, std::io::Error>(chain)
     };
     let chain = tokio::time::timeout(Duration::from_millis(2500), connect)
@@ -614,7 +613,11 @@ async fn relay_handler(
         Ok(response) => response,
         Err(error) => {
             let message = error_chain(&error);
-            let status = if certificate_error(&message) { 495 } else { 502 };
+            let status = if certificate_error(&message) {
+                495
+            } else {
+                502
+            };
             return relay_error(status, &message);
         }
     };
@@ -678,9 +681,7 @@ pub fn start_relay(app: tauri::AppHandle) -> Result<String, String> {
                 return;
             }
         };
-        let router = axum::Router::new()
-            .fallback(relay_handler)
-            .with_state(app);
+        let router = axum::Router::new().fallback(relay_handler).with_state(app);
         if let Err(error) = axum::serve(listener, router).await {
             eprintln!("lan relay stopped: {error}");
         }
